@@ -1,0 +1,5 @@
+import RepoPromptDomainRuntime
+
+public typealias AgentAttachmentSource = RepoPromptDomainRuntime.AgentAttachmentSource
+public typealias AgentFileAttachment = RepoPromptDomainRuntime.AgentFileAttachment
+public typealias AgentTaggedFileAttachment = RepoPromptDomainRuntime.AgentTaggedFileAttachment

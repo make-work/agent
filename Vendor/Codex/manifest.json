@@ -1,0 +1,772 @@
+{
+  "schemaVersion": 2,
+  "version": "0.177.3",
+  "tag": "rust-v0.177.3",
+  "releaseURL": "https://github.com/openai/codex/releases/tag/rust-v0.177.3",
+  "checksums": {
+    "asset": "codex-package_SHA256SUMS",
+    "url": "https://github.com/openai/codex/releases/download/rust-v0.177.3/codex-package_SHA256SUMS",
+    "sha256": "49c98fc76ff03350b86e5880cb689f707999b46af54fcc0ca312ec6d4cb9b9db"
+  },
+  "packages": {
+    "aarch64-apple-darwin": {
+      "archive": "codex-package-aarch64-apple-darwin.tar.gz",
+      "url": "https://github.com/openai/codex/releases/download/rust-v0.177.3/codex-package-aarch64-apple-darwin.tar.gz",
+      "sha256": "5cd7fc4752b7f9043fcbbf006ebe3bc733c7171ee5cdbf116fd43df1949b9736",
+      "architecture": "arm64",
+      "tree": [
+        {
+          "path": "bin",
+          "kind": "directory"
+        },
+        {
+          "path": "bin/codex",
+          "kind": "file",
+          "sha256": "cc8389183181e651fcab5c92413918be51dfaf8fda5b03fb610dd52546fff377",
+          "executable": true,
+          "normalizedSha256": "af8ac843f504430ae05e99a82437a6aba55754d79d93d0746240b646ec4940bd"
+        },
+        {
+          "path": "bin/codex-code-mode-host",
+          "kind": "file",
+          "sha256": "c651f3373cc7249e8b21f04fdc5a22bc76681c00fbb4d7a2e8847e66cb35ed2c",
+          "executable": true,
+          "normalizedSha256": "c17022791f6a485e40818717a6e0fa65b418438effa899b2335bc6dac1f64335"
+        },
+        {
+          "path": "bin/codex-exec-server",
+          "kind": "file",
+          "sha256": "8408245da8232731c2a9f3d2a8961a8a40c41cde105574b8bf06b0803ee05b17",
+          "executable": true,
+          "normalizedSha256": "e53bc5fbfdb7230f5c94bfb66e8764c7ba7b7821bf2bdcb5c64b966e754c32fc"
+        },
+        {
+          "path": "codex-package.json",
+          "kind": "file",
+          "sha256": "3e660f2e7f0f4fa0b7b378327080245b84a949eaa9ea7885b26ec5560a71f0f4",
+          "executable": false
+        },
+        {
+          "path": "codex-path",
+          "kind": "directory"
+        },
+        {
+          "path": "codex-path/rg",
+          "kind": "file",
+          "sha256": "789fbd9d32e2921dcfb8f49d3f8c2dbb8a4045aa5eae26da3cc311d553233c25",
+          "executable": true,
+          "normalizedSha256": "23a8939df19a0bb16d10be0d13b3f11677ba1282b2989eb01a6ee7c281cf3e79"
+        },
+        {
+          "path": "codex-resources",
+          "kind": "directory"
+        },
+        {
+          "path": "codex-resources/voice",
+          "kind": "directory"
+        },
+        {
+          "path": "codex-resources/voice/NOTICE.md",
+          "kind": "file",
+          "sha256": "40097a1799441051aa0b6645cdc819cceb19be73cdd265eb602aa2b15e0b1f48",
+          "executable": false
+        },
+        {
+          "path": "codex-resources/voice/bin",
+          "kind": "directory"
+        },
+        {
+          "path": "codex-resources/voice/bin/codex-voice-host",
+          "kind": "file",
+          "sha256": "34bba5d1dbc461f46f0d4576bbbe51b7acf348bc2eb948828d8edd1867fa1464",
+          "executable": true,
+          "normalizedSha256": "e979cafaa4c90fc2a9d14aa7411b8316bff374674a38e0456dd4df929d6ff4de"
+        },
+        {
+          "path": "codex-resources/voice/lib",
+          "kind": "directory"
+        },
+        {
+          "path": "codex-resources/voice/lib/libffi.8.dylib",
+          "kind": "file",
+          "sha256": "1cc16a7a7bf96f56647552831d6d71acde3fb79e9356507e7f4bcb02e58c15da",
+          "executable": true,
+          "normalizedSha256": "d112144467fe34b553809d5a6596cf6a2d9d13d1be330c6e7305cf8fb0ac5447"
+        },
+        {
+          "path": "codex-resources/voice/lib/libgio-2.0.0.dylib",
+          "kind": "file",
+          "sha256": "0dd5ae9050d70c20338b561d6c159789ba038e66c578370064f896d58cab6a81",
+          "executable": true,
+          "normalizedSha256": "ac87716f4c80f5f677b1d944057ba08f189cac2d4bec4a923a155f640e3970b7"
+        },
+        {
+          "path": "codex-resources/voice/lib/libglib-2.0.0.dylib",
+          "kind": "file",
+          "sha256": "3feb2c155264d7702c4fbfe2e44e6531274d3e33bf971dacc315bdc0c7ea59b6",
+          "executable": true,
+          "normalizedSha256": "3d25f5cce2faf9a83c10a7a06beee9344ca2977f92ec5c674101c86ba6983e0d"
+        },
+        {
+          "path": "codex-resources/voice/lib/libgmodule-2.0.0.dylib",
+          "kind": "file",
+          "sha256": "d543c4cafeadae22b69deba0a981e2004db3605b3e4f372a08fe77442adb0447",
+          "executable": true,
+          "normalizedSha256": "fbd3b79a6ca375aa8e0287aa500aa3b70dc018a24ff3b0733f67a5072052c271"
+        },
+        {
+          "path": "codex-resources/voice/lib/libgobject-2.0.0.dylib",
+          "kind": "file",
+          "sha256": "e85ed95f9539eb293f901eaf93ec829267f0be5dc84446c02340364632d73f79",
+          "executable": true,
+          "normalizedSha256": "5a37e01ea9b097fcf4f15669761cfc67db30cbfea28d9fad1f298fc500968eec"
+        },
+        {
+          "path": "codex-resources/voice/lib/libgstapp-1.0.0.dylib",
+          "kind": "file",
+          "sha256": "926a7f27cc9d65dfac5c24745c261d0f237c35e7d89400902da985e7a93c93a7",
+          "executable": true,
+          "normalizedSha256": "e4ccb9dac39c843d7db4336de4148be8be6c63dfa0a826b087fd53a3b51b351b"
+        },
+        {
+          "path": "codex-resources/voice/lib/libgstaudio-1.0.0.dylib",
+          "kind": "file",
+          "sha256": "958c7540a96cea31ae2dd98dd7c110b192692153297b53f26ecb7e988745d362",
+          "executable": true,
+          "normalizedSha256": "3bca28858956e484f56bc52fbed03b81b525414980e2f563cf19b6328e1ccee7"
+        },
+        {
+          "path": "codex-resources/voice/lib/libgstbase-1.0.0.dylib",
+          "kind": "file",
+          "sha256": "9cc3206bbd29593f4952320a5a86db37e4e5b63ff2816a71daa165179017a809",
+          "executable": true,
+          "normalizedSha256": "36eaebaccdf5977ffbadc657d20f07031b4addc8c8eaf032494f013a20ada266"
+        },
+        {
+          "path": "codex-resources/voice/lib/libgstnet-1.0.0.dylib",
+          "kind": "file",
+          "sha256": "3943f25b43565bc6ab4e2ffedaefff3b6222f684d8d4c3b1b3fabfb0c50854c5",
+          "executable": true,
+          "normalizedSha256": "d4ae5df440f5fe45d65ba15ed1434385fc1a8bdb09967f3a2ef621066a7983a8"
+        },
+        {
+          "path": "codex-resources/voice/lib/libgstpbutils-1.0.0.dylib",
+          "kind": "file",
+          "sha256": "870717b6b703590c2aa15275be0f87ff5099ebb49301cb0298f3f85a153655ee",
+          "executable": true,
+          "normalizedSha256": "c6a97ec6adc24afa430536debb22bfa5de99f3de002a6a473b94c946dbf47599"
+        },
+        {
+          "path": "codex-resources/voice/lib/libgstreamer-1.0.0.dylib",
+          "kind": "file",
+          "sha256": "a136748bbe1ad158e2f46be15dd7f24d7323246ffe6decfe202a6824dce0fed2",
+          "executable": true,
+          "normalizedSha256": "ed0b0b13a5a4ce5d022963ed83991cb47e0ce89bbe54277e6b632f4ba6b37977"
+        },
+        {
+          "path": "codex-resources/voice/lib/libgstrtp-1.0.0.dylib",
+          "kind": "file",
+          "sha256": "2ab80f422cd57cd55b0fe7eddffc5835ad89803b0a61008008507a7d0ee92b26",
+          "executable": true,
+          "normalizedSha256": "d236d099d18feaea4b731a25e8f26afe18110aa862a9bd20297079342b21e9e8"
+        },
+        {
+          "path": "codex-resources/voice/lib/libgsttag-1.0.0.dylib",
+          "kind": "file",
+          "sha256": "5fd6899c985436a2e16a41ff59375171764a0e9df32a0b101cd6b1a2749d3087",
+          "executable": true,
+          "normalizedSha256": "2d56831f76dcafb4b630439e06be49c275aaefc3a2c73aae6e296da6b96284dc"
+        },
+        {
+          "path": "codex-resources/voice/lib/libgstvideo-1.0.0.dylib",
+          "kind": "file",
+          "sha256": "3689bce9ef51fd097f91e8b13ef0fd9e6e70b8c651310206979ad8e91a1cb604",
+          "executable": true,
+          "normalizedSha256": "d7d04720a8c511ec78bdf2619f320dc327c4b759838106c93e834047c28659fc"
+        },
+        {
+          "path": "codex-resources/voice/lib/libintl.8.dylib",
+          "kind": "file",
+          "sha256": "f8832f74032d077228d411e17bb5a6e127c488373ab0764062b0b8d3c91f5e08",
+          "executable": true,
+          "normalizedSha256": "fac2a2a13007b786bdd35220350a5d44f5a60c72ac4b64ab17f252b462015902"
+        },
+        {
+          "path": "codex-resources/voice/lib/libopus.0.dylib",
+          "kind": "file",
+          "sha256": "555b21122d5837f36fd2cee36de5211f42374aca52b168cd8b0562e5109e4549",
+          "executable": true,
+          "normalizedSha256": "f6d7ded908d54561ed1603a03729eb99e4896376dd71f64c7572ab6131cfa6e4"
+        },
+        {
+          "path": "codex-resources/voice/lib/libpcre2-8.0.dylib",
+          "kind": "file",
+          "sha256": "916eccc9209048f8cb09b08fe20bb724fa738e6530cad9565df66552fe779def",
+          "executable": true,
+          "normalizedSha256": "4d49ba3c67ad149caac324e49f3b9b2a1156b716f5f702a1c070bb4fb9731253"
+        },
+        {
+          "path": "codex-resources/voice/lib/libz.1.dylib",
+          "kind": "file",
+          "sha256": "7186e209414524f54781f6f353ad458c83eebe7a78e34cfe4259fcc5c148262e",
+          "executable": true,
+          "normalizedSha256": "6fd51a00c9f0783b8e7cbe4023b9490d0d0f736812b0f3263b0ce8bd18e0147f"
+        },
+        {
+          "path": "codex-resources/voice/licenses",
+          "kind": "directory"
+        },
+        {
+          "path": "codex-resources/voice/licenses/LGPL-2.1.txt",
+          "kind": "file",
+          "sha256": "ad2eec519ebd4b5df86ea84dff24ae3bfa2edea846a703b58902dd221ae375db",
+          "executable": false
+        },
+        {
+          "path": "codex-resources/voice/licenses/Opus.txt",
+          "kind": "file",
+          "sha256": "01e1167d54a096d123cf6dfbbeb19587278845c6481d2d66d545669846079551",
+          "executable": false
+        },
+        {
+          "path": "codex-resources/voice/licenses/PCRE2.md",
+          "kind": "file",
+          "sha256": "197d8a73ffee0d6b09adba2f9c677b5f5aede24edf89258a68e48248d010d811",
+          "executable": false
+        },
+        {
+          "path": "codex-resources/voice/licenses/libffi.txt",
+          "kind": "file",
+          "sha256": "17b64dc60f3b6897a60f971e288b973f655c2edcdf08b25f3c3dd5549857881c",
+          "executable": false
+        },
+        {
+          "path": "codex-resources/voice/licenses/proxy-libintl.txt",
+          "kind": "file",
+          "sha256": "d245807f90032872d1438d741ed21e2490e1175dc8aa3afa5ddb6c8e529b58e5",
+          "executable": false
+        },
+        {
+          "path": "codex-resources/voice/licenses/sljit.txt",
+          "kind": "file",
+          "sha256": "5f216505c0f6ea3273caec89e766eef93cdeb7bbb0c429f9360116d7c938feeb",
+          "executable": false
+        },
+        {
+          "path": "codex-resources/voice/licenses/zlib.txt",
+          "kind": "file",
+          "sha256": "e32ff4e00d9d94930537635291da39e7e612703334bf6fde8c7f1686fe8a45a2",
+          "executable": false
+        },
+        {
+          "path": "codex-resources/voice/manifest.json",
+          "kind": "file",
+          "sha256": "0f26cadb58c5642313523f74c256c65b1c151faa9163cea55ce40473f025656e",
+          "executable": false
+        },
+        {
+          "path": "codex-resources/voice/plugins",
+          "kind": "directory"
+        },
+        {
+          "path": "codex-resources/voice/plugins/libgstapp.dylib",
+          "kind": "file",
+          "sha256": "4c1bda40d68d5063cc7796f59901f51a12a158033cbf138b7b1ee23e7f36d228",
+          "executable": true,
+          "normalizedSha256": "1209edfe4ca45773d5dfbdd913cc2c32e0e943e3e5858ed11688308b6429b9a2"
+        },
+        {
+          "path": "codex-resources/voice/plugins/libgstaudioconvert.dylib",
+          "kind": "file",
+          "sha256": "3a162838fee5c2db9817cfef4744ba0035ee9dc4377f39be38d3472f056c8af6",
+          "executable": true,
+          "normalizedSha256": "b1344dba780e692697bab9fb6f3c10cc990f1fe4948aafb67274328439170f79"
+        },
+        {
+          "path": "codex-resources/voice/plugins/libgstaudioresample.dylib",
+          "kind": "file",
+          "sha256": "5e0af884da86696466670f264dfb925dca05165d34807c27fbaf1fa8ec1075b5",
+          "executable": true,
+          "normalizedSha256": "18c6617370b7556e53aae6113a19e61c059fe87db057cc5121d1f04940f4667e"
+        },
+        {
+          "path": "codex-resources/voice/plugins/libgstcoreelements.dylib",
+          "kind": "file",
+          "sha256": "05b4a4106f6c37bd3f41d0b657ae3abc96cc0d9942d97ce37337582575ea70ec",
+          "executable": true,
+          "normalizedSha256": "d134bb0dae615caa88362b3fdc9375e93efd73dec6c039d70e53f552f87490fd"
+        },
+        {
+          "path": "codex-resources/voice/plugins/libgstopus.dylib",
+          "kind": "file",
+          "sha256": "16bd7d13860f3cc4d9edca42a28929edafc37a389c1af257553d1c1c616b59bb",
+          "executable": true,
+          "normalizedSha256": "264fb8eaf0170930f37f69be21c7dbc405d0a4436586b4a42ecd2bc7d8639d36"
+        },
+        {
+          "path": "codex-resources/voice/plugins/libgstrtp.dylib",
+          "kind": "file",
+          "sha256": "81b59653213d15040f6cc4bc8c13de11c28851fdffd4b98a3f9dc08e5f96ef63",
+          "executable": true,
+          "normalizedSha256": "397b66651efc05089e3303d0c8edb427ce264e3dff0b3fb26b05d444b188e2b6"
+        },
+        {
+          "path": "codex-resources/voice/plugins/libgstrtpmanager.dylib",
+          "kind": "file",
+          "sha256": "fd762209990a5a3b84e93af9010ec777a67680fa4616e3664c81c1bd27975e97",
+          "executable": true,
+          "normalizedSha256": "e7e73656ec74d45f4fb7374084f0b5077c8ff48b776caec5e16b8ea31d77e7e2"
+        },
+        {
+          "path": "codex-resources/voice/runtime.json",
+          "kind": "file",
+          "sha256": "a181b2759a34aa75f055ac5792b015f9cce9ed7dc80bc3c1823f55068c2e00a3",
+          "executable": true
+        },
+        {
+          "path": "codex-resources/voice/sources.json",
+          "kind": "file",
+          "sha256": "5613f37012effc3e28cdad52a7c88b9098aaaf7aae43f3cb7199f55ffbb15908",
+          "executable": false
+        }
+      ]
+    },
+    "x86_64-apple-darwin": {
+      "archive": "codex-package-x86_64-apple-darwin.tar.gz",
+      "url": "https://github.com/openai/codex/releases/download/rust-v0.177.3/codex-package-x86_64-apple-darwin.tar.gz",
+      "sha256": "40db519595fe38ed193029cbb00d49234d612f4a661cb53e6678db6d4e93a389",
+      "architecture": "x86_64",
+      "tree": [
+        {
+          "path": "bin",
+          "kind": "directory"
+        },
+        {
+          "path": "bin/codex",
+          "kind": "file",
+          "sha256": "c55dde71aca623ba749c57dd0ef70415d7d0f64a952ba4c247b42ccde6306a97",
+          "executable": true,
+          "normalizedSha256": "c255f86761db6ab9acc23ef0cb7874004785b359177a6c6b259c45233cfd92dd"
+        },
+        {
+          "path": "bin/codex-code-mode-host",
+          "kind": "file",
+          "sha256": "6e546f8bbed0c14414b9e54ea19216cbc6ab5b8778ce8ff521e340685db4d9eb",
+          "executable": true,
+          "normalizedSha256": "ffe0c210184415e3e853c6863596278281507226aa5e473a79266a1031dad525"
+        },
+        {
+          "path": "bin/codex-exec-server",
+          "kind": "file",
+          "sha256": "587b0a4f2bacb68df8e6aa93a24278c5d1155b7581cd9b929358c0f862513521",
+          "executable": true,
+          "normalizedSha256": "369c67e80f6162464805643e12453e50263c22c3074d17d83a8623ce1f3f4eeb"
+        },
+        {
+          "path": "codex-package.json",
+          "kind": "file",
+          "sha256": "dd90bb70edebe25c8e53dcbbffe5551a0ba8da93bd2224b6a7da1476c7c6151c",
+          "executable": false
+        },
+        {
+          "path": "codex-path",
+          "kind": "directory"
+        },
+        {
+          "path": "codex-path/rg",
+          "kind": "file",
+          "sha256": "3d6c062f751a9d8b9e6d328dfd17d06529840fa28a51d78b2b1662e5dfd9671e",
+          "executable": true,
+          "normalizedSha256": "dabb6baa856f1c84690d87485618f536d13412fab097057390cce46988832cb4"
+        },
+        {
+          "path": "codex-resources",
+          "kind": "directory"
+        },
+        {
+          "path": "codex-resources/voice",
+          "kind": "directory"
+        },
+        {
+          "path": "codex-resources/voice/NOTICE.md",
+          "kind": "file",
+          "sha256": "40097a1799441051aa0b6645cdc819cceb19be73cdd265eb602aa2b15e0b1f48",
+          "executable": false
+        },
+        {
+          "path": "codex-resources/voice/bin",
+          "kind": "directory"
+        },
+        {
+          "path": "codex-resources/voice/bin/codex-voice-host",
+          "kind": "file",
+          "sha256": "657a29b250af206e858e9ce087215f2545d9c83d7ef90116cfdd4c1196a55fc5",
+          "executable": true,
+          "normalizedSha256": "14fd01b173e26274bbeb41634b697e87b5e0787a25590e37056cd42ecf97ae63"
+        },
+        {
+          "path": "codex-resources/voice/lib",
+          "kind": "directory"
+        },
+        {
+          "path": "codex-resources/voice/lib/libffi.8.dylib",
+          "kind": "file",
+          "sha256": "529e5974f4afa18ca9ae5d325819c27896dee01e1de8e8db2e04cf8ecd1fca4c",
+          "executable": true,
+          "normalizedSha256": "4e40433a57b4511d1193cb702fc0d90d447f50eafaf8203e12e11b838d6f3825"
+        },
+        {
+          "path": "codex-resources/voice/lib/libgio-2.0.0.dylib",
+          "kind": "file",
+          "sha256": "ca0f674c8d41be9a2e812b5242285365a60bf90efa682f7c1ed8448e49331ccc",
+          "executable": true,
+          "normalizedSha256": "9bdcd00cfc9032e79753290a261b9f795ce531e54ac3fd222a9f9ffc56ec9e3f"
+        },
+        {
+          "path": "codex-resources/voice/lib/libglib-2.0.0.dylib",
+          "kind": "file",
+          "sha256": "92c262ca044b7785c888b83b62955225c178899d9f912af7a48a7c5c5d7a7f5c",
+          "executable": true,
+          "normalizedSha256": "8189cfc0b62bce3d15b7199c49e3f7ce82266ce203d571667dc00006469de06a"
+        },
+        {
+          "path": "codex-resources/voice/lib/libgmodule-2.0.0.dylib",
+          "kind": "file",
+          "sha256": "a138b57a258a6db2db3b9065d2d33d7753a25d87bcbc3486d639ea164d9963bd",
+          "executable": true,
+          "normalizedSha256": "285dbfea8d038ce179655436358bf73cb4cb9935a7b36aa8dde6fc68c493059f"
+        },
+        {
+          "path": "codex-resources/voice/lib/libgobject-2.0.0.dylib",
+          "kind": "file",
+          "sha256": "f241a9f5d5134dbe566d8bd57bafa729bbb27b90eb4e0e4a3b55dd4c48d8e0e6",
+          "executable": true,
+          "normalizedSha256": "137444f818d76429dd6c15b24c936caea7a6e5b374b06d66ba0fd2919ef9d518"
+        },
+        {
+          "path": "codex-resources/voice/lib/libgstapp-1.0.0.dylib",
+          "kind": "file",
+          "sha256": "452c63d9ae0cf9af07f8c13aa755a50fd935db85ce7d7adc6f9f5c9d4cd31a4b",
+          "executable": true,
+          "normalizedSha256": "2263e3c33a19e044de74560a2ac25a48fbc67ade15ff430c9c32f78972756762"
+        },
+        {
+          "path": "codex-resources/voice/lib/libgstaudio-1.0.0.dylib",
+          "kind": "file",
+          "sha256": "ebaf1a3118dc13de8baa9527d1b22eea70410b4b0155a345a692a5f88cf0a375",
+          "executable": true,
+          "normalizedSha256": "d9b7496871d1695f3bd67c4193effbbf9a292421c4af832a1cacfdb653537244"
+        },
+        {
+          "path": "codex-resources/voice/lib/libgstbase-1.0.0.dylib",
+          "kind": "file",
+          "sha256": "a794047f883d31cd30677d9002179417b64103b014f58d707b1e4e29098c413b",
+          "executable": true,
+          "normalizedSha256": "0efdb7080cffb2a2be431e7bb4420189efd7966337f0acbf230477dc62bb86e8"
+        },
+        {
+          "path": "codex-resources/voice/lib/libgstnet-1.0.0.dylib",
+          "kind": "file",
+          "sha256": "21e2765a5f6a757f50ef8ecb72c83918f46266a5ab86b85f36552c68542c8e80",
+          "executable": true,
+          "normalizedSha256": "e9ffe58e472895ae58b3261a592b1526102bc4b2dc50e701889a98bdac90fda1"
+        },
+        {
+          "path": "codex-resources/voice/lib/libgstpbutils-1.0.0.dylib",
+          "kind": "file",
+          "sha256": "12f635ba5101b52220aa208cdcb8c96606432d44602f43bbe0b51e1f10c6c71e",
+          "executable": true,
+          "normalizedSha256": "b2849a314d974a9797806f711c8b9071d4e087d68e413da9766b555aae1fa9fb"
+        },
+        {
+          "path": "codex-resources/voice/lib/libgstreamer-1.0.0.dylib",
+          "kind": "file",
+          "sha256": "eaf4e525d0d04f748814f84a13792b79fbdb90d4d31ff967597b193d693c82ce",
+          "executable": true,
+          "normalizedSha256": "672cc352bc1ffe19083d2f511ff605eb8b08fc47d56885278272733c7d5e51e4"
+        },
+        {
+          "path": "codex-resources/voice/lib/libgstrtp-1.0.0.dylib",
+          "kind": "file",
+          "sha256": "fc3f7d66ca83a932b97188a1cbd0c4e5777444086fdd7391db25907c924a34a1",
+          "executable": true,
+          "normalizedSha256": "c3fdd0883b78eb5566c413b3ffc07e5d4e4681f0a0a6c9e1725f8be9103b5a18"
+        },
+        {
+          "path": "codex-resources/voice/lib/libgsttag-1.0.0.dylib",
+          "kind": "file",
+          "sha256": "84750114e7160b6454be47954d6d40005ddf03fdd8490e6fa78e54e743af0fba",
+          "executable": true,
+          "normalizedSha256": "60b64c2795c5dab66f0acad22414191e4e93f5e785b91abe93dc7374e7974729"
+        },
+        {
+          "path": "codex-resources/voice/lib/libgstvideo-1.0.0.dylib",
+          "kind": "file",
+          "sha256": "ccc534a68c752437d32011c4f0b1483c80b426f304b2ac2c2a3c8547269fa7a6",
+          "executable": true,
+          "normalizedSha256": "a80ecc8b3fa51c212fd567e140fc0631e94670bdde8cd5482f033e66a4e1808a"
+        },
+        {
+          "path": "codex-resources/voice/lib/libintl.8.dylib",
+          "kind": "file",
+          "sha256": "fe627ac3958d76d62690bdeaa2a3daff18d73cc872bc4f184985291d4aaaeecf",
+          "executable": true,
+          "normalizedSha256": "09f6f86165519016b932223dd76d63b66decd725dbd935f342c4afbd9e79755d"
+        },
+        {
+          "path": "codex-resources/voice/lib/libopus.0.dylib",
+          "kind": "file",
+          "sha256": "2e8e5ccca7b731c0033b081af73db7a58b44cbf3464e0ccaf71768caf0fab596",
+          "executable": true,
+          "normalizedSha256": "5fcb8423ffaa31c860dd31df6bff4e3ea0b38b65add7e685b37720e70e73c7d1"
+        },
+        {
+          "path": "codex-resources/voice/lib/libpcre2-8.0.dylib",
+          "kind": "file",
+          "sha256": "a68d4f812c0df291994f36ce2be6acf7b51253293c3250a896013ffb6f58fa58",
+          "executable": true,
+          "normalizedSha256": "fbffad8a3c7311ff13c8d2ca9bad009a84b8d8d0d05ccdfb37e9afdb4aa93dc5"
+        },
+        {
+          "path": "codex-resources/voice/lib/libz.1.dylib",
+          "kind": "file",
+          "sha256": "3083f7eafded17e784a3e68b288ad263531c6161d3a1db31a875083629f84dc4",
+          "executable": true,
+          "normalizedSha256": "a88f4565842c4931685494b7620251a575b256b64254cd2618dea7a93fb0fc68"
+        },
+        {
+          "path": "codex-resources/voice/licenses",
+          "kind": "directory"
+        },
+        {
+          "path": "codex-resources/voice/licenses/LGPL-2.1.txt",
+          "kind": "file",
+          "sha256": "ad2eec519ebd4b5df86ea84dff24ae3bfa2edea846a703b58902dd221ae375db",
+          "executable": false
+        },
+        {
+          "path": "codex-resources/voice/licenses/Opus.txt",
+          "kind": "file",
+          "sha256": "01e1167d54a096d123cf6dfbbeb19587278845c6481d2d66d545669846079551",
+          "executable": false
+        },
+        {
+          "path": "codex-resources/voice/licenses/PCRE2.md",
+          "kind": "file",
+          "sha256": "197d8a73ffee0d6b09adba2f9c677b5f5aede24edf89258a68e48248d010d811",
+          "executable": false
+        },
+        {
+          "path": "codex-resources/voice/licenses/libffi.txt",
+          "kind": "file",
+          "sha256": "17b64dc60f3b6897a60f971e288b973f655c2edcdf08b25f3c3dd5549857881c",
+          "executable": false
+        },
+        {
+          "path": "codex-resources/voice/licenses/proxy-libintl.txt",
+          "kind": "file",
+          "sha256": "d245807f90032872d1438d741ed21e2490e1175dc8aa3afa5ddb6c8e529b58e5",
+          "executable": false
+        },
+        {
+          "path": "codex-resources/voice/licenses/sljit.txt",
+          "kind": "file",
+          "sha256": "5f216505c0f6ea3273caec89e766eef93cdeb7bbb0c429f9360116d7c938feeb",
+          "executable": false
+        },
+        {
+          "path": "codex-resources/voice/licenses/zlib.txt",
+          "kind": "file",
+          "sha256": "e32ff4e00d9d94930537635291da39e7e612703334bf6fde8c7f1686fe8a45a2",
+          "executable": false
+        },
+        {
+          "path": "codex-resources/voice/manifest.json",
+          "kind": "file",
+          "sha256": "3b843a9a98b4fe263043c8b3dd06c720ac7dc8f2e73742573b3439d68f336ee2",
+          "executable": false
+        },
+        {
+          "path": "codex-resources/voice/plugins",
+          "kind": "directory"
+        },
+        {
+          "path": "codex-resources/voice/plugins/libgstapp.dylib",
+          "kind": "file",
+          "sha256": "8447a3d48e977a5c474581aebed7838ad302be487652e81d6d584ac2ea2bf340",
+          "executable": true,
+          "normalizedSha256": "3ddd7f45125b2f95bf9a3210cc5d610631bccdf68b380b48a06551bec965837d"
+        },
+        {
+          "path": "codex-resources/voice/plugins/libgstaudioconvert.dylib",
+          "kind": "file",
+          "sha256": "00ebd7cb19603cb9fe3078f280b87bf9e5974a253ef7c495adf9305eb171d9c8",
+          "executable": true,
+          "normalizedSha256": "87145e71b9711fc5d7a3c90f307a07e5a0b505c32d9fc85b423368eb9291c193"
+        },
+        {
+          "path": "codex-resources/voice/plugins/libgstaudioresample.dylib",
+          "kind": "file",
+          "sha256": "cf2a14a18bbdda47f37d34d2c077b57c1c53bcb614035e410ae36dad2dc61b9f",
+          "executable": true,
+          "normalizedSha256": "2f9f43d5ec18144e783a2970083a9e928e6e357d5961df616feaf751ff5bd19b"
+        },
+        {
+          "path": "codex-resources/voice/plugins/libgstcoreelements.dylib",
+          "kind": "file",
+          "sha256": "3e493f6ce74e08af790fa040161cb87b27d7a38c95c16bc1fe75f4c9bfd60ef6",
+          "executable": true,
+          "normalizedSha256": "abefade0d92fca798bcd39ca92a03e16a7323fa2639b03f0015b039f6c5a73c1"
+        },
+        {
+          "path": "codex-resources/voice/plugins/libgstopus.dylib",
+          "kind": "file",
+          "sha256": "1abfbe3f58b0c237fd55f7fdab26fe927ddc46d2e756421debe7a748a729a7c7",
+          "executable": true,
+          "normalizedSha256": "b878efec78c1f408f476820e9becee127d82dec9ceb57a4bf9c50692f3586494"
+        },
+        {
+          "path": "codex-resources/voice/plugins/libgstrtp.dylib",
+          "kind": "file",
+          "sha256": "9383ecb0c92bd2a1653894ccca8e94cfacc5377a87e0e5a347d85be1468cf7e8",
+          "executable": true,
+          "normalizedSha256": "aca47e35fc50a63d601ae4a2b7c6d4e174860a4d994966a47708dda3765d323c"
+        },
+        {
+          "path": "codex-resources/voice/plugins/libgstrtpmanager.dylib",
+          "kind": "file",
+          "sha256": "edcb6870ce62828ed0c5151444595d03409459343218ee335017429ca3248dde",
+          "executable": true,
+          "normalizedSha256": "40474dc8eec1291671b6e9dde4e4df2fdec899372b78e00c4bea74a4e1f8e419"
+        },
+        {
+          "path": "codex-resources/voice/runtime.json",
+          "kind": "file",
+          "sha256": "80479f433c54c555c81e2458b65b3b00fb43ca2630763ebd7b86d513f6864b5d",
+          "executable": true
+        },
+        {
+          "path": "codex-resources/voice/sources.json",
+          "kind": "file",
+          "sha256": "5613f37012effc3e28cdad52a7c88b9098aaaf7aae43f3cb7199f55ffbb15908",
+          "executable": false
+        }
+      ]
+    }
+  },
+  "requiredLayout": [
+    "codex-package.json",
+    "bin/codex",
+    "bin/codex-code-mode-host",
+    "bin/codex-exec-server",
+    "codex-resources",
+    "codex-path"
+  ],
+  "machOFiles": [
+    "bin/codex",
+    "bin/codex-code-mode-host",
+    "bin/codex-exec-server",
+    "codex-path/rg",
+    "codex-resources/voice/bin/codex-voice-host",
+    "codex-resources/voice/lib/libffi.8.dylib",
+    "codex-resources/voice/lib/libgio-2.0.0.dylib",
+    "codex-resources/voice/lib/libglib-2.0.0.dylib",
+    "codex-resources/voice/lib/libgmodule-2.0.0.dylib",
+    "codex-resources/voice/lib/libgobject-2.0.0.dylib",
+    "codex-resources/voice/lib/libgstapp-1.0.0.dylib",
+    "codex-resources/voice/lib/libgstaudio-1.0.0.dylib",
+    "codex-resources/voice/lib/libgstbase-1.0.0.dylib",
+    "codex-resources/voice/lib/libgstnet-1.0.0.dylib",
+    "codex-resources/voice/lib/libgstpbutils-1.0.0.dylib",
+    "codex-resources/voice/lib/libgstreamer-1.0.0.dylib",
+    "codex-resources/voice/lib/libgstrtp-1.0.0.dylib",
+    "codex-resources/voice/lib/libgsttag-1.0.0.dylib",
+    "codex-resources/voice/lib/libgstvideo-1.0.0.dylib",
+    "codex-resources/voice/lib/libintl.8.dylib",
+    "codex-resources/voice/lib/libopus.0.dylib",
+    "codex-resources/voice/lib/libpcre2-8.0.dylib",
+    "codex-resources/voice/lib/libz.1.dylib",
+    "codex-resources/voice/plugins/libgstapp.dylib",
+    "codex-resources/voice/plugins/libgstaudioconvert.dylib",
+    "codex-resources/voice/plugins/libgstaudioresample.dylib",
+    "codex-resources/voice/plugins/libgstcoreelements.dylib",
+    "codex-resources/voice/plugins/libgstopus.dylib",
+    "codex-resources/voice/plugins/libgstrtp.dylib",
+    "codex-resources/voice/plugins/libgstrtpmanager.dylib"
+  ],
+  "releaseSigningEntitlements": {
+    "bin/codex": {
+      "com.apple.security.cs.allow-jit": true,
+      "com.apple.security.cs.allow-unsigned-executable-memory": true
+    },
+    "bin/codex-code-mode-host": {
+      "com.apple.security.cs.allow-jit": true,
+      "com.apple.security.cs.allow-unsigned-executable-memory": true
+    },
+    "bin/codex-exec-server": {},
+    "codex-path/rg": {},
+    "codex-resources/voice/bin/codex-voice-host": {
+      "com.apple.security.device.audio-input": true
+    },
+    "codex-resources/voice/lib/libffi.8.dylib": {},
+    "codex-resources/voice/lib/libgio-2.0.0.dylib": {},
+    "codex-resources/voice/lib/libglib-2.0.0.dylib": {},
+    "codex-resources/voice/lib/libgmodule-2.0.0.dylib": {},
+    "codex-resources/voice/lib/libgobject-2.0.0.dylib": {},
+    "codex-resources/voice/lib/libgstapp-1.0.0.dylib": {},
+    "codex-resources/voice/lib/libgstaudio-1.0.0.dylib": {},
+    "codex-resources/voice/lib/libgstbase-1.0.0.dylib": {},
+    "codex-resources/voice/lib/libgstnet-1.0.0.dylib": {},
+    "codex-resources/voice/lib/libgstpbutils-1.0.0.dylib": {},
+    "codex-resources/voice/lib/libgstreamer-1.0.0.dylib": {},
+    "codex-resources/voice/lib/libgstrtp-1.0.0.dylib": {},
+    "codex-resources/voice/lib/libgsttag-1.0.0.dylib": {},
+    "codex-resources/voice/lib/libgstvideo-1.0.0.dylib": {},
+    "codex-resources/voice/lib/libintl.8.dylib": {},
+    "codex-resources/voice/lib/libopus.0.dylib": {},
+    "codex-resources/voice/lib/libpcre2-8.0.dylib": {},
+    "codex-resources/voice/lib/libz.1.dylib": {},
+    "codex-resources/voice/plugins/libgstapp.dylib": {},
+    "codex-resources/voice/plugins/libgstaudioconvert.dylib": {},
+    "codex-resources/voice/plugins/libgstaudioresample.dylib": {},
+    "codex-resources/voice/plugins/libgstcoreelements.dylib": {},
+    "codex-resources/voice/plugins/libgstopus.dylib": {},
+    "codex-resources/voice/plugins/libgstrtp.dylib": {},
+    "codex-resources/voice/plugins/libgstrtpmanager.dylib": {}
+  },
+  "signedExecutables": [
+    {
+      "path": "bin/codex",
+      "identifier": "codex",
+      "teamIdentifier": "2DC432GLL2",
+      "authority": "Developer ID Application: OpenAI OpCo, LLC (2DC432GLL2)",
+      "requiresHardenedRuntime": true,
+      "requiresTimestamp": true,
+      "entitlements": {
+        "com.apple.security.cs.allow-jit": true,
+        "com.apple.security.cs.allow-unsigned-executable-memory": true
+      }
+    },
+    {
+      "path": "bin/codex-code-mode-host",
+      "identifier": "codex-code-mode-host",
+      "teamIdentifier": "2DC432GLL2",
+      "authority": "Developer ID Application: OpenAI OpCo, LLC (2DC432GLL2)",
+      "requiresHardenedRuntime": true,
+      "requiresTimestamp": true,
+      "entitlements": {
+        "com.apple.security.cs.allow-jit": true,
+        "com.apple.security.cs.allow-unsigned-executable-memory": true
+      }
+    },
+    {
+      "path": "bin/codex-exec-server",
+      "identifier": "codex-exec-server",
+      "teamIdentifier": "2DC432GLL2",
+      "authority": "Developer ID Application: OpenAI OpCo, LLC (2DC432GLL2)",
+      "requiresHardenedRuntime": true,
+      "requiresTimestamp": true,
+      "entitlements": {}
+    }
+  ]
+}

@@ -1,0 +1,3 @@
+import RepoPromptDomainRuntime
+
+public typealias AgentMessage = RepoPromptDomainRuntime.AgentMessage

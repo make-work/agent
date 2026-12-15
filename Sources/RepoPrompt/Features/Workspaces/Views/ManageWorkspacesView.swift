@@ -1,0 +1,803 @@
+import RepoPromptDesignSystem
+import RepoPromptWorkspaceCore
+import SwiftUI
+
+struct ManageWorkspacesView: View {
+    @EnvironmentObject var workspaceManager: WorkspaceManagerViewModel
+    @StateObject private var windowRegistry = WorkspaceWindowRegistryState()
+
+    /// Whether this sheet/view is currently visible
+    @Binding var isPresented: Bool
+
+    // NEW: Optional param to control close button visibility
+    var showCloseButton: Bool = true
+
+    @State private var workspaceBeingRenamed: WorkspaceModel?
+    @State private var renameField: String = ""
+    @State private var showGlobalStorage: Bool = false
+    @State private var showConsolidatedWorkspaces = false
+    private enum LibraryScope: String, CaseIterable {
+        case saved = "Saved"
+        case temporary = "Temporary"
+        case all = "All"
+    }
+
+    @State private var libraryScope: LibraryScope = .saved
+    @State private var searchText: String = ""
+    @State private var managementSelection = WorkspaceManagementSelectionState()
+    @State private var leakCleanupPreview = WorkspaceLeakCleanupPreview.empty
+    @State private var showBulkDeleteConfirmation = false
+    @State private var isRunningBulkDelete = false
+    @State private var bulkDeleteResultMessage: String?
+    @ObservedObject private var fontScale = FontScaleManager.shared
+    private var fontPreset: FontScalePreset {
+        fontScale.preset
+    }
+
+    /// Computed property for workspace name placeholder
+    private var workspaceNamePlaceholder: String {
+        guard !workspaceManager.creationDraft.selectedRepoPaths.isEmpty else {
+            return "Workspace name"
+        }
+
+        // Get last components of each folder path
+        let lastComponents = workspaceManager.creationDraft.selectedRepoPaths.map { path in
+            URL(fileURLWithPath: path).lastPathComponent
+        }
+
+        return lastComponents.joined(separator: ", ")
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            headerSection
+            autoRestoreToggle
+
+            // Collapsible Global Storage Management Section
+            DisclosureGroup(
+                isExpanded: $showGlobalStorage,
+                content: {
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack {
+                            if let globalURL = workspaceManager.globalCustomStorageURL {
+                                Text("\(globalURL.path)")
+                                    .truncationMode(.head)
+                                    .font(fontPreset.subheadlineFont)
+                            } else {
+                                Text("Using Default Storage")
+                                    .font(fontPreset.subheadlineFont)
+                            }
+                            Spacer()
+                            Button {
+                                let panel = NSOpenPanel()
+                                panel.canChooseDirectories = true
+                                panel.canChooseFiles = false
+                                panel.allowsMultipleSelection = false
+                                if panel.runModal() == .OK, let chosenURL = panel.urls.first {
+                                    do {
+                                        try workspaceManager.updateGlobalStoragePath(chosenURL)
+                                    } catch {
+                                        print("Failed to update global storage location: \(error)")
+                                    }
+                                }
+                            } label: {
+                                Text("Set Storage Location")
+                            }
+                            .buttonStyle(CustomButtonStyle())
+
+                            if workspaceManager.globalCustomStorageURL != nil {
+                                Button {
+                                    do {
+                                        try workspaceManager.resetGlobalStorageToDefault()
+                                    } catch {
+                                        print("Failed to reset global storage: \(error)")
+                                    }
+                                } label: {
+                                    Text("Reset to Default")
+                                }
+                                .buttonStyle(CustomButtonStyle())
+                            }
+                        }
+                    }
+                    .padding(.top, 8)
+                },
+                label: {
+                    Text("Global Storage Location")
+                        .font(fontPreset.headlineFont)
+                }
+            )
+            .padding(.horizontal, 16)
+            .padding(.vertical, 12)
+
+            Divider()
+
+            ScrollView {
+                VStack(alignment: .leading, spacing: 16) {
+                    createNewWorkspaceSection
+                    Divider()
+                    existingWorkspacesSection
+                }
+                .padding(16)
+            }
+        }
+        .sheet(item: $workspaceBeingRenamed) { ws in
+            renameSheet(workspace: ws)
+        }
+        .sheet(isPresented: $showBulkDeleteConfirmation) {
+            bulkDeleteConfirmationSheet
+        }
+        .task {
+            await refreshLeakCleanupPreview()
+        }
+        .alert(
+            "Bulk Delete Workspaces",
+            isPresented: Binding(
+                get: { bulkDeleteResultMessage != nil },
+                set: { isPresented in
+                    if !isPresented {
+                        bulkDeleteResultMessage = nil
+                    }
+                }
+            )
+        ) {
+            Button("OK") { bulkDeleteResultMessage = nil }
+        } message: {
+            Text(bulkDeleteResultMessage ?? "")
+        }
+    }
+
+    // MARK: - Header
+
+    private var headerSection: some View {
+        HStack {
+            VStack(alignment: .leading, spacing: 4) {
+                Text("Manage Workspaces")
+                    .font(fontPreset.swiftUIFont(sizeAtNormal: 22, weight: .semibold))
+                Text("Edit existing or create new workspaces")
+                    .foregroundColor(.secondary)
+                    .font(fontPreset.subheadlineFont)
+            }
+            Spacer()
+
+            // Only show the x close button if showCloseButton is true
+            if showCloseButton {
+                Button(action: { isPresented = false }) {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.system(size: 16))
+                }
+                .buttonStyle(PlainButtonStyle())
+                .padding(.trailing, 8)
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 12)
+    }
+
+    private var autoRestoreToggle: some View {
+        HStack(spacing: 8) {
+            Text("On launch:")
+                .foregroundColor(.secondary)
+            Picker("On launch", selection: $windowRegistry.startupRestorePolicy) {
+                ForEach(WindowStartupRestorePolicy.allCases, id: \.self) { policy in
+                    Text(policy.displayTitle).tag(policy)
+                }
+            }
+            .labelsHidden()
+            .pickerStyle(.menu)
+            .fixedSize()
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 6)
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func abbreviatedPath(_ path: String) -> String {
+        let home = NSHomeDirectory()
+        if path.hasPrefix(home) {
+            return "~" + path.dropFirst(home.count)
+        }
+        return path
+    }
+
+    // MARK: - Existing Workspaces
+
+    private var existingWorkspacesSection: some View {
+        let managementItems = workspaceManagementItems(
+            userWorkspaces: workspaceManager.workspaces.filter { !$0.isSystemWorkspace }
+        )
+        let userWorkspaces = managementItems.map(\.workspace)
+        let ordinaryWorkspaces = userWorkspaces.filter {
+            $0.consolidatedIntoWorkspaceID == nil
+                && !workspaceManager.pendingConsolidatedRestoreIDs.contains($0.id)
+        }
+        let consolidatedWorkspaces = userWorkspaces.filter {
+            $0.consolidatedIntoWorkspaceID != nil
+                || workspaceManager.pendingConsolidatedRestoreIDs.contains($0.id)
+        }
+        let ordinaryFilteredWorkspaces = filterWorkspaces(ordinaryWorkspaces).filter(matchesLibraryScope)
+        let filteredConsolidatedWorkspaces = libraryScope == .all ? filterWorkspaces(consolidatedWorkspaces) : []
+        let filteredWorkspaceCount = ordinaryFilteredWorkspaces.count + filteredConsolidatedWorkspaces.count
+        let filteredManagementItems = filterManagementItems(managementItems)
+
+        return VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Picker("Workspace collection", selection: $libraryScope) {
+                    ForEach(LibraryScope.allCases, id: \.self) { scope in
+                        Text(scope.rawValue).tag(scope)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .frame(width: 240)
+                Spacer()
+                HStack {
+                    Image(systemName: "magnifyingglass")
+                        .foregroundColor(.secondary)
+                    TextField("Search workspaces...", text: $searchText)
+                        .textFieldStyle(PlainTextFieldStyle())
+                    if !searchText.isEmpty {
+                        Button(action: { searchText = "" }) {
+                            Image(systemName: "xmark.circle.fill")
+                                .foregroundColor(.secondary)
+                        }
+                        .buttonStyle(PlainButtonStyle())
+                        .accessibilityLabel("Clear workspace search")
+                    }
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4)
+                .background(Color(NSColor.controlBackgroundColor))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 6)
+                        .stroke(Color.secondary.opacity(0.3), lineWidth: 1)
+                )
+                .cornerRadius(6)
+                .frame(width: fontPreset.scaledClamped(200, max: 280))
+
+                if !managementSelection.isSelecting, !managementItems.isEmpty {
+                    Button("Select") {
+                        managementSelection.begin()
+                    }
+                    .buttonStyle(.borderless)
+                    .accessibilityHint("Enter workspace selection mode for bulk deletion")
+                }
+            }
+
+            if managementSelection.isSelecting {
+                selectionActionBar(allItems: managementItems, filteredItems: filteredManagementItems)
+            } else if !searchText.isEmpty, filteredWorkspaceCount > 0 {
+                Text("Showing \(filteredWorkspaceCount) of \(userWorkspaces.count) workspaces")
+                    .font(fontPreset.captionFont)
+                    .foregroundColor(.secondary)
+            }
+
+            if managementSelection.isSelecting {
+                if filteredManagementItems.isEmpty {
+                    Text("No workspaces match '\(searchText)'")
+                        .foregroundColor(.secondary)
+                        .padding(.top, 2)
+                } else {
+                    LazyVStack(spacing: 8) {
+                        ForEach(filteredManagementItems) { item in
+                            selectionWorkspaceRow(item)
+                        }
+                    }
+                }
+            } else if userWorkspaces.isEmpty {
+                Text("No workspaces found. Create one below.")
+                    .foregroundColor(.secondary)
+                    .padding(.top, 2)
+            } else if ordinaryFilteredWorkspaces.isEmpty, filteredConsolidatedWorkspaces.isEmpty {
+                Text("No workspaces match '\(searchText)'")
+                    .foregroundColor(.secondary)
+                    .padding(.top, 2)
+            } else {
+                LazyVStack(spacing: 12) {
+                    ForEach(ordinaryFilteredWorkspaces) { ws in
+                        OptimizedWorkspaceRow(
+                            workspace: ws,
+                            onSwitch: {
+                                Task {
+                                    let result = await workspaceManager.openWorkspaceFromLibrary(ws)
+                                    if result.didSwitch {
+                                        isPresented = false
+                                    }
+                                }
+                            },
+                            onRename: {
+                                workspaceBeingRenamed = ws
+                                renameField = ws.name
+                            },
+                            onToggleHidden: {
+                                toggleHiddenState(for: ws)
+                            },
+                            onDelete: {
+                                deleteWorkspaceWithFeedback(ws)
+                            },
+                            onSetColor: { color in
+                                workspaceManager.setWorkspaceColor(ws, color: color)
+                            },
+                            onRelocate: relocationAction(for: ws.id)
+                        )
+                    }
+                }
+            }
+
+            if !managementSelection.isSelecting, !filteredConsolidatedWorkspaces.isEmpty {
+                consolidatedWorkspacesSection(filteredConsolidatedWorkspaces)
+            }
+        }
+    }
+
+    private func relocationAction(for workspaceID: UUID) -> (@MainActor (String, URL) async throws -> Void)? {
+        guard workspaceManager.workspace(withID: workspaceID) != nil else { return nil }
+        return { path, url in
+            try await workspaceManager.relocateFolder(path, to: url, workspaceID: workspaceID)
+        }
+    }
+
+    private func consolidatedWorkspacesSection(_ workspaces: [WorkspaceModel]) -> some View {
+        DisclosureGroup(isExpanded: $showConsolidatedWorkspaces) {
+            VStack(alignment: .leading, spacing: 10) {
+                Text("Hidden recovery copies retained by workspace consolidation. Use the eye control to restore one.")
+                    .font(fontPreset.captionFont)
+                    .foregroundColor(.secondary)
+
+                ForEach(workspaces) { workspace in
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("Consolidated into \(canonicalWorkspaceName(for: workspace))")
+                            .font(fontPreset.captionFont)
+                            .foregroundColor(.secondary)
+                        OptimizedWorkspaceRow(
+                            workspace: workspace,
+                            onSwitch: nil,
+                            onRename: {
+                                workspaceBeingRenamed = workspace
+                                renameField = workspace.name
+                            },
+                            onToggleHidden: {
+                                toggleHiddenState(for: workspace)
+                            },
+                            onDelete: {
+                                deleteWorkspaceWithFeedback(workspace)
+                            },
+                            // Recovery copies are not opened as workspaces, so they are not coloured.
+                            onSetColor: nil
+                        )
+                    }
+                }
+            }
+            .padding(.top, 8)
+        } label: {
+            Text("Consolidated workspaces (\(workspaces.count))")
+                .font(fontPreset.subheadlineFont)
+        }
+    }
+
+    private func canonicalWorkspaceName(for workspace: WorkspaceModel) -> String {
+        guard let canonicalID = workspace.consolidatedIntoWorkspaceID,
+              let canonical = workspaceManager.workspaces.first(where: { $0.id == canonicalID })
+        else {
+            return "another workspace"
+        }
+        return canonical.name
+    }
+
+    private func workspaceManagementItems(
+        userWorkspaces: [WorkspaceModel]
+    ) -> [WorkspaceManagementItem] {
+        var items = userWorkspaces.map { workspace in
+            WorkspaceManagementItem(
+                workspace: workspace
+            )
+        }
+        let existingIDs = Set(items.map(\.id))
+        items.append(contentsOf: leakCleanupPreview.records.compactMap { record in
+            guard !existingIDs.contains(record.id), !record.workspace.isSystemWorkspace else { return nil }
+            return WorkspaceManagementItem(
+                workspace: record.workspace
+            )
+        })
+        return items.sorted {
+            let comparison = $0.workspace.name.localizedCaseInsensitiveCompare($1.workspace.name)
+            return comparison == .orderedSame
+                ? $0.id.uuidString < $1.id.uuidString
+                : comparison == .orderedAscending
+        }
+    }
+
+    private func matchesLibraryScope(_ workspace: WorkspaceModel) -> Bool {
+        switch libraryScope {
+        case .saved: !workspace.isTemporaryWorkspace
+        case .temporary: workspace.isTemporaryWorkspace
+        case .all: true
+        }
+    }
+
+    private func filterManagementItems(_ items: [WorkspaceManagementItem]) -> [WorkspaceManagementItem] {
+        let matchingIDs = Set(filterWorkspaces(items.map(\.workspace)).filter(matchesLibraryScope).map(\.id))
+        return items.filter { matchingIDs.contains($0.id) }
+    }
+
+    private var activeWorkspaceIDs: Set<UUID> {
+        windowRegistry.activeWorkspaceIDs
+    }
+
+    private func selectionActionBar(allItems: [WorkspaceManagementItem], filteredItems: [WorkspaceManagementItem]) -> some View {
+        let matchingIDs = Set(filteredItems.map(\.id))
+        let allIDs = allItems.map(\.id)
+        let selectedMatchingCount = managementSelection.selectedCount(in: matchingIDs)
+        return HStack(spacing: 10) {
+            Button("Select All") {
+                managementSelection.selectAllResults(allIDs)
+            }
+            .disabled(allIDs.isEmpty)
+            .hoverTooltip("Select every workspace, including those outside the current search or collection.")
+            Text("\(managementSelection.selectedWorkspaceIDs.count) selected (\(selectedMatchingCount) of \(filteredItems.count) matching)")
+                .font(fontPreset.captionFont)
+                .foregroundColor(.secondary)
+            Spacer()
+            Button("Clear") { managementSelection.clear() }
+                .disabled(managementSelection.selectedWorkspaceIDs.isEmpty)
+            Button("Cancel") { managementSelection.cancel() }
+                .keyboardShortcut(.cancelAction)
+            Button("Delete…") { showBulkDeleteConfirmation = true }
+                .disabled(
+                    managementSelection.selectedWorkspaceIDs.isEmpty
+                        || isRunningBulkDelete
+                )
+                .foregroundColor(.red)
+        }
+        .padding(8)
+        .background(Color(NSColor.controlBackgroundColor))
+        .cornerRadius(7)
+    }
+
+    private func selectionWorkspaceRow(_ item: WorkspaceManagementItem) -> some View {
+        let selected = managementSelection.selectedWorkspaceIDs.contains(item.id)
+        let consolidatedDescription = item.workspace.consolidatedIntoWorkspaceID == nil
+            ? ""
+            : ", consolidated recovery copy"
+        return Button {
+            managementSelection.toggle(item.id)
+        } label: {
+            HStack(alignment: .top, spacing: 10) {
+                Image(systemName: selected ? "checkmark.square.fill" : "square")
+                    .foregroundColor(selected ? .accentColor : .secondary)
+                    .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 6) {
+                        Text(item.workspace.name)
+                            .font(fontPreset.subheadlineFont)
+                        if item.workspace.consolidatedIntoWorkspaceID != nil {
+                            Text("CONSOLIDATED")
+                                .font(fontPreset.swiftUIFont(sizeAtNormal: 9, weight: .semibold))
+                                .foregroundColor(.secondary)
+                        }
+                    }
+                    if let path = item.workspace.repoPaths.first {
+                        Text(abbreviatedPath(path))
+                            .font(fontPreset.captionFont)
+                            .foregroundColor(.secondary)
+                            .lineLimit(1)
+                    }
+                    if item.workspace.isTemporaryWorkspace {
+                        Text("Temporary workspace")
+                            .font(fontPreset.captionFont)
+                            .foregroundColor(.secondary)
+                    }
+                }
+                Spacer()
+            }
+            .contentShape(Rectangle())
+            .padding(9)
+            .background(Color(NSColor.controlBackgroundColor))
+            .cornerRadius(7)
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("\(item.workspace.name)\(consolidatedDescription), \(selected ? "selected" : "not selected")")
+        .accessibilityHint("Toggle workspace selection")
+    }
+
+    private func deleteWorkspaceWithFeedback(_ workspace: WorkspaceModel) {
+        Task {
+            let result = await workspaceManager.deleteWorkspacesAsync(workspaceIDs: [workspace.id], closeOpenWorkspaces: true)
+            await refreshLeakCleanupPreview()
+            if !result.isCompleteSuccess || !result.artifactCleanupWarningsByWorkspaceID.isEmpty {
+                bulkDeleteResultMessage = makeBulkDeleteResultMessage(result, namesByWorkspaceID: [workspace.id: workspace.name])
+            }
+        }
+    }
+
+    private var bulkDeleteConfirmationSheet: some View {
+        let allItems = workspaceManagementItems(
+            userWorkspaces: workspaceManager.workspaces.filter { !$0.isSystemWorkspace }
+        )
+        let selectedItems = allItems.filter {
+            managementSelection.selectedWorkspaceIDs.contains($0.id)
+        }
+        return VStack(alignment: .leading, spacing: 14) {
+            Text("Delete \(selectedItems.count) \(selectedItems.count == 1 ? "Workspace" : "Workspaces")?")
+                .font(fontPreset.swiftUIFont(sizeAtNormal: 21, weight: .semibold))
+            Text("This deletes the selected workspaces and their saved tabs and session history, including pinned tabs. Your project folders are kept. Running work in these workspaces will be stopped, and affected windows will return to the welcome screen. Any saved workspace files that could not be removed will be reported. This cannot be undone.")
+                .font(fontPreset.subheadlineFont)
+                .foregroundColor(.secondary)
+            ScrollView {
+                VStack(alignment: .leading, spacing: 5) {
+                    ForEach(selectedItems) { item in
+                        Text("• \(item.workspace.name)")
+                            .font(fontPreset.subheadlineFont)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .frame(maxHeight: 280)
+            if isRunningBulkDelete {
+                ProgressView("Deleting workspaces…")
+                    .controlSize(.small)
+            }
+            HStack {
+                Spacer()
+                Button("Cancel") { showBulkDeleteConfirmation = false }
+                    .keyboardShortcut(.cancelAction)
+                    .disabled(isRunningBulkDelete)
+                Button("Delete \(selectedItems.count)") {
+                    runBulkDelete(approvedItems: selectedItems)
+                }
+                .keyboardShortcut(.defaultAction)
+                .disabled(
+                    selectedItems.isEmpty
+                        || isRunningBulkDelete
+                )
+            }
+        }
+        .padding(20)
+        .frame(width: fontPreset.scaledClamped(520, max: 680))
+        .interactiveDismissDisabled(isRunningBulkDelete)
+    }
+
+    private func runBulkDelete(approvedItems: [WorkspaceManagementItem]) {
+        guard !approvedItems.isEmpty, !isRunningBulkDelete else { return }
+        isRunningBulkDelete = true
+        let namesByWorkspaceID = Dictionary(uniqueKeysWithValues: approvedItems.map {
+            ($0.id, $0.workspace.name)
+        })
+        Task {
+            let result = await workspaceManager.deleteWorkspacesAsync(
+                workspaceIDs: Set(approvedItems.map(\.id)),
+                closeOpenWorkspaces: true
+            )
+            await refreshLeakCleanupPreview()
+            isRunningBulkDelete = false
+            showBulkDeleteConfirmation = false
+            if result.requestFailureReason == nil, result.retryableWorkspaceIDs.isEmpty {
+                managementSelection.cancel()
+            } else if result.requestFailureReason == nil {
+                managementSelection.retainWorkspaceIDs(result.retryableWorkspaceIDs)
+            }
+            bulkDeleteResultMessage = makeBulkDeleteResultMessage(
+                result,
+                namesByWorkspaceID: namesByWorkspaceID
+            )
+        }
+    }
+
+    private func makeBulkDeleteResultMessage(
+        _ result: WorkspaceBulkDeleteResult,
+        namesByWorkspaceID: [UUID: String]
+    ) -> String {
+        if let requestFailureReason = result.requestFailureReason {
+            return requestFailureReason
+        }
+        var sections = [
+            "Deleted \(result.deletedWorkspaceIDs.count) \(result.deletedWorkspaceIDs.count == 1 ? "workspace" : "workspaces"). \(result.alreadyAbsentWorkspaceIDs.count) were already absent."
+        ]
+        sections.append(contentsOf: formattedReasonGroups(
+            title: "Protected or skipped",
+            reasonsByWorkspaceID: result.skippedReasonsByWorkspaceID,
+            namesByWorkspaceID: namesByWorkspaceID
+        ))
+        sections.append(contentsOf: formattedReasonGroups(
+            title: "Failed; still selected for retry",
+            reasonsByWorkspaceID: result.failedReasonsByWorkspaceID,
+            namesByWorkspaceID: namesByWorkspaceID
+        ))
+        sections.append(contentsOf: formattedReasonGroups(
+            title: "Catalog removal succeeded, but saved artifact cleanup was incomplete",
+            reasonsByWorkspaceID: result.artifactCleanupWarningsByWorkspaceID,
+            namesByWorkspaceID: namesByWorkspaceID
+        ))
+        if !result.retryableWorkspaceIDs.isEmpty {
+            sections.append("\(result.retryableWorkspaceIDs.count) unresolved \(result.retryableWorkspaceIDs.count == 1 ? "workspace remains" : "workspaces remain") selected for targeted retry.")
+        }
+        return sections.joined(separator: "\n\n")
+    }
+
+    private func formattedReasonGroups(
+        title: String,
+        reasonsByWorkspaceID: [UUID: String],
+        namesByWorkspaceID: [UUID: String]
+    ) -> [String] {
+        let grouped = Dictionary(grouping: reasonsByWorkspaceID.keys) {
+            reasonsByWorkspaceID[$0] ?? "Unknown reason."
+        }
+        return grouped.keys.sorted().map { reason in
+            let ids = grouped[reason, default: []]
+            let names = ids.map { namesByWorkspaceID[$0] ?? $0.uuidString }
+                .sorted()
+            let shownNames = names.prefix(8).joined(separator: ", ")
+            let remainder = names.count > 8 ? " and \(names.count - 8) more" : ""
+            return "\(title) (\(names.count)): \(shownNames)\(remainder) — \(reason)"
+        }
+    }
+
+    private func refreshLeakCleanupPreview() async {
+        leakCleanupPreview = await workspaceManager.previewLeakedTestWorkspaces(
+            protectedWorkspaceIDs: activeWorkspaceIDs
+        )
+        let availableIDs = Set(workspaceManagementItems(
+            userWorkspaces: workspaceManager.workspaces.filter { !$0.isSystemWorkspace }
+        ).map(\.id))
+        managementSelection.removeUnavailableWorkspaceIDs(availableIDs)
+    }
+
+    private func toggleHiddenState(for ws: WorkspaceModel) {
+        let isRecoveryCopy = ws.consolidatedIntoWorkspaceID != nil
+            || workspaceManager.pendingConsolidatedRestoreIDs.contains(ws.id)
+        workspaceManager.setWorkspaceHidden(
+            ws,
+            hidden: isRecoveryCopy ? false : !ws.isHiddenInMenus
+        )
+    }
+
+    // MARK: - Create New Workspace
+
+    private var createNewWorkspaceSection: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Create a New Workspace")
+                .font(fontPreset.headlineFont)
+
+            HStack(spacing: 8) {
+                TextField(
+                    "Workspace name",
+                    text: $workspaceManager.creationDraft.name,
+                    prompt: Text(workspaceNamePlaceholder)
+                )
+                .textFieldStyle(RoundedBorderTextFieldStyle())
+                .frame(minWidth: fontPreset.scaledMetric(150))
+
+                Button(action: pickFoldersForNewWorkspace) {
+                    HStack {
+                        Image(systemName: "folder.badge.plus")
+                        Text("Add Folders")
+                    }
+                }
+                .buttonStyle(CustomButtonStyle(
+                    verticalPadding: 4,
+                    horizontalPadding: 8,
+                    height: fontPreset.scaledMetric(28)
+                ))
+            }
+
+            if !workspaceManager.creationDraft.selectedRepoPaths.isEmpty {
+                Text("Folders: \(workspaceManager.creationDraft.selectedRepoPaths.joined(separator: ", "))")
+                    .font(fontPreset.captionFont)
+                    .foregroundColor(.secondary)
+                    .lineLimit(2)
+                    .truncationMode(.tail)
+            }
+
+            Button(action: createWorkspaceFromDraft) {
+                HStack {
+                    Image(systemName: "plus.circle")
+                    Text("Create Workspace")
+                }
+            }
+            .buttonStyle(CustomButtonStyle(
+                verticalPadding: 6,
+                horizontalPadding: 12,
+                height: fontPreset.scaledMetric(32)
+            ))
+            .disabled(workspaceManager.creationDraft.name.trimmingCharacters(in: .whitespaces).isEmpty && workspaceManager.creationDraft.selectedRepoPaths.isEmpty)
+        }
+    }
+
+    private func pickFoldersForNewWorkspace() {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = true
+
+        if panel.runModal() == .OK {
+            for url in panel.urls {
+                let stdURL = url.standardizedFileURL
+                workspaceManager.creationDraft.selectedRepoPaths.append(stdURL.path)
+            }
+        }
+    }
+
+    private func createWorkspaceFromDraft() {
+        // Use the placeholder as the name if user didn't enter one
+        let trimmedName = workspaceManager.creationDraft.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmedName.isEmpty, !workspaceManager.creationDraft.selectedRepoPaths.isEmpty {
+            workspaceManager.creationDraft.name = workspaceNamePlaceholder
+        }
+
+        if let created = workspaceManager.createWorkspaceFromDraft() {
+            Task {
+                let result = await workspaceManager.requestWorkspaceSwitch(to: created)
+                if result.didSwitch {
+                    isPresented = false
+                }
+            }
+        }
+    }
+
+    // MARK: - Rename Sheet
+
+    private func renameSheet(workspace: WorkspaceModel) -> some View {
+        VStack(spacing: 16) {
+            Text("Rename Workspace")
+                .font(fontPreset.headlineFont)
+            TextField("New name", text: $renameField)
+                .textFieldStyle(RoundedBorderTextFieldStyle())
+                .frame(minWidth: fontPreset.scaledMetric(200))
+
+            HStack {
+                Spacer()
+                Button("Cancel") {
+                    workspaceBeingRenamed = nil
+                }
+                Button("Save") {
+                    let finalName = renameField.trimmingCharacters(in: .whitespaces)
+                    guard !finalName.isEmpty else { return }
+                    workspaceManager.renameWorkspace(workspace, newName: finalName)
+                    workspaceBeingRenamed = nil
+                }
+            }
+        }
+        .padding()
+        .frame(width: fontPreset.scaledClamped(360, max: 460))
+    }
+
+    // MARK: - Workspace Filtering
+
+    private func filterWorkspaces(_ workspaces: [WorkspaceModel]) -> [WorkspaceModel] {
+        guard !searchText.trimmingCharacters(in: .whitespaces).isEmpty else {
+            return workspaces
+        }
+
+        let searchLower = searchText.lowercased()
+
+        return workspaces.filter { workspace in
+            // Check workspace name
+            if workspace.name.lowercased().contains(searchLower) {
+                return true
+            }
+
+            // Check paths in the workspace
+            for path in workspace.repoPaths {
+                // Check last component (folder name)
+                let lastComponent = URL(fileURLWithPath: path).lastPathComponent.lowercased()
+                if lastComponent.contains(searchLower) {
+                    return true
+                }
+
+                // Also check if search term appears anywhere in the full path
+                if path.lowercased().contains(searchLower) {
+                    return true
+                }
+            }
+
+            return false
+        }
+    }
+}
+
+private struct WorkspaceManagementItem: Identifiable {
+    let workspace: WorkspaceModel
+
+    var id: UUID {
+        workspace.id
+    }
+}

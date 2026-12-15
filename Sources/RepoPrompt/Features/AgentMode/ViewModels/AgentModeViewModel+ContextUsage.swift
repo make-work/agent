@@ -1,0 +1,20 @@
+import Foundation
+import RepoPromptAIContracts
+import RepoPromptDomainRuntime
+
+/// Presentation callers forward accounting to the runtime and schedule saves only when a durable
+/// turn report was appended. The runtime can perform all accounting without constructing this VM.
+@MainActor
+extension AgentModeViewModel {
+    func ingestNonCodexTurnFinalization(promptTokens: Int?, completionTokens: Int?, contextUsedTokens: Int?, modelContextWindow: Int?, session: TabSession) {
+        if usageRuntime.ingestNonCodexTurnFinalization(promptTokens: promptTokens, completionTokens: completionTokens, contextUsedTokens: contextUsedTokens, modelContextWindow: modelContextWindow, session: session) {
+            persistenceRuntime.scheduleSave(for: session)
+        }
+    }
+
+    func startNonCodexTurnAccountingIfNeeded(for session: TabSession, initialMessage: String) {
+        if usageRuntime.startNonCodexTurnAccountingIfNeeded(for: session, initialMessage: initialMessage) {
+            persistenceRuntime.scheduleSave(for: session)
+        }
+    }
+}

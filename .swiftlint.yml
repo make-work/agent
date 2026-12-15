@@ -1,0 +1,129 @@
+# RepoPrompt CE SwiftLint policy.
+# Full-repo lint uses this config for file discovery. Keep these include/exclude
+# lists aligned with Scripts/swift_style.sh's SwiftFormat first-party scope.
+
+included:
+  - Package.swift
+  - Sources/RepoPrompt
+  - Sources/RepoPromptDesignSystem
+  - Tests/RepoPromptDesignSystemTests
+  - Sources/RepoPromptSettingsUI
+  - Tests/RepoPromptSettingsUITests
+  - Sources/RepoPromptExecutable
+  - Sources/RepoPromptMCP
+  - Sources/RepoPromptMCPCore
+  - Sources/RepoPromptMCPServer
+  - Tests/RepoPromptMCPServerTests
+  - Sources/RepoPromptMCPToolOutput
+  - Tests/RepoPromptMCPToolOutputTests
+  - Sources/RepoPromptShared
+  - Sources/RepoPromptCodeMapCore/Public
+  - Sources/RepoPromptRegexCore/Public
+  - Sources/RepoPromptFileSystem
+  - Sources/RepoPromptVCS
+  - Sources/RepoPromptPersistence
+  - Sources/RepoPromptSettingsCore
+  - Sources/RepoPromptProviderQuota
+  - Sources/RepoPromptAIContracts
+  - Sources/RepoPromptACPProviders
+  - Sources/RepoPromptAgentProviderContracts
+  - Sources/RepoPromptClaudeProvider
+  - Sources/RepoPromptHTTPProviders
+  - Sources/RepoPromptCodexProvider
+  - Tests/RepoPromptFileSystemTests
+  - Tests/RepoPromptVCSTests
+  - Tests/RepoPromptPersistenceTests
+  - Tests/RepoPromptSettingsCoreTests
+  - Tests/RepoPromptProviderQuotaTests
+  - Tests/RepoPromptSentryTests
+  - Tests/RepoPromptAIContractsTests
+  - Tests/RepoPromptACPProvidersTests
+  - Tests/RepoPromptAgentProviderContractsTests
+  - Tests/RepoPromptClaudeProviderTests
+  - Tests/RepoPromptHTTPProvidersTests
+  - Tests/RepoPromptCodexProviderTests
+  - Tests/RepoPromptTests
+  - Tests/RepoPromptCodeMapPublicAPITests
+  - Tests/RepoPromptRegexPublicAPITests
+  - Tests/RepoPromptMCPCoreTests
+  - Tests/RepoPromptTestSupport
+  - Packages/RepoPromptAgentProviders/Package.swift
+  - Packages/RepoPromptAgentProviders/Sources
+  - Packages/RepoPromptAgentProviders/Tests
+
+excluded:
+  - .build
+  - .swiftpm
+  - build
+  - Carthage
+  - DerivedData
+  - Generated
+  - Pods
+  - Vendor
+  - Packages/RepoPromptAgentProviders/.build
+  - Sources/CSwiftPCRE2
+  - Sources/RepoPromptC
+  - Sources/RepoPrompt/ThirdParty/SwiftPCRE2
+  - Sources/RepoPromptShared/Workflows/WorkflowPromptSharedFragments.swift
+  - Sources/RepoPromptShared/Workflows/WorkflowPrompt+Build.swift
+  - Sources/RepoPromptShared/Workflows/WorkflowPrompt+DeepPlan.swift
+  - Sources/RepoPromptShared/Workflows/WorkflowPrompt+Investigate.swift
+  - Sources/RepoPromptShared/Workflows/WorkflowPrompt+Optimize.swift
+  - Sources/RepoPromptShared/Workflows/WorkflowPrompt+OracleExport.swift
+  - Sources/RepoPromptShared/Workflows/WorkflowPrompt+Orchestrate.swift
+  - Sources/RepoPromptShared/Workflows/WorkflowPrompt+Refactor.swift
+  - Sources/RepoPromptShared/Workflows/WorkflowPrompt+Reminder.swift
+  - Sources/RepoPromptShared/Workflows/WorkflowPrompt+Review.swift
+
+# Keep the initial integration intentionally humane. Broader cleanup-oriented
+# rules are deferred until the one-time baseline and future focused cleanup work.
+only_rules:
+  # Whitespace and punctuation.
+  - colon
+  - comma
+  # Deferred because SwiftFormat's configured before-first wrapping puts braces
+  # for multiline clauses on the next line, which conflicts with SwiftLint's
+  # opening_brace / statement_position expectations in the current baseline.
+  - function_name_whitespace
+  - return_arrow_whitespace
+  - trailing_newline
+  - trailing_semicolon
+  - vertical_whitespace
+
+  # Low-noise Swift idioms.
+  - empty_parameters
+  - empty_parentheses_with_trailing_closure
+  - redundant_string_enum_value
+  - redundant_void_return
+  - unneeded_break_in_switch
+  - unused_enumerated
+  - void_return
+
+  # Imports and diagnostics hygiene.
+  - unused_import
+
+  # UI quality gates.
+  - custom_rules
+
+# Deferred for later cleanup plans: line/file/type/function length, complexity,
+# force unwrap/try/cast, implicitly unwrapped optionals, unowned captures,
+# strict naming rules, broad optional-binding/empty-count idiom cleanup,
+# discardable-let cleanup, sorted imports, empty enum argument cleanup,
+# fatalError message cleanup, prompt-string leading/trailing whitespace, and
+# SwiftLint brace/statement-position rules that currently conflict with
+# SwiftFormat wrapping.
+
+custom_rules:
+  no_swiftui_help_modifier:
+    name: "SwiftUI .help Modifier"
+    included:
+      - 'Sources/RepoPrompt/.*\.swift$'
+      - 'Sources/RepoPromptDesignSystem/.*\.swift$'
+      - 'Sources/RepoPromptSettingsUI/.*\.swift$'
+    regex: '\.help\s*\('
+    match_kinds:
+      - identifier
+    message: "Use .hoverTooltip(...) instead of .help(...)."
+    severity: error
+
+reporter: "xcode"

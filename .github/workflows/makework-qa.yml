@@ -1,0 +1,136 @@
+name: Make Work QA
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    if: github.event_name == 'workflow_dispatch' && github.repository == 'make-work/agent' && github.ref == 'refs/heads/main' && github.ref_protected
+    runs-on: macos-26
+    timeout-minutes: 270
+    outputs:
+      artifact: ${{ steps.upload.outputs.artifact-id }}
+      digest: ${{ steps.stage.outputs.digest }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Build universal candidate without credentials
+        env:
+          REPOPROMPT_DEV_DAEMON_STATE_DIR: ${{ runner.temp }}/candidate-conductor
+        run: |
+          set -euo pipefail
+          python3 Scripts/test_makework_artifact.py
+          ./conductor release preflight --full-log
+          ./conductor release artifact --full-log
+      - id: stage
+        run: |
+          set -euo pipefail
+          python3 -I Scripts/makework_artifact.py stage "$RUNNER_TEMP/stage.zip" "$GITHUB_SHA"
+          digest=$(shasum -a 256 "$RUNNER_TEMP/stage.zip" | cut -d ' ' -f1)
+          python3 -I Scripts/makework_artifact.py check "$RUNNER_TEMP/stage.zip" "$GITHUB_SHA" "$digest"
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+      - id: upload
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: unsigned-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/stage.zip
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+
+  sign:
+    needs: build
+    if: success() && needs.build.outputs.artifact != '' && needs.build.outputs.digest != '' && github.repository == 'make-work/agent' && github.ref == 'refs/heads/main' && github.ref_protected
+    environment: makework-signing
+    runs-on: macos-26
+    timeout-minutes: 75
+    env:
+      STAGE_SHA256: ${{ needs.build.outputs.digest }}
+    outputs:
+      artifact: ${{ steps.upload.outputs.artifact-id }}
+      receipt: ${{ steps.receipt.outputs.hash }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
+        with:
+          artifact-ids: ${{ needs.build.outputs.artifact }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/incoming
+      - name: Verify stage before loading credentials
+        run: python3 -I Scripts/makework_artifact.py check "$RUNNER_TEMP/incoming/stage.zip" "$GITHUB_SHA" "$STAGE_SHA256"
+      - name: Sign with a disposable keychain
+        env:
+          DEVELOPER_ID_APPLICATION_P12_BASE64: ${{ secrets.DEVELOPER_ID_APPLICATION_P12_BASE64 }}
+          DEVELOPER_ID_APPLICATION_P12_PASSWORD: ${{ secrets.DEVELOPER_ID_APPLICATION_P12_PASSWORD }}
+          REPOPROMPT_CE_PROVISIONING_PROFILE_BASE64: ${{ secrets.REPOPROMPT_CE_PROVISIONING_PROFILE_BASE64 }}
+        run: bash Scripts/makework_ci.sh sign
+      - name: Notarize and staple
+        env:
+          NOTARYTOOL_PRIVATE_KEY_BASE64: ${{ secrets.NOTARYTOOL_PRIVATE_KEY_BASE64 }}
+          NOTARYTOOL_KEY_ID: ${{ secrets.NOTARYTOOL_KEY_ID }}
+          NOTARYTOOL_ISSUER_ID: ${{ secrets.NOTARYTOOL_ISSUER_ID }}
+        run: bash Scripts/makework_ci.sh notarize
+      - id: receipt
+        run: |
+          set -euo pipefail
+          hash=$(shasum -a 256 "$RUNNER_TEMP/return/receipt.json" | cut -d ' ' -f1)
+          python3 -I Scripts/makework_artifact.py verify-return "$RUNNER_TEMP/return" "$GITHUB_SHA" "$STAGE_SHA256" "$hash"
+          echo "hash=$hash" >> "$GITHUB_OUTPUT"
+      # Public even if the subsequent smoke test fails.
+      - name: Upload public UNVERIFIED signed build
+        id: upload
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: MakeWork-UNVERIFIED-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/return/MakeWork-signed.zip
+            ${{ runner.temp }}/return/RepoPrompt-artifact-manifest.json
+            ${{ runner.temp }}/return/SHA256SUMS
+            ${{ runner.temp }}/return/receipt.json
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+
+  qualify:
+    needs: [build, sign]
+    if: success() && needs.sign.outputs.artifact != '' && needs.sign.outputs.receipt != '' && needs.build.outputs.digest != ''
+    runs-on: macos-26
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
+        with:
+          artifact-ids: ${{ needs.sign.outputs.artifact }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/return
+      - name: Verify signed bytes and smoke MCP without keys
+        env:
+          STAGE_SHA256: ${{ needs.build.outputs.digest }}
+          RECEIPT_SHA256: ${{ needs.sign.outputs.receipt }}
+        run: python3 -I Scripts/makework_artifact.py qualify "$RUNNER_TEMP/return" "$GITHUB_SHA" "$STAGE_SHA256" "$RECEIPT_SHA256"
+      - name: Recheck exact output against the signer receipt after smoke
+        env:
+          STAGE_SHA256: ${{ needs.build.outputs.digest }}
+          RECEIPT_SHA256: ${{ needs.sign.outputs.receipt }}
+        run: python3 -I Scripts/makework_artifact.py verify-return "$RUNNER_TEMP/return" "$GITHUB_SHA" "$STAGE_SHA256" "$RECEIPT_SHA256"
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: MakeWork-QA-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/return/MakeWork-signed.zip
+            ${{ runner.temp }}/return/RepoPrompt-artifact-manifest.json
+            ${{ runner.temp }}/return/SHA256SUMS
+            ${{ runner.temp }}/return/receipt.json
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7

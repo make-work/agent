@@ -1,0 +1,61 @@
+# Swift Package Manager / build artifacts
+.build/
+.swiftpm/
+Package.resolved.backup
+
+# Xcode / Apple build products
+DerivedData/
+build/
+*.xcworkspace/xcuserdata/
+*.xcodeproj/xcuserdata/
+*.xcuserstate
+
+# Packaged app / archives / symbols
+*.app/
+# Sparkle ships this helper app inside its vendored release framework.
+!Vendor/Sparkle/Sparkle.xcframework/macos-arm64_x86_64/Sparkle.framework/Versions/B/Updater.app/
+!Vendor/Sparkle/Sparkle.xcframework/macos-arm64_x86_64/Sparkle.framework/Versions/B/Updater.app/**
+*.dSYM/
+# Sparkle's XCFramework Info.plist declares DebugSymbolsPath=dSYMs; keep the upstream dSYMs tracked.
+!Vendor/Sparkle/Sparkle.xcframework/macos-arm64_x86_64/dSYMs/*.dSYM/
+!Vendor/Sparkle/Sparkle.xcframework/macos-arm64_x86_64/dSYMs/*.dSYM/**
+*.dSYM.zip
+*.ipa
+*.xcarchive
+*.pkg
+*.dmg
+dist/
+
+# Logs and transient diagnostics
+*.log
+*.trace
+*.xcresult/
+*.profraw
+
+# Agent-authored working documents
+docs/analysis/
+docs/designs/
+docs/references/
+docs/reviews/*
+!docs/reviews/model-router-auto-effort-openai-decisions-verification.md
+docs/plans/*
+!docs/plans/openai-decisions-contract-2026-10-07.md
+
+# Python cache artifacts
+__pycache__/
+*.pyc
+
+# macOS metadata
+.DS_Store
+.AppleDouble
+.LSOverride
+Icon
+
+
+# Editor / local env
+.env
+.env.*
+!.env.example
+.vscode/
+.idea/
+.claude/settings.local.json

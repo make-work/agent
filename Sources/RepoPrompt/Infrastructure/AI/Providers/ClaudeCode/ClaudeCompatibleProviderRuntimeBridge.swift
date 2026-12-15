@@ -1,0 +1,259 @@
+import Foundation
+import RepoPromptAIContracts
+import RepoPromptClaudeCompatibleProvider
+import RepoPromptClaudeProvider
+import RepoPromptDomainRuntime
+import RepoPromptProviderQuota
+
+/// App-only configuration adapters for the infrastructure bridge.
+extension ClaudeCompatibleProviderRuntimeBridge {
+    static func pluginBackendID(for backendID: ClaudeCodeCompatibleBackendID) -> ClaudeCompatiblePluginBackendID {
+        switch backendID {
+        case .glmZAI:
+            .glmZAI
+        case .kimi:
+            .kimi
+        case .custom:
+            .custom
+        }
+    }
+
+    static func coreBackendID(for pluginBackendID: ClaudeCompatiblePluginBackendID) -> ClaudeCodeCompatibleBackendID {
+        switch pluginBackendID {
+        case .glmZAI:
+            .glmZAI
+        case .kimi:
+            .kimi
+        case .custom:
+            .custom
+        }
+    }
+
+    static func pluginBackendConfig(from config: ClaudeCodeCompatibleBackendConfig) -> ClaudeCompatiblePluginBackendConfig {
+        let normalized = config.normalized
+        return ClaudeCompatiblePluginBackendConfig(
+            id: pluginBackendID(for: normalized.id),
+            isEnabled: normalized.isEnabled,
+            displayName: normalized.normalizedDisplayName,
+            baseURL: normalized.normalizedBaseURL ?? normalized.baseURL,
+            auth: pluginAuth(from: normalized.auth),
+            modelBehavior: pluginModelBehavior(from: normalized.modelBehavior),
+            requestTimeoutMilliseconds: normalized.requestTimeoutMilliseconds,
+            contextWindowTokens: normalized.contextWindowTokens,
+            httpCredentialConsentEndpoint: normalized.httpCredentialConsentEndpoint
+        )
+    }
+
+    static func runtimeConfig(
+        from config: ClaudeCodeAgentConfig,
+        mode explicitMode: ClaudeCompatiblePluginRuntimeMode? = nil
+    ) -> ClaudeCompatiblePluginRuntimeConfig {
+        let runtimeVariant = config.runtimeVariant
+        return ClaudeCompatiblePluginRuntimeConfig(
+            pluginID: pluginRuntimeVariant(for: runtimeVariant).pluginID,
+            mode: explicitMode ?? pluginRuntimeMode(for: config.toolContext),
+            commandName: config.commandName,
+            additionalPathHints: config.additionalPathHints,
+            modelString: config.modelString,
+            enableDebugLogging: config.enableDebugLogging,
+            sdkConnectTimeoutSeconds: config.sdkConnectTimeoutSeconds,
+            sdkRelaunchMaxAttempts: config.sdkRelaunchMaxAttempts,
+            permissionMode: config.permissionMode,
+            allowNativeBashTool: config.allowNativeBashTool,
+            toolContext: pluginToolContext(for: config.toolContext),
+            disallowedBuiltInTools: config.disallowedBuiltInTools,
+            mcpStrictMode: config.mcpStrictMode,
+            toolSearchEnabled: config.toolSearchEnabled,
+            effortLevel: config.effortLevel?.envValue,
+            processEnvironmentOverrides: config.processEnvironmentOverrides,
+            effortEnvironmentOverrides: config.effortEnvironmentOverrides,
+            backendConfig: runtimeVariant.compatibleBackendID.map { pluginBackendConfig(from: ClaudeCodeCompatibleBackendStore.shared.config(for: $0).normalized) }
+        )
+    }
+
+    static func resolveLaunchEnvironment(
+        variant: ClaudeCodeRuntimeVariant,
+        requestedModel: String?,
+        backendConfigProvider: @escaping @Sendable (ClaudeCodeCompatibleBackendID) -> ClaudeCodeCompatibleBackendConfig,
+        zaiKeyProvider: @escaping @Sendable () async throws -> String?,
+        backendSecretProvider: @escaping @Sendable (ClaudeCodeCompatibleBackendID) async throws -> String?
+    ) async throws -> ClaudeCompatiblePluginLaunchEnvironment {
+        let resolver = RepoPromptClaudeCompatibleProvider.ClaudeCompatibleLaunchEnvironmentResolver(
+            backendConfigProvider: { backendID in
+                pluginBackendConfig(from: backendConfigProvider(coreBackendID(for: backendID)))
+            },
+            zaiSecretProvider: zaiKeyProvider,
+            backendSecretProvider: { backendID in
+                try await backendSecretProvider(coreBackendID(for: backendID))
+            }
+        )
+        do {
+            return try await resolver.resolve(
+                variant: pluginRuntimeVariant(for: variant),
+                requestedModel: requestedModel
+            )
+        } catch let ClaudeCompatiblePluginProviderError.invalidConfiguration(detail) {
+            throw AIProviderError.invalidConfiguration(detail: detail)
+        }
+    }
+
+    static func backendEnvironment(
+        config: ClaudeCodeCompatibleBackendConfig,
+        apiKey: String,
+        selectedBackendModelID: String? = nil
+    ) throws -> [String: String] {
+        try RepoPromptClaudeCompatibleProvider.ClaudeCompatibleBackendEnvironmentBuilder.environment(
+            config: pluginBackendConfig(from: config),
+            apiKey: apiKey,
+            selectedBackendModelID: selectedBackendModelID
+        )
+    }
+
+    static func removedBackendEnvironmentKeys(config: ClaudeCodeCompatibleBackendConfig) -> Set<String> {
+        RepoPromptClaudeCompatibleProvider.ClaudeCompatibleBackendEnvironmentBuilder.removedEnvironmentKeys(
+            config: pluginBackendConfig(from: config)
+        )
+    }
+
+    static func providerBoundUserMessage(
+        _ userMessage: String,
+        instructions: String,
+        delivery: ClaudeAgentToolPreferences.AgentModePromptDelivery
+    ) -> String {
+        RepoPromptClaudeCompatibleProvider.ClaudeCompatiblePromptDelivery.userMessage(
+            userMessage,
+            instructions: instructions,
+            mode: pluginPromptDeliveryMode(for: delivery)
+        )
+    }
+
+    static func sendsRepoPromptAsUserMessage(
+        delivery: ClaudeAgentToolPreferences.AgentModePromptDelivery
+    ) -> Bool {
+        pluginPromptDeliveryMode(for: delivery).sendsRepoPromptAsUserMessage
+    }
+
+    static func nativeSystemPromptOverride(
+        instructions: String,
+        delivery: ClaudeAgentToolPreferences.AgentModePromptDelivery
+    ) -> String? {
+        pluginPromptDeliveryMode(for: delivery).nativeSystemPromptOverride(instructions: instructions)
+    }
+
+    static func buildHeadlessArguments(
+        config: ClaudeCodeAgentConfig,
+        context: HeadlessAgentContext,
+        resumeSessionID: String? = nil,
+        systemPromptOverride: String? = nil
+    ) -> [String] {
+        buildHeadlessArguments(
+            runtimeConfig: runtimeConfig(from: config, mode: .discovery),
+            mcpConfigPath: context.configURL?.path,
+            launchEnvironment: context.launchEnvironment,
+            resumeSessionID: resumeSessionID,
+            systemPromptOverride: systemPromptOverride
+        )
+    }
+
+    static func modelCatalogSnapshot(
+        pluginID: ClaudeCompatiblePluginID,
+        backendConfig: ClaudeCodeCompatibleBackendConfig? = nil,
+        includeEffortVariants: Bool = true
+    ) -> ClaudeCompatiblePluginModelCatalogSnapshot {
+        RepoPromptClaudeCompatibleProvider.ClaudeCompatibleModelCatalog.snapshot(
+            pluginID: pluginID,
+            backendConfig: backendConfig.map(pluginBackendConfig(from:)),
+            includeEffortVariants: includeEffortVariants
+        )
+    }
+
+    static func isGLMModel(_ rawModel: String?, config: ClaudeCodeCompatibleBackendConfig) -> Bool {
+        RepoPromptClaudeCompatibleProvider.ClaudeCompatibleModelNormalizer.isGLMModel(
+            rawModel,
+            config: pluginBackendConfig(from: config)
+        )
+    }
+
+    static func normalizedGLMModel(_ rawModel: String?, config: ClaudeCodeCompatibleBackendConfig) -> String? {
+        RepoPromptClaudeCompatibleProvider.ClaudeCompatibleModelNormalizer.normalizedGLMModel(
+            rawModel,
+            config: pluginBackendConfig(from: config)
+        )
+    }
+
+    static func normalizedSlotModel(
+        _ rawModel: String?,
+        config: ClaudeCodeCompatibleBackendConfig
+    ) -> String? {
+        RepoPromptClaudeCompatibleProvider.ClaudeCompatibleModelNormalizer.normalizedSlotModel(
+            rawModel,
+            config: pluginBackendConfig(from: config)
+        )
+    }
+
+    static func noModelRawValue(for backendID: ClaudeCodeCompatibleBackendID) -> String {
+        RepoPromptClaudeCompatibleProvider.ClaudeCompatibleModelNormalizer.noModelRawValue(
+            for: pluginBackendID(for: backendID)
+        )
+    }
+
+    private static func pluginRuntimeMode(for toolContext: MCPIntegrationHelper.CLIToolContext) -> ClaudeCompatiblePluginRuntimeMode {
+        switch toolContext {
+        case .agentRun, .terminal, .promptOnly:
+            .agentMode
+        case .discoverRun:
+            .discovery
+        }
+    }
+
+    private static func pluginToolContext(for toolContext: MCPIntegrationHelper.CLIToolContext) -> ClaudeCompatiblePluginToolContext {
+        switch toolContext {
+        case .agentRun:
+            .agentRun
+        case .discoverRun:
+            .discoverRun
+        case .terminal:
+            .terminal
+        case .promptOnly:
+            .promptOnly
+        }
+    }
+
+    private static func pluginAuth(from auth: ClaudeCodeCompatibleBackendConfig.Auth) -> ClaudeCompatiblePluginBackendAuth {
+        switch auth {
+        case .anthropicAPIKey:
+            .anthropicAPIKey
+        case .anthropicAuthToken:
+            .anthropicAuthToken
+        }
+    }
+
+    private static func pluginModelBehavior(
+        from behavior: ClaudeCodeCompatibleBackendConfig.ModelBehavior
+    ) -> ClaudeCompatiblePluginBackendModelBehavior {
+        switch behavior {
+        case .noModel:
+            return .noModel
+        case let .claudeSlotMapping(mapping):
+            let normalized = mapping.normalized
+            return .claudeSlotMapping(ClaudeCompatiblePluginSlotMapping(
+                haiku: normalized.haiku,
+                sonnet: normalized.sonnet,
+                opus: normalized.opus
+            ))
+        }
+    }
+
+    private static func pluginPromptDeliveryMode(
+        for delivery: ClaudeAgentToolPreferences.AgentModePromptDelivery
+    ) -> ClaudeCompatiblePluginPromptDeliveryMode {
+        switch delivery {
+        case .userMessageXML:
+            .userMessageXML
+        case .userMessageXMLWithEmptySystemPrompt:
+            .userMessageXMLWithEmptySystemPrompt
+        case .nativeSystemPrompt:
+            .nativeSystemPrompt
+        }
+    }
+}

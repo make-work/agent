@@ -1,0 +1,4 @@
+import RepoPromptDomainRuntime
+
+typealias PromptSection = RepoPromptDomainRuntime.PromptSection
+typealias PromptAssemblyBuilder = RepoPromptDomainRuntime.PromptAssemblyBuilder
