@@ -1,12 +1,20 @@
 #!/bin/bash
-# Only the protected job on a disposable hosted macOS runner invokes this script.
+# Only protected jobs on disposable hosted macOS runners invoke this script.
 set +x
 set -euo pipefail
 umask 077
 [[ ${GITHUB_ACTIONS:-} == true && ${RUNNER_ENVIRONMENT:-} == github-hosted &&
    ${GITHUB_REPOSITORY:-} == make-work/agent && ${GITHUB_REF:-} == refs/heads/main &&
-   ${GITHUB_REF_PROTECTED:-} == true && ${GITHUB_EVENT_NAME:-} == workflow_dispatch ]]
-[[ $STAGE_SHA256 =~ ^[a-f0-9]{64}$ && $GITHUB_SHA =~ ^[a-f0-9]{40}$ ]]
+   ${GITHUB_REF_PROTECTED:-} == true && ${GITHUB_EVENT_NAME:-} == workflow_dispatch ]] || exit 1
+[[ $# == 1 && ${GITHUB_SHA:-} =~ ^[a-f0-9]{40}$ ]] || exit 1
+case "$1" in
+sign|notarize) [[ ${STAGE_SHA256:-} =~ ^[a-f0-9]{64}$ ]] || exit 1 ;;
+notary-status)
+    uuid_pattern='^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$'
+    [[ ${SUBMISSION_ID:-} =~ $uuid_pattern ]] || { echo 'Invalid submission UUID' >&2; exit 1; }
+    ;;
+*) exit 1 ;;
+esac
 app="$RUNNER_TEMP/RepoPrompt CE.app"
 private=$(mktemp -d "$RUNNER_TEMP/makework.XXXXXXXX")
 keychain="$private/signing.keychain-db"
@@ -35,10 +43,10 @@ sign)
     security list-keychains -d user > "$private/search"
     previous=()
     while IFS= read -r line; do
-        [[ $line =~ ^[[:space:]]*\"([^\"]+)\"[[:space:]]*$ ]]
+        [[ $line =~ ^[[:space:]]*\"([^\"]+)\"[[:space:]]*$ ]] || exit 1
         previous+=("${BASH_REMATCH[1]}")
     done < "$private/search"
-    [[ ${#previous[@]} -gt 0 ]]
+    [[ ${#previous[@]} -gt 0 ]] || exit 1
     restore=1
     ephemeral=$(openssl rand -hex 32)
     security create-keychain -p "$ephemeral" "$keychain"
@@ -53,15 +61,88 @@ sign)
     export REPOPROMPT_PROVISIONING_PROFILE="$private/app.provisionprofile"
     python3 -I Scripts/makework_artifact.py sign "$RUNNER_TEMP/incoming/stage.zip" "$GITHUB_SHA" "$STAGE_SHA256" "$app"
     ;;
-notarize)
-    ditto -c -k --keepParent "$app" "$private/submit.zip"
+notarize|notary-status)
+    if [[ $1 == notarize ]]; then
+        ditto -c -k --keepParent "$app" "$private/submit.zip"
+        unset SUBMISSION_ID
+        request=(submit "$private/submit.zip" --wait --timeout 90m)
+    else
+        request=(info "$SUBMISSION_ID")
+    fi
     printf '%s' "${NOTARYTOOL_PRIVATE_KEY_BASE64:?}" | base64 -D > "$private/key.p8"
-    unset NOTARYTOOL_PRIVATE_KEY_BASE64
-    xcrun notarytool submit "$private/submit.zip" --key "$private/key.p8" --key-id "${NOTARYTOOL_KEY_ID:?}" \
-        --issuer "${NOTARYTOOL_ISSUER_ID:?}" --wait --timeout 30m --output-format json > "$private/result.json"
+    auth=(--key "$private/key.p8" --key-id "${NOTARYTOOL_KEY_ID:?}" --issuer "${NOTARYTOOL_ISSUER_ID:?}")
+    unset NOTARYTOOL_PRIVATE_KEY_BASE64 NOTARYTOOL_KEY_ID NOTARYTOOL_ISSUER_ID
+    # A rejected submission can return both a nonzero exit and a useful JSON response.
+    result=0
+    xcrun notarytool "${request[@]}" "${auth[@]}" --output-format json \
+        > "$private/result.json" 2> "$private/notary.stderr" || result=$?
+    if (( result != 0 )) && [[ ! -s $private/result.json ]]; then exit "$result"; fi
+    fields=$(python3 -I -B - "$private/result.json" "${SUBMISSION_ID:-}" "$1" "$result" <<'PY'
+import json, sys, uuid
+try:
+    with open(sys.argv[1]) as source:
+        data = json.load(source)
+    identifier = str(uuid.UUID(data['id']))
+    if data['id'].lower() != identifier or (sys.argv[2] and identifier != sys.argv[2].lower()):
+        sys.exit('Unexpected submission ID')
+    # Exit 124 is a client timeout. Apple may only return an ID and a message.
+    if sys.argv[3:] == ['notarize', '124']:
+        status = 'Timeout'
+    else:
+        status = data['status']
+        if status not in ('Accepted', 'In Progress', 'Invalid', 'Rejected'):
+            sys.exit('Unexpected notarization status')
+except (AttributeError, KeyError, TypeError, ValueError, RecursionError):
+    sys.exit('Malformed notarization response')
+print(identifier + '|' + status)
+PY
+    ) || exit "$((result ? result : 1))"
+    identifier=${fields%%|*}
+    status=${fields#*|}
+    log_result=0
+    if [[ $status == Invalid || $status == Rejected ]]; then
+        xcrun notarytool log "${SUBMISSION_ID:-$identifier}" "${auth[@]}" \
+            > "$private/issues.json" 2>> "$private/notary.stderr" || log_result=$?
+        if [[ ! -s $private/issues.json && $log_result == 0 ]]; then log_result=1; fi
+    fi
     rm "$private/key.p8"
-    unset NOTARYTOOL_KEY_ID NOTARYTOOL_ISSUER_ID
-    python3 -I Scripts/makework_artifact.py finish "$app" "$RUNNER_TEMP/return" "$GITHUB_SHA" "$STAGE_SHA256" < "$private/result.json"
+    unset auth
+    # Both fields are canonical or allowlisted. Never copy Apple text into public logs.
+    printf '{"id": "%s", "status": "%s"}\n' "$identifier" "$status"
+    if [[ $status == Timeout ]]; then exit 124; fi
+    if (( log_result != 0 )); then exit "$log_result"; fi
+    if [[ -s $private/issues.json ]]; then
+        python3 -I -B - "$private/issues.json" "$identifier" <<'PY'
+import json, sys, uuid
+from collections import Counter
+
+try:
+    with open(sys.argv[1]) as source:
+        report = json.load(source)
+    if str(uuid.UUID(report['jobId'])) != sys.argv[2] or report['status'] not in ('Invalid', 'Rejected'):
+        sys.exit('Unexpected notarization report identity or status')
+    issues = report['issues']
+    if not isinstance(issues, list):
+        sys.exit('Invalid notarization issues')
+    counts = Counter()
+    for issue in issues:
+        severity = issue.get('severity')
+        counts[severity if severity in ('error', 'warning', 'note') else 'other'] += 1
+    summary = dict(jobId=sys.argv[2], status=report['status'], issue_count=len(issues), severity_counts=counts)
+    if 'statusCode' in report:
+        code = report['statusCode']
+        if type(code) is not int or not 0 <= code <= 2147483647:
+            sys.exit('Unexpected notarization status code')
+        summary['statusCode'] = code
+except (AttributeError, KeyError, TypeError, ValueError, RecursionError):
+    sys.exit('Malformed notarization report')
+print(json.dumps(summary))
+PY
+    fi
+    if (( result != 0 )); then exit "$result"; fi
+    if [[ $1 == notarize ]]; then
+        [[ $status == Accepted ]] || exit 1
+        python3 -I Scripts/makework_artifact.py finish "$app" "$RUNNER_TEMP/return" "$GITHUB_SHA" "$STAGE_SHA256" < "$private/result.json"
+    fi
     ;;
-*) exit 1 ;;
 esac
