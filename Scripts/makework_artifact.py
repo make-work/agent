@@ -10,6 +10,7 @@ from pathlib import Path
 import plistlib
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -220,15 +221,31 @@ def checksums(archive_hash, manifest_hash):
 
 def finish(app, directory, commit, stage_hash, result):
     notary_id = submission(result)
-    run('xcrun', 'stapler', 'staple', app)
+    require(stat.S_ISDIR(app.lstat().st_mode) and stat.S_ISDIR((app / 'Contents').lstat().st_mode),
+            'expected real app and Contents directories')
+    run('xcrun', 'stapler', 'staple', app, umask=0o022)
+    # Stapler can atomically install a 0600 ticket even with a distribution umask.
+    ticket = app / 'Contents/CodeResources'
+    entry = ticket.lstat()
+    require(stat.S_ISREG(entry.st_mode), 'expected a regular CodeResources ticket')
+    with os.fdopen(os.open(ticket, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), 'rb') as stream:
+        opened = os.fstat(stream.fileno())
+        require(os.path.samestat(entry, opened) and opened.st_nlink == 1, 'replaced or linked CodeResources ticket')
+        os.fchmod(stream.fileno(), 0o644)
     run('xcrun', 'stapler', 'validate', app)
+    distribution_modes(app)
+
     directory.mkdir()
+    directory.chmod(0o755)
     run(SCRIPTS / 'write_app_artifact_manifest.py', 'write', '--app', app, '--output', directory / MANIFEST,
-        '--expected-architectures', ARCHS)
-    run('ditto', '-c', '-k', '--keepParent', app, directory / ZIP)
+        '--expected-architectures', ARCHS, umask=0o022)
+    run('ditto', '-c', '-k', '--keepParent', app, directory / ZIP, umask=0o022)
     receipt = dict(commit=commit, stage=stage_hash, archive=digest(directory / ZIP), manifest=digest(directory / MANIFEST), notary=notary_id)
-    (directory / 'SHA256SUMS').write_bytes(checksums(receipt['archive'], receipt['manifest']))
-    (directory / 'receipt.json').write_text(json.dumps(receipt, sort_keys=True) + '\n')
+    for name, data in [('SHA256SUMS', checksums(receipt['archive'], receipt['manifest'])),
+                       ('receipt.json', (json.dumps(receipt, sort_keys=True) + '\n').encode())]:
+        with (directory / name).open('xb') as stream:
+            stream.write(data)
+            os.fchmod(stream.fileno(), 0o644)
 
 
 def verify_return(directory, commit, stage_hash, receipt_hash):
