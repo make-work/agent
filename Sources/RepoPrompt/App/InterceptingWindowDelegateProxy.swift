@@ -38,7 +38,7 @@ final class InterceptingWindowDelegateProxy: NSObject, NSWindowDelegate {
         if let windowID = windowState?.windowID {
             MCPBackgroundModeCoordinator.shared.clearIfBackgroundedWindow(windowID: windowID)
         }
-        if let windowState { AppWindowOpener.shared.windowWillClose(windowState) }
+        if let windowState { WindowContentView.close(windowState) }
         forwardedDelegate?.windowWillClose?(notification)
     }
 

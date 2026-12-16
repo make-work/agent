@@ -573,7 +573,7 @@ class WindowStatesManager: ObservableObject {
     private var windowOpenWaiters: [WindowOpenWaiter] = []
 
     private let windowSessionWriter: WindowSessionDiskWriter
-    private let restoreCoordinator: WindowRestoreCoordinator
+    let restoreCoordinator: WindowRestoreCoordinator
     private let touchesProcessWideState: Bool
     private let customOpenMainWindow: ((MainWindowOpenIntent) throws -> Void)?
     private let customDiscardPendingIntent: ((MainWindowOpenIntent) -> Void)?
@@ -644,7 +644,12 @@ class WindowStatesManager: ObservableObject {
 
     private func isWaitingForWindowRestore(workspaceID: UUID, openedWindowID: Int?) -> Bool {
         if let openedWindowID {
-            return allWindows.contains { $0.windowID == openedWindowID && !$0.isClosing && $0.hasUnfinishedRestoreExecution }
+            // A late returning scene may have reclaimed this destination while the
+            // navigation shell was opening. Its caller rechecks live owners after waiting.
+            return allWindows.contains {
+                !$0.isClosing && $0.hasUnfinishedRestoreExecution
+                    && ($0.windowID == openedWindowID || $0.restoreLifetime.protectedEntry?.workspaceID == workspaceID)
+            }
         }
         // A legacy entry without a UUID can still resolve by name or path. Entries with another
         // UUID cannot supply this workspace, so they need not hold the route through restore.
@@ -743,18 +748,33 @@ class WindowStatesManager: ObservableObject {
     }
 
     private func configureRestoreCoordinator() {
+        restoreCoordinator.canUseLaunchWindow = { [weak self] id in
+            guard let state = self?.window(withID: id), !state.isClosing, !state.supersededStartupRestore else { return false }
+            return state.workspaceManager.activeWorkspaceID == nil && !state.workspaceManager.isSwitchingWorkspace
+                && state.workspaceManager.activeWorkspaceSwitch == nil && !state.restoreLifetime.hasAcceptedRestore
+        }
         restoreCoordinator.openWindow = { [weak self] slotID in
             guard let self else { return }
-            guard customOpenMainWindow != nil || AppWindowOpener.shared.canRestoreWindows else {
+            guard customOpenMainWindow != nil || AppWindowOpener.shared.isAvailable else {
                 throw WindowOpenError.openerUnavailable
             }
             try triggerMainWindowOpen(intent: .restore(slotID: slotID))
         }
-        restoreCoordinator.discardPendingSlotIntent = { [weak self] slotID in
-            self?.discardMainWindowOpenIntent(.restore(slotID: slotID))
+        restoreCoordinator.onDispatchDeadline = { [weak self] in
+            for window in self?.allWindows ?? [] {
+                window.abandonOverdueRestore()
+            }
         }
         restoreCoordinator.applyEntry = { [weak self] windowID, entry, snapshotIndex, completion in
             guard let self, let state = window(withID: windowID) else {
+                completion()
+                return
+            }
+            if state.supersededStartupRestore {
+                if state.workspaceManager.activeWorkspaceID == nil {
+                    reserveRestoredInstanceNumber(for: state, entry: entry)
+                    state.restoreLifetime.protectSupersededEntry(entry)
+                }
                 completion()
                 return
             }
@@ -773,8 +793,15 @@ class WindowStatesManager: ObservableObject {
                 placement.isLaunchFallback = allWindows.count == 1
             }
             reserveRestoredInstanceNumber(for: state, entry: entry)
-            state.applyRestorePlacement(placement)
-            state.applyWindowRestoreEntry(entry, completion: completion)
+            // A returning scene already owns its frame, tab selection and Dock state.
+            if state.openIntent == .empty {
+                state.restoredTabOrderIndex = placement.tabOrderIndex
+            } else {
+                state.applyRestorePlacement(placement)
+            }
+            var accepted = entry
+            accepted.sceneID = state.sceneID
+            state.applyWindowRestoreEntry(accepted, completion: completion)
         }
         restoreCoordinator.isOpenerAvailable = { [weak self] in
             guard let self else { return false }
@@ -784,7 +811,7 @@ class WindowStatesManager: ObservableObject {
             if customOpenMainWindow != nil {
                 return true
             }
-            return AppWindowOpener.shared.canRestoreWindows
+            return AppWindowOpener.shared.isAvailable
         }
         restoreCoordinator.onRestoreProgress = { [weak self] in
             guard let self else { return }
@@ -856,6 +883,14 @@ class WindowStatesManager: ObservableObject {
         allWindows.count(where: { $0.workspaceManager.activeWorkspace?.id == workspaceId })
     }
 
+    var usesNativeWindowRestoration: Bool {
+        startupRestorePolicy == .allSavedWindows && !AppLaunchConfiguration.current.suppressesWindowRestore
+    }
+
+    func nativeRestorationFinished() {
+        restoreCoordinator.nativeRestorationFinished()
+    }
+
     func loadWindowRestoreSessionIfNeeded() {
         guard !hasLoadedRestoreSession else { return }
         hasLoadedRestoreSession = true
@@ -867,7 +902,7 @@ class WindowStatesManager: ObservableObject {
             let loadStartMS = WorkspaceRestorePerfLog.timestampMSIfEnabled()
         #endif
         let loadSpan = StartupPhaseLog.begin(.restoreSessionLoad)
-        restoreCoordinator.beginLoading()
+        restoreCoordinator.beginLoading(awaitNativeRestoration: touchesProcessWideState && usesNativeWindowRestoration)
         Task { [weak self] in
             guard let self else { return }
             let loadResult = await windowSessionWriter.loadResult()
@@ -1130,11 +1165,29 @@ class WindowStatesManager: ObservableObject {
             persistWindowSession(reason: "settledProjectedWorkspaceSelection")
         }
 
-        restoreCoordinator.windowRegistered(
+        let claimed = restoreCoordinator.windowRegistered(
             windowID: state.windowID,
             intent: state.openIntent,
-            matchingRestoreWorkspaceID: restoreWorkspaceID
+            matchingRestoreWorkspaceID: restoreWorkspaceID,
+            sceneID: state.sceneID
         )
+
+        if !claimed {
+            switch state.openIntent {
+            case .restore:
+                state.unusedNavigationRequest = state.sceneID
+            case .empty:
+                // A delayed native scene is redundant only if its exact cold replacement won.
+                if let ownerID = restoreCoordinator.ownerWindowID(for: state.sceneID),
+                   let owner = window(withID: ownerID), !owner.isClosing,
+                   owner.openIntent == .restore(slotID: state.sceneID)
+                {
+                    state.unusedNavigationRequest = state.sceneID
+                }
+            default: break
+            }
+            if state.unusedNavigationRequest != nil { state.finishNavigationCleanup() }
+        }
 
         // Assign an initial instance number if the workspace is already set
         if let ws = state.workspaceManager.activeWorkspace {
@@ -1268,7 +1321,8 @@ class WindowStatesManager: ObservableObject {
         guard !AppLaunchConfiguration.current.suppressesWindowPersistence else { return }
         // Once termination cancels the opening loop, a deferred close can never flush.
         // Only merge after loading has validated the snapshot and installed all slots.
-        let interrupted = isTerminating && restoreCoordinator.phase == .opening
+        let interrupted = isTerminating && !restoreCoordinator.isLoadingSnapshot
+            && (restoreCoordinator.phase == .opening || restoreCoordinator.persistenceGate.isRestoreInProgress)
         guard interrupted || restoreCoordinator.shouldPersistNow(reason: reason) else {
             // Preserve the on-disk snapshot: it is still the authoritative record of
             // the previous session while restore has not finished applying it.
@@ -1313,16 +1367,18 @@ class WindowStatesManager: ObservableObject {
                 candidate = WindowSessionCaptureCandidate(windowID: candidate.windowID, entry: entry)
             }
             candidate.awaitingTabPlacement = window.pendingRestorePlacement?.tabOrderIndex != nil
+                || (window.nsWindow == nil && window.restoredTabOrderIndex != nil)
             return candidate
         }
 
         // SwiftUI can attach the launch window after its workspace has finished loading.
-        if interrupted || candidates.contains(where: \.awaitingTabPlacement) {
+        let mergeSlots = interrupted || restoreCoordinator.hasFailedTabGroup
+        if mergeSlots || candidates.contains(where: \.awaitingTabPlacement) {
             return restoreCoordinator.interruptedSnapshot(
                 candidates: candidates,
                 excluding: explicitlyClosingWindowIDs,
                 tabHosts: placementPlanner.tabHostByGroup,
-                settledLeftovers: interrupted ? nil : effectiveUnclaimedRestoreEntries
+                settledLeftovers: mergeSlots ? nil : effectiveUnclaimedRestoreEntries
             )
         }
         return WindowSessionSnapshotBuilder.build(

@@ -130,11 +130,9 @@ struct RepoPromptSwiftUIApp: App {
             }
         }
 
-        // RepoPrompt's own window session is the only restoration source. Main windows are
-        // non-restorable from attach time on, but AppKit state saved by older builds (when they
-        // were restorable) would still reopen windows once; ignore it for every launch. This must
-        // be registered before AppKit finishes launching.
-        UserDefaults.standard.register(defaults: ["ApplePersistenceIgnoreState": true])
+        if !WindowStatesManager.shared.usesNativeWindowRestoration {
+            UserDefaults.standard.register(defaults: ["ApplePersistenceIgnoreState": true])
+        }
 
         if !AppLaunchConfiguration.current.suppressesWindowRestore {
             WindowStatesManager.shared.loadWindowRestoreSessionIfNeeded()
@@ -166,7 +164,7 @@ struct RepoPromptSwiftUIApp: App {
             // IMPORTANT: Each time a new SwiftUI window/scene is created,
             // we instantiate a fresh WindowContentView (and thus a new WindowState)
             MainWindowRoot(
-                content: WindowContentView(openRequestID: requestID.wrappedValue),
+                content: WindowContentView(sceneID: requestID),
                 versionManager: versionManager,
                 sparkleManager: appDelegate.sparkleManager,
                 fontScale: fontScale
@@ -188,9 +186,7 @@ struct RepoPromptSwiftUIApp: App {
 
             // Replace SwiftUI's automatic Cmd-N; otherwise it keeps reserving the key after a remap.
             MainWindowCommands(
-                title: shortcutDisplay.title("New Workspace Window", for: .newWorkspaceWindow),
-                versionManager: versionManager,
-                sparkleManager: appDelegate.sparkleManager
+                title: shortcutDisplay.title("New Workspace Window", for: .newWorkspaceWindow)
             )
 
             // macOS standard "Settings…" (⌘,) menu item
@@ -217,6 +213,7 @@ struct RepoPromptSwiftUIApp: App {
 
         Window("Command Center", id: "command-center") {
             CommandCenterRootView()
+                .background { WindowAccessor { $0?.isRestorable = false } }
                 .environmentObject(fontScale)
                 .environment(\.font, fontScale.preset.font)
                 .handlesExternalEvents(preferring: [], allowing: [])

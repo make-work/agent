@@ -43,6 +43,7 @@ class WindowState: ObservableObject {
 
     /// Why this window was created (`nil` for SwiftUI's own launch/reopen window).
     let openIntent: MainWindowOpenIntent?
+    let sceneID: UUID
 
     /// Registration and pending-window lookup must match the same request.
     var mcpOpenRequestID: UUID? {
@@ -446,6 +447,7 @@ class WindowState: ObservableObject {
     /// Accepted restore execution and the protection session capture relies on. See
     /// `WindowRestoreLifetime` for why the two lifetimes stay independent.
     var unusedNavigationRequest: UUID?
+    private(set) var supersededStartupRestore = false
     var restoreLifetime = WindowRestoreLifetime()
     var hasUnfinishedRestoreExecution: Bool {
         restoreLifetime.hasUnfinishedExecution
@@ -641,6 +643,7 @@ class WindowState: ObservableObject {
         let manager = windowStatesManagerOverride ?? WindowStatesManager.shared
         let intent = openIntentOverride ?? AppWindowOpener.shared.claimPendingIntent(for: openRequestID)
         openIntent = intent
+        sceneID = openRequestID ?? UUID()
 
         // ️⃣ Connect to the global WindowStatesManager singleton
         windowStatesManager = manager
@@ -724,6 +727,7 @@ class WindowState: ObservableObject {
         // Explicit (non-startup) activation wins over a restore that has not dispatched yet.
         // Installed before yielding so startup cannot race ahead of it.
         workspaceManager.onNonStartupWorkspaceActivationRequested = { [weak self] in
+            self?.supersededStartupRestore = true
             self?.retirePendingRestoreEntry()
         }
 
@@ -791,7 +795,11 @@ class WindowState: ObservableObject {
                       let witness,
                       workspaceManager.workspaces.contains(where: { $0.id == newWorkspaceID })
                 else { return }
+                let abandoned = restoreLifetime.abandonedRestoreCount
                 restoreLifetime.noteRealSelectionPublished(witness)
+                if abandoned != restoreLifetime.abandonedRestoreCount {
+                    windowStatesManager?.windowRestoreExecutionDidChange()
+                }
             }
             .store(in: &cancellables)
 

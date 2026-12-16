@@ -362,9 +362,11 @@ final class DockMenuTests: XCTestCase {
         opener.install { values.append($0) }
 
         let abandoned = MainWindowOpenIntent.mcp(requestID: UUID())
-        XCTAssertFalse(opener.canRestoreWindows)
-        XCTAssertThrowsError(try opener.openMainWindow(intent: .restore(slotID: UUID())))
-        XCTAssertTrue(values.isEmpty, "Restore must never fall back to the foreground scene opener")
+        let key = UUID()
+        try opener.openMainWindow(intent: .restore(slotID: key))
+        XCTAssertNotEqual(values.first, key)
+        XCTAssertEqual(opener.claimPendingIntent(for: key), .empty)
+        XCTAssertEqual(opener.claimPendingIntent(for: values.removeFirst()), .restore(slotID: key))
 
         let live = MainWindowOpenIntent.mcp(requestID: UUID())
         try opener.openMainWindow(intent: abandoned)
@@ -403,11 +405,13 @@ final class DockMenuTests: XCTestCase {
         try await AsyncTestWait.waitUntil("first programmatic open") { values.count == 1 }
         opener.requestEmptyMainWindow()
 
+        opener.requestWindowForQueuedURLs(hasLiveWindows: false, hasPendingURLs: true)
+        let agentRequest = UUID()
         let second = Task { @MainActor in
-            try await manager.openNewMainWindow()
+            try await manager.openNewMainWindow(requestID: agentRequest, admitDispatch: { true })
         }
         defer { second.cancel() }
-        try await AsyncTestWait.waitUntil("both programmatic opens and the ordinary open") { values.count == 3 }
+        try await AsyncTestWait.waitUntil("MCP, empty, URL and open_workspace requests") { values.count == 4 }
 
         func registerWindow(_ requestID: UUID?) -> WindowState {
             let window = WindowState(openRequestID: requestID, windowStatesManager: manager)
@@ -424,7 +428,12 @@ final class DockMenuTests: XCTestCase {
         XCTAssertNil(untagged.openIntent)
         XCTAssertEqual(empty.openIntent, .empty)
 
-        let secondWindow = registerWindow(values[2])
+        let url = registerWindow(values[2])
+        XCTAssertEqual(url.openIntent, .empty)
+        let returning = registerWindow(UUID())
+        XCTAssertNil(returning.mcpOpenRequestID)
+        let secondWindow = registerWindow(values[3])
+        XCTAssertEqual(secondWindow.mcpOpenRequestID, agentRequest)
         let firstWindow = registerWindow(values[0])
         let resolvedFirst = try await first.value
         let resolvedSecond = try await second.value

@@ -47,18 +47,13 @@ struct WindowContentView: View {
     /// The WindowState itself (your big manager of fileManager, promptManager, etc.)
     @StateObject private var windowState: WindowState
 
-    private let hostedByAppKit: Bool
+    @Binding private var sceneID: UUID?
 
-    init(restoredState: WindowState) {
-        hostedByAppKit = true
-        _windowState = StateObject(wrappedValue: restoredState)
-    }
-
-    init(openRequestID: UUID? = nil) {
-        hostedByAppKit = false
+    init(sceneID: Binding<UUID?> = .constant(nil)) {
+        _sceneID = sceneID
         _windowState = StateObject(wrappedValue: WindowState(
             domainRuntime: AppDomainRuntimeComposition.shared.runtime,
-            openRequestID: openRequestID
+            openRequestID: sceneID.wrappedValue
         ))
     }
 
@@ -78,16 +73,13 @@ struct WindowContentView: View {
             .navigationTitle(windowState.displayedWindowTitle)
             .removingSystemToolbarTitle()
             .background {
-                if !hostedByAppKit {
-                    WindowAccessor { windowState.attachWindow($0) }
+                WindowAccessor { window in
+                    windowState.attachWindow(window)
+                    if window != nil { registerScene() }
                 }
             }
-            // Once the view appears, register it with WindowStatesManager
             .onAppear {
                 StartupPhaseLog.mark(.windowAppeared, window: windowState.windowID)
-                if !hostedByAppKit {
-                    windowStatesManager.registerWindowState(windowState)
-                }
                 MCPExternalEventsMonitor.shared.scheduleCleanupOnce()
                 GlobalKeyboardShortcutsCoordinator.shared.closeMenuShortcut.reconcile()
 
@@ -99,15 +91,7 @@ struct WindowContentView: View {
                     }
                 }
 
-                // An AppKit host uses the global actions above but has no scene opener of its own.
-                guard !hostedByAppKit else { return }
-                AppWindowOpener.shared.mainWindowRegistered()
-                AppWindowOpener.shared.installSceneActions(openWindow, versionManager: versionManager, sparkleManager: sparkleManager)
-            }
-            // Cleanup if the window goes away
-            .onDisappear {
-                guard !hostedByAppKit else { return }
-                Self.close(windowState)
+                AppWindowOpener.shared.installSceneActions(openWindow)
             }
             .sheet(isPresented: $versionManager.shouldShowWelcomeView) {
                 WelcomeView(isPresented: $versionManager.shouldShowWelcomeView, versionManager: versionManager)
@@ -115,6 +99,14 @@ struct WindowContentView: View {
             .sheet(isPresented: $versionManager.shouldShowVersionPopup) {
                 VersionPopupView(isPresented: $versionManager.shouldShowVersionPopup)
             }
+    }
+
+    /// Register only after the close proxy is installed, including for hidden tabs.
+    private func registerScene() {
+        guard !windowState.isClosing else { return }
+        if sceneID == nil { sceneID = windowState.sceneID }
+        windowStatesManager.registerWindowState(windowState)
+        AppWindowOpener.shared.mainWindowRegistered()
     }
 
     static func close(_ windowState: WindowState) {

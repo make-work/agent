@@ -11,36 +11,6 @@
 import RepoPromptDesignSystem
 import SwiftUI
 
-/// A restored host must not become key while AppKit inserts or orders it.
-/// Keep normal keyboard and native tab behavior for all later user actions.
-final class RestoredWorkspaceWindow: NSWindow {
-    private var placingInBackground = false
-    override var canBecomeKey: Bool {
-        !placingInBackground && super.canBecomeKey
-    }
-
-    override var canBecomeMain: Bool {
-        !placingInBackground && super.canBecomeMain
-    }
-
-    static func placeInBackground(_ window: NSWindow, asTab: Bool, perform: () -> Void) {
-        guard let restored = window as? RestoredWorkspaceWindow else {
-            perform()
-            return
-        }
-        let mode = restored.tabbingMode
-        let wasPlacing = restored.placingInBackground
-        restored.placingInBackground = true
-        // System Settings may prefer tabs even for a saved standalone window.
-        if !asTab { restored.tabbingMode = .disallowed }
-        defer {
-            if !asTab { restored.tabbingMode = mode }
-            restored.placingInBackground = wasPlacing
-        }
-        perform()
-    }
-}
-
 /// Enables programmatic opening of new windows from non-SwiftUI contexts.
 ///
 /// Each programmatic open passes a unique value to the new window. A window claims
@@ -54,33 +24,16 @@ final class AppWindowOpener: ObservableObject {
     static let shared = AppWindowOpener()
     let commandCenter: CommandCenterWindowOpener
 
-    /// Unclaimed intents older than this are discarded so a failed open cannot tag a later window.
+    /// Unclaimed navigation intents older than this are discarded so a failed open cannot tag a later window.
     nonisolated static let pendingIntentLifetime: Duration = .seconds(20)
 
     private struct PendingIntent {
         let intent: MainWindowOpenIntent
-        let expiresAt: ContinuousClock.Instant
+        let expiresAt: ContinuousClock.Instant?
     }
 
     private var openMainWindowImpl: ((UUID) -> Void)?
-    private var restoreContent: (@MainActor (WindowState) -> MainWindowRoot)?
-    private var restoredWindows: [Int: NSWindow] = [:]
-
-    var canRestoreWindows: Bool {
-        restoreContent != nil
-    }
-
-    /// Commands can provide the only scene action when every workspace is restored
-    /// by AppKit. Install both destinations without waiting for a SwiftUI window.
-    func installSceneActions(_ openWindow: OpenWindowAction, versionManager: VersionManager, sparkleManager: SparkleUpdaterManager) {
-        restoreContent = { state in
-            MainWindowRoot(
-                content: WindowContentView(restoredState: state),
-                versionManager: versionManager,
-                sparkleManager: sparkleManager,
-                fontScale: .shared
-            )
-        }
+    func installSceneActions(_ openWindow: OpenWindowAction) {
         installSceneActions(
             openMainWindow: { openWindow(id: "main", value: $0) },
             openCommandCenter: { openWindow(id: "command-center") }
@@ -90,31 +43,6 @@ final class AppWindowOpener: ObservableObject {
     func installSceneActions(openMainWindow: @escaping (UUID) -> Void, openCommandCenter: @escaping () -> Void) {
         install(openMainWindow: openMainWindow)
         commandCenter.install(openCommandCenter)
-    }
-
-    /// SwiftUI's scene opener has no background ordering option. Attach and place the
-    /// window before its first order, including for tabs that never appear at launch.
-    private func openRestoredWindow(requestID: UUID, content: (WindowState) -> MainWindowRoot) {
-        let state = WindowState(domainRuntime: AppDomainRuntimeComposition.shared.runtime, openRequestID: requestID)
-        let controller = NSHostingController(rootView: content(state))
-        controller.sceneBridgingOptions = .all
-        let window = RestoredWorkspaceWindow(contentViewController: controller)
-        window.isReleasedWhenClosed = false
-        window.toolbarStyle = .unified
-        window.setContentSize(NSSize(width: 1080, height: 720))
-        window.center()
-        restoredWindows[state.windowID] = window
-        state.attachWindow(window)
-        WindowStatesManager.shared.registerWindowState(state)
-    }
-
-    func windowWillClose(_ state: WindowState) {
-        guard let window = restoredWindows.removeValue(forKey: state.windowID) else { return }
-        // Keep the host alive through AppKit's close notification.
-        Task { @MainActor [window] in
-            WindowContentView.close(state)
-            window.contentViewController = nil
-        }
     }
 
     @Published private(set) var pendingDockWindowRequestCount = 0
@@ -177,22 +105,15 @@ final class AppWindowOpener: ObservableObject {
     /// Opens a new main window tagged with `intent`.
     /// - Throws: `WindowOpenError.openerUnavailable` if no action has been installed.
     func openMainWindow(intent: MainWindowOpenIntent = .empty) throws {
-        let open: (UUID) -> Void
-        switch intent {
-        case .restore:
-            guard let restoreContent else { throw WindowOpenError.openerUnavailable }
-            open = { self.openRestoredWindow(requestID: $0, content: restoreContent) }
-        case .empty, .mcp:
-            guard let openMainWindowImpl else { throw WindowOpenError.openerUnavailable }
-            open = openMainWindowImpl
-        }
+        guard let open = openMainWindowImpl else { throw WindowOpenError.openerUnavailable }
+        // A returning native scene can still arrive while its replacement is opening.
+        // Only the fresh request key proves cold origin, even after the slot times out.
         let requestID = UUID()
         if intent != .empty {
             let now = clock.now
-            pendingIntents = pendingIntents.filter { $0.value.expiresAt > now }
-            pendingIntents[requestID] = PendingIntent(
-                intent: intent, expiresAt: now.advanced(by: Self.pendingIntentLifetime)
-            )
+            pendingIntents = pendingIntents.filter { $0.value.expiresAt.map { $0 > now } ?? true }
+            let expiration: ContinuousClock.Instant? = if case .restore = intent { nil } else { now.advanced(by: Self.pendingIntentLifetime) }
+            pendingIntents[requestID] = PendingIntent(intent: intent, expiresAt: expiration)
         }
         open(requestID)
     }
@@ -202,7 +123,7 @@ final class AppWindowOpener: ObservableObject {
     func claimPendingIntent(for requestID: UUID?) -> MainWindowOpenIntent? {
         guard let requestID else { return nil }
         guard let pending = pendingIntents.removeValue(forKey: requestID),
-              clock.now < pending.expiresAt
+              pending.expiresAt.map({ clock.now < $0 }) ?? true
         else { return .empty }
         return pending.intent
     }
@@ -224,7 +145,6 @@ final class AppWindowOpener: ObservableObject {
 
         func resetForTesting() {
             openMainWindowImpl = nil
-            restoreContent = nil
             pendingDockWindowRequestCount = 0
             queuedURLWindowInFlight = false
             pendingURLWindowRequest = false
@@ -250,8 +170,6 @@ enum WindowOpenError: Error, LocalizedError {
 
 struct MainWindowCommands: Commands {
     let title: String
-    let versionManager: VersionManager
-    let sparkleManager: SparkleUpdaterManager
     @Environment(\.openWindow) private var openWindow
     @ObservedObject private var opener = AppWindowOpener.shared
 
@@ -261,7 +179,7 @@ struct MainWindowCommands: Commands {
                 opener.requestMainWindowFromDock()
             }
             .onChange(of: opener.pendingURLWindowRequest, initial: true) { _, _ in
-                opener.installSceneActions(openWindow, versionManager: versionManager, sparkleManager: sparkleManager)
+                opener.installSceneActions(openWindow)
             }
             .onChange(of: opener.pendingDockWindowRequestCount, initial: true) { _, _ in
                 opener.install { openWindow(id: "main", value: $0) }

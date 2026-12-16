@@ -55,6 +55,7 @@ struct WindowRestoreLifetime {
     private var acceptanceSequence: UInt64 = 0
     private var pending: Dispatch?
     private var pendingIsAbandoned = false
+    private var overdueSequence: UInt64?
     private var inFlightAcceptances: Set<UInt64> = []
     private var protection: Protection?
 
@@ -73,7 +74,7 @@ struct WindowRestoreLifetime {
     }
 
     var abandonedRestoreCount: Int {
-        pending != nil && pendingIsAbandoned ? 1 : 0
+        (pending != nil && pendingIsAbandoned) || overdueSequence == acceptanceSequence ? 1 : 0
     }
 
     var protectedEntry: WindowSessionEntry? {
@@ -96,6 +97,14 @@ struct WindowRestoreLifetime {
         return displaced
     }
 
+    /// An explicit switch preempted replay, but may still be refused or cancelled.
+    /// Retain the unseen identity without scheduling work or changing live preferences.
+    mutating func protectSupersededEntry(_ entry: WindowSessionEntry) {
+        guard !hasAcceptedRestore else { return }
+        _ = accept(entry, completion: nil)
+        _ = abandonOverdue()
+    }
+
     /// Ends execution without dispatch (explicit intent or close). Protection is unchanged.
     /// Returns the retired completion for the caller to invoke after this returns.
     mutating func retirePending() -> (() -> Void)? {
@@ -103,6 +112,18 @@ struct WindowRestoreLifetime {
         pending = nil
         pendingIsAbandoned = false
         return retired.completion
+    }
+
+    /// Stop waiting for overdue work without releasing its protected identity.
+    /// A running switch retains its permit until it actually returns.
+    mutating func abandonOverdue() -> (() -> Void)? {
+        guard hasUnfinishedExecution else { return nil }
+        overdueSequence = acceptanceSequence
+        inFlightAcceptances.removeAll()
+        let completion = pending?.completion
+        pending = nil
+        pendingIsAbandoned = false
+        return completion
     }
 
     /// Releases the pending completion while the entry keeps waiting for an accepted catalog.
@@ -127,6 +148,7 @@ struct WindowRestoreLifetime {
 
     mutating func finishDispatch(acceptanceSequence: UInt64) {
         inFlightAcceptances.remove(acceptanceSequence)
+        if overdueSequence == acceptanceSequence { overdueSequence = nil }
     }
 
     /// A real workspace selection was published. Releases protection only for acceptances
@@ -134,6 +156,7 @@ struct WindowRestoreLifetime {
     mutating func noteRealSelectionPublished(_ witness: SelectionWitness) {
         guard let protection, protection.acceptanceSequence <= witness.acceptanceSequence else { return }
         self.protection = nil
+        overdueSequence = nil
     }
 
     /// Session capture policy. Ephemeral exclusion wins over protection; protection overrides
