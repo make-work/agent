@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# Modified by Make Work Ltd.
 """RepoPrompt CE developer daemon.
 
 Implements repo-internal daemon/job mechanics, fake sleep validation support,
@@ -3956,6 +3957,7 @@ class OperationRegistry:
         "REPOPROMPT_CODEX_ARCH",
         "REPOPROMPT_CODEX_CACHE_ROOT",
         "REPOPROMPT_CLEAN_PUBLIC_SWIFTPM_BUILDS",
+        "REPOPROMPT_RELEASE_ARCHS",
     ]
     STYLE_ENV_KEYS = [
         "GITHUB_ACTIONS",

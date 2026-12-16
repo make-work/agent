@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# Modified by Make Work Ltd.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -54,7 +55,14 @@ require_exact_arch() {
 
 [[ -x "$RUN_WITHOUT_GITHUB_TOKENS" ]] || fail "missing token-scrubbing SwiftPM wrapper: $RUN_WITHOUT_GITHUB_TOKENS"
 [[ -x "$KEYBOARD_SHORTCUTS_PATCH_HELPER" ]] || fail "missing KeyboardShortcuts resource patch helper: $KEYBOARD_SHORTCUTS_PATCH_HELPER"
-[[ -x "$RESOURCE_COMPARATOR" ]] || fail "missing resource comparator: $RESOURCE_COMPARATOR"
+expected="${2:-arm64,x86_64}"
+case "$expected" in
+    arm64) architectures=(arm64) ;;
+    arm64,x86_64)
+        architectures=(arm64 x86_64)
+        [[ -x "$RESOURCE_COMPARATOR" ]] || fail "missing resource comparator: $RESOURCE_COMPARATOR" ;;
+    *) fail "Unsupported release architectures: $expected" ;;
+esac
 command -v "$LIPO" >/dev/null 2>&1 || fail "missing lipo command: $LIPO"
 command -v ditto >/dev/null 2>&1 || fail "missing ditto"
 
@@ -76,7 +84,7 @@ case "$CLEAN_PUBLIC_SWIFTPM_BUILDS" in
     *) fail "REPOPROMPT_CLEAN_PUBLIC_SWIFTPM_BUILDS must be 0 or 1" ;;
 esac
 run mkdir -p "$SCRATCH_ROOT"
-printf 'RepoPrompt CE universal public SwiftPM scratch\n' > "$SCRATCH_ROOT/$SCRATCH_SENTINEL_NAME"
+printf 'RepoPrompt CE public SwiftPM scratch\n' > "$SCRATCH_ROOT/$SCRATCH_SENTINEL_NAME"
 
 SWIFT_BUILD_ARGS=(-c release)
 if sentry_linking_enabled; then
@@ -85,7 +93,7 @@ fi
 
 ARM64_BIN_DIR=""
 X86_64_BIN_DIR=""
-for arch in arm64 x86_64; do
+for arch in "${architectures[@]}"; do
     scratch="$SCRATCH_ROOT/$arch"
     run env \
         REPOPROMPT_RUN_WITHOUT_GITHUB_TOKENS="$RUN_WITHOUT_GITHUB_TOKENS" \
@@ -113,7 +121,9 @@ for arch in arm64 x86_64; do
     require_exact_arch "$bin_dir/repoprompt-mcp" "$arch"
 done
 
-run "$RESOURCE_COMPARATOR" "$ARM64_BIN_DIR" "$X86_64_BIN_DIR"
+if [[ -n "$X86_64_BIN_DIR" ]]; then
+    run "$RESOURCE_COMPARATOR" "$ARM64_BIN_DIR" "$X86_64_BIN_DIR"
+fi
 
 staged_output="$(mktemp -d "$(dirname "$OUTPUT_DIR")/.public-release-products.XXXXXX")"
 cleanup() {
@@ -121,17 +131,15 @@ cleanup() {
 }
 trap cleanup EXIT
 
-run "$LIPO" -create \
-    "$ARM64_BIN_DIR/RepoPrompt" \
-    "$X86_64_BIN_DIR/RepoPrompt" \
-    -output "$staged_output/RepoPrompt"
-run "$LIPO" -create \
-    "$ARM64_BIN_DIR/repoprompt-mcp" \
-    "$X86_64_BIN_DIR/repoprompt-mcp" \
-    -output "$staged_output/repoprompt-mcp"
-run chmod +x "$staged_output/RepoPrompt" "$staged_output/repoprompt-mcp"
-require_exact_arch "$staged_output/RepoPrompt" "arm64,x86_64"
-require_exact_arch "$staged_output/repoprompt-mcp" "arm64,x86_64"
+for product in RepoPrompt repoprompt-mcp; do
+    if [[ -n "$X86_64_BIN_DIR" ]]; then
+        run "$LIPO" -create "$ARM64_BIN_DIR/$product" "$X86_64_BIN_DIR/$product" -output "$staged_output/$product"
+    else
+        run cp "$ARM64_BIN_DIR/$product" "$staged_output/$product"
+    fi
+    run chmod +x "$staged_output/$product"
+    require_exact_arch "$staged_output/$product" "$expected"
+done
 
 for resource in "$ARM64_BIN_DIR"/*.bundle "$ARM64_BIN_DIR/Sparkle.framework"; do
     [[ -e "$resource" ]] || continue
@@ -141,4 +149,4 @@ done
 run rm -rf "$OUTPUT_DIR"
 run mv "$staged_output" "$OUTPUT_DIR"
 trap - EXIT
-printf 'OK: universal SwiftPM release products created at %s\n' "$OUTPUT_DIR"
+printf 'OK: %s SwiftPM release products created at %s\n' "$expected" "$OUTPUT_DIR"

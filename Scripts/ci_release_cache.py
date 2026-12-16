@@ -14,6 +14,13 @@ import subprocess
 
 POLICY_FILES = (
     'Scripts/ci_release_cache.py',
+    '.github/workflows/makework-qa.yml',
+    'Scripts/makework_artifact.py',
+    'Scripts/load_release_metadata.sh',
+    'Scripts/codex_runtime_artifact.py',
+    'Scripts/validate_app_architectures.sh',
+    'Scripts/validate_staged_release.sh',
+    'Scripts/write_app_artifact_manifest.py',
     'Scripts/build_swiftpm_release_products.sh',
     'Scripts/patch_keyboard_shortcuts_resource_lookup.sh',
     'Scripts/run_without_github_tokens.sh',

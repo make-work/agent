@@ -91,8 +91,13 @@ grep -F "rust-v${codex_manifest_version}" docs/releasing.md >/dev/null ||
     fail "docs/releasing.md is missing the pinned Codex release"
 grep -F 'Contents/Resources/BundledRuntimes/Codex/<target>/' docs/releasing.md >/dev/null ||
     fail "docs/releasing.md is missing the target-specific bundled Codex layout"
-grep -F 'CODEX_BUNDLE_ARCH="all"' Scripts/package_app.sh >/dev/null ||
-    fail "public packaging must select all pinned Codex targets"
+source Scripts/load_release_metadata.sh
+configure_release_architectures
+[[ "$CODEX_BUNDLE_ARCH" == all && "$RELEASE_ARCHS" == arm64,x86_64 ]] || fail 'Universal release must include both targets'
+configure_release_architectures arm64
+[[ "$CODEX_BUNDLE_ARCH" == arm64 && "$RELEASE_ARCHS" == arm64 ]] || fail 'Make Work QA must include only arm64'
+grep -F 'configure_release_architectures' Scripts/package_app.sh >/dev/null ||
+    fail "public packaging must select the release Codex targets"
 grep -F 'stage-bundle' Scripts/package_app.sh >/dev/null ||
     fail "packaging must use the authoritative Codex bundle staging helper"
 for script in \
@@ -104,14 +109,19 @@ for script in \
     Scripts/validate_staged_release.sh; do
     grep -F 'verify-bundle' "$script" >/dev/null ||
         fail "$script must verify the target-specific Codex bundle contract"
-    grep -F -- '--arch all' "$script" >/dev/null ||
-        fail "$script must require both pinned Codex targets"
+    case "$script" in
+        Scripts/release.sh|Scripts/sign_staged_release.sh|Scripts/validate_staged_release.sh)
+            grep -Eq '^[[:space:]]*configure_release_architectures$' "$script" ||
+                fail "$script must default to universal release policy"
+            grep -F -- '--arch "$CODEX_BUNDLE_ARCH"' "$script" >/dev/null || fail "$script must verify the selected targets" ;;
+        *) grep -F -- '--arch all' "$script" >/dev/null || fail "$script must require both pinned Codex targets" ;;
+    esac
     if grep -F -- '--arch aarch64-apple-darwin' "$script" >/dev/null; then
         fail "$script must not validate only the arm64 Codex package"
     fi
 done
 
-grep -F 'list-bundle-signing-plan --arch all' Scripts/sign_staged_release.sh >/dev/null ||
+grep -F 'list-bundle-signing-plan --arch "$CODEX_BUNDLE_ARCH"' Scripts/sign_staged_release.sh >/dev/null ||
     fail "Developer ID signing must enumerate every manifest-owned Codex Mach-O with its entitlement profile"
 grep -F 'sign_path "$CODEX_BUNDLE/$relative_path"' Scripts/sign_staged_release.sh >/dev/null ||
     fail "Developer ID signing must sign each enumerated Codex Mach-O at its final bundle path"

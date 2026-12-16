@@ -56,7 +56,7 @@ class ReleaseBuildCachePolicyTests(unittest.TestCase):
                 sentinel = root / ".build/public-release-swiftpm/previous-build"
                 sentinel.parent.mkdir(parents=True)
                 sentinel.touch()
-                client_env = {"PATH": f"{scripts}:{os.environ['PATH']}"}
+                client_env = {"PATH": f"{scripts}:{os.environ['PATH']}", "REPOPROMPT_RELEASE_ARCHS": "arm64"}
                 if requested is not None:
                     client_env[policy] = requested
                 with mock.patch.dict(os.environ, client_env, clear=True):
@@ -66,11 +66,79 @@ class ReleaseBuildCachePolicyTests(unittest.TestCase):
                 }))
                 with mock.patch.dict(os.environ, {policy: "1" if requested == "0" else "0"}):
                     argv, _, cwd, environment, _ = conductor.OperationRegistry(root).prepare(request)
+                self.assertEqual(environment.get('REPOPROMPT_RELEASE_ARCHS'), 'arm64')
                 result = subprocess.run(argv, cwd=cwd, env=environment,
                                         capture_output=True, text=True, timeout=10)
                 self.assertEqual(result.returncode, 77, result.stdout + result.stderr)
                 self.assertEqual(sentinel.exists(), keeps_cache, result.stdout + result.stderr)
                 self.assertTrue((sentinel.parent / ".repoprompt-public-swiftpm-scratch").is_file())
+
+    def test_arm64_builder_skips_intel_comparison_and_merge(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            output = root / 'products'
+            wrapper = root / 'wrapper'
+            wrapper.write_text('''#!/bin/bash
+set -eu
+[[ $1 == swift && $2 == build && $5 == --arch && $6 == arm64 && $7 == --scratch-path ]] || exit 80
+mkdir -p "$8/bin/Resources.bundle"
+case "$9" in
+    --show-bin-path) echo "$8/bin" ;;
+    --product) echo "${FAKE_ARCH:-arm64}" > "$8/bin/${10}" ;;
+    *) exit 81 ;;
+esac
+''')
+            lipo = root / 'lipo'
+            lipo.write_text('#!/bin/bash\n[[ $1 == -archs ]] || exit 82\ncat "$2"\n')
+            ditto = root / 'ditto'
+            ditto.write_text('#!/bin/bash\ncp -R "$1" "$2"\n')
+            for tool in (wrapper, lipo, ditto):
+                tool.chmod(0o755)
+            env = dict(PATH=f"{root}:{os.environ['PATH']}", REPOPROMPT_RELEASE_SOURCE_ROOT=directory,
+                       REPOPROMPT_RUN_WITHOUT_GITHUB_TOKENS=str(wrapper), LIPO=str(lipo),
+                       REPOPROMPT_KEYBOARD_SHORTCUTS_PATCH_HELPER='/usr/bin/true',
+                       REPOPROMPT_SWIFTPM_RESOURCE_COMPARATOR='/usr/bin/false')
+            command = ['bash', SCRIPT_DIR / 'build_swiftpm_release_products.sh', output, 'arm64']
+            result = subprocess.run(command, env=env, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertFalse((root / '.build/public-release-swiftpm/x86_64').exists())
+            self.assertTrue((output / 'Resources.bundle').is_dir())
+            for name in ('RepoPrompt', 'repoprompt-mcp'):
+                self.assertEqual((output / name).read_text().strip(), 'arm64')
+                self.assertTrue(os.access(output / name, os.X_OK))
+            for wrong in ('x86_64', 'arm64 x86_64'):
+                result = subprocess.run(command, env={**env, 'FAKE_ARCH': wrong}, capture_output=True, text=True)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn('unexpected architecture set', result.stderr)
+
+    @unittest.skipUnless(sys.platform == 'darwin', 'PlistBuddy is macOS-only')
+    def test_arm64_candidate_keeps_universal_sparkle(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            app = Path(directory)
+            contents = app / 'Contents'
+            (contents / 'MacOS').mkdir(parents=True)
+            (contents / 'Info.plist').write_bytes(plistlib.dumps({'CFBundleExecutable': 'RepoPrompt'}))
+            framework = contents / 'Frameworks/Sparkle.framework/Versions/B'
+            for name in ('Sparkle', 'Autoupdate', 'Updater.app/Contents/MacOS/Updater',
+                         'XPCServices/Installer.xpc/Contents/MacOS/Installer',
+                         'XPCServices/Downloader.xpc/Contents/MacOS/Downloader'):
+                path = framework / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text('x86_64 arm64\n')
+                path.chmod(0o755)
+            lipo = app / 'lipo'
+            lipo.write_text('#!/bin/bash\ncat "$2"\n')
+            lipo.chmod(0o755)
+            command = ['bash', SCRIPT_DIR / 'validate_app_architectures.sh', app]
+            for slices in ('arm64', 'arm64 x86_64', 'x86_64'):
+                for name in ('RepoPrompt', 'repoprompt-mcp'):
+                    binary = contents / 'MacOS' / name
+                    binary.write_text(slices + '\n')
+                    binary.chmod(0o755)
+                for args, expected in [([], 'arm64 x86_64'), (['arm64'], 'arm64')]:
+                    result = subprocess.run(command + args, env=dict(os.environ, LIPO=str(lipo)),
+                                            capture_output=True, text=True)
+                    self.assertEqual(result.returncode == 0, slices == expected, result.stderr)
 
     def test_release_cache_policy_changes_request_identity(self) -> None:
         registry = conductor.OperationRegistry(ROOT_DIR)

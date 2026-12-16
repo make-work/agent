@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# Modified by Make Work Ltd.
 set -euo pipefail
 
 APP_BUNDLE="${1:-}"
@@ -11,7 +12,7 @@ fail() {
     exit 1
 }
 
-[[ -n "$APP_BUNDLE" ]] || fail "usage: $0 <app-bundle> [arm64,x86_64|matching] [label]"
+[[ -n "$APP_BUNDLE" ]] || fail "usage: $0 <app-bundle> [arm64,x86_64|arm64|matching] [label]"
 [[ -d "$APP_BUNDLE" ]] || fail "missing app bundle: $APP_BUNDLE"
 command -v "$LIPO" >/dev/null 2>&1 || fail "missing lipo command: $LIPO"
 
@@ -57,19 +58,19 @@ if [[ "$EXPECTED" == "matching" ]]; then
 fi
 
 EXPECTED="$(normalize_list "$EXPECTED")"
-[[ "$EXPECTED" == "arm64,x86_64" ]] || fail "public architecture policy must be exactly arm64,x86_64, got $EXPECTED"
+[[ "$EXPECTED" == "arm64,x86_64" || "$EXPECTED" == arm64 ]] || fail "unsupported architecture policy: $EXPECTED"
+[[ "$MAIN_ARCHES" == "$EXPECTED" ]] || fail "$LABEL expected architectures $EXPECTED, got $MAIN_ARCHES"
 
-MACHO_PATHS=(
-    "$MAIN"
-    "$HELPER"
+# The pinned Sparkle distribution stays universal even for Apple Silicon QA.
+SPARKLE_PATHS=(
     "$APP_BUNDLE/Contents/Frameworks/Sparkle.framework/Versions/B/Sparkle"
     "$APP_BUNDLE/Contents/Frameworks/Sparkle.framework/Versions/B/Autoupdate"
     "$APP_BUNDLE/Contents/Frameworks/Sparkle.framework/Versions/B/Updater.app/Contents/MacOS/Updater"
     "$APP_BUNDLE/Contents/Frameworks/Sparkle.framework/Versions/B/XPCServices/Installer.xpc/Contents/MacOS/Installer"
     "$APP_BUNDLE/Contents/Frameworks/Sparkle.framework/Versions/B/XPCServices/Downloader.xpc/Contents/MacOS/Downloader"
 )
-for path in "${MACHO_PATHS[@]}"; do
-    require_arches "$path" "$EXPECTED"
+for path in "${SPARKLE_PATHS[@]}"; do
+    require_arches "$path" "arm64,x86_64"
 done
 
-printf 'OK: %s passed universal architecture policy: %s\n' "$LABEL" "$EXPECTED"
+printf 'OK: %s passed architecture policy: %s\n' "$LABEL" "$EXPECTED"

@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# Modified by Make Work Ltd.
 set -euo pipefail
 
 CONF="${1:-debug}"
@@ -238,25 +239,24 @@ SWIFT_BUILD_ARGS=(-c "$CONF")
 if sentry_linking_enabled; then
     SWIFT_BUILD_ARGS+=(-debug-info-format dwarf)
 fi
-PUBLIC_UNIVERSAL_RELEASE=0
+PUBLIC_RELEASE=0
 ARCHITECTURE_POLICY="matching"
 if (( IS_RELEASE )) && (( ! USE_LOCAL_SELF_SIGNED_RELEASE )); then
-    PUBLIC_UNIVERSAL_RELEASE=1
-    ARCHITECTURE_POLICY="arm64,x86_64"
+    PUBLIC_RELEASE=1
+    configure_release_architectures "${2:-}"
+    ARCHITECTURE_POLICY="$RELEASE_ARCHS"
+    [[ "$RELEASE_ARCHS" != arm64 || "$USE_ADHOC_SIGNING" == 1 ]] || fail 'arm64 requires an ad-hoc candidate'
 fi
 
 CODEX_ARTIFACT_TOOL="$CONTROL_PLANE_SCRIPTS_DIR/codex_runtime_artifact.py"
 CODEX_MANIFEST="$ROOT_DIR/Vendor/Codex/manifest.json"
 CODEX_VERSION="$(python3 "$CODEX_ARTIFACT_TOOL" --manifest "$CODEX_MANIFEST" manifest-version)"
 CODEX_CACHE_ROOT="${REPOPROMPT_CODEX_CACHE_ROOT:-$ROOT_DIR/.build/codex-runtime}"
-CODEX_BUNDLE_ARCH="${REPOPROMPT_CODEX_ARCH:-}"
-if (( PUBLIC_UNIVERSAL_RELEASE )); then
-    if [[ -n "$CODEX_BUNDLE_ARCH" && "$CODEX_BUNDLE_ARCH" != "all" ]]; then
-        fail "Public universal release packaging requires REPOPROMPT_CODEX_ARCH=all when explicitly set"
-    fi
-    CODEX_BUNDLE_ARCH="all"
-elif [[ -z "$CODEX_BUNDLE_ARCH" ]]; then
-    CODEX_BUNDLE_ARCH="host"
+if (( PUBLIC_RELEASE )); then
+    [[ "${REPOPROMPT_CODEX_ARCH:-$CODEX_BUNDLE_ARCH}" == "$CODEX_BUNDLE_ARCH" ]] ||
+        fail "Release packaging requires REPOPROMPT_CODEX_ARCH=$CODEX_BUNDLE_ARCH"
+else
+    CODEX_BUNDLE_ARCH="${REPOPROMPT_CODEX_ARCH:-host}"
 fi
 CODEX_APP_DIR=""
 phase "Acquiring pinned Codex $CODEX_VERSION package artifacts"
@@ -265,14 +265,14 @@ run python3 "$CODEX_ARTIFACT_TOOL" --manifest "$CODEX_MANIFEST" acquire \
 
 # KeyboardShortcuts' default Bundle.module lookup does not match RepoPrompt's
 # packaged resource layout. Host-native builds patch the default checkout below;
-# the universal builder patches each isolated architecture checkout before compiling.
-if (( PUBLIC_UNIVERSAL_RELEASE )); then
-    phase "Building universal public release products in isolated SwiftPM directories"
+# the public builder patches each isolated architecture checkout before compiling.
+if (( PUBLIC_RELEASE )); then
+    phase "Building $ARCHITECTURE_POLICY public release products in isolated SwiftPM directories"
     BUILD_DIR="$ROOT_DIR/.build/public-release-products/release"
     run env \
         REPOPROMPT_RELEASE_SOURCE_ROOT="$ROOT_DIR" \
         REPOPROMPT_RUN_WITHOUT_GITHUB_TOKENS="$RUN_WITHOUT_GITHUB_TOKENS" \
-        "$CONTROL_PLANE_SCRIPTS_DIR/build_swiftpm_release_products.sh" "$BUILD_DIR"
+        "$CONTROL_PLANE_SCRIPTS_DIR/build_swiftpm_release_products.sh" "$BUILD_DIR" "$ARCHITECTURE_POLICY"
 else
     phase "Patching KeyboardShortcuts resource lookup"
     run "$CONTROL_PLANE_SCRIPTS_DIR/patch_keyboard_shortcuts_resource_lookup.sh" "$ROOT_DIR"
@@ -287,7 +287,7 @@ else
     echo_cmd "$RUN_WITHOUT_GITHUB_TOKENS" swift build -c "$CONF" --show-bin-path
     BUILD_DIR="$("$RUN_WITHOUT_GITHUB_TOKENS" swift build -c "$CONF" --show-bin-path)"
 fi
-if (( PUBLIC_UNIVERSAL_RELEASE )); then
+if (( PUBLIC_RELEASE )); then
     APP_BUNDLE="$ROOT_DIR/.build/release/$APP_NAME.app"
 elif (( IS_RELEASE )); then
     APP_BUNDLE="$BUILD_DIR/$APP_NAME.app"
@@ -308,7 +308,7 @@ generate_sentry_debug_symbols(){
         [[ -f "$BUILD_DIR/$exe" ]] || fail "Missing built executable for dSYM generation: $BUILD_DIR/$exe"
         run xcrun dsymutil "$BUILD_DIR/$exe" -o "$SENTRY_SYMBOLS_DIR/$exe.dSYM"
     done
-    if (( PUBLIC_UNIVERSAL_RELEASE )); then
+    if (( PUBLIC_RELEASE )); then
         local sparkle_dsym="$ROOT_DIR/Vendor/Sparkle/Sparkle.xcframework/macos-arm64_x86_64/dSYMs/Sparkle.framework.dSYM"
         [[ -f "$sparkle_dsym/Contents/Resources/DWARF/Sparkle" ]] ||
             fail "Missing vendored Sparkle framework dSYM payload: $sparkle_dsym"
@@ -557,7 +557,7 @@ run python3 "$CODEX_ARTIFACT_TOOL" --manifest "$CODEX_MANIFEST" verify-bundle \
     --arch "$CODEX_BUNDLE_ARCH" --bundle "$CODEX_APP_DIR"
 verify_signed_app_identity
 run "$CONTROL_PLANE_SCRIPTS_DIR/validate_app_architectures.sh" "$APP_BUNDLE" "$ARCHITECTURE_POLICY" "Post-sign packaged app"
-if (( PUBLIC_UNIVERSAL_RELEASE )); then
+if (( PUBLIC_RELEASE )); then
     run "$CONTROL_PLANE_SCRIPTS_DIR/write_app_artifact_manifest.py" write \
         --app "$APP_BUNDLE" \
         --output "$ARTIFACT_MANIFEST" \

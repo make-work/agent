@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# Modified by Make Work Ltd.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -91,6 +92,13 @@ else
 fi
 source "$SCRIPT_DIR/load_release_metadata.sh"
 load_release_metadata "$APPROVED_SOURCE_ROOT"
+if [[ $# == 1 && $1 == --makework ]]; then
+    [[ -z "$TIP_ROLLOUT_DECLARATION_NAME" ]] || fail 'Mixed Make Work and Tip policy'
+    configure_release_architectures arm64
+else
+    [[ $# == 0 ]] || fail 'Unknown staged validation arguments'
+    configure_release_architectures
+fi
 if [[ -n "${REPOPROMPT_RELEASE_BUILD_NUMBER_OVERRIDE:-}" ]]; then
     BUILD_NUMBER="$REPOPROMPT_RELEASE_BUILD_NUMBER_OVERRIDE"
 fi
@@ -195,15 +203,15 @@ fi
 
 "$SCRIPT_DIR/validate_required_swiftpm_resource_bundles.sh" "$APP_BUNDLE" "Staged app SwiftPM resource bundle layout"
 "$SCRIPT_DIR/validate_embedded_mcp_helper_layout.sh" "$APP_BUNDLE" "Staged app MCP helper layout"
-"$SCRIPT_DIR/validate_app_architectures.sh" "$APP_BUNDLE" "arm64,x86_64" "Staged public app"
+"$SCRIPT_DIR/validate_app_architectures.sh" "$APP_BUNDLE" "$RELEASE_ARCHS" "Staged public app"
 python3 "$SCRIPT_DIR/codex_runtime_artifact.py" \
     --manifest "$APPROVED_SOURCE_ROOT/Vendor/Codex/manifest.json" verify-bundle \
-    --arch all \
+    --arch "$CODEX_BUNDLE_ARCH" \
     --bundle "$APP_BUNDLE/Contents/Resources/BundledRuntimes/Codex"
 "$SCRIPT_DIR/write_app_artifact_manifest.py" verify \
     --app "$APP_BUNDLE" \
     --manifest "$ROOT_DIR/.build/release/$APP_NAME-artifact-manifest.json" \
-    --expected-architectures "arm64,x86_64"
+    --expected-architectures "$RELEASE_ARCHS"
 
 [[ "$(cat "$ROOT_DIR/RELEASE_COMMIT")" == "$RELEASE_COMMIT" ]] ||
     fail "Staged release commit does not match approved commit"

@@ -63,21 +63,23 @@ class SigningTests(unittest.TestCase):
             profile.touch()
             env = dict(SIGN_IDENTITY=mw.LABEL, REPOPROMPT_PROVISIONING_PROFILE=str(profile))
             mw.context(env)
-            for key in ('SENTRY_DSN', 'LOCAL_SELF_SIGNED_RELEASE', 'REPOPROMPT_IDENTITY_MIGRATION_PHASE',
+            for key in ('REPOPROMPT_CODEX_ARCH', 'REPOPROMPT_RELEASE_ARCHS', 'REPOPROMPT_EXPECTED_ARCHITECTURES',
+                        'SENTRY_DSN', 'LOCAL_SELF_SIGNED_RELEASE', 'REPOPROMPT_IDENTITY_MIGRATION_PHASE',
                         'REPOPROMPT_TIP_ARCHIVE_CONTRACT', 'REPOPROMPT_STABLE_RELEASE_CONTEXT', 'SIGN_IDENTITY',
                         'REPOPROMPT_RELEASE_BUILD_NUMBER_OVERRIDE', 'EXPECTED_SIGN_IDENTITY', 'BUNDLE_ID'):
                 with self.assertRaises(SystemExit):
                     mw.context({**env, key: 'bad'})
 
     def test_unsigned_metadata_and_extra_code(self):
-        with tempfile.TemporaryDirectory() as tmp, patch.object(mw, 'run'), patch.object(subprocess, 'check_output', return_value=b'Signature=adhoc\n'):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(mw, 'run'), patch.object(mw, 'output', return_value=b'arm64'), \
+                patch.object(subprocess, 'check_output', return_value=b'Signature=adhoc\n'):
             app = Path(tmp)
             (app / 'Contents').mkdir()
             info = app / 'Contents/Info.plist'
             info.write_bytes(plistlib.dumps(dict(RepoPromptSigningMode='release-candidate-adhoc',
                                                  RepoPromptIdentityMigrationPhase='disabled', RepoPromptSentryDSN='')))
             mw.candidate(app)
-            with patch.object(subprocess, 'check_output', side_effect=[b'Signature=adhoc'] * 3 + [b'Authority=other']):
+            with patch.object(subprocess, 'check_output', side_effect=[b'Signature=adhoc', b'Authority=other']):
                 with self.assertRaisesRegex(SystemExit, 'ad-hoc candidate'):
                     mw.candidate(app)
             for name in ('hidden', 'embedded.provisionprofile', 'RepoPromptIdentityAnchor'):
@@ -197,7 +199,7 @@ class SigningTests(unittest.TestCase):
             ticket = app / 'Contents/CodeResources'
             smoke, validated = [], []
 
-            def run(tool, *args, umask=None):
+            def run(tool, *args, umask=None, env=None):
                 if tool == 'xcrun' and args[:2] == ('stapler', 'staple'):
                     ticket.write_bytes(b'synthetic ticket')
                     ticket.chmod(0o600)
@@ -217,6 +219,7 @@ class SigningTests(unittest.TestCase):
                     output.write_bytes(b'synthetic manifest')
                     output.chmod(0o666 & ~umask)
                 elif tool == mw.SCRIPTS / 'smoke_packaged_mcp_roundtrip.sh':
+                    self.assertEqual(env['REPOPROMPT_EXPECTED_ARCHITECTURES'], 'arm64')
                     smoke.append(args[-1])
             with patch.object(mw, 'run', run):
                 previous = os.umask(0o077)
@@ -250,7 +253,7 @@ class SigningTests(unittest.TestCase):
             receipt.write_text(json.dumps(dict(commit='approved', stage='hash', archive=mw.digest(root / mw.ZIP),
                                                manifest=mw.digest(root / mw.MANIFEST), notary=str(uuid.uuid4()))))
             expected = mw.digest(receipt)
-            def run(tool, *args):
+            def run(tool, *args, env=None):
                 if tool == 'ditto':
                     (Path(args[-1]) / mw.FINAL).mkdir()
                 if str(tool).endswith('smoke_packaged_mcp_roundtrip.sh'):
@@ -277,10 +280,14 @@ class SigningTests(unittest.TestCase):
             helper = root / 'Contents/MacOS/repoprompt-mcp'
             helper.parent.mkdir(parents=True)
             helper.touch()
+            for wrong in (b'x86_64', b'x86_64 arm64'):
+                for pair, name in [([wrong, b'arm64'], 'RepoPrompt'), ([b'arm64', wrong], 'repoprompt-mcp')]:
+                    for verify in (mw.candidate, mw.signed):
+                        output.side_effect = pair
+                        with self.assertRaisesRegex(SystemExit, name + ' architectures'):
+                            verify(root)
+            output.side_effect = None
             output.return_value = b'arm64'
-            with self.assertRaisesRegex(SystemExit, 'MCP architectures'):
-                mw.signed(root)
-            output.return_value = b'x86_64 arm64'
             run.side_effect = [None, None, subprocess.CalledProcessError(1, 'dummy')]
             with self.assertRaises(subprocess.CalledProcessError):
                 mw.signed(root)
@@ -358,7 +365,8 @@ esac''',
         workflow = (workflows / 'makework-qa.yml').read_text()
         build, rest = workflow.split('\n  sign:\n')
         sign, qualify = rest.split('\n  qualify:\n')
-        self.assertIn('on:\n  workflow_dispatch:\n\npermissions:\n  contents: read', build)
+        self.assertIn('on:\n  workflow_dispatch:\n    inputs:\n      clean_cache:', build)
+        self.assertIn('permissions:\n  contents: read', build)
         for gate in ("github.repository == 'make-work/agent'", "github.ref == 'refs/heads/main'", 'github.ref_protected'):
             self.assertIn(gate, build)
             self.assertIn(gate, sign)
@@ -391,10 +399,59 @@ esac''',
         self.assertEqual(set(re.findall(r'secrets\.(\w+)', sign)), set(setup.NAMES))
         self.assertLess(sign.index('makework_artifact.py check'), sign.index('secrets.'))
         self.assertNotIn('setup_makework_signing.py', workflow)
-        self.assertNotRegex(workflow, r'publish|: write|release\.sh|pull_request|actions/cache|CI_KEYCHAIN_PASSWORD')
+        self.assertNotRegex(workflow, r'publish|: write|release\.sh|pull_request|CI_KEYCHAIN_PASSWORD')
         for ref in re.findall(r'uses: (.*)', workflow):
-            self.assertRegex(ref, r'^actions/[\w-]+@[a-f0-9]{40}$')
+            self.assertRegex(ref, r'^actions/[\w-]+(?:/(?:restore|save))?@[a-f0-9]{40}$')
 
+
+    def test_cache_is_confined_to_the_credential_free_build(self):
+        path = mw.ROOT / '.github/workflows/makework-qa.yml'
+        # macOS ships Ruby's YAML parser. YAML 1.1 reads the key 'on' as true.
+        workflow = json.loads(subprocess.check_output([
+            '/usr/bin/ruby', '-ryaml', '-rjson', '-e', 'puts JSON.generate(YAML.safe_load(File.read(ARGV[0])))', path]))
+        trigger = workflow.get('on', workflow.get('true'))
+        self.assertEqual(set(trigger), {'workflow_dispatch'})
+        clean = trigger['workflow_dispatch']['inputs']['clean_cache']
+        self.assertEqual(clean['type'], 'boolean')
+        self.assertIs(clean['default'], False)
+        jobs = workflow['jobs']
+        steps = jobs['build']['steps']
+        caches = [(job, step) for job, config in jobs.items() for step in config['steps']
+                  if step.get('uses', '').lower().startswith('actions/cache')]
+        pin = '55cc8345863c7cc4c66a329aec7e433d2d1c52a9'
+        self.assertEqual([(job, step['uses']) for job, step in caches],
+                         [('build', f'actions/cache/{op}@{pin}') for op in ('restore', 'save')])
+        restore, save = [step for _, step in caches]
+        prefix = 'makework-arm64-${{ steps.compatibility.outputs.key }}-'
+        scratch = '.build/public-release-swiftpm'
+        self.assertEqual(restore['with'], {'path': scratch, 'key': prefix + '${{ github.sha }}', 'restore-keys': prefix})
+        self.assertEqual(save['with'], {'path': scratch, 'key': '${{ steps.swiftpm.outputs.cache-primary-key }}'})
+        self.assertEqual(restore['id'], 'swiftpm')
+        self.assertEqual(restore['if'], '${{ !inputs.clean_cache }}')
+        self.assertEqual(save['if'], "${{ !inputs.clean_cache && steps.swiftpm.outputs.cache-hit != 'true' }}")
+        key = next(step for step in steps if step.get('id') == 'compatibility')
+        self.assertIn('Scripts/ci_release_cache.py --sentry 0', key['run'])
+        self.assertEqual(key['if'], restore['if'])
+        build = next(step for step in steps if './conductor release artifact' in step.get('run', ''))
+        self.assertEqual(build['env']['REPOPROMPT_RELEASE_ARCHS'], 'arm64')
+        self.assertEqual(build['env']['REPOPROMPT_CLEAN_PUBLIC_SWIFTPM_BUILDS'], "${{ inputs.clean_cache && '1' || '0' }}")
+        stage = next(step for step in steps if step.get('id') == 'stage')
+        self.assertTrue(steps.index(key) < steps.index(restore) < steps.index(build) < steps.index(stage) < steps.index(save))
+
+    def test_codex_inventory_and_signing_plan_exclude_intel(self):
+        tool = [sys.executable, '-I', '-B', mw.SCRIPTS / 'codex_runtime_artifact.py']
+        plan = subprocess.check_output([*tool, 'list-bundle-signing-plan', '--arch', mw.ARCHS], text=True).splitlines()
+        self.assertTrue(plan)
+        self.assertEqual({line.split('/')[0] for line in plan}, {'aarch64-apple-darwin'})
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            root.chmod(0o755)
+            for arch in ('aarch64', 'x86_64'):
+                (root / (arch + '-apple-darwin')).mkdir()
+            result = subprocess.run([*tool, 'verify-bundle', '--arch', mw.ARCHS, '--bundle', root],
+                                    capture_output=True, text=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("extra=['x86_64-apple-darwin']", result.stderr)
 
     def test_public_transfers_have_fixed_files_names_and_retention(self):
         workflow = (mw.ROOT / '.github/workflows/makework-qa.yml').read_text()
