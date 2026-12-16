@@ -18,9 +18,12 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+SCRIPT_DIR = Path(__file__).resolve().parent
+if __name__ == '__main__' and sys.flags.isolated:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
 import conductor
 
-SCRIPT_DIR = Path(__file__).resolve().parent
 ROOT_DIR = SCRIPT_DIR.parent
 ROLLOUT_TOOL = SCRIPT_DIR / "stable_rollout.py"
 POLICY = SCRIPT_DIR / "apple_identity_policy.json"

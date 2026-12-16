@@ -8,11 +8,15 @@ from pathlib import Path
 import plistlib
 import re
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
 import uuid
 import zipfile
+
+if __name__ == '__main__' and sys.flags.isolated:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import makework_artifact as mw
 import setup_makework_signing as setup
@@ -266,9 +270,27 @@ esac''',
                 self.assertFalse(list(root.glob('makework.*')))
             self.assertEqual((root / 'events').read_text().splitlines(), ['restored', 'deleted'])
 
-    def test_only_manual_workflow_has_one_protected_job(self):
+    def test_only_two_manual_workflows_and_status_uses_only_notary_secrets(self):
         workflows = mw.ROOT / '.github/workflows'
-        self.assertEqual([p.name for p in workflows.iterdir()], ['makework-qa.yml'])
+        self.assertEqual(sorted(p.name for p in workflows.iterdir()), ['makework-notary-status.yml', 'makework-qa.yml'])
+        status = (workflows / 'makework-notary-status.yml').read_text()
+        self.assertIn('on:\n  workflow_dispatch:\n    inputs:\n      submission_id:', status)
+        self.assertIn('        required: true\n        type: string\n\npermissions:\n  contents: read', status)
+        self.assertIn("if: github.event_name == 'workflow_dispatch' && github.repository == 'make-work/agent' && "
+                      "github.ref == 'refs/heads/main' && github.ref_protected", status)
+        self.assertIn('runs-on: macos-26\n    timeout-minutes: 15\n    environment: makework-signing', status)
+        self.assertIn('actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd', status)
+        self.assertIn('ref: ${{ github.sha }}\n          persist-credentials: false', status)
+        self.assertEqual(status.count('uses:'), 1)
+        self.assertEqual(status.count('run:'), 1)
+        self.assertIn('run: bash Scripts/makework_ci.sh notary-status', status)
+        self.assertEqual(status.count('inputs.'), 1)
+        self.assertIn('SUBMISSION_ID: ${{ inputs.submission_id }}', status)
+        self.assertEqual(set(re.findall(r'secrets\.(\w+)', status)), set(setup.NAMES[3:]))
+        self.assertNotRegex(status, r'(?i)p12|provision|developer_id|stage_sha|upload-artifact|: write|pull_request|push:')
+
+    def test_qa_workflow_has_one_protected_job(self):
+        workflows = mw.ROOT / '.github/workflows'
         workflow = (workflows / 'makework-qa.yml').read_text()
         build, rest = workflow.split('\n  sign:\n')
         sign, qualify = rest.split('\n  qualify:\n')
@@ -277,6 +299,7 @@ esac''',
             self.assertIn(gate, build)
             self.assertIn(gate, sign)
         self.assertIn('needs: build', sign)
+        self.assertIn('timeout-minutes: 120\n', sign)
         self.assertIn('needs: [build, sign]', qualify)
         self.assertIn('if: success() && needs.build.outputs.artifact != \'\'', sign)
         self.assertIn('if: success() && needs.sign.outputs.artifact != \'\'', qualify)
@@ -330,6 +353,149 @@ esac''',
         self.assertNotIn('MakeWork-QA-', sign)
 
 
+class NotaryTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.uuid = str(uuid.uuid4())
+        self.events = self.root / 'events'
+        for tool, path in [('rm', '/bin/rm'), ('mktemp', '/usr/bin/mktemp')]:
+            (self.root / tool).symlink_to(path)
+        # Only JSON parsing reaches Python. Submission, key decoding and finish are fixtures.
+        stubs = {
+            'base64': 'echo decode >> "$RUNNER_TEMP/events"; printf fixture',
+            'ditto': ':',
+            'python3': '''if [[ $2 == Scripts/makework_artifact.py ]]; then
+    [[ $3 == finish ]] || exit 70
+    if compgen -G "$RUNNER_TEMP/makework.*/key.p8" >/dev/null; then exit 77; fi
+    echo finish >> "$RUNNER_TEMP/events"
+    exit 0
+fi
+exec "$INTERPRETER" "$@"''',
+            'xcrun': '''[[ $1 == notarytool && -z ${NOTARYTOOL_PRIVATE_KEY_BASE64:-} ]] || exit 71
+[[ $* == *"--key-id synthetic --issuer synthetic"* ]] || exit 72
+[[ -z ${NOTARYTOOL_KEY_ID:-} && -z ${NOTARYTOOL_ISSUER_ID:-} ]] || exit 78
+compgen -G "$RUNNER_TEMP/makework.*/key.p8" >/dev/null || exit 79
+case "$2" in
+    info|log) [[ $3 == "$EXPECTED_ID" ]] || exit 73 ;;
+    submit) [[ $* == *"--wait --timeout 90m"* ]] || exit 74 ;;
+    *) exit 75 ;;
+esac
+echo "$2" >> "$RUNNER_TEMP/events"
+echo "synthetic private $2 diagnostic" >&2
+if [[ $2 == log ]]; then printf '%s' "$REPORT"; exit 0; fi
+[[ $* == *"--output-format json"* ]] || exit 76
+printf '%s' "$RESPONSE"
+exit "$RESULT"''',
+        }
+        for name, script in stubs.items():
+            path = self.root / name
+            path.write_text('#!/bin/bash\n' + script + '\n')
+            path.chmod(0o755)
+
+    def invoke(self, status, *, submit=False, code=0, raw=None, **overrides):
+        env = dict(PATH=str(self.root), RUNNER_TEMP=str(self.root), GITHUB_ACTIONS='true', RUNNER_ENVIRONMENT='github-hosted',
+                   GITHUB_REPOSITORY='make-work/agent', GITHUB_REF='refs/heads/main', GITHUB_REF_PROTECTED='true',
+                   GITHUB_EVENT_NAME='workflow_dispatch', GITHUB_SHA='a' * 40, INTERPRETER=sys.executable,
+                   RESULT=str(code), RESPONSE=json.dumps(dict(id=self.uuid, status=status, message='synthetic result',
+                                                              extra='synthetic')) if raw is None else raw,
+                   REPORT=json.dumps(dict(jobId=self.uuid.upper(), status=status, statusCode=4000,
+                                          statusSummary='synthetic summary', ticketContents='synthetic ticket',
+                                          issues=[dict(severity='error', message='synthetic issue', path='synthetic path',
+                                                       details=dict(extra='synthetic nested'))])),
+                   **dict.fromkeys(setup.NAMES[3:], 'synthetic'))
+        if submit:
+            env['STAGE_SHA256'] = 'b' * 64
+        else:
+            env['SUBMISSION_ID'] = self.uuid
+        env.update(overrides)
+        env['EXPECTED_ID'] = env.get('SUBMISSION_ID', self.uuid)
+        self.events.write_text('')
+        result = subprocess.run(['/bin/bash', mw.SCRIPTS / 'makework_ci.sh', 'notarize' if submit else 'notary-status'],
+                                env=env, capture_output=True, text=True, timeout=10)
+        self.assertNotIn('synthetic', result.stdout + result.stderr)
+        self.assertFalse(list(self.root.glob('makework.*')))
+        return result, self.events.read_text().splitlines()
+
+    def test_rejects_untrusted_inputs_before_key_decode(self):
+        for value in ('', 'bad', self.uuid + '\n', self.uuid + '; id', self.uuid.replace('-', ''), '-' + self.uuid[1:]):
+            result, events = self.invoke('Accepted', SUBMISSION_ID=value)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(events, [])
+        for overrides in (dict(GITHUB_REF_PROTECTED='false'), dict(GITHUB_REF='refs/tags/main'),
+                          dict(GITHUB_SHA='bad'), dict(RUNNER_ENVIRONMENT='self-hosted'), dict(GITHUB_ACTIONS='false'),
+                          dict(GITHUB_EVENT_NAME='push'), dict(GITHUB_REPOSITORY='wrong/repo'), dict(submit=True, STAGE_SHA256='')):
+            result, events = self.invoke('Accepted', **overrides)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(events, [])
+
+    def test_status_without_stage_and_terminal_issue_report(self):
+        for status in ('Accepted', 'In Progress', 'Rejected', 'Invalid'):
+            result, events = self.invoke(status, SUBMISSION_ID=self.uuid.upper())
+            self.assertEqual(result.returncode, 0, result.stderr)
+            needs_log = status not in ('Accepted', 'In Progress')
+            self.assertEqual(events, ['decode', 'info'] + (['log'] if needs_log else []))
+            info, end = json.JSONDecoder().raw_decode(result.stdout)
+            self.assertEqual(info, dict(id=self.uuid, status=status))
+            self.assertEqual(result.stderr, '')
+            if needs_log:
+                self.assertEqual(json.loads(result.stdout[end:]), dict(jobId=self.uuid, status=status, statusCode=4000,
+                                                                       issue_count=1, severity_counts={'error': 1}))
+            else:
+                self.assertEqual(result.stdout[end:].strip(), '')
+
+    def test_untrusted_response_never_selects_another_log(self):
+        for raw in ('invalid JSON', '{}', json.dumps(dict(id=str(uuid.uuid4()), status='Rejected')),
+                    json.dumps(dict(id=self.uuid, status='synthetic status')), json.dumps(dict(id=self.uuid, status='Timeout'))):
+            result, events = self.invoke(None, raw=raw)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(events, ['decode', 'info'])
+
+    def test_missing_status_timeout_retains_only_canonical_submission_id(self):
+        identifier = '60ee44e4-152a-49c0-a0ad-b73421d965d6'
+        for supplied in (identifier, identifier.upper()):
+            response = dict(id=supplied, message='Timeout of 1800 second(s) was reached before processing completed.')
+            result, events = self.invoke(None, submit=True, code=124, raw=json.dumps(response))
+            self.assertEqual(result.returncode, 124)
+            self.assertEqual(events, ['decode', 'submit'])
+            self.assertEqual(json.loads(result.stdout), dict(id=identifier, status='Timeout'))
+            self.assertEqual(result.stderr, '')
+        for invalid in ('synthetic invalid id', identifier.replace('-', '')):
+            result, events = self.invoke(None, submit=True, code=124, raw=json.dumps(dict(id=invalid)))
+            self.assertEqual(result.returncode, 124)
+            self.assertEqual(result.stdout, '')
+            self.assertEqual(events, ['decode', 'submit'])
+
+    def test_rejection_summary_rejects_mismatched_or_untrusted_fields(self):
+        report = dict(jobId=self.uuid, status='Invalid', issues=[])
+        for change in (dict(jobId=str(uuid.uuid4())), dict(jobId=None), dict(status='synthetic status'),
+                       dict(status='Accepted'), dict(statusCode=True), dict(issues=['synthetic issue'])):
+            result, events = self.invoke('Invalid', REPORT=json.dumps({**report, **change}))
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(events, ['decode', 'info', 'log'])
+            self.assertNotIn('jobId', result.stdout)
+
+    def test_issue_summary_size_is_independent_of_message_volume(self):
+        report = dict(jobId=self.uuid, status='Rejected', issues=[dict(severity='synthetic', message='synthetic')] * 100)
+        result, _ = self.invoke('Rejected', REPORT=json.dumps(report))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout.splitlines()[1]), dict(jobId=self.uuid, status='Rejected',
+                                                                       issue_count=100, severity_counts={'other': 100}))
+
+    def test_submit_logs_rejections_and_only_finishes_after_success(self):
+        for status, code, expected, last in [('Invalid', 1, 1, 'log'), ('Rejected', 0, 1, 'log'),
+                                             ('In Progress', 124, 124, None), ('Accepted', 1, 1, None),
+                                             ('Accepted', 0, 0, 'finish')]:
+            result, events = self.invoke(status, submit=True, code=code)
+            self.assertEqual(result.returncode, expected, result.stderr)
+            self.assertEqual(events, ['decode', 'submit'] + ([last] if last else []))
+            self.assertEqual('issue_count' in result.stdout, last == 'log')
+        result, events = self.invoke(None, submit=True, code=124, raw='')
+        self.assertEqual(result.returncode, 124)
+        self.assertEqual(events, ['decode', 'submit'])
+
+
 class SetupTests(unittest.TestCase):
     def setUp(self):
         self.repo = dict(id=1, full_name=setup.REPO, default_branch='main', archived=False, visibility='public', private=False)
@@ -340,9 +506,7 @@ class SetupTests(unittest.TestCase):
                                required_pull_request_reviews=dict(required_approving_review_count=0, require_last_push_approval=False,
                                                                   bypass_pull_request_allowances=self.bypass))
         self.branch = dict(name='main', protected=True, commit=dict(sha='a' * 40))
-        self.rule = dict(type='required_reviewers', prevent_self_review=False,
-                         reviewers=[dict(type='User', reviewer=dict(login='crstdr'))])
-        self.env = dict(name=setup.ENV, id=2, can_admins_bypass=False, protection_rules=[self.rule],
+        self.env = dict(name=setup.ENV, id=2, can_admins_bypass=False, protection_rules=[dict(type='branch_policy')],
                         deployment_branch_policy=dict(protected_branches=False, custom_branch_policies=True))
         self.policy = dict(type='branch', name='main')
         self.names = []
@@ -386,6 +550,20 @@ class SetupTests(unittest.TestCase):
             prompt.assert_not_called()
             provision.assert_not_called()
 
+    def test_read_only_allows_exact_installed_inventory_but_never_overwrites(self):
+        with patch.object(setup, 'api', self.api), patch.object(setup, 'inputs') as prompt, \
+                patch.object(setup, 'gh') as gh, patch('builtins.print'):
+            self.names = list(setup.NAMES)
+            setup.main(['--check', 'a' * 40])
+            with self.assertRaisesRegex(setup.CheckFailure, 'inventory'):
+                setup.provision('a' * 40)
+            for names in (setup.NAMES[:-1], (*setup.NAMES, 'OTHER'), (*setup.NAMES, setup.NAMES[0])):
+                self.names = names
+                with self.assertRaisesRegex(SystemExit, 'inventory'):
+                    setup.main(['--check', 'a' * 40])
+            prompt.assert_not_called()
+            gh.assert_not_called()
+
     def test_solo_review_fields_are_required_in_rest(self):
         reviews = self.protection['required_pull_request_reviews']
         with patch.object(setup, 'api', self.api), patch.object(setup, 'gh') as graphql:
@@ -421,9 +599,21 @@ class SetupTests(unittest.TestCase):
                 with patch.dict(target, {key: wrong}), self.assertRaisesRegex(setup.CheckFailure, 'GraphQL'):
                     setup.preflight(set(), None, 'a' * 40)
 
+    def test_no_reviewer_policy_accepts_absent_or_empty_rule_and_requires_evidence(self):
+        empty = dict(type='required_reviewers', reviewers=[])
+        with patch.object(setup, 'api', self.api):
+            for rules in ([], [dict(type='branch_policy')], [empty]):
+                with patch.dict(self.env, protection_rules=rules):
+                    self.assertEqual(setup.preflight(set(), None, 'a' * 40), (1, 2, 'a' * 40))
+            for rules in (None, {}, [empty, empty], [dict(type='required_reviewers')],
+                          [dict(type='required_reviewers', reviewers=[dict(type='User', reviewer=dict(login='crstdr'))])]):
+                with patch.dict(self.env, protection_rules=rules), self.assertRaises(setup.CheckFailure):
+                    setup.preflight(set(), None, 'a' * 40)
+
     def test_unsafe_target_never_prompts_or_writes(self):
         for target, key, value in [(self.repo, 'full_name', 'other'), (self.env, 'can_admins_bypass', True),
-                                   (self.rule, 'reviewers', []), (self.policy, 'type', 'tag'), (self.policy, 'name', '*'),
+                                   (self.env, 'protection_rules', [dict(type='required_reviewers', reviewers=[{}])]),
+                                   (self.policy, 'type', 'tag'), (self.policy, 'name', '*'),
                                    (self.branch, 'protected', False), (self.branch, 'commit', dict(sha='b' * 40)),
                                    (self.repo, 'visibility', 'internal'), (self.repo, 'private', True),
                                    (self.protection, 'enforce_admins', dict(enabled=False)),

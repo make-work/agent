@@ -1,6 +1,6 @@
 # Make Work QA signing
 
-This local seed starts at upstream `00bd90a416359119c87ceaa95e6dee99f7c4e05a`. Its only intended destination is `make-work/agent`. The 13 upstream workflows live as inert fixtures in `.github/upstream-workflows`. Keep that separation during upstream syncs. The only active workflow is manual Make Work QA. Upstream release instructions, publishers and the local self-signed installer do not apply to these builds.
+This local seed starts at upstream `00bd90a416359119c87ceaa95e6dee99f7c4e05a`. Its only intended destination is `make-work/agent`. The 13 upstream workflows live as inert fixtures in `.github/upstream-workflows`. Keep that separation during upstream syncs. The two active workflows, Make Work QA and Make Work Notary Status, are manual and restricted to protected `main`. Upstream release instructions, publishers and the local self-signed installer do not apply to these builds.
 
 ## Identity and custody
 
@@ -28,7 +28,7 @@ This stops before notarization. Use only the qualified QA artifact for distribut
 
 ## Public test builds
 
-**Approving signing makes a signed, notarized build publicly downloadable before MCP testing.** [Signed-in GitHub readers can download workflow artifacts](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/download-workflow-artifacts). The intermediate remains available until it expires even if qualification fails or is cancelled. Expiration cannot recall copies already downloaded.
+**Dispatching Make Work QA can make a signed, notarized build publicly downloadable before MCP testing.** [Signed-in GitHub readers can download workflow artifacts](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/download-workflow-artifacts). The intermediate remains available until it expires even if qualification fails or is cancelled. Expiration cannot recall copies already downloaded.
 
 | Artifact | Retention | Use |
 | --- | --- | --- |
@@ -40,15 +40,15 @@ Use only the QA artifact for testing. Both signed artifacts contain the same fou
 
 ## Read-only preflight
 
-Use `python3 -I Scripts/setup_makework_signing.py --check "$REVIEWED_SHA"` before first provisioning with an independently reviewed full commit SHA. The check reads GitHub policy and secret inventory metadata through the authenticated GitHub CLI. It requires an empty signing environment and never prompts for signing inputs, reads signing files or writes secrets.
+Use `python3 -I Scripts/setup_makework_signing.py --check "$REVIEWED_SHA"` with an independently reviewed full commit SHA. The read-only check accepts an empty inventory or exactly the six configured names below. It checks GitHub policy and metadata without reading secret values or signing files, prompting for signing inputs or writing secrets.
 
 A nonzero exit identifies the evidence category without printing responses, secret names or input values. An empty repository cannot pass the protected `main` and SHA check. Missing API access also blocks the check. Investigate the named category before relying on the result.
 
 ## First-time setup
 
 1. Review the entire immutable revision including the workflow, action pins, dependencies, signing scripts and setup helper. Record its full 40-character lowercase commit SHA independently of the live branch query. Never derive the approval value from the current remote head during setup.
-2. Require public `make-work/agent`, default branch `main`, and `crstdr` as sole repository administrator. The helper supports [classic branch protection](https://docs.github.com/en/rest/branches/branch-protection) on `main`. Enforce it for admins, disable force pushes and deletion, require a pull request for every change including workflows, leave PR bypass users, teams and apps empty and restrict pushes and merges to `crstdr` alone. Set the required approving review count to exactly zero and turn off mandatory approval of the most recent reviewable push. Both REST fields must be present. Only when REST omits `bypass_pull_request_allowances` does the helper query the effective GraphQL branch protection rule. It requires the exact repository, default branch `main`, reviewed commit OID and a bypass allowance count of zero. Missing rules, errors and partial results fail the check. The owner reviews the changes before merging and separately approves signing of the reviewed SHA. Neither branch protection nor a PR alone proves review. Ruleset-only protection, missing API fields and unreadable policy evidence stop setup.
-3. Require environment `makework-signing`, one custom deployment policy for branch `main`, no tag rules, only `crstdr` as required reviewer, self-review allowed, admin bypass off and an empty secret inventory. Review these controls again before approving any run. Reject unexpected workflows, SHA changes and unreviewed reruns.
+2. Require public `make-work/agent`, default branch `main`, and `crstdr` as sole repository administrator. The helper supports [classic branch protection](https://docs.github.com/en/rest/branches/branch-protection) on `main`. Enforce it for admins, disable force pushes and deletion, require a pull request for every change including workflows, leave PR bypass users, teams and apps empty and restrict pushes and merges to `crstdr` alone. Set the required approving review count to exactly zero and turn off mandatory approval of the most recent reviewable push. Both REST fields must be present. Only when REST omits `bypass_pull_request_allowances` does the helper query the effective GraphQL branch protection rule. It requires the exact repository, default branch `main`, reviewed commit OID and a bypass allowance count of zero. Missing rules, errors and partial results fail the check. Review changes before merging. There is no per-run approval. Ruleset-only protection, missing API fields and unreadable policy evidence stop setup.
+3. Require environment `makework-signing`, one custom deployment policy for branch `main`, no tag rules, no required reviewers and admin bypass off. First-time provisioning requires an empty secret inventory. Keep workflow and signing code changes under review because dispatch can immediately use environment secrets.
 4. On the operator Mac use an authenticated GitHub CLI with access to read this evidence and manage environment secrets. After verifying the preflight and obtaining authorization, run `python3 -I Scripts/setup_makework_signing.py "$REVIEWED_SHA"` once in an interactive terminal. Avoid concurrent environment changes. The helper checks visibility, main SHA, protections and inventory before prompting and before every write. It cannot establish who reviewed the supplied SHA.
 5. Supply canonical absolute paths to owner-controlled regular files outside Git checkouts. Symlinks, hard links and group or world writable files are refused. Use the original `AuthKey_<KeyID>.p8` filename. The hidden prompts also request the export password and issuer UUID. The helper inspects the encrypted P12 in memory with macOS OpenSSL, checks the public key against the certificate, checks the Developer ID label, team, expiry and certificate membership in the decoded profile, and parses the P8. Incompatible tool output stops setup. These local checks cannot prove revocation status, notary access or Apple acceptance. No plaintext files are created. The helper sends values via [GitHub CLI standard input](https://cli.github.com/manual/gh_secret_set).
 
@@ -65,7 +65,13 @@ GitHub secret writes are separate operations. Setup rechecks inventory before ea
 
 ## QA gates
 
-Dispatch Make Work QA only for reviewed protected `main`. Build and qualification need no deployment approval. Check the build SHA and digest before approving the single signing job. Signing revalidates the stage, uses a disposable Keychain and removes it before notarization. Notarization requires an Accepted response and submission UUID within 30 minutes. Investigate timeouts or rejection with the notary service before retrying. The signing job never launches the app.
+Dispatch Make Work QA only for reviewed protected `main`. The signing job starts automatically after a successful build and has a 120-minute limit. It revalidates the stage, removes its disposable Keychain before notarization and never launches the app. The client waits up to 90 minutes for Apple. Only a successful `Accepted` response with a submission UUID permits stapling. Rejections with a valid ID trigger an issue report and fail the job.
+
+### Check an existing submission
+
+On client timeout (exit 124), the job prints the validated submission UUID and `Timeout` when Apple returns an ID, even if the response omits `status`. Apple may still be processing the submission. Before resubmitting, dispatch **Make Work Notary Status** (`makework-notary-status.yml`) on `main` with the original `submission_id` UUID. The 15-minute job uses only the three notary credentials. A successful lookup does not resume a timed-out job, staple an app or upload artifacts.
+
+Public output includes only the UUID and validated status. For `Invalid` or `Rejected`, a report with a matching job ID can also include the rejection status, numeric status code and issue counts by severity. Raw diagnostics, messages and paths stay private and are deleted during cleanup.
 
 The signer checks the four regular files, checksums, reviewed SHA and stage digest before uploading the UNVERIFIED artifact. The qualification job downloads that immutable artifact by ID. It obtains the receipt SHA-256 from the signing job and the stage SHA-256 from the build job independently of the download. A separate runner without signing credentials checks the receipt, ZIP and manifest hashes, extracted bundle, signatures, entitlements, profile, staple and Gatekeeper before running MCP smoke. The helper must be universal, signed as `repoprompt-mcp` with the app certificate and team and carry no entitlements on either slice. The job rechecks the file set and hashes after smoke before uploading QA. No GitHub Release, tag or update feed is generated.
 

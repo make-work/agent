@@ -47,7 +47,7 @@ jobs:
     if: success() && needs.build.outputs.artifact != '' && needs.build.outputs.digest != '' && github.repository == 'make-work/agent' && github.ref == 'refs/heads/main' && github.ref_protected
     environment: makework-signing
     runs-on: macos-26
-    timeout-minutes: 75
+    timeout-minutes: 120
     env:
       STAGE_SHA256: ${{ needs.build.outputs.digest }}
     outputs:

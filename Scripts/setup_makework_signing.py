@@ -99,7 +99,7 @@ def main_protection(reviewed_sha):
         require([u['login'] for u in admins] == ['crstdr'])
 
 
-def preflight(existing, ids, reviewed_sha):
+def preflight(existing, ids, reviewed_sha, *, read_only=False):
     with evidence('independently reviewed full SHA'):
         require(re.fullmatch('[0-9a-f]{40}', reviewed_sha) and reviewed_sha != '0' * 40)
     with evidence('public repository and default branch'):
@@ -114,10 +114,9 @@ def preflight(existing, ids, reviewed_sha):
         env = api(BASE)
         require(env['name'] == ENV and env['can_admins_bypass'] is False)
         require(env['deployment_branch_policy'] == {'protected_branches': False, 'custom_branch_policies': True})
+        require(isinstance(env['protection_rules'], list))
         rules = [r for r in env['protection_rules'] if r['type'] == 'required_reviewers']
-        require(len(rules) == 1 and rules[0]['prevent_self_review'] is False)
-        reviewers = rules[0]['reviewers']
-        require(len(reviewers) == 1 and reviewers[0]['type'] == 'User' and reviewers[0]['reviewer']['login'] == 'crstdr')
+        require(not rules or (len(rules) == 1 and rules[0]['reviewers'] == []))
     with evidence('main-only deployment policy'):
         policies = api(BASE + '/deployment-branch-policies')
         require(type(policies['total_count']) is int and policies['total_count'] == len(policies['branch_policies']) == 1)
@@ -125,9 +124,10 @@ def preflight(existing, ids, reviewed_sha):
         require(policy['type'] == 'branch' and policy['name'] == 'main')
     with evidence('environment secret inventory'):
         secrets = api(BASE + '/secrets')
-        require(type(secrets['total_count']) is int and isinstance(secrets['secrets'], list)
-                and secrets['total_count'] == len(secrets['secrets']) == len(existing)
-                and {s['name'] for s in secrets['secrets']} == existing)
+        require(isinstance(secrets['secrets'], list))
+        names = {s['name'] for s in secrets['secrets']}
+        require(type(secrets['total_count']) is int and secrets['total_count'] == len(secrets['secrets']) == len(names))
+        require(names == existing or (read_only and names == set(NAMES)))
     with evidence('repository and environment identity'):
         current = (repo['id'], env['id'], reviewed_sha)
         require(all(type(i) is int and i > 0 for i in current[:2]) and (ids is None or current == ids))
@@ -223,7 +223,7 @@ def provision(reviewed_sha):
 def main(args):
     if len(args) == 2 and args[0] == '--check':
         try:
-            preflight(set(), None, args[1])
+            preflight(set(), None, args[1], read_only=True)
         except CheckFailure as error:
             sys.exit(f'Check failed or evidence unavailable for {error}.')
         except (Exception, KeyboardInterrupt):
