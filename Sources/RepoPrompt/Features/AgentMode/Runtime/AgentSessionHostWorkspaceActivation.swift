@@ -22,6 +22,14 @@ final class AgentSessionHostWorkspaceActivation {
     let key: Key
     let authority: DomainWorkspaceAuthorityClient
     let activations: AgentWorkspaceSessionIndexStore
+    var linkCensus: AgentSessionLinkCensusStore? {
+        didSet {
+            if let oversightWorkingRevision {
+                linkCensus?.acceptTabs(oversightClaims, revision: oversightWorkingRevision)
+            }
+        }
+    }
+
     private let resources: AgentHostWorkspaceResources
     private let settings: APISettingsRuntimeLease
     private let savedTarget: AgentSavedSessionTargetLoader.Target?
@@ -61,7 +69,11 @@ final class AgentSessionHostWorkspaceActivation {
     private var oversightTabTitles: [UUID: OversightTabTitle] = [:]
 
     func oversightTitle(for endpoint: DomainAgentSessionLinkEndpointIdentity) -> String? {
-        guard let title = oversightTabTitles[endpoint.tabID], title.sessionID == endpoint.sessionID else { return nil }
+        oversightTitle(tabID: endpoint.tabID, sessionID: endpoint.sessionID)
+    }
+
+    func oversightTitle(tabID: UUID, sessionID: UUID) -> String? {
+        guard let title = oversightTabTitles[tabID], title.sessionID == sessionID else { return nil }
         return title.name
     }
 
@@ -77,6 +89,7 @@ final class AgentSessionHostWorkspaceActivation {
     private(set) var oversightPrimaryRoot: String?
     private(set) var oversightWorkspaceName: String?
     private var oversightWorkingRevision: UInt64?
+    private var oversightClaims: [DomainProtectedAgentIdentity] = []
 
     /// Accepts committed metadata only. An unsaved edit or a lagging presenter's copy cannot
     /// replace the name used in a newly dispatched Lane update.
@@ -103,6 +116,8 @@ final class AgentSessionHostWorkspaceActivation {
                 if oversightTabTitles.updateValue(title, forKey: tabID) != title { tabs.insert(tabID) }
             }
         }
+        oversightClaims = metadata.agentIdentityClaims
+        linkCensus?.acceptTabs(oversightClaims, revision: revision)
         return (tabs, oldName != oversightWorkspaceName || oldRoot != oversightPrimaryRoot)
     }
 
