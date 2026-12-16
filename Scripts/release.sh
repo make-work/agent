@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# Modified by Make Work Ltd.
 set -euo pipefail
 
 MODE="${1:-preflight}"
@@ -13,6 +14,7 @@ cd "$ROOT_DIR"
 source "$CONTROL_PLANE_SCRIPTS_DIR/load_release_metadata.sh"
 source "$CONTROL_PLANE_SCRIPTS_DIR/release_sentry_symbols.sh"
 load_release_metadata "$ROOT_DIR"
+configure_release_architectures
 configure_release_sentry_symbol_mappings "$APP_NAME"
 
 DIST_DIR="${DIST_DIR:-$ROOT_DIR/dist}"
@@ -230,11 +232,11 @@ validate_public_app() {
     local label="$3"
     local signed_team_identifier="${4:-}"
     "$CONTROL_PLANE_SCRIPTS_DIR/validate_embedded_mcp_helper_layout.sh" "$app_bundle" "$label MCP helper layout"
-    "$CONTROL_PLANE_SCRIPTS_DIR/validate_app_architectures.sh" "$app_bundle" "arm64,x86_64" "$label architectures"
+    "$CONTROL_PLANE_SCRIPTS_DIR/validate_app_architectures.sh" "$app_bundle" "$RELEASE_ARCHS" "$label architectures"
     python3 "$CONTROL_PLANE_SCRIPTS_DIR/validate_macos_runtime_symbols.py" "$app_bundle"
     local codex_verification_args=(
         --manifest "$CODEX_MANIFEST" verify-bundle
-        --arch all
+        --arch "$CODEX_BUNDLE_ARCH"
         --bundle "$app_bundle/Contents/Resources/BundledRuntimes/Codex"
     )
     if [[ -n "$signed_team_identifier" ]]; then
@@ -244,7 +246,7 @@ validate_public_app() {
     "$CONTROL_PLANE_SCRIPTS_DIR/write_app_artifact_manifest.py" verify \
         --app "$app_bundle" \
         --manifest "$manifest" \
-        --expected-architectures "arm64,x86_64"
+        --expected-architectures "$RELEASE_ARCHS"
 }
 
 validate_distribution_zip() {
@@ -265,7 +267,7 @@ write_final_artifact_manifest() {
     "$CONTROL_PLANE_SCRIPTS_DIR/write_app_artifact_manifest.py" write \
         --app "$APP_BUNDLE" \
         --output "$FINAL_ARTIFACT_MANIFEST" \
-        --expected-architectures "arm64,x86_64"
+        --expected-architectures "$RELEASE_ARCHS"
 }
 
 require_sentry_api_configuration() {
@@ -582,6 +584,9 @@ upload_required_sentry_symbols() {
 }
 
 package_release_candidate() {
+    configure_release_architectures "${REPOPROMPT_RELEASE_ARCHS:-}"
+    local candidate_sentry=1
+    if [[ "$RELEASE_ARCHS" == arm64 ]]; then candidate_sentry=0; fi
     resolve_without_lockfile_drift
     run_preflight
     require_command ditto
@@ -590,9 +595,9 @@ package_release_candidate() {
     "$RUN_WITHOUT_GITHUB_TOKENS" env -u SIGN_IDENTITY \
         REPOPROMPT_RELEASE_SOURCE_ROOT="$ROOT_DIR" \
         REPOPROMPT_CONTROL_PLANE_SCRIPTS_DIR="$CONTROL_PLANE_SCRIPTS_DIR" \
-        REPOPROMPT_ENABLE_SENTRY=1 \
+        REPOPROMPT_ENABLE_SENTRY="$candidate_sentry" \
         RELEASE_ALLOW_ADHOC_SIGNING=1 \
-        "$CONTROL_PLANE_SCRIPTS_DIR/package_app.sh" release
+        "$CONTROL_PLANE_SCRIPTS_DIR/package_app.sh" release "$RELEASE_ARCHS"
     run_preflight
     validate_packaged_legal "$APP_BUNDLE"
     validate_public_app "$APP_BUNDLE" "$BUILD_ARTIFACT_MANIFEST" "Release candidate"

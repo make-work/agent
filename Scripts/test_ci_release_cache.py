@@ -1,9 +1,13 @@
 #!/usr/bin/env python3
 # Modified by Make Work Ltd.
 """Release cache compatibility and workflow trust boundaries."""
+import sys
 import tempfile
 from pathlib import Path
 import unittest
+
+if __name__ == '__main__' and sys.flags.isolated:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import ci_release_cache as cache
 
@@ -71,6 +75,13 @@ class ReleaseCacheTests(unittest.TestCase):
                         workflow.index('name: Seed universal release build cache'))
         self.assertNotIn('secrets: inherit', workflow)
         self.assertNotIn('contents: write', workflow)
+
+    def test_makework_policy_is_part_of_the_real_key(self):
+        root = Path(__file__).resolve().parent.parent
+        for path in ('.github/workflows/makework-qa.yml', 'Scripts/makework_artifact.py',
+                     'Scripts/load_release_metadata.sh', 'Scripts/build_swiftpm_release_products.sh'):
+            self.assertIn(path, cache.POLICY_FILES)
+        self.assertRegex(cache.key(root, root, False, {}), r'^swiftpm-release-v2-[0-9a-f]{64}$')
 
     def test_only_compatible_intermediates_share_a_key(self):
         with tempfile.TemporaryDirectory() as directory:

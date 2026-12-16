@@ -34,7 +34,7 @@ APP = BUILD / 'RepoPrompt.app'
 FINAL = 'RepoPrompt CE.app'
 MANIFEST = 'RepoPrompt-artifact-manifest.json'
 ZIP = 'MakeWork-signed.zip'
-ARCHS = 'arm64,x86_64'
+ARCHS = 'arm64'
 
 
 def require(ok, reason):
@@ -70,6 +70,7 @@ def context(env):
     require(not any(k.startswith(forbidden) for k in env) and not set(env).intersection({
         'BUNDLE_ID', 'SIGNING_TEAM_ID', 'RELEASE_TAG', 'RELEASE_ALLOW_ADHOC_SIGNING', 'CODESIGN', 'LIPO',
         'REPOPROMPT_RELEASE_BUILD_NUMBER_OVERRIDE', 'REPOPROMPT_ENABLE_SENTRY', 'REPOPROMPT_UPLOAD_SENTRY_SYMBOLS',
+        'REPOPROMPT_RELEASE_ARCHS', 'REPOPROMPT_CODEX_ARCH', 'REPOPROMPT_EXPECTED_ARCHITECTURES',
         'REPOPROMPT_CONTROL_PLANE_SCRIPTS_DIR'}), 'mixed release context')
     require(env.get('SIGN_IDENTITY') == LABEL, 'identity label')
     profile = Path(env.get('REPOPROMPT_PROVISIONING_PROFILE', ''))
@@ -94,7 +95,14 @@ def identity(listing):
     return matches[0].upper()
 
 
+def check_architectures(app):
+    for name in ('RepoPrompt', 'repoprompt-mcp'):
+        binary = app / 'Contents/MacOS' / name
+        require(output('lipo', '-archs', binary).decode().split() == [ARCHS], f'{name} architectures')
+
+
 def candidate(app):
+    check_architectures(app)
     info = plistlib.loads((app / 'Contents/Info.plist').read_bytes())
     require(info['RepoPromptIdentityMigrationPhase'] == 'disabled' and not info['RepoPromptSentryDSN']
             and info['RepoPromptSigningMode'] == 'release-candidate-adhoc', 'candidate markers')
@@ -142,7 +150,7 @@ def signed(app, selected=None):
     run('codesign', '--verify', '--strict', '--all-architectures', '-R=' + REQUIREMENT, app)
     helper = app / 'Contents/MacOS/repoprompt-mcp'
     require(helper.is_file() and not helper.is_symlink(), 'invalid MCP helper')
-    require(sorted(output('lipo', '-archs', helper).decode().split()) == ARCHS.split(','), 'MCP architectures')
+    check_architectures(app)
     run('codesign', '--verify', '--strict', '--all-architectures', '-R=' + requirement('repoprompt-mcp'), helper)
     info = plistlib.loads((app / 'Contents/Info.plist').read_bytes())
     require(info['CFBundleIdentifier'] == BUNDLE and info['RepoPromptSigningMode'] == 'makework-developer-id'
@@ -166,7 +174,7 @@ def signed(app, selected=None):
             profile_check(decoded, leaf)
             helper_check(helper, arch, certificate, Path(tmp) / ('helper-' + arch))
     run('python3', SCRIPTS / 'codex_runtime_artifact.py', '--manifest', ROOT / 'Vendor/Codex/manifest.json',
-        'verify-bundle', '--arch', 'all', '--bundle', app / 'Contents/Resources/BundledRuntimes/Codex',
+        'verify-bundle', '--arch', ARCHS, '--bundle', app / 'Contents/Resources/BundledRuntimes/Codex',
         '--signed-team-identifier', TEAM)
 
 
@@ -199,7 +207,7 @@ def process(archive, commit, checksum, destination=None):
         env = dict(os.environ, REPOPROMPT_APPROVED_SOURCE_ROOT=str(ROOT), REPOPROMPT_RELEASE_SOURCE_ROOT=str(base),
                    RELEASE_COMMIT=commit)
         if destination is None:
-            run(SCRIPTS / 'validate_staged_release.sh', env=env)
+            run(SCRIPTS / 'validate_staged_release.sh', '--makework', env=env)
             candidate(base / APP)
             return
         before = plistlib.loads((base / APP / 'Contents/Info.plist').read_bytes())
@@ -273,7 +281,8 @@ def qualify(directory, commit, stage_hash, receipt_hash):
         signed(app)
         run('xcrun', 'stapler', 'validate', app)
         run('spctl', '--assess', '--type', 'execute', '--verbose=4', app)
-        run(SCRIPTS / 'smoke_packaged_mcp_roundtrip.sh', app, 'Make Work QA', directory / MANIFEST)
+        run(SCRIPTS / 'smoke_packaged_mcp_roundtrip.sh', app, 'Make Work QA', directory / MANIFEST,
+            env=dict(os.environ, REPOPROMPT_EXPECTED_ARCHITECTURES=ARCHS))
     verify_return(directory, commit, stage_hash, receipt_hash)
 
 

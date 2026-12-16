@@ -1,6 +1,11 @@
 name: Make Work QA
 on:
   workflow_dispatch:
+    inputs:
+      clean_cache:
+        description: Build from scratch and skip cache restore and save
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -9,7 +14,7 @@ jobs:
   build:
     if: github.event_name == 'workflow_dispatch' && github.repository == 'make-work/agent' && github.ref == 'refs/heads/main' && github.ref_protected
     runs-on: macos-26
-    timeout-minutes: 270
+    timeout-minutes: 180
     outputs:
       artifact: ${{ steps.upload.outputs.artifact-id }}
       digest: ${{ steps.stage.outputs.digest }}
@@ -18,8 +23,24 @@ jobs:
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
-      - name: Build universal candidate without credentials
+      - id: compatibility
+        if: ${{ !inputs.clean_cache }}
+        run: |
+          set -euo pipefail
+          key="$(python3 -I -B Scripts/ci_release_cache.py --sentry 0)"
+          [[ "$key" =~ ^swiftpm-release-v2-[0-9a-f]{64}$ ]]
+          echo "key=$key" >> "$GITHUB_OUTPUT"
+      - id: swiftpm
+        if: ${{ !inputs.clean_cache }}
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: .build/public-release-swiftpm
+          key: makework-arm64-${{ steps.compatibility.outputs.key }}-${{ github.sha }}
+          restore-keys: makework-arm64-${{ steps.compatibility.outputs.key }}-
+      - name: Build arm64 candidate without credentials
         env:
+          REPOPROMPT_RELEASE_ARCHS: arm64
+          REPOPROMPT_CLEAN_PUBLIC_SWIFTPM_BUILDS: ${{ inputs.clean_cache && '1' || '0' }}
           REPOPROMPT_DEV_DAEMON_STATE_DIR: ${{ runner.temp }}/candidate-conductor
         run: |
           set -euo pipefail
@@ -41,6 +62,12 @@ jobs:
           if-no-files-found: error
           compression-level: 0
           retention-days: 1
+      - name: Save verified build intermediates
+        if: ${{ !inputs.clean_cache && steps.swiftpm.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: .build/public-release-swiftpm
+          key: ${{ steps.swiftpm.outputs.cache-primary-key }}
 
   sign:
     needs: build

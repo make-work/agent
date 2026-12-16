@@ -1,5 +1,15 @@
 #!/usr/bin/env bash
 
+# Modified by Make Work Ltd.
+# Signing callers select the policy from their arguments, never from stage metadata.
+configure_release_architectures() {
+    case "${1:-arm64,x86_64}" in
+        arm64,x86_64) RELEASE_ARCHS=arm64,x86_64; CODEX_BUNDLE_ARCH=all ;;
+        arm64) RELEASE_ARCHS=arm64; CODEX_BUNDLE_ARCH=arm64 ;;
+        *) printf 'Unsupported release architectures: %s\n' "$1" >&2; return 1 ;;
+    esac
+}
+
 load_release_metadata() {
     local root="$1"
     local assignments

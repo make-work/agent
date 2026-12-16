@@ -2,6 +2,12 @@
 
 This local seed starts at upstream `00bd90a416359119c87ceaa95e6dee99f7c4e05a`. Its only intended destination is `make-work/agent`. The 13 upstream workflows live as inert fixtures in `.github/upstream-workflows`. Keep that separation during upstream syncs. The two active workflows, Make Work QA and Make Work Notary Status, are manual and restricted to protected `main`. Upstream release instructions, publishers and the local self-signed installer do not apply to these builds.
 
+## Apple Silicon builds and cache
+
+Make Work QA supports Apple Silicon only. The app and MCP helper must each contain exactly `arm64`. The build omits Sentry and stages only `aarch64-apple-darwin` for Codex. The signer derives the same policy from `--makework` and rejects extra runtime targets. Vendored Sparkle and its helpers keep their verified universal slices. Ordinary release candidates still build both architectures.
+
+Only the credential-free build job restores and saves `.build/public-release-swiftpm`. The key includes the toolchain, dependency manifests, build policy, workflow and commit. A compatible earlier commit can seed a new build. After stage validation and upload, a cache miss or prefix hit saves the new commit’s entry. A cache hit never skips packaging or verification. Select `clean_cache` at dispatch to clear scratch and skip both restore and save for that run. This leaves existing entries unchanged. Signing and qualification use separate runners and never access this cache.
+
 ## Identity and custody
 
 Use the explicit macOS App ID `USTGZADT6L.dev.minibrain.agent`, a `Developer ID Application: Make Work Ltd (USTGZADT6L)` identity with its private key, and a matching unexpired Developer ID provisioning profile. The signed claims `com.apple.application-identifier` and `com.apple.developer.team-identifier` are retained. No extra capabilities, Installer certificate or Keychain Sharing are requested. See [Apple TN3125](https://developer.apple.com/documentation/technotes/tn3125-inside-code-signing-provisioning-profiles).
@@ -10,7 +16,7 @@ The `makework-developer-id` mode uses the classic service `dev.minibrain.agent.d
 
 ## Local path for an authorized operator
 
-Work from a clean, reviewed commit. With enough disk space, run `make dev-release-artifact` without signing credentials. Use an absolute, private output directory outside the checkout. The first command prints the stage SHA-256. Check the SHA and digest against independent build evidence before signing. Never install the ad-hoc candidate.
+Work from a clean, reviewed commit. With enough disk space, run `REPOPROMPT_RELEASE_ARCHS=arm64 ./conductor release artifact` without signing credentials. Use an absolute, private output directory outside the checkout. The first command prints the stage SHA-256. Check the SHA and digest against independent build evidence before signing. Never install the ad-hoc candidate.
 
 ```sh
 python3 -I Scripts/makework_artifact.py stage "$OUT/stage.zip" "$REVIEWED_SHA"
@@ -73,6 +79,6 @@ On client timeout (exit 124), the job prints the validated submission UUID and `
 
 Public output includes only the UUID and validated status. For `Invalid` or `Rejected`, a report with a matching job ID can also include the rejection status, numeric status code and issue counts by severity. Raw diagnostics, messages and paths stay private and are deleted during cleanup.
 
-The signer checks the four regular files, checksums, reviewed SHA and stage digest before uploading the UNVERIFIED artifact. The qualification job downloads that immutable artifact by ID. It obtains the receipt SHA-256 from the signing job and the stage SHA-256 from the build job independently of the download. A separate runner without signing credentials checks the receipt, ZIP and manifest hashes, extracted bundle, signatures, entitlements, profile, staple and Gatekeeper before running MCP smoke. The helper must be universal, signed as `repoprompt-mcp` with the app certificate and team and carry no entitlements on either slice. The job rechecks the file set and hashes after smoke before uploading QA. No GitHub Release, tag or update feed is generated.
+The signer checks the four regular files, checksums, reviewed SHA and stage digest before uploading the UNVERIFIED artifact. The qualification job downloads that immutable artifact by ID. It obtains the receipt SHA-256 from the signing job and the stage SHA-256 from the build job independently of the download. A separate runner without signing credentials checks the receipt, ZIP and manifest hashes, extracted bundle, signatures, entitlements, profile, staple and Gatekeeper before running MCP smoke. The arm64 helper must be signed as `repoprompt-mcp` with the app certificate and team and carry no entitlements. The job rechecks the file set and hashes after smoke before uploading QA. No GitHub Release, tag or update feed is generated.
 
 Before daily adoption, verify two distinct builds on supported Macs using disposable test data and a non-sensitive credential. Confirm persistence and permission behavior after restart, including locked Keychain behavior. Prompt-free operation is unproven. Re-enter credentials, permissions and remote pairing deliberately. Defaults start fresh. Reselect any custom storage location before opening workspaces. CE workspace data, saved prompts, `repoprompt-ce://` and the release MCP socket are shared. Avoid concurrent writers and check the URL handler, direct headless preferences and bundled helper path. Stop on an existing socket owner. Verify both Stable and Tip remain disabled, even with previously enabled preferences. Replacing or launching a production app requires separate approval.

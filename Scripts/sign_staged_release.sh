@@ -23,12 +23,14 @@ fail() {
 makework=0
 if [[ $# == 1 && $1 == --makework ]]; then
     makework=1
+    configure_release_architectures arm64
     [[ "$METADATA_ROOT" == "$TRUSTED_ROOT" && "$ROOT_DIR" != "$TRUSTED_ROOT" ]] || fail 'Separate stage and trusted checkout required'
     python3 "$SCRIPT_DIR/makework_artifact.py" context
     load_release_metadata "$TRUSTED_ROOT"
     EXPECTED_SIGN_IDENTITY='Developer ID Application: Make Work Ltd (USTGZADT6L)'
     EXPECTED_MIGRATION_ANCHOR_REQUIREMENT=''
 else
+    configure_release_architectures
     [[ $# == 0 ]] || fail 'Unknown staged signing arguments'
     load_release_metadata_with_identity_projection \
         "$METADATA_ROOT" \
@@ -71,12 +73,12 @@ IDENTITY_MIGRATION_ANCHOR_DESTINATION="$APP_BUNDLE/Contents/Resources/IdentityMi
     fail "Missing RepoPrompt CE Developer ID provisioning profile"
 [[ -d "$APP_BUNDLE" ]] || fail "Missing staged app bundle: $APP_BUNDLE"
 REPOPROMPT_RELEASE_SOURCE_ROOT="$ROOT_DIR" \
-    "$SCRIPT_DIR/validate_staged_release.sh"
+    "$SCRIPT_DIR/validate_staged_release.sh" "$@"
 REPOPROMPT_RELEASE_SOURCE_ROOT="$TRUSTED_ROOT" \
     "$SCRIPT_DIR/verify_sparkle_vendor.sh"
 python3 "$SCRIPT_DIR/codex_runtime_artifact.py" \
     --manifest "$CODEX_MANIFEST" verify-bundle \
-    --arch all \
+    --arch "$CODEX_BUNDLE_ARCH" \
     --bundle "$CODEX_BUNDLE"
 
 if (( makework )); then
@@ -98,7 +100,7 @@ REPOPROMPT_RELEASE_SOURCE_ROOT="$TRUSTED_ROOT" \
     "$SCRIPT_DIR/verify_sparkle_vendor.sh" "$STAGED_SPARKLE_FRAMEWORK"
 "$SCRIPT_DIR/validate_app_architectures.sh" \
     "$APP_BUNDLE" \
-    "arm64,x86_64" \
+    "$RELEASE_ARCHS" \
     "Trusted Sparkle replacement pre-sign app"
 python3 "$SCRIPT_DIR/validate_macos_runtime_symbols.py" "$APP_BUNDLE"
 
@@ -207,7 +209,7 @@ sign_sparkle_framework "$STAGED_SPARKLE_FRAMEWORK"
 # profile pinned in Vendor/Codex/manifest.json. The trusted V8 JIT allowlist is a
 # repository-owned plist; vendor entitlement metadata is never preserved blindly.
 codex_signing_plan="$(python3 "$SCRIPT_DIR/codex_runtime_artifact.py" \
-    --manifest "$CODEX_MANIFEST" list-bundle-signing-plan --arch all)"
+    --manifest "$CODEX_MANIFEST" list-bundle-signing-plan --arch "$CODEX_BUNDLE_ARCH")"
 while IFS=$'\t' read -r relative_path entitlement_profile; do
     [[ -n "$relative_path" ]] || continue
     case "$entitlement_profile" in
@@ -238,17 +240,17 @@ python3 "$SCRIPT_DIR/embedded_provisioning_profile.py" validate \
 codesign --verify --strict --verbose=2 -R="$EXPECTED_APP_REQUIREMENT" "$APP_BUNDLE"
 python3 "$SCRIPT_DIR/codex_runtime_artifact.py" \
     --manifest "$CODEX_MANIFEST" verify-bundle \
-    --arch all \
+    --arch "$CODEX_BUNDLE_ARCH" \
     --bundle "$CODEX_BUNDLE" \
     --signed-team-identifier "$SIGNING_TEAM_ID"
 "$SCRIPT_DIR/validate_app_architectures.sh" \
     "$APP_BUNDLE" \
-    "arm64,x86_64" \
+    "$RELEASE_ARCHS" \
     "Developer ID staged app post-sign"
 "$SCRIPT_DIR/write_app_artifact_manifest.py" write \
     --app "$APP_BUNDLE" \
     --output "$ARTIFACT_MANIFEST" \
-    --expected-architectures "arm64,x86_64"
+    --expected-architectures "$RELEASE_ARCHS"
 codesign -d --entitlements :- "$APP_BUNDLE" > "$signed_entitlements"
 plutil -convert xml1 -o "$canonical_app_entitlements" "$app_entitlements"
 plutil -convert xml1 -o "$canonical_signed_entitlements" "$signed_entitlements"
