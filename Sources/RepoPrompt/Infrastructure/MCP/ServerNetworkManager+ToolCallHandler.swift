@@ -205,6 +205,11 @@ extension ServerNetworkManager {
         }
         defer { endPreLimiterEnvelopeIfNeeded() }
 
+        // A self patch has no selector or nested args syntax. The generic normalizer
+        // would otherwise strip extras before the strict tool body could reject them.
+        if toolName == MCPWindowToolName.selfConfigureWake, AgentSelfMCPToolService.parseWakePatch(transportAnnotatedArguments) == nil {
+            return Self.toolErrorResult(rawJSON: false, message: AgentSelfMCPToolService.invalidWakePatchDetail)
+        }
         // Normalize arguments using shared module
         connectionLog("tools/call \(toolName): normalizing args")
         let normalized = MCPToolCallPreparation.normalize(
@@ -415,6 +420,7 @@ extension ServerNetworkManager {
                     || toolName == MCPWindowToolName.becomeOverseer
                     || toolName == MCPWindowToolName.sessionAdmin
                     || toolName == MCPWindowToolName.selfNoop
+                    || toolName == MCPWindowToolName.selfConfigureWake
             )
                 ? await liveSessionLinkGrantSnapshot(connectionID: connectionID, modelOnly: isMemoryOnlyModelCall)
                 : nil
@@ -524,6 +530,7 @@ extension ServerNetworkManager {
                     || toolName == MCPWindowToolName.becomeOverseer
                     || toolName == MCPWindowToolName.sessionAdmin
                     || toolName == MCPWindowToolName.selfNoop
+                    || toolName == MCPWindowToolName.selfConfigureWake
             )
                 ? await liveSessionLinkGrantSnapshot(connectionID: connectionID, modelOnly: isMemoryOnlyModelCall)
                 : nil
