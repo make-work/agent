@@ -4,6 +4,7 @@ import base64
 import datetime
 import hashlib
 import json
+import os
 from pathlib import Path
 import plistlib
 import re
@@ -86,18 +87,22 @@ class SigningTests(unittest.TestCase):
                     mw.candidate(app)
                 path.unlink()
 
+    def distribution_app(self, tmp):
+        app = Path(tmp) / mw.FINAL
+        binaries = app / 'Contents/MacOS'
+        binaries.mkdir(parents=True)
+        for path in (app, app / 'Contents', binaries):
+            path.chmod(0o755)
+        for name in ('RepoPrompt', 'repoprompt-mcp'):
+            (binaries / name).touch()
+            (binaries / name).chmod(0o755)
+        return app
+
     def test_distribution_requires_world_traversal(self):
         with tempfile.TemporaryDirectory() as tmp:
-            app = Path(tmp) / mw.FINAL
-            binaries = app / 'Contents/MacOS'
-            binaries.mkdir(parents=True)
-            for path in (app, app / 'Contents', binaries):
-                path.chmod(0o755)
-            for name in ('RepoPrompt', 'repoprompt-mcp'):
-                (binaries / name).touch()
-                (binaries / name).chmod(0o755)
+            app = self.distribution_app(tmp)
             mw.distribution_modes(app)
-            binaries.chmod(0o700)
+            (app / 'Contents/MacOS').chmod(0o700)
             with self.assertRaises(SystemExit):
                 mw.distribution_modes(app)
 
@@ -151,21 +156,80 @@ class SigningTests(unittest.TestCase):
                 mw.qualify(root, 'approved', 'hash', mw.digest(receipt))
             tools.assert_not_called()
 
-    def test_signed_handoff_checks_exact_files_before_upload_and_runs_smoke_only_in_qualification(self):
+    def test_finish_refuses_linked_or_nonregular_ticket_before_validation(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(mw, 'run') as run:
+            app = self.distribution_app(tmp)
+            target = Path(tmp) / 'private'
+            target.touch()
+            target.chmod(0o600)
+            ticket = app / 'Contents/CodeResources'
+            for create in (lambda: ticket.symlink_to(target), lambda: os.link(target, ticket), ticket.mkdir):
+                create()
+                with self.assertRaisesRegex(SystemExit, 'CodeResources'):
+                    mw.finish(app, Path(tmp) / 'return', 'approved', 'stage', dict(status='Accepted', id=str(uuid.uuid4())))
+                run.assert_called_once_with('xcrun', 'stapler', 'staple', app, umask=0o022)
+                run.reset_mock()
+                self.assertEqual(target.stat().st_mode & 0o777, 0o600)
+                if ticket.is_dir():
+                    ticket.rmdir()
+                else:
+                    ticket.unlink()
+            (app / 'Contents').rename(app / 'original')
+            (app / 'Contents').symlink_to(app / 'original')
+            with self.assertRaisesRegex(SystemExit, 'Contents directories'):
+                mw.finish(app, Path(tmp) / 'return', 'approved', 'stage', dict(status='Accepted', id=str(uuid.uuid4())))
+            run.assert_not_called()
+
+    def test_finish_rejects_other_private_files_before_archiving(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(mw, 'run') as run:
+            app = self.distribution_app(tmp)
+            (app / 'Contents/CodeResources').touch()
+            (app / 'Contents/MacOS').chmod(0o700)
+            with self.assertRaisesRegex(SystemExit, 'distribution permissions'):
+                mw.finish(app, Path(tmp) / 'return', 'approved', 'stage', dict(status='Accepted', id=str(uuid.uuid4())))
+            self.assertEqual(run.call_count, 2)
+            self.assertFalse((Path(tmp) / 'return').exists())
+
+    def test_signed_handoff_normalizes_private_ticket_before_validation_and_smokes_only_in_qualification(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(mw, 'reviewed'), patch.object(mw, 'signed'):
             root = Path(tmp) / 'return'
-            smoke = []
-            def run(tool, *args):
-                if tool == 'ditto' and '-c' in args:
+            app = self.distribution_app(tmp)
+            ticket = app / 'Contents/CodeResources'
+            smoke, validated = [], []
+
+            def run(tool, *args, umask=None):
+                if tool == 'xcrun' and args[:2] == ('stapler', 'staple'):
+                    ticket.write_bytes(b'synthetic ticket')
+                    ticket.chmod(0o600)
+                    self.assertEqual(umask, 0o022)
+                elif tool == 'xcrun' and args == ('stapler', 'validate', app):
+                    validated.append(ticket.stat().st_mode & 0o777)
+                elif tool == 'ditto' and '-c' in args:
+                    self.assertEqual(validated, [0o644])
+                    self.assertEqual(umask, 0o022)
                     args[-1].write_bytes(b'synthetic ZIP')
+                    args[-1].chmod(0o666 & ~umask)
                 elif tool == 'ditto':
                     (Path(args[-1]) / mw.FINAL).mkdir()
                 elif tool == mw.SCRIPTS / 'write_app_artifact_manifest.py':
-                    args[args.index('--output') + 1].write_bytes(b'synthetic manifest')
+                    self.assertEqual(umask, 0o022)
+                    output = args[args.index('--output') + 1]
+                    output.write_bytes(b'synthetic manifest')
+                    output.chmod(0o666 & ~umask)
                 elif tool == mw.SCRIPTS / 'smoke_packaged_mcp_roundtrip.sh':
                     smoke.append(args[-1])
             with patch.object(mw, 'run', run):
-                mw.finish(Path(tmp) / mw.FINAL, root, 'approved', 'stage', dict(status='Accepted', id=str(uuid.uuid4())))
+                previous = os.umask(0o077)
+                try:
+                    mw.finish(app, root, 'approved', 'stage', dict(status='Accepted', id=str(uuid.uuid4())))
+                finally:
+                    restored = os.umask(previous)
+                self.assertEqual(restored, 0o077)
+                self.assertEqual(Path(tmp).stat().st_mode & 0o777, 0o700)
+                self.assertEqual(root.stat().st_mode & 0o777, 0o755)
+                self.assertEqual({p.stat().st_mode & 0o777 for p in root.iterdir()}, {0o644})
+                self.assertEqual(ticket.read_bytes(), b'synthetic ticket')
+                mw.distribution_modes(app)
                 receipt = mw.digest(root / 'receipt.json')
                 mw.verify_return(root, 'approved', 'stage', receipt)
                 extra = root / 'unexpected.log'
