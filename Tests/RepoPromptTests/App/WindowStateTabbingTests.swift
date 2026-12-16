@@ -37,6 +37,33 @@ final class WindowStateTabbingTests: XCTestCase {
         await secondState.tearDown()
     }
 
+    func testAutoTabbedColdSiblingReconcilesOrderAndSelection() async throws {
+        let manager = WindowStatesManager.makeForTesting(windowSessionFileURL: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString))
+        let host = WindowState(windowStatesManager: manager)
+        let child = WindowState(openIntentOverride: .some(.restore(slotID: UUID())), windowStatesManager: manager)
+        let first = makeTestWindow()
+        let second = makeTestWindow()
+        host.attachWindow(first)
+        child.attachWindow(second)
+        // Exercise placement after admission. An unrequested cold scene is discarded at registration.
+        manager.allWindows = [host, child]
+        host.restoredTabOrderIndex = 1
+        first.addTabbedWindow(second, ordered: .above)
+        let group = try XCTUnwrap(first.tabGroup)
+        group.selectedWindow = second
+        XCTAssertEqual(group.windows, [first, second])
+        child.applyRestorePlacement(.init(tabHostWindowID: host.windowID, tabOrderIndex: 0))
+        XCTAssertEqual(first.tabGroup?.windows, [second, first])
+        XCTAssertTrue(first.tabGroup?.selectedWindow === first)
+        manager.setTerminatingForTesting(true)
+        for state in [child, host] {
+            state.attachWindow(nil)
+            state.beginClose()
+            manager.unregisterWindowState(state)
+            await state.tearDown()
+        }
+    }
+
     private func makeTestWindow() -> NSWindow {
         NSWindow(
             contentRect: NSRect(x: 0, y: 0, width: 640, height: 420),
@@ -190,6 +217,7 @@ final class WindowSessionMCPToolsPreferenceTests: XCTestCase {
         window.setWorkspaceInstanceAssignment(.init(workspaceID: workspace.id, number: 1))
 
         XCTAssertEqual(window.sessionCaptureCandidate().entry?.mcpToolsEnabled, false)
+        XCTAssertEqual(window.sessionCaptureCandidate().entry?.sceneID, window.sceneID)
 
         _ = await window.mcpServer.setWindowToolsEnabled(true)
         XCTAssertEqual(window.sessionCaptureCandidate().entry?.mcpToolsEnabled, true)

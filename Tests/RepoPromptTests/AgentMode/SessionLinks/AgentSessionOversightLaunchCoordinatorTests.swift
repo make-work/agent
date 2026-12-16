@@ -1001,6 +1001,42 @@ final class AgentSessionOversightLaunchCoordinatorTests: XCTestCase {
         }
     }
 
+    func testFiveNativeWindowsLeaveDelayedPairsWaitingUntilRemainingFortyNineArrive() async throws {
+        let links = (0 ..< 180).map { _ in
+            AgentSessionOversightIntent(observerSessionID: UUID(), targetSessionID: UUID())
+        }
+        try JSONEncoder().encode(AgentSessionOversightIntentDocument(links: links)).write(
+            to: directory.appendingPathComponent(AgentSessionOversightIntentStore.filename), options: .atomic
+        )
+        let fixture = makeFixture()
+        defer { fixture.bridge.freezeForTermination() }
+        let endpoints = links.enumerated().flatMap { index, link in
+            let window = index % 54 + 1
+            return [
+                makeReadyCandidate(windowID: window, sessionID: link.observerSessionID),
+                makeReadyCandidate(windowID: window, sessionID: link.targetSessionID)
+            ]
+        }
+        func publish(_ count: Int) {
+            fixture.host.candidates = endpoints.filter { $0.windowID <= count }
+            fixture.host.descriptors = fixture.host.candidates.map { descriptor(for: $0) }
+            fixture.host.discovery = (1 ... count).map {
+                AgentSessionLinkDiscoveryState(epoch: .init(windowID: $0, workspaceID: UUID(), generation: 1), isComplete: true)
+            }
+        }
+        publish(5)
+        fixture.host.topology = .incompleteLeftoversAbandoned(count: 49)
+        await fixture.bridge.bootstrapIntentStore(fixture.store)
+        await fixture.bridge.test_settleLaunchReconciliation()
+        XCTAssertEqual(fixture.bridge.test_launchEntryState(for: links[0]), .active)
+        XCTAssertEqual(fixture.bridge.test_launchEntryState(for: links[53]), .waiting)
+        publish(54)
+        fixture.host.topology = .completeAllEntriesConsumed
+        fixture.bridge.noteTopologyMayHaveChanged()
+        await fixture.bridge.test_settleLaunchReconciliation()
+        XCTAssertEqual(links.count(where: { fixture.bridge.test_launchEntryState(for: $0) == .active }), 180)
+    }
+
     func testAbandonedCatalogAdmitsVisiblePairsAndWaitsForMissingPairsUntilRecovery() async throws {
         let absent = AgentSessionOversightIntent(observerSessionID: UUID(), targetSessionID: UUID())
         try JSONEncoder().encode(AgentSessionOversightIntentDocument(links: [pair, absent])).write(

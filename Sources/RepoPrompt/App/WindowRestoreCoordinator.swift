@@ -68,31 +68,19 @@ struct WindowRestorePlacementPlanner {
     }
 }
 
-/// Why a main window is being created. Only `.restore` windows, plus the single un-intended
-/// launch window, may receive saved session entries. User and MCP windows never do (except an
-/// explicit workspace deep link matching an unopened slot for its own target UUID).
+/// Process-local opening intent. A returning scene has no live request and can
+/// claim only the saved row keyed by its SwiftUI value.
 enum MainWindowOpenIntent: Equatable {
     /// Opened by `WindowRestoreCoordinator` for one saved session slot.
     case restore(slotID: UUID)
-    /// File ▸ New Workspace Window, Dock ▸ New Window, or queued URL bootstrap: never steals a restore slot.
+    /// No pending request. New scenes get fresh keys and cannot claim a saved row.
     case empty
     /// Programmatic MCP / Remote / Command Center / workspace deep-link window; the request ID pairs it with its waiter.
     case mcp(requestID: UUID)
 }
 
-/// The single explicit state machine for launch-time window restoration.
-///
-/// `idle → loading → opening → settled(outcome)`.
-///
-/// Rules:
-/// 1. RepoPrompt, not AppKit, owns restoration. Main windows are not AppKit-restorable, so launch
-///    starts with one SwiftUI window. That un-intended launch window claims the preferred
-///    (durably last-active) slot first so foreground work starts immediately; under `.allSavedWindows`,
-///    the coordinator opens every other eligible slot itself in snapshot order.
-/// 2. Windows opened with `.empty` or `.mcp` intent never steal arbitrary saved entries, before or
-///    after `settled`. (A scoped workspace deep link may still claim an exact matching UUID slot.)
-/// 3. Persistence stays deferred until settled. Slots that failed to open are preserved in every
-///    later capture so a timeout or partial restore never truncates the saved session.
+/// Native scenes claim their own saved rows. Only missing rows need a scene open.
+/// Persistence remains gated through activation, including late and interrupted restores.
 @MainActor
 final class WindowRestoreCoordinator {
     enum Outcome: Equatable {
@@ -157,7 +145,7 @@ final class WindowRestoreCoordinator {
     private(set) var persistenceGate = WindowSessionRestorePersistenceGate()
 
     var openWindow: OpenWindow?
-    var discardPendingSlotIntent: (@MainActor (UUID) -> Void)?
+    var onDispatchDeadline: (() -> Void)?
     var applyEntry: ApplyEntry?
     /// Whether the SwiftUI window-opening action is installed yet (it arrives with the first window).
     var isOpenerAvailable: (@MainActor () -> Bool)?
@@ -166,6 +154,55 @@ final class WindowRestoreCoordinator {
     var onRestoreProgress: (@MainActor () -> Void)?
 
     private let configuration: Configuration
+    private var dispatches = 0
+    private(set) var deadlineExpired = false
+    private var dispatchWaiters: [(windowID: Int, minimized: Bool, continuation: CheckedContinuation<Bool, Never>)] = []
+    #if DEBUG
+        var queuedDispatchCount: Int {
+            dispatchWaiters.count
+        }
+    #endif
+
+    var canUseLaunchWindow: ((Int) -> Bool)?
+    private var waitingForKeyedScenes = false
+
+    /// Native scenes can all register together. Limit actual switches, including retries
+    /// after a catalog failure, without delaying acceptance or snapshot protection.
+    func acquireDispatch(windowID: Int, minimized: Bool = false) async -> Bool {
+        guard !isTerminating else { return false }
+        if dispatches < configuration.maxConcurrentApplies {
+            dispatches += 1
+            return true
+        }
+        guard !deadlineExpired else { return false }
+        return await withCheckedContinuation { dispatchWaiters.append((windowID, minimized, $0)) }
+    }
+
+    func cancelDispatch(windowID: Int) {
+        guard let index = dispatchWaiters.firstIndex(where: { $0.windowID == windowID }) else { return }
+        dispatchWaiters.remove(at: index).continuation.resume(returning: false)
+    }
+
+    private func cancelWaiters() {
+        for waiter in dispatchWaiters {
+            waiter.continuation.resume(returning: false)
+        }
+        dispatchWaiters.removeAll()
+    }
+
+    func releaseDispatch() {
+        if dispatchWaiters.isEmpty {
+            dispatches -= 1
+        } else {
+            let next = dispatchWaiters.firstIndex { !$0.minimized } ?? 0
+            dispatchWaiters.remove(at: next).continuation.resume(returning: true)
+        }
+    }
+
+    private var sceneIndex: [UUID: Int] = [:]
+    private var earlyScenes: [UUID: Int] = [:]
+    private var closedEarlyScenes: Set<UUID> = []
+    private var awaitingNativeRestoration = false
     private var firstTabByGroup: [Int: Int] = [:]
     private var launchWindowClaimed = false
     private var pendingLaunchWindowID: Int?
@@ -190,7 +227,10 @@ final class WindowRestoreCoordinator {
         phase == .loading
     }
 
-    /// Number of slots that failed to open (leftovers that never received a window).
+    var hasFailedTabGroup: Bool {
+        slots.contains { $0.state == .failed && $0.entry.tabGroup != nil }
+    }
+
     var failedSlotCount: Int {
         slots.count { $0.state == .failed }
     }
@@ -293,10 +333,16 @@ final class WindowRestoreCoordinator {
         transition(to: .settled(.disabled))
     }
 
-    func beginLoading() {
+    func beginLoading(awaitNativeRestoration: Bool = false) {
         guard phase == .idle else { return }
+        awaitingNativeRestoration = awaitNativeRestoration
+        waitingForKeyedScenes = awaitNativeRestoration
         persistenceGate.beginRestoreSessionLoad()
         transition(to: .loading)
+    }
+
+    func nativeRestorationFinished() {
+        awaitingNativeRestoration = false
     }
 
     func finishLoading(
@@ -304,6 +350,10 @@ final class WindowRestoreCoordinator {
         policy: WindowStartupRestorePolicy = .allSavedWindows
     ) {
         guard !isTerminating, phase == .loading else { return }
+        defer {
+            earlyScenes.removeAll()
+            closedEarlyScenes.removeAll()
+        }
         guard policy.restoresSavedWindows else {
             persistenceGate.finishRestoreSessionLoad(pendingEntryCount: 0)
             pendingLaunchWindowID = nil
@@ -326,8 +376,15 @@ final class WindowRestoreCoordinator {
 
         switch policy {
         case .allSavedWindows:
+            // Never guess which of two corrupt rows owns a returning scene.
+            let counts = eligible.compactMap(\.sceneID).reduce(into: [UUID: Int]()) { $0[$1, default: 0] += 1 }
+            waitingForKeyedScenes = waitingForKeyedScenes && counts.values.contains(1)
             slots = eligible.enumerated().map { offset, entry in
-                Slot(id: UUID(), snapshotIndex: offset, entry: entry, state: .awaitingWindow)
+                let id = entry.sceneID.flatMap { counts[$0] == 1 ? $0 : nil } ?? UUID()
+                sceneIndex[id] = offset
+                var saved = entry
+                saved.sceneID = id
+                return Slot(id: id, snapshotIndex: offset, entry: saved, state: .awaitingWindow)
             }
             firstTabByGroup = Self.firstTabs(in: eligible)
             let first = eligible[preferredIndex].tabGroup.flatMap { firstTabByGroup[$0] } ?? preferredIndex
@@ -337,6 +394,7 @@ final class WindowRestoreCoordinator {
             let preferredEntry = eligible[preferredIndex]
             let slot = Slot(id: UUID(), snapshotIndex: 0, entry: preferredEntry, state: .awaitingWindow)
             slots = [slot]
+            sceneIndex[slot.id] = 0
             preferredSlotID = slot.id
         case .workspaceChooser:
             slots = []
@@ -352,12 +410,18 @@ final class WindowRestoreCoordinator {
 
         transition(to: .opening)
         guard !isTerminating else { return }
-        if let launchWindowID = pendingLaunchWindowID {
-            pendingLaunchWindowID = nil
-            if let initialIndex = initialSlotIndexForLaunchWindow() {
-                assign(slotIndex: initialIndex, to: launchWindowID)
+        for id in closedEarlyScenes {
+            if let index = sceneIndex[id] {
+                slots[index].state = .closedByUser
+                persistenceGate.consumePendingRestoreEntry()
             }
         }
+        for slot in slots {
+            if let windowID = earlyScenes[slot.id] {
+                windowRegistered(windowID: windowID, intent: .empty, sceneID: slot.id)
+            }
+        }
+        if !awaitingNativeRestoration, !waitingForKeyedScenes { assignLaunchWindowIfNeeded() }
         guard !isTerminating else { return }
         startOpeningLoop()
         startSettleDeadline()
@@ -366,6 +430,7 @@ final class WindowRestoreCoordinator {
     /// Cancels background tasks during app shutdown without mutating preserved slots.
     func cancelForTermination() {
         isTerminating = true
+        cancelWaiters()
         openingTask?.cancel()
         openingTask = nil
         deadlineTask?.cancel()
@@ -374,25 +439,46 @@ final class WindowRestoreCoordinator {
 
     // MARK: - Window events
 
+    func ownerWindowID(for sceneID: UUID) -> Int? {
+        guard let index = sceneIndex[sceneID] else { return nil }
+        switch slots[index].state {
+        case let .applying(id), let .applied(id): return id
+        default: return nil
+        }
+    }
+
     /// Called for every registered main window. Returns true when the window was (or, for a
     /// launch window registering while the session loads, will be) given a saved entry.
     @discardableResult
     func windowRegistered(
         windowID: Int,
         intent: MainWindowOpenIntent?,
-        matchingRestoreWorkspaceID: UUID? = nil
+        matchingRestoreWorkspaceID: UUID? = nil,
+        sceneID: UUID? = nil
     ) -> Bool {
         guard !isTerminating else { return false }
         switch intent {
         case let .restore(slotID):
-            guard phase == .opening,
-                  let index = slots.firstIndex(where: { $0.id == slotID }),
-                  slots[index].state == .opening || slots[index].state == .awaitingWindow
-            else { return false }
+            guard let index = sceneIndex[slotID] else { return false }
+            if slots[index].state == .failed {
+                guard sceneID != nil else { return false }
+                assign(slotIndex: index, to: windowID, consumePendingEntry: false)
+                return true
+            }
+            guard phase == .opening, slots[index].state == .opening || slots[index].state == .awaitingWindow else { return false }
             assign(slotIndex: index, to: windowID)
             return true
         case .empty:
-            return false
+            guard let sceneID else { return false }
+            if phase == .loading {
+                if earlyScenes[sceneID] == nil { earlyScenes[sceneID] = windowID }
+                return false
+            }
+            guard let index = sceneIndex[sceneID] else { return false }
+            let state = slots[index].state
+            guard state == .awaitingWindow || state == .opening || state == .failed else { return false }
+            assign(slotIndex: index, to: windowID, consumePendingEntry: state != .failed)
+            return true
         case .mcp:
             // A scoped workspace deep link may satisfy an exact matching unopened or previously-failed
             // slot for its target workspace so it inherits that slot's saved routing identity without
@@ -417,7 +503,11 @@ final class WindowRestoreCoordinator {
                 return true
             case .opening:
                 launchWindowClaimed = true
-                guard let index = initialSlotIndexForLaunchWindow() else { return false }
+                if awaitingNativeRestoration || waitingForKeyedScenes {
+                    pendingLaunchWindowID = windowID
+                    return true
+                }
+                guard canUseLaunchWindow?(windowID) != false, let index = initialSlotIndexForLaunchWindow() else { return false }
                 assign(slotIndex: index, to: windowID)
                 return true
             case .settled:
@@ -428,6 +518,11 @@ final class WindowRestoreCoordinator {
 
     func windowUnregistered(windowID: Int) {
         guard !isTerminating else { return }
+        cancelDispatch(windowID: windowID)
+        if let id = earlyScenes.first(where: { $0.value == windowID })?.key {
+            earlyScenes.removeValue(forKey: id)
+            closedEarlyScenes.insert(id)
+        }
         if pendingLaunchWindowID == windowID {
             pendingLaunchWindowID = nil
             launchWindowClaimed = false
@@ -493,7 +588,12 @@ final class WindowRestoreCoordinator {
             destination[group] = host?.tabGroup ?? (candidates.count + destination.count)
         }
 
+        // Keep missing slots in place, but fill the positions of attached tabs
+        // from the live tab order, including user reorders during recovery.
+        var livePositions: [Int: [Int]] = [:]
+        var attached = Set<Int>()
         var consumed = closed
+        var position = 0
         var entries = slots.compactMap { slot -> WindowSessionEntry? in
             var entry = slot.entry
             let group = slot.entry.tabGroup
@@ -504,6 +604,10 @@ final class WindowRestoreCoordinator {
             case .closedByUser: return nil
             case .awaitingWindow, .opening, .failed:
                 guard settledLeftovers == nil else { return nil }
+                if slot.state == .failed {
+                    entry.restoreFailureCount = (entry.restoreFailureCount ?? 0) + 1
+                    entry.lastFocused = false
+                }
             case let .applying(id), let .applied(id):
                 guard let candidate = live[id] else { return nil }
                 if let current = candidate.entry {
@@ -512,9 +616,13 @@ final class WindowRestoreCoordinator {
                           (host?.tabGroup != nil && current.tabGroup == host?.tabGroup)
                     else { return nil } // Append detached windows below in live order.
                     entry = current
+                    if !candidate.awaitingTabPlacement, let liveGroup = current.tabGroup, liveGroup == pendingGroup {
+                        livePositions[liveGroup, default: []].append(position)
+                        attached.insert(id)
+                    }
                     // AppKit has no selected-tab marker until the second tab joins.
                     if current.isSelectedTab == nil {
-                        entry.isSelectedTab = id == hostID || slot.entry.isSelectedTab == true
+                        entry.isSelectedTab = slot.entry.isSelectedTab ?? (id == hostID)
                     }
                 } else if slot.state == .applied(windowID: id) { return nil }
                 consumed.insert(id)
@@ -524,7 +632,12 @@ final class WindowRestoreCoordinator {
                 entry.frame = host.frame ?? entry.frame
                 entry.isMiniaturized = host.isMiniaturized ?? entry.isMiniaturized
             }
+            position += 1
             return entry
+        }
+        for candidate in candidates.reversed() where attached.contains(candidate.windowID) {
+            guard let entry = candidate.entry, let group = entry.tabGroup, let index = livePositions[group]?.popLast() else { continue }
+            entries[index] = entry
         }
         entries.append(contentsOf: candidates.compactMap { consumed.contains($0.windowID) ? nil : $0.entry })
         entries.append(contentsOf: settledLeftovers ?? [])
@@ -562,13 +675,16 @@ final class WindowRestoreCoordinator {
 
     // MARK: - Private
 
-    private func initialSlotIndexForLaunchWindow() -> Int? {
-        if let preferredSlotID,
-           let preferredIndex = slots.firstIndex(where: { $0.id == preferredSlotID && $0.state == .awaitingWindow })
-        {
-            return preferredIndex
+    private func assignLaunchWindowIfNeeded() {
+        guard let windowID = pendingLaunchWindowID else { return }
+        pendingLaunchWindowID = nil
+        if canUseLaunchWindow?(windowID) != false, let index = initialSlotIndexForLaunchWindow() {
+            assign(slotIndex: index, to: windowID)
         }
-        return slots.firstIndex(where: { $0.state == .awaitingWindow })
+    }
+
+    private func initialSlotIndexForLaunchWindow() -> Int? {
+        orderedSlotIDsToOpen().first.flatMap { sceneIndex[$0] }
     }
 
     private func assign(slotIndex index: Int, to windowID: Int, consumePendingEntry: Bool = true) {
@@ -577,6 +693,13 @@ final class WindowRestoreCoordinator {
             persistenceGate.consumePendingRestoreEntry()
         }
         persistenceGate.beginRestoringWindow(windowID)
+        // A failed slot may return after the opening loop settled and cancelled its timer.
+        // Reuse the progress deadline without replaying the loop or refunding permits.
+        if case .settled = phase {
+            deadlineExpired = false
+            startSettleDeadline()
+            transition(to: .opening)
+        }
         let slot = slots[index]
         guard let applyEntry else {
             entryApplied(windowID: windowID)
@@ -595,25 +718,30 @@ final class WindowRestoreCoordinator {
     }
 
     private func runOpeningLoop() async {
-        // Give the SwiftUI launch window a chance to claim the preferred slot first.
-        let clock = ContinuousClock()
-        let graceDeadline = clock.now.advanced(by: configuration.launchWindowGrace)
-        while !launchWindowClaimed, clock.now < graceDeadline, phase == .opening, !Task.isCancelled {
+        // AppKit completion includes zero-window launches. SwiftUI attachment can lag it.
+        while awaitingNativeRestoration, phase == .opening, !Task.isCancelled {
             try? await Task.sleep(for: configuration.pollInterval)
         }
-
-        // If the launch window never arrived during grace, open the preferred slot first so
-        // foreground work leads, followed by the remaining slots in snapshot order.
+        let clock = ContinuousClock()
+        let graceDeadline = clock.now.advanced(by: configuration.launchWindowGrace)
+        while waitingForKeyedScenes || !launchWindowClaimed, persistenceGate.pendingRestoreEntryCount > 0,
+              clock.now < graceDeadline, phase == .opening, !Task.isCancelled
+        {
+            try? await Task.sleep(for: configuration.pollInterval)
+        }
+        guard phase == .opening, !Task.isCancelled else { return }
+        waitingForKeyedScenes = false
+        assignLaunchWindowIfNeeded()
         let orderedSlotIDs = orderedSlotIDsToOpen()
         for slotID in orderedSlotIDs {
             guard phase == .opening, !Task.isCancelled else { break }
-            guard let index = slots.firstIndex(where: { $0.id == slotID }),
+            guard let index = sceneIndex[slotID],
                   slots[index].state == .awaitingWindow
             else { continue }
             await waitForOpener()
-            await waitForApplyCapacity()
+            await waitForApplyCapacity(visible: slots[index].entry.isMiniaturized != true)
             guard !Task.isCancelled, phase == .opening else { return }
-            guard let currentIndex = slots.firstIndex(where: { $0.id == slotID }),
+            guard let currentIndex = sceneIndex[slotID],
                   slots[currentIndex].state == .awaitingWindow
             else { continue }
             // The native launch window can still claim a slot while the opener is unavailable.
@@ -621,10 +749,9 @@ final class WindowRestoreCoordinator {
             slots[currentIndex].state = .opening
             await openWithTimeout(slotID: slotID)
             guard !Task.isCancelled else { return }
-            if let afterOpen = slots.firstIndex(where: { $0.id == slotID }),
+            if let afterOpen = sceneIndex[slotID],
                slots[afterOpen].state == .opening
             {
-                discardPendingSlotIntent?(slotID)
                 markFailed(slotIndex: afterOpen)
             }
         }
@@ -640,7 +767,14 @@ final class WindowRestoreCoordinator {
             ids.append(preferred.id)
         }
         var scheduled = Set(ids)
-        for slot in slots where slot.state == .awaitingWindow {
+        let visibleGroups = Set(slots.compactMap { $0.entry.isMiniaturized == true ? nil : $0.entry.tabGroup })
+        let ordered = slots.sorted { lhs, rhs in
+            func visible(_ entry: WindowSessionEntry) -> Bool {
+                entry.isMiniaturized != true || entry.tabGroup.map(visibleGroups.contains) == true
+            }
+            return visible(lhs.entry) && !visible(rhs.entry)
+        }
+        for slot in ordered where slot.state == .awaitingWindow {
             if let group = slot.entry.tabGroup, let index = firstTabByGroup[group],
                slots[index].state == .awaitingWindow, scheduled.insert(slots[index].id).inserted
             {
@@ -651,11 +785,11 @@ final class WindowRestoreCoordinator {
         return ids
     }
 
-    /// Waits for real capacity. Only the settle deadline (which cancels the opening loop and
-    /// preserves every unopened slot) ends the wait early; a slow restore never lets a third
-    /// activation start alongside two in flight.
-    private func waitForApplyCapacity() async {
-        while applyingCount >= configuration.maxConcurrentApplies, phase == .opening, !Task.isCancelled {
+    /// Throttle requests for new scenes, but do not let a backlog of already
+    /// registered minimized windows delay missing visible ones. Dispatch itself
+    /// is bounded independently, even for simultaneous native registrations.
+    private func waitForApplyCapacity(visible: Bool) async {
+        while applyingCount(visibleOnly: visible) >= configuration.maxConcurrentApplies, phase == .opening, !Task.isCancelled {
             try? await Task.sleep(for: configuration.pollInterval)
         }
     }
@@ -669,9 +803,9 @@ final class WindowRestoreCoordinator {
         }
     }
 
-    private var applyingCount: Int {
+    private func applyingCount(visibleOnly: Bool) -> Int {
         slots.count { slot in
-            if case .applying = slot.state { true } else { false }
+            if case .applying = slot.state { !visibleOnly || slot.entry.isMiniaturized != true } else { false }
         }
     }
 
@@ -685,7 +819,7 @@ final class WindowRestoreCoordinator {
         let clock = ContinuousClock()
         let deadline = clock.now.advanced(by: configuration.slotOpenTimeout)
         while clock.now < deadline, !Task.isCancelled,
-              let index = slots.firstIndex(where: { $0.id == slotID }),
+              let index = sceneIndex[slotID],
               slots[index].state == .opening
         {
             try? await Task.sleep(for: configuration.pollInterval)
@@ -712,12 +846,12 @@ final class WindowRestoreCoordinator {
             try? await sleep(deadline)
             guard !Task.isCancelled, let self, phase == .opening else { return }
             openingTask?.cancel()
+            deadlineExpired = true
+            cancelWaiters()
             for index in slots.indices where !slots[index].state.isTerminal {
-                if slots[index].state == .opening {
-                    discardPendingSlotIntent?(slots[index].id)
-                }
                 markFailed(slotIndex: index)
             }
+            onDispatchDeadline?()
             openingLoopFinished = true
             onRestoreProgress?()
             checkSettled()

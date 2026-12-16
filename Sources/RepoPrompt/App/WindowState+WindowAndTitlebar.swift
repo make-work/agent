@@ -41,7 +41,12 @@ extension WindowState {
 
     func takeNavigationCloseIfReady(attached: Bool) -> Bool {
         guard let request = unusedNavigationRequest else { return false }
-        guard openIntent == .mcp(requestID: request), !isClosing,
+        let ownsRequest = switch openIntent {
+        case .restore, .empty: request == sceneID && !supersededStartupRestore
+        case let .mcp(id): request == id
+        case nil: false
+        }
+        guard ownsRequest, !isClosing,
               !restoreLifetime.hasAcceptedRestore, !workspaceManager.isSwitchingWorkspace,
               workspaceManager.activeWorkspaceSwitch == nil, workspaceManager.activeWorkspaceID == nil,
               commandQueue.isEmpty, !isProcessingCommandQueue, pendingRestorePlacement == nil,
@@ -113,8 +118,7 @@ extension WindowState {
     }
 
     func configureWindowChrome(for window: NSWindow) {
-        // RepoPrompt's own window session is the single source of truth for launch restoration.
-        window.isRestorable = false
+        window.isRestorable = (windowStatesManager ?? .shared).usesNativeWindowRestoration
         // Give independently created SwiftUI scenes one explicit main-window tabbing group so
         // AppKit keeps Merge All Windows available from whichever main window is active.
         window.tabbingIdentifier = Self.mainWindowTabbingIdentifier
@@ -173,23 +177,36 @@ extension WindowState {
                 }
                 if hostWindow !== window, let group = hostWindow.tabGroup {
                     pendingRestorePlacement = nil
-                    guard !group.windows.contains(window) else { return }
-                    let selected = group.selectedWindow ?? hostWindow
-                    let index = group.windows.firstIndex { tab in
+                    let selected = group.selectedWindow.flatMap { $0 === window ? nil : $0 } ?? hostWindow
+                    let siblings = group.windows.filter { $0 !== window }
+                    let index = siblings.firstIndex { tab in
                         guard let order = manager.allWindows.first(where: { $0.nsWindow === tab })?.restoredTabOrderIndex,
                               let childOrder = restoredTabOrderIndex else { return false }
                         return order > childOrder
-                    } ?? group.windows.count
-                    RestoredWorkspaceWindow.placeInBackground(window, asTab: true) {
-                        group.insertWindow(window, at: index)
-                        if case .restore = openIntent, group.selectedWindow !== selected, group.windows.contains(selected) {
-                            group.selectedWindow = selected
-                        }
+                    } ?? siblings.count
+                    if group.windows.firstIndex(of: window) != index {
+                        if group.windows.contains(window) { group.removeWindow(window) }
+                        hostWindow.tabGroup?.insertWindow(window, at: index)
+                    }
+                    guard let group = hostWindow.tabGroup else { return }
+                    if case .restore = openIntent, group.selectedWindow !== selected, group.windows.contains(selected) {
+                        group.selectedWindow = selected
                     }
                     return
                 }
             }
             // A closed host leaves this window with its own saved placement.
+        }
+        // A typed recovery scene can already be visible or automatically tabbed
+        // by the time SwiftUI hands us its window. Isolate it before moving or
+        // minimizing it so an unrelated frontmost group never goes to the Dock.
+        let mode = window.tabbingMode
+        defer { window.tabbingMode = mode }
+        if case .restore = openIntent {
+            window.tabbingMode = .disallowed
+            if let group = window.tabGroup, group.windows.count > 1 {
+                group.removeWindow(window)
+            }
         }
         if let frame = placement.frame {
             window.setFrame(frame, display: window.isVisible)
@@ -202,10 +219,8 @@ extension WindowState {
         case .unchanged: break
         case .initial: window.makeKeyAndOrderFront(nil)
         case .background, .miniaturized:
-            RestoredWorkspaceWindow.placeInBackground(window, asTab: false) {
-                if !window.isVisible { window.orderBack(nil) }
-                if presentation == .miniaturized { window.miniaturize(nil) }
-            }
+            if !window.isMiniaturized { window.orderBack(nil) }
+            if presentation == .miniaturized, !window.isMiniaturized { window.miniaturize(nil) }
         }
     }
 

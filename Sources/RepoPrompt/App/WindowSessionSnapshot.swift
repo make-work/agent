@@ -23,6 +23,7 @@ enum WindowSessionLoadResult: Equatable {
 }
 
 struct WindowSessionEntry: Codable, Equatable {
+    var sceneID: UUID?
     var windowKind: WindowKind
     var workspaceID: UUID?
     var workspaceName: String?
@@ -89,9 +90,8 @@ struct WindowSessionCaptureCandidate {
 }
 
 enum WindowSessionSnapshotBuilder {
-    /// v5 adds optional `frame`, `tabGroup`, `lastFocusedAt`, and `restoreFailureCount`;
-    /// v1–v4 snapshots decode unchanged.
-    static let currentVersion = 5
+    /// v6 adds the optional SwiftUI scene key. Earlier sessions seed it on recovery.
+    static let currentVersion = 6
 
     /// Keeps `items` in order, except that members of one tab group are moved together to the
     /// position of the group's first member, ordered by their tab index.

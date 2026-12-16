@@ -76,6 +76,7 @@ extension WindowState {
         // Protection is armed at acceptance, not dispatch: termination can persist the session
         // before the restore (or failed startup) runs. The newer state is installed before the
         // displaced completion runs so reentrant capture or explicit intent sees it.
+        windowStatesManager?.restoreCoordinator.cancelDispatch(windowID: windowID)
         let displacedCompletion = restoreLifetime.accept(entry, completion: completion)
         windowStatesManager?.windowRestoreExecutionDidChange()
         displacedCompletion?()
@@ -101,8 +102,14 @@ extension WindowState {
     /// Completes a not-yet-dispatched restore exactly once without dispatching it. Its protection
     /// is untouched, so session capture keeps the requested entry if explicit intent is refused.
     func retirePendingRestoreEntry() {
+        windowStatesManager?.restoreCoordinator.cancelDispatch(windowID: windowID)
         let completion = restoreLifetime.retirePending()
         windowStatesManager?.windowRestoreExecutionDidChange()
+        completion?()
+    }
+
+    func abandonOverdueRestore() {
+        let completion = restoreLifetime.abandonOverdue()
         completion?()
     }
 
@@ -128,12 +135,28 @@ extension WindowState {
         isRestoreDispatchScheduled = true
         StartupPhaseLog.mark(.restoreDispatchEnqueue, window: windowID)
         Task {
+            guard !self.isClosing, self.restoreLifetime.hasPendingEntry else {
+                self.isRestoreDispatchScheduled = false
+                return
+            }
+            let coordinator = self.windowStatesManager?.restoreCoordinator
+            let admitted = await coordinator?.acquireDispatch(windowID: self.windowID, minimized: self.restoreLifetime.protectedEntry?.isMiniaturized == true) ?? true
             self.isRestoreDispatchScheduled = false
+            guard admitted else {
+                if coordinator?.deadlineExpired == true {
+                    self.abandonOverdueRestore()
+                    self.windowStatesManager?.windowRestoreExecutionDidChange()
+                } else if self.windowStatesManager?.isTerminating != true {
+                    self.applyPendingRestoreEntryIfPossible()
+                }
+                return
+            }
+            defer { coordinator?.releaseDispatch() }
             // Enqueueing is not dispatch: close, explicit intent, a newer acceptance, or a
             // reconciliation fence can intervene before this task runs. Recheck readiness and
             // claim the entry in the same turn; an unready entry stays pending for the next
             // accepted chooser publication instead of resolving as unavailable.
-            guard !self.isClosing else { return }
+            guard !self.isClosing, self.windowStatesManager?.isTerminating != true else { return }
             guard self.canDispatchPendingRestoreEntry else {
                 self.releasePendingRestoreCompletionIfCatalogFailed()
                 return
@@ -245,7 +268,7 @@ extension WindowState {
 
     func makeLiveSessionEntry(for workspace: WorkspaceModel) -> WindowSessionEntry {
         let manager = windowStatesManager ?? WindowStatesManager.shared
-        return WindowSessionEntry(
+        var entry = WindowSessionEntry(
             windowKind: kind,
             workspaceID: workspace.id,
             workspaceName: workspace.name,
@@ -259,6 +282,8 @@ extension WindowState {
             isMiniaturized: sessionMiniaturized,
             lastFocusedAt: manager.lastUserFocusedAt(forWindowID: windowID)
         )
+        entry.sceneID = sceneID
+        return entry
     }
 
     func mcpToolsRequestDidChange() {
@@ -305,6 +330,7 @@ extension WindowState {
         case .omit:
             return WindowSessionCaptureCandidate(windowID: windowID, entry: nil)
         case var .preserve(entry):
+            entry.sceneID = sceneID
             entry.frame = frameDescriptor ?? entry.frame
             entry.isMiniaturized = sessionMiniaturized ?? entry.isMiniaturized
             return WindowSessionCaptureCandidate(windowID: windowID, entry: entry)

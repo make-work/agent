@@ -152,7 +152,15 @@ class AppDelegate: NSObject, ObservableObject, NSApplicationDelegate {
         }
     }
 
+    @objc private func finishedRestoringWindows(_ notification: Notification) {
+        WindowStatesManager.shared.nativeRestorationFinished()
+    }
+
     func applicationWillFinishLaunching(_ notification: Notification) {
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(finishedRestoringWindows(_:)),
+            name: NSApplication.didFinishRestoringWindowsNotification, object: nil
+        )
         #if DEBUG
             FontScalePerfDiagnostics.installDesignSystemHook()
             AgentTextDerivationPerfDiagnostics.installDesignSystemHook()

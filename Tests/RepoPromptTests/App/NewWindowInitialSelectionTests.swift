@@ -2284,6 +2284,92 @@ import XCTest
 
         // MARK: 2. Explicit intent retires pending restore
 
+        func testExplicitSwitchBeforeSnapshotLoadRetiresNativeSceneWithoutReplay() async throws {
+            try await assertEarlySwitch(rejected: false)
+        }
+
+        func testRefusedEarlySwitchPreservesNativeSceneWithoutReplay() async throws {
+            try await assertEarlySwitch(rejected: true)
+        }
+
+        private func assertEarlySwitch(rejected: Bool) async throws {
+            try await Fixture.run { f in
+                let registry = WindowStatesManager.makeForTesting(windowSessionFileURL: f.base.appendingPathComponent("windows.json"))
+                let window = f.makeWindow(intent: .empty, registry: registry)
+                let coordinator = registry.restoreCoordinator
+                coordinator.beginLoading(awaitNativeRestoration: true)
+                registry.registerWindowState(window)
+                defer {
+                    registry.setTerminatingForTesting(true)
+                    registry.unregisterWindowState(window)
+                }
+                let manager = window.workspaceManager
+                try await AsyncTestWait.waitUntil("native window catalog ready") {
+                    manager.isInitialized && manager.workspace(withID: Fixture.aardvarkID) != nil
+                }
+                let target = try XCTUnwrap(manager.workspace(withID: Fixture.aardvarkID))
+                manager.setActiveConsolidatedRestoreProtectionForTesting(target.id, isProtected: rejected)
+                let result = await manager.requestWorkspaceSwitch(to: target)
+                manager.setActiveConsolidatedRestoreProtectionForTesting(target.id, isProtected: false)
+                XCTAssertEqual(result.didSwitch, !rejected)
+                var saved = f.restoreEntry(for: Fixture.requestedID, window: window)
+                saved.sceneID = window.sceneID
+                saved.workspaceInstanceNumber = 1
+                registry.preseedInstanceNumberStateForTesting(from: WindowSessionSnapshot(version: 6, windows: [saved]))
+                coordinator.finishLoading(entries: [saved])
+                coordinator.nativeRestorationFinished()
+                try await AsyncTestWait.waitUntil("superseded native scene settled") { coordinator.phase == .settled(.complete) }
+                XCTAssertEqual(manager.activeWorkspaceID, rejected ? nil : Fixture.aardvarkID)
+                XCTAssertFalse(window.hasPendingRestoreEntryForTesting)
+                if rejected {
+                    guard case .blocked = result else { return XCTFail("Expected refusal") }
+                    XCTAssertEqual(window.abandonedRestoreCount, 1)
+                    let fresh = f.makeWindow(intent: .empty, registry: registry)
+                    registry.registerWindowState(fresh)
+                    defer { registry.unregisterWindowState(fresh) }
+                    let freshManager = fresh.workspaceManager
+                    try await AsyncTestWait.waitUntil("fresh window catalog ready") {
+                        freshManager.isInitialized && freshManager.workspace(withID: Fixture.requestedID) != nil
+                    }
+                    let workspace = try XCTUnwrap(freshManager.workspace(withID: Fixture.requestedID))
+                    let opened = await freshManager.requestWorkspaceSwitch(to: workspace)
+                    XCTAssertTrue(opened.didSwitch)
+                    let rows = registry.captureCurrentSessionForTesting().windows.filter { $0.workspaceID == Fixture.requestedID }
+                    XCTAssertEqual(rows.count, 2)
+                    XCTAssertEqual(rows.first { $0.sceneID == window.sceneID }?.workspaceInstanceNumber, 1)
+                    XCTAssertEqual(rows.first { $0.sceneID == fresh.sceneID }?.workspaceInstanceNumber, 2)
+                } else {
+                    XCTAssertFalse(window.restoreLifetime.hasAcceptedRestore)
+                }
+                XCTAssertTrue(coordinator.unclaimedEntries.isEmpty)
+                XCTAssertFalse(coordinator.persistenceGate.isRestoreInProgress)
+            }
+        }
+
+        func testRefusedSwitchDoesNotProveAnOverdueWorkspaceWasObserved() async throws {
+            try await Fixture.run { f in
+                let window = f.makeWindow()
+                try await f.awaitCatalogProjection(window)
+                let manager = window.workspaceManager
+                let target = try XCTUnwrap(manager.workspace(withID: Fixture.aardvarkID))
+                let entry = f.restoreEntry(for: Fixture.requestedID, window: window)
+                _ = window.restoreLifetime.accept(entry, completion: nil)
+                window.abandonOverdueRestore()
+                manager.setActiveConsolidatedRestoreProtectionForTesting(target.id, isProtected: true)
+                let result = await manager.requestWorkspaceSwitch(to: target)
+                manager.setActiveConsolidatedRestoreProtectionForTesting(target.id, isProtected: false)
+                guard case .blocked = result else { return XCTFail("Expected refusal") }
+                XCTAssertEqual(window.protectedRestoreEntryForTesting, entry)
+                XCTAssertFalse(window.hasUnfinishedRestoreExecution)
+                XCTAssertEqual(window.abandonedRestoreCount, 1)
+                let retry = await manager.requestWorkspaceSwitch(to: target)
+                XCTAssertTrue(retry.didSwitch)
+                try await f.acknowledgeWindowObservers(window)
+                XCTAssertEqual(window.abandonedRestoreCount, 0)
+                XCTAssertNil(window.protectedRestoreEntryForTesting)
+            }
+        }
+
         func testExplicitOpenRetiresQueuedRestoreWhileCatalogIsHeld() async throws {
             // Explicit intent retires a queued, not-yet-dispatched restore (successful and rejected).
             for rejectsExplicitTarget in [false, true] {
