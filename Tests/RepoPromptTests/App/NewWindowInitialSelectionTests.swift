@@ -2,6 +2,7 @@ import AppKit
 import Combine
 import Foundation
 import MCP
+import os
 import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
@@ -680,16 +681,23 @@ import XCTest
                 @MainActor func reveal(_ url: URL, windows: [WindowState]) -> WindowState? {
                     AppDeepLinkRouter.revealDisplayedWorkspace(url, windows: windows, navigation: navigation, attached: { _ in true }) { _ in }
                 }
+                let markers = OSAllocatedUnfairLock(initialState: [String]())
+                StartupPhaseLog.installForTesting(.init(uptime: { 1 }, processStartUptime: 0, emit: { line in
+                    if line.hasPrefix("phase=workspaceReveal ") { markers.withLock { $0.append(line) } }
+                }))
+                defer { StartupPhaseLog.resetForTesting() }
                 let workspaceURL = try XCTUnwrap(URL(string: base))
                 XCTAssertTrue(reveal(workspaceURL, windows: [window]) === window)
                 await router.route(url: workspaceURL, preferredLegacyWindow: nil, revealed: window)
+                XCTAssertTrue(markers.withLock { $0.contains { $0.contains(" immediateDone_ms=") } })
                 let missing = try XCTUnwrap(try WorkspaceDeepLinkRoute(XCTUnwrap(URLComponents(
                     string: "\(base)&tab_id=\(tabs[1].id)&session_id=\(UUID())"
                 ))))
                 var fallbackRequests = 0
-                await router.presentWorkspace(missing, in: window, receipt: .now(), isShowing: { $0 === window }) {
+                let fallback = await router.presentWorkspace(missing, in: window, trace: .init(), isShowing: { $0 === window }) {
                     fallbackRequests += 1
                 }
+                XCTAssertEqual(fallback, .revealReturned)
                 XCTAssertEqual(fallbackRequests, 1)
                 XCTAssertEqual(window.promptManager.activeComposeTabID, prior.tabID)
                 XCTAssertEqual(vm.ui.composer.props.submitTarget?.expectedSourceAgentSessionID, prior.expectedSourceAgentSessionID)
@@ -698,10 +706,11 @@ import XCTest
                     string: "\(base)&tab_id=\(tabs[1].id)&session_id=\(XCTUnwrap(tabs[1].activeAgentSessionID))"
                 ))))
                 window.lastFastWorkspaceReveal = (model.id, older + .milliseconds(1))
-                await router.presentWorkspace(queued, in: window, receipt: older, isShowing: { $0 === window }) {
+                let stale = await router.presentWorkspace(queued, in: window, trace: .init(receipt: older), isShowing: { $0 === window }) {
                     XCTFail("Older batch refocused the window")
                 }
                 XCTAssertEqual(window.promptManager.activeComposeTabID, prior.tabID)
+                XCTAssertEqual(stale, .stale)
                 var deferred: URL?
                 for tab in tabs.dropFirst() {
                     let id = try XCTUnwrap(tab.activeAgentSessionID)
@@ -722,7 +731,8 @@ import XCTest
                         }
                     }
                     defer { manager.setComposeTabFastStateDidApplyHandlerForTesting(nil) }
-                    await router.presentWorkspace(route, in: window, receipt: older, isShowing: { $0 === window }) {
+                    markers.withLock { $0.removeAll() }
+                    let ordinary = await router.presentWorkspace(route, in: window, trace: .init(receipt: older), isShowing: { $0 === window }) {
                         XCTAssertTrue(applied)
                         XCTAssertTrue(AppDeepLinkRouter.displayedWorkspace(route, windows: [window]) === window)
                         XCTAssertEqual(vm.ui.composer.props.submitTarget?.expectedSourceAgentSessionID, id)
@@ -732,12 +742,20 @@ import XCTest
                         }
                         requests += 1
                     }
+                    XCTAssertEqual(ordinary, .revealReturned)
+                    let lines = markers.withLock { $0 }
+                    XCTAssertTrue(lines.contains { $0.contains(" fileState_ms=") })
+                    if tab.id == tabs[2].id {
+                        XCTAssertTrue(lines.contains { $0.contains(" hydrationStart_ms=") })
+                        XCTAssertTrue(lines.contains { $0.contains(" hydrationEnd_ms=") })
+                    }
                     XCTAssertEqual(requests, 1)
                     XCTAssertNil(reveal(url, windows: []))
                     XCTAssertNil(reveal(url, windows: [window, window]))
                     XCTAssertNil(try reveal(XCTUnwrap(URL(string: "\(base)&tab_id=\(tab.id)&session_id=\(UUID())")), windows: [window]))
                     if let deferred {
                         await router.route(url: deferred, preferredLegacyWindow: nil, revealed: window)
+                        XCTAssertTrue(markers.withLock { $0.contains { $0.contains(" stale_ms=") } })
                         XCTAssertEqual(window.promptManager.activeComposeTabID, tab.id)
                         XCTAssertTrue(navigation.beginIfIdle(model.id))
                         navigation.end(model.id)

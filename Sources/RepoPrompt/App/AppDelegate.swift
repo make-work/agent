@@ -133,14 +133,36 @@ class AppDelegate: NSObject, ObservableObject, NSApplicationDelegate {
 
     // MARK: - NSApplicationDelegate
 
+    private var activationTrace: WorkspaceRevealTrace?
+
+    func applicationWillBecomeActive(_ notification: Notification) {
+        let trace = WorkspaceRevealTrace()
+        activationTrace = trace
+        trace.mark(.willActivate)
+    }
+
+    func applicationDidBecomeActive(_ notification: Notification) {
+        let trace = activationTrace ?? WorkspaceRevealTrace()
+        activationTrace = nil
+        trace.mark(.didActivate)
+        trace.beforeWaiting(.activationBeforeWaiting)
+    }
+
     func application(_ application: NSApplication, open urls: [URL]) {
-        let receipt = DispatchTime.now()
+        let batch = WorkspaceRevealTrace()
+        batch.mark(.delegate, fields: ["count": urls.count])
         let router = AppDeepLinkRouter.shared
-        let revealed = router.receiveOpenURLs(urls, receipt: receipt)
+        let revealed = router.receiveOpenURLs(urls, trace: batch)
+        batch.mark(.taskScheduled)
         Task(priority: revealed == nil ? .userInitiated : nil) { @MainActor in
+            batch.mark(.taskEntry)
+            var trace = batch
             let manager = WindowStatesManager.shared
             await Self.forwardOpenURLs(urls) { url in
-                await router.route(url: url, preferredLegacyWindow: nil, receipt: receipt, revealed: revealed)
+                trace.mark(.itemStart)
+                await router.route(url: url, preferredLegacyWindow: nil, trace: trace, revealed: revealed)
+                trace.mark(.itemEnd)
+                trace.advance()
             }
             AppWindowOpener.shared.requestWindowForQueuedURLs(
                 hasLiveWindows: manager.allWindows.contains { !$0.isClosing },

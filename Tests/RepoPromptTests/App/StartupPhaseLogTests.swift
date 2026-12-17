@@ -32,6 +32,41 @@ final class StartupPhaseLogTests: XCTestCase {
         super.tearDown()
     }
 
+    @MainActor
+    func testRevealMarkersSeparateInterleavedBatchesAndKeepOffsetsLocal() throws {
+        let recorder = Recorder(ticks: [1])
+        StartupPhaseLog.installForTesting(.init(uptime: { recorder.uptime() }, processStartUptime: 0, emit: { recorder.emit($0) }))
+        let start = DispatchTime.now()
+        var first = WorkspaceRevealTrace(receipt: start)
+        let second = WorkspaceRevealTrace(receipt: start)
+        let callback = first
+        first.mark(.delegate, at: start, fields: ["count": 2])
+        second.mark(.entry, at: start + .milliseconds(12))
+        first.advance()
+        first.mark(.itemStart, at: start + .milliseconds(43))
+        callback.mark(.nextQueue, at: start + .milliseconds(8450))
+
+        let lines = recorder.emissions.filter { $0.hasPrefix("phase=workspaceReveal ") }
+        let schema = #/^phase=workspaceReveal boundary=event elapsed_ms=1000( (count|event|item|main_thread_cpu_ms|delegate_ms|entry_ms|itemStart_ms|nextQueue_ms)=\d+)+$/#
+        let events = try lines.map { line in
+            XCTAssertNotNil(line.wholeMatch(of: schema))
+            return try XCTUnwrap(line.split(separator: " ").first { $0.hasPrefix("event=") })
+        }
+        guard events.count == 4 else { return XCTFail("Expected four reveal markers") }
+        XCTAssertTrue(lines.allSatisfy { $0.contains(" main_thread_cpu_ms=") })
+        XCTAssertNotEqual(events[0], events[1])
+        XCTAssertEqual(events[0], events[2])
+        XCTAssertEqual(events[0], events[3])
+        XCTAssertTrue(lines[1].contains(" entry_ms=12 "))
+        XCTAssertTrue(lines[2].contains(" item=1 itemStart_ms=43"))
+        XCTAssertTrue(lines[3].contains(" item=0 "))
+        XCTAssertTrue(lines[3].hasSuffix(" nextQueue_ms=8450"))
+        XCTAssertEqual(WorkspaceRevealTrace.cpuMilliseconds(from: 10, to: 2_500_010), 2)
+        XCTAssertNil(WorkspaceRevealTrace.cpuMilliseconds(from: 0, to: 100))
+        XCTAssertNil(WorkspaceRevealTrace.cpuMilliseconds(from: 100, to: 99))
+        XCTAssertEqual(first.milliseconds(start - .milliseconds(1)), 0)
+    }
+
     /// The only values that may reach the unified log are the phase name, boundary,
     /// window ordinal, elapsed/span milliseconds and integer fields -- nothing
     /// user-identifying can appear because no string values are ever rendered.

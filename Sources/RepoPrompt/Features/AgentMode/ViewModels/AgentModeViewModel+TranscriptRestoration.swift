@@ -1181,6 +1181,7 @@ extension AgentModeViewModel {
         restoringStashedCarrier: Bool = false,
         visitIntent: UUID? = nil,
         lookup: SessionLookup? = nil,
+        trace: WorkspaceRevealTrace? = nil,
         resumePreparedVisit: (@MainActor (UUID) async -> Void)? = nil
     ) async -> AgentRouteSessionActivationResult {
         let owners = preparedSessionRuntimes
@@ -1274,8 +1275,10 @@ extension AgentModeViewModel {
                     resolvedDisplayName: resolvedSessionDisplayName(for: tabID), hasPendingQuestionUI: false,
                     transcriptViewportState: .liveBottom, isCompressedHistoryRevealed: false, initialPerformanceSnapshot: .empty
                 )
-                guard let prepared = try? await dataService.preparePersistedHydration(request),
-                      prepared.sourceWorkspaceID == workspace.id, prepared.sessionID == sessionID else { return .sessionNotFound }
+                trace?.mark(.hydrationStart)
+                let prepared = try? await dataService.preparePersistedHydration(request)
+                trace?.mark(.hydrationEnd)
+                guard let prepared, prepared.sourceWorkspaceID == workspace.id, prepared.sessionID == sessionID else { return .sessionNotFound }
                 saved = prepared.persistedSession
                 lookup.preparedStash = prepared
             } else {
@@ -1364,6 +1367,8 @@ extension AgentModeViewModel {
                 guard workspaceManager?.activeAgentSessionID(forTabID: tabID) == sessionID else { return .sessionTabMismatch }
                 prepared = stash
             } else {
+                trace?.mark(.hydrationStart)
+                defer { trace?.mark(.hydrationEnd) }
                 prepared = try await dataService.preparePersistedHydration(hydrationRequest)
             }
             guard let preparedPayload = prepared else {

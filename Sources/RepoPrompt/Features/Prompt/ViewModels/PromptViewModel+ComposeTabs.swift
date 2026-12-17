@@ -1074,7 +1074,10 @@ extension PromptViewModel {
 
     /// Switch to a compose tab and wait for the tab state to fully apply.
     @MainActor
-    func switchComposeTab(_ id: UUID, focusIntent: ComposeTabFocusIntent = .userInitiated) async {
+    func switchComposeTab(
+        _ id: UUID, focusIntent: ComposeTabFocusIntent = .userInitiated, trace: WorkspaceRevealTrace? = nil
+    ) async {
+        trace?.mark(.tabSwitch)
         guard
             let manager = workspaceManager,
             let workspace = manager.activeWorkspace,
@@ -1119,7 +1122,7 @@ extension PromptViewModel {
 
                 let task = Task { [weak self, weak manager] in
                     guard let self, let manager else { return }
-                    await manager.applyComposeTabStateAsync(tab: target, windowID: windowID)
+                    await manager.applyComposeTabStateAsync(tab: target, windowID: windowID, trace: trace)
                 }
 
                 activeTabApplyTask = task

@@ -508,9 +508,11 @@ extension WindowState {
 
     func navigateAgentDeepLinkTab(
         _ tabID: UUID, sessionID: UUID?, workspaceID: UUID, workspaceLink: Bool = false,
+        trace: WorkspaceRevealTrace? = nil,
         lookupIsCurrent: (@MainActor () -> Bool)? = nil,
         existingVisitIntent: UUID? = nil, onDeferredSuccess: (@MainActor () -> Void)? = nil
     ) async -> AgentSessionRouteResult {
+        trace?.mark(.tabStart)
         guard lookupIsCurrent?() != false, !isClosing, !Task.isCancelled, !workspaceManager.isSwitchingWorkspace,
               let activeWorkspace = workspaceManager.activeWorkspace,
               activeWorkspace.id == workspaceID
@@ -543,6 +545,7 @@ extension WindowState {
         guard visitIsCurrent() else { return .blockedByActiveDifferentSession }
         let preparedTarget = visitSessionID.flatMap { visitRegistry?.hasPreparedRuntime($0) == true ? $0 : nil }
         if let target = sessionID ?? preparedTarget {
+            trace?.mark(.sessionStart)
             let activationResult = await agentModeViewModel.activateRoutedAgentSession(
                 tabID: tabID,
                 sessionID: target,
@@ -551,8 +554,10 @@ extension WindowState {
                 restoringStashedCarrier: tabIsStashed && !tabIsActive,
                 visitIntent: visitIntent,
                 lookup: lookup,
+                trace: trace,
                 resumePreparedVisit: resume
             )
+            trace?.mark(.sessionEnd)
             guard activationResult == .ready else {
                 return agentSessionRouteResult(for: activationResult)
             }
@@ -574,11 +579,13 @@ extension WindowState {
             }
         }
         if tabIsStashed {
-            guard await promptManager.restoreStashedComposeTab(containingTabID: tabID) != nil else {
+            trace?.mark(.stashStart)
+            defer { trace?.mark(.stashEnd) }
+            guard await promptManager.restoreStashedComposeTab(containingTabID: tabID, trace: trace) != nil else {
                 return .tabUnavailable
             }
         } else if promptManager.activeComposeTabID != tabID {
-            await promptManager.switchComposeTab(tabID)
+            await promptManager.switchComposeTab(tabID, trace: trace)
         }
 
         guard promptManager.activeComposeTabID == tabID else {
@@ -593,10 +600,12 @@ extension WindowState {
             guard lookupIsCurrent() else { return .sessionUnavailable }
             // A canonical stash has no active runtime until its tab has been restored.
             if tabIsStashed {
+                trace?.mark(.sessionStart)
                 let result = await agentModeViewModel.activateRoutedAgentSession(
                     tabID: tabID, sessionID: sessionID, workspace: finalWorkspace,
-                    workspaceLink: true, lookup: lookup
+                    workspaceLink: true, lookup: lookup, trace: trace
                 )
+                trace?.mark(.sessionEnd)
                 guard result == .ready else { return agentSessionRouteResult(for: result) }
             }
             guard lookupIsCurrent(), agentModeViewModel.sessions[tabID]?.activeAgentSessionID == sessionID else {
