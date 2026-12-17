@@ -305,6 +305,48 @@ extension ServerNetworkManager {
                 return Self.toolErrorResult(rawJSON: capturedRawJSON, message: "Context Builder uses the originating Agent route and does not accept a context override.")
             }
         }
+        var dispatchArguments = cleanedArguments
+        if let contextID = extractedContextID, Self.shouldRehydrateContextID(for: toolName) {
+            dispatchArguments["context_id"] = .string(contextID.uuidString)
+        }
+        if let legacyTabID = extractedTabID, Self.shouldRehydrateLegacyTabID(for: toolName) {
+            dispatchArguments["_tabID"] = .string(legacyTabID.uuidString)
+        }
+        if let windowID = extractedWindowID, Self.shouldRehydrateExplicitWindowID(for: toolName) {
+            dispatchArguments["window_id"] = .int(windowID)
+        }
+        if toolName == "bind_context", !extractedWorkingDirs.isEmpty {
+            dispatchArguments["working_dirs"] = .array(extractedWorkingDirs.map { .string($0) })
+        }
+
+        let isBindContext = toolName == MCPGlobalToolName.bindContext
+        let passiveWorkspaceQuery = toolName == MCPGlobalToolName.manageWorkspaces
+            && ["list", "list_tabs"].contains(cleanedArguments["action"]?.stringValue?.lowercased() ?? "")
+        if passiveWorkspaceQuery, let extractedWindowID {
+            dispatchArguments["window_id"] = .int(extractedWindowID)
+        }
+        let globalRouting = isBindContext || passiveWorkspaceQuery
+        // Do not infer demand from a failed context lookup. Only an explicit
+        // window selector can carry a dormant identity through policy admission.
+        let dormantTarget: DormantTarget?
+        if builderRegistration == nil, !isMemoryOnlyModelCall, !passiveWorkspaceQuery,
+           !Self.shouldBypassWindowRouting(for: toolName),
+           let id = extractedWindowID ?? (isBindContext ? cleanedArguments["window_id"]?.intValue : nil),
+           !isBindContext || dispatchArguments["op"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "bind",
+           let target = await DormantTarget.lookup(id)
+        {
+            guard extractedTabID == nil, isBindContext || extractedContextID == nil,
+                  cleanedArguments["_tabID"] == nil,
+                  cleanedArguments["window_id"] == nil || cleanedArguments["window_id"]?.intValue == id,
+                  isBindContext || cleanedArguments["context_id"] == nil,
+                  transportAnnotatedArguments["working_dirs"] == nil || !extractedWorkingDirs.isEmpty
+            else {
+                return Self.toolErrorResult(rawJSON: capturedRawJSON, message: "Conflicting or invalid dormant window selectors.")
+            }
+            dormantTarget = target
+        } else {
+            dormantTarget = nil
+        }
         var dispatchTabContextHint: MCPServerViewModel.TabContextHint? = modelRouteToken.map {
             .init(tabID: $0.observerEndpoint.tabID, workspaceID: $0.observerEndpoint.workspaceID, windowID: $0.observerEndpoint.windowID)
         }
@@ -315,7 +357,7 @@ extension ServerNetworkManager {
                 EditFlowPerf.Dimensions(toolName: toolName)
             )
             defer { EditFlowPerf.end(EditFlowPerf.Stage.MCPToolCall.logicalContextResolution, logicalContextState) }
-            if builderRegistration == nil, !isMemoryOnlyModelCall, !Self.shouldBypassLogicalContextPreResolution(for: toolName) {
+            if dormantTarget == nil, !globalRouting, builderRegistration == nil, !isMemoryOnlyModelCall, !Self.shouldBypassLogicalContextPreResolution(for: toolName) {
                 do {
                     let logicalBinding: MCPLogicalContextBindingResolution? = if extractedContextID == nil,
                                                                                  extractedTabID == nil,
@@ -326,7 +368,7 @@ extension ServerNetworkManager {
                             requestedWindowID: extractedWindowID
                         )
                     } else {
-                        try await bindingResolver.resolveLogicalContextBinding(
+                        try await bindingResolver(requestedWindowID: extractedWindowID).resolveLogicalContextBinding(
                             connectionID: connectionID,
                             explicitContextID: extractedContextID,
                             legacyTabID: extractedTabID,
@@ -383,7 +425,7 @@ extension ServerNetworkManager {
             EditFlowPerf.Stage.MCPToolCall.effectivePolicySnapshot,
             EditFlowPerf.Dimensions(toolName: toolName)
         ) {
-            await self.toolPolicyAdmissionSnapshot(connectionID: connectionID, toolName: toolName)
+            await self.toolPolicyAdmissionSnapshot(connectionID: connectionID, toolName: toolName, requiresWakeFence: dormantTarget != nil)
         }
         guard let policyAdmission else {
             return Self.executionContractToolErrorResult(
@@ -477,20 +519,6 @@ extension ServerNetworkManager {
         // Rehydrate canonical binding fields only when the tool explicitly accepts
         // them. For migrated tools, context_id/_tabID has already become a one-shot
         // tab-context hint instead of hidden sticky binding args.
-        var dispatchArguments = cleanedArguments
-        if let contextID = extractedContextID, Self.shouldRehydrateContextID(for: toolName) {
-            dispatchArguments["context_id"] = .string(contextID.uuidString)
-        }
-        if let legacyTabID = extractedTabID, Self.shouldRehydrateLegacyTabID(for: toolName) {
-            dispatchArguments["_tabID"] = .string(legacyTabID.uuidString)
-        }
-        if let windowID = extractedWindowID, Self.shouldRehydrateExplicitWindowID(for: toolName) {
-            dispatchArguments["window_id"] = .int(windowID)
-        }
-        if toolName == "bind_context", !extractedWorkingDirs.isEmpty {
-            dispatchArguments["working_dirs"] = .array(extractedWorkingDirs.map { .string($0) })
-        }
-
         // Prepare args for the formatter. Only context_builder still declares
         // the historical _tabID field in its public schema.
         var argsForFormatter = dispatchArguments
@@ -584,7 +612,7 @@ extension ServerNetworkManager {
         }
 
         // Create immutable copies for Swift 6 concurrency safety
-        let capturedTabContextHint = dispatchTabContextHint
+        let initialTabContextHint = dispatchTabContextHint
         let capturedWindowID = builderRegistration == nil ? extractedWindowID : nil
         let capturedPreResolvedWindowID = preResolvedWindowID
         let capturedArguments = dispatchArguments
@@ -625,7 +653,7 @@ extension ServerNetworkManager {
         // Snapshot only routing state before entering the per-connection limiter.
         // Tool definitions and handlers are resolved exactly once from the domain registry
         // after window routing chooses the canonical application/window scope.
-        let bypassWindowRoutingForSnapshot = isMemoryOnlyModelCall || Self.shouldBypassWindowRouting(for: toolName)
+        let bypassWindowRoutingForSnapshot = globalRouting || isMemoryOnlyModelCall || Self.shouldBypassWindowRouting(for: toolName)
         connectionLog("tools/call \(toolName): reading MainActor routing state")
         if let admissionTimeout = promptExportAdmissionTimeoutResultIfExpired() {
             return await finishRequestProgress(admissionTimeout)
@@ -638,9 +666,7 @@ extension ServerNetworkManager {
                 guard !bypassWindowRoutingForSnapshot, builderRegistration == nil else {
                     return (0, false)
                 }
-                let windows = WindowStatesManager.shared.allWindows
-                let effectiveMode = WindowStatesManager.shared.isMultiWindowModeEffectivelyActive
-                return (windows.count, effectiveMode)
+                return WindowStatesManager.shared.windowCountAndMode()
             }
         }
         if let admissionTimeout = promptExportAdmissionTimeoutResultIfExpired() {
@@ -866,7 +892,25 @@ extension ServerNetworkManager {
                         lifecycleCorrelation: lifecycleCorrelation,
                         progressHandle: capturedProgressState
                     ) {
-                        await Self.currentTabContextHintTaskLocal.withValue(capturedTabContextHint) {
+                        let wake: AwakenedRoute?
+                        if let dormantTarget {
+                            guard let route = await self.wakeExplicitTarget(
+                                dormantTarget, toolName: toolName, arguments: capturedArguments,
+                                token: policyAdmissionToken,
+                                generation: validatedTransportDispatchIdentity?.connectionGeneration ?? currentConnectionGeneration,
+                                deadline: admissionDeadline
+                            ) else {
+                                return Self.toolErrorResult(
+                                    rawJSON: capturedRawJSON,
+                                    message: "Window unavailable for this request. Use an authorized bind_context op=bind with window_id first."
+                                )
+                            }
+                            wake = route
+                        } else {
+                            wake = nil
+                        }
+                        let capturedTabContextHint = isBindContext ? nil : (wake?.hint ?? initialTabContextHint)
+                        return await Self.currentTabContextHintTaskLocal.withValue(capturedTabContextHint) {
                             let permitPreDispatchEnvelopeState = EditFlowPerf.begin(
                                 EditFlowPerf.Stage.MCPToolCall.permitPreDispatchEnvelope,
                                 EditFlowPerf.Dimensions(toolName: toolName)
@@ -914,7 +958,7 @@ extension ServerNetworkManager {
                                 {
                                     return Self.toolErrorResult(rawJSON: capturedRawJSON, message: memoryRouteUnavailableMessage)
                                 }
-                                let bypassWindowRouting = isMemoryOnlyModelCall || Self.shouldBypassWindowRouting(for: toolName)
+                                let bypassWindowRouting = globalRouting || isMemoryOnlyModelCall || Self.shouldBypassWindowRouting(for: toolName)
                                 let existingMapping = bypassWindowRouting ? nil : await self.presentationWindowByConnection[connectionID]
                                 chosenID = isMemoryOnlyModelCall ? modelRouteToken?.observerEndpoint.windowID
                                     : (bypassWindowRouting ? nil : capturedPreResolvedWindowID)
@@ -943,7 +987,7 @@ extension ServerNetworkManager {
                                     }
 
                                     chosenID = requestedWindowID
-                                    if existingMapping == nil {
+                                    if existingMapping == nil, wake == nil {
                                         await self.setConnectionWindowMapping(connectionID, windowID: requestedWindowID)
                                         connectionLog("Tool call: bound unassigned connection \(connectionID) to window \(requestedWindowID) via _windowID")
                                     } else if let prev = existingMapping, prev != requestedWindowID {
@@ -1019,29 +1063,9 @@ extension ServerNetworkManager {
                                     )
                                 }
 
-                                // PRIORITY 3: Auto-route to active window when:
-                                // - Currently in single-window mode, OR
-                                // - Connection was established during single-window mode (stays bound even when more windows open)
-                                let connectedDuringSingleWindow: Bool
-                                if let recordedWindowCount = await self.windowCountAtConnectionTime[connectionID] {
-                                    connectedDuringSingleWindow = recordedWindowCount == 1
-                                } else if multiWindowModeEffective {
-                                    mcpRoutingLog("Auto-routing conn=\(connectionID): connect-time window count unavailable; treating as multi-window")
-                                    connectedDuringSingleWindow = false
-                                } else {
-                                    connectedDuringSingleWindow = windowCount == 1
-                                }
-                                let shouldAutoRouteToActiveWindow = !bypassWindowRouting
-                                    && chosenID == nil
-                                    && (!multiWindowModeEffective || connectedDuringSingleWindow)
-                                if shouldAutoRouteToActiveWindow {
-                                    // Find the window with active MCP tools
-                                    let activeWindowID = await WindowStatesManager.shared.firstMCPEnabledWindow()?.windowID
-                                    if let activeID = activeWindowID {
-                                        let reason = connectedDuringSingleWindow && multiWindowModeEffective
-                                            ? "single-window-at-connect"
-                                            : "no policy"
-                                        mcpRoutingLog("Auto-routing conn=\(connectionID) to active window=\(activeID) (\(reason))")
+                                // Connection-time topology is not an established binding.
+                                if !bypassWindowRouting, chosenID == nil, windowCount == 1 {
+                                    if let activeID = await WindowStatesManager.shared.firstMCPEnabledWindow()?.windowID {
                                         if await self.setAutomaticConnectionWindowMapping(connectionID, windowID: activeID) {
                                             chosenID = activeID
                                         } else {
@@ -1110,6 +1134,7 @@ extension ServerNetworkManager {
                             if let admissionTimeout = promptExportAdmissionTimeoutResultIfExpired() {
                                 return admissionTimeout
                             }
+                            if let wake, await !(self.isCurrentWake(wake)) { return policyChangedResult() }
                             mutationCall?.setWindowID(chosenID)
                             let leaseQueueSpan = mutationCall?.begin(.windowLeaseQueue)
                             let resourceAdmissionLease: MCPDomainToolResourceAdmissionController.Lease?
@@ -1580,6 +1605,13 @@ extension ServerNetworkManager {
                                     admissionDeadline: promptExportExecutionEnvelope?.admissionDeadline
                                 )
                                 let resolvedOperation: @Sendable (PromptExportProviderEntryBridge?, ToolInvocationContext) async throws -> Value = { providerEntryBridge, invocationContext in
+                                    if let wake {
+                                        guard resolvedTool.registrationHandle == wake.toolHandle,
+                                              await self.isCurrentWake(wake)
+                                        else {
+                                            throw MCPError.invalidRequest("The authorized window or policy changed before dispatch.")
+                                        }
+                                    }
                                     let diagnosticAdapter = MCPInvocationDiagnosticAdapter()
                                     return try await MCPDomainMutationCall.$current.withValue(mutationCall) {
                                         try await resolvedInvocation.invoke(

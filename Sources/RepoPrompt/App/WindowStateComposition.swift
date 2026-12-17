@@ -249,6 +249,7 @@ enum WindowStateCompositionFactory {
         windowID: Int,
         sharedMCPService: MCPService,
         deferWindowTools: Bool = false,
+        restoredToolsRequest: Bool? = nil,
         settingsStore: GlobalSettingsStore = .shared,
         domainRuntime: MCPDomainRuntime? = nil,
         contextBuilderProviderFactory: ContextBuilderAgentViewModel.ProviderFactory? = nil,
@@ -396,6 +397,7 @@ enum WindowStateCompositionFactory {
         let mcpServer = MCPServerViewModel(
             service: sharedMCPService,
             deferWindowTools: deferWindowTools,
+            restoredToolsRequest: restoredToolsRequest,
             perfRecorder: AppAgentModePerfRecorder(),
             promptVM: promptManager,
             oracleVM: oracleViewModel,

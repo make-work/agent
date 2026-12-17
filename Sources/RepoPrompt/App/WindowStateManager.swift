@@ -547,7 +547,10 @@ class WindowStatesManager: ObservableObject {
         // UUID cannot supply this workspace, so they need not hold the route through restore.
         return isLoadingWindowRestoreSnapshot
             || restoreCoordinator.hasPendingSlotPotentiallyMatching(workspaceID: workspaceID)
-            || allWindows.contains { !$0.isClosing && $0.hasUnfinishedRestoreExecution }
+            || allWindows.contains { window in
+                guard !window.isClosing, window.hasUnfinishedRestoreExecution else { return false }
+                return window.restoreLifetime.protectedEntry?.workspaceID.map { $0 == workspaceID } ?? true
+            }
     }
 
     /// Waits only if startup restore can still provide a window. Uses the same grace and failure
@@ -616,9 +619,30 @@ class WindowStatesManager: ObservableObject {
         }
     }
 
+    var hasLinkDestination: Bool {
+        allWindows.contains { !$0.isClosing } || sceneHosts.contains { $0.isDormant }
+    }
+
+    private func drainPendingLinks() {
+        guard !pendingURLs.isEmpty, !isTerminating, !isLoadingWindowRestoreSnapshot else { return }
+        guard hasLinkDestination else {
+            if touchesProcessWideState { AppWindowOpener.shared.requestWindowForQueuedURLs(in: self) }
+            return
+        }
+        let urls = pendingURLs
+        pendingURLs.removeAll()
+        let router = touchesProcessWideState ? AppDeepLinkRouter.shared : AppDeepLinkRouter(windowStatesManager: self)
+        Task { @MainActor in
+            for url in urls where !isTerminating {
+                await router.route(url: url)
+            }
+        }
+    }
+
     /// Recomputes and republishes the reason-aware topology state.
     private func updateWindowRestoreConsumers() {
         resumeWorkspaceLinkRestoreWaitersIfReady()
+        drainPendingLinks()
         let state = computeAgentSessionOversightTopologyState()
         guard state != agentSessionOversightRestoreTopologyState else {
             notifyAgentSessionLinkTopologyChanged()
@@ -799,7 +823,7 @@ class WindowStatesManager: ObservableObject {
     /// Returns whether multi-window routing should be enforced (multiple windows are open).
     /// Use this for behavior/error messages, not for UI binding.
     var isMultiWindowModeEffectivelyActive: Bool {
-        allWindows.count > 1
+        routingSceneCount > 1
     }
 
     /// Finds a window that's showing a specific workspace
@@ -1161,21 +1185,6 @@ class WindowStatesManager: ObservableObject {
             state.setWorkspaceInstanceAssignment(n.map { WorkspaceInstanceAssignment(workspaceID: ws.id, number: $0) })
         }
 
-        // If we have pending URLs that arrived *before* any windows,
-        // route them through the app router so scoped routes are parsed before
-        // choosing a target window. Drain once and preserve ordering.
-        // Only drain when non-empty: assigning the @Published array publishes objectWillChange even
-        // for an empty removeAll, which would invalidate every manager observer a second time.
-        let urlsToRoute = pendingURLs
-        if !urlsToRoute.isEmpty {
-            pendingURLs.removeAll()
-            Task { @MainActor in
-                for url in urlsToRoute {
-                    await AppDeepLinkRouter.shared.route(url: url, preferredLegacyWindow: state)
-                }
-            }
-        }
-
         if touchesProcessWideState {
             updateKeyboardShortcutsState()
         }
@@ -1401,6 +1410,23 @@ class WindowStatesManager: ObservableObject {
 
     // MARK: - Window Lookup Helpers (for MCP routing)
 
+    /// A sole catalog cannot establish a default target until native claims are known.
+    var routingSceneCount: Int {
+        let count = sceneHosts.count { !$0.isClosing }
+        if restoreCoordinator.isLoadingSnapshot || restoreCoordinator.persistenceGate.pendingRestoreEntryCount > 0 {
+            return max(2, count)
+        }
+        return count
+    }
+
+    var dormantHosts: [MainWindowSceneHost] {
+        sceneHosts.filter(\.isDormant)
+    }
+
+    func dormantHost(windowID: Int) -> MainWindowSceneHost? {
+        sceneHosts.first { $0.windowID == windowID && $0.isDormant }
+    }
+
     /// Lookup a window by its ID.
     func window(withID id: Int) -> WindowState? {
         allWindows.first { $0.windowID == id }
@@ -1433,7 +1459,8 @@ class WindowStatesManager: ObservableObject {
 
     /// Returns window count and multi-window mode status in a single call.
     func windowCountAndMode() -> (count: Int, isMultiWindowActive: Bool) {
-        (allWindows.count, allWindows.count > 1)
+        let count = routingSceneCount
+        return (count, count > 1)
     }
 
     // MARK: - App Termination
@@ -1525,6 +1552,7 @@ class WindowStatesManager: ObservableObject {
         func setTerminatingForTesting(_ isTerminating: Bool) {
             self.isTerminating = isTerminating
             if !isTerminating {
+                restoreCoordinator.resumeDispatchForTesting()
                 terminationWindowSnapshot.removeAll()
             }
         }

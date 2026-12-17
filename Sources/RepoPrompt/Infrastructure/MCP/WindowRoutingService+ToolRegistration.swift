@@ -28,7 +28,7 @@ extension WindowRoutingService {
             return selectedWindow
         }
 
-        if let onlyWindow = windows.only {
+        if windowStates.routingSceneCount == 1, let onlyWindow = windows.only {
             return onlyWindow
         }
         let available = windows.map(\.windowID).sorted().map(String.init).joined(separator: ", ")
@@ -294,18 +294,44 @@ extension WindowRoutingService {
         )
     }
 
-    private func listBindContextWindows(
+    /// Disabled shells still own their workspace for destructive operations.
+    func workspaceOwners(discovery: Bool) -> [UUID: Set<Int>] {
+        var owners: [UUID: Set<Int>] = [:]
+        for window in windowStates.allWindows {
+            if let id = window.workspaceManager.activeWorkspaceID {
+                owners[id, default: []].insert(window.windowID)
+            }
+        }
+        for host in windowStates.dormantHosts where !discovery || host.allowsMCPTools {
+            if let id = host.savedEntry?.workspaceID {
+                owners[id, default: []].insert(host.windowID)
+            }
+        }
+        return owners
+    }
+
+    private func canDeleteWorkspace(_ id: UUID, target: WindowState, explicitID: Int?, closeWindow: Bool) -> Bool {
+        guard !Task.isCancelled, !windowStates.isTerminating, !target.isClosing, target.nsWindow != nil,
+              windowStates.window(withID: target.windowID) === target,
+              explicitID != nil || windowStates.routingSceneCount == 1 else { return false }
+        let owners = workspaceOwners(discovery: false)[id] ?? []
+        return closeWindow ? owners == [target.windowID] : owners.isEmpty
+    }
+
+    func listBindContextWindows(
         filterWindowID: Int?,
         currentWindowID: Int?,
         bindingSummary: MCPBindContextBindingSummary
     ) throws -> [MCPBindContextWindowSummary] {
         let windows = windowStates.allWindows
-        if let filterWindowID, !windows.contains(where: { $0.windowID == filterWindowID }) {
-            let validIDs = windows.map { String($0.windowID) }.joined(separator: ", ")
+        let dormant = windowStates.dormantHosts.filter(\.allowsMCPTools)
+        let ids = windows.map(\.windowID) + dormant.map(\.windowID)
+        if let filterWindowID, !ids.contains(filterWindowID) {
+            let validIDs = ids.map(String.init).joined(separator: ", ")
             throw MCPError.invalidParams("Unknown window_id \(filterWindowID). Valid window IDs: \(validIDs)")
         }
 
-        return windows.compactMap { window in
+        let live: [MCPBindContextWindowSummary] = windows.compactMap { window in
             guard filterWindowID == nil || window.windowID == filterWindowID else { return nil }
             let workspace = window.workspaceManager.activeWorkspace
             let tabs = workspace?.composeTabs ?? []
@@ -331,6 +357,14 @@ extension WindowRoutingService {
                 workspace: workspace.map { MCPBindContextWorkspaceSummary(id: $0.id, name: Self.bindContextWorkspaceDisplayName($0) ?? $0.name) },
                 activeContextID: activeContextID,
                 tabs: tabSummaries
+            )
+        }
+        return live + dormant.compactMap { host in
+            guard filterWindowID == nil || filterWindowID == host.windowID else { return nil }
+            // Saved context and roots are not live authority.
+            return MCPBindContextWindowSummary(
+                windowID: host.windowID, isCurrentWindow: false, workspace: nil,
+                activeContextID: nil, tabs: [], dormant: true
             )
         }
     }
@@ -504,29 +538,11 @@ extension WindowRoutingService {
                     // Load fresh workspace data from disk to ensure accurate repoPaths
                     // Then overlay window visibility information from in-memory state
 
-                    // Get a workspace manager to load disk snapshot
-                    guard let referenceManager = await MainActor.run(body: {
-                        routingService.windowStates.allWindows.first?.workspaceManager
-                    }) else {
-                        return ManageWorkspacesResponse(action: "list", workspaces: [], status: "ok")
-                    }
-
-                    // Load authoritative workspace data and overlay incomplete two-phase restores
-                    // as hidden recovery records.
-                    let diskWorkspaces = await routingService.loadWorkspaceInventorySnapshot(
-                        from: referenceManager,
-                        includeHidden: includeHidden
-                    )
+                    let diskWorkspaces = await routingService.workspaceListRows(includeHidden: includeHidden)
 
                     // Build map of which windows are showing each workspace
                     let windowsByWorkspaceID: [UUID: Set<Int>] = await MainActor.run {
-                        var result: [UUID: Set<Int>] = [:]
-                        for ws in routingService.windowStates.allWindows {
-                            if let activeID = ws.workspaceManager.activeWorkspace?.id {
-                                result[activeID, default: []].insert(ws.windowID)
-                            }
-                        }
-                        return result
+                        routingService.workspaceOwners(discovery: true)
                     }
 
                     // Build summaries from disk data with window visibility overlay.
@@ -611,26 +627,7 @@ extension WindowRoutingService {
 
                     // Determine target window
                     let targetWindowIDArg = args["window_id"]?.intValue
-                    let windows = await MainActor.run { routingService.windowStates.allWindows }
-
-                    // Safe target window selection (no force-unwrap)
-                    let targetWindowOpt: WindowState? = if let wid = targetWindowIDArg {
-                        windows.first(where: { $0.windowID == wid })
-                    } else {
-                        windows.only
-                    }
-
-                    // Validate window selection or guide the client
-                    if let wid = targetWindowIDArg, targetWindowOpt == nil {
-                        let validIDs = windows.map { String($0.windowID) }.joined(separator: ", ")
-                        throw MCPError.invalidParams("Unknown window_id \(wid). Valid window IDs: \(validIDs)")
-                    }
-                    if targetWindowIDArg == nil, windows.count != 1 {
-                        throw MCPError.invalidParams(Self.bindContextWindowSelectionMessage)
-                    }
-                    guard let targetWindow = targetWindowOpt else {
-                        throw MCPError.invalidParams("No valid target window found")
-                    }
+                    let targetWindow = try await routingService.resolveTargetWindow(windowID: targetWindowIDArg)
 
                     // Resolve the target workspace model using hidden-aware UUID-or-name logic.
                     let targetModel = try await routingService.resolveWorkspaceForSwitch(rawWorkspaceParam: rawWorkspaceParam, includeHidden: includeHidden)
@@ -678,35 +675,9 @@ extension WindowRoutingService {
 
                     // Determine target window for approval
                     let targetWindowIDArg = args["window_id"]?.intValue
-                    let (windows, focusedWindowID) = await MainActor.run { () -> ([WindowState], Int?) in
-                        let allWindows = routingService.windowStates.allWindows
-                        let focusedID = allWindows.first(where: { $0.isCurrentlyFocused })?.windowID
-                        return (allWindows, focusedID)
-                    }
-
-                    let approvalWindowOpt: WindowState? = {
-                        if let wid = targetWindowIDArg {
-                            return windows.first(where: { $0.windowID == wid })
-                        }
-                        if openInNewWindow {
-                            if let focusedID = focusedWindowID {
-                                return windows.first(where: { $0.windowID == focusedID })
-                            }
-                            return windows.last ?? windows.first
-                        }
-                        return windows.only
-                    }()
-
-                    if let wid = targetWindowIDArg, approvalWindowOpt == nil {
-                        let validIDs = windows.map { String($0.windowID) }.joined(separator: ", ")
-                        throw MCPError.invalidParams("Unknown window_id \(wid). Valid window IDs: \(validIDs)")
-                    }
-                    if !openInNewWindow, targetWindowIDArg == nil, windows.count != 1 {
-                        throw MCPError.invalidParams(Self.bindContextWindowSelectionMessage)
-                    }
-                    guard let approvalWindow = approvalWindowOpt else {
-                        throw MCPError.invalidParams("No windows available to create workspace. Open at least one window first.")
-                    }
+                    let approvalWindow = try await routingService.resolveWorkspaceApprovalWindow(
+                        requestedWindowID: targetWindowIDArg, openInNewWindow: openInNewWindow
+                    )
 
                     // Get client ID for approval
                     let clientID = invocationContext.metadata.clientName ?? "unknown-client"
@@ -720,6 +691,14 @@ extension WindowRoutingService {
 
                     guard approvalResult.isApproved else {
                         throw MCPError.invalidRequest("Workspace creation was denied by the user.")
+                    }
+
+                    try Task.checkCancellation()
+                    guard try await routingService.resolveWorkspaceApprovalWindow(
+                        requestedWindowID: targetWindowIDArg ?? (openInNewWindow ? approvalWindow.windowID : nil),
+                        openInNewWindow: openInNewWindow
+                    ) === approvalWindow else {
+                        throw MCPError.invalidRequest("Workspace approval window changed. Retry creation.")
                     }
 
                     if openInNewWindow {
@@ -819,10 +798,7 @@ extension WindowRoutingService {
                     }
 
                     let showingWindowIDs = await MainActor.run { () -> [Int] in
-                        routingService.windowStates.allWindows.compactMap { window in
-                            guard window.workspaceManager.activeWorkspace?.id == updatedWorkspace.id else { return nil }
-                            return window.windowID
-                        }.sorted()
+                        routingService.workspaceOwners(discovery: true)[updatedWorkspace.id]?.sorted() ?? []
                     }
                     let summary = MCPWorkspaceSummary(
                         id: updatedWorkspace.id,
@@ -846,24 +822,7 @@ extension WindowRoutingService {
 
                     // Determine target window
                     let targetWindowIDArg = args["window_id"]?.intValue
-                    let windows = await MainActor.run { routingService.windowStates.allWindows }
-
-                    let targetWindowOpt: WindowState? = if let wid = targetWindowIDArg {
-                        windows.first(where: { $0.windowID == wid })
-                    } else {
-                        windows.only
-                    }
-
-                    if let wid = targetWindowIDArg, targetWindowOpt == nil {
-                        let validIDs = windows.map { String($0.windowID) }.joined(separator: ", ")
-                        throw MCPError.invalidParams("Unknown window_id \(wid). Valid window IDs: \(validIDs)")
-                    }
-                    if targetWindowIDArg == nil, windows.count != 1 {
-                        throw MCPError.invalidParams(Self.bindContextWindowSelectionMessage)
-                    }
-                    guard let targetWindow = targetWindowOpt else {
-                        throw MCPError.invalidParams("No valid target window found")
-                    }
+                    let targetWindow = try await routingService.resolveTargetWindow(windowID: targetWindowIDArg)
 
                     let workspace = try await routingService.resolveWorkspaceForDelete(rawWorkspaceParam: rawWorkspaceParam, includeHidden: includeHidden)
 
@@ -871,30 +830,12 @@ extension WindowRoutingService {
                         targetWindow.workspaceManager.reloadWorkspacesFromDisk()
                     }
 
-                    let showingWindowIDs = await MainActor.run { () -> [Int] in
-                        routingService.windowStates.allWindows.compactMap { window in
-                            guard window.workspaceManager.activeWorkspace?.id == workspace.id else { return nil }
-                            return window.windowID
-                        }.sorted()
-                    }
-
-                    if closeWindow {
-                        guard showingWindowIDs.contains(targetWindow.windowID) else {
-                            let detail = showingWindowIDs.isEmpty
-                                ? "Workspace '\(workspace.name)' is not active in any window."
-                                : "Workspace '\(workspace.name)' is active in windows: \(showingWindowIDs.map(String.init).joined(separator: ", "))"
-                            throw MCPError.invalidParams("close_window requires the workspace to be active in the target window. \(detail)")
-                        }
-                        if showingWindowIDs.count > 1 {
-                            throw MCPError.invalidParams("Workspace '\(workspace.name)' is active in multiple windows: \(showingWindowIDs.map(String.init).joined(separator: ", ")). Close those windows or switch them away before deleting.")
-                        }
-                    } else {
-                        let isActive = await MainActor.run {
-                            targetWindow.workspaceManager.activeWorkspace?.id == workspace.id
-                        }
-                        if isActive {
-                            throw MCPError.invalidParams("Cannot delete the currently active workspace. Switch to another workspace first.")
-                        }
+                    guard await routingService.canDeleteWorkspace(workspace.id, target: targetWindow, explicitID: targetWindowIDArg, closeWindow: closeWindow) else {
+                        throw MCPError.invalidParams(
+                            closeWindow
+                                ? "close_window requires the workspace to be active only in the target window."
+                                : "Cannot delete an active or reserved workspace. Switch away before deleting."
+                        )
                     }
 
                     // Get client ID for approval
@@ -914,10 +855,7 @@ extension WindowRoutingService {
 
                     // Approval can outlive the original window or its workspace selection.
                     let stillEligible = await MainActor.run {
-                        let windows = routingService.windowStates.allWindows
-                        guard windows.contains(where: { $0 === targetWindow }), !targetWindow.isClosing else { return false }
-                        let showing = windows.filter { $0.workspaceManager.activeWorkspaceID == workspace.id }
-                        return closeWindow ? showing.only === targetWindow : showing.isEmpty
+                        routingService.canDeleteWorkspace(workspace.id, target: targetWindow, explicitID: targetWindowIDArg, closeWindow: closeWindow)
                     }
                     guard stillEligible else {
                         throw MCPError.invalidRequest("Workspace or window activity changed. Switch away and retry deletion.")
@@ -933,7 +871,9 @@ extension WindowRoutingService {
                         }
                     }
 
-                    guard await targetWindow.workspaceManager.deleteWorkspaceAsync(workspace) else {
+                    guard await routingService.canDeleteWorkspace(workspace.id, target: targetWindow, explicitID: targetWindowIDArg, closeWindow: false),
+                          await targetWindow.workspaceManager.deleteWorkspaceAsync(workspace)
+                    else {
                         throw MCPError.invalidRequest("Workspace deletion did not complete. Refresh the workspace list and retry.")
                     }
 
@@ -979,24 +919,7 @@ extension WindowRoutingService {
 
                     // Determine target window
                     let targetWindowIDArg = args["window_id"]?.intValue
-                    let windows = await MainActor.run { routingService.windowStates.allWindows }
-
-                    let targetWindowOpt: WindowState? = if let wid = targetWindowIDArg {
-                        windows.first(where: { $0.windowID == wid })
-                    } else {
-                        windows.only
-                    }
-
-                    if let wid = targetWindowIDArg, targetWindowOpt == nil {
-                        let validIDs = windows.map { String($0.windowID) }.joined(separator: ", ")
-                        throw MCPError.invalidParams("Unknown window_id \(wid). Valid window IDs: \(validIDs)")
-                    }
-                    if targetWindowIDArg == nil, windows.count != 1 {
-                        throw MCPError.invalidParams(Self.bindContextWindowSelectionMessage)
-                    }
-                    guard let targetWindow = targetWindowOpt else {
-                        throw MCPError.invalidParams("No valid target window found")
-                    }
+                    let targetWindow = try await routingService.resolveTargetWindow(windowID: targetWindowIDArg)
 
                     // Resolve workspace: explicit param, or default to active workspace
                     var targetWorkspace: WorkspaceModel? = nil
@@ -1083,24 +1006,7 @@ extension WindowRoutingService {
 
                     // Determine target window
                     let targetWindowIDArg = args["window_id"]?.intValue
-                    let windows = await MainActor.run { routingService.windowStates.allWindows }
-
-                    let targetWindowOpt: WindowState? = if let wid = targetWindowIDArg {
-                        windows.first(where: { $0.windowID == wid })
-                    } else {
-                        windows.only
-                    }
-
-                    if let wid = targetWindowIDArg, targetWindowOpt == nil {
-                        let validIDs = windows.map { String($0.windowID) }.joined(separator: ", ")
-                        throw MCPError.invalidParams("Unknown window_id \(wid). Valid window IDs: \(validIDs)")
-                    }
-                    if targetWindowIDArg == nil, windows.count != 1 {
-                        throw MCPError.invalidParams(Self.bindContextWindowSelectionMessage)
-                    }
-                    guard let targetWindow = targetWindowOpt else {
-                        throw MCPError.invalidParams("No valid target window found")
-                    }
+                    let targetWindow = try await routingService.resolveTargetWindow(windowID: targetWindowIDArg)
 
                     // Resolve workspace: explicit param, or default to active workspace
                     var targetWorkspace: WorkspaceModel? = nil
@@ -1178,7 +1084,8 @@ extension WindowRoutingService {
                     return ManageWorkspacesResponse(action: "remove_folder", workspaces: nil, status: "ok")
 
                 case "list_tabs":
-                    let targetWindow = try await routingService.resolveTargetWindow(windowID: args["window_id"]?.intValue)
+                    // Passive reads require live tabs; a reservation cannot supply a tab snapshot.
+                    let targetWindow = try await routingService.resolveWindowForBinding(windowID: args["window_id"]?.intValue)
                     let connectionID = invocationContext.connectionID
                     let (workspace, activeTabID, tabs, boundTabID): (WorkspaceModel?, UUID?, [ComposeTabState], UUID?) = await MainActor.run {
                         let workspace = targetWindow.workspaceManager.activeWorkspace

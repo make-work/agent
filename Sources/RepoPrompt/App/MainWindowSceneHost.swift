@@ -35,6 +35,7 @@ final class MainWindowSceneHost: ObservableObject {
 
     let allowsDormancy: Bool
     private(set) var readyState: WindowState?
+    private var initialToolsRegistration: Task<Void, Never>?
     private var nativeEvents: AnyCancellable?
     private var revealed = false
     private var waking = false
@@ -48,11 +49,11 @@ final class MainWindowSceneHost: ObservableObject {
 
     private var demands: [UUID: Demand] = [:]
 
-    init(sceneSample: WindowRestoreCoordinator.SceneSample, windowStatesManager: WindowStatesManager = .shared, allowsDormancy: Bool = false) {
+    init(sceneSample: WindowRestoreCoordinator.SceneSample, windowStatesManager: WindowStatesManager? = nil, allowsDormancy: Bool = false) {
         self.allowsDormancy = allowsDormancy
         windowID = WindowState.allocateWindowID()
         self.sceneSample = sceneSample
-        self.windowStatesManager = windowStatesManager
+        self.windowStatesManager = windowStatesManager ?? .shared
         sceneID = UUID()
     }
 
@@ -144,10 +145,13 @@ final class MainWindowSceneHost: ObservableObject {
                 state.setupMCPAutoStart()
             }
         #endif
-        if (manager.restoreCoordinator.savedEntry(windowID: windowID) ?? state.restoreLifetime.protectedEntry)?.mcpToolsEnabled == nil, GlobalSettingsStore.shared.mcpAutoStart() {
-            Task { [weak self] in
-                guard let self, !isClosing, !manager.isTerminating else { return }
-                _ = await state.mcpServer.setWindowToolsEnabled(true, publishesRequestChange: false)
+        let server = state.mcpServer
+        let preference = (savedEntry ?? state.restoreLifetime.protectedEntry)?.mcpToolsEnabled
+        if preference ?? GlobalSettingsStore.shared.mcpAutoStart() {
+            initialToolsRegistration = Task { [weak self] in
+                guard let self, !isClosing, !manager.isTerminating, !Task.isCancelled,
+                      server.toolRegistrationIntentGeneration == 0 else { return }
+                _ = await server.setWindowToolsEnabled(true, publishesRequestChange: false)
             }
         }
     }
@@ -357,7 +361,7 @@ final class MainWindowSceneHost: ObservableObject {
         revealed || demands.values.contains { $0.interactive && $0.authorized() }
     }
 
-    var canDispatchWake: Bool {
+    func admitWakeDispatch() -> Bool {
         guard waking, !isClosing, windowStatesManager?.isTerminating == false,
               nsWindow != nil, revealed || demands.values.contains(where: { $0.authorized() })
         else {
@@ -392,10 +396,10 @@ final class MainWindowSceneHost: ObservableObject {
                 }
                 factory = Task(priority: interactive ? .userInitiated : .utility) { @MainActor [weak self] in
                     if !interactive { await Task.yield() }
-                    guard !Task.isCancelled, let self, canDispatchWake, let entry = savedEntry else { return }
+                    guard !Task.isCancelled, let self, admitWakeDispatch(), let entry = savedEntry else { return }
                     factory = nil
                     materialize(manager, alreadyClaimed: true)
-                    guard canDispatchWake, let state else { return }
+                    guard admitWakeDispatch(), let state else { return }
                     state.applyWindowRestoreEntry(entry) { [weak self] in self?.executionChanged() }
                 }
             }
@@ -450,10 +454,34 @@ final class MainWindowSceneHost: ObservableObject {
     }
 
     func terminate() {
+        initialToolsRegistration?.cancel()
+        initialToolsRegistration = nil
         nativeEvents = nil
         waking = false
         factory?.cancel()
         factory = nil
         finish(nil)
+    }
+
+    var allowsMCPTools: Bool {
+        if let live = readyState { return live.mcpServer.windowToolsAreRequested }
+        guard isDormant, let entry = savedEntry else { return false }
+        return entry.mcpToolsEnabled ?? GlobalSettingsStore.shared.mcpAutoStart()
+    }
+
+    /// Only for policy-admitted explicit targets. Passive discovery never enters this path.
+    func wakeForMCP(authorized: @escaping @MainActor () -> Bool) async -> WindowState? {
+        guard allowsMCPTools, let workspaceID = savedEntry?.workspaceID,
+              let state = await wake(reveal: false, authorized: { [weak self] in
+                  self?.allowsMCPTools == true && authorized()
+              }) else { return nil }
+        let server = state.mcpServer
+        await initialToolsRegistration?.value
+        _ = await server.windowToolTransitionTail?.value
+        guard !Task.isCancelled, authorized(), !isClosing, windowStatesManager?.isTerminating == false,
+              windowStatesManager?.mcpEnabledWindow(withID: windowID) === state,
+              server.windowToolsAreRequested, state.workspaceManager.activeWorkspaceID == workspaceID,
+              !state.workspaceManager.isSwitchingWorkspace else { return nil }
+        return state
     }
 }

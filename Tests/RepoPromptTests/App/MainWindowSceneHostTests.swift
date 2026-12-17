@@ -167,4 +167,25 @@ final class MainWindowSceneHostTests: XCTestCase {
         }
         await tearDown(owner, windows: windows)
     }
+
+    func testRoutingInventoryAndRevocationDoNotActivateSavedWindows() async {
+        let owner = manager()
+        var entries = rows(54, visible: 1)
+        entries[17].mcpToolsEnabled = true
+        let windows = restore(entries, owner: owner)
+        XCTAssertEqual(owner.routingSceneCount, 54)
+        XCTAssertTrue(owner.windowCountAndMode().isMultiWindowActive)
+        XCTAssertEqual(owner.dormantHosts.count, 53)
+        let disabled = owner.sceneHosts[1]
+        let denied = await disabled.wakeForMCP(authorized: { true })
+        XCTAssertNil(denied)
+        let allowed = owner.sceneHosts[17]
+        XCTAssertTrue(allowed.allowsMCPTools)
+        let revoked = await allowed.wakeForMCP(authorized: { false })
+        XCTAssertNil(revoked)
+        XCTAssertNil(owner.mcpEnabledWindow(withID: allowed.windowID))
+        XCTAssertEqual(owner.sceneHosts.compactMap(\.state).count, 1)
+        XCTAssertEqual(owner.restoreCoordinator.dormantCount, 53)
+        await tearDown(owner, windows: windows)
+    }
 }

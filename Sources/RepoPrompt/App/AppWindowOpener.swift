@@ -88,6 +88,13 @@ final class AppWindowOpener: ObservableObject {
         try? openMainWindow(intent: .empty)
     }
 
+    func requestWindowForQueuedURLs(in manager: WindowStatesManager) {
+        guard !manager.isTerminating,
+              manager.restoreCoordinator.phase != .idle || AppLaunchConfiguration.current.suppressesWindowRestore else { return }
+        // Includes provisional scenes and unclaimed slots, even before the first attachment.
+        requestWindowForQueuedURLs(hasLiveWindows: manager.routingSceneCount > 0, hasPendingURLs: !manager.pendingURLs.isEmpty)
+    }
+
     func requestWindowForQueuedURLs(hasLiveWindows: Bool, hasPendingURLs: Bool) {
         guard !hasLiveWindows, hasPendingURLs, !queuedURLWindowInFlight else { return }
         queuedURLWindowInFlight = true

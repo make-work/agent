@@ -695,7 +695,13 @@ final class WindowRestoreCoordinator {
         startSettleDeadline()
     }
 
-    /// Cancels background tasks during app shutdown without mutating preserved slots.
+    // Cancels background tasks during app shutdown without mutating preserved slots.
+    #if DEBUG
+        func resumeDispatchForTesting() {
+            isTerminating = false
+        }
+    #endif
+
     func cancelForTermination() {
         if !isTerminating { logIdentity(4) }
         isTerminating = true

@@ -3,11 +3,13 @@ import RepoPromptFileSystem
 @testable import RepoPromptMCPServer
 import RepoPromptSettingsCore
 #if DEBUG
+    import AppKit
     import Darwin
     import Foundation
     import MCP
     import RepoPromptAIContracts
     @testable import RepoPromptApp
+    import SwiftUI
     import XCTest
 
     final class PersistedMCPRoutingIdentityTests: XCTestCase {
@@ -343,6 +345,157 @@ import RepoPromptSettingsCore
             XCTAssertEqual(admitted.outcome, "applied")
             XCTAssertEqual(admitted.runID, next)
             XCTAssertNil(window.mcpServer.runRouteBindings.connectionID(forRunID: retired))
+        }
+
+        func testDormantWakeRequiresAnExplicitNonPassiveOperation() {
+            func admits(_ args: [String: Value]) -> Bool {
+                ServerNetworkManager.admitsDormantRequest(toolName: "bind_context", arguments: args, windowID: 17)
+            }
+            let bind: [String: Value] = ["op": .string("bind"), "window_id": .int(17)]
+            XCTAssertTrue(admits(bind))
+            for operation in ["list", "status", "unknown"] {
+                XCTAssertFalse(admits(["op": .string(operation), "window_id": .int(17)]))
+            }
+            XCTAssertFalse(admits(["op": .string("bind"), "window_id": .int(18)]))
+            XCTAssertFalse(admits(bind.merging(["create_if_missing": .bool(true)]) { _, new in new }))
+            XCTAssertFalse(admits(bind.merging([
+                "context_id": .string(UUID().uuidString), "working_dirs": .array([.string("/tmp")])
+            ]) { _, new in new }))
+            XCTAssertFalse(ServerNetworkManager.admitsDormantRequest(
+                toolName: "session_admin", arguments: ["op": .string("scope_status")], windowID: 17
+            ))
+            XCTAssertTrue(ServerNetworkManager.admitsDormantRequest(
+                toolName: "get_file_tree", arguments: ["type": .string("roots")], windowID: 17
+            ))
+        }
+
+        @MainActor
+        func testDormantHandlerAdmissionAndSoleCatalogAmbiguity() async throws {
+            let manager = ServerNetworkManager.shared
+            let shared = WindowStatesManager.shared
+            let previous = shared.allWindows
+            let owner = WindowStatesManager.makeForTesting(
+                windowSessionFileURL: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            )
+            await manager.debugInstallPersistedRoutingFixtureForTesting(records: [])
+            shared.allWindows = []
+            _ = NSApplication.shared
+            let rows = (0 ..< 53).map { index in
+                var entry = WindowSessionEntry(
+                    windowKind: .standard, workspaceID: UUID(), workspaceName: "Dormant \(index)",
+                    isEphemeral: false, primaryRepoPath: nil, lastFocused: false,
+                    workspaceInstanceNumber: 1, mcpToolsEnabled: index != 0, isMiniaturized: true
+                )
+                entry.sceneID = UUID()
+                return entry
+            }
+            owner.restoreCoordinator.beginLoading(awaitNativeRestoration: true)
+            let windows = rows.map { entry in
+                let key = entry.sceneID
+                let host = MainWindowSceneHost(
+                    sceneSample: .init(initial: key, stateInitial: key), windowStatesManager: owner, allowsDormancy: true
+                )
+                let window = NSWindow(contentRect: .zero, styleMask: [.titled, .miniaturizable], backing: .buffered, defer: true)
+                host.attachWindow(window)
+                host.receiveScene(.constant(key), attached: true)
+                shared.registerHost(host)
+                return window
+            }
+            owner.restoreCoordinator.finishLoading(entries: rows)
+            owner.restoreCoordinator.nativeRestorationFinished()
+            addTeardownBlock { @MainActor in
+                shared.allWindows = previous
+                owner.restoreCoordinator.cancelForTermination()
+                owner.setTerminatingForTesting(true)
+                for window in windows {
+                    window.delegate = nil
+                }
+                for host in owner.sceneHosts {
+                    host.terminate()
+                    host.attachWindow(nil)
+                    if let state = host.state {
+                        owner.unregisterWindowState(state)
+                        await state.tearDown()
+                    }
+                }
+                await manager.debugRestorePersistedRoutingFixtureForTesting()
+            }
+            XCTAssertEqual(shared.dormantHosts.count, 53)
+            XCTAssertTrue(shared.allWindows.isEmpty)
+            try await AppGlobalMCPServiceComposition.shared.ensureRegistered()
+            let client = "DormantRoutingTests"
+            let key = UUID().uuidString
+            let connection = try await makeProductionMCPConnection(networkManager: manager, clientName: client, sessionToken: key)
+            addTeardownBlock { await connection.cleanup() }
+            let id = connection.connectionID
+            let target = owner.sceneHosts[1]
+            let bind: [String: Value] = ["op": .string("bind"), "window_id": .int(target.windowID)]
+            for operation in ["list", "status"] {
+                let result = try await connection.client.callTool(
+                    name: "bind_context", arguments: ["op": .string(operation), "window_id": .int(target.windowID)]
+                )
+                XCTAssertNotEqual(result.isError, true, toolText(result))
+            }
+            let disabled = try await connection.client.callTool(
+                name: "bind_context", arguments: ["op": .string("bind"), "window_id": .int(owner.sceneHosts[0].windowID)]
+            )
+            XCTAssertEqual(disabled.isError, true)
+            let invalid = try await connection.client.callTool(
+                name: "bind_context", arguments: bind.merging(["create_if_missing": .bool(true)]) { _, new in new }
+            )
+            XCTAssertEqual(invalid.isError, true)
+            await manager.setConnectionRestrictedTools(["bind_context"], for: id)
+            let denied = try await connection.client.callTool(name: "bind_context", arguments: bind)
+            XCTAssertEqual(denied.isError, true)
+            await manager.setConnectionRestrictedTools(nil, for: id)
+            await manager.debugInstallPersistedRoutingFixtureForTesting(records: [
+                routingRecord(clientName: client, sessionKey: key, windowID: target.windowID, workspaceID: UUID(), instanceNumber: 1)
+            ])
+            let mismatched = try await connection.client.callTool(name: "bind_context", arguments: bind)
+            XCTAssertEqual(mismatched.isError, true)
+            XCTAssertTrue(owner.sceneHosts.allSatisfy { $0.state == nil })
+            await manager.debugInstallPersistedRoutingFixtureForTesting(records: [])
+
+            // This row points to a nonexistent workspace. A permitted request
+            // reaches the background factory but must never bind a replacement.
+            let stale = try await connection.client.callTool(name: "bind_context", arguments: bind)
+            XCTAssertEqual(stale.isError, true)
+            XCTAssertNotNil(target.state)
+            XCTAssertNil(target.presented)
+            let afterFailure = await manager.selectedWindow(for: id)
+            XCTAssertNil(afterFailure)
+
+            let live = try await makeWindow(activeWorkspace: workspace(name: "Live", root: "/tmp/dormant-routing-live"))
+            addTeardownBlock { @MainActor in
+                _ = await live.mcpServer.setWindowToolsEnabled(false)
+                await live.tearDown()
+            }
+            shared.allWindows = [live]
+            for host in owner.sceneHosts {
+                shared.registerHost(host)
+            }
+            let enabled = await live.mcpServer.setWindowToolsEnabled(true)
+            XCTAssertTrue(enabled)
+            XCTAssertEqual(shared.routingSceneCount, 54)
+            let inferred = await manager.ensureWindowBindingIfUnambiguous(connectionID: id, reason: "test")
+            XCTAssertNil(inferred)
+            let ambiguous = try await connection.client.callTool(name: "get_file_tree", arguments: ["type": .string("roots")])
+            XCTAssertEqual(ambiguous.isError, true)
+            let selected = await manager.selectedWindow(for: id)
+            XCTAssertNil(selected)
+            XCTAssertTrue(owner.sceneHosts.allSatisfy { $0 === target || $0.state == nil })
+        }
+
+        func testCachedWindowDoesNotBreakDuplicateStableAffinityTie() async {
+            let manager = ServerNetworkManager()
+            let workspaceID = UUID()
+            let record = routingRecord(clientName: "duplicate", sessionKey: "key", windowID: 1, workspaceID: workspaceID, instanceNumber: 2)
+            await manager.debugInstallPersistedRoutingFixtureForTesting(records: [record], cachedWindowIDs: ["key": 1])
+            await manager.debugSetRoutingWindowSnapshotForTesting([1, 2].map {
+                MCPRoutingWindowSnapshot(workspaceID: workspaceID, instanceNumber: 2, windowID: $0)
+            })
+            let preferred = await manager.debugPreferredWindowIDForTesting(clientName: "duplicate", sessionKey: "key")
+            XCTAssertNil(preferred)
         }
 
         @MainActor

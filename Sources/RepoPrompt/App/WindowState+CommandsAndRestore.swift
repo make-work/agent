@@ -166,7 +166,7 @@ extension WindowState {
             }
             guard !Task.isCancelled, coordinator?.isTerminating != true else { return }
             if coordinator?.isWaking(windowID: self.windowID) == true {
-                guard self.windowStatesManager?.sceneHosts.first(where: { $0.windowID == self.windowID })?.canDispatchWake == true else { return }
+                guard self.windowStatesManager?.sceneHosts.first(where: { $0.windowID == self.windowID })?.admitWakeDispatch() == true else { return }
             }
             guard let dispatch = self.restoreLifetime.takePendingForDispatch() else { return }
             self.windowStatesManager?.windowRestoreExecutionDidChange()

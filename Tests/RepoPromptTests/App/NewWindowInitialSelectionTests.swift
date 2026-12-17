@@ -513,6 +513,157 @@ import XCTest
 
         // MARK: Workspace links
 
+        func testQueuedLinkBootstrapsOnceOnlyAfterEmptySnapshot() throws {
+            let registry = WindowStatesManager.makeForTesting(
+                windowSessionFileURL: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            )
+            let opener = AppWindowOpener.shared
+            opener.resetForTesting()
+            defer { opener.resetForTesting() }
+            var opens = 0
+            opener.install { _ in opens += 1 }
+            registry.pendingURLs = try [XCTUnwrap(URL(string: "repoprompt-ce://workspace/open?workspace_id=\(UUID())"))]
+            if !AppLaunchConfiguration.current.suppressesWindowRestore { opener.requestWindowForQueuedURLs(in: registry) }
+            registry.restoreCoordinator.beginLoading(awaitNativeRestoration: true)
+            opener.requestWindowForQueuedURLs(in: registry)
+            XCTAssertEqual(opens, 0)
+            registry.restoreCoordinator.finishLoading(entries: [])
+            opener.requestWindowForQueuedURLs(in: registry)
+            opener.requestWindowForQueuedURLs(in: registry)
+            XCTAssertEqual(opens, 1)
+        }
+
+        func testQueuedWorkspaceLinkWakesOnlySeventeenthShell() async throws {
+            try await exerciseDormantLink(background: false)
+        }
+
+        func testSessionLinkMountsAlreadyMaterializedBackgroundScene() async throws {
+            try await exerciseDormantLink(background: true)
+        }
+
+        func testAmbiguousDormantInstancesRequireCurrentWindowOrExactWriter() async throws {
+            try await exerciseDormantLink(background: false, duplicate: true)
+        }
+
+        private func exerciseDormantLink(background: Bool, duplicate: Bool = false) async throws {
+            let sessionID = UUID()
+            let first = ComposeTabState(name: "Initial")
+            let tab = ComposeTabState(name: "Destination", activeAgentSessionID: sessionID)
+            var workspace = Fixture.model(id: Fixture.requestedID, name: "Dormant")
+            workspace.composeTabs = [first, tab]
+            workspace.activeComposeTabID = first.id
+            try await Fixture.run(seeds: [workspace]) { f in
+                try await f.withScopedRuntime {
+                    let seed = f.makeWindow()
+                    await seed.workspaceManager.awaitInitialized()
+                    try await f.awaitCaughtUpWithCatalogBaseline(seed)
+                    let saved = try XCTUnwrap(seed.workspaceManager.workspace(withID: workspace.id))
+                    let payload = AgentSession(id: sessionID, workspaceID: saved.id, composeTabID: tab.id, name: tab.name)
+                    _ = try await AgentSessionDataService.shared.saveAgentSession(payload, for: saved)
+                    var opens = 0
+                    let registry = WindowStatesManager.makeForTesting(
+                        windowSessionFileURL: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString),
+                        openMainWindow: { _ in opens += 1 }
+                    )
+                    let router = AppDeepLinkRouter(windowStatesManager: registry, workspaceStore: f.runtime.workspaceStore)
+                    let coordinator = registry.restoreCoordinator
+                    coordinator.beginLoading(awaitNativeRestoration: true)
+                    let base = "repoprompt-ce://workspace/open?workspace_id=\(saved.id)"
+                    let url = try XCTUnwrap(URL(string: "\(base)&tab_id=\(tab.id)&session_id=\(sessionID)"))
+                    if !background, !duplicate {
+                        await router.route(url: url)
+                        XCTAssertEqual(registry.pendingURLs, [url])
+                    }
+                    var beforeRegistration: Task<AgentSessionRouteResult, Never>?
+                    defer { beforeRegistration?.cancel() }
+                    if duplicate {
+                        let stale = AgentSessionDeepLinkRoute(windowID: Int.max, workspaceID: saved.id, tabID: tab.id, sessionID: sessionID)
+                        beforeRegistration = Task { await router.route(agentSession: stale) }
+                        try await AsyncTestWait.waitUntil("route waits for native identity") {
+                            guard registry.workspaceNavigation.beginIfIdle(saved.id) else { return true }
+                            registry.workspaceNavigation.end(saved.id)
+                            return false
+                        }
+                    }
+                    var natives: [NSWindow] = []
+                    defer {
+                        coordinator.cancelForTermination()
+                        registry.setTerminatingForTesting(true)
+                        for native in natives {
+                            native.delegate = nil
+                            native.orderOut(nil)
+                        }
+                        for host in registry.sceneHosts {
+                            host.terminate()
+                            host.attachWindow(nil)
+                            if let state = host.state {
+                                registry.unregisterWindowState(state)
+                                f.ownRestoredWindow(state)
+                            }
+                        }
+                    }
+                    var entries: [WindowSessionEntry] = []
+                    for index in 1 ... 17 {
+                        let matches = index == 17 || (duplicate && index == 16)
+                        var entry = f.restoreEntry(for: matches ? saved.id : UUID(), window: seed)
+                        entry.workspaceInstanceNumber = index == 17 && duplicate ? 2 : 1
+                        entry.sceneID = UUID()
+                        entry.isMiniaturized = true
+                        entry.mcpToolsEnabled = false
+                        entries.append(entry)
+                        let key = entry.sceneID
+                        let host = MainWindowSceneHost(
+                            sceneSample: .init(initial: key, stateInitial: key), windowStatesManager: registry, allowsDormancy: true
+                        )
+                        let native = NSWindow(contentRect: .zero, styleMask: [.titled, .miniaturizable], backing: .buffered, defer: true)
+                        natives.append(native)
+                        host.attachWindow(native)
+                        host.receiveScene(.constant(key), attached: true)
+                    }
+                    coordinator.finishLoading(entries: entries)
+                    coordinator.nativeRestorationFinished()
+                    XCTAssertEqual(registry.dormantHosts.count, 17)
+                    let target = try XCTUnwrap(registry.sceneHosts.last)
+                    if duplicate {
+                        await router.route(url: url)
+                        XCTAssertTrue(registry.allWindows.isEmpty)
+                        let refused = await beforeRegistration?.value
+                        XCTAssertEqual(refused, .workspaceUnavailable)
+                        XCTAssertEqual(registry.dormantHosts.count, 17)
+                        let exact = AgentSessionDeepLinkRoute(windowID: target.windowID, workspaceID: saved.id, tabID: tab.id, sessionID: sessionID)
+                        let result = await router.route(agentSession: exact)
+                        XCTAssertEqual(result, .routed)
+                    } else if background {
+                        let ready = await target.wake(reveal: false, interactive: false)
+                        XCTAssertNotNil(ready)
+                        XCTAssertNil(target.presented)
+                        let lookup = try XCTUnwrap(URL(string: "\(base)&session_id=\(sessionID)"))
+                        await router.route(url: lookup)
+                    }
+                    try await AsyncTestWait.waitUntil("exact session composer mounted") {
+                        target.presented?.agentModeViewModel.ui.composer.props.submitTarget?.expectedSourceAgentSessionID == sessionID
+                    }
+                    let state = try XCTUnwrap(target.presented)
+                    let vm = state.agentModeViewModel
+                    XCTAssertTrue(state.nsWindow === natives.last)
+                    XCTAssertEqual(state.promptManager.activeComposeTabID, tab.id)
+                    let submit = try XCTUnwrap(vm.ui.composer.props.submitTarget)
+                    guard case let .unique(writer) = AgentSessionRuntimeStore.shared.resolveWriter(workspaceID: saved.id, sessionID: sessionID) else {
+                        return XCTFail("Missing unique visual writer")
+                    }
+                    XCTAssertEqual(submit.expectedWriterIdentity, writer.identity)
+                    XCTAssertTrue(writer.session === vm.sessions[tab.id])
+                    vm.storeDraftText(for: tab.id, "Keep destination draft")
+                    await router.route(url: url)
+                    XCTAssertEqual(vm.draftRuntime.loadSnapshot(tabID: tab.id).text, "Keep destination draft")
+                    XCTAssertTrue(registry.pendingURLs.isEmpty)
+                    XCTAssertEqual(registry.dormantHosts.count, 16)
+                    XCTAssertEqual(registry.allWindows.map(\.windowID), [target.windowID])
+                    XCTAssertEqual(opens, 0)
+                }
+            }
+        }
+
         func testWorkspaceLinkWaitsForRestoringWindowBeforeOpeningAnother() async throws {
             try await Fixture.run { f in
                 let window = f.makeWindow()
@@ -8442,6 +8593,11 @@ import XCTest
             joinHostForCleanup(host) {
                 WindowStatesManager.shared.startSavedHostRetirement(host, sessionID: sessionID, destructive: false)
             }
+        }
+
+        func ownRestoredWindow(_ window: WindowState) {
+            windows.append(window)
+            ownAgentHostForCleanup(window.agentModeViewModel.runtimeHost)
         }
 
         func ownAgentHostForCleanup(_ host: AgentSessionRuntimeHost) {

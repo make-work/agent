@@ -680,6 +680,9 @@ class WindowState: ObservableObject {
             windowID: windowID,
             sharedMCPService: mcpTransport ?? Self.sharedMCPService,
             deferWindowTools: sceneSample != nil,
+            restoredToolsRequest: manager.restoreCoordinator.savedEntry(windowID: windowID).map {
+                $0.mcpToolsEnabled ?? GlobalSettingsStore.shared.mcpAutoStart()
+            },
             domainRuntime: domainRuntimeOverride,
             contextBuilderProviderFactory: contextBuilderProviderFactory,
             keyManager: injectedKeyManager,

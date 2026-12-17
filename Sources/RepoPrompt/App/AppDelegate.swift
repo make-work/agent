@@ -164,10 +164,7 @@ class AppDelegate: NSObject, ObservableObject, NSApplicationDelegate {
                 trace.mark(.itemEnd)
                 trace.advance()
             }
-            AppWindowOpener.shared.requestWindowForQueuedURLs(
-                hasLiveWindows: manager.allWindows.contains { !$0.isClosing },
-                hasPendingURLs: !manager.pendingURLs.isEmpty
-            )
+            AppWindowOpener.shared.requestWindowForQueuedURLs(in: manager)
         }
     }
 
