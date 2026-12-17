@@ -51,13 +51,62 @@ struct WindowContentView: View {
 
     init(sceneID: Binding<UUID?> = .constant(nil)) {
         _sceneID = sceneID
+        let initial = sceneID.wrappedValue
         _windowState = StateObject(wrappedValue: WindowState(
             domainRuntime: AppDomainRuntimeComposition.shared.runtime,
-            openRequestID: sceneID.wrappedValue
+            sceneSample: .init(initial: initial, stateInitial: sceneID.wrappedValue)
         ))
     }
 
     var body: some View {
+        ZStack {
+            if windowState.sceneReady {
+                content
+            } else if windowState.sceneBlocked {
+                VStack {
+                    Text("This window could not be matched to a saved workspace.")
+                    Button("Use as New Window") { windowState.reconcileScene(adopt: true) }
+                }
+            } else {
+                ProgressView("Restoring window…")
+            }
+        }
+        // Let SwiftUI own the window title. Without this, the scene re-applies the
+        // default app-name title over the workspace name whenever it refreshes the
+        // window chrome (visible in both window titles and native tab names).
+        .navigationTitle(windowState.displayedWindowTitle)
+        .removingSystemToolbarTitle()
+        .background {
+            WindowAccessor(onMove: { window in
+                if let window { windowState.observeSceneMove(window) }
+            }) { window in
+                windowState.attachWindow(window)
+                if window != nil { windowState.receiveScene($sceneID, attached: true) }
+            }
+        }
+        .onChange(of: sceneID) { _, _ in windowState.receiveScene($sceneID) }
+        .onAppear {
+            if let sample = windowState.sceneSample, !sample.appeared {
+                sample.appeared = true
+                sample.appearance = sceneID
+            }
+            StartupPhaseLog.mark(.windowAppeared, window: windowState.windowID)
+            MCPExternalEventsMonitor.shared.scheduleCleanupOnce()
+            GlobalKeyboardShortcutsCoordinator.shared.closeMenuShortcut.reconcile()
+
+            GlobalKeyboardShortcutsCoordinator.shared.installUpdateAction { [sparkleManager] in
+                if sparkleManager.availableUpdate != nil {
+                    sparkleManager.performAvailableUpdateAction()
+                } else if sparkleManager.canInitiateUpdateCheck {
+                    sparkleManager.checkForUpdates()
+                }
+            }
+
+            AppWindowOpener.shared.installSceneActions(openWindow)
+        }
+    }
+
+    private var content: some View {
         ContentView(windowState: windowState)
             .safeAreaInset(edge: .top) { GlobalSettingsPersistenceBlockBanner(allowsSessionDismissal: true) }
             .safeAreaInset(edge: .top) { WorkspaceRecoveryBackupBlockBanner(workspaceManager: windowState.workspaceManager) }
@@ -67,32 +116,6 @@ struct WindowContentView: View {
             .environment(\.agentModePerfRecorder, windowState.agentModeViewModel.perfRecorder)
             .environmentObject(sparkleManager)
             .environmentObject(versionManager) // Pass versionManager to ContentView
-            // Let SwiftUI own the window title. Without this, the scene re-applies the
-            // default app-name title over the workspace name whenever it refreshes the
-            // window chrome (visible in both window titles and native tab names).
-            .navigationTitle(windowState.displayedWindowTitle)
-            .removingSystemToolbarTitle()
-            .background {
-                WindowAccessor { window in
-                    windowState.attachWindow(window)
-                    if window != nil { registerScene() }
-                }
-            }
-            .onAppear {
-                StartupPhaseLog.mark(.windowAppeared, window: windowState.windowID)
-                MCPExternalEventsMonitor.shared.scheduleCleanupOnce()
-                GlobalKeyboardShortcutsCoordinator.shared.closeMenuShortcut.reconcile()
-
-                GlobalKeyboardShortcutsCoordinator.shared.installUpdateAction { [sparkleManager] in
-                    if sparkleManager.availableUpdate != nil {
-                        sparkleManager.performAvailableUpdateAction()
-                    } else if sparkleManager.canInitiateUpdateCheck {
-                        sparkleManager.checkForUpdates()
-                    }
-                }
-
-                AppWindowOpener.shared.installSceneActions(openWindow)
-            }
             .sheet(isPresented: $versionManager.shouldShowWelcomeView) {
                 WelcomeView(isPresented: $versionManager.shouldShowWelcomeView, versionManager: versionManager)
             }
@@ -101,16 +124,8 @@ struct WindowContentView: View {
             }
     }
 
-    /// Register only after the close proxy is installed, including for hidden tabs.
-    private func registerScene() {
-        guard !windowState.isClosing else { return }
-        if sceneID == nil { sceneID = windowState.sceneID }
-        windowStatesManager.registerWindowState(windowState)
-        AppWindowOpener.shared.mainWindowRegistered()
-    }
-
     static func close(_ windowState: WindowState) {
-        let windowStatesManager = WindowStatesManager.shared
+        let windowStatesManager = windowState.windowStatesManager ?? WindowStatesManager.shared
         SettingsWindowCoordinator.shared.closeIfTargeting(windowState)
 
         // Stop focus/title side-effects early to avoid SwiftUI observation crashes during teardown.
@@ -118,7 +133,7 @@ struct WindowContentView: View {
 
         // Save the current workspace state before closing, but avoid extra teardown work
         // or publish-heavy persistence once app termination has begun.
-        if !windowStatesManager.isTerminating {
+        if !windowStatesManager.isTerminating, windowState.sceneSample == nil || windowState.sceneReady {
             windowState.workspaceManager.pollAndSaveState()
         }
 

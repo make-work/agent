@@ -42,8 +42,28 @@ class WindowState: ObservableObject {
     let windowID: Int
 
     /// Why this window was created (`nil` for SwiftUI's own launch/reopen window).
-    let openIntent: MainWindowOpenIntent?
-    let sceneID: UUID
+    private(set) var openIntent: MainWindowOpenIntent?
+    private(set) var sceneID: UUID
+    let sceneSample: WindowRestoreCoordinator.SceneSample?
+    var sceneBinding: Binding<UUID?>?
+    @Published private(set) var sceneReady = false
+    @Published var sceneBlocked = false
+    weak var decodedWindow: NSWindow?
+    weak var retiringWindow: NSWindow?
+    var retirementKey: UUID?
+    var retirementCommitted = false
+    var sceneInteracted = false
+
+    func finalizeScene(key: UUID?, intent: MainWindowOpenIntent?) {
+        guard !sceneReady, !isClosing else { return }
+        if let key { sceneID = key }
+        openIntent = intent
+        sceneReady = true
+    }
+
+    func commitRestoredKey(_ key: UUID) {
+        sceneID = key
+    }
 
     /// Registration and pending-window lookup must match the same request.
     var mcpOpenRequestID: UUID? {
@@ -429,7 +449,8 @@ class WindowState: ObservableObject {
         }
         failUnstartedCommandsForWindowClose()
 
-        if !manager.isTerminating {
+        sceneBinding = nil
+        if !manager.isTerminating, !retirementCommitted {
             manager.markWindowAsExplicitlyClosing(windowID: windowID)
         }
         // Close-triggered initialization completion must never dispatch a pending restore.
@@ -485,7 +506,8 @@ class WindowState: ObservableObject {
     convenience init(
         domainRuntime: MCPDomainRuntime,
         automaticProviderModelDiscoveryEnabled: Bool = true,
-        openRequestID: UUID? = nil
+        openRequestID: UUID? = nil,
+        sceneSample: WindowRestoreCoordinator.SceneSample? = nil
     ) {
         self.init(
             contextBuilderProviderFactory: nil,
@@ -493,7 +515,8 @@ class WindowState: ObservableObject {
             codexModelPollingService: .shared,
             automaticProviderModelDiscoveryEnabled: automaticProviderModelDiscoveryEnabled,
             domainRuntimeOverride: domainRuntime,
-            openRequestID: openRequestID
+            openRequestID: openRequestID,
+            sceneSample: sceneSample
         )
     }
 
@@ -614,6 +637,7 @@ class WindowState: ObservableObject {
         convenience init(
             openRequestID: UUID? = nil,
             openIntentOverride: MainWindowOpenIntent?? = nil,
+            sceneSample: WindowRestoreCoordinator.SceneSample? = nil,
             windowStatesManager: WindowStatesManager,
             domainRuntime: MCPDomainRuntime? = nil,
             loadStoredAPISettingsDataOnInit: Bool = false,
@@ -627,6 +651,7 @@ class WindowState: ObservableObject {
                 domainRuntimeOverride: domainRuntime,
                 openRequestID: openRequestID,
                 openIntentOverride: openIntentOverride,
+                sceneSample: sceneSample,
                 windowStatesManagerOverride: windowStatesManager
             )
         }
@@ -649,11 +674,13 @@ class WindowState: ObservableObject {
         mcpTransport: MCPService? = nil,
         openRequestID: UUID? = nil,
         openIntentOverride: MainWindowOpenIntent?? = nil,
+        sceneSample: WindowRestoreCoordinator.SceneSample? = nil,
         windowStatesManagerOverride: WindowStatesManager? = nil
     ) {
         // Assign a unique window ID
         windowID = WindowState.allocateWindowID()
         let manager = windowStatesManagerOverride ?? WindowStatesManager.shared
+        self.sceneSample = sceneSample
         let intent = openIntentOverride ?? AppWindowOpener.shared.claimPendingIntent(for: openRequestID)
         openIntent = intent
         sceneID = openRequestID ?? UUID()
@@ -665,6 +692,7 @@ class WindowState: ObservableObject {
         let composition = WindowStateCompositionFactory.make(
             windowID: windowID,
             sharedMCPService: mcpTransport ?? Self.sharedMCPService,
+            deferWindowTools: sceneSample != nil,
             domainRuntime: domainRuntimeOverride,
             contextBuilderProviderFactory: contextBuilderProviderFactory,
             keyManager: injectedKeyManager,
@@ -720,7 +748,7 @@ class WindowState: ObservableObject {
         // Set up additional actions
         oracleViewModel.setupSendPromptAction()
         #if DEBUG
-            if AppLaunchConfiguration.current.forcesMCPAutoStart {
+            if sceneSample == nil, AppLaunchConfiguration.current.forcesMCPAutoStart {
                 setupMCPAutoStart()
             }
         #endif

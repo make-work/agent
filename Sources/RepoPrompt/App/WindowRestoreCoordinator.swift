@@ -27,7 +27,7 @@ struct WindowRestorePlacementPlanner {
                     isLaunchFallback && canPresentInitialWindow ? .initial : .background
                 }
             case nil: isMiniaturized ? .miniaturized : .unchanged
-            case .empty, .mcp: .unchanged
+            case .empty, .mcp, .nativeRestored, .expiredProgrammatic: .unchanged
             }
         }
     }
@@ -73,8 +73,9 @@ struct WindowRestorePlacementPlanner {
 enum MainWindowOpenIntent: Equatable {
     /// Opened by `WindowRestoreCoordinator` for one saved session slot.
     case restore(slotID: UUID)
-    /// No pending request. New scenes get fresh keys and cannot claim a saved row.
     case empty
+    case nativeRestored
+    case expiredProgrammatic
     /// Programmatic MCP / Remote / Command Center / workspace deep-link window; the request ID pairs it with its waiter.
     case mcp(requestID: UUID)
 }
@@ -199,6 +200,220 @@ final class WindowRestoreCoordinator {
         }
     }
 
+    /// The observation is per installed state, not per reconstruction of a SwiftUI view.
+    final class SceneSample {
+        let initial: UUID?
+        let stateInitial: UUID?
+        var appeared = false
+        var appearance: UUID?
+        var moved = false
+        var attached = false
+        var attachment: UUID?
+        var external: UUID?
+        var changed = false
+        var decoded = false
+        var encoded = false
+        var issued: MainWindowOpenIntent?
+        var closed = false
+        var synchronized = false
+        var retiring = false
+        var retirementIdentity: UUID?
+        var retirementRefused = false
+        var claimed = false
+        weak var state: WindowState?
+
+        var observedKey: UUID? {
+            external ?? attachment ?? stateInitial ?? initial
+        }
+
+        func conflicts(with key: UUID?) -> Bool {
+            changed || [initial, stateInitial, attachment, external].compactMap(\.self).contains { $0 != key }
+        }
+
+        init(initial: UUID?, stateInitial: UUID?) {
+            self.initial = initial
+            self.stateInitial = stateInitial
+        }
+    }
+
+    enum SceneDecision: Equatable {
+        case wait, ordinary, exact, launch, retire, blocked
+    }
+
+    private var samples: [Int: SceneSample] = [:]
+    private var provisional: [Int: @MainActor () -> Void] = [:]
+    private var originalKeys = Set<UUID>()
+    private var identityCounts: [String: Int] = [:]
+    private(set) var internalHandoff = false
+    private var nativeLaunch = false
+    private var graceEnded = false
+    // Late claims reopen progress tracking after startup interaction monitoring has ended.
+    private var startupSettled = false
+    private var synchronizing = Set<Int>()
+    private var synchronizationFailures = Set<Int>()
+
+    var provisionalStates: [WindowState] {
+        provisional.keys.compactMap { samples[$0]?.state }
+    }
+
+    func hasCompetingScene(for key: UUID, excluding id: Int) -> Bool {
+        provisional.keys.contains { $0 != id && samples[$0]?.observedKey == key }
+    }
+
+    func observeScene(_ sample: SceneSample, windowID: Int, reconcile: @escaping @MainActor () -> Void) {
+        guard !isTerminating, !startupSettled, isRestoreInProgress else { return }
+        samples[windowID] = sample
+        provisional[windowID] = reconcile
+        identityCounts["peakLive"] = max(identityCounts["peakLive", default: 0], samples.count - identityCounts["closed", default: 0])
+    }
+
+    func isOriginalKey(_ key: UUID) -> Bool {
+        originalKeys.contains(key)
+    }
+
+    func sceneDecision(windowID: Int, key: UUID?, decoded: Bool, issued: MainWindowOpenIntent? = nil) -> SceneDecision {
+        func retirement(proven: Bool) -> SceneDecision {
+            guard proven, !startupSettled, phase == .opening, !deadlineExpired, provisional[windowID] != nil,
+                  isOpenerAvailable?() != false else { return .blocked }
+            return .retire
+        }
+
+        if let issued {
+            if case let .restore(slot) = issued, let index = sceneIndex[slot] {
+                switch slots[index].state {
+                case .applying, .applied, .closedByUser: return retirement(proven: true)
+                default: break
+                }
+            }
+            return .ordinary
+        }
+        if phase == .loading { return .wait }
+        if !startupSettled, !nativeLaunch, phase == .opening, key == nil, !launchWindowClaimed { return .launch }
+        if let key, originalKeys.contains(key), let i = sceneIndex[key] {
+            switch slots[i].state {
+            case .awaitingWindow, .opening, .failed: return .exact
+            default: return retirement(proven: nativeLaunch && decoded)
+            }
+        }
+        guard nativeLaunch, !slots.isEmpty, provisional[windowID] != nil else { return .ordinary }
+        guard !startupSettled, phase == .opening, !deadlineExpired else { return .blocked }
+        guard graceEnded else { return .wait }
+        guard decoded else { return .blocked }
+        if key == nil, !launchWindowClaimed, slots.contains(where: { $0.state == .awaitingWindow }) {
+            return .launch
+        }
+        return retirement(proven: decoded)
+    }
+
+    func resolveScene(_ id: Int, issued: MainWindowOpenIntent? = nil) {
+        samples[id]?.issued = issued
+        provisional[id] = nil
+    }
+
+    func beginRetirement(_ id: Int, lastPresenter: Bool = false) {
+        samples[id]?.retiring = true
+        if lastPresenter, phase == .opening, slots.contains(where: { $0.state == .awaitingWindow }) {
+            internalHandoff = true
+        }
+        identityCounts["retireRequested", default: 0] += 1
+    }
+
+    func noteCloseRefusal(_ id: Int) {
+        samples[id]?.retiring = false
+        internalHandoff = false
+        identityCounts["closeRefused", default: 0] += 1
+    }
+
+    func willSynchronize(_ id: Int) {
+        if samples[id] != nil { synchronizing.insert(id) }
+    }
+
+    func didSynchronize(_ id: Int, matches: Bool) {
+        guard let sample = samples[id], !sample.closed else { return }
+        sample.synchronized = matches
+        synchronizing.remove(id)
+        if matches {
+            synchronizationFailures.remove(id)
+        } else {
+            synchronizationFailures.insert(id)
+        }
+        checkSettled()
+    }
+
+    func identityFields(checkpoint: Int) -> [String: Int] {
+        var fields = identityCounts
+        fields["checkpoint"] = checkpoint
+        fields["slots"] = slots.count
+        fields["pending"] = persistenceGate.pendingRestoreEntryCount
+        fields["failed"] = failedSlotCount - blockedKeys.count
+        fields["blocked"] = blockedKeys.count
+        fields["protected"] = provisional.count
+        fields["unsynchronized"] = synchronizing.count + synchronizationFailures.count
+        for field in [
+            "savedRows", "savedNonNil", "savedUnique", "savedDuplicateRows", "nativeAttached", "initNonNil",
+            "stateInitNonNil", "appearNonNil", "attachNonNil", "initExact", "stateExact", "attachExact",
+            "lateExact", "exactMatches", "launchReuse", "coldRequested", "coldAccepted", "retired",
+            "closeRefused", "live", "bindingEqualsSaved", "anonymousSurplus"
+        ] {
+            fields[field, default: 0] += 0
+        }
+        for sample in samples.values {
+            func count(_ field: String, _ yes: Bool) {
+                fields[field, default: 0] += yes ? 1 : 0
+            }
+            func exact(_ key: UUID?) -> Bool {
+                key.map(originalKeys.contains) == true
+            }
+            count("earlyMove", sample.moved)
+            count("decodeSeen", sample.decoded)
+            count("encodeSeen", sample.encoded)
+            guard sample.attached else { continue }
+            count("live", !sample.closed)
+            count("bindingEqualsSaved", sample.claimed && sample.synchronized && !sample.closed)
+            switch sample.issued {
+            case .restore: count("issuedCold", true)
+            case .empty: count("issuedNew", true)
+            case .mcp: count("issuedMCP", true)
+            case .expiredProgrammatic: count("expired", true)
+            case .nativeRestored, nil:
+                count("nativeAttached", true)
+                count("initNonNil", sample.initial != nil)
+                count("stateInitNonNil", sample.stateInitial != nil)
+                count("appeared", sample.appeared)
+                count("appearNonNil", sample.appearance != nil)
+                count("attachNonNil", sample.attachment != nil)
+                count("initExact", exact(sample.initial))
+                count("stateExact", exact(sample.stateInitial))
+                count("attachExact", exact(sample.attachment))
+                count("nilToExactAtAttach", sample.stateInitial == nil && exact(sample.attachment))
+                count("lateExact", !exact(sample.attachment) && exact(sample.external))
+                count("changedNonNil", sample.changed)
+                let key = sample.observedKey
+                count("disjointNonNil", key != nil && !exact(key))
+                count("neverKeyed", key == nil)
+                count("anonymousSurplus", key == nil && !sample.claimed)
+                count("unknownOrigin", !sample.decoded && !exact(key))
+            }
+        }
+        return fields
+    }
+
+    private func logIdentity(_ checkpoint: Int) {
+        guard nativeLaunch else { return }
+        StartupPhaseLog.mark(.sceneIdentity, fields: identityFields(checkpoint: checkpoint))
+    }
+
+    private func reconcileScenes() {
+        // Resolve exact claims before considering a proven launch fallback.
+        let ids = provisional.keys.sorted()
+        for id in ids where !isTerminating && samples[id]?.observedKey != nil {
+            provisional[id]?()
+        }
+        for id in ids where !isTerminating && samples[id]?.observedKey == nil {
+            provisional[id]?()
+        }
+    }
+
     private var sceneIndex: [UUID: Int] = [:]
     private var earlyScenes: [UUID: Int] = [:]
     private var closedEarlyScenes: Set<UUID> = []
@@ -231,6 +446,10 @@ final class WindowRestoreCoordinator {
         slots.contains { $0.state == .failed && $0.entry.tabGroup != nil }
     }
 
+    var blockedSlotCount: Int {
+        blockedKeys.count
+    }
+
     var failedSlotCount: Int {
         slots.count { $0.state == .failed }
     }
@@ -243,6 +462,7 @@ final class WindowRestoreCoordinator {
             case .awaitingWindow, .opening:
                 return slot.entry
             case .failed:
+                if blockedKeys.contains(slot.id) { return slot.entry }
                 var entry = slot.entry
                 entry.restoreFailureCount = (entry.restoreFailureCount ?? 0) + 1
                 entry.lastFocused = false
@@ -260,6 +480,7 @@ final class WindowRestoreCoordinator {
     var preservedEntries: [WindowSessionEntry] {
         slots.compactMap { slot in
             guard slot.state == .failed else { return nil }
+            if blockedKeys.contains(slot.id) { return slot.entry }
             var entry = slot.entry
             entry.restoreFailureCount = (entry.restoreFailureCount ?? 0) + 1
             entry.lastFocused = false
@@ -335,6 +556,7 @@ final class WindowRestoreCoordinator {
 
     func beginLoading(awaitNativeRestoration: Bool = false) {
         guard phase == .idle else { return }
+        nativeLaunch = awaitNativeRestoration
         awaitingNativeRestoration = awaitNativeRestoration
         waitingForKeyedScenes = awaitNativeRestoration
         persistenceGate.beginRestoreSessionLoad()
@@ -378,7 +600,12 @@ final class WindowRestoreCoordinator {
         case .allSavedWindows:
             // Never guess which of two corrupt rows owns a returning scene.
             let counts = eligible.compactMap(\.sceneID).reduce(into: [UUID: Int]()) { $0[$1, default: 0] += 1 }
-            waitingForKeyedScenes = waitingForKeyedScenes && counts.values.contains(1)
+            originalKeys = Set(counts.compactMap { $0.value == 1 ? $0.key : nil })
+            identityCounts["savedRows"] = eligible.count
+            identityCounts["savedNonNil"] = counts.values.reduce(0, +)
+            identityCounts["savedUnique"] = originalKeys.count
+            identityCounts["savedDuplicateRows"] = counts.values.reduce(0, +) - originalKeys.count
+            waitingForKeyedScenes = waitingForKeyedScenes && !originalKeys.isEmpty
             slots = eligible.enumerated().map { offset, entry in
                 let id = entry.sceneID.flatMap { counts[$0] == 1 ? $0 : nil } ?? UUID()
                 sceneIndex[id] = offset
@@ -411,16 +638,20 @@ final class WindowRestoreCoordinator {
         transition(to: .opening)
         guard !isTerminating else { return }
         for id in closedEarlyScenes {
-            if let index = sceneIndex[id] {
+            if let index = sceneIndex[id], earlyScenes[id] == nil,
+               !provisional.keys.contains(where: { samples[$0]?.observedKey == id })
+            {
                 slots[index].state = .closedByUser
                 persistenceGate.consumePendingRestoreEntry()
             }
         }
         for slot in slots {
             if let windowID = earlyScenes[slot.id] {
-                windowRegistered(windowID: windowID, intent: .empty, sceneID: slot.id)
+                windowRegistered(windowID: windowID, intent: .nativeRestored, sceneID: slot.id)
             }
         }
+        reconcileScenes()
+        logIdentity(1)
         if !awaitingNativeRestoration, !waitingForKeyedScenes { assignLaunchWindowIfNeeded() }
         guard !isTerminating else { return }
         startOpeningLoop()
@@ -429,7 +660,11 @@ final class WindowRestoreCoordinator {
 
     /// Cancels background tasks during app shutdown without mutating preserved slots.
     func cancelForTermination() {
+        if !isTerminating { logIdentity(4) }
         isTerminating = true
+        internalHandoff = false
+        provisional.removeAll()
+        samples.removeAll()
         cancelWaiters()
         openingTask?.cancel()
         openingTask = nil
@@ -454,46 +689,45 @@ final class WindowRestoreCoordinator {
         windowID: Int,
         intent: MainWindowOpenIntent?,
         matchingRestoreWorkspaceID: UUID? = nil,
-        sceneID: UUID? = nil
+        sceneID: UUID? = nil,
+        verifiedLaunch: Bool = false
     ) -> Bool {
         guard !isTerminating else { return false }
         switch intent {
         case let .restore(slotID):
             guard let index = sceneIndex[slotID] else { return false }
-            if slots[index].state == .failed {
-                guard sceneID != nil else { return false }
-                assign(slotIndex: index, to: windowID, consumePendingEntry: false)
-                return true
-            }
-            guard phase == .opening, slots[index].state == .opening || slots[index].state == .awaitingWindow else { return false }
-            assign(slotIndex: index, to: windowID)
+            let failed = slots[index].state == .failed
+            let opening = phase == .opening && (slots[index].state == .opening || slots[index].state == .awaitingWindow)
+            guard opening || (failed && sceneID != nil) else { return false }
+            identityCounts["coldAccepted", default: 0] += 1
+            assign(slotIndex: index, to: windowID, consumePendingEntry: !failed)
             return true
-        case .empty:
+        case .empty, .expiredProgrammatic: return false
+        case .nativeRestored:
             guard let sceneID else { return false }
             if phase == .loading {
                 if earlyScenes[sceneID] == nil { earlyScenes[sceneID] = windowID }
                 return false
             }
-            guard let index = sceneIndex[sceneID] else { return false }
+            guard originalKeys.contains(sceneID), let index = sceneIndex[sceneID] else { return false }
             let state = slots[index].state
             guard state == .awaitingWindow || state == .opening || state == .failed else { return false }
+            identityCounts["exactMatches", default: 0] += 1
             assign(slotIndex: index, to: windowID, consumePendingEntry: state != .failed)
             return true
         case .mcp:
             // A scoped workspace deep link may satisfy an exact matching unopened or previously-failed
             // slot for its target workspace so it inherits that slot's saved routing identity without
             // ever stealing another workspace's slot.
-            guard let workspaceID = matchingRestoreWorkspaceID,
-                  let index = slots.firstIndex(where: { slot in
-                      slot.entry.workspaceID == workspaceID
-                          && (slot.state == .awaitingWindow || slot.state == .failed)
-                  })
-            else { return false }
+            guard let workspaceID = matchingRestoreWorkspaceID else { return false }
+            let matching = slots.indices.filter { slots[$0].entry.workspaceID == workspaceID }
+            guard matching.count == 1, let index = matching.first,
+                  slots[index].state == .awaitingWindow || slots[index].state == .failed else { return false }
             let wasFailed = slots[index].state == .failed
             assign(slotIndex: index, to: windowID, consumePendingEntry: !wasFailed)
             return true
         case nil:
-            guard !launchWindowClaimed else {
+            guard !nativeLaunch || verifiedLaunch, !launchWindowClaimed else {
                 return false
             }
             switch phase {
@@ -508,6 +742,7 @@ final class WindowRestoreCoordinator {
                     return true
                 }
                 guard canUseLaunchWindow?(windowID) != false, let index = initialSlotIndexForLaunchWindow() else { return false }
+                identityCounts["launchReuse", default: 0] += 1
                 assign(slotIndex: index, to: windowID)
                 return true
             case .settled:
@@ -516,12 +751,25 @@ final class WindowRestoreCoordinator {
         }
     }
 
-    func windowUnregistered(windowID: Int) {
+    func windowUnregistered(windowID: Int, retired: Bool = false) {
         guard !isTerminating else { return }
+        provisional[windowID] = nil
+        synchronizing.remove(windowID)
+        synchronizationFailures.remove(windowID)
+        if let sample = samples[windowID], !sample.closed {
+            if !retired, phase == .loading, sample.issued == nil, let key = sample.observedKey,
+               !sample.conflicts(with: key)
+            {
+                closedEarlyScenes.insert(key)
+            }
+            sample.closed = true
+            identityCounts["closed", default: 0] += 1
+            if retired { identityCounts["retired", default: 0] += 1 }
+        }
         cancelDispatch(windowID: windowID)
         if let id = earlyScenes.first(where: { $0.value == windowID })?.key {
             earlyScenes.removeValue(forKey: id)
-            closedEarlyScenes.insert(id)
+            if !retired, samples[windowID]?.conflicts(with: id) != true { closedEarlyScenes.insert(id) }
         }
         if pendingLaunchWindowID == windowID {
             pendingLaunchWindowID = nil
@@ -604,7 +852,7 @@ final class WindowRestoreCoordinator {
             case .closedByUser: return nil
             case .awaitingWindow, .opening, .failed:
                 guard settledLeftovers == nil else { return nil }
-                if slot.state == .failed {
+                if slot.state == .failed, !blockedKeys.contains(slot.id) {
                     entry.restoreFailureCount = (entry.restoreFailureCount ?? 0) + 1
                     entry.lastFocused = false
                 }
@@ -666,6 +914,7 @@ final class WindowRestoreCoordinator {
             guard !hasPendingWindowExecution, !persistenceGate.isRestoreInProgress else { return .pending }
             // A launch that restores only one window cannot prove the omitted windows' sessions are gone.
             let unobservedEntryCount = failedSlotCount + windowAbandonedCount + skippedEntryCount
+                + provisional.count + synchronizing.count + synchronizationFailures.count
             guard unobservedEntryCount == 0 else {
                 return .incompleteLeftoversAbandoned(count: unobservedEntryCount)
             }
@@ -679,6 +928,7 @@ final class WindowRestoreCoordinator {
         guard let windowID = pendingLaunchWindowID else { return }
         pendingLaunchWindowID = nil
         if canUseLaunchWindow?(windowID) != false, let index = initialSlotIndexForLaunchWindow() {
+            identityCounts["launchReuse", default: 0] += 1
             assign(slotIndex: index, to: windowID)
         }
     }
@@ -688,6 +938,9 @@ final class WindowRestoreCoordinator {
     }
 
     private func assign(slotIndex index: Int, to windowID: Int, consumePendingEntry: Bool = true) {
+        internalHandoff = false
+        samples[windowID]?.claimed = true
+        blockedKeys.remove(slots[index].id)
         slots[index].state = .applying(windowID: windowID)
         if consumePendingEntry {
             persistenceGate.consumePendingRestoreEntry()
@@ -731,6 +984,9 @@ final class WindowRestoreCoordinator {
         }
         guard phase == .opening, !Task.isCancelled else { return }
         waitingForKeyedScenes = false
+        graceEnded = true
+        reconcileScenes()
+        logIdentity(2)
         assignLaunchWindowIfNeeded()
         let orderedSlotIDs = orderedSlotIDsToOpen()
         for slotID in orderedSlotIDs {
@@ -738,6 +994,7 @@ final class WindowRestoreCoordinator {
             guard let index = sceneIndex[slotID],
                   slots[index].state == .awaitingWindow
             else { continue }
+            if !provisional.isEmpty, !awaitingSceneCallback { break }
             await waitForOpener()
             await waitForApplyCapacity(visible: slots[index].entry.isMiniaturized != true)
             guard !Task.isCancelled, phase == .opening else { return }
@@ -745,7 +1002,12 @@ final class WindowRestoreCoordinator {
                   slots[currentIndex].state == .awaitingWindow
             else { continue }
             // The native launch window can still claim a slot while the opener is unavailable.
+            guard provisional.isEmpty, !internalHandoff || isOpenerAvailable?() != false else {
+                preserveBlockedSlots()
+                break
+            }
             launchWindowClaimed = true
+            identityCounts["coldRequested", default: 0] += 1
             slots[currentIndex].state = .opening
             await openWithTimeout(slotID: slotID)
             guard !Task.isCancelled else { return }
@@ -756,6 +1018,7 @@ final class WindowRestoreCoordinator {
             }
         }
         openingLoopFinished = true
+        if !provisional.isEmpty { preserveBlockedSlots() }
         checkSettled()
     }
 
@@ -789,8 +1052,17 @@ final class WindowRestoreCoordinator {
     /// registered minimized windows delay missing visible ones. Dispatch itself
     /// is bounded independently, even for simultaneous native registrations.
     private func waitForApplyCapacity(visible: Bool) async {
-        while applyingCount(visibleOnly: visible) >= configuration.maxConcurrentApplies, phase == .opening, !Task.isCancelled {
+        while phase == .opening, !Task.isCancelled,
+              applyingCount(visibleOnly: visible) >= configuration.maxConcurrentApplies || awaitingSceneCallback
+        {
             try? await Task.sleep(for: configuration.pollInterval)
+        }
+    }
+
+    private var awaitingSceneCallback: Bool {
+        provisional.keys.contains {
+            guard let sample = samples[$0] else { return false }
+            return sample.retiring || (sample.moved && !sample.attached)
         }
     }
 
@@ -838,6 +1110,15 @@ final class WindowRestoreCoordinator {
         persistenceGate.consumePendingRestoreEntry()
     }
 
+    private var blockedKeys = Set<UUID>()
+
+    private func preserveBlockedSlots() {
+        for i in slots.indices where slots[i].state == .awaitingWindow {
+            blockedKeys.insert(slots[i].id)
+            markFailed(slotIndex: i)
+        }
+    }
+
     private func startSettleDeadline() {
         deadlineTask?.cancel()
         let deadline = configuration.settleDeadline
@@ -848,6 +1129,7 @@ final class WindowRestoreCoordinator {
             openingTask?.cancel()
             deadlineExpired = true
             cancelWaiters()
+            if !provisional.isEmpty { preserveBlockedSlots() }
             for index in slots.indices where !slots[index].state.isTerminal {
                 markFailed(slotIndex: index)
             }
@@ -860,16 +1142,24 @@ final class WindowRestoreCoordinator {
 
     private func checkSettled() {
         guard !isTerminating, phase == .opening, openingLoopFinished, slots.allSatisfy(\.state.isTerminal) else { return }
+        guard deadlineExpired || (!awaitingSceneCallback && synchronizing.isEmpty) else { return }
         deadlineTask?.cancel()
         deadlineTask = nil
         let failed = failedSlotCount
+        let unresolved = !provisional.isEmpty || !synchronizing.isEmpty || !synchronizationFailures.isEmpty
         // The launch window already claimed the preferred slot. Focus now belongs to the user.
-        transition(to: .settled(failed == 0 ? .complete : .incomplete(unopened: failed)))
+        transition(to: .settled(failed == 0 && !unresolved ? .complete : .incomplete(unopened: failed)))
     }
 
     private func transition(to newPhase: Phase) {
         guard phase != newPhase else { return }
         phase = newPhase
+        if case .settled = phase {
+            startupSettled = true
+            internalHandoff = false
+            reconcileScenes()
+            logIdentity(3)
+        }
         onPhaseChange?(newPhase)
     }
 }

@@ -21,6 +21,33 @@ final class WindowSessionRestorePersistenceGateTests: XCTestCase {
         XCTAssertFalse(settled.provesAbsence)
     }
 
+    @MainActor
+    func testUnknownOriginBlocksReplacementWithoutChangingSavedFailureOrFocus() async {
+        let coordinator = WindowRestoreCoordinator(configuration: .init(launchWindowGrace: .zero))
+        defer { coordinator.cancelForTermination() }
+        var entry = WindowSessionEntry(
+            windowKind: .standard, workspaceID: UUID(), workspaceName: nil,
+            isEphemeral: false, primaryRepoPath: nil, lastFocused: true, restoreFailureCount: 2
+        )
+        entry.sceneID = UUID()
+        let settled = expectation(description: "protected row")
+        coordinator.onPhaseChange = { if case .settled = $0 { settled.fulfill() } }
+        coordinator.beginLoading(awaitNativeRestoration: true)
+        coordinator.observeScene(.init(initial: nil, stateInitial: nil), windowID: 12) {}
+        XCTAssertFalse(coordinator.windowRegistered(windowID: 12, intent: nil))
+        coordinator.openWindow = { _ in XCTFail("Ambiguous launch must fence recovery") }
+        coordinator.finishLoading(entries: [entry])
+        coordinator.nativeRestorationFinished()
+        await fulfillment(of: [settled], timeout: 3)
+        XCTAssertEqual(coordinator.phase, .settled(.incomplete(unopened: 1)))
+        XCTAssertEqual(coordinator.preservedEntries, [entry])
+        XCTAssertEqual(coordinator.identityFields(checkpoint: 3)["blocked"], 1)
+        XCTAssertEqual(coordinator.identityFields(checkpoint: 3)["failed"], 0)
+        XCTAssertFalse(coordinator.persistenceGate.isRestoreInProgress)
+        XCTAssertEqual(coordinator.sceneDecision(windowID: 12, key: nil, decoded: false), .blocked)
+        XCTAssertEqual(coordinator.sceneDecision(windowID: 13, key: nil, decoded: false), .ordinary)
+    }
+
     func testIdleGateAllowsImmediatePersistAndHasNothingToFlush() {
         var gate = WindowSessionRestorePersistenceGate()
 
@@ -299,6 +326,146 @@ final class WindowRestoreCoordinatorTests: XCTestCase {
         }
     }
 
+    func testProvenSurplusRetiresBeforeAnyColdOpenWithoutOrdinalMatching() async throws {
+        for exact in [0, 10, 54] {
+            let coordinator = WindowRestoreCoordinator(configuration: fastConfig(launchWindowGrace: .zero))
+            defer { coordinator.cancelForTermination() }
+            let rows = (0 ..< 54).map { index in
+                var row = makeEntry(name: "Saved \(index)")
+                row.sceneID = UUID()
+                return row
+            }
+            let expectedRetired = exact == 0 ? 53 : 54 - exact
+            var retired = Set<Int>()
+            var opened: [UUID] = []
+            coordinator.beginLoading(awaitNativeRestoration: true)
+            for id in rows.indices.reversed() {
+                let key = id < exact ? rows[53 - id].sceneID : (exact == 0 ? nil : UUID())
+                let sample = WindowRestoreCoordinator.SceneSample(initial: nil, stateInitial: nil)
+                sample.attached = true
+                sample.attachment = key
+                sample.decoded = true
+                coordinator.observeScene(sample, windowID: id) { [weak coordinator] in
+                    guard let coordinator else { return }
+                    switch coordinator.sceneDecision(windowID: id, key: key, decoded: true) {
+                    case .wait: break
+                    case .launch:
+                        coordinator.resolveScene(id)
+                        XCTAssertTrue(coordinator.windowRegistered(windowID: id, intent: nil, verifiedLaunch: true))
+                    case .exact:
+                        coordinator.resolveScene(id)
+                        XCTAssertTrue(coordinator.windowRegistered(windowID: id, intent: .nativeRestored, sceneID: key))
+                        XCTAssertEqual(key.flatMap { coordinator.ownerWindowID(for: $0) }, id)
+                    case .retire:
+                        XCTAssertTrue(retired.insert(id).inserted)
+                        coordinator.beginRetirement(id)
+                        coordinator.windowUnregistered(windowID: id, retired: true)
+                    default: XCTFail("Unexpected resolution")
+                    }
+                }
+            }
+            coordinator.openWindow = { [weak coordinator] key in
+                XCTAssertEqual(retired.count, expectedRetired)
+                opened.append(key)
+                coordinator?.windowRegistered(windowID: 100 + opened.count, intent: .restore(slotID: key))
+            }
+            coordinator.finishLoading(entries: rows)
+            coordinator.nativeRestorationFinished()
+            try await waitUntil("all owners settled") { coordinator.phase == .settled(.complete) }
+            let fields = coordinator.identityFields(checkpoint: 3)
+            XCTAssertEqual(fields["exactMatches"], exact)
+            XCTAssertEqual(fields["launchReuse"], exact == 0 ? 1 : 0)
+            XCTAssertEqual(fields["retired"], expectedRetired)
+            XCTAssertEqual(fields["coldRequested"], expectedRetired)
+            XCTAssertEqual(Set(opened).count, expectedRetired)
+            XCTAssertEqual(Set(rows.compactMap { $0.sceneID.flatMap { coordinator.ownerWindowID(for: $0) } }).count, 54)
+            XCTAssertFalse(coordinator.internalHandoff)
+        }
+    }
+
+    func testConflictingInitializationCannotRecordAnEarlyCloseEvenBeforeAttachment() {
+        let coordinator = WindowRestoreCoordinator()
+        defer { coordinator.cancelForTermination() }
+        let key = UUID()
+        var row = makeEntry(name: "Saved")
+        row.sceneID = key
+        coordinator.beginLoading(awaitNativeRestoration: true)
+        coordinator.observeScene(.init(initial: UUID(), stateInitial: key), windowID: 1) {}
+        XCTAssertFalse(coordinator.windowRegistered(windowID: 1, intent: .nativeRestored, sceneID: key))
+        coordinator.windowUnregistered(windowID: 1)
+        coordinator.finishLoading(entries: [row])
+        XCTAssertEqual(coordinator.unclaimedEntries, [row])
+    }
+
+    func testDuplicateAndClosedKeysRequireProvenStartupRetirement() async throws {
+        let coordinator = WindowRestoreCoordinator(configuration: fastConfig(launchWindowGrace: .zero))
+        defer { coordinator.cancelForTermination() }
+        let key = UUID()
+        var row = makeEntry(name: "Saved")
+        row.sceneID = key
+        coordinator.beginLoading(awaitNativeRestoration: true)
+        coordinator.observeScene(.init(initial: key, stateInitial: key), windowID: 2) {}
+        coordinator.applyEntry = { _, _, _, _ in }
+        coordinator.finishLoading(entries: [row])
+        XCTAssertTrue(coordinator.windowRegistered(windowID: 1, intent: .nativeRestored, sceneID: key))
+        coordinator.isOpenerAvailable = { true }
+        XCTAssertEqual(coordinator.sceneDecision(windowID: 2, key: key, decoded: false), .blocked)
+        XCTAssertEqual(coordinator.sceneDecision(windowID: 3, key: key, decoded: true), .blocked)
+        XCTAssertEqual(coordinator.sceneDecision(windowID: 2, key: key, decoded: true), .retire)
+        coordinator.isOpenerAvailable = { false }
+        XCTAssertEqual(coordinator.sceneDecision(windowID: 2, key: key, decoded: true), .blocked)
+        coordinator.windowUnregistered(windowID: 1)
+        XCTAssertEqual(coordinator.slots.first?.state, .closedByUser)
+        coordinator.isOpenerAvailable = { true }
+        XCTAssertEqual(coordinator.sceneDecision(windowID: 2, key: key, decoded: false), .blocked)
+        XCTAssertEqual(coordinator.sceneDecision(windowID: 2, key: UUID(), decoded: false, issued: .restore(slotID: key)), .retire)
+        coordinator.nativeRestorationFinished()
+        try await waitUntil("closed slot settled") { !coordinator.isRestoreInProgress }
+        XCTAssertEqual(coordinator.sceneDecision(windowID: 2, key: key, decoded: true), .blocked)
+        XCTAssertEqual(coordinator.sceneDecision(windowID: 2, key: UUID(), decoded: false, issued: .restore(slotID: key)), .blocked)
+    }
+
+    func testLateReplayResolvesOnlyItsExactSlotAndRemovesTheFence() async throws {
+        let coordinator = WindowRestoreCoordinator(configuration: fastConfig(launchWindowGrace: .zero))
+        defer { coordinator.cancelForTermination() }
+        var entry = makeEntry(name: "Exact")
+        let key = UUID()
+        entry.sceneID = key
+        coordinator.beginLoading(awaitNativeRestoration: true)
+        let sample = WindowRestoreCoordinator.SceneSample(initial: nil, stateInitial: nil)
+        sample.attached = true
+        coordinator.observeScene(sample, windowID: 42) {}
+        coordinator.finishLoading(entries: [entry])
+        coordinator.nativeRestorationFinished()
+        XCTAssertFalse(coordinator.windowRegistered(windowID: 10, intent: .empty, sceneID: key))
+        XCTAssertFalse(coordinator.windowRegistered(windowID: 11, intent: .expiredProgrammatic, sceneID: key))
+        sample.external = key
+        XCTAssertEqual(coordinator.sceneDecision(windowID: 42, key: key, decoded: false), .exact)
+        coordinator.resolveScene(42)
+        XCTAssertTrue(coordinator.windowRegistered(windowID: 42, intent: .nativeRestored, sceneID: key))
+        try await waitUntil("late replay") { coordinator.phase == .settled(.complete) }
+        XCTAssertEqual(coordinator.sceneDecision(windowID: 43, key: key, decoded: true), .blocked)
+        XCTAssertEqual(coordinator.identityFields(checkpoint: 3)["lateExact"], 1)
+        XCTAssertEqual(coordinator.identityFields(checkpoint: 3)["coldRequested"], 0)
+    }
+
+    func testUnacknowledgedLoserPreventsCompleteEvenWithAllRowsOwned() async throws {
+        let coordinator = WindowRestoreCoordinator(configuration: fastConfig(launchWindowGrace: .zero))
+        defer { coordinator.cancelForTermination() }
+        var entry = makeEntry(name: "Winner")
+        entry.sceneID = UUID()
+        coordinator.beginLoading(awaitNativeRestoration: true)
+        coordinator.observeScene(.init(initial: nil, stateInitial: nil), windowID: 4) {}
+        coordinator.finishLoading(entries: [entry])
+        coordinator.nativeRestorationFinished()
+        XCTAssertTrue(coordinator.windowRegistered(windowID: 1, intent: .nativeRestored, sceneID: entry.sceneID))
+        coordinator.noteCloseRefusal(4)
+        try await waitUntil("veto recorded") { coordinator.phase == .settled(.incomplete(unopened: 0)) }
+        XCTAssertEqual(coordinator.identityFields(checkpoint: 3)["closeRefused"], 1)
+        XCTAssertEqual(coordinator.identityFields(checkpoint: 3)["retired"], 0)
+        XCTAssertFalse(coordinator.oversightTopologyState(hasPendingWindowExecution: false, windowAbandonedCount: 0).provesAbsence)
+    }
+
     func testNativeArrivalsClaimExactlyOnceAroundLoadAndNotification() async throws {
         let workspace = UUID()
         let entries = (0 ..< 54).map { i in
@@ -321,15 +488,15 @@ final class WindowRestoreCoordinatorTests: XCTestCase {
             }
             coordinator.beginLoading(awaitNativeRestoration: true)
             for i in (0 ..< count).reversed() where i.isMultiple(of: 2) {
-                coordinator.windowRegistered(windowID: i, intent: .empty, sceneID: entries[i].sceneID)
+                coordinator.windowRegistered(windowID: i, intent: .nativeRestored, sceneID: entries[i].sceneID)
             }
-            coordinator.windowRegistered(windowID: 80, intent: .empty, sceneID: UUID())
+            coordinator.windowRegistered(windowID: 80, intent: .nativeRestored, sceneID: UUID())
             coordinator.windowRegistered(windowID: 81, intent: .mcp(requestID: UUID()))
             if count == 1 { coordinator.nativeRestorationFinished() }
             coordinator.finishLoading(entries: entries)
             coordinator.nativeRestorationFinished()
             for i in (0 ..< count).reversed() where !i.isMultiple(of: 2) {
-                coordinator.windowRegistered(windowID: i, intent: .empty, sceneID: entries[i].sceneID)
+                coordinator.windowRegistered(windowID: i, intent: .nativeRestored, sceneID: entries[i].sceneID)
             }
             try await waitUntil("complete native and missing scenes") { coordinator.phase == .settled(.complete) }
             XCTAssertEqual(opened, entries.dropFirst(count).compactMap(\.sceneID))
@@ -337,7 +504,7 @@ final class WindowRestoreCoordinatorTests: XCTestCase {
             for i in 0 ..< count {
                 XCTAssertEqual(applied[i], entries[i])
             }
-            XCTAssertFalse(coordinator.windowRegistered(windowID: 82, intent: .empty, sceneID: entries[0].sceneID))
+            XCTAssertFalse(coordinator.windowRegistered(windowID: 82, intent: .nativeRestored, sceneID: entries[0].sceneID))
         }
     }
 
@@ -346,10 +513,10 @@ final class WindowRestoreCoordinatorTests: XCTestCase {
         var row = makeEntry(name: "Native")
         row.sceneID = UUID()
         coordinator.beginLoading(awaitNativeRestoration: true)
-        coordinator.windowRegistered(windowID: 1, intent: nil)
+        coordinator.windowRegistered(windowID: 1, intent: nil, verifiedLaunch: true)
         coordinator.nativeRestorationFinished()
         coordinator.finishLoading(entries: [row])
-        XCTAssertTrue(coordinator.windowRegistered(windowID: 2, intent: .empty, sceneID: row.sceneID))
+        XCTAssertTrue(coordinator.windowRegistered(windowID: 2, intent: .nativeRestored, sceneID: row.sceneID))
         try await waitUntil("exact claim settled") { coordinator.phase == .settled(.complete) }
         XCTAssertEqual(coordinator.slots.first?.state, .applied(windowID: 2))
     }
@@ -366,8 +533,8 @@ final class WindowRestoreCoordinatorTests: XCTestCase {
         rows[2].isSelectedTab = true
         rows[3].sceneID = UUID()
         coordinator.beginLoading(awaitNativeRestoration: true)
-        coordinator.windowRegistered(windowID: 1, intent: nil)
-        coordinator.windowRegistered(windowID: 2, intent: .empty, sceneID: rows[3].sceneID)
+        coordinator.windowRegistered(windowID: 1, intent: nil, verifiedLaunch: true)
+        coordinator.windowRegistered(windowID: 2, intent: .nativeRestored, sceneID: rows[3].sceneID)
         coordinator.finishLoading(entries: rows)
         coordinator.nativeRestorationFinished()
         try await waitUntil("visible host assigned") { coordinator.slots[2].state == .applied(windowID: 1) }
@@ -405,7 +572,7 @@ final class WindowRestoreCoordinatorTests: XCTestCase {
         coordinator.finishLoading(entries: [host, deferred, legacy])
         try await waitUntil("both recovery requests issued") { keys.count == 2 && coordinator.failedSlotCount == 1 }
         XCTAssertNotEqual(keys.first, deferred.sceneID)
-        XCTAssertEqual(lateNative?.openIntent, .empty)
+        XCTAssertEqual(lateNative?.openIntent, .nativeRestored)
         XCTAssertNil(lateNative?.pendingRestorePlacement)
         let redundant = try WindowState(openRequestID: XCTUnwrap(keys.first), windowStatesManager: manager)
         manager.registerWindowState(redundant)
@@ -446,6 +613,8 @@ final class WindowRestoreCoordinatorTests: XCTestCase {
         try await waitUntil("cold replacement registered") { replacement != nil }
         let winner = try XCTUnwrap(replacement)
         XCTAssertEqual(winner.protectedRestoreEntryForTesting?.workspaceID, saved.workspaceID)
+        XCTAssertEqual(winner.sceneID, saved.sceneID)
+        XCTAssertEqual(winner.protectedRestoreEntryForTesting?.sceneID, saved.sceneID)
         let native = WindowState(openRequestID: saved.sceneID, windowStatesManager: manager)
         let unrelated = WindowState(openRequestID: UUID(), windowStatesManager: manager)
         manager.registerWindowState(native)
@@ -472,7 +641,7 @@ final class WindowRestoreCoordinatorTests: XCTestCase {
         child.sceneID = key
         coordinator.beginLoading()
         coordinator.finishLoading(entries: [host, child])
-        coordinator.windowRegistered(windowID: 1, intent: .empty, sceneID: host.sceneID)
+        coordinator.windowRegistered(windowID: 1, intent: .nativeRestored, sceneID: host.sceneID)
         try await waitUntil("missing child preserved") { coordinator.phase == .settled(.incomplete(unopened: 1)) }
         host.tabGroup = nil
         let snapshot = coordinator.interruptedSnapshot(
@@ -483,7 +652,7 @@ final class WindowRestoreCoordinatorTests: XCTestCase {
         XCTAssertEqual(snapshot.windows[0].tabGroup, snapshot.windows[1].tabGroup)
         XCTAssertEqual(snapshot.windows[1].restoreFailureCount, 1)
         XCTAssertTrue(coordinator.windowRegistered(windowID: 2, intent: .restore(slotID: key), sceneID: key))
-        XCTAssertFalse(coordinator.windowRegistered(windowID: 3, intent: .empty, sceneID: key))
+        XCTAssertFalse(coordinator.windowRegistered(windowID: 3, intent: .nativeRestored, sceneID: key))
         XCTAssertFalse(coordinator.persistenceGate.isRestoreInProgress)
     }
 
@@ -495,7 +664,7 @@ final class WindowRestoreCoordinatorTests: XCTestCase {
         }
         coordinator.beginLoading(awaitNativeRestoration: true)
         for index in 0 ... 5 {
-            coordinator.windowRegistered(windowID: index, intent: .empty, sceneID: rows[index].sceneID)
+            coordinator.windowRegistered(windowID: index, intent: .nativeRestored, sceneID: rows[index].sceneID)
         }
         coordinator.windowUnregistered(windowID: 0)
         coordinator.finishLoading(entries: rows)
@@ -508,7 +677,7 @@ final class WindowRestoreCoordinatorTests: XCTestCase {
         XCTAssertEqual(topology(), .incompleteLeftoversAbandoned(count: 49))
         XCTAssertEqual(coordinator.preservedEntries.map(\.sceneID), rows.dropFirst(6).map(\.sceneID))
         for index in 6 ... 54 {
-            XCTAssertTrue(coordinator.windowRegistered(windowID: index, intent: .empty, sceneID: rows[index].sceneID))
+            XCTAssertTrue(coordinator.windowRegistered(windowID: index, intent: .nativeRestored, sceneID: rows[index].sceneID))
         }
         XCTAssertEqual(topology(), .completeAllEntriesConsumed)
         XCTAssertTrue(coordinator.preservedEntries.isEmpty)
@@ -540,7 +709,7 @@ final class WindowRestoreCoordinatorTests: XCTestCase {
         }
         coordinator.beginLoading()
         coordinator.finishLoading(entries: rows)
-        XCTAssertFalse(coordinator.windowRegistered(windowID: 99, intent: .empty, sceneID: duplicate))
+        XCTAssertFalse(coordinator.windowRegistered(windowID: 99, intent: .nativeRestored, sceneID: duplicate))
         try await waitUntil("recover legacy rows") { coordinator.phase == .settled(.complete) }
         XCTAssertEqual(recovered.map(\.workspaceName), ["Visible", "Selected", "Sibling", "Min"])
         let snapshot = WindowSessionSnapshotBuilder.build(candidates: [], excludedWindowIDs: [], unclaimedRestoreEntries: recovered)
@@ -1027,6 +1196,42 @@ final class WindowRestoreCoordinatorTests: XCTestCase {
         XCTAssertNil(coordinator.takeFlushableDeferredReason())
     }
 
+    func testLateExactClaimCannotReopenStartupAdmissionOrRetirement() async throws {
+        let coordinator = WindowRestoreCoordinator(configuration: fastConfig(slotOpenTimeout: .zero, launchWindowGrace: .zero))
+        defer { coordinator.cancelForTermination() }
+        let key = UUID()
+        var saved = makeEntry(name: "Late")
+        saved.sceneID = key
+        coordinator.isOpenerAvailable = { true }
+        coordinator.openWindow = { [weak coordinator] slot in
+            XCTAssertEqual(slot, key)
+            // A scene already under observation can outlive the initial settlement.
+            coordinator?.observeScene(.init(initial: nil, stateInitial: nil), windowID: 1) {}
+        }
+        var finish: (@MainActor () -> Void)?
+        coordinator.applyEntry = { _, _, _, done in finish = done }
+        coordinator.beginLoading(awaitNativeRestoration: true)
+        coordinator.finishLoading(entries: [saved])
+        coordinator.nativeRestorationFinished()
+        try await waitUntil("cold timeout") { coordinator.phase == .settled(.incomplete(unopened: 1)) }
+        XCTAssertEqual(coordinator.sceneDecision(windowID: 2, key: key, decoded: true), .exact)
+        XCTAssertTrue(coordinator.windowRegistered(windowID: 2, intent: .nativeRestored, sceneID: key))
+        XCTAssertEqual(coordinator.phase, .opening)
+        XCTAssertEqual(coordinator.sceneDecision(windowID: 1, key: key, decoded: true), .blocked)
+        coordinator.resolveScene(1)
+
+        coordinator.observeScene(.init(initial: key, stateInitial: key), windowID: 3) {}
+        coordinator.observeScene(.init(initial: nil, stateInitial: nil), windowID: 4) {}
+        XCTAssertEqual(coordinator.sceneDecision(windowID: 3, key: key, decoded: true), .blocked)
+        XCTAssertEqual(coordinator.sceneDecision(windowID: 4, key: UUID(), decoded: false, issued: .restore(slotID: key)), .blocked)
+        XCTAssertEqual(coordinator.sceneDecision(windowID: 4, key: UUID(), decoded: true), .ordinary)
+        XCTAssertEqual(coordinator.identityFields(checkpoint: 3)["protected"], 0)
+        try XCTUnwrap(finish)()
+        XCTAssertEqual(coordinator.ownerWindowID(for: key), 2)
+        XCTAssertEqual(coordinator.phase, .settled(.complete))
+        XCTAssertEqual(coordinator.identityFields(checkpoint: 3)["retired"], 0)
+    }
+
     func testLateExactClaimAfterSettlementHasItsOwnDeadline() async throws {
         let deadlines = Deadlines()
         let coordinator = WindowRestoreCoordinator(configuration: .init(
@@ -1051,7 +1256,7 @@ final class WindowRestoreCoordinatorTests: XCTestCase {
         coordinator.finishLoading(entries: [saved])
         try await waitUntil("cold timeout") { coordinator.phase == .settled(.incomplete(unopened: 1)) }
         deadlines.drain()
-        XCTAssertTrue(coordinator.windowRegistered(windowID: 1, intent: .empty, sceneID: saved.sceneID))
+        XCTAssertTrue(coordinator.windowRegistered(windowID: 1, intent: .nativeRestored, sceneID: saved.sceneID))
         XCTAssertFalse(coordinator.shouldPersistNow(reason: "late"))
         try await waitUntil("late deadline armed") { !deadlines.pending.isEmpty }
         deadlines.drain()
@@ -1089,7 +1294,7 @@ final class WindowRestoreCoordinatorTests: XCTestCase {
         coordinator.beginLoading()
         coordinator.finishLoading(entries: rows)
         for i in rows.indices {
-            coordinator.windowRegistered(windowID: i, intent: .empty, sceneID: rows[i].sceneID)
+            coordinator.windowRegistered(windowID: i, intent: .nativeRestored, sceneID: rows[i].sceneID)
         }
         var running: [WindowRestoreLifetime.Dispatch] = []
         for id in 0 ..< 2 {

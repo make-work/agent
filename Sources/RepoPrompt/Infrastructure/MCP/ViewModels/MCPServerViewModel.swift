@@ -835,6 +835,7 @@ final class MCPServerViewModel: ObservableObject {
     /// ---------------------------------------------------------------------
     init(
         service: MCPService,
+        deferWindowTools: Bool = false,
         perfRecorder: any AgentModePerfRecording = NoopAgentModePerfRecorder(),
         promptVM: PromptViewModel,
         oracleVM: OracleViewModel,
@@ -917,7 +918,7 @@ final class MCPServerViewModel: ObservableObject {
 
         // Enable tools based on auto-start setting. Publish the enabled state only
         // after the domain registry owns the complete catalog.
-        if GlobalSettingsStore.shared.mcpAutoStart() {
+        if !deferWindowTools, GlobalSettingsStore.shared.mcpAutoStart() {
             Task { [weak self] in
                 // Seeding from the global default is not a per-window choice to persist (#143).
                 _ = await self?.setWindowToolsEnabled(true, publishesRequestChange: false)

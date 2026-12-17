@@ -91,10 +91,11 @@ extension WindowState {
     /// (legacy) preference leaves that seeding untouched, and the global default is never written.
     func applyRestoredMCPToolsPreference(_ preference: Bool?) {
         guard let preference else { return }
-        // Compared inside the task so the view model's own auto-start seeding task, enqueued at
-        // composition, has already recorded its intent; a redundant transition is then skipped.
+        // Directly created states may have queued a default seed during composition.
+        // SwiftUI scenes defer that seed until their saved preference is known.
         Task { [weak self] in
-            guard let self, preference != mcpServer.windowToolsAreRequested else { return }
+            guard let self, !isClosing, windowStatesManager?.isTerminating != true,
+                  preference != mcpServer.windowToolsAreRequested else { return }
             _ = await mcpServer.setWindowToolsEnabled(preference)
         }
     }

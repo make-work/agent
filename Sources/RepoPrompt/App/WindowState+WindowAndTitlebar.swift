@@ -12,6 +12,157 @@ import SwiftUI
 extension WindowState {
     // MARK: - Window Management
 
+    func observeSceneMove(_ window: NSWindow) {
+        guard let sample = sceneSample, !isClosing, !sceneReady else { return }
+        if !sample.moved {
+            sample.moved = true
+            sample.state = self
+            windowStatesManager?.restoreCoordinator.observeScene(sample, windowID: windowID) { [weak self] in
+                self?.reconcileScene()
+            }
+        }
+        // Install before the debounced attachment so a native decode can be witnessed.
+        ensureWindowDelegateProxy(for: window)
+    }
+
+    func receiveScene(_ binding: Binding<UUID?>, attached: Bool = false) {
+        guard let sample = sceneSample, !isClosing else { return }
+        let key = binding.wrappedValue
+        let previous = sample.observedKey
+        if attached, !sample.attached {
+            sample.attached = true
+            sample.attachment = key
+        }
+        if sceneReady {
+            if key != sceneID { sample.changed = true }
+            windowStatesManager?.restoreCoordinator.didSynchronize(windowID, matches: key == sceneID)
+            return
+        }
+        if let key {
+            if let previous, previous != key {
+                sample.changed = true
+            }
+            sample.external = key
+        }
+        sceneBinding = binding
+        reconcileScene()
+    }
+
+    func reconcileScene(adopt: Bool = false) {
+        guard let manager = windowStatesManager, !manager.isTerminating, !isClosing, !sceneReady,
+              let sample = sceneSample, sample.attached, let binding = sceneBinding, let window = nsWindow else { return }
+        let coordinator = manager.restoreCoordinator
+        let current = binding.wrappedValue
+        let key = current ?? sample.observedKey
+        let opener = AppWindowOpener.shared
+        let issued = key.flatMap { opener.pendingIntent(for: $0) }
+        sample.issued = issued
+        // An anonymous candidate needs a witnessed decode for this exact NSWindow.
+        let decision: WindowRestoreCoordinator.SceneDecision = if adopt {
+            .ordinary
+        } else if sample.conflicts(with: key) {
+            .blocked
+        } else {
+            coordinator.sceneDecision(windowID: windowID, key: key, decoded: decodedWindow === window, issued: issued)
+        }
+        if decision == .launch || decision == .retire,
+           sceneInteracted || !navigationWindowIsUnused || supersededStartupRestore
+        {
+            sceneBlocked = true
+            return
+        }
+        switch decision {
+        case .wait: return
+        case .blocked:
+            sceneBlocked = true
+            return
+        case .retire:
+            guard !sample.retirementRefused, retiringWindow == nil else { return }
+            retiringWindow = window
+            // The binding may still be nil when an earlier observation supplied the identity.
+            retirementKey = current
+            sample.retirementIdentity = key
+            unusedNavigationRequest = sceneID
+            guard takeNavigationCloseIfReady(attached: true) else {
+                refuseSceneRetirement()
+                return
+            }
+            coordinator.beginRetirement(windowID, lastPresenter: manager.allWindows.isEmpty)
+            requestClose()
+            if !isClosing, retiringWindow != nil { refuseSceneRetirement() }
+            return
+        case .exact, .ordinary, .launch: break
+        }
+
+        retiringWindow = nil
+        let intent: MainWindowOpenIntent? = if adopt {
+            .empty
+        } else if decision == .launch {
+            nil
+        } else {
+            opener.claimPendingIntent(for: key) ?? .empty
+        }
+        coordinator.willSynchronize(windowID)
+        coordinator.resolveScene(windowID, issued: issued)
+        finalizeScene(key: adopt ? nil : key, intent: intent)
+        sceneBinding = nil
+        manager.registerWindowState(self)
+        opener.mainWindowRegistered()
+        guard !isClosing else { return }
+        #if DEBUG
+            if AppLaunchConfiguration.current.forcesMCPAutoStart, restoreLifetime.protectedEntry?.mcpToolsEnabled != false {
+                setupMCPAutoStart()
+            }
+        #endif
+        if restoreLifetime.protectedEntry?.mcpToolsEnabled == nil, GlobalSettingsStore.shared.mcpAutoStart() {
+            Task { [weak self] in
+                guard let self, !isClosing, !manager.isTerminating else { return }
+                _ = await mcpServer.setWindowToolsEnabled(true, publishesRequestChange: false)
+            }
+        }
+        guard current != sceneID else {
+            coordinator.didSynchronize(windowID, matches: true)
+            return
+        }
+        Task { @MainActor [weak self, weak window] in
+            guard let self, !isClosing, !manager.isTerminating else { return }
+            guard let window, nsWindow === window, !coordinator.hasCompetingScene(for: sceneID, excluding: windowID) else {
+                coordinator.didSynchronize(windowID, matches: false)
+                return
+            }
+            if binding.wrappedValue == current {
+                binding.wrappedValue = sceneID
+                window.invalidateRestorableState()
+            }
+            coordinator.didSynchronize(windowID, matches: binding.wrappedValue == sceneID)
+        }
+    }
+
+    func refuseSceneRetirement() {
+        retiringWindow = nil
+        unusedNavigationRequest = nil
+        sceneBlocked = true
+        sceneSample?.retirementRefused = true
+        windowStatesManager?.restoreCoordinator.noteCloseRefusal(windowID)
+    }
+
+    var canRetireScene: Bool {
+        guard let window = retiringWindow, window === nsWindow, !sceneReady, !sceneInteracted,
+              let sceneBinding, let sceneSample, sceneBinding.wrappedValue == retirementKey,
+              !sceneSample.conflicts(with: sceneSample.retirementIdentity), !isClosing, !supersededStartupRestore,
+              windowStatesManager?.isTerminating == false, makeCloseImpactSnapshot().activeItems.isEmpty,
+              mcpServer.closeSafetyState.activeExecutionCount == 0
+        else { return false }
+        return navigationWindowIsUnused
+    }
+
+    private var navigationWindowIsUnused: Bool {
+        !isClosing && !restoreLifetime.hasAcceptedRestore && !workspaceManager.isSwitchingWorkspace &&
+            workspaceManager.activeWorkspaceSwitch == nil && workspaceManager.activeWorkspaceID == nil &&
+            commandQueue.isEmpty && !isProcessingCommandQueue && pendingRestorePlacement == nil &&
+            nsWindow?.attachedSheet == nil
+    }
+
     /// Attaches the NSWindow to this state and updates the title.
     /// Uses deferred title update to avoid triggering layout during window lifecycle events
     /// (REPOPROMPT-1K4 fix).
@@ -42,16 +193,12 @@ extension WindowState {
     func takeNavigationCloseIfReady(attached: Bool) -> Bool {
         guard let request = unusedNavigationRequest else { return false }
         let ownsRequest = switch openIntent {
-        case .restore, .empty: request == sceneID && !supersededStartupRestore
+        case .restore, .nativeRestored: request == sceneID && !supersededStartupRestore
+        case .empty, .expiredProgrammatic: false
         case let .mcp(id): request == id
-        case nil: false
+        case nil: canRetireScene
         }
-        guard ownsRequest, !isClosing,
-              !restoreLifetime.hasAcceptedRestore, !workspaceManager.isSwitchingWorkspace,
-              workspaceManager.activeWorkspaceSwitch == nil, workspaceManager.activeWorkspaceID == nil,
-              commandQueue.isEmpty, !isProcessingCommandQueue, pendingRestorePlacement == nil,
-              nsWindow?.attachedSheet == nil
-        else {
+        guard ownsRequest, navigationWindowIsUnused else {
             unusedNavigationRequest = nil
             return false
         }

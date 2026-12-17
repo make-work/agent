@@ -356,6 +356,27 @@ final class DockMenuTests: XCTestCase {
         XCTAssertEqual(opens, 1, "Re-enabling never replays a withdrawn window request")
     }
 
+    func testQueuedNewAndURLKeepTheirOwnKeysAcrossOutOfOrderReplay() throws {
+        let opener = AppWindowOpener.shared
+        opener.resetForTesting()
+        defer { opener.resetForTesting() }
+        var keys: [UUID] = []
+        opener.requestEmptyMainWindow()
+        opener.requestWindowForQueuedURLs(hasLiveWindows: false, hasPendingURLs: true)
+        opener.install { keys.append($0) }
+        let slot = UUID()
+        try opener.openMainWindow(intent: .restore(slotID: slot))
+        XCTAssertEqual(Set(keys).count, 3)
+        XCTAssertNil(opener.claimPendingIntent(for: nil))
+        XCTAssertEqual(opener.claimPendingIntent(for: slot), .nativeRestored)
+        XCTAssertEqual(opener.claimPendingIntent(for: keys.last), .restore(slotID: slot))
+        for key in keys.dropLast().reversed() {
+            XCTAssertEqual(opener.pendingIntent(for: key), .empty)
+            XCTAssertEqual(opener.claimPendingIntent(for: key), .empty)
+            XCTAssertNil(opener.pendingIntent(for: key))
+        }
+    }
+
     func testLateCancelledSceneDoesNotConsumeAnotherOpenIntent() throws {
         let opener = AppWindowOpener.shared
         var values: [UUID] = []
@@ -365,7 +386,7 @@ final class DockMenuTests: XCTestCase {
         let key = UUID()
         try opener.openMainWindow(intent: .restore(slotID: key))
         XCTAssertNotEqual(values.first, key)
-        XCTAssertEqual(opener.claimPendingIntent(for: key), .empty)
+        XCTAssertEqual(opener.claimPendingIntent(for: key), .nativeRestored)
         XCTAssertEqual(opener.claimPendingIntent(for: values.removeFirst()), .restore(slotID: key))
 
         let live = MainWindowOpenIntent.mcp(requestID: UUID())
@@ -377,9 +398,9 @@ final class DockMenuTests: XCTestCase {
         let liveValue = try XCTUnwrap(values.last)
         XCTAssertNotEqual(lateValue, liveValue)
         XCTAssertNil(opener.claimPendingIntent(for: nil))
-        XCTAssertEqual(opener.claimPendingIntent(for: lateValue), .empty)
+        XCTAssertEqual(opener.claimPendingIntent(for: lateValue), .expiredProgrammatic)
         XCTAssertEqual(opener.claimPendingIntent(for: liveValue), live)
-        XCTAssertEqual(opener.claimPendingIntent(for: liveValue), .empty)
+        XCTAssertEqual(opener.claimPendingIntent(for: liveValue), .nativeRestored)
     }
 
     func testOutOfOrderScenesClaimOnlyTheirOwnOpenIntent() async throws {
