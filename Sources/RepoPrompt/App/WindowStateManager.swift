@@ -1419,7 +1419,10 @@ class WindowStatesManager: ObservableObject {
     /// A pending claim can duplicate a workspace even when several windows are already live.
     var routingInventoryComplete: Bool {
         !restoreCoordinator.persistenceGate.isRestoreInProgress
-            && !materializedWindows.contains { !$0.isClosing && $0.hasUnfinishedRestoreExecution }
+            && !restoreCoordinator.hasEagerDispatch
+            && !materializedWindows.contains {
+                !$0.isClosing && ($0.hasUnfinishedRestoreExecution || $0.restoreLifetime.hasPendingEntry)
+            }
     }
 
     var hasSoleRoutingScene: Bool {

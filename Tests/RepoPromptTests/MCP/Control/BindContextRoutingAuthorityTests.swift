@@ -597,8 +597,12 @@ final class BindContextRoutingAuthorityTests: XCTestCase {
 
     @MainActor
     func testPendingThirdClaimBlocksInferenceAcrossTwoLiveWindows() async throws {
+        let deadline = AsyncStream<Void>.makeStream()
         let owner = WindowStatesManager.makeForTesting(
-            windowSessionFileURL: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            windowSessionFileURL: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString),
+            restoreConfiguration: .init(sleepForDeadline: { _ in
+                for await _ in deadline.stream {}
+            })
         )
         let contextID = UUID()
         let target = workspace(name: "Target", root: "/fixture/target", contextID: contextID)
@@ -613,6 +617,11 @@ final class BindContextRoutingAuthorityTests: XCTestCase {
         owner.allWindows = [first, second]
         let routing = WindowRoutingService(windowStates: owner, networkMgr: ServerNetworkManager.shared)
         XCTAssertEqual(try routing.test_resolveContextIDBindTarget(contextID: contextID, connectionPreferredWindowID: nil).windowID, first.windowID)
+        func assertExplicitOnly() {
+            XCTAssertThrowsError(try routing.test_resolveContextIDBindTarget(contextID: contextID, connectionPreferredWindowID: nil))
+            XCTAssertEqual(try routing.resolveContextIDBindTarget(contextID: contextID, windowID: first.windowID, connectionPreferredWindowID: nil).windowID, first.windowID)
+        }
+
         owner.restoreCoordinator.beginLoading(awaitNativeRestoration: true)
         defer { owner.restoreCoordinator.cancelForTermination() }
         var entry = WindowSessionEntry(
@@ -624,8 +633,7 @@ final class BindContextRoutingAuthorityTests: XCTestCase {
         owner.restoreCoordinator.finishLoading(entries: [entry])
         XCTAssertEqual(owner.routingSceneCount, 2)
         XCTAssertEqual(owner.restoreCoordinator.persistenceGate.pendingRestoreEntryCount, 1)
-        XCTAssertThrowsError(try routing.test_resolveContextIDBindTarget(contextID: contextID, connectionPreferredWindowID: nil))
-        XCTAssertEqual(try routing.resolveContextIDBindTarget(contextID: contextID, windowID: first.windowID, connectionPreferredWindowID: nil).windowID, first.windowID)
+        assertExplicitOnly()
 
         // Hold the eager switch after assignment, when the last unclaimed row has gone.
         owner.allWindows = [first, second, third]
@@ -634,10 +642,31 @@ final class BindContextRoutingAuthorityTests: XCTestCase {
         XCTAssertTrue(owner.restoreCoordinator.windowRegistered(windowID: third.windowID, intent: .nativeRestored, sceneID: entry.sceneID))
         XCTAssertEqual(owner.restoreCoordinator.persistenceGate.pendingRestoreEntryCount, 0)
         XCTAssertEqual(owner.restoreCoordinator.persistenceGate.restoringWindowIDs, [third.windowID])
-        XCTAssertThrowsError(try routing.test_resolveContextIDBindTarget(contextID: contextID, connectionPreferredWindowID: nil))
-        XCTAssertEqual(try routing.resolveContextIDBindTarget(contextID: contextID, windowID: first.windowID, connectionPreferredWindowID: nil).windowID, first.windowID)
+        assertExplicitOnly()
+
+        let admitted = await owner.restoreCoordinator.acquireDispatch(windowID: third.windowID)
+        XCTAssertTrue(admitted)
         let complete = try XCTUnwrap(finish)
-        complete()
+        _ = third.restoreLifetime.accept(entry, completion: complete)
+        let dispatch = try XCTUnwrap(third.restoreLifetime.takePendingForDispatch())
+        deadline.continuation.finish()
+        try await AsyncTestWait.waitUntil("restore deadline fired") { owner.restoreCoordinator.deadlineExpired }
+        XCTAssertFalse(owner.restoreCoordinator.persistenceGate.isRestoreInProgress)
+        XCTAssertFalse(third.hasUnfinishedRestoreExecution)
+        assertExplicitOnly()
+
+        third.restoreLifetime.finishDispatch(acceptanceSequence: dispatch.acceptanceSequence)
+        dispatch.completion?()
+        owner.restoreCoordinator.releaseDispatch(windowID: third.windowID)
+        XCTAssertEqual(try routing.test_resolveContextIDBindTarget(contextID: contextID, connectionPreferredWindowID: nil).windowID, first.windowID)
+
+        // A failed catalog releases its completion but can still retry this entry.
+        _ = third.restoreLifetime.accept(entry, completion: nil)
+        _ = third.restoreLifetime.releasePendingCompletion()
+        XCTAssertFalse(third.hasUnfinishedRestoreExecution)
+        XCTAssertTrue(third.restoreLifetime.hasPendingEntry)
+        assertExplicitOnly()
+        _ = third.restoreLifetime.retirePending()
         XCTAssertEqual(try routing.test_resolveContextIDBindTarget(contextID: contextID, connectionPreferredWindowID: nil).windowID, first.windowID)
     }
 

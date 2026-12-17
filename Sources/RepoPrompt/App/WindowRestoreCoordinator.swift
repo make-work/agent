@@ -181,6 +181,12 @@ final class WindowRestoreCoordinator {
     private var dispatches: [(windowID: Int, background: Bool)] = []
     private(set) var deadlineExpired = false
     private var dispatchWaiters: [DispatchWaiter] = []
+
+    /// A deadline releases persistence while the switch can still publish a workspace.
+    var hasEagerDispatch: Bool {
+        dispatches.contains { !isWaking(windowID: $0.windowID) }
+    }
+
     #if DEBUG
         var queuedDispatchCount: Int {
             dispatchWaiters.count
