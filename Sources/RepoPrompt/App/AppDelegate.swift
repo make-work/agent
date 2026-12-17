@@ -267,11 +267,14 @@ class AppDelegate: NSObject, ObservableObject, NSApplicationDelegate {
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
-        Self.shouldTerminateAfterLastWindowClosed(isBackgrounded: MCPBackgroundModeCoordinator.shared.isBackgrounded)
+        Self.shouldTerminateAfterLastWindowClosed(
+            isBackgrounded: MCPBackgroundModeCoordinator.shared.isBackgrounded,
+            internalHandoff: WindowStatesManager.shared.restoreCoordinator.internalHandoff
+        )
     }
 
-    static func shouldTerminateAfterLastWindowClosed(isBackgrounded: Bool) -> Bool {
-        !isBackgrounded && !hasUnsettledAgentExecution()
+    static func shouldTerminateAfterLastWindowClosed(isBackgrounded: Bool, internalHandoff: Bool = false) -> Bool {
+        !internalHandoff && !isBackgrounded && !hasUnsettledAgentExecution()
     }
 
     /// Closing the last presenter is not Quit. A terminal run state does not acknowledge

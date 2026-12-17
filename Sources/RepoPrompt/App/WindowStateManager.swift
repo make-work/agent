@@ -747,6 +747,16 @@ class WindowStatesManager: ObservableObject {
         )
     }
 
+    private var restoreInteractionMonitor: Any?
+
+    private func stopRestoreInteractionMonitoring() {
+        if touchesProcessWideState { AppWindowOpener.shared.retainingLaunchIntents = false }
+        if let restoreInteractionMonitor {
+            NSEvent.removeMonitor(restoreInteractionMonitor)
+            self.restoreInteractionMonitor = nil
+        }
+    }
+
     private func configureRestoreCoordinator() {
         restoreCoordinator.canUseLaunchWindow = { [weak self] id in
             guard let state = self?.window(withID: id), !state.isClosing, !state.supersededStartupRestore else { return false }
@@ -794,12 +804,15 @@ class WindowStatesManager: ObservableObject {
             }
             reserveRestoredInstanceNumber(for: state, entry: entry)
             // A returning scene already owns its frame, tab selection and Dock state.
-            if state.openIntent == .empty {
+            if state.openIntent == .nativeRestored {
                 state.restoredTabOrderIndex = placement.tabOrderIndex
             } else {
                 state.applyRestorePlacement(placement)
             }
             var accepted = entry
+            if let key = entry.sceneID, restoreCoordinator.isOriginalKey(key) {
+                state.commitRestoredKey(key)
+            }
             accepted.sceneID = state.sceneID
             state.applyWindowRestoreEntry(accepted, completion: completion)
         }
@@ -821,6 +834,7 @@ class WindowStatesManager: ObservableObject {
         restoreCoordinator.onPhaseChange = { [weak self] newPhase in
             guard let self else { return }
             if case let .settled(outcome) = newPhase {
+                stopRestoreInteractionMonitoring()
                 let outcomeCode = switch outcome {
                 case .disabled: 0
                 case .nothingToRestore: 1
@@ -832,7 +846,8 @@ class WindowStatesManager: ObservableObject {
                     fields: [
                         "outcome": outcomeCode,
                         "slots": restoreCoordinator.slots.count,
-                        "failed": restoreCoordinator.failedSlotCount
+                        "failed": restoreCoordinator.failedSlotCount - restoreCoordinator.blockedSlotCount,
+                        "blocked": restoreCoordinator.blockedSlotCount
                     ]
                 )
                 flushDeferredWindowSessionPersistIfRestoreIdle()
@@ -902,7 +917,19 @@ class WindowStatesManager: ObservableObject {
             let loadStartMS = WorkspaceRestorePerfLog.timestampMSIfEnabled()
         #endif
         let loadSpan = StartupPhaseLog.begin(.restoreSessionLoad)
-        restoreCoordinator.beginLoading(awaitNativeRestoration: touchesProcessWideState && usesNativeWindowRestoration)
+        let native = touchesProcessWideState && usesNativeWindowRestoration
+        restoreCoordinator.beginLoading(awaitNativeRestoration: native)
+        if native {
+            AppWindowOpener.shared.retainingLaunchIntents = true
+            restoreInteractionMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown, .keyDown]) { event in
+                MainActor.assumeIsolated {
+                    if let proxy = event.window?.delegate as? InterceptingWindowDelegateProxy {
+                        proxy.windowState?.sceneInteracted = true
+                    }
+                }
+                return event
+            }
+        }
         Task { [weak self] in
             guard let self else { return }
             let loadResult = await windowSessionWriter.loadResult()
@@ -1100,7 +1127,7 @@ class WindowStatesManager: ObservableObject {
         allWindows.append(state)
         #if DEBUG
             WorkspaceRestorePerfLog.log(
-                "restore.window registered windowID=\(state.windowID) intent=\(String(describing: state.openIntent)) registeredWindows=\(allWindows.count) unclaimedRestoreEntries=\(effectiveUnclaimedRestoreEntries.count)"
+                "restore.window registered windowID=\(state.windowID) registeredWindows=\(allWindows.count) unclaimedRestoreEntries=\(effectiveUnclaimedRestoreEntries.count)"
             )
         #endif
 
@@ -1169,14 +1196,15 @@ class WindowStatesManager: ObservableObject {
             windowID: state.windowID,
             intent: state.openIntent,
             matchingRestoreWorkspaceID: restoreWorkspaceID,
-            sceneID: state.sceneID
+            sceneID: state.sceneID,
+            verifiedLaunch: state.sceneSample?.decoded == true
         )
 
         if !claimed {
             switch state.openIntent {
             case .restore:
                 state.unusedNavigationRequest = state.sceneID
-            case .empty:
+            case .nativeRestored:
                 // A delayed native scene is redundant only if its exact cold replacement won.
                 if let ownerID = restoreCoordinator.ownerWindowID(for: state.sceneID),
                    let owner = window(withID: ownerID), !owner.isClosing,
@@ -1256,7 +1284,7 @@ class WindowStatesManager: ObservableObject {
         }
         explicitlyClosingWindowIDs.remove(state.windowID)
         // A window that closes mid-restore must not leave the coordinator or persistence gate held.
-        restoreCoordinator.windowUnregistered(windowID: state.windowID)
+        restoreCoordinator.windowUnregistered(windowID: state.windowID, retired: state.retirementCommitted)
 
         // Skip notifications and updates during termination to prevent observation crashes
         guard !isTerminating else { return }
@@ -1462,10 +1490,11 @@ class WindowStatesManager: ObservableObject {
             self.closingWindowReferences.removeAll { $0.value == nil }
             self.terminationWindowSnapshot = self.deduplicatedWindows(
                 self.terminationWindowSnapshot +
-                    self.allWindows +
+                    self.allWindows + self.restoreCoordinator.provisionalStates +
                     self.closingWindowReferences.compactMap(\.value)
             )
             self.isTerminating = true
+            self.stopRestoreInteractionMonitoring()
             self.restoreCoordinator.cancelForTermination()
             self.resumeWorkspaceLinkRestoreWaitersIfReady()
             // Before any async teardown: `stopAllServers()` clears each window's MCP tools request,

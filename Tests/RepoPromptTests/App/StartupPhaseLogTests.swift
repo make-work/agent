@@ -33,6 +33,34 @@ final class StartupPhaseLogTests: XCTestCase {
     }
 
     @MainActor
+    func testSceneIdentityUsesPairedIntegerSamplesWithoutWindowOrKey() throws {
+        let log = Recorder(ticks: [10])
+        StartupPhaseLog.installForTesting(.init(uptime: { 10 }, processStartUptime: 10, emit: { log.emit($0) }))
+        let coordinator = WindowRestoreCoordinator()
+        defer { coordinator.cancelForTermination() }
+        let key = UUID()
+        coordinator.beginLoading(awaitNativeRestoration: true)
+        let sample = WindowRestoreCoordinator.SceneSample(initial: nil, stateInitial: nil)
+        sample.attached = true
+        sample.attachment = key
+        coordinator.observeScene(sample, windowID: 7423) {}
+        coordinator.windowUnregistered(windowID: 7423)
+        var entry = WindowSessionEntry(
+            windowKind: .standard, workspaceID: UUID(), workspaceName: "Private",
+            isEphemeral: false, primaryRepoPath: "/private", lastFocused: false
+        )
+        entry.sceneID = key
+        coordinator.finishLoading(entries: [entry])
+        let line = try XCTUnwrap(log.emissions.first { $0.hasPrefix("phase=sceneIdentity ") })
+        XCTAssertNotNil(line.wholeMatch(of: #/^phase=sceneIdentity boundary=event( [A-Za-z0-9_]+=[0-9]+)+$/#))
+        XCTAssertFalse(line.contains("window="))
+        XCTAssertFalse(line.contains("7423"))
+        for field in ["savedUnique=1", "stateInitNonNil=0", "attachNonNil=1", "nilToExactAtAttach=1", "live=0"] {
+            XCTAssertTrue(line.contains(field), field)
+        }
+    }
+
+    @MainActor
     func testRevealMarkersSeparateInterleavedBatchesAndKeepOffsetsLocal() throws {
         let recorder = Recorder(ticks: [1])
         StartupPhaseLog.installForTesting(.init(uptime: { recorder.uptime() }, processStartUptime: 0, emit: { recorder.emit($0) }))

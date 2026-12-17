@@ -49,6 +49,7 @@ final class AppWindowOpener: ObservableObject {
     private var queuedURLWindowInFlight = false
     @Published private(set) var pendingURLWindowRequest = false
     private var pendingIntents: [UUID: PendingIntent] = [:]
+    var retainingLaunchIntents = false
     private let clock = ContinuousClock()
 
     private init() {
@@ -109,28 +110,41 @@ final class AppWindowOpener: ObservableObject {
         // A returning native scene can still arrive while its replacement is opening.
         // Only the fresh request key proves cold origin, even after the slot times out.
         let requestID = UUID()
-        if intent != .empty {
-            let now = clock.now
+        let now = clock.now
+        // During restore an expired token is still evidence that the scene was issued here.
+        if !retainingLaunchIntents {
             pendingIntents = pendingIntents.filter { $0.value.expiresAt.map { $0 > now } ?? true }
-            let expiration: ContinuousClock.Instant? = if case .restore = intent { nil } else { now.advanced(by: Self.pendingIntentLifetime) }
-            pendingIntents[requestID] = PendingIntent(intent: intent, expiresAt: expiration)
         }
+        let expiration: ContinuousClock.Instant?
+        switch intent {
+        case .restore: expiration = nil
+        case .empty, .mcp: expiration = now.advanced(by: Self.pendingIntentLifetime)
+        case .nativeRestored, .expiredProgrammatic: preconditionFailure("Only issued intents can open windows")
+        }
+        pendingIntents[requestID] = PendingIntent(intent: intent, expiresAt: expiration)
         open(requestID)
     }
 
-    /// Nil is SwiftUI's own launch/reopen window. A stale or cancelled scene value still
-    /// represents a programmatic window and opens empty without consuming another request.
+    /// An unknown value is only a candidate. The saved key index decides whether it matches.
+    func pendingIntent(for key: UUID) -> MainWindowOpenIntent? {
+        guard let pending = pendingIntents[key] else { return nil }
+        if pending.intent == .empty { return .empty }
+        if let expiry = pending.expiresAt, clock.now >= expiry { return .expiredProgrammatic }
+        return pending.intent
+    }
+
     func claimPendingIntent(for requestID: UUID?) -> MainWindowOpenIntent? {
         guard let requestID else { return nil }
-        guard let pending = pendingIntents.removeValue(forKey: requestID),
-              pending.expiresAt.map({ clock.now < $0 }) ?? true
-        else { return .empty }
-        return pending.intent
+        guard let intent = pendingIntent(for: requestID) else { return .nativeRestored }
+        pendingIntents.removeValue(forKey: requestID)
+        return intent
     }
 
     /// Abandons this open without changing the meaning of any other scene value.
     func discardPendingIntent(_ intent: MainWindowOpenIntent) {
-        pendingIntents = pendingIntents.filter { $0.value.intent != intent }
+        for (id, pending) in pendingIntents where pending.intent == intent {
+            pendingIntents[id] = PendingIntent(intent: .expiredProgrammatic, expiresAt: pending.expiresAt)
+        }
     }
 
     /// Checks if the opener is ready to create windows.
@@ -148,6 +162,7 @@ final class AppWindowOpener: ObservableObject {
             pendingDockWindowRequestCount = 0
             queuedURLWindowInFlight = false
             pendingURLWindowRequest = false
+            retainingLaunchIntents = false
             pendingIntents.removeAll()
         }
     #endif

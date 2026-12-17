@@ -2432,7 +2432,7 @@ import XCTest
         private func assertEarlySwitch(rejected: Bool) async throws {
             try await Fixture.run { f in
                 let registry = WindowStatesManager.makeForTesting(windowSessionFileURL: f.base.appendingPathComponent("windows.json"))
-                let window = f.makeWindow(intent: .empty, registry: registry)
+                let window = f.makeWindow(intent: .nativeRestored, registry: registry)
                 let coordinator = registry.restoreCoordinator
                 coordinator.beginLoading(awaitNativeRestoration: true)
                 registry.registerWindowState(window)

@@ -11,17 +11,36 @@ final class InterceptingWindowDelegateProxy: NSObject, NSWindowDelegate {
         super.init()
     }
 
+    func window(_ window: NSWindow, didDecodeRestorableState state: NSCoder) {
+        if windowState?.windowDelegateProxy === self, window.delegate === self {
+            windowState?.decodedWindow = window
+            windowState?.sceneSample?.decoded = true
+        }
+        forwardedDelegate?.window?(window, didDecodeRestorableState: state)
+    }
+
+    func window(_ window: NSWindow, willEncodeRestorableState state: NSCoder) {
+        windowState?.sceneSample?.encoded = true
+        forwardedDelegate?.window?(window, willEncodeRestorableState: state)
+    }
+
     func windowShouldClose(_ sender: NSWindow) -> Bool {
         guard let windowState else {
             return forwardedDelegate?.windowShouldClose?(sender) ?? true
         }
 
+        let retiring = windowState.retiringWindow === sender
+        if retiring, !windowState.canRetireScene { return false }
         switch windowState.closeCoordinator.handleCloseAttempt(for: sender) {
         case .allow:
             // Set isClosing early to suppress @Published mutations before AppKit
             // sends focus/key events during close (fixes EXC_BAD_ACCESS in ObservationTracking).
             let shouldClose = forwardedDelegate?.windowShouldClose?(sender) ?? true
             if shouldClose {
+                if retiring {
+                    guard windowState.canRetireScene else { return false }
+                    windowState.retirementCommitted = true
+                }
                 windowState.beginClose()
             }
             return shouldClose

@@ -31,6 +31,7 @@ enum StartupPhaseLog {
         case oversightDiscoveryAdoption
         case oversightDiscoveryCompletion
         case oversightDiscoveryBarrier
+        case sceneIdentity
         case windowAttached
         case windowAppeared
         case restoreSessionLoad

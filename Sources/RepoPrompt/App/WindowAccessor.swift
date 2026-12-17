@@ -10,10 +10,11 @@ import RepoPromptDesignSystem
 import SwiftUI
 
 struct WindowAccessor: NSViewRepresentable {
+    var onMove: ((NSWindow?) -> Void)?
     let callback: (NSWindow?) -> Void
 
     func makeCoordinator() -> Coordinator {
-        Coordinator(callback: callback)
+        Coordinator(onMove: onMove, callback: callback)
     }
 
     private final class AttachmentView: NSView {
@@ -33,23 +34,28 @@ struct WindowAccessor: NSViewRepresentable {
     }
 
     func updateNSView(_ nsView: NSView, context: Context) {
+        context.coordinator.callback = callback
+        context.coordinator.onMove = onMove
         context.coordinator.schedule(window: nsView.window)
     }
 
     final class Coordinator {
-        private let callback: (NSWindow?) -> Void
+        var onMove: ((NSWindow?) -> Void)?
+        var callback: (NSWindow?) -> Void
         private weak var lastWindow: NSWindow?
         private var tokens: [NSObjectProtocol] = []
         private var pendingCallback: DispatchWorkItem?
         private let callbackWorkGate = WorkItemGate()
 
-        init(callback: @escaping (NSWindow?) -> Void) {
+        init(onMove: ((NSWindow?) -> Void)? = nil, callback: @escaping (NSWindow?) -> Void) {
+            self.onMove = onMove
             self.callback = callback
         }
 
         func schedule(window: NSWindow?) {
             guard lastWindow !== window else { return }
             lastWindow = window
+            onMove?(window)
             installObservers(for: window)
             fireCallbackDebounced(for: window)
         }

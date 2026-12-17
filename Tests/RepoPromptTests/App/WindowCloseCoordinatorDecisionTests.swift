@@ -1,9 +1,34 @@
+import AppKit
 @testable import RepoPromptApp
 import RepoPromptSettingsCore
+import SwiftUI
 import XCTest
 
 @MainActor
 final class WindowCloseCoordinatorPolicyTests: XCTestCase {
+    func testLastPresenterHandoffEndsOnRefusalOrTermination() {
+        let coordinator = WindowRestoreCoordinator()
+        coordinator.beginLoading(awaitNativeRestoration: true)
+        coordinator.finishLoading(entries: [
+            WindowSessionEntry(
+                windowKind: .standard, workspaceID: UUID(), workspaceName: nil,
+                isEphemeral: false, primaryRepoPath: nil, lastFocused: false
+            )
+        ])
+        coordinator.beginRetirement(2)
+        XCTAssertFalse(coordinator.internalHandoff)
+        coordinator.beginRetirement(3, lastPresenter: true)
+        XCTAssertTrue(coordinator.internalHandoff)
+        XCTAssertFalse(AppDelegate.shouldTerminateAfterLastWindowClosed(
+            isBackgrounded: false, internalHandoff: coordinator.internalHandoff
+        ))
+        coordinator.noteCloseRefusal(3)
+        XCTAssertFalse(coordinator.internalHandoff)
+        coordinator.beginRetirement(4, lastPresenter: true)
+        coordinator.cancelForTermination()
+        XCTAssertFalse(coordinator.internalHandoff)
+    }
+
     func testTerminationAndAuthorizationAllowDespiteOtherwiseBlockingImpact() {
         let otherwiseBlockingSnapshot = makeSnapshot(
             isLastAppWindow: true,
@@ -225,6 +250,141 @@ final class WindowCloseCoordinatorPolicyTests: XCTestCase {
 
 @MainActor
 final class WindowStateAttachmentAdmissionTests: XCTestCase {
+    private final class Forwarder: NSObject, NSWindowDelegate {
+        var onClose: () -> Bool = { true }
+        func windowShouldClose(_ sender: NSWindow) -> Bool {
+            onClose()
+        }
+    }
+
+    func testRetirementRevalidatesAfterForwardingAndRejectsAChangedAttachment() async {
+        let owner = WindowStatesManager.makeForTesting(
+            windowSessionFileURL: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        )
+        let state = WindowState(sceneSample: .init(initial: nil, stateInitial: nil), windowStatesManager: owner)
+        _ = NSApplication.shared
+        let window = NSWindow(contentRect: .zero, styleMask: [.titled, .closable], backing: .buffered, defer: true)
+        let forwarder = Forwarder()
+        let proxy = InterceptingWindowDelegateProxy(windowState: state, forwardedDelegate: forwarder)
+        state.nsWindow = window
+        state.sceneBinding = .constant(nil)
+        state.retiringWindow = window
+        XCTAssertTrue(state.canRetireScene)
+        forwarder.onClose = { false }
+        XCTAssertFalse(proxy.windowShouldClose(window))
+        XCTAssertFalse(state.isClosing)
+        forwarder.onClose = {
+            state.sceneBinding = .constant(UUID())
+            return true
+        }
+        XCTAssertFalse(proxy.windowShouldClose(window))
+        XCTAssertFalse(state.retirementCommitted)
+        state.sceneBinding = .constant(nil)
+        state.sceneInteracted = true
+        XCTAssertFalse(state.canRetireScene)
+        state.sceneInteracted = false
+        state.nsWindow = nil
+        XCTAssertFalse(state.canRetireScene)
+        state.nsWindow = window
+        forwarder.onClose = { true }
+        XCTAssertTrue(proxy.windowShouldClose(window))
+        XCTAssertTrue(state.retirementCommitted)
+        state.receiveScene(.constant(UUID()), attached: true)
+        XCTAssertFalse(state.sceneReady)
+        state.nsWindow = nil
+        await state.tearDown()
+    }
+
+    func testLateExplicitNewAfterGraceCannotBeConsumedAsNative() async {
+        _ = NSApplication.shared
+        let opener = AppWindowOpener.shared
+        opener.resetForTesting()
+        defer { opener.resetForTesting() }
+        var key: UUID?
+        opener.install { key = $0 }
+        opener.requestEmptyMainWindow()
+        let owner = WindowStatesManager.makeForTesting(
+            windowSessionFileURL: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString),
+            restoreConfiguration: .init(launchWindowGrace: .zero)
+        )
+        let coordinator = owner.restoreCoordinator
+        let blocked = expectation(description: "unidentified binding protected")
+        coordinator.onPhaseChange = { if case .settled = $0 { blocked.fulfill() } }
+        coordinator.beginLoading(awaitNativeRestoration: true)
+        let state = WindowState(sceneSample: .init(initial: nil, stateInitial: nil), windowStatesManager: owner)
+        let window = NSWindow(contentRect: .zero, styleMask: [.titled], backing: .buffered, defer: true)
+        state.observeSceneMove(window)
+        state.nsWindow = window
+        state.receiveScene(.constant(nil), attached: true)
+        coordinator.finishLoading(entries: [
+            WindowSessionEntry(
+                windowKind: .standard, workspaceID: UUID(), workspaceName: nil,
+                isEphemeral: false, primaryRepoPath: nil, lastFocused: true
+            )
+        ])
+        coordinator.nativeRestorationFinished()
+        await fulfillment(of: [blocked], timeout: 3)
+        XCTAssertTrue(state.sceneBlocked)
+        XCTAssertFalse(state.isClosing)
+        XCTAssertTrue(owner.allWindows.isEmpty)
+        state.receiveScene(.constant(key))
+        XCTAssertEqual(state.openIntent, .empty)
+        XCTAssertTrue(state.sceneReady)
+        XCTAssertEqual(owner.allWindows.map(\.windowID), [state.windowID])
+        XCTAssertEqual(coordinator.identityFields(checkpoint: 3)["nativeAttached"], 0)
+        XCTAssertEqual(coordinator.preservedEntries.count, 1)
+        XCTAssertFalse(state.restoreLifetime.hasAcceptedRestore)
+        coordinator.cancelForTermination()
+        owner.setTerminatingForTesting(true)
+        window.delegate = nil
+        state.nsWindow = nil
+        owner.unregisterWindowState(state)
+        await state.tearDown()
+    }
+
+    func testBindingReplayAtOrAfterAttachRegistersExactlyOnce() async {
+        _ = NSApplication.shared
+        for atAttach in [true, false] {
+            let owner = WindowStatesManager.makeForTesting(
+                windowSessionFileURL: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            )
+            let coordinator = owner.restoreCoordinator
+            coordinator.beginLoading(awaitNativeRestoration: true)
+            var row = WindowSessionEntry(
+                windowKind: .standard, workspaceID: UUID(), workspaceName: nil,
+                isEphemeral: false, primaryRepoPath: nil, lastFocused: false, mcpToolsEnabled: false
+            )
+            let key = UUID()
+            row.sceneID = key
+            let sample = WindowRestoreCoordinator.SceneSample(initial: nil, stateInitial: nil)
+            let state = WindowState(sceneSample: sample, windowStatesManager: owner)
+            let window = NSWindow(contentRect: .zero, styleMask: [.titled], backing: .buffered, defer: true)
+            state.observeSceneMove(window)
+            state.nsWindow = window
+            state.receiveScene(.constant(atAttach ? key : nil), attached: true)
+            XCTAssertTrue(owner.allWindows.isEmpty)
+            coordinator.finishLoading(entries: [row])
+            coordinator.nativeRestorationFinished()
+            if !atAttach { XCTAssertTrue(owner.allWindows.isEmpty) }
+            state.receiveScene(.constant(key))
+            state.receiveScene(.constant(key), attached: true)
+            XCTAssertEqual(owner.allWindows.map(\.windowID), [state.windowID])
+            XCTAssertEqual(coordinator.ownerWindowID(for: key), state.windowID)
+            XCTAssertEqual(coordinator.identityFields(checkpoint: 2)["exactMatches"], 1)
+            XCTAssertEqual(coordinator.identityFields(checkpoint: 2)["lateExact"], atAttach ? 0 : 1)
+            XCTAssertFalse(state.mcpServer.windowToolsAreRequested)
+            state.receiveScene(.constant(UUID()))
+            XCTAssertEqual(state.sceneID, key)
+            XCTAssertEqual(state.protectedRestoreEntryForTesting?.workspaceID, row.workspaceID)
+            coordinator.cancelForTermination()
+            owner.setTerminatingForTesting(true)
+            window.delegate = nil
+            state.nsWindow = nil
+            owner.unregisterWindowState(state)
+            await state.tearDown()
+        }
+    }
+
     func testClosingRefusesLateAttachmentButStillAllowsDetachCleanup() async {
         let previousAutoStart = GlobalSettingsStore.shared.mcpAutoStart()
         GlobalSettingsStore.shared.setMCPAutoStart(false, commit: false)
