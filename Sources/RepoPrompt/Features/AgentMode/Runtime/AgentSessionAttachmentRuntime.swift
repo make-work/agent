@@ -68,7 +68,6 @@ final class AgentSessionAttachmentRuntime {
     /// and placement until the producer can classify the write.
     func protectQueuedFiles(_ session: AgentTabSession, reservationID id: UUID) -> ((Bool) -> Void)? {
         guard case let .reserved(current, files) = session.attachmentTurnState, current == id else { return nil }
-        let waitsForWrite = session.selectedAgent.acpProviderID != nil
         unsettled[id] = UnsettledFiles(owner: ObjectIdentifier(session), files: files, placement: session.attachmentRetentionPlacement)
         return { [self] sent in
             guard let held = unsettled.removeValue(forKey: id) else { return }
@@ -89,7 +88,7 @@ final class AgentSessionAttachmentRuntime {
                  let .consumed(current, _) where current == id:
                 if !sent {
                     detach(files, from: session)
-                } else if waitsForWrite {
+                } else {
                     stageConsumedAttachmentFilesForDeferredCleanup(files, session: session)
                     markAttachmentsConsumed(for: session, reservationID: id)
                 }

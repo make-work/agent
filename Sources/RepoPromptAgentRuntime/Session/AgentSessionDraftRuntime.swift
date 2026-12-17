@@ -45,10 +45,10 @@ package final class AgentSessionDraftRuntime {
         let binding = session.persistentSessionBindingIdentity
         let pending = session.pendingInstructions.filter { $0.queuedTurn != nil && $0.stopFence?.binding == binding }
         let entries = (head.map { [$0] } ?? []) + pending
-        guard entries.contains(where: { $0.queuedTurn?.attachments.isEmpty == false }) else { return false }
+        let turns = entries.compactMap(\.queuedTurn)
+        guard turns.contains(where: { !$0.attachments.isEmpty || !$0.tags.isEmpty }) else { return false }
         let ids = Set(pending.compactMap { $0.queuedTurn?.id })
         session.pendingInstructions.removeAll { $0.queuedTurn.map { ids.contains($0.id) } == true }
-        let turns = entries.compactMap(\.queuedTurn)
         let single = turns.count == 1 ? turns.first : nil
         let text = entries.compactMap { instruction -> String? in
             guard let draft = AgentQueuedDraft(instruction) else { return nil }

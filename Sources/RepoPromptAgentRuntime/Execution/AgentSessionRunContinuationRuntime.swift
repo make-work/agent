@@ -504,9 +504,13 @@ package final class AgentSessionRunContinuationRuntime {
             outcome.acpInitialDelivery = .init { sent in
                 settleRow(sent: sent, producerInstalled: true)
             }
+        } else if session.selectedAgent.usesClaudeNativeRuntime {
+            outcome.queuedClaudeDelivery = { sent in
+                settleRow(sent: sent, producerInstalled: true)
+            }
         }
         if outcome.allowsStartup() { await launch.start(session, instruction, outcome) }
-        if outcome.acpInitialDelivery?.installed != true {
+        if outcome.acpInitialDelivery?.installed != true, !outcome.queuedClaudeDeliveryInstalled {
             if case let .startFailed(reason) = outcome.outcome {
                 settleRow(sent: false, reason: reason, producerInstalled: false)
                 return
