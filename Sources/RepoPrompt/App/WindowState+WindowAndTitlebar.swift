@@ -28,6 +28,7 @@ extension WindowState {
     func receiveScene(_ binding: Binding<UUID?>, attached: Bool = false) {
         guard let sample = sceneSample, !isClosing else { return }
         let key = binding.wrappedValue
+        let previous = sample.observedKey
         if attached, !sample.attached {
             sample.attached = true
             sample.attachment = key
@@ -38,7 +39,7 @@ extension WindowState {
             return
         }
         if let key {
-            if let previous = sample.external ?? sample.attachment ?? sample.stateInitial ?? sample.initial, previous != key {
+            if let previous, previous != key {
                 sample.changed = true
             }
             sample.external = key
@@ -61,12 +62,8 @@ extension WindowState {
             .ordinary
         } else if sample.conflicts(with: key) {
             .blocked
-        } else if case let .restore(slot) = issued, coordinator.ownerWindowID(for: slot) != nil {
-            .retire
-        } else if issued != nil {
-            .ordinary
         } else {
-            coordinator.sceneDecision(windowID: windowID, key: key, decoded: decodedWindow === window)
+            coordinator.sceneDecision(windowID: windowID, key: key, decoded: decodedWindow === window, issued: issued)
         }
         if decision == .launch || decision == .retire,
            sceneInteracted || !navigationWindowIsUnused || supersededStartupRestore
@@ -82,7 +79,9 @@ extension WindowState {
         case .retire:
             guard !sample.retirementRefused, retiringWindow == nil else { return }
             retiringWindow = window
+            // The binding may still be nil when an earlier observation supplied the identity.
             retirementKey = current
+            sample.retirementIdentity = key
             unusedNavigationRequest = sceneID
             guard takeNavigationCloseIfReady(attached: true) else {
                 refuseSceneRetirement()
@@ -149,7 +148,8 @@ extension WindowState {
 
     var canRetireScene: Bool {
         guard let window = retiringWindow, window === nsWindow, !sceneReady, !sceneInteracted,
-              sceneBinding?.wrappedValue == retirementKey, !isClosing, !supersededStartupRestore,
+              let sceneBinding, let sceneSample, sceneBinding.wrappedValue == retirementKey,
+              !sceneSample.conflicts(with: sceneSample.retirementIdentity), !isClosing, !supersededStartupRestore,
               windowStatesManager?.isTerminating == false, makeCloseImpactSnapshot().activeItems.isEmpty,
               mcpServer.closeSafetyState.activeExecutionCount == 0
         else { return false }

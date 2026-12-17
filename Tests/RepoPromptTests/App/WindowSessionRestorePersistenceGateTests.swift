@@ -383,6 +383,48 @@ final class WindowRestoreCoordinatorTests: XCTestCase {
         }
     }
 
+    func testConflictingInitializationCannotRecordAnEarlyCloseEvenBeforeAttachment() {
+        let coordinator = WindowRestoreCoordinator()
+        defer { coordinator.cancelForTermination() }
+        let key = UUID()
+        var row = makeEntry(name: "Saved")
+        row.sceneID = key
+        coordinator.beginLoading(awaitNativeRestoration: true)
+        coordinator.observeScene(.init(initial: UUID(), stateInitial: key), windowID: 1) {}
+        XCTAssertFalse(coordinator.windowRegistered(windowID: 1, intent: .nativeRestored, sceneID: key))
+        coordinator.windowUnregistered(windowID: 1)
+        coordinator.finishLoading(entries: [row])
+        XCTAssertEqual(coordinator.unclaimedEntries, [row])
+    }
+
+    func testDuplicateAndClosedKeysRequireProvenStartupRetirement() async throws {
+        let coordinator = WindowRestoreCoordinator(configuration: fastConfig(launchWindowGrace: .zero))
+        defer { coordinator.cancelForTermination() }
+        let key = UUID()
+        var row = makeEntry(name: "Saved")
+        row.sceneID = key
+        coordinator.beginLoading(awaitNativeRestoration: true)
+        coordinator.observeScene(.init(initial: key, stateInitial: key), windowID: 2) {}
+        coordinator.applyEntry = { _, _, _, _ in }
+        coordinator.finishLoading(entries: [row])
+        XCTAssertTrue(coordinator.windowRegistered(windowID: 1, intent: .nativeRestored, sceneID: key))
+        coordinator.isOpenerAvailable = { true }
+        XCTAssertEqual(coordinator.sceneDecision(windowID: 2, key: key, decoded: false), .blocked)
+        XCTAssertEqual(coordinator.sceneDecision(windowID: 3, key: key, decoded: true), .blocked)
+        XCTAssertEqual(coordinator.sceneDecision(windowID: 2, key: key, decoded: true), .retire)
+        coordinator.isOpenerAvailable = { false }
+        XCTAssertEqual(coordinator.sceneDecision(windowID: 2, key: key, decoded: true), .blocked)
+        coordinator.windowUnregistered(windowID: 1)
+        XCTAssertEqual(coordinator.slots.first?.state, .closedByUser)
+        coordinator.isOpenerAvailable = { true }
+        XCTAssertEqual(coordinator.sceneDecision(windowID: 2, key: key, decoded: false), .blocked)
+        XCTAssertEqual(coordinator.sceneDecision(windowID: 2, key: UUID(), decoded: false, issued: .restore(slotID: key)), .retire)
+        coordinator.nativeRestorationFinished()
+        try await waitUntil("closed slot settled") { !coordinator.isRestoreInProgress }
+        XCTAssertEqual(coordinator.sceneDecision(windowID: 2, key: key, decoded: true), .blocked)
+        XCTAssertEqual(coordinator.sceneDecision(windowID: 2, key: UUID(), decoded: false, issued: .restore(slotID: key)), .blocked)
+    }
+
     func testLateReplayResolvesOnlyItsExactSlotAndRemovesTheFence() async throws {
         let coordinator = WindowRestoreCoordinator(configuration: fastConfig(launchWindowGrace: .zero))
         defer { coordinator.cancelForTermination() }
@@ -402,6 +444,7 @@ final class WindowRestoreCoordinatorTests: XCTestCase {
         coordinator.resolveScene(42)
         XCTAssertTrue(coordinator.windowRegistered(windowID: 42, intent: .nativeRestored, sceneID: key))
         try await waitUntil("late replay") { coordinator.phase == .settled(.complete) }
+        XCTAssertEqual(coordinator.sceneDecision(windowID: 43, key: key, decoded: true), .blocked)
         XCTAssertEqual(coordinator.identityFields(checkpoint: 3)["lateExact"], 1)
         XCTAssertEqual(coordinator.identityFields(checkpoint: 3)["coldRequested"], 0)
     }

@@ -217,6 +217,7 @@ final class WindowRestoreCoordinator {
         var closed = false
         var synchronized = false
         var retiring = false
+        var retirementIdentity: UUID?
         var retirementRefused = false
         var claimed = false
         weak var state: WindowState?
@@ -268,23 +269,38 @@ final class WindowRestoreCoordinator {
         originalKeys.contains(key)
     }
 
-    func sceneDecision(windowID: Int, key: UUID?, decoded: Bool) -> SceneDecision {
+    func sceneDecision(windowID: Int, key: UUID?, decoded: Bool, issued: MainWindowOpenIntent? = nil) -> SceneDecision {
+        func retirement(proven: Bool) -> SceneDecision {
+            guard proven, phase == .opening, !deadlineExpired, provisional[windowID] != nil,
+                  isOpenerAvailable?() != false else { return .blocked }
+            return .retire
+        }
+
+        if let issued {
+            if case let .restore(slot) = issued, let index = sceneIndex[slot] {
+                switch slots[index].state {
+                case .applying, .applied, .closedByUser: return retirement(proven: true)
+                default: break
+                }
+            }
+            return .ordinary
+        }
         if phase == .loading { return .wait }
         if !nativeLaunch, phase == .opening, key == nil, !launchWindowClaimed { return .launch }
         if let key, originalKeys.contains(key), let i = sceneIndex[key] {
             switch slots[i].state {
             case .awaitingWindow, .opening, .failed: return .exact
-            default: return .retire
+            default: return retirement(proven: nativeLaunch && decoded)
             }
         }
         guard nativeLaunch, !slots.isEmpty, provisional[windowID] != nil else { return .ordinary }
+        guard phase == .opening, !deadlineExpired else { return .blocked }
         guard graceEnded else { return .wait }
-        guard decoded, phase == .opening else { return .blocked }
+        guard decoded else { return .blocked }
         if key == nil, !launchWindowClaimed, slots.contains(where: { $0.state == .awaitingWindow }) {
             return .launch
         }
-        guard isOpenerAvailable?() != false else { return .blocked }
-        return .retire
+        return retirement(proven: decoded)
     }
 
     func resolveScene(_ id: Int, issued: MainWindowOpenIntent? = nil) {
@@ -739,7 +755,9 @@ final class WindowRestoreCoordinator {
         synchronizing.remove(windowID)
         synchronizationFailures.remove(windowID)
         if let sample = samples[windowID], !sample.closed {
-            if !retired, phase == .loading, sample.issued == nil, !sample.changed, let key = sample.observedKey {
+            if !retired, phase == .loading, sample.issued == nil, let key = sample.observedKey,
+               !sample.conflicts(with: key)
+            {
                 closedEarlyScenes.insert(key)
             }
             sample.closed = true
@@ -749,7 +767,7 @@ final class WindowRestoreCoordinator {
         cancelDispatch(windowID: windowID)
         if let id = earlyScenes.first(where: { $0.value == windowID })?.key {
             earlyScenes.removeValue(forKey: id)
-            if !retired { closedEarlyScenes.insert(id) }
+            if !retired, samples[windowID]?.conflicts(with: id) != true { closedEarlyScenes.insert(id) }
         }
         if pendingLaunchWindowID == windowID {
             pendingLaunchWindowID = nil
