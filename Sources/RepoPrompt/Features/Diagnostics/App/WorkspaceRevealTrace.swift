@@ -4,8 +4,8 @@ import Foundation
 
 /// Process-local sequence, shared receipt for a batch, zero-based item within it.
 /// Every named time is a cumulative offset from receipt (or the activation callback).
-struct WorkspaceRevealTrace: Sendable {
-    enum Point: String, Sendable {
+struct WorkspaceRevealTrace {
+    enum Point: String {
         case willActivate, didActivate, activationBeforeWaiting
         case delegate, taskScheduled, taskEntry, itemStart, itemEnd, rejected
         case entry, queued, navigationStart, route, catalogReady, restoreStart, restoreEnd
@@ -34,7 +34,7 @@ struct WorkspaceRevealTrace: Sendable {
         Thread.isMainThread ? clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) : 0
     }
 
-    // Includes unrelated main-thread work during suspensions. Zero indicates an unavailable clock.
+    /// Includes unrelated main-thread work during suspensions. Zero indicates an unavailable clock.
     static func cpuMilliseconds(from start: UInt64, to end: UInt64) -> Int? {
         guard start > 0, end >= start else { return nil }
         return Int((end - start) / 1_000_000)
@@ -62,7 +62,7 @@ struct WorkspaceRevealTrace: Sendable {
     /// A one-shot run-loop boundary can include queued work and layout. It cannot prove a paint.
     @MainActor func beforeWaiting(_ point: Point) {
         let observer: CFRunLoopObserver? = CFRunLoopObserverCreateWithHandler(nil, CFRunLoopActivity.beforeWaiting.rawValue, false, Int.max) { _, _ in
-            self.mark(point)
+            mark(point)
         }
         guard let observer else { return }
         CFRunLoopAddObserver(CFRunLoopGetMain(), observer, .commonModes)

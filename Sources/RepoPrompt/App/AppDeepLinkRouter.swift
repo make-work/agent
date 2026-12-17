@@ -745,7 +745,8 @@ final class AppDeepLinkRouter {
             outcome = .immediateDone
             guard let tab = route.tabID else { return }
             guard Self.displayedWorkspace(route, windows: windowStatesManager.allWindows) === revealed,
-                  !revealed.promptManager.isSwitchingComposeTab, matchingWindow() === revealed else {
+                  !revealed.promptManager.isSwitchingComposeTab, matchingWindow() === revealed
+            else {
                 outcome = .stale
                 return
             }
