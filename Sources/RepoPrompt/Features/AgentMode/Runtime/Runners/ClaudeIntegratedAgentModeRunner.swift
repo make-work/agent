@@ -234,6 +234,7 @@ final class ClaudeIntegratedAgentModeRunner {
             initialUserMessage: initialUserMessage, initialMessageForRun: initialMessageForRun,
             consumesQueuedEstimate: initialUserItemID == nil
         )
+        if let attachmentReservationID { startOutcome?.onQueuedFileReservation?(attachmentReservationID) }
         session.activeReasoningItemID = nil
         session.reasoningItemIDsByGroupID.removeAll()
         session.codexReasoningSegmentsByKey.removeAll()

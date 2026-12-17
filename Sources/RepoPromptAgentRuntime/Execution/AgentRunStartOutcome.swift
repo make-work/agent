@@ -312,6 +312,7 @@ package final class AgentRunStartOutcomeRecorder {
     package var claudeWakeCompactionVerified = false
 
     package var acpInitialProvenance: [AgentACPSteeringAttemptLedger.ReplayableUserIntent]?
+    package var onQueuedFileReservation: ((UUID) -> Void)?
     package var acpInitialDelivery: AgentACPSteeringAttemptLedger.InitialDelivery?
     package var dispatchObservation: AgentRunDispatchObservation?
 
