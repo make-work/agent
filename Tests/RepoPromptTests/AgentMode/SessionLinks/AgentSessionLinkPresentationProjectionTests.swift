@@ -618,6 +618,37 @@ final class AgentSessionLinkPresentationProjectionTests: XCTestCase {
         XCTAssertNil(fixture.viewModel.agentSidebarOversightMenuProps(tabID: fixture.tabID, expectedSessionID: fixture.endpoint.sessionID))
     }
 
+    func testHiddenSidebarDefersOnlyDisplayChangesForAnExactEndpoint() throws {
+        let fixture = try makeFixture()
+        let actions = AgentSidebarActiveRowActions()
+        let manager = try XCTUnwrap(fixture.viewModel.workspaceManager)
+        actions.bind(agentModeVM: fixture.viewModel, promptManager: manager.promptViewModel)
+        let row = AgentModeViewModel.SidebarSession(
+            id: fixture.tabID, tabID: fixture.tabID, title: "Test", lastUserMessageAt: nil, activityDate: Date(),
+            isPinned: true, sessionID: fixture.endpoint.sessionID, parentSessionID: nil, depth: 0, isMCPControlled: false,
+            hasThreadChildren: false
+        )
+        fixture.viewModel.agentSessionLinkPublishProjection(props(endpoint: fixture.endpoint), to: fixture.endpoint)
+        let facts = actions.oversightFacts(for: row)
+        XCTAssertEqual(facts.targetEndpoint, fixture.endpoint)
+        XCTAssertTrue(facts.role.hasMark)
+        actions.recordRender(sessions: [row], renderedSelectionOrder: [], oversightFacts: [fixture.tabID: facts])
+
+        fixture.viewModel.agentSessionLinkPublishProjection(props(endpoint: fixture.endpoint, outboundCount: 2), to: fixture.endpoint)
+        XCTAssertFalse(actions.renderedOversightFactsChanged(isWindowVisible: false))
+        XCTAssertTrue(actions.renderedOversightFactsChanged(isWindowVisible: true))
+        XCTAssertEqual(actions.oversightFacts(for: row).role.overseeingNames.count, 2)
+
+        let generation = fixture.session.beginPersistentBindingTransition()
+        XCTAssertTrue(actions.renderedOversightFactsChanged(isWindowVisible: false))
+        let preparing = actions.oversightFacts(for: row)
+        XCTAssertNotNil(preparing.preparationKey)
+        actions.recordRender(sessions: [row], renderedSelectionOrder: [], oversightFacts: [fixture.tabID: preparing])
+        fixture.session.finishPersistentBindingTransition(generation: generation)
+        XCTAssertTrue(actions.renderedOversightFactsChanged(isWindowVisible: false))
+        XCTAssertNil(actions.oversightFacts(for: row).preparationKey)
+    }
+
     func testHUDOversightRolesCountExactProjectionAndFailClosedAfterRebind() throws {
         let fixture = try makeFixture()
         fixture.viewModel.agentSessionLinkPublishProjection(
@@ -960,15 +991,14 @@ final class AgentSessionLinkStatusPillSyncScopeTests: XCTestCase {
         // Existing oversight work: the endpoint, pending updates, and overseer bootstrap state.
         XCTAssertEqual(viewModel.currentMonitorPillProps().endpoint, fixture.endpoint)
         XCTAssertEqual(resolutions, 3)
-        let scopesPerWalk = scopeVisits / resolutions
-        XCTAssertGreaterThanOrEqual(scopesPerWalk, 35)
+        XCTAssertEqual(scopeVisits, 3, "Only the claiming scope should be visited for each resolution")
 
         resolutions = 0
         scopeVisits = 0
         let snapshot = viewModel.makeStatusPillsSnapshot()
         XCTAssertEqual(snapshot.keepAlive?.endpoint, fixture.endpoint)
         XCTAssertEqual(resolutions, 3, "The snapshot must share oversight's existing endpoint lookup")
-        XCTAssertEqual(scopeVisits, 3 * scopesPerWalk)
+        XCTAssertEqual(scopeVisits, 3)
         viewModel.ui.statusPills.update(snapshot)
         viewModel.test_statusPillsSnapshotBuildCount = 0
 
@@ -980,7 +1010,7 @@ final class AgentSessionLinkStatusPillSyncScopeTests: XCTestCase {
         XCTAssertEqual(viewModel.ui.statusPills.snapshot, snapshot)
         // The existing notification also refreshes composer props (two endpoint lookups).
         XCTAssertEqual(resolutions, 5, "An unrelated update must not resolve the Keep-alive writer")
-        XCTAssertEqual(scopeVisits, 5 * scopesPerWalk)
+        XCTAssertEqual(scopeVisits, 5)
     }
 
     func testCurrentEndpointChangeRebuildsOnceBeforeItsNotification() throws {

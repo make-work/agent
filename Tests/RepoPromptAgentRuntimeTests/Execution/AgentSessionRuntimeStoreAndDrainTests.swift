@@ -546,6 +546,41 @@ final class AgentSessionRuntimeStoreAndDrainTests: XCTestCase {
         XCTAssertEqual(receipt.disposition(for: AgentTabSession(tabID: UUID(), reconcileContextWindow: { _ in })), .claimLost)
     }
 
+    func testWriterLookupTracksLegacyClaimsAcrossMigrationAndRescoping() {
+        let store = AgentSessionRuntimeStore(deletionStatus: { _ in .live }, reconcileContextWindow: { _ in })
+        let source = store.makeScope(), destination = store.makeScope()
+        let original = UUID(), migrated = UUID(), workspace = UUID(), other = UUID()
+        let a = AgentTabSession(tabID: UUID(), reconcileContextWindow: { _ in })
+        let b = AgentTabSession(tabID: UUID(), reconcileContextWindow: { _ in })
+        for session in [a, b] {
+            session.installPersistentSessionBinding(.init(tabID: session.tabID, sessionID: original, workspaceID: workspace))
+        }
+        source.replaceSessions([a.tabID: a, b.tabID: b])
+        guard case .conflicting = store.resolveWriter(sessionID: original) else {
+            return XCTFail("Two tabs in one scope must remain conflicting")
+        }
+
+        a.installPersistentSessionBinding(.init(tabID: a.tabID, sessionID: migrated, workspaceID: other))
+        guard case let .unique(remaining) = store.resolveWriter(workspaceID: workspace, sessionID: original),
+              remaining.session === b else { return XCTFail("The sibling still claims the original ID") }
+        destination.installSession(a)
+        guard case .conflicting = store.resolveWriter(workspaceID: other, sessionID: migrated) else {
+            return XCTFail("The overlapping transfer cannot elect either scope")
+        }
+        source.removeSession(tabID: a.tabID)
+        guard case let .unique(moved) = store.resolveWriter(workspaceID: other, sessionID: migrated),
+              moved.scope === destination, moved.session === a else { return XCTFail("The destination must own the transferred claim") }
+
+        b.installPersistentSessionBinding(.init(tabID: b.tabID, sessionID: migrated, workspaceID: workspace))
+        XCTAssertFalse(moved.isCurrent, "A duplicate in another workspace must invalidate the previous receipt")
+        guard case .conflicting = store.resolveWriter(workspaceID: other, sessionID: migrated) else {
+            return XCTFail("Workspace filtering cannot hide another live claim")
+        }
+        guard case .unavailable(.absent) = store.resolveWriter(sessionID: original) else {
+            return XCTFail("Neither tab still owns the old ID")
+        }
+    }
+
     func testBindingChangesAndDuplicateClaimsStayIndexedWithoutPresentation() {
         let store = AgentSessionRuntimeStore(deletionStatus: { _ in .live }, reconcileContextWindow: { _ in }).makeScope()
         let first = AgentTabSession(tabID: UUID(), reconcileContextWindow: { _ in })
