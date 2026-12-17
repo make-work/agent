@@ -110,6 +110,7 @@ extension WindowState {
     }
 
     func abandonOverdueRestore() {
+        guard windowStatesManager?.restoreCoordinator.isWaking(windowID: windowID) != true else { return }
         let completion = restoreLifetime.abandonOverdue()
         completion?()
     }
@@ -144,15 +145,16 @@ extension WindowState {
             let admitted = await coordinator?.acquireDispatch(windowID: self.windowID, minimized: self.restoreLifetime.protectedEntry?.isMiniaturized == true) ?? true
             self.isRestoreDispatchScheduled = false
             guard admitted else {
-                if coordinator?.deadlineExpired == true {
+                guard !Task.isCancelled, coordinator?.isTerminating != true else { return }
+                if coordinator?.deadlineExpired == true, coordinator?.isWaking(windowID: self.windowID) != true {
                     self.abandonOverdueRestore()
                     self.windowStatesManager?.windowRestoreExecutionDidChange()
-                } else if self.windowStatesManager?.isTerminating != true {
+                } else if self.windowStatesManager?.isTerminating != true, self.restoreLifetime.hasPendingEntry {
                     self.applyPendingRestoreEntryIfPossible()
                 }
                 return
             }
-            defer { coordinator?.releaseDispatch() }
+            defer { coordinator?.releaseDispatch(windowID: self.windowID) }
             // Enqueueing is not dispatch: close, explicit intent, a newer acceptance, or a
             // reconciliation fence can intervene before this task runs. Recheck readiness and
             // claim the entry in the same turn; an unready entry stays pending for the next
@@ -161,6 +163,10 @@ extension WindowState {
             guard self.canDispatchPendingRestoreEntry else {
                 self.releasePendingRestoreCompletionIfCatalogFailed()
                 return
+            }
+            guard !Task.isCancelled, coordinator?.isTerminating != true else { return }
+            if coordinator?.isWaking(windowID: self.windowID) == true {
+                guard self.windowStatesManager?.sceneHosts.first(where: { $0.windowID == self.windowID })?.canDispatchWake == true else { return }
             }
             guard let dispatch = self.restoreLifetime.takePendingForDispatch() else { return }
             self.windowStatesManager?.windowRestoreExecutionDidChange()

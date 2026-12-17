@@ -117,7 +117,7 @@ extension WindowState {
         if unusedNavigationRequest != nil {
             Task { @MainActor [weak self] in self?.finishNavigationCleanup() }
         }
-        StartupPhaseLog.mark(.windowAttached, window: windowID)
+        if sceneSample == nil { StartupPhaseLog.mark(.windowAttached, window: windowID) }
     }
 
     func ensureWindowDelegateProxy(for window: NSWindow) {

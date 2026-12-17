@@ -318,9 +318,7 @@ class AppDelegate: NSObject, ObservableObject, NSApplicationDelegate {
 
     private func prepareForTermination() async {
         async let profileSaveSettlement: Void = GlobalSettingsStore.shared.settleDeferredProfileSavesForTermination()
-        if !AppLaunchConfiguration.current.suppressesWindowPersistence {
-            await WindowStatesManager.shared.persistWindowSessionImmediately(reason: "appShouldTerminate")
-        }
+        await WindowStatesManager.shared.persistFrozenWindowSession()
 
         // 2b) Bounded settlement of durable oversight transactions the user already started.
         // Bound settlement of admitted link decisions and their continuity outbox. Live Add/Stop
@@ -355,10 +353,9 @@ class AppDelegate: NSObject, ObservableObject, NSApplicationDelegate {
     func applicationWillTerminate(_ notification: Notification) {
         print("Application is terminating...")
 
-        // Defensive fallback: ensure termination flag is set and session is persisted.
-        // These are fast, synchronous, and idempotent.
-        MCPBackgroundModeCoordinator.shared.resetForTermination()
+        // Repeat signals cannot recapture a session after teardown has begun.
         WindowStatesManager.shared.signalTermination()
+        MCPBackgroundModeCoordinator.shared.resetForTermination()
         ProcessTermination.beginAppTerminationFastPath()
         // Idempotent and synchronous only. Correctness comes from the write-through store and the
         // bounded `.terminateLater` settlement above, never from work attempted here.

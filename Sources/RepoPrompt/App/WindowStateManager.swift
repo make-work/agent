@@ -105,135 +105,6 @@ enum WindowSessionStore {
     }
 }
 
-actor WindowSessionDiskWriter {
-    private let fileURL: URL
-    private var pendingTask: Task<Void, Never>?
-    private var writeGeneration: UInt64 = 0
-
-    init(fileURL: URL) {
-        self.fileURL = fileURL
-    }
-
-    func scheduleWrite(_ snapshot: WindowSessionSnapshot) {
-        pendingTask?.cancel()
-        writeGeneration += 1
-        let generation = writeGeneration
-        pendingTask = Task { [self, snapshot, generation] in
-            do {
-                try await Task.sleep(nanoseconds: 200_000_000)
-            } catch {
-                return
-            }
-            guard !Task.isCancelled else { return }
-            await performScheduledWrite(snapshot, generation: generation)
-        }
-    }
-
-    func writeImmediately(_ snapshot: WindowSessionSnapshot) {
-        pendingTask?.cancel()
-        pendingTask = nil
-        writeGeneration += 1
-        writeToDisk(snapshot)
-    }
-
-    private func performScheduledWrite(_ snapshot: WindowSessionSnapshot, generation: UInt64) {
-        guard generation == writeGeneration else { return }
-        pendingTask = nil
-        writeToDisk(snapshot)
-    }
-
-    private func writeToDisk(_ snapshot: WindowSessionSnapshot) {
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-
-        do {
-            try AppProfileLocations.current.validateMetadataFile(fileURL)
-            try FileManager.default.createDirectory(at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-            let data = try encoder.encode(snapshot)
-            try data.write(to: fileURL, options: .atomic)
-        } catch {
-            print("Failed to write window session snapshot: \(error)")
-        }
-    }
-
-    private struct VersionProbe: Decodable {
-        let version: Int
-    }
-
-    func loadResult() -> WindowSessionLoadResult {
-        #if DEBUG
-            let startMS = WorkspaceRestorePerfLog.timestampMSIfEnabled()
-        #endif
-        guard FileManager.default.fileExists(atPath: fileURL.path) else {
-            #if DEBUG
-                if let startMS {
-                    WorkspaceRestorePerfLog.log(
-                        "restore.sessionDiskLoad status=missing duration=\(WorkspaceRestorePerfLog.formatElapsedMS(since: startMS)) file=\(fileURL.path)"
-                    )
-                }
-            #endif
-            return .missing
-        }
-        do {
-            let data = try Data(contentsOf: fileURL)
-            let decoder = JSONDecoder()
-            if let probe = try? decoder.decode(VersionProbe.self, from: data),
-               probe.version > WindowSessionSnapshotBuilder.currentVersion
-            {
-                #if DEBUG
-                    if let startMS {
-                        WorkspaceRestorePerfLog.log(
-                            "restore.sessionDiskLoad status=unsupportedVersion version=\(probe.version) maxSupported=\(WindowSessionSnapshotBuilder.currentVersion) duration=\(WorkspaceRestorePerfLog.formatElapsedMS(since: startMS)) file=\(fileURL.path)"
-                        )
-                    }
-                #endif
-                return .unsupportedVersion(probe.version)
-            }
-            let snapshot = try decoder.decode(WindowSessionSnapshot.self, from: data)
-            #if DEBUG
-                if let startMS {
-                    WorkspaceRestorePerfLog.log(
-                        "restore.sessionDiskLoad status=success version=\(snapshot.version) entries=\(snapshot.windows.count) duration=\(WorkspaceRestorePerfLog.formatElapsedMS(since: startMS)) file=\(fileURL.path)"
-                    )
-                }
-            #endif
-            return .loaded(snapshot)
-        } catch {
-            let backupURL = moveAsideUnreadableSessionFile()
-            #if DEBUG
-                if let startMS {
-                    WorkspaceRestorePerfLog.log(
-                        "restore.sessionDiskLoad status=unreadable backedUp=\(backupURL != nil) duration=\(WorkspaceRestorePerfLog.formatElapsedMS(since: startMS)) file=\(fileURL.path) error=\(String(describing: error))"
-                    )
-                }
-            #endif
-            return .unreadable(backupURL: backupURL)
-        }
-    }
-
-    func load() -> WindowSessionSnapshot? {
-        loadResult().snapshot
-    }
-
-    private func moveAsideUnreadableSessionFile() -> URL? {
-        let timestamp = Int(Date().timeIntervalSince1970)
-        let directory = fileURL.deletingLastPathComponent()
-        let baseName = fileURL.deletingPathExtension().lastPathComponent
-        let ext = fileURL.pathExtension
-        let suffix = ext.isEmpty ? "" : ".\(ext)"
-        let backupURL = directory.appendingPathComponent("\(baseName).corrupt-\(timestamp)-\(UUID().uuidString.prefix(8))\(suffix)")
-        do {
-            try AppProfileLocations.current.validateMetadataFile(fileURL)
-            try AppProfileLocations.current.validateMetadataFile(backupURL)
-            try FileManager.default.moveItem(at: fileURL, to: backupURL)
-            return backupURL
-        } catch {
-            print("Failed to move aside unreadable window session snapshot: \(error)")
-            return nil
-        }
-    }
-}
-
 /// Manages all the open WindowState objects, letting you easily
 /// find the "latest" one or broadcast to all windows if needed.
 @MainActor
@@ -614,6 +485,7 @@ class WindowStatesManager: ObservableObject {
     // Capture participants at the synchronous termination fence so their process owners survive
     // until Context Builder and Agent Mode teardown have both joined.
     private var terminationWindowSnapshot: [WindowState] = []
+    private var frozenSession: WindowSessionSnapshot?
     private var hasLoadedRestoreSession = false
     private struct WorkspaceLinkRestoreWaiter {
         let workspaceID: UUID
@@ -760,7 +632,7 @@ class WindowStatesManager: ObservableObject {
         if AppLaunchConfiguration.current.suppressesAgentSessionOversightPersistence { return .suppressed }
         guard autoRestoreWorkspacesEnabled else { return .dormantAutoRestoreDisabled }
         guard hasLoadedRestoreSession else { return .pending }
-        let restoringWindows = allWindows.filter { !$0.isClosing }
+        let restoringWindows = sceneHosts.compactMap(\.state).filter { !$0.isClosing }
         return restoreCoordinator.oversightTopologyState(
             hasPendingWindowExecution: restoringWindows.contains { $0.hasUnfinishedRestoreExecution },
             windowAbandonedCount: restoringWindows.reduce(0) { $0 + $1.abandonedRestoreCount }
@@ -774,6 +646,12 @@ class WindowStatesManager: ObservableObject {
         if let restoreInteractionMonitor {
             NSEvent.removeMonitor(restoreInteractionMonitor)
             self.restoreInteractionMonitor = nil
+        }
+    }
+
+    private func restorePlacement(_ entry: WindowSessionEntry, windowID: Int, snapshotIndex: Int) -> WindowRestorePlacementPlanner.Placement {
+        placementPlanner.placement(for: entry, windowID: windowID, tabOrderIndex: snapshotIndex) { [weak self] id in
+            self?.sceneHosts.contains { $0.windowID == id && !$0.isClosing } == true
         }
     }
 
@@ -791,18 +669,34 @@ class WindowStatesManager: ObservableObject {
             try triggerMainWindowOpen(intent: .restore(slotID: slotID))
         }
         restoreCoordinator.onDispatchDeadline = { [weak self] in
-            for window in self?.allWindows ?? [] {
+            guard let self, !isTerminating else { return }
+            for window in allWindows where !restoreCoordinator.isWaking(windowID: window.windowID) {
                 window.abandonOverdueRestore()
             }
         }
+        restoreCoordinator.acceptDormant = { [weak self] windowID, entry, snapshotIndex in
+            guard let self, !isTerminating,
+                  let host = sceneHosts.first(where: { $0.windowID == windowID }),
+                  !host.isClosing, host.shouldDefer(entry) else { return false }
+            let placement = restorePlacement(entry, windowID: windowID, snapshotIndex: snapshotIndex)
+            reserveRestoredInstanceNumber(windowID: windowID, entry: entry)
+            return host.acceptDormant(entry, placement: placement)
+        }
         restoreCoordinator.applyEntry = { [weak self] windowID, entry, snapshotIndex, completion in
-            guard let self, let state = window(withID: windowID) else {
+            guard let self, !isTerminating else {
+                completion()
+                return
+            }
+            if window(withID: windowID) == nil {
+                sceneHosts.first(where: { $0.windowID == windowID })?.materialize(self, alreadyClaimed: true)
+            }
+            guard !isTerminating, let state = window(withID: windowID), !state.isClosing else {
                 completion()
                 return
             }
             if state.supersededStartupRestore {
                 if state.workspaceManager.activeWorkspaceID == nil {
-                    reserveRestoredInstanceNumber(for: state, entry: entry)
+                    reserveRestoredInstanceNumber(windowID: windowID, entry: entry)
                     state.restoreLifetime.protectSupersededEntry(entry)
                 }
                 completion()
@@ -813,16 +707,11 @@ class WindowStatesManager: ObservableObject {
                     "restore.entry assign windowID=\(state.windowID) workspaceID=\(WorkspaceRestorePerfLog.shortID(entry.workspaceID)) workspaceName=\(entry.workspaceName ?? "nil") isSystem=\(entry.isSystemWorkspace) registeredWindows=\(allWindows.count)"
                 )
             #endif
-            var placement = placementPlanner.placement(
-                for: entry,
-                windowID: windowID,
-                tabOrderIndex: snapshotIndex,
-                isWindowOpen: { [weak self] id in self?.window(withID: id)?.isClosing == false }
-            )
+            var placement = restorePlacement(entry, windowID: windowID, snapshotIndex: snapshotIndex)
             if case let .restore(slotID) = state.openIntent, slotID == restoreCoordinator.preferredSlotID {
                 placement.isLaunchFallback = attachedSceneCount == 1
             }
-            reserveRestoredInstanceNumber(for: state, entry: entry)
+            reserveRestoredInstanceNumber(windowID: windowID, entry: entry)
             // A returning scene already owns its frame, tab selection and Dock state.
             if state.openIntent == .nativeRestored {
                 state.restoredTabOrderIndex = placement.tabOrderIndex
@@ -866,6 +755,7 @@ class WindowStatesManager: ObservableObject {
                     fields: [
                         "outcome": outcomeCode,
                         "slots": restoreCoordinator.slots.count,
+                        "dormant": restoreCoordinator.dormantCount,
                         "failed": restoreCoordinator.failedSlotCount - restoreCoordinator.blockedSlotCount,
                         "blocked": restoreCoordinator.blockedSlotCount
                     ]
@@ -894,6 +784,10 @@ class WindowStatesManager: ObservableObject {
     }
 
     func windowRestoreExecutionDidChange() {
+        guard !isTerminating else { return }
+        for host in sceneHosts where !host.isClosing && restoreCoordinator.isWaking(windowID: host.windowID) {
+            host.executionChanged()
+        }
         updateWindowRestoreConsumers()
     }
 
@@ -1165,10 +1059,10 @@ class WindowStatesManager: ObservableObject {
             let registerStartMS = WorkspaceRestorePerfLog.timestampMSIfEnabled()
         #endif
         let scene = host ?? MainWindowSceneHost(state: state)
-        guard !scene.isClosing, scene.state === state else { return }
+        guard !scene.isClosing, scene.readyState === state else { return }
         registerHost(scene)
         guard !isTerminating, !scene.isClosing, sceneHosts.contains(where: { $0 === scene }) else { return }
-        materializedWindows = sceneHosts.compactMap(\.state)
+        materializedWindows = sceneHosts.compactMap(\.readyState)
         #if DEBUG
             WorkspaceRestorePerfLog.log(
                 "restore.window registered windowID=\(state.windowID) registeredWindows=\(allWindows.count) unclaimedRestoreEntries=\(effectiveUnclaimedRestoreEntries.count)"
@@ -1301,7 +1195,7 @@ class WindowStatesManager: ObservableObject {
         state.beginClose()
         if let idx = sceneHosts.firstIndex(where: { $0.state === state }) {
             sceneHosts.remove(at: idx)
-            materializedWindows = sceneHosts.compactMap(\.state)
+            materializedWindows = sceneHosts.compactMap(\.readyState)
             closingWindowReferences.removeAll { $0.value == nil || $0.value === state }
             closingWindowReferences.append(WeakWindowState(state))
         }
@@ -1372,7 +1266,7 @@ class WindowStatesManager: ObservableObject {
     }
 
     func persistWindowSession(reason: String = "unspecified") {
-        guard !suppressSessionWritesForRun else { return }
+        guard !isTerminating, !suppressSessionWritesForRun else { return }
         guard !AppLaunchConfiguration.current.suppressesWindowPersistence else { return }
         guard restoreCoordinator.shouldPersistNow(reason: reason) else {
             #if DEBUG
@@ -1385,13 +1279,12 @@ class WindowStatesManager: ObservableObject {
     }
 
     func persistWindowSessionImmediately(reason: String = "unspecified") async {
-        guard !suppressSessionWritesForRun else { return }
-        guard !AppLaunchConfiguration.current.suppressesWindowPersistence else { return }
-        // Once termination cancels the opening loop, a deferred close can never flush.
-        // Only merge after loading has validated the snapshot and installed all slots.
-        let interrupted = isTerminating && !restoreCoordinator.isLoadingSnapshot
-            && (restoreCoordinator.phase == .opening || restoreCoordinator.persistenceGate.isRestoreInProgress)
-        guard interrupted || restoreCoordinator.shouldPersistNow(reason: reason) else {
+        if isTerminating {
+            await persistFrozenWindowSession()
+            return
+        }
+        guard !suppressSessionWritesForRun, !AppLaunchConfiguration.current.suppressesWindowPersistence else { return }
+        guard restoreCoordinator.shouldPersistNow(reason: reason) else {
             // Preserve the on-disk snapshot: it is still the authoritative record of
             // the previous session while restore has not finished applying it.
             #if DEBUG
@@ -1399,8 +1292,12 @@ class WindowStatesManager: ObservableObject {
             #endif
             return
         }
-        let snapshot = captureCurrentSession(interrupted: interrupted)
-        await windowSessionWriter.writeImmediately(snapshot)
+        await windowSessionWriter.writeImmediately(captureCurrentSession())
+    }
+
+    func persistFrozenWindowSession() async {
+        guard isTerminating else { return }
+        await windowSessionWriter.finish(frozenSession)
     }
 
     private func flushDeferredWindowSessionPersistIfRestoreIdle() {
@@ -1413,7 +1310,7 @@ class WindowStatesManager: ObservableObject {
     /// plus any unopened/failed restore slots so a partial restore never shrinks the saved session.
     private func captureCurrentSession(interrupted: Bool = false) -> WindowSessionSnapshot {
         var tabGroupIndices: [ObjectIdentifier: Int] = [:]
-        func tabGroupIndex(for window: WindowState) -> Int? {
+        func tabGroupIndex(for window: any MainWindowPlacement) -> Int? {
             guard let identity = window.tabGroupPosition?.group else { return nil }
             if let existing = tabGroupIndices[identity] { return existing }
             let next = tabGroupIndices.count
@@ -1422,21 +1319,41 @@ class WindowStatesManager: ObservableObject {
         }
 
         let orderedWindows = WindowSessionSnapshotBuilder.orderedByTabGroup(
-            allWindows,
-            group: { $0.tabGroupPosition?.group },
-            tabIndex: { $0.tabGroupPosition?.index }
+            sceneHosts,
+            group: { $0.placementOwner.tabGroupPosition?.group },
+            tabIndex: { $0.placementOwner.tabGroupPosition?.index }
         )
 
-        let candidates = orderedWindows.map { window -> WindowSessionCaptureCandidate in
-            var candidate = window.sessionCaptureCandidate()
-            if var entry = candidate.entry {
-                entry.tabGroup = tabGroupIndex(for: window)
-                entry.isSelectedTab = window.tabGroupPosition?.selected
-                candidate = WindowSessionCaptureCandidate(windowID: candidate.windowID, entry: entry)
-            }
-            candidate.awaitingTabPlacement = window.pendingRestorePlacement?.tabOrderIndex != nil
+        let candidates = orderedWindows.map { host -> WindowSessionCaptureCandidate in
+            let window = host.placementOwner
+            var entry: WindowSessionEntry?
+            var awaitingTabs = window.pendingRestorePlacement?.tabOrderIndex != nil
                 || (window.nsWindow == nil && window.restoredTabOrderIndex != nil)
-            return candidate
+            if let ready = host.readyState {
+                entry = ready.sessionCaptureCandidate().entry
+            } else if var saved = restoreCoordinator.savedEntry(windowID: host.windowID) {
+                // Until publication the slot, not an allocated workspace in transition, owns identity.
+                saved.sceneID = host.sceneID
+                if let native = window.nsWindow, window.pendingRestorePlacement == nil {
+                    let selected = native.tabGroup?.selectedWindow ?? native
+                    if selected.isVisible || selected.isKeyWindow || selected.isMiniaturized || native.isMiniaturized {
+                        saved.frame = window.frameDescriptor ?? saved.frame
+                        saved.isMiniaturized = selected.isMiniaturized || native.isMiniaturized
+                    } else if saved.tabGroup != nil, window.tabGroupPosition == nil {
+                        // A hidden native scene may still be assembling its saved tab stack.
+                        awaitingTabs = true
+                    }
+                }
+                // Dormant acceptance requires a native attachment, even if it later detaches.
+                saved.restoreFailureCount = nil
+                entry = saved
+            }
+            // Saved group numbers are snapshot-local. Only interruptedSnapshot maps them to live groups.
+            entry?.tabGroup = tabGroupIndex(for: window)
+            entry?.isSelectedTab = window.tabGroupPosition?.selected
+            return WindowSessionCaptureCandidate(
+                windowID: host.windowID, entry: entry, awaitingTabPlacement: awaitingTabs
+            )
         }
 
         // SwiftUI can attach the launch window after its workspace has finished loading.
@@ -1527,21 +1444,29 @@ class WindowStatesManager: ObservableObject {
         // Use MainActor.assumeIsolated since this is called from applicationWillTerminate
         // which runs on the main thread, but Swift doesn't know that statically.
         MainActor.assumeIsolated {
-            self.closingWindowReferences.removeAll { $0.value == nil }
-            self.terminationWindowSnapshot = self.deduplicatedWindows(
-                self.terminationWindowSnapshot +
-                    self.allWindows +
-                    self.closingWindowReferences.compactMap(\.value)
-            )
+            guard !self.isTerminating else { return }
             self.isTerminating = true
-            self.stopRestoreInteractionMonitoring()
-            self.restoreCoordinator.cancelForTermination()
-            self.resumeWorkspaceLinkRestoreWaitersIfReady()
+            self.windowSessionWriter.seal()
+            self.terminationWindowSnapshot = self.deduplicatedWindows(
+                self.sceneHosts.compactMap(\.state) + self.closingWindowReferences.compactMap(\.value)
+            )
             // Before any async teardown: `stopAllServers()` clears each window's MCP tools request,
             // and the final session writes must still record the user's per-window switch (#143).
             for window in self.terminationWindowSnapshot {
                 window.freezeMCPToolsPreferenceForTermination()
             }
+            if !self.suppressSessionWritesForRun, !AppLaunchConfiguration.current.suppressesWindowPersistence,
+               !self.restoreCoordinator.isLoadingSnapshot
+            {
+                let interrupted = self.restoreCoordinator.phase == .opening || self.restoreCoordinator.persistenceGate.isRestoreInProgress
+                self.frozenSession = self.captureCurrentSession(interrupted: interrupted)
+            }
+            self.stopRestoreInteractionMonitoring()
+            self.restoreCoordinator.cancelForTermination()
+            for host in self.sceneHosts {
+                host.terminate()
+            }
+            self.resumeWorkspaceLinkRestoreWaitersIfReady()
             _ = (oracleInvocations ?? .shared).beginShutdown()
             self.preparedOversightCleanupTask?.cancel()
             self.modelRouterRuntime.cancelAll()
@@ -1659,12 +1584,11 @@ class WindowStatesManager: ObservableObject {
     /// Stops MCP servers in **all** windows (unconditionally).
     /// During teardown, "running" state can be stale; we just want tools off.
     func stopAllServers() async {
-        let windowIDs = allWindows.map(\.windowID)
+        let windows = isTerminating ? sceneHosts.compactMap(\.state) : allWindows
         await withTaskGroup(of: Void.self) { group in
-            for windowID in windowIDs {
-                group.addTask { @MainActor [weak self] in
-                    guard let self, let ws = window(withID: windowID) else { return }
-                    await ws.mcpServer.stopServer()
+            for window in windows {
+                group.addTask { @MainActor in
+                    await window.mcpServer.stopServer()
                 }
             }
         }
@@ -1780,20 +1704,20 @@ class WindowStatesManager: ObservableObject {
 
     // MARK: - Instance Number Management
 
-    private func reserveRestoredInstanceNumber(for state: WindowState, entry: WindowSessionEntry) {
-        guard !state.isClosing, let workspaceID = entry.workspaceID,
+    private func reserveRestoredInstanceNumber(windowID: Int, entry: WindowSessionEntry) {
+        guard let workspaceID = entry.workspaceID,
               let number = entry.workspaceInstanceNumber,
               var available = restoredInstanceNumbersByWorkspace[workspaceID],
               let index = available.firstIndex(of: number)
         else { return }
         available.remove(at: index)
         restoredInstanceNumbersByWorkspace[workspaceID] = available
-        let windowID = state.windowID
         restoredInstanceClaimsByWindowID[windowID] = WorkspaceInstanceAssignment(workspaceID: workspaceID, number: number)
 
         // If the window already activated the matching workspace before the session entry
         // arrived, reconcile its claimed instance number now (no new switch callback will fire).
-        guard let workspace = state.workspaceManager.activeWorkspace, workspace.id == workspaceID,
+        guard let state = window(withID: windowID), !state.isClosing,
+              let workspace = state.workspaceManager.activeWorkspace, workspace.id == workspaceID,
               let previous = assignedInstanceByWindowID[windowID], previous.workspaceID == workspaceID,
               previous.number != number, !state.workspaceManager.isSwitchingWorkspace,
               state.workspaceManager.activeWorkspaceSwitch == nil,
