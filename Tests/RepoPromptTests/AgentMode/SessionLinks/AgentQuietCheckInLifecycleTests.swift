@@ -253,6 +253,30 @@ final class AgentQuietCheckInLifecycleTests: XCTestCase {
         }
     }
 
+    func testAntigravityBufferedTitleBeforePromptRequiresCompleteAttribution() async throws {
+        let request = ACPRunRequest(agentKind: .antigravity, modelString: nil, workspacePath: nil, resumeSessionID: "restored", attachments: [], taskLabelKind: nil)
+        for variant in ["title", "foreign", "missing", "malformed", "tool"] {
+            let controller = try ACPAgentSessionController(provider: antigravityReplayProvider(), runRequest: request)
+            var update: [String: Any] = ["sessionUpdate": "session_info_update", "title": "Routine check-in"]
+            if variant == "malformed" { update["updatedAt"] = 42 }
+            if variant == "tool" { update["toolCallId"] = "unexpected" }
+            var params: [String: Any] = ["update": update]
+            if variant != "missing" { params["sessionId"] = variant == "foreign" ? "other" : "restored" }
+            let events = await controller.test_replayQuietNotifications(
+                [("session/update", params)], sessionID: "restored", loadReplay: false, activePrompt: false
+            )
+            let (_, session, owner, _) = fixture(.antigravity)
+            var sawTitle = false
+            for event in events {
+                guard case let .stream(result) = event else { continue }
+                if result.type == "status" { sawTitle = true }
+                session.noteAcceptedStream(result, owner: owner)
+            }
+            XCTAssertTrue(sawTitle, variant)
+            XCTAssertEqual(session.quietLedger.hasOrdinaryOccurrence(owner: owner), variant != "title", variant)
+        }
+    }
+
     func testAntigravityRawUpdatesCannotHideDiscardedContent() async throws {
         let request = ACPRunRequest(agentKind: .antigravity, modelString: nil, workspacePath: nil, resumeSessionID: nil, attachments: [], taskLabelKind: nil)
         let token: [String: Any] = ["type": "text", "text": "[rp:noop]"]
@@ -358,6 +382,60 @@ final class AgentQuietCheckInLifecycleTests: XCTestCase {
             let local = AgentTranscriptProjectionBuilder.build(from: f.session.transcript, excludingQuiet: true)
             XCTAssertTrue(local.workingRows.contains { $0.id == f.wakeID }, variant)
             XCTAssertTrue(local.workingRows.contains { $0.text == "No action needed." }, variant)
+        }
+    }
+
+    func testAntigravityReplyBeforeAcknowledgmentSurvivesOnlyIntactRetention() throws {
+        for variant in ["no-trim", "intact", "changed", "tool", "substantive"] {
+            let f = try AgentSelfNoopTests.Fixture(ordinaryRows: [
+                .user("Older request"), .assistant("Older answer"), .user("Current request"), .assistant("Current answer")
+            ], agent: .antigravity)
+            let session = f.session
+            let placement = session.reserveHostMarkerPlacement()
+            let stream = f.window.agentModeViewModel.runtimeSessionStore.stream
+            let text = variant == "substantive" || variant == "changed" ? "Report [rp:noop]" : "[rp:noop]"
+            if variant == "tool" {
+                session.noteAcceptedStream(.init(type: "tool_call", text: nil), owner: f.owner)
+            }
+            session.noteAcceptedStream(.init(type: "content", text: text), owner: f.owner)
+            stream.enqueueAssistantDelta(text, session: session)
+            stream.flushPendingAssistantDelta(session)
+            let reply = try XCTUnwrap(session.items.last)
+            XCTAssertEqual(reply.sequenceIndex, placement.sequenceIndex + 1)
+            if variant != "no-trim" {
+                // Live retention publishes the compacted transcript before replacing its working rows.
+                f.window.agentModeViewModel.refreshDerivedTranscriptState(for: session, publishActivePresentation: false)
+                var snapshot = session.transcript
+                snapshot.turns[0].retentionTier = .summary
+                session.transcript = AgentTranscriptCompactor.compact(snapshot)
+                var retained = AgentTranscriptIO.workingSourceItems(from: session.transcript)
+                XCTAssertEqual(retained.last, reply)
+                if variant == "changed" { retained[retained.count - 1].text = "[rp:noop]" }
+                session.setItemsSilentlyForRetentionCompaction(retained)
+            }
+            XCTAssertTrue(session.appendAcceptedHostMarker(
+                .laneUpdateAutoWake(wakeID: f.wakeID, acceptedAt: reply.timestamp.addingTimeInterval(0.18)),
+                placement: placement
+            ))
+            stream.endActiveAssistantSegment(session)
+            var stop = AIStreamResult(type: "message_stop", text: nil)
+            stop.antigravityQuietEvidence = .idleStartEndTurn
+            session.noteAcceptedStream(stop, owner: f.owner)
+            let quiet = variant == "intact" || variant == "no-trim"
+            XCTAssertEqual(f.seal()?.ordinaryThrough, quiet ? 0 : 1, variant)
+            let rows = session.items.suffix(2)
+            XCTAssertEqual(rows.map(\.kind), [.system, .assistant], variant)
+            XCTAssertTrue(rows.allSatisfy { $0.quietCheckInWakeID == (quiet ? f.wakeID : nil) }, variant)
+            guard quiet else { continue }
+            session.runState = .completed
+            XCTAssertTrue(session.endRunAttempt(ifCurrent: f.owner, source: "delayed-marker"))
+            f.window.agentModeViewModel.refreshDerivedTranscriptState(for: session, publishActivePresentation: false)
+            var turn = try XCTUnwrap(session.transcript.turns.last)
+            turn.retentionTier = .summary
+            let successor = AgentTranscriptIO.buildTranscript(from: [.user("Next request", sequenceIndex: session.nextSequenceIndex)], terminalState: .completed, compact: false)
+            let compacted = AgentTranscriptCompactor.compact(AgentTranscript(turns: [turn] + successor.turns, nextSequenceIndex: session.nextSequenceIndex + 1))
+            XCTAssertEqual(compacted.turns.first?.summary?.compactConclusionText, "[rp:noop]", variant)
+            XCTAssertEqual(compacted.turns.first?.quietLocal?.summary?.compactConclusionText, "Current answer", variant)
         }
     }
 

@@ -410,12 +410,12 @@ extension ACPAgentSessionController {
             // Every raw tool update vetoes zero-tool qualification, even if normalization drops it.
             normalizedEvents.insert(.stream(AIStreamResult(type: "event", text: nil)), at: 0)
         }
-        if provider.providerID == .antigravity, activePromptTurnID != nil, !antigravityToolUpdate,
-           params["sessionId"] as? String == self.sessionID,
+        // A title can be buffered after load or warm stream preparation, before prompt start.
+        // Require the same complete, session-attributed administrative update on both paths.
+        if neutralAntigravityUpdate, self.sessionID != nil,
            update["sessionUpdate"] as? String == "session_info_update",
            normalizedEvents.count == 1, case var .stream(result) = normalizedEvents[0], result.type == "status"
         {
-            // An attributed session title update is administrative, not a new task or tool.
             result.antigravityQuietEvidence = .sessionInfo
             normalizedEvents[0] = .stream(result)
         }

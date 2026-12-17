@@ -444,6 +444,14 @@ package struct AgentRunQuietLedger {
             && attempt?.codexAssociation?.hostResultSeen == true
     }
 
+    /// These attempt facts disappear at teardown. Keep diagnostics independent of transcript content and IDs.
+    func tokenEvidenceSummary(owner: AgentRunOwnership) -> String? {
+        guard let current = attempt, current.owner == owner, current.provider == .antigravity,
+              current.seal == nil else { return nil }
+        return "routine=\(current.routineWakeID != nil) baseline=\(current.baseline != nil) range=\(current.rangeIsComplete)"
+            + " occurrence=\(current.hasOccurrence) idleEnd=\(current.idleStartEndTurn)"
+    }
+
     package mutating func invalidateRange(owner: AgentRunOwnership) {
         guard isOpen(owner: owner) else { return }
         attempt?.rangeIsComplete = false
