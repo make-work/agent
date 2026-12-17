@@ -14,12 +14,13 @@ final class MCPConnectionApprovalSettingsTests: XCTestCase {
         let url = root.appendingPathComponent("globalSettings.json")
         let store = GlobalSettingsStore(defaults: defaults, fileStore: GlobalSettingsFileStore(fileURL: url))
         XCTAssertFalse(store.mcpStrictConnectionApproval())
-        store.setMCPAutoStart(true)
+        XCTAssertTrue(store.mcpAutoStart())
+        store.setMCPAutoStart(false)
         for strict in [true, false] {
             store.setMCPStrictConnectionApproval(strict)
             let reloaded = GlobalSettingsStore(defaults: defaults, fileStore: GlobalSettingsFileStore(fileURL: url))
             XCTAssertEqual(reloaded.mcpStrictConnectionApproval(), strict)
-            XCTAssertTrue(reloaded.mcpAutoStart())
+            XCTAssertFalse(reloaded.mcpAutoStart())
         }
     }
 

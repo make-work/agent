@@ -8,9 +8,9 @@ import XCTest
 @MainActor
 final class WindowStateTabbingTests: XCTestCase {
     func testAttachedMainWindowsShareAutomaticTabbingIdentity() async {
-        let previousAutoStart = GlobalSettingsStore.shared.mcpAutoStart()
+        let previousMCP = GlobalSettingsStore.shared.scalarPreferences.mcp
         GlobalSettingsStore.shared.setMCPAutoStart(false, commit: false)
-        defer { GlobalSettingsStore.shared.setMCPAutoStart(previousAutoStart, commit: false) }
+        defer { GlobalSettingsStore.shared.updateScalarPreferences(commit: false) { $0.mcp = previousMCP } }
 
         let firstState = WindowState()
         let secondState = WindowState()
@@ -114,7 +114,7 @@ final class WindowStatesManagerObservationScopeTests: XCTestCase {
             return XCTFail("Precondition: no queued deep links to drain before registering")
         }
 
-        let previousAutoStart = GlobalSettingsStore.shared.mcpAutoStart()
+        let previousMCP = GlobalSettingsStore.shared.scalarPreferences.mcp
         GlobalSettingsStore.shared.setMCPAutoStart(false, commit: false)
         let window = WindowState()
         let emissions = EmissionCounter()
@@ -123,7 +123,7 @@ final class WindowStatesManagerObservationScopeTests: XCTestCase {
         manager.registerWindowState(window)
 
         subscription.cancel()
-        GlobalSettingsStore.shared.setMCPAutoStart(previousAutoStart, commit: false)
+        GlobalSettingsStore.shared.updateScalarPreferences(commit: false) { $0.mcp = previousMCP }
         XCTAssertEqual(
             emissions.count,
             1,
@@ -190,7 +190,10 @@ final class WindowSessionMCPToolsPreferenceTests: XCTestCase {
     }
 
     func testRestoredDisabledPreferenceOverridesEnabledGlobalDefault() async throws {
-        let window = try await makeWindow(globalDefault: true)
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let fileStore = GlobalSettingsFileStore(fileURL: directory.appendingPathComponent("globalSettings.json"))
+        let window = try await makeWindow(globalDefault: GlobalSettingsStore(fileStore: fileStore).mcpAutoStart())
         try await waitUntil("global default seeds the new window") { window.mcpServer.windowToolsAreRequested }
 
         window.applyWindowRestoreEntry(makeEntry(workspaceID: UUID(), mcpToolsEnabled: false))
@@ -439,14 +442,14 @@ final class WindowSessionMCPToolsPreferenceTests: XCTestCase {
     }
 
     private func makeWindow(globalDefault: Bool) async throws -> WindowState {
-        let previousAutoStart = GlobalSettingsStore.shared.mcpAutoStart()
+        let previousMCP = GlobalSettingsStore.shared.scalarPreferences.mcp
         GlobalSettingsStore.shared.setMCPAutoStart(globalDefault, commit: false)
         let window = WindowState()
         addTeardownBlock { @MainActor in
             _ = await window.mcpServer.setWindowToolsEnabled(false)
             window.beginClose()
             await window.tearDown()
-            GlobalSettingsStore.shared.setMCPAutoStart(previousAutoStart, commit: false)
+            GlobalSettingsStore.shared.updateScalarPreferences(commit: false) { $0.mcp = previousMCP }
         }
         return window
     }

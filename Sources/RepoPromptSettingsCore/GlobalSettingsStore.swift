@@ -1087,7 +1087,7 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
     }
 
     package func mcpAutoStart() -> Bool {
-        scalarPreferences.mcp?.autoStart ?? false
+        scalarPreferences.mcp?.autoStart ?? true
     }
 
     package func setMCPAutoStart(_ enabled: Bool, commit: Bool = true) {
