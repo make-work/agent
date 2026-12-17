@@ -140,7 +140,7 @@ extension AgentSessionLinkRuntimeBridge {
         // a conservative denial; a retry will resolve the new stable cardinality truthfully.
         let finalCandidates = host.agentSessionLinkCandidates()
         let finalLiveEndpoints = Set(finalCandidates.map(\.domainEndpoint))
-        guard finalLiveEndpoints == currentLiveEndpoints,
+        guard restorationAllowsDelivery(authorization.reference), finalLiveEndpoints == currentLiveEndpoints,
               let finalTarget = finalCandidates.first(where: {
                   $0.domainEndpoint == authorization.target
               }),
@@ -588,6 +588,7 @@ extension AgentSessionLinkRuntimeBridge {
         guard let liveTarget, let liveObserver else { return nil }
 
         guard await revalidateObserverCapability(liveObserver), self.host === host,
+              restorationAllowsDelivery(lease.reference),
               let current = host.agentSessionLinkCandidate(for: liveTarget.domainEndpoint, includeLocation: false),
               targetResolveFailure(for: current, observerSessionID: lease.observer.sessionID) == nil
         else { return nil }
@@ -1098,8 +1099,9 @@ extension AgentSessionLinkRuntimeBridge {
         request.startStopFence = startStopFence
         // Keep the host that supplied this exact candidate through the send transaction. The
         // host itself still fences window teardown and both endpoint incarnations at every probe.
-        let liveness: AgentSessionLinkSendLivenessProbe = {
-            host.agentSessionLinkSendLiveness(
+        let liveness: AgentSessionLinkSendLivenessProbe = { [weak self] in
+            guard self?.restorationAllowsDelivery(target.lease.reference) == true else { return .unavailable }
+            return host.agentSessionLinkSendLiveness(
                 observer: request.observerEndpoint,
                 target: target.lease.target
             )
@@ -1158,7 +1160,7 @@ extension AgentSessionLinkRuntimeBridge {
     }
 
     private func modelEndpoints(for lease: DomainAgentSessionLinkLease) -> AgentSessionLinkEndpointCandidate? {
-        guard !isFrozenForTermination, !Task.isCancelled, let host,
+        guard !isFrozenForTermination, !Task.isCancelled, let host, restorationAllowsDelivery(lease.reference),
               let observer = host.agentSessionLinkModelCandidate(for: lease.observer),
               let target = host.agentSessionLinkModelCandidate(for: lease.target),
               observer.domainEndpoint == lease.observer, target.domainEndpoint == lease.target,
@@ -1307,8 +1309,9 @@ extension AgentSessionLinkRuntimeBridge {
         )
         // Keep the host that supplied this candidate through the same persistence and provider
         // suspensions as send. The host still re-proves both exact endpoints on every probe.
-        let liveness: AgentSessionLinkSendLivenessProbe = {
-            host.agentSessionLinkSendLiveness(
+        let liveness: AgentSessionLinkSendLivenessProbe = { [weak self] in
+            guard self?.restorationAllowsDelivery(target.lease.reference) == true else { return .unavailable }
+            return host.agentSessionLinkSendLiveness(
                 observer: request.observerEndpoint,
                 target: target.lease.target
             )
@@ -1366,8 +1369,9 @@ extension AgentSessionLinkRuntimeBridge {
         let targetEndpoint = target.lease.target
         // Keep the validated host across Stop's authorization suspension, just as for send.
         // Its probe still re-proves both exact endpoints and the target window's closing state.
-        let liveness: AgentSessionLinkSendLivenessProbe = {
-            host.agentSessionLinkSendLiveness(
+        let liveness: AgentSessionLinkSendLivenessProbe = { [weak self] in
+            guard self?.restorationAllowsDelivery(target.lease.reference) == true else { return .unavailable }
+            return host.agentSessionLinkSendLiveness(
                 observer: request.observerEndpoint, target: targetEndpoint
             )
         }

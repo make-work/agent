@@ -1290,10 +1290,7 @@ extension ServerNetworkManager {
     /// 1. Resolve persisted stable affinity before inferred binding
     /// 2. Preserve an existing explicit/authoritative mapping
     /// 3. Retain separately owned live-run affinity
-    /// 4. If exactly one MCP-enabled window exists → bind to it
-    /// 5. If connection was established during single-window mode → bind to first MCP-enabled window
-    /// 6. If multi-window mode is not effectively active → bind to first MCP-enabled window
-    /// 7. Otherwise → nil (multi-window ambiguous, caller should fail closed or prompt selection)
+    /// 4. Infer only from a single known scene, never from a sole published catalog.
     func ensureWindowBindingIfUnambiguous(connectionID: UUID, reason: String) async -> Int? {
         // Resolve persisted stable affinity before considering any inferred binding.
         // A live-run affinity is checked separately below and remains its own authority.
@@ -1323,45 +1320,11 @@ extension ServerNetworkManager {
             break
         }
 
-        // Get window state on MainActor
-        let (mcpEnabledWindows, multiWindowEffective) = await MainActor.run {
-            let windows = WindowStatesManager.shared.allWindows.filter(\.mcpServer.windowToolsEnabled)
-            let effective = WindowStatesManager.shared.isMultiWindowModeEffectivelyActive
-            return (windows, effective)
-        }
-
-        // Single MCP-enabled window → unambiguous binding
-        if mcpEnabledWindows.count == 1, let window = mcpEnabledWindows.first {
-            let windowID = window.windowID
-            guard await setAutomaticConnectionWindowMapping(connectionID, windowID: windowID) else {
-                return nil
-            }
-            connectionLog("\(reason): auto-bound connection \(connectionID) to single MCP-enabled window \(windowID)")
-            return windowID
-        }
-
-        // Connection established during single-window mode stays bound.
-        // If capture is missing, treat as unknown and only infer single-window when
-        // current mode is also effectively single-window.
-        let connectedDuringSingleWindow: Bool
-        if let recordedWindowCount = windowCountAtConnectionTime[connectionID] {
-            connectedDuringSingleWindow = recordedWindowCount == 1
-        } else {
-            connectedDuringSingleWindow = !multiWindowEffective && mcpEnabledWindows.count <= 1
-            if multiWindowEffective {
-                connectionLog("\(reason): missing connection-time window count for \(connectionID); treating as multi-window")
-            }
-        }
-        if connectedDuringSingleWindow || !multiWindowEffective {
-            if let firstWindow = await WindowStatesManager.shared.firstMCPEnabledWindow() {
-                let windowID = firstWindow.windowID
-                guard await setAutomaticConnectionWindowMapping(connectionID, windowID: windowID) else {
-                    return nil
-                }
-                let bindReason = connectedDuringSingleWindow ? "single-window-at-connect" : "single-window-mode"
-                connectionLog("\(reason): auto-bound connection \(connectionID) to window \(windowID) (\(bindReason))")
-                return windowID
-            }
+        if let id = await MainActor.run(body: {
+            let manager = WindowStatesManager.shared
+            return manager.hasSoleRoutingScene ? manager.firstMCPEnabledWindow()?.windowID : nil
+        }), await setAutomaticConnectionWindowMapping(connectionID, windowID: id) {
+            return id
         }
 
         // Multi-window ambiguous - caller must handle
@@ -1483,7 +1446,7 @@ extension ServerNetworkManager {
         return nil
     }
 
-    private func liveRunAffinity(for connectionID: UUID) -> LiveRunAffinity? {
+    func liveRunAffinity(for connectionID: UUID) -> LiveRunAffinity? {
         guard let clientName = clientIdentifier(forConnection: connectionID) else {
             return nil
         }
@@ -1499,6 +1462,9 @@ extension ServerNetworkManager {
         }
         switch await persistedRoutingResolution(for: connectionID) {
         case .none:
+            guard await WindowStatesManager.shared.hasSoleRoutingScene,
+                  liveRunAffinity(for: connectionID) == nil,
+                  presentationWindowByConnection[connectionID] == nil else { return false }
             setConnectionWindowMapping(connectionID, windowID: windowID)
             return true
         case let .resolved(preferredWindowID) where preferredWindowID == windowID:

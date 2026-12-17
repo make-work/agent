@@ -330,6 +330,18 @@ actor ServerNetworkManager: MCPServerConnectionHost {
         var running = false
         var generation: UInt64 = 0
         private var generationsByID: [UUID: UInt64] = [:]
+        private var policyGenerationsByID: [UUID: UInt64] = [:]
+
+        /// Queued activation rechecks the same policy generation synchronously on the main actor.
+        var policyGenerations: [UUID: UInt64] {
+            get { lock.withLock { policyGenerationsByID } }
+            _modify {
+                lock.lock()
+                defer { lock.unlock() }
+                yield &policyGenerationsByID
+            }
+        }
+
         private var removingIDs: Set<UUID> = []
         private var watchdogTerminalIDs: Set<UUID> = []
         private var transportTerminalIDs: Set<UUID> = []
@@ -925,7 +937,10 @@ actor ServerNetworkManager: MCPServerConnectionHost {
 
     /// Invalidates queued internal-management admission only for this connection.
     /// Installed run renewals also carry their existing run-routing generation.
-    var policyGenerationByConnectionID: [UUID: UInt64] = [:]
+    var policyGenerationByConnectionID: [UUID: UInt64] {
+        get { connectionLifecycleState.policyGenerations }
+        _modify { yield &connectionLifecycleState.policyGenerations }
+    }
 
     /// Per-connection restriction + routing state
     var restrictedToolsByConnection: [UUID: Set<String>] = [:] {

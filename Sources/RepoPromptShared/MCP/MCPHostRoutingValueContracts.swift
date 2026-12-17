@@ -171,6 +171,7 @@ public struct MCPBindContextWindowSummary: Codable, Hashable, Sendable {
     public let isCurrentWindow: Bool
     public let workspace: MCPBindContextWorkspaceSummary?
     public let activeContextID: UUID?
+    public let dormant: Bool?
     public let tabs: [MCPBindContextTabSummary]
 
     package init(
@@ -178,12 +179,14 @@ public struct MCPBindContextWindowSummary: Codable, Hashable, Sendable {
         isCurrentWindow: Bool,
         workspace: MCPBindContextWorkspaceSummary?,
         activeContextID: UUID?,
-        tabs: [MCPBindContextTabSummary]
+        tabs: [MCPBindContextTabSummary],
+        dormant: Bool? = nil
     ) {
         self.windowID = windowID
         self.isCurrentWindow = isCurrentWindow
         self.workspace = workspace
         self.activeContextID = activeContextID
+        self.dormant = dormant
         self.tabs = tabs
     }
 
@@ -192,7 +195,7 @@ public struct MCPBindContextWindowSummary: Codable, Hashable, Sendable {
         case isCurrentWindow = "is_current_window"
         case workspace
         case activeContextID = "active_context_id"
-        case tabs
+        case tabs, dormant
     }
 }
 

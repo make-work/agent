@@ -1,9 +1,11 @@
+import AppKit
 import Darwin
 import Foundation
 import MCP
 @testable import RepoPromptApp
 @testable import RepoPromptMCPServer
 import RepoPromptSettingsCore
+import SwiftUI
 import XCTest
 
 final class BindContextRoutingAuthorityTests: XCTestCase {
@@ -518,6 +520,155 @@ final class BindContextRoutingAuthorityTests: XCTestCase {
             XCTAssertEqual(networkManagerRunningAfterCleanup, connection.wasNetworkManagerRunning)
         }
     #endif
+
+    @MainActor
+    func testDormantDiscoveryAndTargetSelectionDoNotMaterializeShells() async throws {
+        _ = NSApplication.shared
+        for liveCount in [0, 1] {
+            let owner = WindowStatesManager.makeForTesting(
+                windowSessionFileURL: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            )
+            let routing = WindowRoutingService(windowStates: owner, networkMgr: ServerNetworkManager.shared)
+            let disabled = workspace(name: "Disabled", root: "/fixture/private", contextID: UUID())
+            let entries = (0 ..< 54).map { index in
+                var entry = WindowSessionEntry(
+                    windowKind: .standard, workspaceID: index == 0 ? disabled.id : UUID(), workspaceName: "Saved \(index)",
+                    isEphemeral: false, primaryRepoPath: "/fixture/private", lastFocused: index == 0,
+                    workspaceInstanceNumber: 1, mcpToolsEnabled: index != 0, isMiniaturized: index >= liveCount
+                )
+                entry.sceneID = UUID()
+                return entry
+            }
+            owner.restoreCoordinator.beginLoading(awaitNativeRestoration: true)
+            let windows = entries.map { entry in
+                let key = entry.sceneID
+                let host = MainWindowSceneHost(
+                    sceneSample: .init(initial: key, stateInitial: key), windowStatesManager: owner, allowsDormancy: true
+                )
+                let window = NSWindow(contentRect: .zero, styleMask: [.titled, .miniaturizable], backing: .buffered, defer: true)
+                host.attachWindow(window)
+                host.receiveScene(.constant(key), attached: true)
+                return window
+            }
+            addTeardownBlock { @MainActor in
+                owner.restoreCoordinator.cancelForTermination()
+                owner.setTerminatingForTesting(true)
+                for window in windows {
+                    window.delegate = nil
+                }
+                for host in owner.sceneHosts {
+                    host.terminate()
+                    host.attachWindow(nil)
+                    if let state = host.state {
+                        owner.unregisterWindowState(state)
+                        await state.tearDown()
+                    }
+                }
+            }
+            owner.restoreCoordinator.finishLoading(entries: entries)
+            owner.restoreCoordinator.nativeRestorationFinished()
+            let binding = await routing.currentBindingSummary(for: nil)
+            let shellID = try XCTUnwrap(owner.dormantHosts.last?.windowID)
+            let rows = try routing.listBindContextWindows(filterWindowID: nil, currentWindowID: shellID, bindingSummary: binding)
+            let dormant = rows.filter { $0.dormant == true }
+            XCTAssertEqual(dormant.count, 53)
+            XCTAssertEqual(Set(dormant.map(\.windowID)), Set(owner.sceneHosts.dropFirst().map(\.windowID)))
+            XCTAssertTrue(dormant.allSatisfy { !$0.isCurrentWindow && $0.activeContextID == nil && $0.tabs.isEmpty })
+            XCTAssertThrowsError(try routing.resolveWindowForBinding(windowID: nil))
+            XCTAssertThrowsError(try routing.resolveWindowForBinding(windowID: shellID))
+            if liveCount == 0 {
+                let disabledID = try XCTUnwrap(owner.sceneHosts.first?.windowID)
+                XCTAssertNil(routing.workspaceOwners(discovery: true)[disabled.id])
+                XCTAssertEqual(routing.workspaceOwners(discovery: false)[disabled.id], [disabledID])
+                XCTAssertThrowsError(try routing.listBindContextWindows(filterWindowID: disabledID, currentWindowID: nil, bindingSummary: binding))
+                let refused = try await routing.ensureAgentWorkspaceWindow(disabled, sourceWindowID: nil, canDispatch: { true }) { _ in
+                    XCTFail("Disabled reservation must not dispatch or create a replacement")
+                    return false
+                }
+                XCTAssertEqual(refused, .failed)
+            } else {
+                let live = try XCTUnwrap(owner.allWindows.first)
+                XCTAssertTrue(try routing.resolveWindowForBinding(windowID: live.windowID) === live)
+            }
+            XCTAssertEqual(owner.sceneHosts.compactMap(\.state).count, liveCount)
+            XCTAssertEqual(owner.dormantHosts.count, 54 - liveCount)
+        }
+    }
+
+    @MainActor
+    func testPendingThirdClaimBlocksInferenceAcrossTwoLiveWindows() async throws {
+        let deadline = AsyncStream<Void>.makeStream()
+        let owner = WindowStatesManager.makeForTesting(
+            windowSessionFileURL: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString),
+            restoreConfiguration: .init(sleepForDeadline: { _ in
+                for await _ in deadline.stream {}
+            })
+        )
+        let contextID = UUID()
+        let target = workspace(name: "Target", root: "/fixture/target", contextID: contextID)
+        let first = try await makeWindow(activeWorkspace: target)
+        let second = try await makeWindow(activeWorkspace: workspace(name: "Other", root: "/fixture/other", contextID: UUID()))
+        let third = makeWindowInstance()
+        addTeardownBlock { @MainActor in
+            await first.tearDown()
+            await second.tearDown()
+            await third.tearDown()
+        }
+        owner.allWindows = [first, second]
+        let routing = WindowRoutingService(windowStates: owner, networkMgr: ServerNetworkManager.shared)
+        XCTAssertEqual(try routing.test_resolveContextIDBindTarget(contextID: contextID, connectionPreferredWindowID: nil).windowID, first.windowID)
+        func assertExplicitOnly() {
+            XCTAssertThrowsError(try routing.test_resolveContextIDBindTarget(contextID: contextID, connectionPreferredWindowID: nil))
+            XCTAssertEqual(try routing.resolveContextIDBindTarget(contextID: contextID, windowID: first.windowID, connectionPreferredWindowID: nil).windowID, first.windowID)
+        }
+
+        owner.restoreCoordinator.beginLoading(awaitNativeRestoration: true)
+        defer { owner.restoreCoordinator.cancelForTermination() }
+        var entry = WindowSessionEntry(
+            windowKind: .standard, workspaceID: target.id, workspaceName: target.name,
+            isEphemeral: false, primaryRepoPath: nil, lastFocused: false,
+            workspaceInstanceNumber: 2, mcpToolsEnabled: true, isMiniaturized: false
+        )
+        entry.sceneID = UUID()
+        owner.restoreCoordinator.finishLoading(entries: [entry])
+        XCTAssertEqual(owner.routingSceneCount, 2)
+        XCTAssertEqual(owner.restoreCoordinator.persistenceGate.pendingRestoreEntryCount, 1)
+        assertExplicitOnly()
+
+        // Hold the eager switch after assignment, when the last unclaimed row has gone.
+        owner.allWindows = [first, second, third]
+        var finish: (@MainActor () -> Void)?
+        owner.restoreCoordinator.applyEntry = { _, _, _, completion in finish = completion }
+        XCTAssertTrue(owner.restoreCoordinator.windowRegistered(windowID: third.windowID, intent: .nativeRestored, sceneID: entry.sceneID))
+        XCTAssertEqual(owner.restoreCoordinator.persistenceGate.pendingRestoreEntryCount, 0)
+        XCTAssertEqual(owner.restoreCoordinator.persistenceGate.restoringWindowIDs, [third.windowID])
+        assertExplicitOnly()
+
+        let admitted = await owner.restoreCoordinator.acquireDispatch(windowID: third.windowID)
+        XCTAssertTrue(admitted)
+        let complete = try XCTUnwrap(finish)
+        _ = third.restoreLifetime.accept(entry, completion: complete)
+        let dispatch = try XCTUnwrap(third.restoreLifetime.takePendingForDispatch())
+        deadline.continuation.finish()
+        try await AsyncTestWait.waitUntil("restore deadline fired") { owner.restoreCoordinator.deadlineExpired }
+        XCTAssertFalse(owner.restoreCoordinator.persistenceGate.isRestoreInProgress)
+        XCTAssertFalse(third.hasUnfinishedRestoreExecution)
+        assertExplicitOnly()
+
+        third.restoreLifetime.finishDispatch(acceptanceSequence: dispatch.acceptanceSequence)
+        dispatch.completion?()
+        owner.restoreCoordinator.releaseDispatch(windowID: third.windowID)
+        XCTAssertEqual(try routing.test_resolveContextIDBindTarget(contextID: contextID, connectionPreferredWindowID: nil).windowID, first.windowID)
+
+        // A failed catalog releases its completion but can still retry this entry.
+        _ = third.restoreLifetime.accept(entry, completion: nil)
+        _ = third.restoreLifetime.releasePendingCompletion()
+        XCTAssertFalse(third.hasUnfinishedRestoreExecution)
+        XCTAssertTrue(third.restoreLifetime.hasPendingEntry)
+        assertExplicitOnly()
+        _ = third.restoreLifetime.retirePending()
+        XCTAssertEqual(try routing.test_resolveContextIDBindTarget(contextID: contextID, connectionPreferredWindowID: nil).windowID, first.windowID)
+    }
 
     @MainActor
     func testContextIDBindIgnoresPreferredInactiveWorkspaceMatch() async throws {

@@ -215,6 +215,12 @@ final class AgentSessionLinkRuntimeBridge {
         let assertionGeneration: UInt64?
         let observerEndpoint: DomainAgentSessionLinkEndpointIdentity
         let targetEndpoint: DomainAgentSessionLinkEndpointIdentity
+        enum Restoration: Equatable {
+            case establishing(UUID?)
+            case active
+        }
+
+        var restoration: Restoration?
     }
 
     enum IntentContinuityLookup {
@@ -487,6 +493,8 @@ final class AgentSessionLinkRuntimeBridge {
     /// so a stale cleanup can never commit between the reassertion and the state change that would
     /// have retired it.
     var pairRetirementBarriers: [AgentSessionOversightIntent: PairRetirementLane] = [:]
+    /// Invalidated synchronously before any pair mutation can cross the intent-store actor.
+    var launchDemandIDs: [AgentSessionOversightIntent: UUID] = [:]
     /// Adds and restoration are serialized by semantic UUID pair across preflight, durable assertion,
     /// establishment, and compensation. This is distinct from the retirement lane so Stop can still
     /// settle an in-flight establishment without deadlocking its rollback.

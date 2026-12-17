@@ -34,7 +34,13 @@ package final class DomainWorkspacePublicationFence: @unchecked Sendable {
     #endif
 }
 
-package struct DomainWorkspaceStore: Sendable {
+package struct DomainDormantWorkspaceBatch {
+    package let snapshots: [UUID: DomainWorkspaceSnapshot]
+    package let fence: DomainWorkspacePublicationFence
+    package let invalidations: AsyncStream<Void>
+}
+
+package struct DomainWorkspaceStore {
     private let authority: DomainWorkspaceContextAuthority
 
     init(authority: DomainWorkspaceContextAuthority) {
@@ -335,7 +341,17 @@ package struct DomainWorkspaceStore: Sendable {
         await authority.canonicalWorkspaceSnapshot(workspaceID)
     }
 
-    /// Read a bounded set of canonical membership carriers in one actor turn.
+    /// Dormant windows have no presentation bridge to join initial catalog loading.
+    package func readyCanonicalWorkspaceSnapshot(_ workspaceID: UUID) async -> DomainWorkspaceSnapshot? {
+        await authority.bootstrap()
+        return await authority.canonicalWorkspaceSnapshot(workspaceID)
+    }
+
+    /// One launch owner watches only the canonical records still represented by shells.
+    package func observeDormantWorkspaces(_ ids: Set<UUID>) async throws -> DomainDormantWorkspaceBatch {
+        try await authority.observeDormantWorkspaces(ids)
+    }
+
     package func canonicalWorkspaceSnapshots(_ workspaceIDs: Set<UUID>) async -> [UUID: DomainWorkspaceSnapshot] {
         await authority.canonicalWorkspaceSnapshots(workspaceIDs)
     }
@@ -689,6 +705,7 @@ actor DomainWorkspaceContextAuthority {
 
     @discardableResult
     private func removeCanonicalRecord(_ id: UUID) -> WorkspaceRecord? {
+        if dormantObservation?.ids.contains(id) == true { invalidateDormantObservation() }
         invalidateCanonicalPublication(for: id)
         guard let previous = records.removeValue(forKey: id) else { return nil }
         workspaceExecutionRevisionFloor[id] = max(
@@ -761,12 +778,33 @@ actor DomainWorkspaceContextAuthority {
     /// overlay is routing-only and must never leak into recovery health or revision baselines.
     func canonicalWorkspaceSnapshots(_ workspaceIDs: Set<UUID>) -> [UUID: DomainWorkspaceSnapshot] {
         var snapshots: [UUID: DomainWorkspaceSnapshot] = [:]
-        for id in workspaceIDs { snapshots[id] = canonicalWorkspaceSnapshot(id) }
+        for id in workspaceIDs {
+            snapshots[id] = canonicalWorkspaceSnapshot(id)
+        }
         return snapshots
     }
 
     func canonicalWorkspaceSnapshot(_ workspaceID: UUID) -> DomainWorkspaceSnapshot? {
         records[workspaceID].map(makeSnapshot)
+    }
+
+    private var dormantObservation: (ids: Set<UUID>, fence: DomainWorkspacePublicationFence, changes: AsyncStream<Void>.Continuation)?
+
+    func observeDormantWorkspaces(_ ids: Set<UUID>) throws -> DomainDormantWorkspaceBatch {
+        try Task.checkCancellation()
+        invalidateDormantObservation()
+        let fence = DomainWorkspacePublicationFence()
+        let (stream, changes) = AsyncStream<Void>.makeStream()
+        if !ids.isEmpty { dormantObservation = (ids, fence, changes) }
+        return .init(snapshots: canonicalWorkspaceSnapshots(ids), fence: fence, invalidations: stream)
+    }
+
+    private func invalidateDormantObservation() {
+        guard let observation = dormantObservation else { return }
+        dormantObservation = nil
+        observation.fence.invalidate()
+        observation.changes.yield(())
+        observation.changes.finish()
     }
 
     private var canonicalPublication: (UUID, DomainWorkspacePublicationFence)?
@@ -852,6 +890,11 @@ actor DomainWorkspaceContextAuthority {
         replacement.diagnosticLastSave = current?.diagnosticLastSave
         updateWorkspaceLocationIndex(previous: current, next: replacement)
         if current?.document != replacement.document { invalidateCanonicalPublication(for: workspaceID) }
+        if dormantObservation?.ids.contains(workspaceID) == true,
+           current?.document != replacement.document || current?.revisions != replacement.revisions || current?.health != replacement.health
+        {
+            invalidateDormantObservation()
+        }
         records[workspaceID] = replacement
     }
 
@@ -3806,7 +3849,7 @@ actor DomainWorkspaceContextAuthority {
         let code: DomainCommandErrorCode = switch error {
         case DomainPersistenceError.lockTimedOut: .lockTimedOut
         case DomainPersistenceError.cancelled: .cancelled
-        case DomainPersistenceError.recoveryBackupRequired(_, _): .recoveryBackupRequired
+        case DomainPersistenceError.recoveryBackupRequired: .recoveryBackupRequired
         default: .persistenceFailure
         }
         var location: DomainDurableReplacement.Location?

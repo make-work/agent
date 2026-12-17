@@ -611,6 +611,7 @@ package extension ToolOutputFormatter {
         package let isCurrentWindow: Bool
         package let workspace: WorkspaceDTO?
         package let activeContextID: String?
+        package let dormant: Bool?
         package let tabs: [BindContextTabDTO]
 
         package struct WorkspaceDTO: Decodable {
@@ -623,7 +624,7 @@ package extension ToolOutputFormatter {
             case isCurrentWindow = "is_current_window"
             case workspace
             case activeContextID = "active_context_id"
-            case tabs
+            case tabs, dormant
         }
     }
 
@@ -715,6 +716,10 @@ package extension ToolOutputFormatter {
                 if window.isCurrentWindow { title += " [current]" }
                 if let workspaceName = window.workspace?.name, !workspaceName.isEmpty {
                     title += " • workspace: \(workspaceName)"
+                }
+                if window.dormant == true {
+                    out.append(title + " [dormant]")
+                    continue
                 }
                 let tabCount = window.tabs.count
                 if useCompactFormat {

@@ -200,7 +200,7 @@ extension AgentSessionLinkRuntimeBridge {
         let candidates = host.agentSessionLinkCandidates()
         return surviving.compactMap { survivor in
             let (lease, state) = survivor
-            guard !registry.blocksNewOversight(sessionID: lease.observer.sessionID),
+            guard restorationAllowsDelivery(lease.reference), !registry.blocksNewOversight(sessionID: lease.observer.sessionID),
                   !registry.blocksNewOversight(sessionID: lease.target.sessionID),
                   let observer = candidates.first(where: { $0.domainEndpoint == lease.observer }),
                   AgentSessionLinkEndpointEligibility.observerOperationEligibility(
@@ -247,7 +247,8 @@ extension AgentSessionLinkRuntimeBridge {
         let candidates = host.agentSessionLinkCandidates()
         var inspections: [UUID: AgentSessionLinkPendingInteractionInspection] = [:]
         for lease in leases {
-            guard let candidate = candidates.first(where: { $0.domainEndpoint == lease.target }),
+            guard restorationAllowsDelivery(lease.reference),
+                  let candidate = candidates.first(where: { $0.domainEndpoint == lease.target }),
                   targetResolveFailure(for: candidate, observerSessionID: lease.observer.sessionID) == nil,
                   let observer = candidates.first(where: { $0.domainEndpoint == lease.observer }),
                   AgentSessionLinkEndpointEligibility.observerOperationEligibility(
@@ -277,6 +278,7 @@ extension AgentSessionLinkRuntimeBridge {
             let reference = DomainAgentSessionLinkReference(linkID: lease.linkID, generation: lease.linkGeneration)
             guard lease.observer == observer, lease.target.sessionID == state.sessionID,
                   lease.linkID == state.linkID, lease.linkGeneration == state.linkGeneration,
+                  restorationAllowsDelivery(reference),
                   lanes[reference] == lease.target, chains[state.sessionID]?.endpoint == lease.target,
                   state.snapshot.status == .running, !state.snapshot.hasPendingInteraction,
                   lastPublishedSnapshotBySession[state.sessionID] == state.snapshot,
@@ -379,7 +381,8 @@ extension AgentSessionLinkRuntimeBridge {
     }
 
     private func managementLeaseEndpointsAreStillAuthorized(_ lease: DomainAgentSessionLinkLease) -> Bool {
-        guard !isFrozenForTermination, lease.capability == .manage, let host else { return false }
+        guard !isFrozenForTermination, lease.capability == .manage, let host,
+              restorationAllowsDelivery(lease.reference) else { return false }
         guard managementEndpointsAreEligible(
             observerEndpoint: lease.observer,
             targetEndpoint: lease.target,
@@ -684,7 +687,8 @@ extension AgentSessionLinkRuntimeBridge {
               notices.canConsumeLocalInputs(decoration.requirements.map(\.offer.range)) else { return false }
         return decoration.requirements.allSatisfy { requirement in
             let range = requirement.offer.range
-            guard let snapshot = host.agentSessionLinkLocalInputSnapshot(for: range.target, includeRecords: true),
+            guard restorationAllowsDelivery(range.reference),
+                  let snapshot = host.agentSessionLinkLocalInputSnapshot(for: range.target, includeRecords: true),
                   snapshot.epoch == range.indexEpoch, snapshot.producedThrough >= range.throughOrdinal else { return false }
             return requirement.renderedRecords.allSatisfy { frozen in
                 snapshot.records.contains(where: {
@@ -707,7 +711,9 @@ extension AgentSessionLinkRuntimeBridge {
         guard !isFrozenForTermination, let host,
               let candidate = host.agentSessionLinkCandidate(for: observer, includeLocation: false),
               Self.passiveDeliveryIsPermitted(for: candidate) else { return nil }
-        return await authority.managedObservationAuthorizations(observer: observer, requirements: requirements)
+        guard let proofs = await authority.managedObservationAuthorizations(observer: observer, requirements: requirements),
+              proofs.allSatisfy({ restorationAllowsDelivery($0.lease.reference) }) else { return nil }
+        return proofs
     }
 
     func proveLocalInputRead(_ decoration: AgentSessionLinkLocalInputDecoration, observer: DomainAgentSessionLinkEndpointIdentity) async -> Bool {
@@ -755,6 +761,7 @@ extension AgentSessionLinkRuntimeBridge {
     ) -> AgentSessionLinkPassiveStatusNotices.Snapshot? {
         let endpoint = candidate.domainEndpoint
         let existing = passiveNoticesByObserver[endpoint]
+        let samples = samples.filter { restorationAllowsDelivery($0.reference) }
         guard existing != nil || !samples.isEmpty else { return nil }
         // Eligibility is re-read after this pass's authority hop rather than taken from the candidate
         // captured before it. Eligibility produces no authority event and no revision to compare, so

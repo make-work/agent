@@ -5,6 +5,25 @@ import RepoPromptMCPToolOutput
 import XCTest
 
 final class MCPToolOutputContractTests: XCTestCase {
+    func testDormantWindowsOmitUnverifiedTabCountsInBothLayouts() throws {
+        let shell: Value = .object([
+            "window_id": .int(17), "is_current_window": .bool(false), "tabs": .array([]), "dormant": .bool(true)
+        ])
+        let live: Value = .object(["window_id": .int(1), "is_current_window": .bool(true), "tabs": .array([])])
+        for compact in [true, false] {
+            let blocks = ToolOutputFormatter.buildContentBlocks(
+                toolName: "bind_context", args: ["op": .string("list")],
+                result: .object([
+                    "binding": .object(["binding_kind": .string("unbound")]),
+                    "windows": .array(compact ? [live, shell] : [shell])
+                ]), emitResources: false, devinCatalog: { nil }, codexCatalogRecords: { [] }
+            )
+            guard case let .text(text, _, _) = try XCTUnwrap(blocks.first) else { return XCTFail("Missing window list") }
+            XCTAssertTrue(text.contains("Window `17` [dormant]"))
+            XCTAssertEqual(text.components(separatedBy: "0 tabs").count, compact ? 2 : 1)
+        }
+    }
+
     func testUnrelatedToolResultsDoNotLoadModelCatalogs() {
         let result: Value = .object(["text": .string("ok")])
         let cases: [(String, [String: Value])] = [

@@ -726,7 +726,7 @@ extension AgentSessionLinkRuntimeBridge {
         // First restoration/expectation fence: the incarnations resolved here must be byte-for-byte
         // the ones the caller proved before entering this transaction.
         if let proof,
-           !proof.matches(observer: observer, target: target) || launchCoordinator?.isPausedForWorkspaceSwitch(pair: pair) == true
+           !proof.matches(observer: observer, target: target) || !restorationPlacementMatches(proof, pair: pair)
         {
             return EstablishmentResult(outcome: .failed(.rebinding))
         }
@@ -760,6 +760,12 @@ extension AgentSessionLinkRuntimeBridge {
         {
             return EstablishmentResult(outcome: .failed(.rebinding))
         }
+        let automaticProof = proof.flatMap { $0.requireObserverAuthoritative ? $0 : nil }
+        @MainActor func automaticProofDrifted() -> Bool {
+            guard let automaticProof else { return false }
+            return !restorationPlacementMatches(automaticProof, pair: pair)
+        }
+        guard !automaticProofDrifted() else { return EstablishmentResult(outcome: .failed(.rebinding)) }
         let capturedBookkeeping = bookkeepingByReference
         let reservation: DomainAgentSessionLinkPendingReservation
         var collateralRevocations: [DomainAgentSessionLinkRevocationNotice] = []
@@ -781,7 +787,8 @@ extension AgentSessionLinkRuntimeBridge {
                 token: token,
                 assertionGeneration: assertionGeneration,
                 observerEndpoint: observerEndpoint,
-                targetEndpoint: targetEndpoint
+                targetEndpoint: targetEndpoint,
+                restoration: automaticProof.map { .establishing($0.dormantGeneration) }
             )
             #if DEBUG
                 await test_afterReservationBeforeActivation?(pair)
@@ -857,7 +864,8 @@ extension AgentSessionLinkRuntimeBridge {
                 token: token,
                 assertionGeneration: assertionGeneration,
                 observerEndpoint: observerEndpoint,
-                targetEndpoint: targetEndpoint
+                targetEndpoint: targetEndpoint,
+                restoration: automaticProof == nil ? nil : bookkeepingByReference[reference]?.restoration
             )
             await sweepKnownEndpointsForMembershipRefresh()
             await requestProjectionRefresh(.sessions([observerEndpoint.sessionID, targetEndpoint.sessionID]))
@@ -868,7 +876,9 @@ extension AgentSessionLinkRuntimeBridge {
             // Last suspension before success. Deletion is checked after the token hop so a commit
             // during that hop cannot slip through.
             if let failure = await existingGrantClosureFailure() { return failure }
-            guard !expectedEndpoints.requiresLiveRecheck || liveCandidatesStillMatch(expectedEndpoints, pair: pair) else {
+            guard !automaticProofDrifted(),
+                  !expectedEndpoints.requiresLiveRecheck || liveCandidatesStillMatch(expectedEndpoints, pair: pair)
+            else {
                 return EstablishmentResult(outcome: .failed(.rebinding), preservesDurableIntentOnFailure: true)
             }
             return EstablishmentResult(
@@ -888,6 +898,11 @@ extension AgentSessionLinkRuntimeBridge {
                 await authority.abandonReservation(reservation)
                 bookkeepingByReference.removeValue(forKey: Self.reference(for: reservation))
                 return EstablishmentResult(outcome: .failed(.closing))
+            }
+            if automaticProofDrifted() {
+                await authority.abandonReservation(reservation)
+                bookkeepingByReference.removeValue(forKey: Self.reference(for: reservation))
+                return EstablishmentResult(outcome: .failed(.rebinding))
             }
             return nil
         }
@@ -932,7 +947,7 @@ extension AgentSessionLinkRuntimeBridge {
         // pending proof, and reauthorizing that would grant against a transcript this process has
         // not proved it read.
         if let proof,
-           !proof.matches(observer: liveObserver, target: liveTarget) || launchCoordinator?.isPausedForWorkspaceSwitch(pair: pair) == true
+           !proof.matches(observer: liveObserver, target: liveTarget) || !restorationPlacementMatches(proof, pair: pair)
         {
             await authority.abandonReservation(reservation)
             bookkeepingByReference.removeValue(forKey: Self.reference(for: reservation))
@@ -970,14 +985,14 @@ extension AgentSessionLinkRuntimeBridge {
         /// this transaction owner: it revokes only this activation's own grant and compensates only
         /// its own fresh durable insert.
         func settleStaleLaneActivation(_ value: DomainAgentSessionLinkActivation) async -> EstablishmentResult? {
-            guard expectedEndpoints.requiresLiveRecheck,
-                  !liveCandidatesStillMatch(expectedEndpoints, pair: pair) else { return nil }
+            guard automaticProofDrifted() || (expectedEndpoints.requiresLiveRecheck && !liveCandidatesStillMatch(expectedEndpoints, pair: pair)) else { return nil }
             host.agentSessionLinkReleasePromptInventoryHold(hold, for: observerEndpoint, publishing: nil)
             bookkeepingByReference.removeValue(forKey: Self.reference(for: reservation))
             let reference = Self.reference(for: value.grant)
             bookkeepingByReference[reference] = ReferenceBookkeeping(
                 pair: pair, token: token, assertionGeneration: assertionGeneration,
-                observerEndpoint: value.grant.observer, targetEndpoint: value.grant.target
+                observerEndpoint: value.grant.observer, targetEndpoint: value.grant.target,
+                restoration: automaticProof.map { .establishing($0.dormantGeneration) }
             )
             await revoke(reference: reference, settlesDurableIntent: false)
             return EstablishmentResult(outcome: .failed(.rebinding))
@@ -1025,7 +1040,8 @@ extension AgentSessionLinkRuntimeBridge {
             token: token,
             assertionGeneration: assertionGeneration,
             observerEndpoint: activation.grant.observer,
-            targetEndpoint: activation.grant.target
+            targetEndpoint: activation.grant.target,
+            restoration: automaticProof.map { .establishing($0.dormantGeneration) }
         )
 
         #if DEBUG
@@ -1141,14 +1157,76 @@ extension AgentSessionLinkRuntimeBridge {
         )
     }
 
+    enum LaunchPlacementCheck {
+        case observerDemand, targetPreparation
+    }
+
+    /// Descriptors include unhydrated tabs; writers can also exist without a window. Count
+    /// dormant claims in addition to either view, never as candidates for resolution.
+    func launchPlacementsAreUnambiguous(
+        _ pair: AgentSessionOversightIntent, coverage: AgentSessionDormantCoverage, check: LaunchPlacementCheck
+    ) -> Bool {
+        guard let host, host.agentSessionLinkRestoreTopologyState().admitsAutomaticRestore else { return false }
+        let discovery = host.agentSessionLinkDiscoveryStates()
+        guard check == .observerDemand || !discovery.isEmpty, discovery.allSatisfy(\.isComplete) else { return false }
+        let ids: Set<UUID> = [pair.observerSessionID, pair.targetSessionID]
+        let candidates = host.agentSessionLinkCandidates(forSessionIDs: ids, includeLocation: false)
+        let descriptors = host.agentSessionLinkComposeTabDescriptors()
+        for id in ids {
+            let tabs = descriptors.lazy.count(where: { $0.sessionID == id })
+            let writers = candidates[id]?.count ?? 0
+            let dormant = coverage.counts[id] ?? 0
+            if check == .targetPreparation, id == pair.targetSessionID {
+                // Registration can expose our provisional writer before the matching shell
+                // claim is discounted. Only preparation may overlap; never grant on this basis.
+                guard tabs == 0, writers <= 1, dormant <= 1 else { return false }
+                continue
+            }
+            guard max(tabs, writers) + dormant <= 1 else { return false }
+            if check == .targetPreparation {
+                guard writers == 1, candidates[id]?.first?.isClosing == false else { return false }
+            }
+        }
+        return true
+    }
+
+    private func restorationPlacementMatches(_ proof: AgentSessionOversightRestorationProof, pair: AgentSessionOversightIntent) -> Bool {
+        guard launchCoordinator?.isPausedForWorkspaceSwitch(pair: pair) != true else { return false }
+        // Fresh lane creation also carries a proof, but not launch discovery authority.
+        guard proof.requireObserverAuthoritative else { return true }
+        guard !isFrozenForTermination, Self.deletionRefusal(for: pair) == nil,
+              let coverage = host?.agentSessionLinkDormantCoverage(), coverage.generation == proof.dormantGeneration else { return false }
+        return hasCompleteDiscovery(pair, coverage: coverage)
+    }
+
+    /// Fence only automatic grants, including the interval while activation is suspended.
+    /// Once established, use fresh coverage so unrelated shell changes need no new grant.
+    func restorationAllowsDelivery(_ reference: DomainAgentSessionLinkReference) -> Bool {
+        guard let record = bookkeepingByReference[reference], let restoration = record.restoration else { return true }
+        guard !isFrozenForTermination, Self.deletionRefusal(for: record.pair) == nil,
+              let coverage = host?.agentSessionLinkDormantCoverage() else { return false }
+        if case let .establishing(generation) = restoration, generation != coverage.generation { return false }
+        return hasCompleteDiscovery(record.pair, coverage: coverage)
+    }
+
+    /// Existing endpoint gates already validate both live incarnations. Only unseen claims
+    /// and incomplete discovery can invalidate those proofs without changing the writers.
+    private func hasCompleteDiscovery(_ pair: AgentSessionOversightIntent, coverage: AgentSessionDormantCoverage) -> Bool {
+        guard let host, host.agentSessionLinkRestoreTopologyState().admitsAutomaticRestore,
+              coverage.counts[pair.observerSessionID, default: 0] == 0,
+              coverage.counts[pair.targetSessionID, default: 0] == 0 else { return false }
+        let discovery = host.agentSessionLinkDiscoveryStates()
+        return !discovery.isEmpty && discovery.allSatisfy(\.isComplete)
+    }
+
     /// Whether both proved incarnations are still live with the same authoritative hydration proof.
     func liveCandidatesStillMatch(_ proof: AgentSessionOversightRestorationProof) -> Bool {
         let pair = AgentSessionOversightIntent(
             observerSessionID: proof.observerEndpoint.sessionID,
             targetSessionID: proof.targetEndpoint.sessionID
         )
-        guard launchCoordinator?.isPausedForWorkspaceSwitch(pair: pair) != true,
-              let host,
+        guard restorationPlacementMatches(proof, pair: pair) else { return false }
+        guard let host,
               let observer = host.agentSessionLinkCandidate(for: proof.observerEndpoint, includeLocation: true),
               let target = host.agentSessionLinkCandidate(for: proof.targetEndpoint, includeLocation: true)
         else { return false }

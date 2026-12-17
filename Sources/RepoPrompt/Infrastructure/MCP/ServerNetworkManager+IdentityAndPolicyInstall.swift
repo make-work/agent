@@ -119,7 +119,7 @@ extension ServerNetworkManager {
     }
 
     @MainActor
-    static func collectMatchesForContextID(_ connectionID: UUID, contextID: UUID) async -> [MCPContextBindingMatch] {
+    static func collectMatchesForContextID(_ connectionID: UUID, contextID: UUID, requestedWindowID: Int? = nil) async -> [MCPContextBindingMatch] {
         let snapshots = await bindingSnapshots(for: connectionID)
         let authoritative = snapshots.first { $0.binding.explicitlyBound && $0.binding.runID == nil }
             ?? snapshots.first { $0.binding.runID != nil }
@@ -131,7 +131,10 @@ extension ServerNetworkManager {
                 return [.init(windowID: routeID, tabID: contextID, workspaceID: workspaceID, workspaceName: name, repoPaths: binding.repoPaths)]
             }
         }
-        return WindowStatesManager.shared.allWindows.compactMap { window in
+        let manager = WindowStatesManager.shared
+        guard requestedWindowID != nil || manager.routingInventoryComplete && manager.routingSceneCount == manager.allWindows.count else { return [] }
+        return manager.allWindows.compactMap { window in
+            guard requestedWindowID == nil || window.windowID == requestedWindowID else { return nil }
             guard let candidate = window.workspaceManager.bindingCandidate(forContextID: contextID) else { return nil }
             return .init(
                 windowID: window.windowID,
@@ -144,11 +147,19 @@ extension ServerNetworkManager {
     }
 
     var bindingResolver: MCPBindingResolver {
+        bindingResolver(requestedWindowID: nil)
+    }
+
+    func bindingResolver(requestedWindowID: Int?) -> MCPBindingResolver {
         MCPBindingResolver(
-            collectMatchesForContextID: Self.collectMatchesForContextID,
+            collectMatchesForContextID: { connection, context in
+                await Self.collectMatchesForContextID(connection, contextID: context, requestedWindowID: requestedWindowID)
+            },
             collectMatchesForWorkingDirs: { workingDirs in
                 await MainActor.run {
-                    WindowStatesManager.shared.allWindows.flatMap { windowState in
+                    let manager = WindowStatesManager.shared
+                    guard manager.routingInventoryComplete, manager.routingSceneCount == manager.allWindows.count else { return [] }
+                    return manager.allWindows.flatMap { windowState in
                         windowState.workspaceManager.bindingCandidates(matchingWorkingDirs: workingDirs, includeHidden: false).map { candidate in
                             MCPContextBindingMatch(
                                 windowID: windowState.windowID,

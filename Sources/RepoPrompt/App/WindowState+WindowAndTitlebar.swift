@@ -12,150 +12,6 @@ import SwiftUI
 extension WindowState {
     // MARK: - Window Management
 
-    func observeSceneMove(_ window: NSWindow) {
-        guard let sample = sceneSample, !isClosing, !sceneReady else { return }
-        if !sample.moved {
-            sample.moved = true
-            sample.state = self
-            windowStatesManager?.restoreCoordinator.observeScene(sample, windowID: windowID) { [weak self] in
-                self?.reconcileScene()
-            }
-        }
-        // Install before the debounced attachment so a native decode can be witnessed.
-        ensureWindowDelegateProxy(for: window)
-    }
-
-    func receiveScene(_ binding: Binding<UUID?>, attached: Bool = false) {
-        guard let sample = sceneSample, !isClosing else { return }
-        let key = binding.wrappedValue
-        let previous = sample.observedKey
-        if attached, !sample.attached {
-            sample.attached = true
-            sample.attachment = key
-        }
-        if sceneReady {
-            if key != sceneID { sample.changed = true }
-            windowStatesManager?.restoreCoordinator.didSynchronize(windowID, matches: key == sceneID)
-            return
-        }
-        if let key {
-            if let previous, previous != key {
-                sample.changed = true
-            }
-            sample.external = key
-        }
-        sceneBinding = binding
-        reconcileScene()
-    }
-
-    func reconcileScene(adopt: Bool = false) {
-        guard let manager = windowStatesManager, !manager.isTerminating, !isClosing, !sceneReady,
-              let sample = sceneSample, sample.attached, let binding = sceneBinding, let window = nsWindow else { return }
-        let coordinator = manager.restoreCoordinator
-        let current = binding.wrappedValue
-        let key = current ?? sample.observedKey
-        let opener = AppWindowOpener.shared
-        let issued = key.flatMap { opener.pendingIntent(for: $0) }
-        sample.issued = issued
-        // An anonymous candidate needs a witnessed decode for this exact NSWindow.
-        let decision: WindowRestoreCoordinator.SceneDecision = if adopt {
-            .ordinary
-        } else if sample.conflicts(with: key) {
-            .blocked
-        } else {
-            coordinator.sceneDecision(windowID: windowID, key: key, decoded: decodedWindow === window, issued: issued)
-        }
-        if decision == .launch || decision == .retire,
-           sceneInteracted || !navigationWindowIsUnused || supersededStartupRestore
-        {
-            sceneBlocked = true
-            return
-        }
-        switch decision {
-        case .wait: return
-        case .blocked:
-            sceneBlocked = true
-            return
-        case .retire:
-            guard !sample.retirementRefused, retiringWindow == nil else { return }
-            retiringWindow = window
-            // The binding may still be nil when an earlier observation supplied the identity.
-            retirementKey = current
-            sample.retirementIdentity = key
-            unusedNavigationRequest = sceneID
-            guard takeNavigationCloseIfReady(attached: true) else {
-                refuseSceneRetirement()
-                return
-            }
-            coordinator.beginRetirement(windowID, lastPresenter: manager.allWindows.isEmpty)
-            requestClose()
-            if !isClosing, retiringWindow != nil { refuseSceneRetirement() }
-            return
-        case .exact, .ordinary, .launch: break
-        }
-
-        retiringWindow = nil
-        let intent: MainWindowOpenIntent? = if adopt {
-            .empty
-        } else if decision == .launch {
-            nil
-        } else {
-            opener.claimPendingIntent(for: key) ?? .empty
-        }
-        coordinator.willSynchronize(windowID)
-        coordinator.resolveScene(windowID, issued: issued)
-        finalizeScene(key: adopt ? nil : key, intent: intent)
-        sceneBinding = nil
-        manager.registerWindowState(self)
-        opener.mainWindowRegistered()
-        guard !isClosing else { return }
-        #if DEBUG
-            if AppLaunchConfiguration.current.forcesMCPAutoStart, restoreLifetime.protectedEntry?.mcpToolsEnabled != false {
-                setupMCPAutoStart()
-            }
-        #endif
-        if restoreLifetime.protectedEntry?.mcpToolsEnabled == nil, GlobalSettingsStore.shared.mcpAutoStart() {
-            Task { [weak self] in
-                guard let self, !isClosing, !manager.isTerminating else { return }
-                _ = await mcpServer.setWindowToolsEnabled(true, publishesRequestChange: false)
-            }
-        }
-        guard current != sceneID else {
-            coordinator.didSynchronize(windowID, matches: true)
-            return
-        }
-        Task { @MainActor [weak self, weak window] in
-            guard let self, !isClosing, !manager.isTerminating else { return }
-            guard let window, nsWindow === window, !coordinator.hasCompetingScene(for: sceneID, excluding: windowID) else {
-                coordinator.didSynchronize(windowID, matches: false)
-                return
-            }
-            if binding.wrappedValue == current {
-                binding.wrappedValue = sceneID
-                window.invalidateRestorableState()
-            }
-            coordinator.didSynchronize(windowID, matches: binding.wrappedValue == sceneID)
-        }
-    }
-
-    func refuseSceneRetirement() {
-        retiringWindow = nil
-        unusedNavigationRequest = nil
-        sceneBlocked = true
-        sceneSample?.retirementRefused = true
-        windowStatesManager?.restoreCoordinator.noteCloseRefusal(windowID)
-    }
-
-    var canRetireScene: Bool {
-        guard let window = retiringWindow, window === nsWindow, !sceneReady, !sceneInteracted,
-              let sceneBinding, let sceneSample, sceneBinding.wrappedValue == retirementKey,
-              !sceneSample.conflicts(with: sceneSample.retirementIdentity), !isClosing, !supersededStartupRestore,
-              windowStatesManager?.isTerminating == false, makeCloseImpactSnapshot().activeItems.isEmpty,
-              mcpServer.closeSafetyState.activeExecutionCount == 0
-        else { return false }
-        return navigationWindowIsUnused
-    }
-
     private var navigationWindowIsUnused: Bool {
         !isClosing && !restoreLifetime.hasAcceptedRestore && !workspaceManager.isSwitchingWorkspace &&
             workspaceManager.activeWorkspaceSwitch == nil && workspaceManager.activeWorkspaceID == nil &&
@@ -196,7 +52,7 @@ extension WindowState {
         case .restore, .nativeRestored: request == sceneID && !supersededStartupRestore
         case .empty, .expiredProgrammatic: false
         case let .mcp(id): request == id
-        case nil: canRetireScene
+        case nil: false
         }
         guard ownsRequest, navigationWindowIsUnused else {
             unusedNavigationRequest = nil
@@ -211,6 +67,7 @@ extension WindowState {
         defer { windowStatesManager?.scheduleMCPApprovalHostUpdate() }
         // Detach path (always do the cleanup even if both are nil)
         if window == nil {
+            windowDelegateProxy?.install(on: nil)
             let oldWindow = nsWindow
             detachTitlebarAccessoryControllers(from: oldWindow)
             nsWindow = nil
@@ -261,127 +118,14 @@ extension WindowState {
         if unusedNavigationRequest != nil {
             Task { @MainActor [weak self] in self?.finishNavigationCleanup() }
         }
-        StartupPhaseLog.mark(.windowAttached, window: windowID)
-    }
-
-    func configureWindowChrome(for window: NSWindow) {
-        window.isRestorable = (windowStatesManager ?? .shared).usesNativeWindowRestoration
-        // Give independently created SwiftUI scenes one explicit main-window tabbing group so
-        // AppKit keeps Merge All Windows available from whichever main window is active.
-        window.tabbingIdentifier = Self.mainWindowTabbingIdentifier
-        window.tabbingMode = .automatic
-
-        // Keep titlebar visually continuous with content (no horizontal separator).
-        window.toolbar?.showsBaselineSeparator = false
-        if #unavailable(macOS 15.0) {
-            window.titleVisibility = .hidden
-        }
-        // SwiftUI can recreate toolbar chrome during toolbar updates; re-apply on next runloop.
-        DispatchQueue.main.async { [weak window] in
-            window?.toolbar?.showsBaselineSeparator = false
-            if #unavailable(macOS 15.0) {
-                window?.titleVisibility = .hidden
-            }
-        }
-    }
-
-    private var sessionWindow: NSWindow? {
-        nsWindow?.tabGroup?.selectedWindow ?? nsWindow
-    }
-
-    var frameDescriptor: String? {
-        if let frame = pendingRestorePlacement?.frame { return NSStringFromRect(frame) }
-        return sessionWindow.map { NSStringFromRect($0.frame) }
-    }
-
-    var sessionMiniaturized: Bool? {
-        pendingRestorePlacement?.isMiniaturized ?? sessionWindow?.isMiniaturized
-    }
-
-    var tabGroupPosition: (group: ObjectIdentifier, index: Int, selected: Bool)? {
-        guard let window = nsWindow,
-              let group = window.tabGroup,
-              group.windows.count > 1,
-              let index = group.windows.firstIndex(of: window)
-        else { return nil }
-        return (ObjectIdentifier(group), index, group.selectedWindow === window)
-    }
-
-    func applyRestorePlacement(_ placement: WindowRestorePlacementPlanner.Placement) {
-        restoredTabOrderIndex = placement.tabOrderIndex
-        pendingRestorePlacement = placement
-        applyPendingRestorePlacementIfPossible()
-    }
-
-    func applyPendingRestorePlacementIfPossible() {
-        guard !isClosing, let placement = pendingRestorePlacement, let window = nsWindow else { return }
-        let manager = windowStatesManager ?? WindowStatesManager.shared
-        if let hostID = placement.tabHostWindowID {
-            if let hostState = manager.window(withID: hostID), !hostState.isClosing {
-                guard let hostWindow = hostState.nsWindow else {
-                    // Host is registered but its NSWindow has not attached yet; wait for reconcile.
-                    return
-                }
-                if hostWindow !== window, let group = hostWindow.tabGroup {
-                    pendingRestorePlacement = nil
-                    let selected = group.selectedWindow.flatMap { $0 === window ? nil : $0 } ?? hostWindow
-                    let siblings = group.windows.filter { $0 !== window }
-                    let index = siblings.firstIndex { tab in
-                        guard let order = manager.allWindows.first(where: { $0.nsWindow === tab })?.restoredTabOrderIndex,
-                              let childOrder = restoredTabOrderIndex else { return false }
-                        return order > childOrder
-                    } ?? siblings.count
-                    if group.windows.firstIndex(of: window) != index {
-                        if group.windows.contains(window) { group.removeWindow(window) }
-                        hostWindow.tabGroup?.insertWindow(window, at: index)
-                    }
-                    guard let group = hostWindow.tabGroup else { return }
-                    if case .restore = openIntent, group.selectedWindow !== selected, group.windows.contains(selected) {
-                        group.selectedWindow = selected
-                    }
-                    return
-                }
-            }
-            // A closed host leaves this window with its own saved placement.
-        }
-        // A typed recovery scene can already be visible or automatically tabbed
-        // by the time SwiftUI hands us its window. Isolate it before moving or
-        // minimizing it so an unrelated frontmost group never goes to the Dock.
-        let mode = window.tabbingMode
-        defer { window.tabbingMode = mode }
-        if case .restore = openIntent {
-            window.tabbingMode = .disallowed
-            if let group = window.tabGroup, group.windows.count > 1 {
-                group.removeWindow(window)
-            }
-        }
-        if let frame = placement.frame {
-            window.setFrame(frame, display: window.isVisible)
-        }
-        pendingRestorePlacement = nil
-        let app = NSApplication.shared
-        let canPresent = app.isActive && app.keyWindow == nil && app.mainWindow == nil && manager.allWindows.count == 1
-        let presentation = placement.presentation(for: openIntent, canPresentInitialWindow: canPresent)
-        switch presentation {
-        case .unchanged: break
-        case .initial: window.makeKeyAndOrderFront(nil)
-        case .background, .miniaturized:
-            if !window.isMiniaturized { window.orderBack(nil) }
-            if presentation == .miniaturized, !window.isMiniaturized { window.miniaturize(nil) }
-        }
+        if sceneSample == nil { StartupPhaseLog.mark(.windowAttached, window: windowID) }
     }
 
     func ensureWindowDelegateProxy(for window: NSWindow) {
-        if let proxy = windowDelegateProxy {
-            if window.delegate !== proxy {
-                proxy.forwardedDelegate = window.delegate
-                window.delegate = proxy
-            }
-        } else {
-            let proxy = InterceptingWindowDelegateProxy(windowState: self, forwardedDelegate: window.delegate)
-            windowDelegateProxy = proxy
-            window.delegate = proxy
+        if windowDelegateProxy == nil {
+            windowDelegateProxy = InterceptingWindowDelegateProxy(windowState: self, forwardedDelegate: window.delegate)
         }
+        windowDelegateProxy?.install(on: window)
     }
 
     func installFocusObservers(for window: NSWindow) {

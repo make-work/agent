@@ -510,6 +510,54 @@ final class AppDomainRuntimeCompositionTests: XCTestCase {
     }
 
     @MainActor
+    func testDormantCoverageCountsInstancesAndInvalidatesBeforeEventDelivery() async throws {
+        let sessionID = UUID()
+        let fixture = try await makeVisibleHostPreparationFixture(activeSessionID: sessionID)
+        let id = fixture.workspace.id
+        let batch = try await fixture.runtime.workspaceStore.observeDormantWorkspaces([id])
+        let before = try XCTUnwrap(batch.snapshots[id])
+        let placements = await DormantOversightObservation.readPlacements(batch.snapshots, owners: [1: id, 2: id])
+        XCTAssertEqual(Set(placements?[sessionID]?.map(\.windowID) ?? []), [1, 2])
+        XCTAssertTrue(batch.fence.publishIfCurrent { true })
+        var peer = fixture.workspace
+        peer.composeTabs[0].activeAgentSessionID = UUID()
+        let document = try DomainWorkspaceAuthorityClient.document(for: peer, fileURL: before.document.fileURL)
+        let outcome = try await fixture.authority.saveFailClosed(
+            document, expectedWorkspaceRevision: before.revisions.workingRevision,
+            expectedContentDigest: before.document.contentDigest
+        )
+        XCTAssertEqual(outcome.saved?.disposition, .applied)
+        XCTAssertFalse(batch.fence.publishIfCurrent { true })
+
+        let original = try XCTUnwrap(JSONSerialization.jsonObject(with: before.document.documentBytes) as? [String: Any])
+        for malformedStash in [false, true] {
+            var object = original
+            if malformedStash {
+                object["stashedTabs"] = "broken"
+            } else {
+                var tabs = try XCTUnwrap(object["composeTabs"] as? [[String: Any]])
+                tabs[0]["promptText"] = 42
+                object["composeTabs"] = tabs
+            }
+            let bytes = try JSONSerialization.data(withJSONObject: object)
+            let document = try DomainWorkspaceDocument.decode(documentBytes: bytes, fileURL: before.document.fileURL)
+            XCTAssertEqual(document.metadata.contexts.first?.activeAgentSessionID, sessionID)
+            XCTAssertTrue(try WorkspaceModel.sessionWorkspace(from: document).composeTabsDecodeWasLossy)
+            let snapshot = DomainWorkspaceSnapshot(document: document, revisions: before.revisions, health: .writable, contexts: before.contexts)
+            let result = await DormantOversightObservation.readPlacements([id: snapshot], owners: [1: id])
+            XCTAssertNil(result)
+        }
+
+        for carrier: Any in ["broken", [["id": peer.composeTabs[0].id.uuidString, "activeAgentSessionID": "invalid"]]] {
+            let data = try JSONSerialization.data(withJSONObject: ["id": id.uuidString, "composeTabs": carrier])
+            let malformed = DomainWorkspaceDocument(workspaceID: id, fileURL: before.document.fileURL, documentBytes: data, metadata: before.document.metadata)
+            let snapshot = DomainWorkspaceSnapshot(document: malformed, revisions: before.revisions, health: .writable, contexts: [])
+            let unknown = await DormantOversightObservation.readPlacements([id: snapshot], owners: [1: id])
+            XCTAssertNil(unknown)
+        }
+    }
+
+    @MainActor
     func testCanonicalLaneRetainsProvisionalBindingAcrossPeerSave() async throws {
         let fixture = try await makeVisibleHostPreparationFixture()
         fixture.apiSettings.isOpenCodeConnected = true
