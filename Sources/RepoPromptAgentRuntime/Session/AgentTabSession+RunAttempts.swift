@@ -1,7 +1,11 @@
 import Foundation
+import OSLog
+import RepoPromptACPProviders
 import RepoPromptAIContracts
 import RepoPromptDomainRuntime
 import RepoPromptInstrumentation
+
+private let quietWakeLogger = Logger(subsystem: "com.repoprompt.agents", category: "AntigravityQuietWake")
 
 @MainActor
 package extension AgentTabSession {
@@ -296,6 +300,16 @@ package extension AgentTabSession {
             )
         }
         if !certified {
+            // The saved canonical reply alone cannot distinguish a withheld hint from a failed seal.
+            if terminalState == .completed, selectedAgent == .antigravity,
+               let last = items.last, last.kind == .assistant,
+               let firstKey = quietLedger.startKey(owner: owner), last.sequenceIndex >= firstKey,
+               last.text == AgentQuietCheckInMode.exactToken,
+               let evidence = quietLedger.tokenEvidenceSummary(owner: owner)
+            {
+                let inventory = acpController.map { String(describing: $0.antigravityToolInventory) } ?? "absent"
+                quietWakeLogger.notice("Uncertified token \(evidence, privacy: .public) inventory=\(inventory, privacy: .public) normal=\(normal) successor=\(hasSuccessor)")
+            }
             quietLedger.settle(
                 owner: owner, terminalState: terminalState, classifiesQuietCheckIn: false,
                 hasSuccessor: hasSuccessor, endKey: nextSequenceIndex - 1,
