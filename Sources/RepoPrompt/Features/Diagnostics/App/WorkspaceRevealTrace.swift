@@ -11,7 +11,7 @@ struct WorkspaceRevealTrace: Sendable {
         case entry, queued, navigationStart, route, catalogReady, restoreStart, restoreEnd
         case resolveStart, resolveEnd, matchStart, matchEnd, savedLookup, savedLookupEnd
         case openStart, opened, ready, switchStart, switchEnd
-        case tabStart, sessionStart, sessionEnd, stashStart, tabSwitch, tabApply, fastState, fileState, recount
+        case tabStart, sessionStart, sessionEnd, stashStart, stashEnd, tabSwitch, tabApply, fastState, fileState, recount
         case hydrationStart, hydrationEnd, selectionStart, focusStart
         case hintApplied, hintFailed, stale, stopped, immediateDone, revealReturned, backgroundRestore
         case request, returned, nextQueue, revealBeforeWaiting
@@ -61,9 +61,10 @@ struct WorkspaceRevealTrace: Sendable {
 
     /// A one-shot run-loop boundary can include queued work and layout. It cannot prove a paint.
     @MainActor func beforeWaiting(_ point: Point) {
-        let observer = CFRunLoopObserverCreateWithHandler(nil, CFRunLoopActivity.beforeWaiting.rawValue, false, Int.max) { _, _ in
+        let observer: CFRunLoopObserver? = CFRunLoopObserverCreateWithHandler(nil, CFRunLoopActivity.beforeWaiting.rawValue, false, Int.max) { _, _ in
             self.mark(point)
         }
+        guard let observer else { return }
         CFRunLoopAddObserver(CFRunLoopGetMain(), observer, .commonModes)
     }
 }

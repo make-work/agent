@@ -449,8 +449,9 @@ final class AppDeepLinkRouter {
                 trace.mark(.backgroundRestore)
                 MCPBackgroundModeCoordinator.shared.restore()
             } else {
-                trace.mark(.request)
-                if window.nsWindow?.isMiniaturized == true { window.nsWindow?.deminiaturize(nil) }
+                let minimized = window.nsWindow?.isMiniaturized == true
+                trace.mark(.request, fields: ["immediate": 0, "minimized": minimized ? 1 : 0])
+                if minimized { window.nsWindow?.deminiaturize(nil) }
                 trace.mark(.focusStart)
                 window.focusWindowIfPossible()
                 trace.mark(.returned)

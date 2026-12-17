@@ -580,7 +580,8 @@ extension WindowState {
         }
         if tabIsStashed {
             trace?.mark(.stashStart)
-            guard await promptManager.restoreStashedComposeTab(containingTabID: tabID) != nil else {
+            defer { trace?.mark(.stashEnd) }
+            guard await promptManager.restoreStashedComposeTab(containingTabID: tabID, trace: trace) != nil else {
                 return .tabUnavailable
             }
         } else if promptManager.activeComposeTabID != tabID {
@@ -599,10 +600,12 @@ extension WindowState {
             guard lookupIsCurrent() else { return .sessionUnavailable }
             // A canonical stash has no active runtime until its tab has been restored.
             if tabIsStashed {
+                trace?.mark(.sessionStart)
                 let result = await agentModeViewModel.activateRoutedAgentSession(
                     tabID: tabID, sessionID: sessionID, workspace: finalWorkspace,
-                    workspaceLink: true, lookup: lookup
+                    workspaceLink: true, lookup: lookup, trace: trace
                 )
+                trace?.mark(.sessionEnd)
                 guard result == .ready else { return agentSessionRouteResult(for: result) }
             }
             guard lookupIsCurrent(), agentModeViewModel.sessions[tabID]?.activeAgentSessionID == sessionID else {

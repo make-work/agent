@@ -731,6 +731,7 @@ import XCTest
                         }
                     }
                     defer { manager.setComposeTabFastStateDidApplyHandlerForTesting(nil) }
+                    markers.withLock { $0.removeAll() }
                     let ordinary = await router.presentWorkspace(route, in: window, trace: .init(receipt: older), isShowing: { $0 === window }) {
                         XCTAssertTrue(applied)
                         XCTAssertTrue(AppDeepLinkRouter.displayedWorkspace(route, windows: [window]) === window)
@@ -742,7 +743,12 @@ import XCTest
                         requests += 1
                     }
                     XCTAssertEqual(ordinary, .revealReturned)
-                    XCTAssertTrue(markers.withLock { $0.contains { $0.contains(" fileState_ms=") } })
+                    let lines = markers.withLock { $0 }
+                    XCTAssertTrue(lines.contains { $0.contains(" fileState_ms=") })
+                    if tab.id == tabs[2].id {
+                        XCTAssertTrue(lines.contains { $0.contains(" hydrationStart_ms=") })
+                        XCTAssertTrue(lines.contains { $0.contains(" hydrationEnd_ms=") })
+                    }
                     XCTAssertEqual(requests, 1)
                     XCTAssertNil(reveal(url, windows: []))
                     XCTAssertNil(reveal(url, windows: [window, window]))
