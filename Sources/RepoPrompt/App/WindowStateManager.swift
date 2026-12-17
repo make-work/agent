@@ -711,12 +711,12 @@ class WindowStatesManager: ObservableObject {
             return host.acceptDormant(entry, placement: placement)
         }
         restoreCoordinator.applyEntry = { [weak self] windowID, entry, snapshotIndex, completion in
-            guard let self, !isTerminating else {
+            guard let self, !isTerminating, let host = sceneHosts.first(where: { $0.windowID == windowID }) else {
                 completion()
                 return
             }
-            if window(withID: windowID) == nil {
-                sceneHosts.first(where: { $0.windowID == windowID })?.materialize(self, alreadyClaimed: true)
+            if host.readyState == nil {
+                host.materialize(self, alreadyClaimed: true)
             }
             guard !isTerminating, let state = window(withID: windowID), !state.isClosing else {
                 completion()
@@ -742,7 +742,7 @@ class WindowStatesManager: ObservableObject {
             reserveRestoredInstanceNumber(windowID: windowID, entry: entry)
             // A returning scene already owns its frame, tab selection and Dock state.
             if state.openIntent == .nativeRestored {
-                state.restoredTabOrderIndex = placement.tabOrderIndex
+                host.restoreNativeTabs(entry, placement: placement)
             } else {
                 state.applyRestorePlacement(placement)
             }

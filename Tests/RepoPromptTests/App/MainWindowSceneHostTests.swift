@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 @testable import RepoPromptApp
 import SwiftUI
 import XCTest
@@ -204,6 +205,82 @@ final class MainWindowSceneHostTests: XCTestCase {
                 owner.unregisterWindowState(state)
                 await state.tearDown()
             }
+        }
+    }
+
+    func testWindowContentViewEagerlyRestoresMinimizedScenesWithMCPDisabled() async {
+        // Exercise both an entirely minimized launch and a minimized sibling of a visible window.
+        for visible in [0, 1] {
+            let owner = manager()
+            let entries = rows(2, visible: visible)
+            let coordinator = owner.restoreCoordinator
+            coordinator.beginLoading(awaitNativeRestoration: true)
+            let hosts = entries.map { entry in
+                WindowContentView.makeSceneHost(
+                    sceneSample: .init(initial: entry.sceneID, stateInitial: entry.sceneID),
+                    windowStatesManager: owner
+                )
+            }
+            let windows = hosts.map { _ in makeWindow() }
+            for (index, host) in hosts.enumerated() {
+                host.attachWindow(windows[index])
+                host.receiveScene(.constant(entries[index].sceneID), attached: true)
+            }
+            XCTAssertTrue(owner.allWindows.isEmpty)
+
+            // Seed a conflicting request before acceptance so the saved opt-out must actively
+            // disable it. This avoids changing global settings or starting a real server.
+            let disabled = expectation(description: "Saved preference overrides the initial MCP request")
+            let apply = coordinator.applyEntry
+            var observation: AnyCancellable?
+            coordinator.applyEntry = { [weak owner] id, entry, index, completion in
+                if entry.sceneID == entries.last?.sceneID, let server = owner?.window(withID: id)?.mcpServer {
+                    server.windowToolsRequested = true
+                    observation = server.windowToolsRequestSubject
+                        .first(where: { !$0 })
+                        .sink { _ in disabled.fulfill() }
+                }
+                apply?(id, entry, index, completion)
+            }
+            coordinator.finishLoading(entries: entries)
+            coordinator.nativeRestorationFinished()
+            coordinator.applyEntry = apply
+
+            // Every saved scene must already be live before a Dock reveal.
+            XCTAssertEqual(owner.allWindows.map(\.windowID), hosts.map(\.windowID))
+            XCTAssertTrue(owner.dormantHosts.isEmpty)
+            XCTAssertEqual(coordinator.dormantCount, 0)
+            for (index, host) in hosts.enumerated() {
+                let entry = entries[index]
+                guard let state = host.readyState else {
+                    XCTFail("Missing live state for saved scene \(index) with \(visible) visible")
+                    continue
+                }
+                XCTAssertTrue(owner.window(withID: host.windowID) === state)
+                XCTAssertTrue(host.presented === state)
+                XCTAssertTrue(state.nsWindow === windows[index])
+                XCTAssertEqual(state.sceneID, entry.sceneID)
+                let saved = state.sessionCaptureCandidate().entry
+                XCTAssertEqual(saved?.workspaceID, entry.workspaceID)
+                XCTAssertEqual(saved?.mcpToolsEnabled, false)
+
+                guard entry.isMiniaturized == true else { continue }
+                NotificationCenter.default.post(
+                    name: NSWindow.didDeminiaturizeNotification, object: windows[index]
+                )
+                host.receiveScene(.constant(entry.sceneID), attached: true)
+                XCTAssertTrue(host.readyState === state)
+                XCTAssertEqual(host.materializationCount, 1)
+            }
+            XCTAssertEqual(owner.captureCurrentSessionForTesting().windows.map(\.sceneID), entries.map(\.sceneID))
+            await fulfillment(of: [disabled], timeout: 5)
+            observation?.cancel()
+            for state in owner.allWindows {
+                _ = await state.mcpServer.windowToolTransitionTail?.value
+                XCTAssertFalse(state.mcpServer.windowToolsAreRequested)
+                XCTAssertNil(owner.mcpEnabledWindow(withID: state.windowID))
+            }
+            await tearDown(owner, windows: windows)
         }
     }
 

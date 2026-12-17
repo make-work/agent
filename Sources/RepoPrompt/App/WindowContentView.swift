@@ -42,9 +42,15 @@ struct WindowContentView: View {
     init(sceneID: Binding<UUID?> = .constant(nil)) {
         _sceneID = sceneID
         let initial = sceneID.wrappedValue
-        _host = StateObject(wrappedValue: MainWindowSceneHost(
-            sceneSample: .init(initial: initial, stateInitial: sceneID.wrappedValue), allowsDormancy: true
+        _host = StateObject(wrappedValue: Self.makeSceneHost(
+            sceneSample: .init(initial: initial, stateInitial: sceneID.wrappedValue)
         ))
+    }
+
+    static func makeSceneHost(
+        sceneSample: WindowRestoreCoordinator.SceneSample, windowStatesManager: WindowStatesManager? = nil
+    ) -> MainWindowSceneHost {
+        MainWindowSceneHost(sceneSample: sceneSample, windowStatesManager: windowStatesManager)
     }
 
     var body: some View {

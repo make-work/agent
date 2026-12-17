@@ -96,7 +96,7 @@ final class MainWindowSceneHost: ObservableObject {
             withdrawIfIdle()
         }
         if let window {
-            if awaitingNativeTabs { observeTabAssembly(window) }
+            if awaitingNativeTabs { observeTabAssembly() }
             observeNativeEvents(window)
             observeSceneMove(window)
             installProxy(window)
@@ -334,18 +334,25 @@ final class MainWindowSceneHost: ObservableObject {
             title = name + (entry.workspaceInstanceNumber.flatMap { $0 > 1 ? " (\($0))" : nil } ?? "")
         }
         if openIntent == .nativeRestored {
-            restoredTabOrderIndex = placement.tabOrderIndex
-            if entry.tabGroup != nil, let window = nsWindow { observeTabAssembly(window) }
+            restoreNativeTabs(entry, placement: placement)
         } else {
             applyRestorePlacement(placement)
         }
         return true
     }
 
+    func restoreNativeTabs(_ entry: WindowSessionEntry, placement: WindowRestorePlacementPlanner.Placement) {
+        placementOwner.restoredTabOrderIndex = placement.tabOrderIndex
+        if entry.tabGroup != nil { observeTabAssembly() }
+    }
+
     /// After the first real group, a missing sibling means detachment, not pending restoration.
-    private func observeTabAssembly(_ window: NSWindow) {
+    private func observeTabAssembly() {
         awaitingNativeTabs = true
+        guard let window = nsWindow else { return }
+        // AppKit can report the join only through the group's membership on the original window.
         tabAssembly = window.publisher(for: \.tabbedWindows)
+            .merge(with: window.publisher(for: \.tabGroup?.windows))
             .first { ($0?.count ?? 0) > 1 }
             .sink { [weak self] _ in self?.awaitingNativeTabs = false }
     }

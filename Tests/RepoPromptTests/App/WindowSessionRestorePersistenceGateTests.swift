@@ -2063,6 +2063,63 @@ final class WindowRestoreCoordinatorTests: XCTestCase {
         XCTAssertTrue(rows.allSatisfy { $0.tabGroup == group && $0.isMiniaturized == true })
     }
 
+    func testEagerNativeTabsSurviveImmediateQuitUnlessDetachedAfterGrouping() async throws {
+        for detach in [false, true] {
+            let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            defer { try? FileManager.default.removeItem(at: url) }
+            let owner = WindowStatesManager.makeForTesting(windowSessionFileURL: url)
+            let entries = ["Left", "Right"].map { name -> WindowSessionEntry in
+                var row = makeEntry(name: name, mcpToolsEnabled: false, tabGroup: 77)
+                row.sceneID = UUID()
+                row.isMiniaturized = true
+                row.isSelectedTab = name == "Right"
+                return row
+            }
+            owner.restoreCoordinator.beginLoading(awaitNativeRestoration: true)
+            owner.restoreCoordinator.finishLoading(entries: entries)
+            _ = NSApplication.shared
+            let windows = entries.map { entry in
+                let host = WindowContentView.makeSceneHost(
+                    sceneSample: .init(initial: entry.sceneID, stateInitial: entry.sceneID), windowStatesManager: owner
+                )
+                let window = MiniaturizedWindow(
+                    contentRect: NSRect(x: 0, y: 0, width: 640, height: 420),
+                    styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false
+                )
+                host.attachWindow(window)
+                host.receiveScene(.constant(entry.sceneID), attached: true)
+                return window
+            }
+            defer { windows.forEach { $0.delegate = nil } }
+            XCTAssertEqual(owner.allWindows.count, 2)
+            XCTAssertTrue(owner.dormantHosts.isEmpty)
+            XCTAssertTrue(windows.allSatisfy { ($0.tabbedWindows?.count ?? 0) < 2 })
+            if detach {
+                windows[0].addTabbedWindow(windows[1], ordered: .above)
+                let group = try XCTUnwrap(windows[0].tabGroup)
+                XCTAssertEqual(group.windows.count, 2)
+                group.removeWindow(windows[1])
+                XCTAssertTrue(windows.allSatisfy { ($0.tabGroup?.windows.count ?? 0) < 2 })
+            }
+            owner.signalTermination(oracleInvocations: OracleBackgroundInvocationRegistry())
+            await owner.persistFrozenWindowSession()
+            for state in owner.allWindows {
+                state.attachWindow(nil)
+                owner.unregisterWindowState(state)
+                await state.tearDown()
+            }
+            let rows = try JSONDecoder().decode(WindowSessionSnapshot.self, from: Data(contentsOf: url)).windows
+            XCTAssertEqual(rows.map(\.sceneID), entries.map(\.sceneID))
+            if detach {
+                XCTAssertTrue(rows.allSatisfy { $0.tabGroup == nil && $0.isSelectedTab == nil })
+            } else {
+                XCTAssertEqual(rows.map(\.isSelectedTab), [false, true])
+                let group = try XCTUnwrap(rows.first?.tabGroup)
+                XCTAssertTrue(rows.allSatisfy { $0.tabGroup == group && $0.isMiniaturized == true })
+            }
+        }
+    }
+
     func testDormantTabsRetainSelectionAndOrderDuringIncompleteAssembly() async throws {
         let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: url) }
