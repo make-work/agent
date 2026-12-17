@@ -63,6 +63,9 @@ class WindowState: ObservableObject {
 
     @Published var isCurrentlyFocused: Bool = false
 
+    /// Ignore older queued tab hints after this window was presented ahead of the queue.
+    var lastFastWorkspaceReveal: (workspaceID: UUID, receipt: DispatchTime)?
+
     /// Per-window teardown guard. Not @Published (we don't want SwiftUI updates during teardown).
     private(set) var isClosing: Bool = false {
         didSet {

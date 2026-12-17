@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 import RepoPromptWorkspaceCore
 
@@ -44,7 +45,7 @@ final class AppDeepLinkRouter {
         await route(url: url, preferredLegacyWindow: nil)
     }
 
-    func route(url: URL, preferredLegacyWindow: WindowState?) async {
+    func route(url: URL, preferredLegacyWindow: WindowState?, receipt: DispatchTime? = nil, revealed: WindowState? = nil) async {
         switch AppDeepLinkRoute.parse(url: url) {
         case let .route(.legacyURL(legacyURL)):
             await routeLegacyURL(legacyURL, preferredWindow: preferredLegacyWindow)
@@ -59,7 +60,7 @@ final class AppDeepLinkRouter {
         case .invalidScopedRoute:
             NSApp.activate(ignoringOtherApps: true)
         case let .route(.workspace(route)):
-            await routeWorkspace(route, sourceURL: url)
+            await routeWorkspace(route, sourceURL: url, receipt: receipt, revealed: revealed)
         case let .route(.sessionLookup(route)):
             await routeSessionLookup(route, sourceURL: url)
         case .invalidSessionLookupRoute, .invalidOversightRoute, .invalidWorkspaceRoute, .unsupported:
@@ -563,15 +564,104 @@ final class AppDeepLinkRouter {
         return tab.activeAgentSessionID == target.tab.activeAgentSessionID
     }
 
-    private func routeWorkspace(_ route: WorkspaceDeepLinkRoute, sourceURL: URL) async {
+    /// Presentation only. An already hydrated transcript must match the live writer, selected
+    /// carrier and URL in one main-actor turn. Never select, hydrate or open on this path.
+    static func displayedWorkspace(_ route: WorkspaceDeepLinkRoute, windows: [WindowState]) -> WindowState? {
         let id = route.workspaceID
-        guard !windowStatesManager.isTerminating, !Task.isCancelled else { return }
-        guard windowStatesManager.allWindows.contains(where: { !$0.isClosing }) else {
-            windowStatesManager.pendingURLs.append(sourceURL)
-            return
+        var target: WindowState?
+        for window in windows where window.workspaceManager.activeWorkspaceID == id {
+            guard target == nil else { return nil }
+            target = window
         }
-        guard await windowStatesManager.workspaceNavigation.begin(id) else { return }
+        guard let target, !target.isClosing, !target.hasUnfinishedRestoreExecution else { return nil }
+        let manager = target.workspaceManager
+        guard manager.isInitialized, !manager.isSwitchingWorkspace, manager.activeWorkspaceSwitch == nil,
+              manager.isWorkspaceAvailableForWindowRestoration(id), manager.domainWorkspaceHealthByID[id]?.acceptsMutations != false,
+              manager.activeWorkspace?.composeTabsDecodeWasLossy == false else { return nil }
+        guard let tab = route.tabID else { return target }
+        let vm = target.agentModeViewModel
+        guard let session = route.sessionID, target.promptManager.activeComposeTabID == tab, manager.activeWorkspace?.activeComposeTabID == tab,
+              vm.isAgentSessionDisplayed(tabID: tab, sessionID: session), vm.isActiveTranscriptPresentationHydrated(for: tab),
+              vm.activeSessionLoadInProgressTabID != tab, !vm.isAwaitingWorkspaceAdoption,
+              vm.preparedSessionRuntimes?.hasPreparedRuntime(session) != true,
+              let carrier = manager.uniqueSessionCarrier(tabID: tab), carrier.workspaceID == id,
+              carrier.stashedTabID == nil, carrier.tab.activeAgentSessionID == session,
+              manager.sessionCarriers(sessionIDs: [session]).count == 1,
+              vm.ownerValidatedSessionIndex[session]?.tabID == tab,
+              case let .unique(writer) = AgentSessionRuntimeStore.shared.resolveWriter(workspaceID: id, sessionID: session),
+              writer.session === vm.sessions[tab], let query = writer.query(), query.commandRejection == nil,
+              writer.session.hasLoadedPersistedState, vm.ui.composer.props.currentTabID == tab,
+              let submit = vm.ui.composer.props.submitTarget, submit.tabID == tab, submit.expectedWriterIdentity == writer.identity,
+              submit.expectedSourceTabSessionIdentity == ObjectIdentifier(writer.session),
+              vm.activeTranscriptPresentation.hydratedPersistentBinding == writer.session.persistentSessionBindingIdentity,
+              vm.activeTranscriptPresentation.hydratedBindingTransitionGeneration == writer.session.bindingTransitionGeneration
+        else { return nil }
+        return target
+    }
+
+    func receiveOpenURLs(_ urls: [URL], receipt: DispatchTime) -> WindowState? {
+        guard urls.count == 1, !windowStatesManager.isTerminating, !windowStatesManager.isLoadingWindowRestoreSnapshot,
+              !MCPBackgroundModeCoordinator.shared.isBackgrounded else { return nil }
+        return Self.revealDisplayedWorkspace(
+            urls[0],
+            windows: windowStatesManager.allWindows,
+            navigation: windowStatesManager.workspaceNavigation,
+            attached: { $0.nsWindow != nil }
+        ) { target in
+            if let id = target.workspaceManager.activeWorkspaceID { target.lastFastWorkspaceReveal = (id, receipt) }
+            Self.reveal(target, receipt: receipt, immediate: true)
+        }
+    }
+
+    static func revealDisplayedWorkspace(
+        _ url: URL, windows: [WindowState], navigation: WorkspaceWindowNavigation,
+        attached: (WindowState) -> Bool, reveal: (WindowState) -> Void
+    ) -> WindowState? {
+        guard case let .route(.workspace(route)) = AppDeepLinkRoute.parse(url: url),
+              let target = displayedWorkspace(route, windows: windows),
+              !target.promptManager.isSwitchingComposeTab, attached(target), navigation.beginIfIdle(route.workspaceID) else { return nil }
+        reveal(target)
+        return target
+    }
+
+    private static func reveal(_ target: WindowState, receipt: DispatchTime, immediate: Bool) {
+        let native = target.nsWindow
+        let minimized = native?.isMiniaturized == true
+        let request = DispatchTime.now()
+        if minimized { native?.deminiaturize(nil) }
+        let activate = DispatchTime.now()
+        target.focusWindowIfPossible()
+        let returned = DispatchTime.now()
+        DispatchQueue.main.async { [weak native] in
+            func ms(_ time: DispatchTime) -> Int {
+                Int((time.uptimeNanoseconds - receipt.uptimeNanoseconds) / 1_000_000)
+            }
+            StartupPhaseLog.mark(.workspaceReveal, fields: [
+                "immediate": immediate ? 1 : 0, "minimized": minimized ? 1 : 0,
+                "request_ms": ms(request), "activate_ms": ms(activate), "returned_ms": ms(returned),
+                "next_turn_ms": ms(.now()), "visible": native?.isVisible == true ? 1 : 0, "key": native?.isKeyWindow == true ? 1 : 0,
+            ])
+        }
+    }
+
+    private func routeWorkspace(_ route: WorkspaceDeepLinkRoute, sourceURL: URL, receipt received: DispatchTime?, revealed: WindowState?) async {
+        let receipt = received ?? .now()
+        let taskEntry = DispatchTime.now()
+        let id = route.workspaceID
+        if revealed == nil {
+            guard !windowStatesManager.isTerminating, !Task.isCancelled else { return }
+            guard windowStatesManager.allWindows.contains(where: { !$0.isClosing }) else {
+                windowStatesManager.pendingURLs.append(sourceURL)
+                return
+            }
+            guard await windowStatesManager.workspaceNavigation.begin(id) else { return }
+        }
+        // A synchronous reveal reserved the same navigation slot before calling AppKit.
         defer { windowStatesManager.workspaceNavigation.end(id) }
+        StartupPhaseLog.mark(.workspaceReveal, fields: [
+            "entry_ms": Int((taskEntry.uptimeNanoseconds - receipt.uptimeNanoseconds) / 1_000_000),
+            "route_ms": Int((DispatchTime.now().uptimeNanoseconds - receipt.uptimeNanoseconds) / 1_000_000)
+        ])
         await windowStatesManager.awaitInitialCatalogForWorkspaceRoutingIfNeeded(workspaceID: id)
         guard !windowStatesManager.isTerminating, !Task.isCancelled else { return }
 
@@ -581,12 +671,6 @@ final class AppDeepLinkRouter {
         }
         func matchingWindow() -> WindowState? {
             guard !windowStatesManager.isLoadingWindowRestoreSnapshot else { return nil }
-            let ordered = NSApp?.orderedWindows ?? []
-            var positions: [ObjectIdentifier: Int] = [:]
-            for (index, window) in ordered.enumerated() {
-                let key = ObjectIdentifier(window.sheetParent ?? window)
-                if positions[key] == nil { positions[key] = index }
-            }
             if let sessionID = route.sessionID, let tabID = route.tabID {
                 let census = AgentSessionCarrierResolver.capture(
                     windows: windowStatesManager.allWindows, sessionIDs: [sessionID], includeRuntimeOwners: true
@@ -596,6 +680,12 @@ final class AppDeepLinkRouter {
                 {
                     return owner.location.window
                 }
+            }
+            let ordered = NSApp?.orderedWindows ?? []
+            var positions: [ObjectIdentifier: Int] = [:]
+            for (index, window) in ordered.enumerated() {
+                let key = ObjectIdentifier(window.sheetParent ?? window)
+                if positions[key] == nil { positions[key] = index }
             }
             return Self.preferredWorkspaceWindow(windowStatesManager.allWindows) { window in
                 guard isShowing(window), !window.hasUnfinishedRestoreExecution, let native = window.nsWindow else { return nil }
@@ -609,15 +699,24 @@ final class AppDeepLinkRouter {
             }
         }
 
-        await Self.routeWorkspaceTarget(resolve: { () -> WorkspaceModel? in
-            let store = AppDomainRuntimeComposition.shared.runtime.workspaceStore
+        func resolve() async -> WorkspaceModel? {
+            let store = workspaceStore ?? AppDomainRuntimeComposition.shared.runtime.workspaceStore
             guard let snapshot = await store.canonicalWorkspaceSnapshot(id), snapshot.health.acceptsMutations,
                   let workspace = try? WorkspaceManagerViewModel.decodeDomainWorkspaceProjection(
                       documentBytes: snapshot.document.documentBytes, fileURL: snapshot.document.fileURL
                   ), workspace.id == id, !workspace.isEphemeral, workspace.consolidatedIntoWorkspaceID == nil,
                   !self.windowStatesManager.isTerminating, !Task.isCancelled else { return nil }
             return workspace
-        }, matchingWindow: matchingWindow, waitForRestore: {
+        }
+        if let revealed {
+            // Never switch back or refocus after the user moved on during the canonical read.
+            guard await resolve() != nil, let tab = route.tabID,
+                  Self.displayedWorkspace(route, windows: windowStatesManager.allWindows) === revealed,
+                  !revealed.promptManager.isSwitchingComposeTab, matchingWindow() === revealed else { return }
+            _ = await revealed.navigateAgentDeepLinkTab(tab, sessionID: route.sessionID, workspaceID: id, workspaceLink: true)
+            return
+        }
+        await Self.routeWorkspaceTarget(resolve: resolve, matchingWindow: matchingWindow, waitForRestore: {
             await windowStatesManager.waitForWindowRestoreBeforeWorkspaceLink(workspaceID: id)
         }, open: { (workspace: WorkspaceModel) -> WindowState? in
             guard !windowStatesManager.isTerminating, let opened = try? await windowStatesManager.openNewMainWindow(
@@ -645,18 +744,31 @@ final class AppDeepLinkRouter {
             return opened
         }, show: { target in
             guard isShowing(target), !windowStatesManager.isTerminating, !Task.isCancelled else { return }
-            if let tabID = route.tabID {
-                _ = await target.navigateAgentDeepLinkTab(tabID, sessionID: route.sessionID, workspaceID: id, workspaceLink: true)
+            await presentWorkspace(route, in: target, receipt: receipt, isShowing: isShowing) {
+                Self.reveal(target, receipt: receipt, immediate: false)
             }
-            guard isShowing(target), windowStatesManager.allWindows.contains(where: { $0 === target }),
-                  !windowStatesManager.isTerminating, !Task.isCancelled else { return }
-            if MCPBackgroundModeCoordinator.shared.backgroundedWindowID == target.windowID {
-                MCPBackgroundModeCoordinator.shared.restore()
-                return
-            }
-            if target.nsWindow?.isMiniaturized == true { target.nsWindow?.deminiaturize(nil) }
-            target.focusWindowIfPossible()
         })
+    }
+
+    func presentWorkspace(
+        _ route: WorkspaceDeepLinkRoute, in target: WindowState, receipt: DispatchTime,
+        isShowing: (WindowState) -> Bool, reveal: @MainActor () -> Void
+    ) async {
+        // The per-workspace navigation slot is held through the entire switch.
+        let id = route.workspaceID
+        if let newer = target.lastFastWorkspaceReveal, newer.workspaceID == id, newer.receipt > receipt { return }
+        if let tabID = route.tabID {
+            // Fast tab state alone does not guarantee the native editor has exchanged drafts.
+            _ = await target.navigateAgentDeepLinkTab(tabID, sessionID: route.sessionID, workspaceID: id, workspaceLink: true)
+        }
+        // Tab and session are hints. A failed hint still fronts the valid workspace.
+        guard isShowing(target), windowStatesManager.allWindows.contains(where: { $0 === target }),
+              !windowStatesManager.isTerminating, !Task.isCancelled else { return }
+        if MCPBackgroundModeCoordinator.shared.backgroundedWindowID == target.windowID {
+            MCPBackgroundModeCoordinator.shared.restore()
+            return
+        }
+        reveal()
     }
 
     static func preferredWorkspaceWindow<Window>(

@@ -134,10 +134,13 @@ class AppDelegate: NSObject, ObservableObject, NSApplicationDelegate {
     // MARK: - NSApplicationDelegate
 
     func application(_ application: NSApplication, open urls: [URL]) {
-        Task { @MainActor in
+        let receipt = DispatchTime.now()
+        let router = AppDeepLinkRouter.shared
+        let revealed = router.receiveOpenURLs(urls, receipt: receipt)
+        Task(priority: revealed == nil ? .userInitiated : nil) { @MainActor in
             let manager = WindowStatesManager.shared
             await Self.forwardOpenURLs(urls) { url in
-                await AppDeepLinkRouter.shared.route(url: url)
+                await router.route(url: url, preferredLegacyWindow: nil, receipt: receipt, revealed: revealed)
             }
             AppWindowOpener.shared.requestWindowForQueuedURLs(
                 hasLiveWindows: manager.allWindows.contains { !$0.isClosing },

@@ -410,8 +410,16 @@ final class AppPlatformUtilityRecoveryTests: XCTestCase {
         }
         XCTAssertTrue(manager.pendingURLs.isEmpty)
         let url = try XCTUnwrap(URL(string: base))
-        await router.route(url: url)
-        XCTAssertEqual(manager.pendingURLs, [url])
+        let other = try XCTUnwrap(URL(string: "repoprompt-ce://workspace/open?workspace_id=\(UUID())"))
+        let batch = [url, other]
+        let receipt = DispatchTime.now()
+        XCTAssertNil(router.receiveOpenURLs(batch, receipt: receipt))
+        let invalid = try XCTUnwrap(URL(string: base + "&tab_id=bad"))
+        XCTAssertNil(router.receiveOpenURLs([invalid], receipt: receipt + .milliseconds(1)))
+        await AppDelegate.forwardOpenURLs(batch) { item in
+            await router.route(url: item, preferredLegacyWindow: nil, receipt: receipt)
+        }
+        XCTAssertEqual(manager.pendingURLs, batch)
     }
 
     @MainActor
