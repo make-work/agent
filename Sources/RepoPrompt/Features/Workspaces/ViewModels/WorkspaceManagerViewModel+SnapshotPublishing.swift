@@ -198,7 +198,7 @@ extension WorkspaceManagerViewModel {
         guard !Task.isCancelled, activeWorkspaceID == workspaceID,
               let refreshedTab = composeTab(for: identity)
         else { return }
-        trace?.mark(.selectionStart)
+        trace?.mark(.selectionStart, fields: ["stored_paths": refreshedTab.selection.selectedPaths.count])
         await applyComposeTabHeavyFileState(refreshedTab)
         trace?.mark(.fileState)
         guard !Task.isCancelled else { return }

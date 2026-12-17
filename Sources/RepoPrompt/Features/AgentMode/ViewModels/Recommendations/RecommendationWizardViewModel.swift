@@ -99,7 +99,7 @@ final class RecommendationEditTrace {
     private var published = 0
     private var lastResultMS = 0
 
-    // Capture before receive(on:) hops. Background posts are never UI edits.
+    /// Capture before receive(on:) hops. Background posts are never UI edits.
     nonisolated static func atPost() -> RecommendationEditTrace? {
         guard Thread.isMainThread else { return nil }
         return MainActor.assumeIsolated { current }
@@ -617,7 +617,9 @@ final class RecommendationWizardViewModel: ObservableObject {
                 actionRevisionGuard.invalidate()
                 invalidateOnDeferral = false
             }
-            for trace in traces { trace.deferred += 1 }
+            for trace in traces {
+                trace.deferred += 1
+            }
             return // Only the dirty bit survives until reveal.
         }
         let began = ProcessInfo.processInfo.systemUptime

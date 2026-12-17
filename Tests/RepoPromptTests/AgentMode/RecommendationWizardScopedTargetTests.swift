@@ -133,85 +133,87 @@ final class RecommendationWizardScopedTargetTests: XCTestCase {
         XCTAssertEqual(fixture.store.globalAgentModelsProfile(), saved)
     }
 
-    func testTwoProfileEditsShareWizardResultButEmitSeparateAggregates() async throws {
-        let (store, engine) = try autoreleasepool {
-            let fixture = try makeFixture()
-            return (fixture.store, fixture.engine)
-        }
-        XCTAssertNil(engine.apiSettingsViewModel)
-        let workspace = WorkspaceModel(name: "Project", repoPaths: [])
-        let api = makeOfflineAPISettings()
-        let manager = makeWorkspaceManager(workspaces: [workspace], store: store, api: api)
-        let editor = AgentModelsSettingsViewModel(apiSettingsVM: api, workspaceID: workspace.id, settingsStore: store)
-        await withCheckedContinuation { continuation in DispatchQueue.main.async { continuation.resume() } }
-        let wizard = RecommendationWizardViewModel(engine: engine, settingsStore: store, workspaceManager: manager, windowID: 7)
-        var results = 0
-        let observation = wizard.$recommendations.dropFirst().sink { _ in results += 1 }
-        let lines = OSAllocatedUnfairLock(initialState: [String]())
-        let delivered = expectation(description: "One aggregate for each edit after shared delivery")
-        delivered.expectedFulfillmentCount = 2
-        StartupPhaseLog.installForTesting(.init(
-            uptime: { 1 }, processStartUptime: 0,
-            emit: { line in
-                guard line.hasPrefix("phase=recommendationEdit ") else { return }
-                lines.withLock { $0.append(line) }
-                delivered.fulfill()
+    #if DEBUG
+        func testTwoProfileEditsShareWizardResultButEmitSeparateAggregates() async throws {
+            let (store, engine) = try autoreleasepool {
+                let fixture = try makeFixture()
+                return (fixture.store, fixture.engine)
             }
-        ))
-        defer {
-            StartupPhaseLog.resetForTesting()
-            observation.cancel()
-            api.prepareForWindowClose()
-            withExtendedLifetime((manager, wizard, editor)) {}
+            XCTAssertNil(engine.apiSettingsViewModel)
+            let workspace = WorkspaceModel(name: "Project", repoPaths: [])
+            let api = makeOfflineAPISettings()
+            let manager = makeWorkspaceManager(workspaces: [workspace], store: store, api: api)
+            let editor = AgentModelsSettingsViewModel(apiSettingsVM: api, workspaceID: workspace.id, settingsStore: store)
+            await withCheckedContinuation { continuation in DispatchQueue.main.async { continuation.resume() } }
+            let wizard = RecommendationWizardViewModel(engine: engine, settingsStore: store, workspaceManager: manager, windowID: 7)
+            var results = 0
+            let observation = wizard.$recommendations.dropFirst().sink { _ in results += 1 }
+            let lines = OSAllocatedUnfairLock(initialState: [String]())
+            let delivered = expectation(description: "One aggregate for each edit after shared delivery")
+            delivered.expectedFulfillmentCount = 2
+            StartupPhaseLog.installForTesting(.init(
+                uptime: { 1 }, processStartUptime: 0,
+                emit: { line in
+                    guard line.hasPrefix("phase=recommendationEdit ") else { return }
+                    lines.withLock { $0.append(line) }
+                    delivered.fulfill()
+                }
+            ))
+            defer {
+                StartupPhaseLog.resetForTesting()
+                observation.cancel()
+                api.prepareForWindowClose()
+                withExtendedLifetime((manager, wizard, editor)) {}
+            }
+            editor.setOracleModel(raw: AIModel.gpt4o.rawValue)
+            editor.addOracle()
+            await fulfillment(of: [delivered], timeout: 10)
+            XCTAssertEqual(results, 1)
+            let records = lines.withLock { $0 }
+            XCTAssertEqual(records.count, 2)
+            for record in records {
+                XCTAssertNotNil(record.wholeMatch(of: #/^phase=recommendationEdit boundary=event( [a-z_]+=\d+)+$/#))
+                let fields = Dictionary(uniqueKeysWithValues: record.split(separator: " ").compactMap { item -> (String, Int)? in
+                    let pair = item.split(separator: "=")
+                    guard pair.count == 2, let value = Int(pair[1]) else { return nil }
+                    return (String(pair[0]), value)
+                })
+                XCTAssertEqual(fields["published"], 4)
+                XCTAssertEqual(fields["accepted"], 2)
+                XCTAssertEqual(fields["deferred"], 0)
+                XCTAssertEqual(fields["window"], 7)
+                XCTAssertEqual(try XCTUnwrap(fields["work_max_ms"]), try XCTUnwrap(fields["work_ms"]))
+                XCTAssertNotNil(fields["queue_max_ms"])
+                XCTAssertGreaterThanOrEqual(try XCTUnwrap(fields["last_result_ms"]), try XCTUnwrap(fields["setter_ms"]))
+            }
+            await store.settleDeferredProfileSavesForTermination()
         }
-        editor.setOracleModel(raw: AIModel.gpt4o.rawValue)
-        editor.addOracle()
-        await fulfillment(of: [delivered], timeout: 10)
-        XCTAssertEqual(results, 1)
-        let records = lines.withLock { $0 }
-        XCTAssertEqual(records.count, 2)
-        for record in records {
-            XCTAssertNotNil(record.wholeMatch(of: #/^phase=recommendationEdit boundary=event( [a-z_]+=\d+)+$/#))
-            let fields = Dictionary(uniqueKeysWithValues: record.split(separator: " ").compactMap { item -> (String, Int)? in
-                let pair = item.split(separator: "=")
-                guard pair.count == 2, let value = Int(pair[1]) else { return nil }
-                return (String(pair[0]), value)
-            })
-            XCTAssertEqual(fields["published"], 4)
-            XCTAssertEqual(fields["accepted"], 2)
-            XCTAssertEqual(fields["deferred"], 0)
-            XCTAssertEqual(fields["window"], 7)
-            XCTAssertEqual(try XCTUnwrap(fields["work_max_ms"]), try XCTUnwrap(fields["work_ms"]))
-            XCTAssertNotNil(fields["queue_max_ms"])
-            XCTAssertGreaterThanOrEqual(try XCTUnwrap(fields["last_result_ms"]), try XCTUnwrap(fields["setter_ms"]))
-        }
-        await store.settleDeferredProfileSavesForTermination()
-    }
 
-    func testEditTraceKeepsSlowestWindowBeforeRoundingAndOmitsUnknownOrdinal() {
-        let lines = OSAllocatedUnfairLock(initialState: [String]())
-        StartupPhaseLog.installForTesting(.init(
-            uptime: { 1 }, processStartUptime: 0,
-            emit: { line in
-                guard line.hasPrefix("phase=recommendationEdit ") else { return }
-                lines.withLock { $0.append(line) }
+        func testEditTraceKeepsSlowestWindowBeforeRoundingAndOmitsUnknownOrdinal() {
+            let lines = OSAllocatedUnfairLock(initialState: [String]())
+            StartupPhaseLog.installForTesting(.init(
+                uptime: { 1 }, processStartUptime: 0,
+                emit: { line in
+                    guard line.hasPrefix("phase=recommendationEdit ") else { return }
+                    lines.withLock { $0.append(line) }
+                }
+            ))
+            defer { StartupPhaseLog.resetForTesting() }
+            for ordinal in [9, 0] {
+                let trace = RecommendationEditTrace()
+                trace.recordWork(since: 1, until: 1.0041, windowID: 2)
+                trace.recordWork(since: 2, until: 2.0044, windowID: ordinal)
+                trace.recordWork(since: 3, until: 3.001, windowID: 3)
             }
-        ))
-        defer { StartupPhaseLog.resetForTesting() }
-        for ordinal in [9, 0] {
-            let trace = RecommendationEditTrace()
-            trace.recordWork(since: 1, until: 1.0041, windowID: 2)
-            trace.recordWork(since: 2, until: 2.0044, windowID: ordinal)
-            trace.recordWork(since: 3, until: 3.001, windowID: 3)
+            let records = lines.withLock { $0 }
+            XCTAssertEqual(records.count, 2)
+            XCTAssertTrue(records.first?.contains(" window=9 ") == true)
+            XCTAssertFalse(records.last?.contains(" window=") == true)
+            for record in records {
+                XCTAssertTrue(record.split(separator: " ").contains("work_max_ms=4"))
+            }
         }
-        let records = lines.withLock { $0 }
-        XCTAssertEqual(records.count, 2)
-        XCTAssertTrue(records.first?.contains(" window=9 ") == true)
-        XCTAssertFalse(records.last?.contains(" window=") == true)
-        for record in records {
-            XCTAssertTrue(record.split(separator: " ").contains("work_max_ms=4"))
-        }
-    }
+    #endif
 
     func testWorkspaceFallbackRefreshesOnlyMatchingWizardAmong51() async throws {
         // Release the engine's weakly held API before subscribing to isolate the settings debounce.

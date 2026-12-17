@@ -450,7 +450,7 @@ final class AppDeepLinkRouter {
                 MCPBackgroundModeCoordinator.shared.restore()
             } else {
                 let minimized = window.nsWindow?.isMiniaturized == true
-                trace.mark(.request, fields: ["immediate": 0, "minimized": minimized ? 1 : 0])
+                trace.markRequest(for: window, immediate: false, minimized: minimized)
                 if minimized { window.nsWindow?.deminiaturize(nil) }
                 trace.mark(.focusStart)
                 window.focusWindowIfPossible()
@@ -659,7 +659,7 @@ final class AppDeepLinkRouter {
     private static func reveal(_ target: WindowState, trace: WorkspaceRevealTrace, immediate: Bool) {
         let native = target.nsWindow
         let minimized = native?.isMiniaturized == true
-        trace.mark(.request, fields: ["immediate": immediate ? 1 : 0, "minimized": minimized ? 1 : 0])
+        trace.markRequest(for: target, immediate: immediate, minimized: minimized)
         if minimized { native?.deminiaturize(nil) }
         trace.mark(.focusStart)
         target.focusWindowIfPossible()

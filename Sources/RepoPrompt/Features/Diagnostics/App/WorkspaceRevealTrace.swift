@@ -45,14 +45,24 @@ struct WorkspaceRevealTrace {
         return Int((max(start, time.uptimeNanoseconds) - start) / 1_000_000)
     }
 
-    func mark(_ point: Point, at time: DispatchTime = .now(), fields: [String: Int] = [:]) {
+    @MainActor func markRequest(for target: WindowState, immediate: Bool, minimized: Bool) {
+        let prompt = target.promptManager
+        var fields = ["immediate": immediate ? 1 : 0, "minimized": minimized ? 1 : 0, "tabs": prompt.currentComposeTabs.count]
+        let presentation = target.agentModeViewModel.activeTranscriptPresentation
+        if let tab = prompt.activeComposeTabID, presentation.tabID == tab {
+            fields["projected_rows"] = presentation.visibleRows.count
+        }
+        mark(.request, window: target.windowID, fields: fields)
+    }
+
+    func mark(_ point: Point, at time: DispatchTime = .now(), window: Int? = nil, fields: [String: Int] = [:]) {
         let cpu = Self.mainThreadCPU()
         var values = fields
         values["main_thread_cpu_ms"] = Self.cpuMilliseconds(from: initialCPU, to: cpu)
         values["event"] = event
         values["item"] = item
         values[point.rawValue + "_ms"] = milliseconds(time)
-        StartupPhaseLog.mark(.workspaceReveal, fields: values)
+        StartupPhaseLog.mark(.workspaceReveal, window: window, fields: values)
     }
 
     mutating func advance() {

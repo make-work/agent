@@ -686,6 +686,14 @@ import XCTest
                     if line.hasPrefix("phase=workspaceReveal ") { markers.withLock { $0.append(line) } }
                 }))
                 defer { StartupPhaseLog.resetForTesting() }
+                WorkspaceRevealTrace().markRequest(for: window, immediate: true, minimized: false)
+                let request = try XCTUnwrap(markers.withLock { $0.last })
+                XCTAssertTrue(request.hasPrefix("phase=workspaceReveal boundary=event window=\(window.windowID) "))
+                XCTAssertTrue(request.contains(" request_ms="))
+                XCTAssertTrue(request.hasSuffix(" tabs=\(tabs.count)"))
+                let presentation = vm.activeTranscriptPresentation
+                XCTAssertEqual(presentation.tabID, tabs[0].id)
+                XCTAssertTrue(request.contains(" projected_rows=\(presentation.visibleRows.count) "))
                 let workspaceURL = try XCTUnwrap(URL(string: base))
                 XCTAssertTrue(reveal(workspaceURL, windows: [window]) === window)
                 await router.route(url: workspaceURL, preferredLegacyWindow: nil, revealed: window)
@@ -744,6 +752,7 @@ import XCTest
                     }
                     XCTAssertEqual(ordinary, .revealReturned)
                     let lines = markers.withLock { $0 }
+                    XCTAssertTrue(lines.contains { $0.contains(" selectionStart_ms=") && $0.hasSuffix(" stored_paths=0") })
                     XCTAssertTrue(lines.contains { $0.contains(" fileState_ms=") })
                     if tab.id == tabs[2].id {
                         XCTAssertTrue(lines.contains { $0.contains(" hydrationStart_ms=") })
