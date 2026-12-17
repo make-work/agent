@@ -929,7 +929,7 @@ struct AgentComposerView: View, Equatable {
         switch actions.queueMessage(target, text, onlyForFollowUp) {
         case .queued:
             if currentTabID == target.tabID, submissionLatch.inputRevision == revision {
-                setLocalInputText("")
+                setLocalInputText("", isExternalUpdate: true)
                 resetTextFieldTrigger = true
             }
             return true
