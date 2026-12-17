@@ -12,12 +12,15 @@ final class WorkspaceWindowNavigation {
 
     private var queues: [UUID: [Waiter]] = [:]
 
+    func beginIfIdle(_ workspaceID: UUID) -> Bool {
+        guard !Task.isCancelled, queues[workspaceID] == nil else { return false }
+        queues[workspaceID] = []
+        return true
+    }
+
     func begin(_ workspaceID: UUID) async -> Bool {
+        if beginIfIdle(workspaceID) { return true }
         guard !Task.isCancelled else { return false }
-        guard queues[workspaceID] != nil else {
-            queues[workspaceID] = []
-            return true
-        }
         let id = UUID()
         return await withTaskCancellationHandler {
             await withCheckedContinuation { continuation in

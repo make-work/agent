@@ -640,6 +640,116 @@ import XCTest
             }
         }
 
+        func testWorkspaceLinkRevealsOnlyTheHydratedComposerAndReleasesNavigation() async throws {
+            var workspace = Fixture.model(id: Fixture.requestedID, name: "Agent tabs")
+            let tabs = ["A", "B", "C"].map { ComposeTabState(name: $0, activeAgentSessionID: UUID()) }
+            workspace.composeTabs = tabs
+            workspace.activeComposeTabID = tabs[0].id
+            let system = Fixture.model(id: Fixture.defaultID, name: "Default", isSystem: true)
+            try await Fixture.run(seeds: [system, workspace]) { fixture in
+                let window = fixture.makeWindow()
+                let manager = window.workspaceManager
+                let vm = window.agentModeViewModel
+                await manager.awaitInitialized()
+                try await fixture.awaitCaughtUpWithCatalogBaseline(window)
+                let model = try XCTUnwrap(manager.workspace(withID: workspace.id))
+                for tab in tabs {
+                    let payload = try AgentSession(id: XCTUnwrap(tab.activeAgentSessionID), workspaceID: model.id, composeTabID: tab.id, name: tab.name)
+                    _ = try await AgentSessionDataService.shared.saveAgentSession(payload, for: model)
+                }
+                let switched = await manager.requestWorkspaceSwitch(to: model, silent: true)
+                XCTAssertTrue(switched.didSwitch)
+                let adopted = await vm.awaitWorkspaceRuntimeAdoption(expectedWorkspaceID: model.id)
+                try fixture.ownAgentHostForCleanup(XCTUnwrap(adopted ? vm.runtimeHost : nil))
+                vm.isAgentModeActive = true
+                for tab in tabs.prefix(2) {
+                    let session = await vm.ensureSessionReady(tabID: tab.id, reconnectActiveProviders: false, expectedWorkspaceID: model.id)
+                    XCTAssertTrue(session.permitsBoundOperationAndSave)
+                    vm.storeDraftText(for: tab.id, "Draft \(tab.name)")
+                }
+                vm.onTabChanged(tabs[0].id)
+                let prior = try XCTUnwrap(vm.ui.composer.props.submitTarget)
+                let base = "repoprompt-ce://workspace/open?workspace_id=\(model.id)"
+                let registry = WindowStatesManager.makeForTesting(
+                    windowSessionFileURL: FileManager.default.temporaryDirectory.appendingPathComponent("reveal-\(UUID()).json")
+                )
+                registry.allWindows = [window]
+                defer { registry.allWindows = [] }
+                let router = AppDeepLinkRouter(windowStatesManager: registry, workspaceStore: fixture.runtime.workspaceStore)
+                let navigation = registry.workspaceNavigation
+                @MainActor func reveal(_ url: URL, windows: [WindowState]) -> WindowState? {
+                    AppDeepLinkRouter.revealDisplayedWorkspace(url, windows: windows, navigation: navigation, attached: { _ in true }) { _ in }
+                }
+                let workspaceURL = try XCTUnwrap(URL(string: base))
+                XCTAssertTrue(reveal(workspaceURL, windows: [window]) === window)
+                await router.route(url: workspaceURL, preferredLegacyWindow: nil, revealed: window)
+                let missing = try XCTUnwrap(try WorkspaceDeepLinkRoute(XCTUnwrap(URLComponents(
+                    string: "\(base)&tab_id=\(tabs[1].id)&session_id=\(UUID())"
+                ))))
+                var fallbackRequests = 0
+                await router.presentWorkspace(missing, in: window, receipt: .now(), isShowing: { $0 === window }) {
+                    fallbackRequests += 1
+                }
+                XCTAssertEqual(fallbackRequests, 1)
+                XCTAssertEqual(window.promptManager.activeComposeTabID, prior.tabID)
+                XCTAssertEqual(vm.ui.composer.props.submitTarget?.expectedSourceAgentSessionID, prior.expectedSourceAgentSessionID)
+                let older = DispatchTime.now()
+                let queued = try XCTUnwrap(try WorkspaceDeepLinkRoute(XCTUnwrap(try URLComponents(
+                    string: "\(base)&tab_id=\(tabs[1].id)&session_id=\(XCTUnwrap(tabs[1].activeAgentSessionID))"
+                ))))
+                window.lastFastWorkspaceReveal = (model.id, older + .milliseconds(1))
+                await router.presentWorkspace(queued, in: window, receipt: older, isShowing: { $0 === window }) {
+                    XCTFail("Older batch refocused the window")
+                }
+                XCTAssertEqual(window.promptManager.activeComposeTabID, prior.tabID)
+                var deferred: URL?
+                for tab in tabs.dropFirst() {
+                    let id = try XCTUnwrap(tab.activeAgentSessionID)
+                    let url = try XCTUnwrap(URL(string: "\(base)&tab_id=\(tab.id)&session_id=\(id)"))
+                    let route = try XCTUnwrap(try WorkspaceDeepLinkRoute(XCTUnwrap(URLComponents(string: url.absoluteString))))
+                    XCTAssertNil(reveal(url, windows: [window]))
+                    if tab.id == tabs[2].id { XCTAssertNotEqual(vm.sessions[tab.id]?.hasLoadedPersistedState, true) }
+                    // A newer reveal for a different workspace in this window must not drop this hint.
+                    window.lastFastWorkspaceReveal = (system.id, older + .milliseconds(1))
+                    var requests = 0
+                    var applied = false
+                    manager.setComposeTabFastStateDidApplyHandlerForTesting { _ in
+                        XCTAssertEqual(requests, 0)
+                        applied = true
+                        if tab.id == tabs[1].id {
+                            let attempt = AgentComposerSubmitAttempt(id: UUID(), target: prior, inputRevision: 0, noticeRevision: 0, rawDraftSnapshot: "Draft A")
+                            guard case .rejected = vm.claimComposerSubmitAttempt(attempt) else { return XCTFail("Previous tab could submit") }
+                        }
+                    }
+                    defer { manager.setComposeTabFastStateDidApplyHandlerForTesting(nil) }
+                    await router.presentWorkspace(route, in: window, receipt: older, isShowing: { $0 === window }) {
+                        XCTAssertTrue(applied)
+                        XCTAssertTrue(AppDeepLinkRouter.displayedWorkspace(route, windows: [window]) === window)
+                        XCTAssertEqual(vm.ui.composer.props.submitTarget?.expectedSourceAgentSessionID, id)
+                        if tab.id == tabs[1].id {
+                            XCTAssertEqual(vm.draftRuntime.loadSnapshot(tabID: tab.id).text, "Draft B")
+                            XCTAssertEqual(vm.draftRuntime.loadSnapshot(tabID: prior.tabID).text, "Draft A")
+                        }
+                        requests += 1
+                    }
+                    XCTAssertEqual(requests, 1)
+                    XCTAssertNil(reveal(url, windows: []))
+                    XCTAssertNil(reveal(url, windows: [window, window]))
+                    XCTAssertNil(try reveal(XCTUnwrap(URL(string: "\(base)&tab_id=\(tab.id)&session_id=\(UUID())")), windows: [window]))
+                    if let deferred {
+                        await router.route(url: deferred, preferredLegacyWindow: nil, revealed: window)
+                        XCTAssertEqual(window.promptManager.activeComposeTabID, tab.id)
+                        XCTAssertTrue(navigation.beginIfIdle(model.id))
+                        navigation.end(model.id)
+                    } else {
+                        XCTAssertTrue(reveal(url, windows: [window]) === window)
+                        XCTAssertNil(reveal(url, windows: [window]))
+                        deferred = url
+                    }
+                }
+            }
+        }
+
         func testTablessSessionLinksNavigateSavedThenLiveSessionAndIgnoreUnknownTargets() async throws {
             let tabs = [ComposeTabState(name: "Selected"), ComposeTabState(name: "Destination")]
             var workspace = Fixture.model(id: Fixture.requestedID, name: "Saved workspace")

@@ -1457,9 +1457,11 @@ extension AgentModeViewModel {
         if workspaceLink, preparedSessionRuntimes?.hasPreparedRuntime(sessionID) == true {
             return .blockedByActiveDifferentSession
         }
-        // An unchanged binding can skip the rebind commit. End lookup preparation before
-        // publishing hydration readiness for that same binding.
-        if lookup != nil {
+        // An unchanged binding skips the rebind commit. Finish this route's preparation
+        // before publishing hydration readiness, including explicit tab links.
+        if workspaceLink, session.bindingTransitionInProgress {
+            guard persistentBindingTransitionIsCurrent(transitionToken),
+                  session.activeAgentSessionID == sessionID else { return .sessionNotFound }
             session.finishPersistentBindingTransition(generation: transitionGeneration)
         }
         prepareSessionForRouteActivation(session)
