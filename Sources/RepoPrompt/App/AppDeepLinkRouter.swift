@@ -613,7 +613,7 @@ final class AppDeepLinkRouter {
             trace.mark(.resolveStart)
             defer { trace.mark(.resolveEnd) }
             let store = workspaceStore ?? AppDomainRuntimeComposition.shared.runtime.workspaceStore
-            guard let snapshot = await store.canonicalWorkspaceSnapshot(id), snapshot.health.acceptsMutations,
+            guard let snapshot = await store.readyCanonicalWorkspaceSnapshot(id), snapshot.health.acceptsMutations,
                   let workspace = try? WorkspaceManagerViewModel.decodeDomainWorkspaceProjection(
                       documentBytes: snapshot.document.documentBytes, fileURL: snapshot.document.fileURL,
                       preserveUnreadableDocument: false
@@ -857,7 +857,7 @@ final class AppDeepLinkRouter {
             trace.mark(.resolveStart)
             defer { trace.mark(.resolveEnd) }
             let store = workspaceStore ?? AppDomainRuntimeComposition.shared.runtime.workspaceStore
-            guard let snapshot = await store.canonicalWorkspaceSnapshot(id), snapshot.health.acceptsMutations,
+            guard let snapshot = await store.readyCanonicalWorkspaceSnapshot(id), snapshot.health.acceptsMutations,
                   let workspace = try? WorkspaceManagerViewModel.decodeDomainWorkspaceProjection(
                       documentBytes: snapshot.document.documentBytes, fileURL: snapshot.document.fileURL
                   ), workspace.id == id, !workspace.isEphemeral, workspace.consolidatedIntoWorkspaceID == nil,
@@ -1008,7 +1008,7 @@ final class AppDeepLinkRouter {
         guard !windowStatesManager.isTerminating, !Task.isCancelled else { return .workspaceUnavailable }
         func resolveWorkspace() async -> WorkspaceModel? {
             let store = workspaceStore ?? AppDomainRuntimeComposition.shared.runtime.workspaceStore
-            guard let snapshot = await store.canonicalWorkspaceSnapshot(route.workspaceID), snapshot.health.acceptsMutations,
+            guard let snapshot = await store.readyCanonicalWorkspaceSnapshot(route.workspaceID), snapshot.health.acceptsMutations,
                   let workspace = try? WorkspaceManagerViewModel.decodeDomainWorkspaceProjection(
                       documentBytes: snapshot.document.documentBytes, fileURL: snapshot.document.fileURL, preserveUnreadableDocument: false
                   ), workspace.id == route.workspaceID, workspace.consolidatedIntoWorkspaceID == nil else { return nil }

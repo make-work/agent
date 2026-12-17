@@ -596,6 +596,37 @@ final class BindContextRoutingAuthorityTests: XCTestCase {
     }
 
     @MainActor
+    func testPendingThirdClaimBlocksInferenceAcrossTwoLiveWindows() async throws {
+        let owner = WindowStatesManager.makeForTesting(
+            windowSessionFileURL: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        )
+        let contextID = UUID()
+        let target = workspace(name: "Target", root: "/fixture/target", contextID: contextID)
+        let first = try await makeWindow(activeWorkspace: target)
+        let second = try await makeWindow(activeWorkspace: workspace(name: "Other", root: "/fixture/other", contextID: UUID()))
+        addTeardownBlock { @MainActor in
+            await first.tearDown()
+            await second.tearDown()
+        }
+        owner.allWindows = [first, second]
+        let routing = WindowRoutingService(windowStates: owner, networkMgr: ServerNetworkManager.shared)
+        XCTAssertEqual(try routing.test_resolveContextIDBindTarget(contextID: contextID, connectionPreferredWindowID: nil).windowID, first.windowID)
+        owner.restoreCoordinator.beginLoading(awaitNativeRestoration: true)
+        defer { owner.restoreCoordinator.cancelForTermination() }
+        var entry = WindowSessionEntry(
+            windowKind: .standard, workspaceID: target.id, workspaceName: target.name,
+            isEphemeral: false, primaryRepoPath: nil, lastFocused: false,
+            workspaceInstanceNumber: 2, mcpToolsEnabled: true, isMiniaturized: true
+        )
+        entry.sceneID = UUID()
+        owner.restoreCoordinator.finishLoading(entries: [entry])
+        XCTAssertEqual(owner.routingSceneCount, 2)
+        XCTAssertEqual(owner.restoreCoordinator.persistenceGate.pendingRestoreEntryCount, 1)
+        XCTAssertThrowsError(try routing.test_resolveContextIDBindTarget(contextID: contextID, connectionPreferredWindowID: nil))
+        XCTAssertEqual(try routing.resolveContextIDBindTarget(contextID: contextID, windowID: first.windowID, connectionPreferredWindowID: nil).windowID, first.windowID)
+    }
+
+    @MainActor
     func testContextIDBindIgnoresPreferredInactiveWorkspaceMatch() async throws {
         let contextID = UUID()
         let target = workspace(name: "Target", root: "/tmp/repoprompt-bind-target", contextID: contextID)

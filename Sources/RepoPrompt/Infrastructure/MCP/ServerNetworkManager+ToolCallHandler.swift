@@ -1064,7 +1064,7 @@ extension ServerNetworkManager {
                                 }
 
                                 // Connection-time topology is not an established binding.
-                                if !bypassWindowRouting, chosenID == nil, windowCount == 1 {
+                                if !bypassWindowRouting, chosenID == nil, !multiWindowModeEffective, windowCount == 1 {
                                     if let activeID = await WindowStatesManager.shared.firstMCPEnabledWindow()?.windowID {
                                         if await self.setAutomaticConnectionWindowMapping(connectionID, windowID: activeID) {
                                             chosenID = activeID
@@ -1078,7 +1078,7 @@ extension ServerNetworkManager {
                                 // not published a chosen window yet. The registry succeeds only when one
                                 // exact window scope owns this tool, so multi-window ambiguity still fails closed.
                                 if !bypassWindowRouting,
-                                   windowCount == 1,
+                                   !multiWindowModeEffective, windowCount == 1,
                                    chosenID == nil,
                                    let fallback = try? await self.domainHost.resolveUniqueWindowTool(toolName: toolName),
                                    case let .window(fallbackWindowID) = fallback.scope

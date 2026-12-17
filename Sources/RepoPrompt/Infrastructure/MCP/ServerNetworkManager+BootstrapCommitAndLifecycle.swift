@@ -468,6 +468,7 @@ extension ServerNetworkManager {
         // Routing logic treats nil as unknown and falls back to current window topology.
         Task { @MainActor [weak self] in
             guard let self else { return }
+            guard WindowStatesManager.shared.routingInventoryComplete else { return }
             let count = WindowStatesManager.shared.routingSceneCount
             await setWindowCountAtConnectionTime(
                 connectionID: connectionID,

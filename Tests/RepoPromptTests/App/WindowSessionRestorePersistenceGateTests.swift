@@ -1921,14 +1921,22 @@ final class WindowRestoreCoordinatorTests: XCTestCase {
 
     // MARK: - End-to-End Manager + Disk Safety + Policy
 
-    private func attachDormantScenes(_ entries: [WindowSessionEntry], to manager: WindowStatesManager) throws -> [NSWindow] {
+    private final class MiniaturizedWindow: NSWindow {
+        override var isMiniaturized: Bool {
+            true
+        }
+    }
+
+    private func attachDormantScenes(_ entries: [WindowSessionEntry], to manager: WindowStatesManager, miniaturized: Bool = false) throws -> [NSWindow] {
         _ = NSApplication.shared
         return try entries.map { entry in
             let key = try XCTUnwrap(entry.sceneID)
             let host = MainWindowSceneHost(
                 sceneSample: .init(initial: key, stateInitial: key), windowStatesManager: manager, allowsDormancy: true
             )
-            let window = NSWindow(contentRect: .zero, styleMask: [.titled, .miniaturizable], backing: .buffered, defer: true)
+            let window = miniaturized
+                ? MiniaturizedWindow(contentRect: .zero, styleMask: [.titled, .miniaturizable], backing: .buffered, defer: true)
+                : NSWindow(contentRect: .zero, styleMask: [.titled, .miniaturizable], backing: .buffered, defer: true)
             host.attachWindow(window)
             host.receiveScene(.constant(key), attached: true)
             return window
@@ -1995,6 +2003,31 @@ final class WindowRestoreCoordinatorTests: XCTestCase {
         XCTAssertEqual(relaunched.captureCurrentSessionForTesting().windows, entries)
         relaunched.signalTermination(oracleInvocations: OracleBackgroundInvocationRegistry())
         await relaunched.persistFrozenWindowSession()
+    }
+
+    func testImmediateQuitKeepsMiniaturizedNativeTabsBeforeGrouping() async throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let owner = WindowStatesManager.makeForTesting(windowSessionFileURL: url)
+        let entries = ["Left", "Right"].map { name -> WindowSessionEntry in
+            var row = makeEntry(name: name, tabGroup: 77)
+            row.sceneID = UUID()
+            row.isMiniaturized = true
+            row.isSelectedTab = name == "Right"
+            return row
+        }
+        owner.restoreCoordinator.beginLoading(awaitNativeRestoration: true)
+        owner.restoreCoordinator.finishLoading(entries: entries)
+        let windows = try attachDormantScenes(entries, to: owner, miniaturized: true)
+        defer { windows.forEach { $0.delegate = nil } }
+        XCTAssertEqual(owner.restoreCoordinator.dormantCount, 2)
+        owner.signalTermination(oracleInvocations: OracleBackgroundInvocationRegistry())
+        await owner.persistFrozenWindowSession()
+        let rows = try JSONDecoder().decode(WindowSessionSnapshot.self, from: Data(contentsOf: url)).windows
+        XCTAssertEqual(rows.map(\.sceneID), entries.map(\.sceneID))
+        XCTAssertEqual(rows.map(\.isSelectedTab), [false, true])
+        let group = try XCTUnwrap(rows.first?.tabGroup)
+        XCTAssertTrue(rows.allSatisfy { $0.tabGroup == group && $0.isMiniaturized == true })
     }
 
     func testDormantTabsRetainSelectionAndOrderDuringIncompleteAssembly() async throws {

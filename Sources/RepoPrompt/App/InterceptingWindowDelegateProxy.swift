@@ -53,6 +53,8 @@ final class InterceptingWindowDelegateProxy: NSObject, NSWindowDelegate {
     }
 
     func windowWillClose(_ notification: Notification) {
+        if let current = host?.nsWindow ?? windowState?.nsWindow,
+           let closing = notification.object as? NSWindow, closing !== current { return }
         host?.terminate()
         windowState?.closeCoordinator.windowWillClose()
         // Backstop: ensure beginClose is called even if windowShouldClose was bypassed.

@@ -132,7 +132,7 @@ extension ServerNetworkManager {
             }
         }
         let manager = WindowStatesManager.shared
-        guard requestedWindowID != nil || manager.routingSceneCount == manager.allWindows.count else { return [] }
+        guard requestedWindowID != nil || manager.routingInventoryComplete && manager.routingSceneCount == manager.allWindows.count else { return [] }
         return manager.allWindows.compactMap { window in
             guard requestedWindowID == nil || window.windowID == requestedWindowID else { return nil }
             guard let candidate = window.workspaceManager.bindingCandidate(forContextID: contextID) else { return nil }
@@ -158,7 +158,7 @@ extension ServerNetworkManager {
             collectMatchesForWorkingDirs: { workingDirs in
                 await MainActor.run {
                     let manager = WindowStatesManager.shared
-                    guard manager.routingSceneCount == manager.allWindows.count else { return [] }
+                    guard manager.routingInventoryComplete, manager.routingSceneCount == manager.allWindows.count else { return [] }
                     return manager.allWindows.flatMap { windowState in
                         windowState.workspaceManager.bindingCandidates(matchingWorkingDirs: workingDirs, includeHidden: false).map { candidate in
                             MCPContextBindingMatch(

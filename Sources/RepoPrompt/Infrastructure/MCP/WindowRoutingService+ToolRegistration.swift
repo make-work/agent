@@ -28,7 +28,7 @@ extension WindowRoutingService {
             return selectedWindow
         }
 
-        if windowStates.routingSceneCount == 1, let onlyWindow = windows.only {
+        if windowStates.hasSoleRoutingScene, let onlyWindow = windows.only {
             return onlyWindow
         }
         let available = windows.map(\.windowID).sorted().map(String.init).joined(separator: ", ")
@@ -313,7 +313,7 @@ extension WindowRoutingService {
     private func canDeleteWorkspace(_ id: UUID, target: WindowState, explicitID: Int?, closeWindow: Bool) -> Bool {
         guard !Task.isCancelled, !windowStates.isTerminating, !target.isClosing, target.nsWindow != nil,
               windowStates.window(withID: target.windowID) === target,
-              explicitID != nil || windowStates.routingSceneCount == 1 else { return false }
+              explicitID != nil || windowStates.hasSoleRoutingScene else { return false }
         let owners = workspaceOwners(discovery: false)[id] ?? []
         return closeWindow ? owners == [target.windowID] : owners.isEmpty
     }

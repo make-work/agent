@@ -416,7 +416,7 @@ class WindowState: ObservableObject {
     )?
     var isRequestingWorkspaceDeletionClose = false
 
-    func beginClose(preservingOversightIntent: Bool = true) {
+    func beginClose(preservingOversightIntent: Bool = true, discardingUnpublishedState: Bool = false) {
         guard !isClosing else { return }
         let manager = windowStatesManager ?? WindowStatesManager.shared
         if !manager.isTerminating, preservingOversightIntent {
@@ -433,7 +433,7 @@ class WindowState: ObservableObject {
         }
         failUnstartedCommandsForWindowClose()
 
-        if !manager.isTerminating {
+        if !manager.isTerminating, !discardingUnpublishedState {
             manager.markWindowAsExplicitlyClosing(windowID: windowID)
         }
         // Close-triggered initialization completion must never dispatch a pending restore.

@@ -341,7 +341,12 @@ package struct DomainWorkspaceStore {
         await authority.canonicalWorkspaceSnapshot(workspaceID)
     }
 
-    /// Read a bounded set of canonical membership carriers in one actor turn.
+    /// Dormant windows have no presentation bridge to join initial catalog loading.
+    package func readyCanonicalWorkspaceSnapshot(_ workspaceID: UUID) async -> DomainWorkspaceSnapshot? {
+        await authority.bootstrap()
+        return await authority.canonicalWorkspaceSnapshot(workspaceID)
+    }
+
     /// One launch owner watches only the canonical records still represented by shells.
     package func observeDormantWorkspaces(_ ids: Set<UUID>) async throws -> DomainDormantWorkspaceBatch {
         try await authority.observeDormantWorkspaces(ids)

@@ -1447,7 +1447,7 @@ final class WindowRoutingService: Service {
             let validIDs = windows.map { String($0.windowID) }.joined(separator: ", ")
             throw MCPError.invalidParams("Unknown window_id \(requestedWindowID). Valid window IDs: \(validIDs)")
         }
-        if !openInNewWindow, requestedWindowID == nil, windowStates.routingSceneCount != 1 {
+        if !openInNewWindow, requestedWindowID == nil, !windowStates.hasSoleRoutingScene {
             throw MCPError.invalidParams(Self.bindContextWindowSelectionMessage)
         }
         guard let approvalWindow, !approvalWindow.isClosing, approvalWindow.nsWindow != nil else {
@@ -1568,7 +1568,7 @@ final class WindowRoutingService: Service {
 
     private func requireUnreservedWorkingDirs(_ matches: [WorkspaceMatch]) throws {
         let dormant = windowStates.dormantHosts
-        guard windowStates.routingSceneCount <= windowStates.allWindows.count + dormant.count,
+        guard windowStates.routingInventoryComplete, windowStates.routingSceneCount <= windowStates.allWindows.count + dormant.count,
               !dormant.contains(where: { host in
                   guard let id = host.savedEntry?.workspaceID else { return true }
                   return matches.contains { $0.equivalentWorkspaceIDs.contains(id) }
@@ -1781,7 +1781,7 @@ final class WindowRoutingService: Service {
             let validIDs = windows.map { String($0.windowID) }.joined(separator: ", ")
             throw MCPError.invalidParams("Unknown window_id \(windowID). Valid window IDs: \(validIDs)")
         }
-        if windowID == nil, windowStates.routingSceneCount != 1 {
+        if windowID == nil, !windowStates.hasSoleRoutingScene {
             throw MCPError.invalidParams(Self.bindContextWindowSelectionMessage)
         }
         guard let targetWindow, !targetWindow.isClosing else {
@@ -1797,6 +1797,9 @@ final class WindowRoutingService: Service {
             throw MCPError.invalidParams("Unknown window_id \(windowID). Valid window IDs: \(validIDs)")
         }
 
+        if windowID == nil, !windowStates.routingInventoryComplete {
+            throw MCPError.invalidParams(Self.bindContextWindowSelectionMessage)
+        }
         if windowID == nil, windowStates.routingSceneCount > windows.count,
            !windows.contains(where: { $0.windowID == connectionPreferredWindowID && $0.workspaceManager.bindingCandidate(forContextID: contextID) != nil })
         {

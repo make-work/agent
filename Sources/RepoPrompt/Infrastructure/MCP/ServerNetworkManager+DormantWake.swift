@@ -45,21 +45,12 @@ extension ServerNetworkManager {
     nonisolated static func admitsDormantRequest(
         toolName: String, arguments: [String: Value], windowID: Int
     ) -> Bool {
-        switch toolName {
-        case MCPGlobalToolName.bindContext:
-            guard let request = try? WindowRoutingService.parseBindContextRequest(arguments),
-                  request.op == .bind, request.windowID == windowID,
-                  arguments["create_if_missing"] == nil || arguments["create_if_missing"]?.boolValue != nil,
-                  arguments["tab_name"] == nil || arguments["tab_name"]?.stringValue != nil else { return false }
-            return true
-        case MCPWindowToolName.getFileTree:
-            return ["files", "roots"].contains(arguments["type"]?.stringValue ?? "files")
-        case MCPWindowToolName.readFile, MCPWindowToolName.search:
-            let key = toolName == MCPWindowToolName.readFile ? "path" : "pattern"
-            return arguments[key]?.stringValue?.isEmpty == false
-        default:
-            return false
-        }
+        guard toolName == MCPGlobalToolName.bindContext,
+              let request = try? WindowRoutingService.parseBindContextRequest(arguments),
+              request.op == .bind, request.windowID == windowID,
+              arguments["create_if_missing"] == nil || arguments["create_if_missing"]?.boolValue != nil,
+              arguments["tab_name"] == nil || arguments["tab_name"]?.stringValue != nil else { return false }
+        return true
     }
 
     func wakeExplicitTarget(
@@ -69,9 +60,8 @@ extension ServerNetworkManager {
         guard let token, token.lifecycleGeneration == generation, let deadline,
               Self.admitsDormantRequest(toolName: toolName, arguments: arguments, windowID: target.windowID)
         else { return nil }
-        let bind = toolName == MCPGlobalToolName.bindContext
-        let global = bind ? try? await domainHost.resolve(toolName: toolName, scope: .application) : nil
-        guard !bind || global != nil, permitsWake(target, policy: token), !Task.isCancelled else { return nil }
+        guard let global = try? await domainHost.resolve(toolName: toolName, scope: .application),
+              permitsWake(target, policy: token), !Task.isCancelled else { return nil }
         let id = token.connectionID
         guard let state = await target.host.wakeForMCP(timeout: deadline.remaining(), authorized: { [self] in
             guard !Task.isCancelled, deadline.remaining() > .zero, toolsGloballyEnabled,
@@ -90,8 +80,8 @@ extension ServerNetworkManager {
             connectionID: id, requestedWindowID: target.windowID
         ), binding.windowID == target.windowID, binding.logicalContext.workspaceID == target.workspaceID,
         let resolved = try? await domainHost.resolve(
-            toolName: toolName, scope: bind ? .application : .window(id: target.windowID)
-        ), resolved.registrationHandle == (bind ? global?.registrationHandle : catalog)
+            toolName: toolName, scope: .application
+        ), resolved.registrationHandle == global.registrationHandle
         else { return nil }
         let route = AwakenedRoute(
             target: target,

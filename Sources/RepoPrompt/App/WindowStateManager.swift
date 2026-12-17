@@ -827,7 +827,7 @@ class WindowStatesManager: ObservableObject {
     /// Returns whether multi-window routing should be enforced (multiple windows are open).
     /// Use this for behavior/error messages, not for UI binding.
     var isMultiWindowModeEffectivelyActive: Bool {
-        routingSceneCount > 1
+        !routingInventoryComplete || routingSceneCount > 1
     }
 
     /// Finds a window that's showing a specific workspace
@@ -1340,7 +1340,8 @@ class WindowStatesManager: ObservableObject {
         let candidates = orderedWindows.map { host -> WindowSessionCaptureCandidate in
             let window = host.placementOwner
             var entry: WindowSessionEntry?
-            var awaitingTabs = window.pendingRestorePlacement?.tabOrderIndex != nil
+            let awaitingTabs = window.pendingRestorePlacement?.tabOrderIndex != nil
+                || (host.awaitingNativeTabs && window.tabGroupPosition == nil)
                 || (window.nsWindow == nil && window.restoredTabOrderIndex != nil)
             if let ready = host.readyState {
                 entry = ready.sessionCaptureCandidate().entry
@@ -1352,9 +1353,6 @@ class WindowStatesManager: ObservableObject {
                     if selected.isVisible || selected.isKeyWindow || selected.isMiniaturized || native.isMiniaturized {
                         saved.frame = window.frameDescriptor ?? saved.frame
                         saved.isMiniaturized = selected.isMiniaturized || native.isMiniaturized
-                    } else if saved.tabGroup != nil, window.tabGroupPosition == nil {
-                        // A hidden native scene may still be assembling its saved tab stack.
-                        awaitingTabs = true
                     }
                 }
                 // Dormant acceptance requires a native attachment, even if it later detaches.
@@ -1414,13 +1412,17 @@ class WindowStatesManager: ObservableObject {
 
     // MARK: - Window Lookup Helpers (for MCP routing)
 
-    /// A sole catalog cannot establish a default target until native claims are known.
     var routingSceneCount: Int {
-        let count = sceneHosts.count { !$0.isClosing }
-        if restoreCoordinator.isLoadingSnapshot || restoreCoordinator.persistenceGate.pendingRestoreEntryCount > 0 {
-            return max(2, count)
-        }
-        return count
+        sceneHosts.count { !$0.isClosing }
+    }
+
+    /// A pending claim can duplicate a workspace even when several windows are already live.
+    var routingInventoryComplete: Bool {
+        !restoreCoordinator.isLoadingSnapshot && restoreCoordinator.persistenceGate.pendingRestoreEntryCount == 0
+    }
+
+    var hasSoleRoutingScene: Bool {
+        routingInventoryComplete && routingSceneCount == 1
     }
 
     var dormantHosts: [MainWindowSceneHost] {
@@ -1464,7 +1466,7 @@ class WindowStatesManager: ObservableObject {
     /// Returns window count and multi-window mode status in a single call.
     func windowCountAndMode() -> (count: Int, isMultiWindowActive: Bool) {
         let count = routingSceneCount
-        return (count, count > 1)
+        return (count, !routingInventoryComplete || count > 1)
     }
 
     // MARK: - App Termination

@@ -1322,7 +1322,7 @@ extension ServerNetworkManager {
 
         if let id = await MainActor.run(body: {
             let manager = WindowStatesManager.shared
-            return manager.routingSceneCount == 1 ? manager.firstMCPEnabledWindow()?.windowID : nil
+            return manager.hasSoleRoutingScene ? manager.firstMCPEnabledWindow()?.windowID : nil
         }), await setAutomaticConnectionWindowMapping(connectionID, windowID: id) {
             return id
         }
@@ -1462,7 +1462,7 @@ extension ServerNetworkManager {
         }
         switch await persistedRoutingResolution(for: connectionID) {
         case .none:
-            guard await WindowStatesManager.shared.routingSceneCount == 1,
+            guard await WindowStatesManager.shared.hasSoleRoutingScene,
                   liveRunAffinity(for: connectionID) == nil,
                   presentationWindowByConnection[connectionID] == nil else { return false }
             setConnectionWindowMapping(connectionID, windowID: windowID)

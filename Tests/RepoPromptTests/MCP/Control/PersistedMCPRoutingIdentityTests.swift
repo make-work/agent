@@ -364,7 +364,7 @@ import RepoPromptSettingsCore
             XCTAssertFalse(ServerNetworkManager.admitsDormantRequest(
                 toolName: "session_admin", arguments: ["op": .string("scope_status")], windowID: 17
             ))
-            XCTAssertTrue(ServerNetworkManager.admitsDormantRequest(
+            XCTAssertFalse(ServerNetworkManager.admitsDormantRequest(
                 toolName: "get_file_tree", arguments: ["type": .string("roots")], windowID: 17
             ))
         }
@@ -436,6 +436,14 @@ import RepoPromptSettingsCore
                 )
                 XCTAssertNotEqual(result.isError, true, toolText(result))
             }
+            for (name, key, value) in [("get_file_tree", "type", "roots"), ("read_file", "path", "note.txt"), ("file_search", "pattern", "note")] {
+                let result = try await connection.client.callTool(
+                    name: name, arguments: ["_windowID": .int(target.windowID), key: .string(value)]
+                )
+                XCTAssertEqual(result.isError, true, name)
+                XCTAssertNil(target.state, name)
+                XCTAssertEqual(target.materializationCount, 0, name)
+            }
             let disabled = try await connection.client.callTool(
                 name: "bind_context", arguments: ["op": .string("bind"), "window_id": .int(owner.sceneHosts[0].windowID)]
             )
@@ -460,7 +468,10 @@ import RepoPromptSettingsCore
             // reaches the background factory but must never bind a replacement.
             let stale = try await connection.client.callTool(name: "bind_context", arguments: bind)
             XCTAssertEqual(stale.isError, true)
-            XCTAssertNotNil(target.state)
+            await target.discardedStateTeardown?.value
+            XCTAssertEqual(target.materializationCount, 1)
+            XCTAssertNil(target.state)
+            XCTAssertTrue(target.isDormant)
             XCTAssertNil(target.presented)
             let afterFailure = await manager.selectedWindow(for: id)
             XCTAssertNil(afterFailure)

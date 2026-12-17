@@ -35,7 +35,7 @@ extension ServerNetworkManager {
             let manager = WindowStatesManager.shared
             // Only live windows can resolve. Suppress live identities shadowed by
             // an unclaimed scene or a reservation for the same workspace instance.
-            guard manager.routingSceneCount == manager.allWindows.count + manager.dormantHosts.count else { return [] }
+            guard manager.routingInventoryComplete, manager.routingSceneCount == manager.allWindows.count + manager.dormantHosts.count else { return [] }
             let reservations = manager.dormantHosts.compactMap(\.savedEntry)
             return manager.allWindows.compactMap { window in
                 let workspaceID = window.workspaceManager.activeWorkspace?.id

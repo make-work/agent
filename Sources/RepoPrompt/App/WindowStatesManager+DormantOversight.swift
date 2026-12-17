@@ -84,19 +84,20 @@ final class DormantOversightObservation {
     /// The compatibility decoder tolerates malformed carriers. Absence needs a strict read.
     nonisolated static func readPlacements(_ snapshots: [UUID: DomainWorkspaceSnapshot], owners: [Int: UUID]) async -> [UUID: [Placement]]? {
         struct Carrier: Decodable {
-            struct Tab: Decodable {
-                let id: UUID
-                let activeAgentSessionID: UUID?
-            }
-
-            let composeTabs: [Tab]
+            let id: UUID
+            let composeTabs: [ComposeTabState]
+            let stashedTabs: [StashedTab]?
         }
         var result: [UUID: [Placement]] = [:]
         for (workspaceID, instances) in Dictionary(grouping: owners, by: { $0.value }) {
             guard !Task.isCancelled, let row = snapshots[workspaceID], row.health == .writable,
                   row.document.workspaceID == workspaceID,
                   let carrier = try? JSONDecoder().decode(Carrier.self, from: row.document.documentBytes),
-                  carrier.composeTabs.count == row.contexts.count else { return nil }
+                  carrier.id == workspaceID, carrier.composeTabs.count == row.contexts.count else { return nil }
+            if let stash = carrier.stashedTabs, !stash.isEmpty {
+                let composed = Set(carrier.composeTabs.map(\.id))
+                guard !stash.contains(where: { composed.contains($0.tab.id) }) else { return nil }
+            }
             for (tab, context) in zip(carrier.composeTabs, row.contexts) {
                 guard tab.id == context.metadata.identity.contextID, tab.activeAgentSessionID == context.metadata.activeAgentSessionID else { return nil }
                 guard let sessionID = tab.activeAgentSessionID else { continue }
@@ -140,6 +141,8 @@ extension WindowStatesManager {
               let (placement, document) = dormantOversight.observer(sessionID, generation: generation),
               let host = dormantHost(windowID: placement.windowID),
               let workspace = try? WorkspaceModel.sessionWorkspace(from: document),
+              !workspace.composeTabsDecodeWasLossy, !workspace.discardedOverlappingStashDuringDecode,
+              workspace.composeTabs.contains(where: { $0.id == placement.tabID && $0.activeAgentSessionID == sessionID }),
               let stub = try? await AgentSessionDataService.shared.metadataRecordForSessionID(sessionID, for: workspace),
               stub.id == sessionID, stub.workspaceID == placement.workspaceID, stub.composeTabID == placement.tabID else { return false }
         let result = await host.wake(reveal: false, interactive: false) { [weak self, weak host] in

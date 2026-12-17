@@ -533,6 +533,63 @@ import XCTest
             XCTAssertEqual(opens, 1)
         }
 
+        func testQueuedDormantLinkJoinsColdCatalogBeforeResolving() async throws {
+            let saved = Fixture.model(id: Fixture.requestedID, name: "Cold")
+            try await Fixture.run(seeds: [saved], deferredStart: true) { f in
+                try await f.withScopedRuntime {
+                    let cold = await f.holdColdBootstrap()
+                    let registry = WindowStatesManager.makeForTesting(
+                        windowSessionFileURL: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString),
+                        openMainWindow: { _ in XCTFail("A pending destination must not open a replacement") }
+                    )
+                    let coordinator = registry.restoreCoordinator
+                    coordinator.beginLoading(awaitNativeRestoration: true)
+                    let url = try XCTUnwrap(URL(string: "repoprompt-ce://workspace/open?workspace_id=\(saved.id)"))
+                    await AppDeepLinkRouter(windowStatesManager: registry).route(url: url)
+                    XCTAssertEqual(registry.pendingURLs, [url])
+                    let key = UUID()
+                    var entry = WindowSessionEntry(
+                        windowKind: .standard, workspaceID: saved.id, workspaceName: saved.name,
+                        isEphemeral: false, primaryRepoPath: nil, lastFocused: true,
+                        workspaceInstanceNumber: 1, mcpToolsEnabled: false, isMiniaturized: true
+                    )
+                    entry.sceneID = key
+                    let host = MainWindowSceneHost(
+                        sceneSample: .init(initial: key, stateInitial: key), windowStatesManager: registry, allowsDormancy: true
+                    )
+                    let native = NSWindow(contentRect: .zero, styleMask: [.titled, .miniaturizable], backing: .buffered, defer: true)
+                    defer {
+                        coordinator.cancelForTermination()
+                        registry.setTerminatingForTesting(true)
+                        native.delegate = nil
+                        native.orderOut(nil)
+                        host.terminate()
+                        host.attachWindow(nil)
+                        if let state = host.state {
+                            registry.unregisterWindowState(state)
+                            f.ownRestoredWindow(state)
+                        }
+                    }
+                    host.attachWindow(native)
+                    host.receiveScene(.constant(key), attached: true)
+                    coordinator.finishLoading(entries: [entry])
+                    coordinator.nativeRestorationFinished()
+                    // No visible window or separate runtime start can trigger this bootstrap.
+                    let entered = await XCTWaiter.fulfillment(of: [cold.entered], timeout: 15)
+                    XCTAssertNil(host.state)
+                    await cold.gate.release()
+                    guard entered == .completed else { throw Fixture.Failure.timedOut("queued link did not join bootstrap") }
+                    f.startRuntime()
+                    try await f.joinRuntimeStartAndValidateSeeds()
+                    try await AsyncTestWait.waitUntil("queued link revealed the original shell") {
+                        host.presented?.workspaceManager.activeWorkspaceID == saved.id
+                    }
+                    XCTAssertTrue(host.presented?.nsWindow === native)
+                    XCTAssertTrue(registry.pendingURLs.isEmpty)
+                }
+            }
+        }
+
         func testQueuedWorkspaceLinkWakesOnlySeventeenthShell() async throws {
             try await exerciseDormantLink(background: false)
         }

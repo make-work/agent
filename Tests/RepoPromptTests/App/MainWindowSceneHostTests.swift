@@ -43,6 +43,25 @@ final class MainWindowSceneHostTests: XCTestCase {
         await state.tearDown()
     }
 
+    func testStaleCloseAfterReattachmentKeepsShellRegistered() throws {
+        let owner = manager()
+        owner.restoreCoordinator.beginLoading(awaitNativeRestoration: true)
+        defer { owner.restoreCoordinator.cancelForTermination() }
+        let host = MainWindowSceneHost(sceneSample: .init(initial: nil, stateInitial: nil), windowStatesManager: owner)
+        let old = makeWindow()
+        let replacement = makeWindow()
+        host.attachWindow(old)
+        let delegate = try XCTUnwrap(old.delegate)
+        host.attachWindow(replacement)
+        delegate.windowWillClose?(Notification(name: NSWindow.willCloseNotification, object: old))
+        XCTAssertFalse(host.isClosing)
+        XCTAssertTrue(host.nsWindow === replacement)
+        XCTAssertTrue(owner.sceneHosts.first === host)
+        old.delegate = nil
+        replacement.delegate = nil
+        host.closeShell()
+    }
+
     func testCloseDuringLoadingFencesDeferredAttachWithoutComposition() {
         let owner = manager()
         owner.restoreCoordinator.beginLoading(awaitNativeRestoration: true)
@@ -127,6 +146,23 @@ final class MainWindowSceneHostTests: XCTestCase {
             }
             await tearDown(owner, windows: windows)
         }
+    }
+
+    func testRevokedWakeDiscardsCompositionButKeepsSavedSceneForReveal() async throws {
+        let owner = manager()
+        let entries = rows(1, visible: 0)
+        let windows = restore(entries, owner: owner)
+        let host = try XCTUnwrap(owner.sceneHosts.first)
+        let result = await host.wake(reveal: false) { host.state == nil }
+        XCTAssertNil(result)
+        XCTAssertEqual(host.materializationCount, 1)
+        XCTAssertNil(host.state)
+        XCTAssertTrue(host.isDormant)
+        XCTAssertEqual(owner.captureCurrentSessionForTesting().windows.map(\.sceneID), entries.map(\.sceneID))
+        _ = await host.wake(reveal: true)
+        XCTAssertEqual(host.materializationCount, 2)
+        XCTAssertTrue(host.presented?.nsWindow === windows.first)
+        await tearDown(owner, windows: windows)
     }
 
     func testDeniedWakeAndClosePreserveOtherShells() async throws {

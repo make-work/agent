@@ -36,10 +36,16 @@ final class MainWindowSceneHost: ObservableObject {
     let allowsDormancy: Bool
     private(set) var readyState: WindowState?
     private var initialToolsRegistration: Task<Void, Never>?
+    private var tabAssembly: AnyCancellable?
+    private(set) var awaitingNativeTabs = false
     private var nativeEvents: AnyCancellable?
     private var revealed = false
     private var waking = false
     private var factory: Task<Void, Never>?
+    private(set) var discardedStateTeardown: Task<Void, Never>?
+    #if DEBUG
+        private(set) var materializationCount = 0
+    #endif
     private struct Demand {
         let reveal: Bool
         let interactive: Bool
@@ -86,9 +92,11 @@ final class MainWindowSceneHost: ObservableObject {
     func attachWindow(_ window: NSWindow?) {
         guard window == nil || !isClosing else { return }
         nativeEvents = nil
+        tabAssembly = nil
         nsWindow = window
         if window == nil { withdrawIfIdle() }
         if let window {
+            if awaitingNativeTabs { observeTabAssembly(window) }
             observeNativeEvents(window)
             observeSceneMove(window)
             installProxy(window)
@@ -123,6 +131,9 @@ final class MainWindowSceneHost: ObservableObject {
             sceneHost: self
         )
         self.state = state
+        #if DEBUG
+            materializationCount += 1
+        #endif
         proxy?.windowState = state
         state.windowDelegateProxy = proxy
         state.pendingRestorePlacement = pendingRestorePlacement
@@ -324,10 +335,19 @@ final class MainWindowSceneHost: ObservableObject {
         }
         if openIntent == .nativeRestored {
             restoredTabOrderIndex = placement.tabOrderIndex
+            if entry.tabGroup != nil, let window = nsWindow { observeTabAssembly(window) }
         } else {
             applyRestorePlacement(placement)
         }
         return true
+    }
+
+    /// After the first real group, a missing sibling means detachment, not pending restoration.
+    private func observeTabAssembly(_ window: NSWindow) {
+        awaitingNativeTabs = true
+        tabAssembly = window.publisher(for: \.tabbedWindows)
+            .first { ($0?.count ?? 0) > 1 }
+            .sink { [weak self] _ in self?.awaitingNativeTabs = false }
     }
 
     private func observeNativeEvents(_ window: NSWindow) {
@@ -403,7 +423,10 @@ final class MainWindowSceneHost: ObservableObject {
                 }
                 factory = Task(priority: interactive ? .userInitiated : .utility) { @MainActor [weak self] in
                     if !interactive { await Task.yield() }
+                    // A replacement must not reuse the route ID while the old state is retiring.
+                    await self?.discardedStateTeardown?.value
                     guard !Task.isCancelled, let self, admitWakeDispatch(), let entry = savedEntry else { return }
+                    discardedStateTeardown = nil
                     factory = nil
                     materialize(manager, alreadyClaimed: true)
                     guard admitWakeDispatch(), let state else { return }
@@ -438,7 +461,7 @@ final class MainWindowSceneHost: ObservableObject {
         factory?.cancel()
         factory = nil
         waking = false
-        state?.retirePendingRestoreEntry()
+        discardUnpublishedState()
         manager.restoreCoordinator.endWake(windowID: windowID, ready: false)
     }
 
@@ -453,12 +476,21 @@ final class MainWindowSceneHost: ObservableObject {
         if reveal || (matched && demands.values.contains(where: { $0.authorized() })) {
             publish(state, manager: manager, claimed: true, reveal: reveal)
         }
-        if readyState == nil, state.restoreLifetime.hasPendingEntry {
-            state.retirePendingRestoreEntry()
-        }
+        if readyState == nil { discardUnpublishedState() }
         manager.restoreCoordinator.endWake(windowID: windowID, ready: readyState != nil)
         finish(matched ? readyState : nil)
         manager.windowRestoreExecutionDidChange()
+    }
+
+    private func discardUnpublishedState() {
+        guard let state, readyState == nil, !isClosing, windowStatesManager?.isTerminating == false else { return }
+        self.state = nil
+        proxy?.windowState = nil
+        state.windowDelegateProxy = nil
+        state.attachWindow(nil)
+        // Only the transient composition is leaving. The shell still owns its saved row.
+        state.beginClose(preservingOversightIntent: false, discardingUnpublishedState: true)
+        discardedStateTeardown = Task { await state.tearDown() }
     }
 
     private func finish(_ result: WindowState?) {
@@ -471,6 +503,7 @@ final class MainWindowSceneHost: ObservableObject {
     }
 
     func terminate() {
+        tabAssembly = nil
         initialToolsRegistration?.cancel()
         initialToolsRegistration = nil
         nativeEvents = nil
