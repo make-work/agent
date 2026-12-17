@@ -76,10 +76,10 @@ struct RepoPromptSwiftUIApp: App {
             #endif
             return handler
         }
-        // Do not initialize the settings-backed property before the state boundary
+        // Do not initialize settings-backed references before the state boundary
         // check (stored-property default initializers run before this init body).
-        _fontScale = StateObject(wrappedValue: FontScaleManager.shared)
-        _shortcutDisplay = ObservedObject(wrappedValue: GlobalKeyboardShortcutsCoordinator.shared.bindingDisplay)
+        versionManager = VersionManager()
+        fontScale = FontScaleManager.shared
         // Avoid process-killing SIGPIPE when the child closes stdin while we're still writing.
         signal(SIGPIPE, SIG_IGN)
 
@@ -142,8 +142,9 @@ struct RepoPromptSwiftUIApp: App {
     /// Make sure we define AppDelegate first, so it's available in init
     @NSApplicationDelegateAdaptor(AppDelegate.self) var appDelegate
 
-    /// Global version manager for the entire app
-    @StateObject private var versionManager = VersionManager()
+    /// Global version manager for the entire app. Deliberately not observed on the root `App`
+    /// struct so version updates never re-evaluate scenes or rebuild the menu bar.
+    private let versionManager: VersionManager
 
     /// Tracks all WindowState objects across multiple windows (singleton).
     /// Deliberately not observed: the scene and commands only read it inside actions, and observing
@@ -153,9 +154,8 @@ struct RepoPromptSwiftUIApp: App {
         WindowStatesManager.shared
     }
 
-    /// Root font scaling source so inherited SwiftUI text updates when the preset changes.
-    @StateObject private var fontScale: FontScaleManager
-    @ObservedObject private var shortcutDisplay: KeyboardShortcutBindingDisplay
+    /// Root font scaling source passed into scene roots (observed inside window roots, not `App`).
+    private let fontScale: FontScaleManager
 
     // MARK: - Body
 
@@ -179,25 +179,15 @@ struct RepoPromptSwiftUIApp: App {
             WindowMenuCommands()
 
             // Replace SwiftUI's automatic Cmd-N; otherwise it keeps reserving the key after a remap.
-            MainWindowCommands(
-                title: shortcutDisplay.title("New Workspace Window", for: .newWorkspaceWindow)
-            )
+            MainWindowCommands()
 
             // macOS standard "Settings…" (⌘,) menu item
-            CommandGroup(replacing: .appSettings) {
-                Button(shortcutDisplay.title("Settings…", for: .showAppSettings)) {
-                    GlobalKeyboardShortcutsCoordinator.shared.openSettings()
-                }
-            }
+            AppSettingsCommands()
 
             // ➜ New File-menu commands (Save Workspace / Exit Workspace)
             WorkspaceCommands(windowStatesManager: windowStatesManager)
 
-            CommandGroup(before: .saveItem) {
-                Button(shortcutDisplay.title("Close Window", for: .closeAppWindow)) {
-                    NSApplication.shared.keyWindow?.performClose(nil)
-                }
-            }
+            CloseWindowCommands()
 
             CommandGroup(replacing: .help) {
                 HelpMenu()
@@ -206,16 +196,48 @@ struct RepoPromptSwiftUIApp: App {
         }
 
         Window("Command Center", id: "command-center") {
-            CommandCenterRootView()
-                .background { WindowAccessor { $0?.isRestorable = false } }
-                .environmentObject(fontScale)
-                .environment(\.font, fontScale.preset.font)
-                .handlesExternalEvents(preferring: [], allowing: [])
+            CommandCenterSceneRootView(fontScale: fontScale)
         }
         .handlesExternalEvents(matching: [])
         .defaultSize(width: 1050, height: 700)
         // WindowMenuCommands supplies the remappable menu entry.
         .commandsRemoved()
+    }
+}
+
+private struct AppSettingsCommands: Commands {
+    @ObservedObject private var shortcutDisplay = GlobalKeyboardShortcutsCoordinator.shared.bindingDisplay
+
+    var body: some Commands {
+        CommandGroup(replacing: .appSettings) {
+            Button(shortcutDisplay.title("Settings…", for: .showAppSettings)) {
+                GlobalKeyboardShortcutsCoordinator.shared.openSettings()
+            }
+        }
+    }
+}
+
+private struct CloseWindowCommands: Commands {
+    @ObservedObject private var shortcutDisplay = GlobalKeyboardShortcutsCoordinator.shared.bindingDisplay
+
+    var body: some Commands {
+        CommandGroup(before: .saveItem) {
+            Button(shortcutDisplay.title("Close Window", for: .closeAppWindow)) {
+                NSApplication.shared.keyWindow?.performClose(nil)
+            }
+        }
+    }
+}
+
+private struct CommandCenterSceneRootView: View {
+    @ObservedObject var fontScale: FontScaleManager
+
+    var body: some View {
+        CommandCenterRootView()
+            .background { WindowAccessor { $0?.isRestorable = false } }
+            .environmentObject(fontScale)
+            .environment(\.font, fontScale.preset.font)
+            .handlesExternalEvents(preferring: [], allowing: [])
     }
 }
 
