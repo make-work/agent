@@ -117,7 +117,17 @@ class WindowState: ObservableObject {
     let promptManager: PromptViewModel
     let oracleViewModel: OracleViewModel
     let apiSettingsViewModel: APISettingsViewModel
-    let routerSettingsViewModel: RouterSettingsViewModel
+    private let makeRouterSettingsViewModel: @MainActor () -> RouterSettingsViewModel
+    private(set) lazy var routerSettingsViewModel: RouterSettingsViewModel = {
+        #if DEBUG
+            routerPresentationCountForTesting += 1
+        #endif
+        return makeRouterSettingsViewModel()
+    }()
+
+    #if DEBUG
+        private(set) var routerPresentationCountForTesting = 0
+    #endif
     let contextBuilderAgentViewModel: ContextBuilderAgentViewModel
     let agentModeViewModel: AgentModeViewModel
     #if DEBUG
@@ -678,7 +688,7 @@ class WindowState: ObservableObject {
         promptManager = composition.promptManager
         oracleViewModel = composition.oracleViewModel
         apiSettingsViewModel = composition.apiSettingsViewModel
-        routerSettingsViewModel = composition.routerSettingsViewModel
+        makeRouterSettingsViewModel = composition.makeRouterSettingsViewModel
         contextBuilderAgentViewModel = composition.contextBuilderAgentViewModel
         agentModeViewModel = composition.agentModeViewModel
         #if DEBUG

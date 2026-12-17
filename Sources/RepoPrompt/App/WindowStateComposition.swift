@@ -57,7 +57,7 @@ struct WindowStateComposition {
     let promptManager: PromptViewModel
     let oracleViewModel: OracleViewModel
     let apiSettingsViewModel: APISettingsViewModel
-    let routerSettingsViewModel: RouterSettingsViewModel
+    let makeRouterSettingsViewModel: @MainActor () -> RouterSettingsViewModel
     let contextBuilderAgentViewModel: ContextBuilderAgentViewModel
     let agentModeViewModel: AgentModeViewModel
     #if DEBUG
@@ -342,12 +342,14 @@ enum WindowStateCompositionFactory {
             switchTimingPolicy: workspaceSwitchTimingPolicy,
             restorePerfRecorder: AppWorkspaceRestorePerfRecorder()
         )
-        let routerSettingsViewModel = RouterSettingsViewModel(
-            settingsStore: settingsStore,
-            runtime: modelRouterRuntime,
-            apiSettingsViewModel: apiSettingsViewModel,
-            workspaceManager: workspaceManager
-        )
+        let makeRouterSettingsViewModel = { @MainActor in
+            RouterSettingsViewModel(
+                settingsStore: settingsStore,
+                runtime: modelRouterRuntime,
+                apiSettingsViewModel: apiSettingsViewModel,
+                workspaceManager: workspaceManager
+            )
+        }
         let domainWorkspacePresentationBridge = domainWorkspaceClient.map {
             DomainWorkspacePresentationBridge(
                 workspaceManager: workspaceManager,
@@ -585,7 +587,7 @@ enum WindowStateCompositionFactory {
                 promptManager: promptManager,
                 oracleViewModel: oracleViewModel,
                 apiSettingsViewModel: apiSettingsViewModel,
-                routerSettingsViewModel: routerSettingsViewModel,
+                makeRouterSettingsViewModel: makeRouterSettingsViewModel,
                 contextBuilderAgentViewModel: contextBuilderAgentViewModel,
                 agentModeViewModel: agentModeViewModel,
                 agentChatStressHarness: agentChatStressHarness,
@@ -610,7 +612,7 @@ enum WindowStateCompositionFactory {
                 promptManager: promptManager,
                 oracleViewModel: oracleViewModel,
                 apiSettingsViewModel: apiSettingsViewModel,
-                routerSettingsViewModel: routerSettingsViewModel,
+                makeRouterSettingsViewModel: makeRouterSettingsViewModel,
                 contextBuilderAgentViewModel: contextBuilderAgentViewModel,
                 agentModeViewModel: agentModeViewModel,
                 mcpServer: mcpServer,

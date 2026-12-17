@@ -1415,6 +1415,7 @@ final class RouterSettingsViewModelTests: XCTestCase {
             keyManager: keyManager,
             loadStoredDataOnInit: false,
             antigravityRuntimeInstalledProvider: { directlyConnectedProviders.contains(.antigravity) },
+            antigravityCLIInstalledProvider: { false },
             devinRuntimeInstalledProvider: { directlyConnectedProviders.contains(.devin) }
         )
         api.isClaudeCodeConnected = directlyConnectedProviders.contains(.claudeCode)
@@ -1423,6 +1424,7 @@ final class RouterSettingsViewModelTests: XCTestCase {
         api.isCursorConnected = directlyConnectedProviders.contains(.cursor)
         api.isGrokBuildConnected = directlyConnectedProviders.contains(.grokBuild)
         api.refreshDirectConnectedCLIProviders()
+        api.refreshAgentAvailability()
         if let verifiedProviders {
             api.test_completeContextBuilderProviderValidation(verifiedProviders: verifiedProviders)
         }
