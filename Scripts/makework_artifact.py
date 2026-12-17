@@ -34,6 +34,8 @@ APP = BUILD / 'RepoPrompt.app'
 FINAL = 'RepoPrompt CE.app'
 MANIFEST = 'RepoPrompt-artifact-manifest.json'
 ZIP = 'MakeWork-signed.zip'
+DMG = 'MakeWork-Agent-arm64.dmg'
+DMG_ID = BUNDLE + '.dmg'
 ARCHS = 'arm64'
 
 
@@ -223,11 +225,27 @@ def submission(result):
     return str(uuid.UUID(result['id']))
 
 
-def checksums(archive_hash, manifest_hash):
-    return f'{archive_hash}  {ZIP}\n{manifest_hash}  {MANIFEST}\n'.encode()
+def checksums(archive_hash, manifest_hash, dmg_hash):
+    return f'{archive_hash}  {ZIP}\n{manifest_hash}  {MANIFEST}\n{dmg_hash}  {DMG}\n'.encode()
 
 
-def finish(app, directory, commit, stage_hash, result):
+def sign_dmg(app, directory):
+    selected = identity(output('security', 'find-identity', '-v', '-p', 'codesigning').decode())
+    signed(app, selected)
+    image = directory / DMG
+    with tempfile.TemporaryDirectory() as tmp:
+        source = Path(tmp) / 'payload'
+        source.mkdir()
+        source.chmod(0o755)
+        run('ditto', app, source / FINAL, umask=0o022)
+        (source / 'Applications').symlink_to('/Applications')
+        run('hdiutil', 'create', '-fs', 'HFS+', '-format', 'UDZO', '-volname', 'Make Work Agent',
+            '-srcfolder', source, image, umask=0o022)
+    run('codesign', '--sign', selected, '--timestamp', '--identifier', DMG_ID, image)
+    run('codesign', '--verify', '--strict', '-R=' + requirement(DMG_ID), image)
+
+
+def finish(app, directory, result):
     notary_id = submission(result)
     require(stat.S_ISDIR(app.lstat().st_mode) and stat.S_ISDIR((app / 'Contents').lstat().st_mode),
             'expected real app and Contents directories')
@@ -248,8 +266,19 @@ def finish(app, directory, commit, stage_hash, result):
     run(SCRIPTS / 'write_app_artifact_manifest.py', 'write', '--app', app, '--output', directory / MANIFEST,
         '--expected-architectures', ARCHS, umask=0o022)
     run('ditto', '-c', '-k', '--keepParent', app, directory / ZIP, umask=0o022)
-    receipt = dict(commit=commit, stage=stage_hash, archive=digest(directory / ZIP), manifest=digest(directory / MANIFEST), notary=notary_id)
-    for name, data in [('SHA256SUMS', checksums(receipt['archive'], receipt['manifest'])),
+    (directory.parent / 'app-notary-id').write_text(notary_id)
+
+
+def finish_dmg(directory, commit, stage_hash, result):
+    dmg_notary = submission(result)
+    notary_id = str(uuid.UUID((directory.parent / 'app-notary-id').read_text()))
+    image = directory / DMG
+    run('xcrun', 'stapler', 'staple', image, umask=0o022)
+    image.chmod(0o644)
+    run('xcrun', 'stapler', 'validate', image)
+    receipt = dict(commit=commit, stage=stage_hash, archive=digest(directory / ZIP), manifest=digest(directory / MANIFEST),
+                   notary=notary_id, dmg=digest(image), dmg_notary=dmg_notary)
+    for name, data in [('SHA256SUMS', checksums(receipt['archive'], receipt['manifest'], receipt['dmg'])),
                        ('receipt.json', (json.dumps(receipt, sort_keys=True) + '\n').encode())]:
         with (directory / name).open('xb') as stream:
             stream.write(data)
@@ -260,20 +289,82 @@ def verify_return(directory, commit, stage_hash, receipt_hash):
     reviewed(commit)
     require(directory.is_dir() and not directory.is_symlink(), 'invalid return directory')
     files = list(directory.iterdir())
-    require({p.name for p in files} == {ZIP, MANIFEST, 'SHA256SUMS', 'receipt.json'} and
+    require({p.name for p in files} == {ZIP, DMG, MANIFEST, 'SHA256SUMS', 'receipt.json'} and
             all(not p.is_symlink() and p.is_file() and p.stat().st_nlink == 1 for p in files), 'unexpected files')
     path = directory / 'receipt.json'
     receipt_bytes = path.read_bytes()
     require(hashlib.sha256(receipt_bytes).hexdigest() == receipt_hash, 'return digest')
     receipt = json.loads(receipt_bytes)
     archive_hash, manifest_hash = digest(directory / ZIP), digest(directory / MANIFEST)
-    require((directory / 'SHA256SUMS').read_bytes() == checksums(archive_hash, manifest_hash), 'return checksums')
+    dmg_hash = digest(directory / DMG)
+    require((directory / 'SHA256SUMS').read_bytes() == checksums(archive_hash, manifest_hash, dmg_hash), 'return checksums')
     require(receipt == dict(commit=commit, stage=stage_hash, archive=archive_hash,
-                            manifest=manifest_hash, notary=str(uuid.UUID(receipt['notary']))), 'return receipt')
+                            manifest=manifest_hash, notary=str(uuid.UUID(receipt['notary'])),
+                            dmg=dmg_hash, dmg_notary=str(uuid.UUID(receipt['dmg_notary']))), 'return receipt')
+
+
+def verify_dmg(directory):
+    image = directory / DMG
+    run('codesign', '--verify', '--strict', '-R=' + requirement(DMG_ID), image)
+    run('xcrun', 'stapler', 'validate', image)
+    run('spctl', '-a', '-t', 'open', '--context', 'context:primary-signature', '-v', image)
+    with tempfile.TemporaryDirectory() as tmp:
+        mount = Path(tmp) / 'volume'
+        mount.mkdir()
+        run('hdiutil', 'attach', '-nobrowse', '-readonly', '-mountpoint', mount, image)
+        try:
+            link = mount / 'Applications'
+            app = mount / FINAL
+            require(link.is_symlink() and os.readlink(link) == '/Applications', 'Applications link')
+            require(app.is_dir() and not app.is_symlink(), 'mounted app')
+            require({p.name for p in mount.iterdir() if not p.name.startswith('.')} == {FINAL, 'Applications'},
+                    'unexpected image contents')
+            signed(app)
+            run('xcrun', 'stapler', 'validate', app)
+            run(SCRIPTS / 'write_app_artifact_manifest.py', 'verify', '--app', app,
+                '--manifest', directory / MANIFEST, '--expected-architectures', ARCHS)
+        finally:
+            run('hdiutil', 'detach', mount)
+
+
+def release_tag(directory, requested):
+    if not requested:
+        bundle = json.loads((directory / MANIFEST).read_bytes())['bundle']
+        commit = json.loads((directory / 'receipt.json').read_bytes())['commit']
+        requested = f"v{bundle['marketing_version']}-b{bundle['build_number']}-{commit[:8]}"
+    return validate_tag(requested)
+
+
+def validate_tag(requested):
+    require(re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]{0,63}', requested)
+            and '..' not in requested and not requested.endswith(('.', '.lock')), 'invalid release tag')
+    return requested
+
+
+def render_cask(directory, requested):
+    tag = release_tag(directory, requested)
+    receipt = json.loads((directory / 'receipt.json').read_bytes())
+    sha = digest(directory / DMG)
+    require(sha == receipt['dmg'], 'cask image digest')
+    return f"""cask "make-work-agent" do
+  version "{tag}"
+  sha256 "{sha}"
+
+  url "https://github.com/make-work/agent/releases/download/#{{version}}/{DMG}"
+  name "Make Work Agent"
+  desc "RepoPrompt CE build for Apple Silicon"
+  homepage "https://github.com/make-work/agent"
+
+  depends_on arch: :arm64
+
+  app "{FINAL}"
+end
+"""
 
 
 def qualify(directory, commit, stage_hash, receipt_hash):
     verify_return(directory, commit, stage_hash, receipt_hash)
+    verify_dmg(directory)
     with tempfile.TemporaryDirectory() as tmp:
         run('ditto', '-x', '-k', directory / ZIP, tmp)
         app = Path(tmp) / FINAL
@@ -307,7 +398,17 @@ if __name__ == '__main__':
         archive, commit, checksum = args[:3]
         process(Path(archive), commit, checksum, Path(args[3]).absolute() if command == 'sign' else None)
     elif command == 'finish':
-        finish(Path(args[0]), Path(args[1]), args[2], args[3], json.load(sys.stdin))
+        finish(Path(args[0]), Path(args[1]), json.load(sys.stdin))
+    elif command == 'sign-dmg':
+        sign_dmg(Path(args[0]), Path(args[1]))
+    elif command == 'finish-dmg':
+        finish_dmg(Path(args[0]), args[1], args[2], json.load(sys.stdin))
+    elif command == 'validate-tag':
+        validate_tag(args[0])
+    elif command == 'release-tag':
+        print(release_tag(Path(args[0]), args[1]))
+    elif command == 'render-cask':
+        print(render_cask(Path(args[0]), args[1]), end='')
     elif command == 'verify-return':
         verify_return(Path(args[0]), *args[1:])
     elif command == 'qualify':

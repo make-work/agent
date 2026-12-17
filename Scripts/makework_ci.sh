@@ -8,7 +8,7 @@ umask 077
    ${GITHUB_REF_PROTECTED:-} == true && ${GITHUB_EVENT_NAME:-} == workflow_dispatch ]] || exit 1
 [[ $# == 1 && ${GITHUB_SHA:-} =~ ^[a-f0-9]{40}$ ]] || exit 1
 case "$1" in
-sign|notarize) [[ ${STAGE_SHA256:-} =~ ^[a-f0-9]{64}$ ]] || exit 1 ;;
+sign|sign-dmg|notarize|notarize-dmg) [[ ${STAGE_SHA256:-} =~ ^[a-f0-9]{64}$ ]] || exit 1 ;;
 notary-status)
     uuid_pattern='^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$'
     [[ ${SUBMISSION_ID:-} =~ $uuid_pattern ]] || { echo 'Invalid submission UUID' >&2; exit 1; }
@@ -34,11 +34,13 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 1' INT TERM HUP
 case "$1" in
-sign)
+sign|sign-dmg)
     password=${DEVELOPER_ID_APPLICATION_P12_PASSWORD:?}
     unset DEVELOPER_ID_APPLICATION_P12_PASSWORD
     printf '%s' "${DEVELOPER_ID_APPLICATION_P12_BASE64:?}" | base64 -D > "$private/app.p12"
-    printf '%s' "${REPOPROMPT_CE_PROVISIONING_PROFILE_BASE64:?}" | base64 -D > "$private/app.provisionprofile"
+    if [[ $1 == sign ]]; then
+        printf '%s' "${REPOPROMPT_CE_PROVISIONING_PROFILE_BASE64:?}" | base64 -D > "$private/app.provisionprofile"
+    fi
     unset DEVELOPER_ID_APPLICATION_P12_BASE64 REPOPROMPT_CE_PROVISIONING_PROFILE_BASE64
     security list-keychains -d user > "$private/search"
     previous=()
@@ -57,15 +59,22 @@ sign)
     rm "$private/app.p12"
     security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$ephemeral" "$keychain" >/dev/null
     unset ephemeral
+    if [[ $1 == sign-dmg ]]; then
+        python3 -I Scripts/makework_artifact.py sign-dmg "$app" "$RUNNER_TEMP/return"
+        exit 0
+    fi
     export SIGN_IDENTITY='Developer ID Application: Make Work Ltd (USTGZADT6L)'
     export REPOPROMPT_PROVISIONING_PROFILE="$private/app.provisionprofile"
     python3 -I Scripts/makework_artifact.py sign "$RUNNER_TEMP/incoming/stage.zip" "$GITHUB_SHA" "$STAGE_SHA256" "$app"
     ;;
-notarize|notary-status)
+notarize|notarize-dmg|notary-status)
     if [[ $1 == notarize ]]; then
         ditto -c -k --keepParent "$app" "$private/submit.zip"
         unset SUBMISSION_ID
         request=(submit "$private/submit.zip" --wait --timeout 90m)
+    elif [[ $1 == notarize-dmg ]]; then
+        unset SUBMISSION_ID
+        request=(submit "$RUNNER_TEMP/return/MakeWork-Agent-arm64.dmg" --wait --timeout 90m)
     else
         request=(info "$SUBMISSION_ID")
     fi
@@ -86,7 +95,7 @@ try:
     if data['id'].lower() != identifier or (sys.argv[2] and identifier != sys.argv[2].lower()):
         sys.exit('Unexpected submission ID')
     # Exit 124 is a client timeout. Apple may only return an ID and a message.
-    if sys.argv[3:] == ['notarize', '124']:
+    if sys.argv[3] in ('notarize', 'notarize-dmg') and sys.argv[4] == '124':
         status = 'Timeout'
     else:
         status = data['status']
@@ -140,9 +149,13 @@ print(json.dumps(summary))
 PY
     fi
     if (( result != 0 )); then exit "$result"; fi
-    if [[ $1 == notarize ]]; then
+    if [[ $1 != notary-status ]]; then
         [[ $status == Accepted ]] || exit 1
-        python3 -I Scripts/makework_artifact.py finish "$app" "$RUNNER_TEMP/return" "$GITHUB_SHA" "$STAGE_SHA256" < "$private/result.json"
+        if [[ $1 == notarize ]]; then
+            python3 -I Scripts/makework_artifact.py finish "$app" "$RUNNER_TEMP/return" < "$private/result.json"
+        else
+            python3 -I Scripts/makework_artifact.py finish-dmg "$RUNNER_TEMP/return" "$GITHUB_SHA" "$STAGE_SHA256" < "$private/result.json"
+        fi
     fi
     ;;
 esac

@@ -6,6 +6,19 @@ on:
         description: Build from scratch and skip cache restore and save
         type: boolean
         default: false
+      publish_release:
+        description: Publish a GitHub Release after qualification
+        type: boolean
+        default: false
+      release_tag:
+        description: Optional new release tag (defaults to version, build and short SHA)
+        type: string
+        required: false
+        default: ''
+      prerelease:
+        description: Mark the GitHub Release as a prerelease
+        type: boolean
+        default: true
 
 permissions:
   contents: read
@@ -23,6 +36,11 @@ jobs:
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
+      - name: Check custom tag syntax before building
+        if: inputs.publish_release && inputs.release_tag != ''
+        env:
+          REQUESTED_TAG: ${{ inputs.release_tag }}
+        run: python3 -I Scripts/makework_artifact.py validate-tag "$REQUESTED_TAG"
       - id: compatibility
         if: ${{ !inputs.clean_cache }}
         run: |
@@ -74,7 +92,7 @@ jobs:
     if: success() && needs.build.outputs.artifact != '' && needs.build.outputs.digest != '' && github.repository == 'make-work/agent' && github.ref == 'refs/heads/main' && github.ref_protected
     environment: makework-signing
     runs-on: macos-26
-    timeout-minutes: 120
+    timeout-minutes: 220
     env:
       STAGE_SHA256: ${{ needs.build.outputs.digest }}
     outputs:
@@ -104,6 +122,17 @@ jobs:
           NOTARYTOOL_KEY_ID: ${{ secrets.NOTARYTOOL_KEY_ID }}
           NOTARYTOOL_ISSUER_ID: ${{ secrets.NOTARYTOOL_ISSUER_ID }}
         run: bash Scripts/makework_ci.sh notarize
+      - name: Create and sign the disk image with a fresh disposable keychain
+        env:
+          DEVELOPER_ID_APPLICATION_P12_BASE64: ${{ secrets.DEVELOPER_ID_APPLICATION_P12_BASE64 }}
+          DEVELOPER_ID_APPLICATION_P12_PASSWORD: ${{ secrets.DEVELOPER_ID_APPLICATION_P12_PASSWORD }}
+        run: bash Scripts/makework_ci.sh sign-dmg
+      - name: Notarize and staple the disk image
+        env:
+          NOTARYTOOL_PRIVATE_KEY_BASE64: ${{ secrets.NOTARYTOOL_PRIVATE_KEY_BASE64 }}
+          NOTARYTOOL_KEY_ID: ${{ secrets.NOTARYTOOL_KEY_ID }}
+          NOTARYTOOL_ISSUER_ID: ${{ secrets.NOTARYTOOL_ISSUER_ID }}
+        run: bash Scripts/makework_ci.sh notarize-dmg
       - id: receipt
         run: |
           set -euo pipefail
@@ -118,6 +147,7 @@ jobs:
           name: MakeWork-UNVERIFIED-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
             ${{ runner.temp }}/return/MakeWork-signed.zip
+            ${{ runner.temp }}/return/MakeWork-Agent-arm64.dmg
             ${{ runner.temp }}/return/RepoPrompt-artifact-manifest.json
             ${{ runner.temp }}/return/SHA256SUMS
             ${{ runner.temp }}/return/receipt.json
@@ -130,6 +160,8 @@ jobs:
     if: success() && needs.sign.outputs.artifact != '' && needs.sign.outputs.receipt != '' && needs.build.outputs.digest != ''
     runs-on: macos-26
     timeout-minutes: 30
+    outputs:
+      artifact: ${{ steps.upload.outputs.artifact-id }}
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
         with:
@@ -150,14 +182,73 @@ jobs:
           STAGE_SHA256: ${{ needs.build.outputs.digest }}
           RECEIPT_SHA256: ${{ needs.sign.outputs.receipt }}
         run: python3 -I Scripts/makework_artifact.py verify-return "$RUNNER_TEMP/return" "$GITHUB_SHA" "$STAGE_SHA256" "$RECEIPT_SHA256"
-      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+      - id: upload
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         with:
           name: MakeWork-QA-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
             ${{ runner.temp }}/return/MakeWork-signed.zip
+            ${{ runner.temp }}/return/MakeWork-Agent-arm64.dmg
             ${{ runner.temp }}/return/RepoPrompt-artifact-manifest.json
             ${{ runner.temp }}/return/SHA256SUMS
             ${{ runner.temp }}/return/receipt.json
           if-no-files-found: error
           compression-level: 0
+          retention-days: 7
+
+  publish:
+    needs: [build, sign, qualify]
+    if: success() && github.ref == 'refs/heads/main' && inputs.publish_release == true && github.repository == 'make-work/agent' && github.ref_protected && needs.qualify.outputs.artifact != ''
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
+        with:
+          artifact-ids: ${{ needs.qualify.outputs.artifact }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/return
+      - name: Verify qualified assets and render the cask
+        id: prepare
+        env:
+          STAGE_SHA256: ${{ needs.build.outputs.digest }}
+          RECEIPT_SHA256: ${{ needs.sign.outputs.receipt }}
+          REQUESTED_TAG: ${{ inputs.release_tag }}
+        run: |
+          set -euo pipefail
+          assets="$RUNNER_TEMP/return"
+          python3 -I Scripts/makework_artifact.py verify-return "$assets" "$GITHUB_SHA" "$STAGE_SHA256" "$RECEIPT_SHA256"
+          tag=$(python3 -I Scripts/makework_artifact.py release-tag "$assets" "$REQUESTED_TAG")
+          python3 -I Scripts/makework_artifact.py render-cask "$assets" "$tag" > "$RUNNER_TEMP/make-work-agent.rb"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+      - name: Create a new tag and publish qualified files
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.prepare.outputs.tag }}
+          PRERELEASE: ${{ inputs.prerelease }}
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/return"
+          # Creating the ref atomically fails if the tag already exists.
+          gh api --method POST repos/make-work/agent/git/refs -f ref="refs/tags/$TAG" -f sha="$GITHUB_SHA" --silent
+          gh release create "$TAG" --repo make-work/agent --verify-tag --prerelease="$PRERELEASE" \
+            --title "Make Work Agent $TAG" \
+            --notes "Apple Silicon (arm64) only. Shares RepoPrompt CE Application Support state. Back up your data and avoid concurrent writers. Licensed under Apache 2.0. Source commit $GITHUB_SHA." \
+            MakeWork-Agent-arm64.dmg MakeWork-signed.zip SHA256SUMS RepoPrompt-artifact-manifest.json
+          {
+            echo '### make-work/homebrew-tap — Casks/make-work-agent.rb'
+            echo '```ruby'
+            cat "$RUNNER_TEMP/make-work-agent.rb"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: MakeWork-Cask-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/make-work-agent.rb
+          if-no-files-found: error
           retention-days: 7
