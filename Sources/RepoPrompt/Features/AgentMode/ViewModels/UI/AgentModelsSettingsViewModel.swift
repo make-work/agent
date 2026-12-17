@@ -1015,8 +1015,13 @@ final class AgentModelsSettingsViewModel: ObservableObject {
 
     private func observeNotifications() {
         notificationCenter.publisher(for: .recommendationsShouldRefresh)
+            .map { _ in RecommendationEditTrace.atPost() }
             .receive(on: DispatchQueue.main)
-            .sink { [weak self] _ in self?.refresh() }
+            .sink { [weak self] trace in
+                guard let self else { return }
+                refresh()
+                trace?.recordResult()
+            }
             .store(in: &cancellables)
 
         notificationCenter.publisher(for: .recommendationsDidApply)
@@ -1028,14 +1033,15 @@ final class AgentModelsSettingsViewModel: ObservableObject {
             .store(in: &cancellables)
 
         notificationCenter.publisher(for: .agentModelsSettingsDidChange)
+            .map { ($0, RecommendationEditTrace.atPost()) }
             .receive(on: DispatchQueue.main)
-            .sink { [weak self] notification in
-                self?.handleAgentModelsSettingsDidChange(notification)
+            .sink { [weak self] notification, trace in
+                self?.handleAgentModelsSettingsDidChange(notification, trace: trace)
             }
             .store(in: &cancellables)
     }
 
-    private func handleAgentModelsSettingsDidChange(_ notification: Notification) {
+    private func handleAgentModelsSettingsDidChange(_ notification: Notification, trace: RecommendationEditTrace?) {
         let scopeRaw = notification.userInfo?[AgentModelsSettingsNotification.scopeKey] as? String
         let workspaceID = notification.userInfo?[AgentModelsSettingsNotification.workspaceIDKey] as? UUID
         if scopeRaw == AgentModelsSettingsNotification.Scope.workspace.rawValue,
@@ -1045,6 +1051,7 @@ final class AgentModelsSettingsViewModel: ObservableObject {
         }
         reloadScopedState()
         refresh()
+        trace?.recordResult()
     }
 
     private func reloadScopedState() {
@@ -1107,6 +1114,13 @@ final class AgentModelsSettingsViewModel: ObservableObject {
         contextBuilderWriteIntent: ContextBuilderSettingsWriteIntent = .preserveExistingOwnership,
         _ mutation: (inout AgentModelsSettingsProfile) -> Void
     ) -> Bool {
+        let trace = RecommendationEditTrace()
+        let previous = RecommendationEditTrace.current
+        RecommendationEditTrace.current = trace
+        defer {
+            RecommendationEditTrace.current = previous
+            trace.finishSetter()
+        }
         let live = Self.liveScopedState(
             settingsManager: settingsManager,
             workspaceID: workspaceID
@@ -1130,6 +1144,7 @@ final class AgentModelsSettingsViewModel: ObservableObject {
             )
             reloadScopedState()
             refresh()
+            trace.recordResult()
             return false
         }
 
@@ -1147,7 +1162,8 @@ final class AgentModelsSettingsViewModel: ObservableObject {
         }
         reloadScopedState()
         refresh()
-        postShouldRefresh(reason: reason, scope: liveScope)
+        trace.recordResult()
+        postShouldRefresh(reason: reason, scope: liveScope, trace: trace)
         return true
     }
 
@@ -1180,11 +1196,14 @@ final class AgentModelsSettingsViewModel: ObservableObject {
         }
     }
 
-    private func postShouldRefresh(reason: String, scope: AgentModelsEditingScope) {
+    private func postShouldRefresh(reason: String, scope: AgentModelsEditingScope, trace: RecommendationEditTrace? = nil) {
         // A workspace switch before delivery must not redirect the accepted edit.
         let sourceWorkspaceID = workspaceID
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
+            let previous = RecommendationEditTrace.current
+            RecommendationEditTrace.current = trace
+            defer { RecommendationEditTrace.current = previous }
             var userInfo = AgentModelsSettingsNotification.userInfo(
                 scope: scope,
                 sourceWorkspaceID: sourceWorkspaceID

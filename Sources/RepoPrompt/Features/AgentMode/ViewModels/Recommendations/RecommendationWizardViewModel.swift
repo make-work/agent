@@ -80,6 +80,68 @@ enum RefreshNavigationMode {
     case advanceFrom(previousStep: RecommendationWizardStep?)
 }
 
+/// Shared only across the synchronous notification posts for one edit and their pending
+/// deliveries. Last release emits one aggregate with the slowest refresh's process-local ordinal.
+@MainActor
+final class RecommendationEditTrace {
+    static var current: RecommendationEditTrace?
+    private let start = ProcessInfo.processInfo.systemUptime
+    private var setterMS = 0
+    private var firstAccepted: TimeInterval?
+    private var queueMS = 0
+    private var work: TimeInterval = 0
+    private var maxWork: TimeInterval = 0
+    private var slowestWindow: Int?
+    private var accepted = 0
+    private var coalesced = 0
+    var deferred = 0
+    var superseded = 0
+    private var published = 0
+    private var lastResultMS = 0
+
+    // Capture before receive(on:) hops. Background posts are never UI edits.
+    nonisolated static func atPost() -> RecommendationEditTrace? {
+        guard Thread.isMainThread else { return nil }
+        return MainActor.assumeIsolated { current }
+    }
+
+    func recordResult(at end: TimeInterval = ProcessInfo.processInfo.systemUptime) {
+        published += 1
+        lastResultMS = StartupPhaseLog.spanMilliseconds(from: start, to: end)
+    }
+
+    func finishSetter() {
+        setterMS = StartupPhaseLog.spanMilliseconds(from: start, to: ProcessInfo.processInfo.systemUptime)
+    }
+
+    func accept(pending: Bool) {
+        if firstAccepted == nil { firstAccepted = ProcessInfo.processInfo.systemUptime }
+        accepted += 1
+        if pending { coalesced += 1 }
+    }
+
+    func recordWork(since began: TimeInterval, until end: TimeInterval, windowID: Int) {
+        let duration = end - began
+        work += duration
+        if duration > maxWork {
+            maxWork = duration
+            slowestWindow = windowID > 0 ? windowID : nil
+        }
+        // Longest wait from first accepted signal, including debounce and earlier main-thread work.
+        queueMS = max(queueMS, StartupPhaseLog.spanMilliseconds(from: firstAccepted ?? began, to: began))
+    }
+
+    deinit {
+        StartupPhaseLog.mark(.recommendationEdit, window: slowestWindow, fields: [
+            "work_max_ms": Int((maxWork * 1000).rounded()),
+            "setter_ms": setterMS, "last_result_ms": lastResultMS,
+            "queue_max_ms": queueMS, "work_ms": Int((work * 1000).rounded()),
+            "accepted": accepted, "coalesced": coalesced, "deferred": deferred,
+            "published": published, "superseded": superseded
+        ])
+    }
+}
+
 // MARK: - Recommendation Wizard ViewModel
 
 /// UI-facing state for the recommendation wizard toolbar button and popover.
@@ -142,6 +204,11 @@ final class RecommendationWizardViewModel: ObservableObject {
     let windowID: Int
     private var cancellables = Set<AnyCancellable>()
     private var actionRevisionGuard = RecommendationActionRevisionGuard()
+    private let isPopoverPresented: () -> Bool
+    private var isPresentationVisible = true
+    private var needsPassiveRefresh = false
+    private var invalidateOnDeferral = false
+    private var pendingTraces: [RecommendationEditTrace] = []
 
     // MARK: - Computed Properties
 
@@ -279,8 +346,11 @@ final class RecommendationWizardViewModel: ObservableObject {
         engine: AutoRecommendationEngine,
         settingsStore: GlobalSettingsStore,
         workspaceManager: WorkspaceManagerViewModel?,
-        windowID: Int = 0
+        windowID: Int = 0,
+        presentationVisibility: AnyPublisher<Bool, Never>? = nil,
+        isPopoverPresented: @escaping () -> Bool = { false }
     ) {
+        self.isPopoverPresented = isPopoverPresented
         self.engine = engine
         self.settingsStore = settingsStore
         self.workspaceManager = workspaceManager
@@ -290,6 +360,12 @@ final class RecommendationWizardViewModel: ObservableObject {
         enabledRecommendationProviders = initialProviders
         appliedRecommendationProviders = initialProviders
 
+        // Subscribe directly: hidden SwiftUI views need not evaluate their bodies on reveal.
+        presentationVisibility?.removeDuplicates().sink { [weak self] visible in
+            guard let self else { return }
+            isPresentationVisible = visible
+            if visible { flushPassiveRefresh() }
+        }.store(in: &cancellables)
         setupSubscriptions()
         refresh(navigation: .resetToIntro)
     }
@@ -339,20 +415,17 @@ final class RecommendationWizardViewModel: ObservableObject {
 
         // Inheritance changes replace the target synchronously; profile-only writes
         // invalidate actions until the debounced recomputation installs fresh state.
-        NotificationCenter.default.publisher(for: .agentModelsSettingsDidChange)
+        let settingsChanges = NotificationCenter.default.publisher(for: .agentModelsSettingsDidChange)
             .filter { [weak self] notification in
-                self?.acceptsRecommendationEvent(notification) == true
+                guard let self, acceptsRecommendationEvent(notification) else { return false }
+                if affectsCurrentActions(notification) { actionRevisionGuard.invalidate() }
+                let next = makeCurrentTarget()
+                guard next == target else {
+                    applyTargetChange(next)
+                    return false // Already recomputed synchronously.
+                }
+                return true
             }
-            .handleEvents(receiveOutput: { [weak self] notification in
-                guard let self else { return }
-                invalidateActionsIfRelevant(notification)
-                handlePotentialTargetChange()
-            })
-            .debounce(for: .milliseconds(100), scheduler: RunLoop.main)
-            .sink { [weak self] _ in
-                self?.refresh(navigation: .preserveCurrentStep)
-            }
-            .store(in: &cancellables)
 
         // Subscribe to recommendation-related setting changes
         // Filter out notifications that we emitted ourselves to avoid self-triggered loops
@@ -375,10 +448,10 @@ final class RecommendationWizardViewModel: ObservableObject {
             .filter { [weak self] notification in
                 self?.acceptsRecommendationEvent(notification) == true
             }
+            .merge(with: settingsChanges)
+            .map { [weak self] notification in self?.queuePassiveRefresh(notification) }
             .debounce(for: .milliseconds(100), scheduler: RunLoop.main)
-            .sink { [weak self] _ in
-                self?.refresh(navigation: .preserveCurrentStep)
-            }
+            .sink { [weak self] _ in self?.flushPassiveRefresh() }
             .store(in: &cancellables)
 
         // Subscribe to workspace creation for auto-apply
@@ -410,6 +483,7 @@ final class RecommendationWizardViewModel: ObservableObject {
     /// Refresh recommendations for the current workspace with specified navigation behavior.
     /// - Parameter navigation: How to handle step navigation after recomputation.
     func refresh(navigation: RefreshNavigationMode = .resetToIntro) {
+        clearPassiveRefresh()
         guard let currentTarget = makeCurrentTarget() else {
             clearComputedState(isLoading: false)
             target = nil
@@ -516,13 +590,55 @@ final class RecommendationWizardViewModel: ObservableObject {
         applyTargetChange(makeTarget(workspaceID: workspaceID))
     }
 
-    private func handlePotentialTargetChange() {
-        applyTargetChange(makeCurrentTarget())
+    private func queuePassiveRefresh(_ notification: Notification) {
+        if notification.name == .recommendationsShouldRefresh,
+           notification.userInfo?[AgentModelsSettingsNotification.scopeKey] == nil || affectsCurrentActions(notification)
+        {
+            invalidateOnDeferral = true
+        }
+        if let trace = RecommendationEditTrace.current {
+            trace.accept(pending: !pendingTraces.isEmpty)
+            if !pendingTraces.contains(where: { $0 === trace }) {
+                // Bound diagnostic retention even if continuous input prevents debounce delivery.
+                if pendingTraces.count == 16 { pendingTraces.removeFirst().superseded += 1 }
+                pendingTraces.append(trace)
+            }
+        }
+        needsPassiveRefresh = true
+    }
+
+    /// A reveal or an explicit refresh may have consumed the burst before the debounce fires.
+    func flushPassiveRefresh() {
+        guard needsPassiveRefresh else { return }
+        let traces = pendingTraces
+        pendingTraces = []
+        guard isPresentationVisible || isPopoverPresented() else {
+            if invalidateOnDeferral {
+                actionRevisionGuard.invalidate()
+                invalidateOnDeferral = false
+            }
+            for trace in traces { trace.deferred += 1 }
+            return // Only the dirty bit survives until reveal.
+        }
+        let began = ProcessInfo.processInfo.systemUptime
+        refresh(navigation: .preserveCurrentStep)
+        let end = ProcessInfo.processInfo.systemUptime
+        // A shared result completes every contributing edit, each relative to its own start.
+        for trace in traces {
+            trace.recordWork(since: began, until: end, windowID: windowID)
+            if target != nil { trace.recordResult(at: end) }
+        }
+    }
+
+    private func clearPassiveRefresh() {
+        needsPassiveRefresh = false
+        invalidateOnDeferral = false
+        pendingTraces = []
     }
 
     private func applyTargetChange(_ nextTarget: AgentModelsOperationIdentity?) {
         guard target != nextTarget else { return }
-
+        clearPassiveRefresh()
         clearComputedState(isLoading: nextTarget != nil)
         target = nextTarget
         if let nextTarget {
@@ -985,18 +1101,16 @@ final class RecommendationWizardViewModel: ObservableObject {
         return target
     }
 
-    private func invalidateActionsIfRelevant(_ notification: Notification) {
-        guard let target else { return }
+    private func affectsCurrentActions(_ notification: Notification) -> Bool {
+        guard let target else { return false }
         let scopeRaw = notification.userInfo?[AgentModelsSettingsNotification.scopeKey] as? String
         switch target.scope {
         case .global:
-            guard scopeRaw == AgentModelsSettingsNotification.Scope.global.rawValue else { return }
+            return scopeRaw == AgentModelsSettingsNotification.Scope.global.rawValue
         case let .workspace(workspaceID):
-            guard scopeRaw == AgentModelsSettingsNotification.Scope.workspace.rawValue,
-                  notification.userInfo?[AgentModelsSettingsNotification.workspaceIDKey] as? UUID == workspaceID
-            else { return }
+            return scopeRaw == AgentModelsSettingsNotification.Scope.workspace.rawValue &&
+                notification.userInfo?[AgentModelsSettingsNotification.workspaceIDKey] as? UUID == workspaceID
         }
-        actionRevisionGuard.invalidate()
     }
 
     /// Build wizard steps based on available recommendations.

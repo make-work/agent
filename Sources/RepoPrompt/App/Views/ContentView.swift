@@ -1,3 +1,4 @@
+import Combine
 import RepoPromptSettingsCore
 import SwiftUI
 
@@ -58,7 +59,9 @@ struct ContentView: View {
                     engine: engine,
                     settingsStore: GlobalSettingsStore.shared,
                     workspaceManager: viewModel.workspaceManager,
-                    windowID: viewModel.state.windowID
+                    windowID: viewModel.state.windowID,
+                    presentationVisibility: viewModel.state.$isPresentationVisible.eraseToAnyPublisher(),
+                    isPopoverPresented: { [popover = $showRecommendationsPopover] in popover.wrappedValue }
                 )
             }
         }
