@@ -307,8 +307,8 @@ package extension AgentTabSession {
                last.text == AgentQuietCheckInMode.exactToken,
                let evidence = quietLedger.tokenEvidenceSummary(owner: owner)
             {
-                let inventory = acpController.map { String(describing: $0.antigravityToolInventory) } ?? "absent"
-                quietWakeLogger.notice("Uncertified token \(evidence, privacy: .public) inventory=\(inventory, privacy: .public) normal=\(normal) successor=\(hasSuccessor)")
+                let inventory = acpController?.antigravityToolInventory
+                quietWakeLogger.notice("Uncertified token \(evidence, privacy: .public) inventoryPresent=\(inventory != nil) inventoryEmpty=\(inventory == .empty) inventoryUncertain=\(inventory == .uncertain) normal=\(normal) successor=\(hasSuccessor)")
             }
             quietLedger.settle(
                 owner: owner, terminalState: terminalState, classifiesQuietCheckIn: false,
