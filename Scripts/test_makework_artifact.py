@@ -140,11 +140,12 @@ class SigningTests(unittest.TestCase):
             mw.submission(dict(status='Accepted', id='bad'))
         with tempfile.TemporaryDirectory() as tmp, patch.object(mw, 'reviewed'), patch.object(mw, 'run') as tools:
             root = Path(tmp)
-            for name in (mw.ZIP, mw.MANIFEST):
+            for name in (mw.ZIP, mw.DMG, mw.MANIFEST):
                 (root / name).write_bytes(b'fixture')
-            (root / 'SHA256SUMS').write_bytes(mw.checksums(mw.digest(root / mw.ZIP), mw.digest(root / mw.MANIFEST)))
+            (root / 'SHA256SUMS').write_bytes(mw.checksums(mw.digest(root / mw.ZIP), mw.digest(root / mw.MANIFEST), mw.digest(root / mw.DMG)))
             receipt = root / 'receipt.json'
             receipt.write_text(json.dumps(dict(commit='approved', stage='hash', archive=mw.digest(root / mw.ZIP),
+                                               dmg=mw.digest(root / mw.DMG), dmg_notary=str(uuid.uuid4()),
                                                manifest=mw.digest(root / mw.MANIFEST), notary=uid)))
             with self.assertRaisesRegex(SystemExit, 'return receipt'):
                 mw.qualify(root, 'other', 'hash', mw.digest(receipt))
@@ -153,7 +154,7 @@ class SigningTests(unittest.TestCase):
             with self.assertRaisesRegex(SystemExit, 'return digest'):
                 mw.qualify(root, 'approved', 'hash', '0' * 64)
             (root / mw.MANIFEST).write_bytes(b'changed')
-            (root / 'SHA256SUMS').write_bytes(mw.checksums(mw.digest(root / mw.ZIP), mw.digest(root / mw.MANIFEST)))
+            (root / 'SHA256SUMS').write_bytes(mw.checksums(mw.digest(root / mw.ZIP), mw.digest(root / mw.MANIFEST), mw.digest(root / mw.DMG)))
             with self.assertRaises(SystemExit):
                 mw.qualify(root, 'approved', 'hash', mw.digest(receipt))
             tools.assert_not_called()
@@ -168,7 +169,7 @@ class SigningTests(unittest.TestCase):
             for create in (lambda: ticket.symlink_to(target), lambda: os.link(target, ticket), ticket.mkdir):
                 create()
                 with self.assertRaisesRegex(SystemExit, 'CodeResources'):
-                    mw.finish(app, Path(tmp) / 'return', 'approved', 'stage', dict(status='Accepted', id=str(uuid.uuid4())))
+                    mw.finish(app, Path(tmp) / 'return', dict(status='Accepted', id=str(uuid.uuid4())))
                 run.assert_called_once_with('xcrun', 'stapler', 'staple', app, umask=0o022)
                 run.reset_mock()
                 self.assertEqual(target.stat().st_mode & 0o777, 0o600)
@@ -179,7 +180,7 @@ class SigningTests(unittest.TestCase):
             (app / 'Contents').rename(app / 'original')
             (app / 'Contents').symlink_to(app / 'original')
             with self.assertRaisesRegex(SystemExit, 'Contents directories'):
-                mw.finish(app, Path(tmp) / 'return', 'approved', 'stage', dict(status='Accepted', id=str(uuid.uuid4())))
+                mw.finish(app, Path(tmp) / 'return', dict(status='Accepted', id=str(uuid.uuid4())))
             run.assert_not_called()
 
     def test_finish_rejects_other_private_files_before_archiving(self):
@@ -188,7 +189,7 @@ class SigningTests(unittest.TestCase):
             (app / 'Contents/CodeResources').touch()
             (app / 'Contents/MacOS').chmod(0o700)
             with self.assertRaisesRegex(SystemExit, 'distribution permissions'):
-                mw.finish(app, Path(tmp) / 'return', 'approved', 'stage', dict(status='Accepted', id=str(uuid.uuid4())))
+                mw.finish(app, Path(tmp) / 'return', dict(status='Accepted', id=str(uuid.uuid4())))
             self.assertEqual(run.call_count, 2)
             self.assertFalse((Path(tmp) / 'return').exists())
 
@@ -200,7 +201,10 @@ class SigningTests(unittest.TestCase):
             smoke, validated = [], []
 
             def run(tool, *args, umask=None, env=None):
-                if tool == 'xcrun' and args[:2] == ('stapler', 'staple'):
+                if tool == 'xcrun' and args[-1] == root / mw.DMG:
+                    if args[1] == 'staple':
+                        args[-1].write_bytes(b'stapled image')
+                elif tool == 'xcrun' and args[:2] == ('stapler', 'staple'):
                     ticket.write_bytes(b'synthetic ticket')
                     ticket.chmod(0o600)
                     self.assertEqual(umask, 0o022)
@@ -213,7 +217,10 @@ class SigningTests(unittest.TestCase):
                     args[-1].chmod(0o666 & ~umask)
                 elif tool == 'ditto':
                     (Path(args[-1]) / mw.FINAL).mkdir()
-                elif tool == mw.SCRIPTS / 'write_app_artifact_manifest.py':
+                elif tool == 'hdiutil' and args[0] == 'attach':
+                    (args[-2] / 'Applications').symlink_to('/Applications')
+                    (args[-2] / mw.FINAL).mkdir()
+                elif tool == mw.SCRIPTS / 'write_app_artifact_manifest.py' and args[0] == 'write':
                     self.assertEqual(umask, 0o022)
                     output = args[args.index('--output') + 1]
                     output.write_bytes(b'synthetic manifest')
@@ -224,7 +231,9 @@ class SigningTests(unittest.TestCase):
             with patch.object(mw, 'run', run):
                 previous = os.umask(0o077)
                 try:
-                    mw.finish(app, root, 'approved', 'stage', dict(status='Accepted', id=str(uuid.uuid4())))
+                    mw.finish(app, root, dict(status='Accepted', id=str(uuid.uuid4())))
+                    (root / mw.DMG).write_bytes(b'unstapled image')
+                    mw.finish_dmg(root, 'approved', 'stage', dict(status='Accepted', id=str(uuid.uuid4())))
                 finally:
                     restored = os.umask(previous)
                 self.assertEqual(restored, 0o077)
@@ -247,10 +256,11 @@ class SigningTests(unittest.TestCase):
     def test_post_smoke_changes_rejected_even_with_rewritten_checksums(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(mw, 'reviewed'), patch.object(mw, 'signed'):
             root = Path(tmp)
-            for name in (mw.ZIP, mw.MANIFEST):
+            for name in (mw.ZIP, mw.DMG, mw.MANIFEST):
                 (root / name).write_bytes(b'fixture')
             receipt = root / 'receipt.json'
             receipt.write_text(json.dumps(dict(commit='approved', stage='hash', archive=mw.digest(root / mw.ZIP),
+                                               dmg=mw.digest(root / mw.DMG), dmg_notary=str(uuid.uuid4()),
                                                manifest=mw.digest(root / mw.MANIFEST), notary=str(uuid.uuid4()))))
             expected = mw.digest(receipt)
             def run(tool, *args, env=None):
@@ -258,11 +268,11 @@ class SigningTests(unittest.TestCase):
                     (Path(args[-1]) / mw.FINAL).mkdir()
                 if str(tool).endswith('smoke_packaged_mcp_roundtrip.sh'):
                     (root / target).write_bytes(b'mutated')
-                    (root / 'SHA256SUMS').write_bytes(mw.checksums(mw.digest(root / mw.ZIP), mw.digest(root / mw.MANIFEST)))
-            for target in ('hidden', mw.ZIP, mw.MANIFEST):
-                (root / 'SHA256SUMS').write_bytes(mw.checksums(mw.digest(root / mw.ZIP), mw.digest(root / mw.MANIFEST)))
+                    (root / 'SHA256SUMS').write_bytes(mw.checksums(mw.digest(root / mw.ZIP), mw.digest(root / mw.MANIFEST), mw.digest(root / mw.DMG)))
+            for target in ('hidden', mw.ZIP, mw.DMG, mw.MANIFEST):
+                (root / 'SHA256SUMS').write_bytes(mw.checksums(mw.digest(root / mw.ZIP), mw.digest(root / mw.MANIFEST), mw.digest(root / mw.DMG)))
                 mw.verify_return(root, 'approved', 'hash', expected)
-                with patch.object(mw, 'run', run), self.assertRaises(SystemExit):
+                with patch.object(mw, 'run', run), patch.object(mw, 'verify_dmg'), self.assertRaises(SystemExit):
                     mw.qualify(root, 'approved', 'hash', expected)
                 if target == 'hidden':
                     (root / target).unlink()
@@ -272,6 +282,69 @@ class SigningTests(unittest.TestCase):
             (root / 'SHA256SUMS').symlink_to(receipt)
             with self.assertRaisesRegex(SystemExit, 'unexpected files'):
                 mw.verify_return(root, 'approved', 'hash', expected)
+
+    def test_dmg_payload_and_signing_identity(self):
+        fingerprint = 'A' * 40
+        listing = f' 1) {fingerprint} "{mw.LABEL}"'.encode()
+        calls = []
+        def run(tool, *args, **kwargs):
+            calls.append((tool, *args))
+            if tool == 'ditto':
+                self.assertEqual(args[0], Path(mw.FINAL))
+                args[1].mkdir()
+            if tool == 'hdiutil':
+                payload = args[args.index('-srcfolder') + 1]
+                self.assertEqual({p.name for p in payload.iterdir()}, {mw.FINAL, 'Applications'})
+                self.assertEqual(os.readlink(payload / 'Applications'), '/Applications')
+                self.assertEqual(payload.stat().st_mode & 0o777, 0o755)
+                self.assertEqual(args[:5], ('create', '-fs', 'HFS+', '-format', 'UDZO'))
+        with patch.object(mw, 'output', return_value=listing), patch.object(mw, 'signed') as signed, patch.object(mw, 'run', run):
+            mw.sign_dmg(Path(mw.FINAL), Path('.'))
+        signed.assert_called_once_with(Path(mw.FINAL), fingerprint)
+        self.assertEqual(calls[2], ('codesign', '--sign', fingerprint, '--timestamp', '--identifier', mw.DMG_ID, Path(mw.DMG)))
+        self.assertIn('-R=' + mw.requirement(mw.DMG_ID), calls[3])
+
+    def test_dmg_detaches_on_bad_link_or_manifest_mismatch(self):
+        for target in ('/Applications', '/tmp'):
+            calls = []
+            def run(tool, *args):
+                calls.append((tool, *args))
+                if tool == 'hdiutil' and args[0] == 'attach':
+                    (args[-2] / 'Applications').symlink_to(target)
+                    (args[-2] / mw.FINAL).mkdir()
+                if tool == mw.SCRIPTS / 'write_app_artifact_manifest.py':
+                    self.assertEqual(args, ('verify', '--app', calls[3][-2] / mw.FINAL, '--manifest',
+                                            Path(mw.MANIFEST), '--expected-architectures', 'arm64'))
+                    raise SystemExit('manifest mismatch')
+            error = 'manifest mismatch' if target == '/Applications' else 'Applications link'
+            with patch.object(mw, 'run', run), patch.object(mw, 'signed'), self.assertRaisesRegex(SystemExit, error):
+                mw.verify_dmg(Path('.'))
+            self.assertIn('-R=' + mw.requirement(mw.DMG_ID), calls[0])
+            self.assertEqual(calls[1], ('xcrun', 'stapler', 'validate', Path(mw.DMG)))
+            self.assertIn('context:primary-signature', calls[2])
+            self.assertIn('-readonly', calls[3])
+            self.assertEqual(calls[-1], ('hdiutil', 'detach', calls[3][-2]))
+
+    def test_cask_and_release_tag(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / mw.MANIFEST).write_text(json.dumps(dict(bundle=dict(marketing_version='1.2.3', build_number='42'))))
+            (root / mw.DMG).write_bytes(b'image')
+            sha = mw.digest(root / mw.DMG)
+            (root / 'receipt.json').write_text(json.dumps(dict(commit='abcd' * 10, dmg=sha)))
+            self.assertEqual(mw.release_tag(root, ''), 'v1.2.3-b42-abcdabcd')
+            for invalid in ('-bad', 'a/b', 'a..b', 'a.lock', 'a.', 'a' * 65, 'a\n', 'a$(id)', 'a"'):
+                with self.assertRaisesRegex(SystemExit, 'invalid release tag'):
+                    mw.render_cask(root, invalid)
+            cask = mw.render_cask(root, 'v1.0_test-1')
+            self.assertEqual(cask, mw.render_cask(root, 'v1.0_test-1'))
+            for line in ('version "v1.0_test-1"', f'sha256 "{sha}"', 'depends_on arch: :arm64',
+                         'https://github.com/make-work/agent/releases/download/#{version}/MakeWork-Agent-arm64.dmg',
+                         'app "RepoPrompt CE.app"'):
+                self.assertIn(line, cask)
+            (root / mw.DMG).write_bytes(b'changed')
+            with self.assertRaisesRegex(SystemExit, 'image digest'):
+                mw.render_cask(root, 'v1')
 
     def test_helper_architecture_and_identity_before_profile_checks(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(mw, 'distribution_modes'), \
@@ -324,7 +397,8 @@ list-keychains)
 create-keychain) : > "$4" ;;
 delete-keychain) echo deleted >> "$RUNNER_TEMP/events" ;;
 esac''',
-                'python3': '[[ -f $REPOPROMPT_PROVISIONING_PROFILE && -z ${DEVELOPER_ID_APPLICATION_P12_PASSWORD:-} ]] || exit 2\nexit 42',
+                'python3': 'if [[ $3 == sign-dmg && -z ${DEVELOPER_ID_APPLICATION_P12_PASSWORD:-} ]]; then exit 44; fi\n'
+                           '[[ -f $REPOPROMPT_PROVISIONING_PROFILE && -z ${DEVELOPER_ID_APPLICATION_P12_PASSWORD:-} ]] || exit 2\nexit 42',
                 'ditto': ':', 'xcrun': 'exit 43',
             }
             for name, body in stubs.items():
@@ -333,13 +407,14 @@ esac''',
             env = dict(PATH=tmp, RUNNER_TEMP=tmp, GITHUB_ACTIONS='true', RUNNER_ENVIRONMENT='github-hosted',
                        GITHUB_REPOSITORY='make-work/agent', GITHUB_REF='refs/heads/main', GITHUB_REF_PROTECTED='true',
                        GITHUB_EVENT_NAME='workflow_dispatch', GITHUB_SHA='a' * 40, STAGE_SHA256='b' * 64)
-            for action, code, names in [('sign', 42, setup.NAMES[:3]), ('notarize', 43, setup.NAMES[3:])]:
+            for action, code, names in [('sign', 42, setup.NAMES[:3]), ('sign-dmg', 44, setup.NAMES[:2]),
+                                        ('notarize', 43, setup.NAMES[3:])]:
                 result = subprocess.run(['/bin/bash', mw.SCRIPTS / 'makework_ci.sh', action],
                                         env={**env, **dict.fromkeys(names, 'synthetic')}, capture_output=True)
                 self.assertEqual(result.returncode, code, result.stderr)
                 self.assertNotIn(b'synthetic', result.stdout + result.stderr)
                 self.assertFalse(list(root.glob('makework.*')))
-            self.assertEqual((root / 'events').read_text().splitlines(), ['restored', 'deleted'])
+            self.assertEqual((root / 'events').read_text().splitlines(), ['restored', 'deleted'] * 2)
 
     def test_only_two_manual_workflows_and_status_uses_only_notary_secrets(self):
         workflows = mw.ROOT / '.github/workflows'
@@ -364,14 +439,15 @@ esac''',
         workflows = mw.ROOT / '.github/workflows'
         workflow = (workflows / 'makework-qa.yml').read_text()
         build, rest = workflow.split('\n  sign:\n')
-        sign, qualify = rest.split('\n  qualify:\n')
+        sign, rest = rest.split('\n  qualify:\n')
+        qualify, publish = rest.split('\n  publish:\n')
         self.assertIn('on:\n  workflow_dispatch:\n    inputs:\n      clean_cache:', build)
         self.assertIn('permissions:\n  contents: read', build)
         for gate in ("github.repository == 'make-work/agent'", "github.ref == 'refs/heads/main'", 'github.ref_protected'):
             self.assertIn(gate, build)
             self.assertIn(gate, sign)
         self.assertIn('needs: build', sign)
-        self.assertIn('timeout-minutes: 120\n', sign)
+        self.assertIn('timeout-minutes: 220\n', sign)
         self.assertIn('needs: [build, sign]', qualify)
         self.assertIn('if: success() && needs.build.outputs.artifact != \'\'', sign)
         self.assertIn('if: success() && needs.sign.outputs.artifact != \'\'', qualify)
@@ -399,10 +475,51 @@ esac''',
         self.assertEqual(set(re.findall(r'secrets\.(\w+)', sign)), set(setup.NAMES))
         self.assertLess(sign.index('makework_artifact.py check'), sign.index('secrets.'))
         self.assertNotIn('setup_makework_signing.py', workflow)
-        self.assertNotRegex(workflow, r'publish|: write|release\.sh|pull_request|CI_KEYCHAIN_PASSWORD')
+        self.assertNotIn(': write', build + sign + qualify)
+        self.assertNotIn('secrets.', publish)
+        self.assertIn('needs: [build, sign, qualify]', publish)
+        self.assertIn("if: success() && github.ref == 'refs/heads/main' && inputs.publish_release == true", publish)
+        self.assertIn('artifact-ids: ${{ needs.qualify.outputs.artifact }}', publish)
+        self.assertIn('STAGE_SHA256: ${{ needs.build.outputs.digest }}', publish)
+        self.assertIn('RECEIPT_SHA256: ${{ needs.sign.outputs.receipt }}', publish)
+        self.assertLess(publish.index('artifact.py verify-return'), publish.index('gh api'))
+        self.assertLess(publish.index('gh api'), publish.index('gh release create'))
+        self.assertIn('--verify-tag', publish)
+        self.assertIn('contents: write', publish)
+        self.assertIn('artifact.py render-cask', publish)
+        self.assertLess(sign.index('ci.sh sign-dmg'), sign.index('ci.sh notarize-dmg'))
+        self.assertLess(sign.index('ci.sh notarize-dmg'), sign.index('artifact.py verify-return'))
+        self.assertNotRegex(workflow, r'release\.sh|pull_request|CI_KEYCHAIN_PASSWORD')
         for ref in re.findall(r'uses: (.*)', workflow):
             self.assertRegex(ref, r'^actions/[\w-]+(?:/(?:restore|save))?@[a-f0-9]{40}$')
 
+
+    def test_publish_refuses_existing_tags_and_only_uploads_qualified_assets(self):
+        workflow = (mw.ROOT / '.github/workflows/makework-qa.yml').read_text()
+        script = workflow.split('  publish:\n', 1)[1].split('        run: |\n')[-1].split('      - uses:', 1)[0]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'return').mkdir()
+            (root / 'make-work-agent.rb').write_text('fixture')
+            gh = root / 'gh'
+            gh.write_text('#!/bin/bash\necho "$@" >> "$RUNNER_TEMP/events"\nif [[ $1 == api ]]; then exit "$RESULT"; fi\n')
+            gh.chmod(0o755)
+            for code in (1, 0):
+                events = root / 'events'
+                events.write_text('')
+                result = subprocess.run(['/bin/bash', '-c', script], capture_output=True,
+                                        env=dict(PATH=tmp + ':/bin', RUNNER_TEMP=tmp, GITHUB_SHA='b' * 40,
+                                                 GITHUB_STEP_SUMMARY=str(root / 'summary'), TAG='v1',
+                                                 PRERELEASE='true', RESULT=str(code)))
+                self.assertEqual(result.returncode, code, result.stderr)
+                calls = events.read_text().splitlines()
+                self.assertIn('ref=refs/tags/v1 -f sha=' + 'b' * 40, calls[0])
+                if code:
+                    self.assertEqual(len(calls), 1)
+                else:
+                    self.assertIn('release create v1 --repo make-work/agent --verify-tag --prerelease=true', calls[1])
+                    self.assertEqual(calls[1].split()[-4:], [mw.DMG, mw.ZIP, 'SHA256SUMS', mw.MANIFEST])
+                    self.assertIn('fixture', (root / 'summary').read_text())
 
     def test_cache_is_confined_to_the_credential_free_build(self):
         path = mw.ROOT / '.github/workflows/makework-qa.yml'
@@ -411,7 +528,11 @@ esac''',
             '/usr/bin/ruby', '-ryaml', '-rjson', '-e', 'puts JSON.generate(YAML.safe_load(File.read(ARGV[0])))', path]))
         trigger = workflow.get('on', workflow.get('true'))
         self.assertEqual(set(trigger), {'workflow_dispatch'})
-        clean = trigger['workflow_dispatch']['inputs']['clean_cache']
+        inputs = trigger['workflow_dispatch']['inputs']
+        self.assertIs(inputs['publish_release']['default'], False)
+        self.assertIs(inputs['prerelease']['default'], True)
+        self.assertEqual(inputs['release_tag']['default'], '')
+        clean = inputs['clean_cache']
         self.assertEqual(clean['type'], 'boolean')
         self.assertIs(clean['default'], False)
         jobs = workflow['jobs']
@@ -456,8 +577,9 @@ esac''',
     def test_public_transfers_have_fixed_files_names_and_retention(self):
         workflow = (mw.ROOT / '.github/workflows/makework-qa.yml').read_text()
         build, rest = workflow.split('\n  sign:\n')
-        sign, qualify = rest.split('\n  qualify:\n')
-        self.assertEqual(workflow.count('actions/upload-artifact@'), 3)
+        sign, rest = rest.split('\n  qualify:\n')
+        qualify, publish = rest.split('\n  publish:\n')
+        self.assertEqual(workflow.count('actions/upload-artifact@'), 4)
         self.assertIn('path: ${{ runner.temp }}/stage.zip', build)
         self.assertEqual(mw.ZIP, 'MakeWork-signed.zip')
         self.assertEqual(mw.MANIFEST, 'RepoPrompt-artifact-manifest.json')
@@ -469,7 +591,7 @@ esac''',
                 self.assertIn('if-no-files-found: error', upload)
                 paths = upload.split('path: |\n', 1)[1].split('          if-no-files-found:', 1)[0]
                 self.assertEqual([line.strip() for line in paths.splitlines()], [
-                    '${{ runner.temp }}/return/' + name for name in (mw.ZIP, mw.MANIFEST, 'SHA256SUMS', 'receipt.json')
+                    '${{ runner.temp }}/return/' + name for name in (mw.ZIP, mw.DMG, mw.MANIFEST, 'SHA256SUMS', 'receipt.json')
                 ])
         self.assertNotIn('MakeWork-QA-', sign)
 
@@ -488,9 +610,9 @@ class NotaryTests(unittest.TestCase):
             'base64': 'echo decode >> "$RUNNER_TEMP/events"; printf fixture',
             'ditto': ':',
             'python3': '''if [[ $2 == Scripts/makework_artifact.py ]]; then
-    [[ $3 == finish ]] || exit 70
+    [[ $3 == finish || $3 == finish-dmg ]] || exit 70
     if compgen -G "$RUNNER_TEMP/makework.*/key.p8" >/dev/null; then exit 77; fi
-    echo finish >> "$RUNNER_TEMP/events"
+    echo "$3" >> "$RUNNER_TEMP/events"
     exit 0
 fi
 exec "$INTERPRETER" "$@"''',
@@ -500,7 +622,8 @@ exec "$INTERPRETER" "$@"''',
 compgen -G "$RUNNER_TEMP/makework.*/key.p8" >/dev/null || exit 79
 case "$2" in
     info|log) [[ $3 == "$EXPECTED_ID" ]] || exit 73 ;;
-    submit) [[ $* == *"--wait --timeout 90m"* ]] || exit 74 ;;
+    submit) [[ $* == *"--wait --timeout 90m"* ]] || exit 74
+        if [[ $DMG_TEST == true ]]; then [[ $3 == "$RUNNER_TEMP/return/MakeWork-Agent-arm64.dmg" ]] || exit 76; fi ;;
     *) exit 75 ;;
 esac
 echo "$2" >> "$RUNNER_TEMP/events"
@@ -533,7 +656,7 @@ exit "$RESULT"''',
         env.update(overrides)
         env['EXPECTED_ID'] = env.get('SUBMISSION_ID', self.uuid)
         self.events.write_text('')
-        result = subprocess.run(['/bin/bash', mw.SCRIPTS / 'makework_ci.sh', 'notarize' if submit else 'notary-status'],
+        result = subprocess.run(['/bin/bash', mw.SCRIPTS / 'makework_ci.sh', ('notarize-dmg' if overrides.get('DMG_TEST') else 'notarize') if submit else 'notary-status'],
                                 env=env, capture_output=True, text=True, timeout=10)
         self.assertNotIn('synthetic', result.stdout + result.stderr)
         self.assertFalse(list(self.root.glob('makework.*')))
@@ -603,6 +726,12 @@ exit "$RESULT"''',
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(json.loads(result.stdout.splitlines()[1]), dict(jobId=self.uuid, status='Rejected',
                                                                        issue_count=100, severity_counts={'other': 100}))
+
+    def test_dmg_notarization_requires_success_and_acceptance(self):
+        for status, code, expected in [('Accepted', 0, 0), ('Accepted', 1, 1), ('Invalid', 0, 1), (None, 124, 124)]:
+            result, events = self.invoke(status, submit=True, code=code, DMG_TEST='true')
+            self.assertEqual(result.returncode, expected, result.stderr)
+            self.assertEqual('finish-dmg' in events, expected == 0)
 
     def test_submit_logs_rejections_and_only_finishes_after_success(self):
         for status, code, expected, last in [('Invalid', 1, 1, 'log'), ('Rejected', 0, 1, 'log'),

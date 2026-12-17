@@ -42,7 +42,7 @@ This stops before notarization. Use only the qualified QA artifact for distribut
 | `MakeWork-UNVERIFIED-<run>-<attempt>` | 1 day | Signed transfer awaiting isolated qualification |
 | `MakeWork-QA-<run>-<attempt>` | 7 days | Test build uploaded only after successful qualification |
 
-Use only the QA artifact for testing. Both signed artifacts contain the same four files, `MakeWork-signed.zip`, `RepoPrompt-artifact-manifest.json`, `SHA256SUMS` and `receipt.json`. Check the outer artifact name and successful run before installing. The inner ZIP name alone cannot establish qualification.
+Use only the QA artifact for testing. Both signed artifacts contain the same five files, `MakeWork-signed.zip`, `MakeWork-Agent-arm64.dmg`, `RepoPrompt-artifact-manifest.json`, `SHA256SUMS` and `receipt.json`. Check the outer artifact name and successful run before installing. The inner ZIP name alone cannot establish qualification.
 
 ## Read-only preflight
 
@@ -71,7 +71,7 @@ GitHub secret writes are separate operations. Setup rechecks inventory before ea
 
 ## QA gates
 
-Dispatch Make Work QA only for reviewed protected `main`. The signing job starts automatically after a successful build and has a 120-minute limit. It revalidates the stage, removes its disposable Keychain before notarization and never launches the app. The client waits up to 90 minutes for Apple. Only a successful `Accepted` response with a submission UUID permits stapling. Rejections with a valid ID trigger an issue report and fail the job.
+Dispatch Make Work QA only for reviewed protected `main`. The signing job starts automatically after a successful build and has a 220-minute limit. It revalidates the stage, removes its disposable Keychain before notarization and never launches the app. The client waits up to 90 minutes per submission. After stapling the app and creating the installer-compatible ZIP, the signer copies the app and an Applications link into a compressed read-only HFS+ disk image. A fresh disposable Keychain signs the image with the same Developer ID certificate. The image gets its own notarization and staple. Only a successful `Accepted` response with a submission UUID permits stapling. Rejections with a valid ID trigger an issue report and fail the job.
 
 ### Check an existing submission
 
@@ -79,6 +79,16 @@ On client timeout (exit 124), the job prints the validated submission UUID and `
 
 Public output includes only the UUID and validated status. For `Invalid` or `Rejected`, a report with a matching job ID can also include the rejection status, numeric status code and issue counts by severity. Raw diagnostics, messages and paths stay private and are deleted during cleanup.
 
-The signer checks the four regular files, checksums, reviewed SHA and stage digest before uploading the UNVERIFIED artifact. The qualification job downloads that immutable artifact by ID. It obtains the receipt SHA-256 from the signing job and the stage SHA-256 from the build job independently of the download. A separate runner without signing credentials checks the receipt, ZIP and manifest hashes, extracted bundle, signatures, entitlements, profile, staple and Gatekeeper before running MCP smoke. The arm64 helper must be signed as `repoprompt-mcp` with the app certificate and team and carry no entitlements. The job rechecks the file set and hashes after smoke before uploading QA. No GitHub Release, tag or update feed is generated.
+The signer checks the five regular files, checksums, reviewed SHA and stage digest before uploading the UNVERIFIED artifact. The qualification job downloads that immutable artifact by ID. It obtains the receipt SHA-256 from the signing job and the stage SHA-256 from the build job independently of the download. A separate runner without signing credentials checks the receipt, ZIP and manifest hashes, extracted bundle, signatures, entitlements, profile, staple and Gatekeeper before running MCP smoke. The arm64 helper must be signed as `repoprompt-mcp` with the app certificate and team and carry no entitlements. The job rechecks the file set and hashes after smoke before uploading QA. The same receipt pins the stapled image digest (`dmg`) and its submission UUID (`dmg_notary`). Before smoke, qualification checks the image signature, staple and Gatekeeper, mounts it read-only, checks the Applications link and signed app, and compares the full mounted app manifest including executable SHA-256 values. It detaches the image even on verification failure.
+
+## Optional GitHub Release
+
+QA alone creates no tag or release. Obtain explicit authorization for the new tag and public release before enabling `publish_release` on protected `main`. Leave `prerelease` enabled unless a regular release is intended. An empty `release_tag` selects `v<marketing_version>-b<build_number>-<first eight commit digits>`. Custom tags must match `^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$` and cannot contain `..` or end in `.` or `.lock`.
+
+Only the separate publish job has repository contents write access. It downloads the qualified artifact by ID, checks it against the signing receipt digest and build stage digest, then creates a new tag at the reviewed commit. Existing tags stop publication. If publication fails after tag creation, inspect the tag and any draft before planning recovery. The workflow never replaces or deletes a tag. The release includes the DMG, ZIP, manifest and `SHA256SUMS`. Download all four together to run `shasum -a 256 -c SHA256SUMS`.
+
+For manual installation, open the DMG and drag `RepoPrompt CE.app` to Applications. The publish summary and seven-day `MakeWork-Cask-<run>-<attempt>` artifact provide `make-work-agent.rb` for review in `make-work/homebrew-tap/Casks/`. Reproduce it from the verified QA directory with `python3 -I Scripts/makework_artifact.py render-cask "$OUT/return" "$TAG" > make-work-agent.rb`. No tap or update feed is changed.
+
+## Installation checks
 
 Before daily adoption, verify two distinct builds on supported Macs using disposable test data and a non-sensitive credential. Confirm persistence and permission behavior after restart, including locked Keychain behavior. Prompt-free operation is unproven. Re-enter credentials, permissions and remote pairing deliberately. Defaults start fresh. Reselect any custom storage location before opening workspaces. CE workspace data, saved prompts, `repoprompt-ce://` and the release MCP socket are shared. Avoid concurrent writers and check the URL handler, direct headless preferences and bundled helper path. Stop on an existing socket owner. Verify both Stable and Tip remain disabled, even with previously enabled preferences. Replacing or launching a production app requires separate approval.
