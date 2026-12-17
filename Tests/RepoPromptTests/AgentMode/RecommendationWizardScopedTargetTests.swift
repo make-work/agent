@@ -179,7 +179,7 @@ final class RecommendationWizardScopedTargetTests: XCTestCase {
                     return (String(pair[0]), value)
                 })
                 XCTAssertEqual(fields["published"], 4)
-                XCTAssertEqual(fields["accepted"], 2)
+                XCTAssertEqual(fields["accepted"], 1)
                 XCTAssertEqual(fields["deferred"], 0)
                 XCTAssertEqual(fields["window"], 7)
                 XCTAssertEqual(try XCTUnwrap(fields["work_max_ms"]), try XCTUnwrap(fields["work_ms"]))
@@ -274,6 +274,95 @@ final class RecommendationWizardScopedTargetTests: XCTestCase {
         )
         await fulfillment(of: [global], timeout: 3)
         XCTAssertEqual(globalRecipients, Set(wizards.indices))
+    }
+
+    func testLateProfileCompanionOnlyRefreshesWhenStoreDeliveryWasMissing() async throws {
+        let (store, engine) = try autoreleasepool {
+            let fixture = try makeFixture()
+            return (fixture.store, fixture.engine)
+        }
+        XCTAssertNil(engine.apiSettingsViewModel)
+        let workspace = WorkspaceModel(name: "Source", repoPaths: [])
+        let api = makeOfflineAPISettings()
+        let manager = makeWorkspaceManager(workspaces: [workspace], store: store, api: api)
+        let editor = AgentModelsSettingsViewModel(apiSettingsVM: api, workspaceID: workspace.id, settingsStore: store)
+        func drainCompanion() async {
+            await withCheckedContinuation { continuation in DispatchQueue.main.async { continuation.resume() } }
+        }
+        await drainCompanion()
+        let visibility = CurrentValueSubject<Bool, Never>(true)
+        let wizard = RecommendationWizardViewModel(
+            engine: engine, settingsStore: store, workspaceManager: manager, windowID: 7,
+            presentationVisibility: visibility.eraseToAnyPublisher()
+        )
+        var results = 0
+        let observation = wizard.$recommendations.dropFirst().sink { _ in results += 1 }
+        defer {
+            observation.cancel()
+            api.prepareForWindowClose()
+            withExtendedLifetime((editor, wizard, manager)) {}
+        }
+
+        for mode in [AgentModelsInheritanceMode.useGlobalSettings, .useWorkspaceOverrides] {
+            editor.setInheritanceMode(mode)
+            await drainCompanion()
+            wizard.flushPassiveRefresh()
+            results = 0
+            editor.setOracleModel(raw: AIModel.gpt4o.rawValue)
+            wizard.flushPassiveRefresh()
+            XCTAssertEqual(results, 1)
+            await drainCompanion()
+            wizard.flushPassiveRefresh()
+            XCTAssertEqual(results, 1)
+
+            visibility.send(false)
+            editor.setOracleModel(raw: AIModel.gpt61SolHigh.rawValue)
+            wizard.flushPassiveRefresh()
+            visibility.send(true)
+            XCTAssertEqual(results, 2)
+            await drainCompanion()
+            wizard.flushPassiveRefresh()
+            XCTAssertEqual(results, 2)
+        }
+
+        store.eventHandler = { _, _ in }
+        editor.setOracleModel(raw: AIModel.gpt4o.rawValue)
+        wizard.flushPassiveRefresh()
+        XCTAssertEqual(results, 2)
+        await drainCompanion()
+        wizard.flushPassiveRefresh()
+        XCTAssertEqual(results, 3)
+        NotificationCenter.default.post(
+            name: .recommendationsShouldRefresh, object: nil,
+            userInfo: AgentModelsSettingsNotification.userInfo(scope: .global)
+        )
+        wizard.flushPassiveRefresh()
+        XCTAssertEqual(results, 4)
+
+        // An unrelated scope posted during the write cannot cover this workspace.
+        store.eventHandler = { _, source in
+            NotificationCenter.default.post(
+                name: .agentModelsSettingsDidChange, object: source,
+                userInfo: AgentModelsSettingsNotification.userInfo(scope: .workspace(UUID()))
+            )
+        }
+        editor.setOracleModel(raw: AIModel.gpt61SolHigh.rawValue)
+        await drainCompanion()
+        wizard.flushPassiveRefresh()
+        XCTAssertEqual(results, 5)
+
+        // The same scope on another store is an independent notification.
+        let other = try makeFixture().store
+        store.eventHandler = { _, _ in
+            other.postAgentModelsSettingsDidChange(scope: .workspace(workspace.id))
+        }
+        editor.setOracleModel(raw: AIModel.gpt4o.rawValue)
+        wizard.flushPassiveRefresh()
+        XCTAssertEqual(results, 6)
+        await drainCompanion()
+        wizard.flushPassiveRefresh()
+        XCTAssertEqual(results, 7)
+        await store.settleDeferredProfileSavesForTermination()
     }
 
     func testCompanionEventsRespectWorkspaceAndGlobalDestinations() async throws {

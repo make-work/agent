@@ -446,7 +446,10 @@ final class RecommendationWizardViewModel: ObservableObject {
         // This is separate from recommendationsDidApply to avoid triggering PromptVM sync/discard
         NotificationCenter.default.publisher(for: .recommendationsShouldRefresh)
             .filter { [weak self] notification in
-                self?.acceptsRecommendationEvent(notification) == true
+                guard let self, acceptsRecommendationEvent(notification) else { return false }
+                // The corresponding store event already invalidated actions and scheduled this work.
+                let delivered = notification.userInfo?[AgentModelsSettingsNotification.deliveredStoreKey] as? ObjectIdentifier
+                return delivered != ObjectIdentifier(settingsStore)
             }
             .merge(with: settingsChanges)
             .map { [weak self] notification in self?.queuePassiveRefresh(notification) }
