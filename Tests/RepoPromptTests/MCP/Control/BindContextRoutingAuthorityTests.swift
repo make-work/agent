@@ -604,9 +604,11 @@ final class BindContextRoutingAuthorityTests: XCTestCase {
         let target = workspace(name: "Target", root: "/fixture/target", contextID: contextID)
         let first = try await makeWindow(activeWorkspace: target)
         let second = try await makeWindow(activeWorkspace: workspace(name: "Other", root: "/fixture/other", contextID: UUID()))
+        let third = makeWindowInstance()
         addTeardownBlock { @MainActor in
             await first.tearDown()
             await second.tearDown()
+            await third.tearDown()
         }
         owner.allWindows = [first, second]
         let routing = WindowRoutingService(windowStates: owner, networkMgr: ServerNetworkManager.shared)
@@ -616,7 +618,7 @@ final class BindContextRoutingAuthorityTests: XCTestCase {
         var entry = WindowSessionEntry(
             windowKind: .standard, workspaceID: target.id, workspaceName: target.name,
             isEphemeral: false, primaryRepoPath: nil, lastFocused: false,
-            workspaceInstanceNumber: 2, mcpToolsEnabled: true, isMiniaturized: true
+            workspaceInstanceNumber: 2, mcpToolsEnabled: true, isMiniaturized: false
         )
         entry.sceneID = UUID()
         owner.restoreCoordinator.finishLoading(entries: [entry])
@@ -624,6 +626,19 @@ final class BindContextRoutingAuthorityTests: XCTestCase {
         XCTAssertEqual(owner.restoreCoordinator.persistenceGate.pendingRestoreEntryCount, 1)
         XCTAssertThrowsError(try routing.test_resolveContextIDBindTarget(contextID: contextID, connectionPreferredWindowID: nil))
         XCTAssertEqual(try routing.resolveContextIDBindTarget(contextID: contextID, windowID: first.windowID, connectionPreferredWindowID: nil).windowID, first.windowID)
+
+        // Hold the eager switch after assignment, when the last unclaimed row has gone.
+        owner.allWindows = [first, second, third]
+        var finish: (@MainActor () -> Void)?
+        owner.restoreCoordinator.applyEntry = { _, _, _, completion in finish = completion }
+        XCTAssertTrue(owner.restoreCoordinator.windowRegistered(windowID: third.windowID, intent: .nativeRestored, sceneID: entry.sceneID))
+        XCTAssertEqual(owner.restoreCoordinator.persistenceGate.pendingRestoreEntryCount, 0)
+        XCTAssertEqual(owner.restoreCoordinator.persistenceGate.restoringWindowIDs, [third.windowID])
+        XCTAssertThrowsError(try routing.test_resolveContextIDBindTarget(contextID: contextID, connectionPreferredWindowID: nil))
+        XCTAssertEqual(try routing.resolveContextIDBindTarget(contextID: contextID, windowID: first.windowID, connectionPreferredWindowID: nil).windowID, first.windowID)
+        let complete = try XCTUnwrap(finish)
+        complete()
+        XCTAssertEqual(try routing.test_resolveContextIDBindTarget(contextID: contextID, connectionPreferredWindowID: nil).windowID, first.windowID)
     }
 
     @MainActor

@@ -83,10 +83,7 @@ final class MainWindowSceneHost: ObservableObject {
         if proxy == nil {
             proxy = InterceptingWindowDelegateProxy(host: self, forwardedDelegate: window.delegate)
         }
-        if let proxy, window.delegate !== proxy {
-            proxy.forwardedDelegate = window.delegate
-            window.delegate = proxy
-        }
+        proxy?.install(on: window)
     }
 
     func attachWindow(_ window: NSWindow?) {
@@ -94,7 +91,10 @@ final class MainWindowSceneHost: ObservableObject {
         nativeEvents = nil
         tabAssembly = nil
         nsWindow = window
-        if window == nil { withdrawIfIdle() }
+        if window == nil {
+            proxy?.install(on: nil)
+            withdrawIfIdle()
+        }
         if let window {
             if awaitingNativeTabs { observeTabAssembly(window) }
             observeNativeEvents(window)

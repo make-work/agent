@@ -1792,6 +1792,39 @@ final class WindowRestoreCoordinatorTests: XCTestCase {
         XCTAssertNil(planner.tabHostByGroup[4])
     }
 
+    func testPartialNativeGroupKeepsPendingSelectionRegardlessOfPlannerHost() {
+        for order in [[1, 2, 3], [3, 1, 2]] {
+            let coordinator = WindowRestoreCoordinator()
+            var planner = WindowRestorePlacementPlanner()
+            var rows = ["A", "B", "C"].map { makeEntry(name: $0, tabGroup: 7) }
+            for index in rows.indices {
+                rows[index].sceneID = UUID()
+                rows[index].isSelectedTab = index == 2
+            }
+            coordinator.beginLoading(awaitNativeRestoration: true)
+            coordinator.finishLoading(entries: rows)
+            for id in order {
+                let entry = rows[id - 1]
+                XCTAssertTrue(coordinator.windowRegistered(windowID: id, intent: .nativeRestored, sceneID: entry.sceneID))
+                _ = planner.placement(for: entry, windowID: id, tabOrderIndex: id - 1, isWindowOpen: { _ in true })
+            }
+            coordinator.cancelForTermination()
+            XCTAssertEqual(planner.tabHostByGroup[7], order.first)
+            rows[0].tabGroup = 0
+            rows[0].isSelectedTab = true
+            rows[1].tabGroup = 0
+            rows[2].tabGroup = nil
+            rows[2].isSelectedTab = nil
+            let snapshot = coordinator.interruptedSnapshot(candidates: [
+                .init(windowID: 1, entry: rows[0]), .init(windowID: 2, entry: rows[1]),
+                .init(windowID: 3, entry: rows[2], awaitingTabPlacement: true)
+            ], excluding: [], tabHosts: planner.tabHostByGroup, settledLeftovers: [])
+            XCTAssertEqual(snapshot.windows.map(\.sceneID), rows.map(\.sceneID))
+            XCTAssertEqual(snapshot.windows.map(\.tabGroup), [0, 0, 0])
+            XCTAssertEqual(snapshot.windows.map(\.isSelectedTab), [false, false, true])
+        }
+    }
+
     func testUnattachedNativeTabsKeepMembershipDuringAndAfterWorkspaceRestore() throws {
         let coordinator = WindowRestoreCoordinator()
         var first = makeEntry(name: "First", tabGroup: 0)

@@ -898,8 +898,16 @@ final class WindowRestoreCoordinator {
     ) -> WindowSessionSnapshot {
         let live = Dictionary(uniqueKeysWithValues: candidates.filter { !closed.contains($0.windowID) }.map { ($0.windowID, $0) })
         var pendingGroups = Set<Int>()
+        var anchors = tabHosts
         for slot in slots {
             guard let group = slot.entry.tabGroup else { continue }
+            // Native siblings can form a group before the planner's first window joins it.
+            if let anchor = anchors[group], live[anchor]?.awaitingTabPlacement == true,
+               let id = slot.state.owner, let sibling = live[id],
+               !sibling.awaitingTabPlacement, sibling.entry?.tabGroup != nil
+            {
+                anchors[group] = id
+            }
             switch slot.state {
             case .awaitingWindow, .opening, .failed:
                 if settledLeftovers == nil { pendingGroups.insert(group) }
@@ -915,20 +923,21 @@ final class WindowRestoreCoordinator {
         // Live group indices are compact and smaller than the number of candidates.
         var destination: [Int: Int] = [:]
         for group in pendingGroups.sorted() {
-            let host = tabHosts[group].flatMap { live[$0]?.entry }
+            let host = anchors[group].flatMap { live[$0]?.entry }
             destination[group] = host?.tabGroup ?? (candidates.count + destination.count)
         }
 
         // Keep missing slots in place, but fill the positions of attached tabs
         // from the live tab order, including user reorders during recovery.
         var livePositions: [Int: [Int]] = [:]
+        var pendingSelection: [Int: Int] = [:]
         var attached = Set<Int>()
         var consumed = closed
         var position = 0
         var entries = slots.compactMap { slot -> WindowSessionEntry? in
             var entry = slot.entry
             let group = slot.entry.tabGroup
-            let hostID = group.flatMap { tabHosts[$0] }
+            let hostID = group.flatMap { anchors[$0] }
             let host = hostID.flatMap { live[$0]?.entry }
             let pendingGroup = group.flatMap { destination[$0] }
             switch slot.state {
@@ -959,6 +968,13 @@ final class WindowRestoreCoordinator {
                 } else if slot.state == .applied(windowID: id) { return nil }
                 consumed.insert(id)
             }
+            // A missing selected tab has a fixed snapshot position. AppKit temporarily
+            // selects one of its siblings until that tab arrives.
+            if let pendingGroup, slot.entry.isSelectedTab == true,
+               slot.state.owner.flatMap({ live[$0]?.entry?.tabGroup }) == nil
+            {
+                pendingSelection[pendingGroup] = position
+            }
             entry.tabGroup = pendingGroup
             if let host, pendingGroup != nil {
                 entry.frame = host.frame ?? entry.frame
@@ -972,6 +988,11 @@ final class WindowRestoreCoordinator {
             entries[index] = entry
         }
         entries.append(contentsOf: candidates.compactMap { consumed.contains($0.windowID) ? nil : $0.entry })
+        for index in entries.indices {
+            if let group = entries[index].tabGroup, let selected = pendingSelection[group] {
+                entries[index].isSelectedTab = index == selected
+            }
+        }
         entries.append(contentsOf: settledLeftovers ?? [])
         return WindowSessionSnapshot(version: WindowSessionSnapshotBuilder.currentVersion, windows: entries)
     }

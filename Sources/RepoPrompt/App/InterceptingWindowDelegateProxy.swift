@@ -10,7 +10,22 @@ final class InterceptingWindowDelegateProxy: NSObject, NSWindowDelegate {
     }
 
     weak var windowState: WindowState?
-    weak var forwardedDelegate: NSWindowDelegate?
+    private weak var forwardedDelegate: NSWindowDelegate?
+    private weak var installedWindow: NSWindow?
+
+    func install(on window: NSWindow?) {
+        if let previous = installedWindow, previous !== window, previous.delegate === self {
+            previous.delegate = forwardedDelegate
+        }
+        installedWindow = window
+        guard let window, window.delegate !== self else { return }
+        forwardedDelegate = window.delegate
+        window.delegate = self
+    }
+
+    private func owns(_ window: NSWindow) -> Bool {
+        (installedWindow ?? host?.nsWindow ?? windowState?.nsWindow) === window
+    }
 
     init(windowState: WindowState?, forwardedDelegate: NSWindowDelegate?) {
         self.windowState = windowState
@@ -34,27 +49,28 @@ final class InterceptingWindowDelegateProxy: NSObject, NSWindowDelegate {
     }
 
     func windowShouldClose(_ sender: NSWindow) -> Bool {
+        guard owns(sender) else { return false }
         guard let windowState else {
             guard let host else { return forwardedDelegate?.windowShouldClose?(sender) ?? true }
-            return host.shouldClose(sender) { forwardedDelegate?.windowShouldClose?(sender) ?? true }
+            return host.shouldClose(sender) {
+                (forwardedDelegate?.windowShouldClose?(sender) ?? true) && owns(sender)
+            }
         }
         switch windowState.closeCoordinator.handleCloseAttempt(for: sender) {
         case .allow:
             // Set isClosing early to suppress @Published mutations before AppKit
             // sends focus/key events during close (fixes EXC_BAD_ACCESS in ObservationTracking).
-            let shouldClose = forwardedDelegate?.windowShouldClose?(sender) ?? true
-            if shouldClose {
-                windowState.beginClose()
-            }
-            return shouldClose
+            guard forwardedDelegate?.windowShouldClose?(sender) ?? true,
+                  owns(sender), self.windowState === windowState else { return false }
+            windowState.beginClose()
+            return true
         case .background, .confirm, .denyDuplicatePrompt:
             return false
         }
     }
 
     func windowWillClose(_ notification: Notification) {
-        if let current = host?.nsWindow ?? windowState?.nsWindow,
-           let closing = notification.object as? NSWindow, closing !== current { return }
+        guard let closing = notification.object as? NSWindow, owns(closing) else { return }
         host?.terminate()
         windowState?.closeCoordinator.windowWillClose()
         // Backstop: ensure beginClose is called even if windowShouldClose was bypassed.

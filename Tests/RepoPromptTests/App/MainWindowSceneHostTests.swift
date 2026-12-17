@@ -43,6 +43,51 @@ final class MainWindowSceneHostTests: XCTestCase {
         await state.tearDown()
     }
 
+    private final class CloseDelegate: NSObject, NSWindowDelegate {
+        var onApproval: () -> Void = {}
+
+        func windowShouldClose(_ sender: NSWindow) -> Bool {
+            onApproval()
+            return true
+        }
+    }
+
+    func testMaterializedReattachmentRejectsForwardedAndStaleCloseCallbacks() async throws {
+        let owner = manager()
+        let entry = rows(1, visible: 1)[0]
+        let key = entry.sceneID
+        let host = MainWindowSceneHost(sceneSample: .init(initial: key, stateInitial: key), windowStatesManager: owner)
+        let old = makeWindow()
+        let replacement = makeWindow()
+        let original = CloseDelegate()
+        let next = CloseDelegate()
+        old.delegate = original
+        replacement.delegate = next
+        owner.restoreCoordinator.beginLoading(awaitNativeRestoration: true)
+        host.attachWindow(old)
+        host.receiveScene(.constant(key), attached: true)
+        owner.restoreCoordinator.finishLoading(entries: [entry])
+        let state = try XCTUnwrap(host.state)
+        let proxy = try XCTUnwrap(old.delegate as? InterceptingWindowDelegateProxy)
+        state.closeCoordinator.enqueueAuthorization(.init(source: .system, bypassConfirmation: true, bypassBackgroundPreservation: true))
+        original.onApproval = { host.attachWindow(replacement) }
+        XCTAssertFalse(proxy.windowShouldClose(old))
+        XCTAssertTrue(old.delegate === original)
+        XCTAssertTrue(replacement.delegate === proxy)
+        XCTAssertFalse(state.isClosing)
+
+        next.onApproval = { XCTFail("Stale close reached the replacement delegate") }
+        XCTAssertFalse(proxy.windowShouldClose(old))
+        proxy.windowWillClose(Notification(name: NSWindow.willCloseNotification, object: old))
+        XCTAssertFalse(state.isClosing)
+        XCTAssertTrue(state.nsWindow === replacement)
+        XCTAssertTrue(owner.allWindows.first === state)
+        XCTAssertEqual(owner.captureCurrentSessionForTesting().windows.map(\.sceneID), [key])
+        host.attachWindow(nil)
+        XCTAssertTrue(replacement.delegate === next)
+        await tearDown(owner, windows: [old, replacement])
+    }
+
     func testStaleCloseAfterReattachmentKeepsShellRegistered() throws {
         let owner = manager()
         owner.restoreCoordinator.beginLoading(awaitNativeRestoration: true)

@@ -67,6 +67,7 @@ extension WindowState {
         defer { windowStatesManager?.scheduleMCPApprovalHostUpdate() }
         // Detach path (always do the cleanup even if both are nil)
         if window == nil {
+            windowDelegateProxy?.install(on: nil)
             let oldWindow = nsWindow
             detachTitlebarAccessoryControllers(from: oldWindow)
             nsWindow = nil
@@ -121,16 +122,10 @@ extension WindowState {
     }
 
     func ensureWindowDelegateProxy(for window: NSWindow) {
-        if let proxy = windowDelegateProxy {
-            if window.delegate !== proxy {
-                proxy.forwardedDelegate = window.delegate
-                window.delegate = proxy
-            }
-        } else {
-            let proxy = InterceptingWindowDelegateProxy(windowState: self, forwardedDelegate: window.delegate)
-            windowDelegateProxy = proxy
-            window.delegate = proxy
+        if windowDelegateProxy == nil {
+            windowDelegateProxy = InterceptingWindowDelegateProxy(windowState: self, forwardedDelegate: window.delegate)
         }
+        windowDelegateProxy?.install(on: window)
     }
 
     func installFocusObservers(for window: NSWindow) {
