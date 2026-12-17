@@ -408,21 +408,28 @@ package struct AgentSessionAttachmentStore {
     /// beside the copies so a sweep needs neither workspace discovery nor hydration.
     private static let queuePrefix = ".queued-"
 
+    // The session filename includes its UUID, but different stores can contain the same session.
+    package static func queuedFileMarker(for sessionURL: URL, temporaryRoot: URL) -> URL {
+        let folder = sessionURL.deletingLastPathComponent().standardizedFileURL.resolvingSymlinksInPath()
+        let owner = folder.appendingPathComponent(sessionURL.lastPathComponent).path
+        return temporaryRoot.appendingPathComponent(queuePrefix + DomainContentDigest.sha256(Data(owner.utf8)))
+    }
+
     package static func removeQueuedFileProtection(
-        sessionID: UUID,
+        sessionURL: URL,
         temporaryRoot: URL = AgentAttachmentStore.managedStorageRootURL(for: FileManager.default.temporaryDirectory)
     ) {
-        let marker = temporaryRoot.appendingPathComponent(queuePrefix + sessionID.uuidString)
+        let marker = queuedFileMarker(for: sessionURL, temporaryRoot: temporaryRoot)
         // Never recursively remove a directory substituted for a marker.
         _ = unlink(marker.path)
     }
 
     package static func commitQueuedFiles(
-        _ attachments: [AgentFileAttachment], sessionID: UUID,
+        _ attachments: [AgentFileAttachment], sessionURL: URL,
         temporaryRoot: URL = AgentAttachmentStore.managedStorageRootURL(for: FileManager.default.temporaryDirectory),
         commit: () throws -> Void
     ) throws {
-        let marker = temporaryRoot.appendingPathComponent(queuePrefix + sessionID.uuidString)
+        let marker = queuedFileMarker(for: sessionURL, temporaryRoot: temporaryRoot)
         let names = Set(attachments.compactMap { attachment -> String? in
             guard case let .localFile(path) = attachment.source else { return nil }
             let url = URL(fileURLWithPath: path).standardizedFileURL
@@ -432,7 +439,7 @@ package struct AgentSessionAttachmentStore {
         let exists = FileManager.default.fileExists(atPath: marker.path)
         guard !names.isEmpty else {
             try commit()
-            if exists { removeQueuedFileProtection(sessionID: sessionID, temporaryRoot: temporaryRoot) }
+            if exists { _ = unlink(marker.path) }
             return
         }
         guard FileManager.default.fileExists(atPath: temporaryRoot.path) else {
@@ -455,7 +462,7 @@ package struct AgentSessionAttachmentStore {
             try commit()
         } catch {
             if previous.isEmpty {
-                removeQueuedFileProtection(sessionID: sessionID, temporaryRoot: temporaryRoot)
+                _ = unlink(marker.path)
             } else if protected != previous {
                 try? JSONEncoder().encode(previous).write(to: marker, options: .atomic)
             }

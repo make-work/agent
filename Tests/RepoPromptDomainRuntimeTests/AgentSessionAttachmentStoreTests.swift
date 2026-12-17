@@ -405,11 +405,11 @@ final class AgentSessionAttachmentStoreTests: XCTestCase {
         }
         let file = AgentFileAttachment(source: .localFile(path: copy.path), kind: .text)
         let replacement = AgentFileAttachment(source: .localFile(path: other.path), kind: .text)
-        try AgentSessionAttachmentStore.commitQueuedFiles([file], sessionID: sessionID, temporaryRoot: temporaryRoot) {
+        try AgentSessionAttachmentStore.commitQueuedFiles([file], sessionURL: session, temporaryRoot: temporaryRoot) {
             try JSONEncoder().encode([file]).write(to: session, options: .atomic)
         }
         XCTAssertThrowsError(try AgentSessionAttachmentStore.commitQueuedFiles(
-            [replacement], sessionID: sessionID, temporaryRoot: temporaryRoot
+            [replacement], sessionURL: session, temporaryRoot: temporaryRoot
         ) { throw CocoaError(.fileWriteUnknown) })
         /// A different workspace sweeps the shared intake before the saved session opens.
         func sweep() -> [String] {
@@ -419,10 +419,19 @@ final class AgentSessionAttachmentStoreTests: XCTestCase {
                 now: Date().addingTimeInterval(8 * 24 * 60 * 60)
             ).removedTemporaryFiles
         }
+        // A different durable owner can save or delete the same UUID before this session hydrates.
+        let sibling = baseURL.appendingPathComponent("Other/AgentSessions").appendingPathComponent(session.lastPathComponent)
+        try FileManager.default.createDirectory(at: sibling.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try AgentSessionAttachmentStore.commitQueuedFiles([], sessionURL: sibling, temporaryRoot: temporaryRoot) {
+            try Data("[]".utf8).write(to: sibling, options: .atomic)
+        }
         XCTAssertEqual(sweep(), [other.standardizedFileURL.path])
+        try FileManager.default.removeItem(at: sibling)
+        AgentSessionAttachmentStore.removeQueuedFileProtection(sessionURL: sibling, temporaryRoot: temporaryRoot)
+        XCTAssertEqual(sweep(), [])
         XCTAssertEqual(try JSONDecoder().decode([AgentFileAttachment].self, from: Data(contentsOf: session)), [file])
         XCTAssertEqual(try Data(contentsOf: copy), Data("contents".utf8))
-        try AgentSessionAttachmentStore.commitQueuedFiles([], sessionID: sessionID, temporaryRoot: temporaryRoot) {
+        try AgentSessionAttachmentStore.commitQueuedFiles([], sessionURL: session, temporaryRoot: temporaryRoot) {
             try Data("[]".utf8).write(to: session, options: .atomic)
         }
         XCTAssertEqual(sweep(), [copy.standardizedFileURL.path])

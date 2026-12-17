@@ -4838,7 +4838,15 @@ final class AgentSessionLinkNativeAndHeadlessPromptAdapterTests: XCTestCase {
                 try Data("queued".utf8).write(to: url)
                 defer { try? FileManager.default.removeItem(at: url) }
                 let file = AgentFileAttachment(source: .localFile(path: url.path), kind: .text)
-                let turn = AgentQueuedComposerTurn(displayText: "inspect", attachments: [file], tags: [], workflow: nil, workflowGeneration: 0)
+                let workspace = FileManager.default.temporaryDirectory.appendingPathComponent("ClaudeQueue-\(UUID())")
+                try FileManager.default.createDirectory(at: workspace, withIntermediateDirectories: true)
+                defer { try? FileManager.default.removeItem(at: workspace) }
+                let tag = AgentTaggedFileAttachment(relativePath: "Feature.swift", displayName: "Feature.swift")
+                try Data("// queued source".utf8).write(to: workspace.appendingPathComponent(tag.relativePath))
+                let prompt = fixture.workspaceManager.promptViewModel
+                vm.promptManager = prompt
+                _ = try await prompt.workspaceFileContextStore.loadRoot(path: workspace.path)
+                let turn = AgentQueuedComposerTurn(displayText: "inspect", attachments: [file], tags: [tag], workflow: nil, workflowGeneration: 0)
                 session.runState = .completed
                 session.mcpFollowUpRunPending = true
                 vm.storeDraftText(for: fixture.tabID, "newer")
@@ -4853,6 +4861,10 @@ final class AgentSessionLinkNativeAndHeadlessPromptAdapterTests: XCTestCase {
                 XCTAssertEqual(refused, delivery == .rejected || delivery == .cancelled ? 1 : 0, "\(delivery)")
                 XCTAssertEqual(session.items.count(where: { $0.id == turn.id }), delivered ? 1 : 0, "\(delivery)")
                 XCTAssertEqual(session.pendingFileAttachments, delivered ? [] : [file], "\(delivery)")
+                XCTAssertEqual(session.pendingTaggedFileAttachments, delivered ? [] : [tag], "\(delivery)")
+                if delivered {
+                    XCTAssertEqual(session.items.first { $0.id == turn.id }?.taggedFileAttachments, [tag], "\(delivery)")
+                }
                 XCTAssertEqual(session.draftText, delivered ? "newer" : "inspect\nnewer", "\(delivery)")
                 XCTAssertFalse(vm.attachmentRuntime.hasUnsettledFiles(for: session))
                 XCTAssertFalse(session.mcpFollowUpRunPending)

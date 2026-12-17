@@ -30,7 +30,7 @@ package actor AgentSessionDiskWriter {
         let data: Data
         let protectsSubscriptionBinding: Bool
         let location: WorkspaceSessionLocation?
-        let queuedFiles: (sessionID: UUID, attachments: [AgentFileAttachment])?
+        let queuedFiles: [AgentFileAttachment]?
         let validate: @Sendable () throws -> Void
     }
 
@@ -98,7 +98,7 @@ package actor AgentSessionDiskWriter {
     package func enqueueAndWait(
         data: Data, url: URL, protectsSubscriptionBinding: Bool = false,
         location: WorkspaceSessionLocation? = nil, isLoadRepair: Bool = false,
-        queuedFiles: (sessionID: UUID, attachments: [AgentFileAttachment])? = nil,
+        queuedFiles: [AgentFileAttachment]? = nil,
         validate: @escaping @Sendable () throws -> Void = {}
     ) async throws -> Receipt? {
         let url = url.standardizedFileURL
@@ -261,7 +261,7 @@ package actor AgentSessionDiskWriter {
                         try write.data.write(to: url, options: .atomic)
                     }
                     if let queue = write.queuedFiles {
-                        try AgentSessionAttachmentStore.commitQueuedFiles(queue.attachments, sessionID: queue.sessionID, commit: commit)
+                        try AgentSessionAttachmentStore.commitQueuedFiles(queue, sessionURL: url, commit: commit)
                     } else {
                         try commit()
                     }

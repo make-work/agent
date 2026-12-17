@@ -870,15 +870,13 @@ final class AgentSessionMetadataIndexCoalescingTests: XCTestCase {
         let root = AgentAttachmentStore.managedStorageRootURL(for: FileManager.default.temporaryDirectory)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         let file = root.appendingPathComponent("\(UUID()).txt")
-        let marker = root.appendingPathComponent(".queued-\(session.id)")
-        defer {
-            try? FileManager.default.removeItem(at: file)
-            try? FileManager.default.removeItem(at: marker)
-        }
+        defer { try? FileManager.default.removeItem(at: file) }
         try Data("contents".utf8).write(to: file)
         let attachment = AgentFileAttachment(source: .localFile(path: file.path), kind: .text)
         session.pendingComposerQueueRecovery = [.init(text: "later", attachments: [attachment], tags: [], workflow: nil)]
-        _ = try await fixture.service.saveAgentSession(session, for: fixture.workspace)
+        let url = try await fixture.service.saveAgentSession(session, for: fixture.workspace)
+        let marker = AgentSessionAttachmentStore.queuedFileMarker(for: url, temporaryRoot: root)
+        defer { try? FileManager.default.removeItem(at: marker) }
         XCTAssertEqual(try JSONDecoder().decode([String].self, from: Data(contentsOf: marker)), [file.lastPathComponent])
         try Data("invalid".utf8).write(to: marker, options: .atomic)
         _ = try await fixture.service.saveAgentSession(session, for: fixture.workspace)
