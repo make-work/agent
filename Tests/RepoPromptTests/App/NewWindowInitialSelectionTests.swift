@@ -8122,9 +8122,9 @@ import XCTest
         ) async throws {
             // Must precede settings, singleton, sidecar, key, and store access.
             let sandbox = try WorkspaceTestProcessSandbox.validate()
-            let previousAutoStart = GlobalSettingsStore.shared.mcpAutoStart()
+            let previousMCP = GlobalSettingsStore.shared.scalarPreferences.mcp
             GlobalSettingsStore.shared.setMCPAutoStart(false, commit: false)
-            defer { GlobalSettingsStore.shared.setMCPAutoStart(previousAutoStart, commit: false) }
+            defer { GlobalSettingsStore.shared.updateScalarPreferences(commit: false) { $0.mcp = previousMCP } }
             let fixture = NewWindowInitialSelectionFixture(
                 sandbox: sandbox, seeds: seeds ?? standardSeeds, unavailableSeedIDs: unavailableSeedIDs
             )
