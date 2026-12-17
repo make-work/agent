@@ -184,7 +184,7 @@ final class WindowRestoreCoordinator {
 
     /// A deadline releases persistence while the switch can still publish a workspace.
     var hasEagerDispatch: Bool {
-        dispatches.contains { !isWaking(windowID: $0.windowID) }
+        dispatches.contains { ownedSlot[$0.windowID] != nil && !isWaking(windowID: $0.windowID) }
     }
 
     #if DEBUG

@@ -107,6 +107,42 @@ final class MainWindowSceneHostTests: XCTestCase {
         host.closeShell()
     }
 
+    func testQueuedURLCanOpenAfterLastSceneClosesBeforeEagerDispatchReturns() async throws {
+        let owner = manager()
+        let coordinator = owner.restoreCoordinator
+        let entry = rows(1, visible: 1)[0]
+        let key = entry.sceneID
+        let host = MainWindowSceneHost(sceneSample: .init(initial: key, stateInitial: key), windowStatesManager: owner)
+        let window = makeWindow()
+        coordinator.beginLoading(awaitNativeRestoration: true)
+        defer { coordinator.cancelForTermination() }
+        host.attachWindow(window)
+        host.receiveScene(.constant(key), attached: true)
+        var finish: (@MainActor () -> Void)?
+        coordinator.applyEntry = { _, _, _, completion in finish = completion }
+        coordinator.finishLoading(entries: [entry])
+        let state = try XCTUnwrap(host.state)
+        let complete = try XCTUnwrap(finish)
+        let admitted = await coordinator.acquireDispatch(windowID: state.windowID)
+        XCTAssertTrue(admitted)
+        XCTAssertTrue(coordinator.hasEagerDispatch)
+
+        owner.unregisterWindowState(state)
+        XCTAssertEqual(owner.routingSceneCount, 0)
+        let opener = AppWindowOpener(commandCenter: CommandCenterWindowOpener(isEnabled: { true }))
+        var requests: [UUID] = []
+        opener.install { requests.append($0) }
+        owner.pendingURLs = try [XCTUnwrap(URL(string: "repoprompt://open"))]
+        opener.requestWindowForQueuedURLs(in: owner)
+        XCTAssertEqual(requests.count, 1)
+        XCTAssertEqual(opener.claimPendingIntent(for: requests.first), .empty)
+
+        complete()
+        coordinator.releaseDispatch(windowID: state.windowID)
+        host.attachWindow(nil)
+        await state.tearDown()
+    }
+
     func testCloseDuringLoadingFencesDeferredAttachWithoutComposition() {
         let owner = manager()
         owner.restoreCoordinator.beginLoading(awaitNativeRestoration: true)
