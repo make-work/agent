@@ -220,7 +220,6 @@ final class WindowRestoreCoordinator {
         var retirementIdentity: UUID?
         var retirementRefused = false
         var claimed = false
-        weak var state: WindowState?
 
         var observedKey: UUID? {
             external ?? attachment ?? stateInitial ?? initial
@@ -251,10 +250,6 @@ final class WindowRestoreCoordinator {
     private var startupSettled = false
     private var synchronizing = Set<Int>()
     private var synchronizationFailures = Set<Int>()
-
-    var provisionalStates: [WindowState] {
-        provisional.keys.compactMap { samples[$0]?.state }
-    }
 
     func hasCompetingScene(for key: UUID, excluding id: Int) -> Bool {
         provisional.keys.contains { $0 != id && samples[$0]?.observedKey == key }

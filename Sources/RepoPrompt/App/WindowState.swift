@@ -45,22 +45,6 @@ class WindowState: ObservableObject {
     private(set) var openIntent: MainWindowOpenIntent?
     private(set) var sceneID: UUID
     let sceneSample: WindowRestoreCoordinator.SceneSample?
-    var sceneBinding: Binding<UUID?>?
-    @Published private(set) var sceneReady = false
-    @Published var sceneBlocked = false
-    weak var decodedWindow: NSWindow?
-    weak var retiringWindow: NSWindow?
-    var retirementKey: UUID?
-    var retirementCommitted = false
-    var sceneInteracted = false
-
-    func finalizeScene(key: UUID?, intent: MainWindowOpenIntent?) {
-        guard !sceneReady, !isClosing else { return }
-        if let key { sceneID = key }
-        openIntent = intent
-        sceneReady = true
-    }
-
     func commitRestoredKey(_ key: UUID) {
         sceneID = key
     }
@@ -449,8 +433,7 @@ class WindowState: ObservableObject {
         }
         failUnstartedCommandsForWindowClose()
 
-        sceneBinding = nil
-        if !manager.isTerminating, !retirementCommitted {
+        if !manager.isTerminating {
             manager.markWindowAsExplicitlyClosing(windowID: windowID)
         }
         // Close-triggered initialization completion must never dispatch a pending restore.
@@ -507,7 +490,7 @@ class WindowState: ObservableObject {
         domainRuntime: MCPDomainRuntime,
         automaticProviderModelDiscoveryEnabled: Bool = true,
         openRequestID: UUID? = nil,
-        sceneSample: WindowRestoreCoordinator.SceneSample? = nil
+        sceneHost: MainWindowSceneHost? = nil
     ) {
         self.init(
             contextBuilderProviderFactory: nil,
@@ -516,7 +499,10 @@ class WindowState: ObservableObject {
             automaticProviderModelDiscoveryEnabled: automaticProviderModelDiscoveryEnabled,
             domainRuntimeOverride: domainRuntime,
             openRequestID: openRequestID,
-            sceneSample: sceneSample
+            openIntentOverride: sceneHost.map(\.openIntent),
+            sceneSample: sceneHost?.sceneSample,
+            windowStatesManagerOverride: sceneHost?.windowStatesManager,
+            reservedWindowID: sceneHost?.windowID
         )
     }
 
@@ -675,10 +661,11 @@ class WindowState: ObservableObject {
         openRequestID: UUID? = nil,
         openIntentOverride: MainWindowOpenIntent?? = nil,
         sceneSample: WindowRestoreCoordinator.SceneSample? = nil,
-        windowStatesManagerOverride: WindowStatesManager? = nil
+        windowStatesManagerOverride: WindowStatesManager? = nil,
+        reservedWindowID: Int? = nil
     ) {
         // Assign a unique window ID
-        windowID = WindowState.allocateWindowID()
+        windowID = reservedWindowID ?? WindowState.allocateWindowID()
         let manager = windowStatesManagerOverride ?? WindowStatesManager.shared
         self.sceneSample = sceneSample
         let intent = openIntentOverride ?? AppWindowOpener.shared.claimPendingIntent(for: openRequestID)

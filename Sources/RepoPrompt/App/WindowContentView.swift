@@ -31,41 +31,30 @@ struct MainWindowRoot: View {
     }
 }
 
-/// This view holds exactly one @StateObject WindowState, meaning
-/// each new Window/Scene gets its own WindowState.
 struct WindowContentView: View {
     @Environment(\.openWindow) private var openWindow
-    @EnvironmentObject var versionManager: VersionManager
-    /// Not observed: only the lifecycle callbacks below use it, and observing it re-evaluated every
-    /// window root whenever any window opened or closed.
-    private var windowStatesManager: WindowStatesManager {
-        WindowStatesManager.shared
-    }
-
     @EnvironmentObject var sparkleManager: SparkleUpdaterManager
 
-    /// The WindowState itself (your big manager of fileManager, promptManager, etc.)
-    @StateObject private var windowState: WindowState
+    @StateObject private var host: MainWindowSceneHost
 
     @Binding private var sceneID: UUID?
 
     init(sceneID: Binding<UUID?> = .constant(nil)) {
         _sceneID = sceneID
         let initial = sceneID.wrappedValue
-        _windowState = StateObject(wrappedValue: WindowState(
-            domainRuntime: AppDomainRuntimeComposition.shared.runtime,
+        _host = StateObject(wrappedValue: MainWindowSceneHost(
             sceneSample: .init(initial: initial, stateInitial: sceneID.wrappedValue)
         ))
     }
 
     var body: some View {
         ZStack {
-            if windowState.sceneReady {
-                content
-            } else if windowState.sceneBlocked {
+            if let state = host.presented {
+                PresentedWindow(windowState: state)
+            } else if host.sceneBlocked {
                 VStack {
                     Text("This window could not be matched to a saved workspace.")
-                    Button("Use as New Window") { windowState.reconcileScene(adopt: true) }
+                    Button("Use as New Window") { host.reconcileScene(adopt: true) }
                 }
             } else {
                 ProgressView("Restoring window…")
@@ -74,23 +63,23 @@ struct WindowContentView: View {
         // Let SwiftUI own the window title. Without this, the scene re-applies the
         // default app-name title over the workspace name whenever it refreshes the
         // window chrome (visible in both window titles and native tab names).
-        .navigationTitle(windowState.displayedWindowTitle)
+        .navigationTitle(host.title)
         .removingSystemToolbarTitle()
         .background {
             WindowAccessor(onMove: { window in
-                if let window { windowState.observeSceneMove(window) }
+                if let window { host.observeSceneMove(window) }
             }) { window in
-                windowState.attachWindow(window)
-                if window != nil { windowState.receiveScene($sceneID, attached: true) }
+                host.attachWindow(window)
+                if window != nil { host.receiveScene($sceneID, attached: true) }
             }
         }
-        .onChange(of: sceneID) { _, _ in windowState.receiveScene($sceneID) }
+        .onChange(of: sceneID) { _, _ in host.receiveScene($sceneID) }
         .onAppear {
-            if let sample = windowState.sceneSample, !sample.appeared {
+            if let sample = host.sceneSample, !sample.appeared {
                 sample.appeared = true
                 sample.appearance = sceneID
             }
-            StartupPhaseLog.mark(.windowAppeared, window: windowState.windowID)
+            StartupPhaseLog.mark(.windowAppeared, window: host.windowID)
             MCPExternalEventsMonitor.shared.scheduleCleanupOnce()
             GlobalKeyboardShortcutsCoordinator.shared.closeMenuShortcut.reconcile()
 
@@ -106,7 +95,36 @@ struct WindowContentView: View {
         }
     }
 
-    private var content: some View {
+    static func close(_ windowState: WindowState) {
+        let windowStatesManager = windowState.windowStatesManager ?? WindowStatesManager.shared
+        SettingsWindowCoordinator.shared.closeIfTargeting(windowState)
+
+        // Stop focus/title side-effects early to avoid SwiftUI observation crashes during teardown.
+        windowState.beginClose()
+
+        // Save the current workspace state before closing, but avoid extra teardown work
+        // or publish-heavy persistence once app termination has begun.
+        if !windowStatesManager.isTerminating {
+            windowState.workspaceManager.pollAndSaveState()
+        }
+
+        guard !windowStatesManager.isTerminating else {
+            windowState.aiQueriesService.cancelQuery()
+            windowState.mcpServer.stopServiceObservation()
+            return
+        }
+
+        windowStatesManager.unregisterWindowState(windowState)
+        Task { await windowState.tearDown() }
+    }
+}
+
+private struct PresentedWindow: View {
+    @ObservedObject var windowState: WindowState
+    @EnvironmentObject var versionManager: VersionManager
+    @EnvironmentObject var sparkleManager: SparkleUpdaterManager
+
+    var body: some View {
         ContentView(windowState: windowState)
             .safeAreaInset(edge: .top) { GlobalSettingsPersistenceBlockBanner(allowsSessionDismissal: true) }
             .safeAreaInset(edge: .top) { WorkspaceRecoveryBackupBlockBanner(workspaceManager: windowState.workspaceManager) }
@@ -122,29 +140,6 @@ struct WindowContentView: View {
             .sheet(isPresented: $versionManager.shouldShowVersionPopup) {
                 VersionPopupView(isPresented: $versionManager.shouldShowVersionPopup)
             }
-    }
-
-    static func close(_ windowState: WindowState) {
-        let windowStatesManager = windowState.windowStatesManager ?? WindowStatesManager.shared
-        SettingsWindowCoordinator.shared.closeIfTargeting(windowState)
-
-        // Stop focus/title side-effects early to avoid SwiftUI observation crashes during teardown.
-        windowState.beginClose()
-
-        // Save the current workspace state before closing, but avoid extra teardown work
-        // or publish-heavy persistence once app termination has begun.
-        if !windowStatesManager.isTerminating, windowState.sceneSample == nil || windowState.sceneReady {
-            windowState.workspaceManager.pollAndSaveState()
-        }
-
-        guard !windowStatesManager.isTerminating else {
-            windowState.aiQueriesService.cancelQuery()
-            windowState.mcpServer.stopServiceObservation()
-            return
-        }
-
-        windowStatesManager.unregisterWindowState(windowState)
-        Task { await windowState.tearDown() }
     }
 }
 

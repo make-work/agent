@@ -342,11 +342,31 @@ class WindowStatesManager: ObservableObject {
     // Existing stored properties follow (unchanged)
     // ──────────────────────────────────────────────────────────────
 
-    /// All active windows in the order they were created
-    @Published var allWindows: [WindowState] = [] {
+    /// Native scenes retain their registration order even when activated out of order.
+    private(set) var sceneHosts: [MainWindowSceneHost] = []
+
+    var attachedSceneCount: Int {
+        sceneHosts.count { !$0.isClosing && $0.placementOwner.nsWindow != nil }
+    }
+
+    #if DEBUG
+        var allWindows: [WindowState] {
+            get { materializedWindows }
+            set {
+                sceneHosts = newValue.map { MainWindowSceneHost(state: $0) }
+                materializedWindows = newValue
+            }
+        }
+    #else
+        var allWindows: [WindowState] {
+            materializedWindows
+        }
+    #endif
+
+    @Published private var materializedWindows: [WindowState] = [] {
         didSet {
             modelRoutingWindowIndexes = Dictionary(
-                allWindows.enumerated().map { ($1.windowID, $0) },
+                materializedWindows.enumerated().map { ($1.windowID, $0) },
                 uniquingKeysWith: { _, _ in -1 }
             )
             scheduleMCPApprovalHostUpdate()
@@ -628,8 +648,8 @@ class WindowStatesManager: ObservableObject {
     }
 
     func reconcilePendingTabAttachments() {
-        for window in allWindows where !window.isClosing {
-            window.applyPendingRestorePlacementIfPossible()
+        for host in sceneHosts where !host.isClosing {
+            host.placementOwner.applyPendingRestorePlacementIfPossible()
         }
     }
 
@@ -800,7 +820,7 @@ class WindowStatesManager: ObservableObject {
                 isWindowOpen: { [weak self] id in self?.window(withID: id)?.isClosing == false }
             )
             if case let .restore(slotID) = state.openIntent, slotID == restoreCoordinator.preferredSlotID {
-                placement.isLaunchFallback = allWindows.count == 1
+                placement.isLaunchFallback = attachedSceneCount == 1
             }
             reserveRestoredInstanceNumber(for: state, entry: entry)
             // A returning scene already owns its frame, tab selection and Dock state.
@@ -924,7 +944,7 @@ class WindowStatesManager: ObservableObject {
             restoreInteractionMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown, .keyDown]) { event in
                 MainActor.assumeIsolated {
                     if let proxy = event.window?.delegate as? InterceptingWindowDelegateProxy {
-                        proxy.windowState?.sceneInteracted = true
+                        proxy.host?.sceneInteracted = true
                     }
                 }
                 return event
@@ -1112,7 +1132,27 @@ class WindowStatesManager: ObservableObject {
         }
     }
 
-    func registerWindowState(_ state: WindowState) {
+    func registerHost(_ host: MainWindowSceneHost) {
+        guard !isTerminating, !host.isClosing, !sceneHosts.contains(where: { $0 === host }) else { return }
+        sceneHosts.append(host)
+        if touchesProcessWideState, !didBootstrapAgentSessionOversightIntentStore {
+            attachAgentSessionLinkBridge()
+            bootstrapAgentSessionOversightIntentStoreIfNeeded()
+        }
+    }
+
+    func unregisterHost(_ host: MainWindowSceneHost) {
+        guard host.state == nil, let index = sceneHosts.firstIndex(where: { $0 === host }) else { return }
+        sceneHosts.remove(at: index)
+        explicitlyClosingWindowIDs.remove(host.windowID)
+        restoreCoordinator.windowUnregistered(windowID: host.windowID, retired: host.retirementCommitted)
+        guard !isTerminating else { return }
+        reconcilePendingTabAttachments()
+        updateWindowRestoreConsumers()
+        clearInstanceAssignment(forWindowID: host.windowID)
+    }
+
+    func registerWindowState(_ state: WindowState, host: MainWindowSceneHost? = nil, alreadyClaimed: Bool = false) {
         guard !isTerminating else {
             state.beginClose()
             return
@@ -1124,7 +1164,11 @@ class WindowStatesManager: ObservableObject {
         #if DEBUG
             let registerStartMS = WorkspaceRestorePerfLog.timestampMSIfEnabled()
         #endif
-        allWindows.append(state)
+        let scene = host ?? MainWindowSceneHost(state: state)
+        guard !scene.isClosing, scene.state === state else { return }
+        registerHost(scene)
+        guard !isTerminating, !scene.isClosing, sceneHosts.contains(where: { $0 === scene }) else { return }
+        materializedWindows = sceneHosts.compactMap(\.state)
         #if DEBUG
             WorkspaceRestorePerfLog.log(
                 "restore.window registered windowID=\(state.windowID) registeredWindows=\(allWindows.count) unclaimedRestoreEntries=\(effectiveUnclaimedRestoreEntries.count)"
@@ -1192,12 +1236,12 @@ class WindowStatesManager: ObservableObject {
             persistWindowSession(reason: "settledProjectedWorkspaceSelection")
         }
 
-        let claimed = restoreCoordinator.windowRegistered(
+        let claimed = alreadyClaimed || restoreCoordinator.windowRegistered(
             windowID: state.windowID,
             intent: state.openIntent,
             matchingRestoreWorkspaceID: restoreWorkspaceID,
             sceneID: state.sceneID,
-            verifiedLaunch: state.sceneSample?.decoded == true
+            verifiedLaunch: scene.sceneSample?.decoded == true
         )
 
         if !claimed {
@@ -1240,11 +1284,6 @@ class WindowStatesManager: ObservableObject {
 
         if touchesProcessWideState {
             updateKeyboardShortcutsState()
-            // Idempotent: the process-wide oversight-link bridge resolves endpoints through this manager.
-            attachAgentSessionLinkBridge()
-            // Bootstrapped after the bridge has a host, so the launch load's presentation and worklist
-            // land on a manager that can already broadcast and enumerate.
-            bootstrapAgentSessionOversightIntentStoreIfNeeded()
         }
         updateWindowRestoreConsumers()
         persistWindowSession(reason: "registerWindow")
@@ -1260,8 +1299,9 @@ class WindowStatesManager: ObservableObject {
     func unregisterWindowState(_ state: WindowState) {
         state.workspaceManager.onSettledProjectedWorkspaceSelection = nil
         state.beginClose()
-        if let idx = allWindows.firstIndex(where: { $0 === state }) {
-            allWindows.remove(at: idx)
+        if let idx = sceneHosts.firstIndex(where: { $0.state === state }) {
+            sceneHosts.remove(at: idx)
+            materializedWindows = sceneHosts.compactMap(\.state)
             closingWindowReferences.removeAll { $0.value == nil || $0.value === state }
             closingWindowReferences.append(WeakWindowState(state))
         }
@@ -1284,7 +1324,7 @@ class WindowStatesManager: ObservableObject {
         }
         explicitlyClosingWindowIDs.remove(state.windowID)
         // A window that closes mid-restore must not leave the coordinator or persistence gate held.
-        restoreCoordinator.windowUnregistered(windowID: state.windowID, retired: state.retirementCommitted)
+        restoreCoordinator.windowUnregistered(windowID: state.windowID, retired: false)
 
         // Skip notifications and updates during termination to prevent observation crashes
         guard !isTerminating else { return }
@@ -1312,11 +1352,11 @@ class WindowStatesManager: ObservableObject {
 
     func markWindowAsExplicitlyClosing(windowID: Int) {
         guard !isTerminating else { return }
-        guard let closing = window(withID: windowID) else { return }
+        guard let closing = sceneHosts.first(where: { $0.windowID == windowID })?.placementOwner else { return }
         guard explicitlyClosingWindowIDs.insert(windowID).inserted else { return }
 
         // Capture native membership before AppKit removes the closing window.
-        let others = allWindows.filter { !$0.isClosing && $0.windowID != windowID }
+        let others = sceneHosts.filter { !$0.isClosing && $0.windowID != windowID }.map(\.placementOwner)
         let siblings = closing.tabGroupPosition.map { position in
             others.filter { $0.tabGroupPosition?.group == position.group }
         } ?? []
@@ -1490,7 +1530,7 @@ class WindowStatesManager: ObservableObject {
             self.closingWindowReferences.removeAll { $0.value == nil }
             self.terminationWindowSnapshot = self.deduplicatedWindows(
                 self.terminationWindowSnapshot +
-                    self.allWindows + self.restoreCoordinator.provisionalStates +
+                    self.allWindows +
                     self.closingWindowReferences.compactMap(\.value)
             )
             self.isTerminating = true

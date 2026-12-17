@@ -2,6 +2,13 @@ import AppKit
 
 @MainActor
 final class InterceptingWindowDelegateProxy: NSObject, NSWindowDelegate {
+    weak var host: MainWindowSceneHost?
+
+    convenience init(host: MainWindowSceneHost, forwardedDelegate: NSWindowDelegate?) {
+        self.init(windowState: nil, forwardedDelegate: forwardedDelegate)
+        self.host = host
+    }
+
     weak var windowState: WindowState?
     weak var forwardedDelegate: NSWindowDelegate?
 
@@ -12,35 +19,31 @@ final class InterceptingWindowDelegateProxy: NSObject, NSWindowDelegate {
     }
 
     func window(_ window: NSWindow, didDecodeRestorableState state: NSCoder) {
-        if windowState?.windowDelegateProxy === self, window.delegate === self {
-            windowState?.decodedWindow = window
+        if let host, window.delegate === self {
+            host.decodedWindow = window
+            host.sceneSample?.decoded = true
+        } else if windowState?.windowDelegateProxy === self, window.delegate === self {
             windowState?.sceneSample?.decoded = true
         }
         forwardedDelegate?.window?(window, didDecodeRestorableState: state)
     }
 
     func window(_ window: NSWindow, willEncodeRestorableState state: NSCoder) {
-        windowState?.sceneSample?.encoded = true
+        (host?.sceneSample ?? windowState?.sceneSample)?.encoded = true
         forwardedDelegate?.window?(window, willEncodeRestorableState: state)
     }
 
     func windowShouldClose(_ sender: NSWindow) -> Bool {
         guard let windowState else {
-            return forwardedDelegate?.windowShouldClose?(sender) ?? true
+            guard let host else { return forwardedDelegate?.windowShouldClose?(sender) ?? true }
+            return host.shouldClose(sender) { forwardedDelegate?.windowShouldClose?(sender) ?? true }
         }
-
-        let retiring = windowState.retiringWindow === sender
-        if retiring, !windowState.canRetireScene { return false }
         switch windowState.closeCoordinator.handleCloseAttempt(for: sender) {
         case .allow:
             // Set isClosing early to suppress @Published mutations before AppKit
             // sends focus/key events during close (fixes EXC_BAD_ACCESS in ObservationTracking).
             let shouldClose = forwardedDelegate?.windowShouldClose?(sender) ?? true
             if shouldClose {
-                if retiring {
-                    guard windowState.canRetireScene else { return false }
-                    windowState.retirementCommitted = true
-                }
                 windowState.beginClose()
             }
             return shouldClose
@@ -57,7 +60,7 @@ final class InterceptingWindowDelegateProxy: NSObject, NSWindowDelegate {
         if let windowID = windowState?.windowID {
             MCPBackgroundModeCoordinator.shared.clearIfBackgroundedWindow(windowID: windowID)
         }
-        if let windowState { WindowContentView.close(windowState) }
+        if let windowState { WindowContentView.close(windowState) } else { host?.closeShell() }
         forwardedDelegate?.windowWillClose?(notification)
     }
 
