@@ -1196,6 +1196,42 @@ final class WindowRestoreCoordinatorTests: XCTestCase {
         XCTAssertNil(coordinator.takeFlushableDeferredReason())
     }
 
+    func testLateExactClaimCannotReopenStartupAdmissionOrRetirement() async throws {
+        let coordinator = WindowRestoreCoordinator(configuration: fastConfig(slotOpenTimeout: .zero, launchWindowGrace: .zero))
+        defer { coordinator.cancelForTermination() }
+        let key = UUID()
+        var saved = makeEntry(name: "Late")
+        saved.sceneID = key
+        coordinator.isOpenerAvailable = { true }
+        coordinator.openWindow = { [weak coordinator] slot in
+            XCTAssertEqual(slot, key)
+            // A scene already under observation can outlive the initial settlement.
+            coordinator?.observeScene(.init(initial: nil, stateInitial: nil), windowID: 1) {}
+        }
+        var finish: (@MainActor () -> Void)?
+        coordinator.applyEntry = { _, _, _, done in finish = done }
+        coordinator.beginLoading(awaitNativeRestoration: true)
+        coordinator.finishLoading(entries: [saved])
+        coordinator.nativeRestorationFinished()
+        try await waitUntil("cold timeout") { coordinator.phase == .settled(.incomplete(unopened: 1)) }
+        XCTAssertEqual(coordinator.sceneDecision(windowID: 2, key: key, decoded: true), .exact)
+        XCTAssertTrue(coordinator.windowRegistered(windowID: 2, intent: .nativeRestored, sceneID: key))
+        XCTAssertEqual(coordinator.phase, .opening)
+        XCTAssertEqual(coordinator.sceneDecision(windowID: 1, key: key, decoded: true), .blocked)
+        coordinator.resolveScene(1)
+
+        coordinator.observeScene(.init(initial: key, stateInitial: key), windowID: 3) {}
+        coordinator.observeScene(.init(initial: nil, stateInitial: nil), windowID: 4) {}
+        XCTAssertEqual(coordinator.sceneDecision(windowID: 3, key: key, decoded: true), .blocked)
+        XCTAssertEqual(coordinator.sceneDecision(windowID: 4, key: UUID(), decoded: false, issued: .restore(slotID: key)), .blocked)
+        XCTAssertEqual(coordinator.sceneDecision(windowID: 4, key: UUID(), decoded: true), .ordinary)
+        XCTAssertEqual(coordinator.identityFields(checkpoint: 3)["protected"], 0)
+        try XCTUnwrap(finish)()
+        XCTAssertEqual(coordinator.ownerWindowID(for: key), 2)
+        XCTAssertEqual(coordinator.phase, .settled(.complete))
+        XCTAssertEqual(coordinator.identityFields(checkpoint: 3)["retired"], 0)
+    }
+
     func testLateExactClaimAfterSettlementHasItsOwnDeadline() async throws {
         let deadlines = Deadlines()
         let coordinator = WindowRestoreCoordinator(configuration: .init(

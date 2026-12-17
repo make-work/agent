@@ -247,6 +247,8 @@ final class WindowRestoreCoordinator {
     private(set) var internalHandoff = false
     private var nativeLaunch = false
     private var graceEnded = false
+    // Late claims reopen progress tracking after startup interaction monitoring has ended.
+    private var startupSettled = false
     private var synchronizing = Set<Int>()
     private var synchronizationFailures = Set<Int>()
 
@@ -259,7 +261,7 @@ final class WindowRestoreCoordinator {
     }
 
     func observeScene(_ sample: SceneSample, windowID: Int, reconcile: @escaping @MainActor () -> Void) {
-        guard !isTerminating, isRestoreInProgress else { return }
+        guard !isTerminating, !startupSettled, isRestoreInProgress else { return }
         samples[windowID] = sample
         provisional[windowID] = reconcile
         identityCounts["peakLive"] = max(identityCounts["peakLive", default: 0], samples.count - identityCounts["closed", default: 0])
@@ -271,7 +273,7 @@ final class WindowRestoreCoordinator {
 
     func sceneDecision(windowID: Int, key: UUID?, decoded: Bool, issued: MainWindowOpenIntent? = nil) -> SceneDecision {
         func retirement(proven: Bool) -> SceneDecision {
-            guard proven, phase == .opening, !deadlineExpired, provisional[windowID] != nil,
+            guard proven, !startupSettled, phase == .opening, !deadlineExpired, provisional[windowID] != nil,
                   isOpenerAvailable?() != false else { return .blocked }
             return .retire
         }
@@ -286,7 +288,7 @@ final class WindowRestoreCoordinator {
             return .ordinary
         }
         if phase == .loading { return .wait }
-        if !nativeLaunch, phase == .opening, key == nil, !launchWindowClaimed { return .launch }
+        if !startupSettled, !nativeLaunch, phase == .opening, key == nil, !launchWindowClaimed { return .launch }
         if let key, originalKeys.contains(key), let i = sceneIndex[key] {
             switch slots[i].state {
             case .awaitingWindow, .opening, .failed: return .exact
@@ -294,7 +296,7 @@ final class WindowRestoreCoordinator {
             }
         }
         guard nativeLaunch, !slots.isEmpty, provisional[windowID] != nil else { return .ordinary }
-        guard phase == .opening, !deadlineExpired else { return .blocked }
+        guard !startupSettled, phase == .opening, !deadlineExpired else { return .blocked }
         guard graceEnded else { return .wait }
         guard decoded else { return .blocked }
         if key == nil, !launchWindowClaimed, slots.contains(where: { $0.state == .awaitingWindow }) {
@@ -1153,6 +1155,7 @@ final class WindowRestoreCoordinator {
         guard phase != newPhase else { return }
         phase = newPhase
         if case .settled = phase {
+            startupSettled = true
             internalHandoff = false
             reconcileScenes()
             logIdentity(3)
