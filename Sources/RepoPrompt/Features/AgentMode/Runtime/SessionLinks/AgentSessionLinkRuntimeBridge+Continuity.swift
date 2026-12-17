@@ -494,6 +494,7 @@ extension AgentSessionLinkRuntimeBridge {
     /// removed, and a disk failure there is recorded as a warning rather than pretending the deletion
     /// rolled back.
     func handleCommittedSessionDeletion(_ sessionID: UUID, origin: AgentSessionDeletionOrigin, fileRemoved: Bool?) async {
+        launchDemandIDs = launchDemandIDs.filter { !$0.key.touches(sessionID: sessionID) }
         creatorNames.remove(sessionID)
         host?.agentSessionLinkPublishCreatorNames(creatorNames.snapshot)
         // Revoke synchronously before the first suspension. The deletion registry retains its
@@ -600,6 +601,7 @@ extension AgentSessionLinkRuntimeBridge {
         operation: @escaping @MainActor () async -> T
     ) async -> T {
         await awaitPairRetirement(pair)
+        launchDemandIDs.removeValue(forKey: pair)
         let id = UUID()
         let work = Task { @MainActor [weak self] in
             let value = await operation()
@@ -732,6 +734,9 @@ extension AgentSessionLinkRuntimeBridge {
             preserveOnExpectationMismatch: false
         )
         if case .added = outcome.outcome, let reference = outcome.reference {
+            if proof?.requireObserverAuthoritative == true {
+                bookkeepingByReference[reference]?.restoration = .active
+            }
             activityRecorder?.bind(
                 .init(
                     id: reference.linkID,

@@ -73,7 +73,7 @@ extension ServerNetworkManager {
         let global = bind ? try? await domainHost.resolve(toolName: toolName, scope: .application) : nil
         guard !bind || global != nil, permitsWake(target, policy: token), !Task.isCancelled else { return nil }
         let id = token.connectionID
-        guard let state = await target.host.wakeForMCP(authorized: { [self] in
+        guard let state = await target.host.wakeForMCP(timeout: deadline.remaining(), authorized: { [self] in
             guard !Task.isCancelled, deadline.remaining() > .zero, toolsGloballyEnabled,
                   connectionLifecycleState.isLive(connectionID: id, generation: token.lifecycleGeneration),
                   connectionLifecycleState.policyGenerations[id, default: 0] == token.policyGeneration,

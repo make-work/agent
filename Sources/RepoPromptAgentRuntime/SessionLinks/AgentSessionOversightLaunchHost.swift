@@ -243,6 +243,8 @@ package enum AgentSessionOversightRestoreTopologyState: Equatable {
     case completeAllEntriesConsumed
     /// Leftover entries were abandoned. Absence is uncertain and must not terminate an intent.
     case incompleteLeftoversAbandoned(count: Int)
+    /// Visible execution settled, but dormant shells still own possible placements.
+    case settledWithDormantShells(dormant: Int, abandoned: Int)
     /// Window restoration is turned off. The manifest still loads; no automatic epoch starts.
     case dormantAutoRestoreDisabled
     /// Deterministic or persistence-suppressed launch.
@@ -251,7 +253,7 @@ package enum AgentSessionOversightRestoreTopologyState: Equatable {
     /// Whether an automatic launch pass may run at all.
     package var admitsAutomaticRestore: Bool {
         switch self {
-        case .completeAllEntriesConsumed, .incompleteLeftoversAbandoned:
+        case .completeAllEntriesConsumed, .incompleteLeftoversAbandoned, .settledWithDormantShells:
             true
         case .pending, .dormantAutoRestoreDisabled, .suppressed:
             false
@@ -269,6 +271,7 @@ package enum AgentSessionOversightRestoreTopologyState: Equatable {
         case .pending: "pending"
         case .completeAllEntriesConsumed: "all_consumed"
         case .incompleteLeftoversAbandoned: "leftovers_abandoned"
+        case .settledWithDormantShells: "settled_with_dormant_shells"
         case .dormantAutoRestoreDisabled: "dormant"
         case .suppressed: "suppressed"
         }
@@ -277,6 +280,7 @@ package enum AgentSessionOversightRestoreTopologyState: Equatable {
     /// How many restore entries the grace valve gave up on, for diagnostics only.
     package var abandonedEntryCount: Int {
         if case let .incompleteLeftoversAbandoned(count) = self { return count }
+        if case let .settledWithDormantShells(_, abandoned) = self { return abandoned }
         return 0
     }
 }
@@ -311,6 +315,20 @@ package enum AgentSessionOversightLaunchTerminalReason: String, Equatable {
     }
 }
 
+/// Counts composed placements, not distinct workspaces. Only `.empty` has no generation.
+package struct AgentSessionDormantCoverage: Equatable {
+    package let generation: UUID?
+    package let counts: [UUID: Int]
+
+    package init(generation: UUID?, counts: [UUID: Int]) {
+        precondition(generation != nil || counts.isEmpty)
+        self.generation = generation
+        self.counts = counts
+    }
+
+    package static let empty = Self(generation: nil, counts: [:])
+}
+
 /// Minimal host surface consumed by `AgentSessionOversightLaunchCoordinator`.
 @MainActor
 package protocol AgentSessionOversightLaunchHost: AnyObject {
@@ -320,11 +338,17 @@ package protocol AgentSessionOversightLaunchHost: AnyObject {
     ) -> [UUID: [AgentSessionLinkEndpointCandidate]]
     func agentSessionLinkComposeTabDescriptors() -> [AgentSessionLinkComposeTabDescriptor]
     func agentSessionLinkDiscoveryStates() -> [AgentSessionLinkDiscoveryState]
+    func agentSessionLinkDormantCoverage() -> AgentSessionDormantCoverage?
     func agentSessionLinkRestoreTopologyState() -> AgentSessionOversightRestoreTopologyState
     func agentSessionLinkRequestRestorationHydration(sessionIDs: Set<UUID>)
 }
 
 package extension AgentSessionOversightLaunchHost {
+    func agentSessionLinkDormantCoverage() -> AgentSessionDormantCoverage? {
+        if case .settledWithDormantShells = agentSessionLinkRestoreTopologyState() { return nil }
+        return .empty
+    }
+
     /// Full choice discovery remains rich by default; cheap topology discovery is explicit.
     func agentSessionLinkCandidates() -> [AgentSessionLinkEndpointCandidate] {
         agentSessionLinkCandidates(includeLocation: true)

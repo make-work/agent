@@ -256,6 +256,244 @@ final class AgentSessionOversightLaunchCoordinatorTests: XCTestCase {
         XCTAssertEqual(registry.preparations, 0, "Ordinary unscoped links restore lazily, not as full background compositions")
     }
 
+    @MainActor
+    private final class DormantFixture: AgentSessionOversightLaunchHost, AgentSessionOversightLaunchCoordinatorDelegate {
+        let topology = AgentSessionOversightRestoreTopologyState.settledWithDormantShells(dormant: 2, abandoned: 1)
+        var coverage: AgentSessionDormantCoverage?
+        var candidates: [AgentSessionLinkEndpointCandidate] = []
+        var descriptors: [AgentSessionLinkComposeTabDescriptor] = []
+        var discovery: [AgentSessionLinkDiscoveryState] = []
+        var launchCoordinatorHost: (any AgentSessionOversightLaunchHost)? {
+            self
+        }
+
+        var launchCoordinatorIsFrozen = false
+        var duplicate = false
+        var events: [String] = []
+        var onDemand: (AgentSessionOversightIntent) -> Bool = { _ in false }
+        var onPrepare: ([AgentSessionOversightIntent]) -> Void = { _ in }
+        var onCensus: () -> Void = {}
+        var onEstablish: () -> Void = {}
+        let reference = DomainAgentSessionLinkReference(linkID: UUID(), generation: 3)
+        lazy var coordinator = AgentSessionOversightLaunchCoordinator(delegate: self, deletionStatus: { _ in .live })
+
+        func load(_ pairs: [AgentSessionOversightIntent]) {
+            let tokens = Dictionary(uniqueKeysWithValues: pairs.map {
+                ($0, AgentSessionOversightIntentToken(storeProcessGeneration: UUID(), pair: $0, pairRevision: 1))
+            })
+            coordinator.loadLaunchEntries(.init(source: .loaded, storeRevision: 1, tokenByPair: tokens), automaticRestoreEnabled: true)
+            coordinator.updateTopologyState(topology)
+        }
+
+        func agentSessionLinkDormantCoverage() -> AgentSessionDormantCoverage? {
+            coverage
+        }
+
+        func agentSessionLinkRestoreTopologyState() -> AgentSessionOversightRestoreTopologyState {
+            topology
+        }
+
+        func agentSessionLinkDiscoveryStates() -> [AgentSessionLinkDiscoveryState] {
+            discovery
+        }
+
+        func agentSessionLinkComposeTabDescriptors() -> [AgentSessionLinkComposeTabDescriptor] {
+            descriptors
+        }
+
+        func agentSessionLinkCandidates(includeLocation _: Bool) -> [AgentSessionLinkEndpointCandidate] {
+            onCensus()
+            return candidates
+        }
+
+        func agentSessionLinkCandidates(forSessionIDs ids: Set<UUID>, includeLocation _: Bool) -> [UUID: [AgentSessionLinkEndpointCandidate]] {
+            Dictionary(grouping: candidates.filter { ids.contains($0.sessionID) }, by: \.sessionID)
+        }
+
+        func agentSessionLinkRequestRestorationHydration(sessionIDs _: Set<UUID>) {
+            XCTFail("Unexpected hydration")
+        }
+
+        func launchCoordinatorRequestHydration(sessionIDs _: Set<UUID>) {
+            XCTFail("Unexpected hydration")
+        }
+
+        func launchCoordinatorDemandDormantObserver(_ pair: AgentSessionOversightIntent, generation: UUID) async -> Bool {
+            XCTAssertEqual(generation, coverage?.generation)
+            events.append("demand")
+            return onDemand(pair)
+        }
+
+        func launchCoordinatorPrepareSavedTargets(_ pairs: [AgentSessionOversightIntent]) async -> Set<UUID> {
+            events.append("prepare")
+            await Task.yield()
+            onPrepare(pairs)
+            coordinator.markDirty()
+            return []
+        }
+
+        func launchCoordinatorFinishSavedTargetPreparation() {
+            events.append("finish")
+        }
+
+        func launchCoordinatorEstablish(
+            pair: AgentSessionOversightIntent, token _: AgentSessionOversightIntentToken?, assertedAt _: UInt64?,
+            proof: AgentSessionOversightRestorationProof?
+        ) async -> AgentSessionLinkEstablishmentResult {
+            XCTAssertEqual(proof?.dormantGeneration, coverage?.generation)
+            events.append("establish")
+            onEstablish()
+            return .init(
+                outcome: .added(linkID: reference.linkID, targetSessionID: pair.targetSessionID),
+                observerEndpoint: proof?.observerEndpoint,
+                targetEndpoint: proof?.targetEndpoint,
+                reference: reference
+            )
+        }
+
+        func launchCoordinatorRemoveIntent(pair _: AgentSessionOversightIntent, token _: AgentSessionOversightIntentToken, assertedAt _: UInt64?) async -> AgentSessionOversightIntentMutationReceipt {
+            fatalError("Dormant conflicts must preserve intent")
+        }
+
+        func launchCoordinatorRevoke(reference: DomainAgentSessionLinkReference) async {
+            XCTAssertEqual(reference, self.reference)
+            events.append("revoke")
+        }
+
+        func launchCoordinatorReportWarning(id: String, message _: String) {
+            if id == AgentSessionOversightWarningID.duplicateWaiting { duplicate = true }
+        }
+
+        func launchCoordinatorClearWarning(id: String) {
+            if id == AgentSessionOversightWarningID.duplicateWaiting { duplicate = false }
+        }
+    }
+
+    func testDormantCoverageBlocksBothEndpointsAndAuditsCanonicalOnlyDuplicate() async {
+        let host = DormantFixture()
+        XCTAssertFalse(host.topology.provesAbsence)
+        XCTAssertEqual(host.topology.abandonedEntryCount, 1)
+        XCTAssertNil(TestAgentSessionLinkEndpointHost(topology: host.topology).agentSessionLinkDormantCoverage())
+        let observer = makeReadyCandidate(windowID: 1, sessionID: observerSessionID)
+        let target = makeReadyCandidate(windowID: 2, sessionID: targetSessionID)
+        host.candidates = [observer, target]
+        host.descriptors = [descriptor(for: observer), descriptor(for: target)]
+        host.discovery = [.init(epoch: .init(windowID: 1, workspaceID: observer.workspaceID, generation: 1), isComplete: true)]
+        host.load([pair])
+        await host.coordinator.settle()
+        XCTAssertEqual(host.coordinator.state(for: pair), .waiting)
+        XCTAssertFalse(host.duplicate)
+        for id in [observerSessionID, targetSessionID] {
+            host.coverage = .init(generation: UUID(), counts: [:])
+            host.onCensus = { [unowned host] in
+                // The canonical revision changes without a window event or incarnation change.
+                host.onCensus = {}
+                host.coverage = .init(generation: UUID(), counts: [id: 1])
+            }
+            host.coordinator.markDirty()
+            await host.coordinator.settle()
+            XCTAssertTrue(host.duplicate)
+            XCTAssertEqual(host.coordinator.reservationStartCount, 0)
+        }
+        host.coverage = .init(generation: UUID(), counts: [:])
+        host.onEstablish = { [unowned host] in
+            host.coverage = .init(generation: UUID(), counts: [target.sessionID: 1])
+        }
+        host.coordinator.markDirty()
+        await host.coordinator.settle()
+        XCTAssertFalse(host.duplicate)
+        XCTAssertEqual(host.events, ["establish", "revoke"])
+        XCTAssertEqual(host.coordinator.state(for: pair), .terminal(.ambiguousDuplicate))
+    }
+
+    func testDormantDemandStaysClosedUntilAdmittedAndDoesNotRetryDenial() async {
+        let host = DormantFixture()
+        let saved = AgentSessionOversightIntent(observerSessionID: observerSessionID, targetSessionID: targetSessionID, sourceScopeID: UUID())
+        host.coverage = .init(generation: UUID(), counts: [observerSessionID: 1])
+        let empty = DormantFixture()
+        empty.coverage = host.coverage
+        empty.load([])
+        await empty.coordinator.settle()
+        XCTAssertTrue(empty.events.isEmpty)
+        host.load([saved])
+        for state in [AgentSessionOversightRestoreTopologyState.pending, .suppressed, .dormantAutoRestoreDisabled] {
+            host.coordinator.updateTopologyState(state)
+            await host.coordinator.settle()
+            XCTAssertTrue(host.events.isEmpty)
+        }
+        host.coordinator.updateTopologyState(host.topology)
+        await host.coordinator.settle()
+        XCTAssertEqual(host.events, ["demand"])
+        XCTAssertEqual(host.coordinator.state(for: saved), .waiting)
+        host.coordinator.markDirty()
+        await host.coordinator.settle()
+        XCTAssertEqual(host.events, ["demand"], "One denied demand per coverage generation")
+        host.launchCoordinatorIsFrozen = true
+        host.coordinator.markDirty()
+        await host.coordinator.settle()
+        XCTAssertEqual(host.events, ["demand"])
+    }
+
+    func testAllDormantDemandRequiresUniqueScopedObserverThenRealDiscovery() async {
+        let host = DormantFixture()
+        let saved = AgentSessionOversightIntent(observerSessionID: observerSessionID, targetSessionID: targetSessionID, sourceScopeID: UUID())
+        let observer = makeReadyCandidate(windowID: 1, sessionID: observerSessionID)
+        let target = makeReadyCandidate(windowID: 2, sessionID: targetSessionID)
+        host.coverage = .init(generation: UUID(), counts: [observerSessionID: 1, targetSessionID: 2])
+        host.load([saved])
+        await host.coordinator.settle()
+        XCTAssertTrue(host.duplicate)
+        XCTAssertTrue(host.events.isEmpty)
+        host.coverage = .init(generation: UUID(), counts: [observerSessionID: 1, targetSessionID: 1])
+        host.onDemand = { [unowned host] requested in
+            XCTAssertEqual(requested, saved)
+            host.candidates = [observer]
+            host.coverage = .init(generation: UUID(), counts: [target.sessionID: 1])
+            return true
+        }
+        host.coordinator.markDirty()
+        await host.coordinator.settle()
+        XCTAssertEqual(host.events, ["demand"])
+        XCTAssertEqual(host.coordinator.reservationStartCount, 0)
+        let epoch = AgentSessionLinkDiscoveryState(epoch: .init(windowID: 1, workspaceID: observer.workspaceID, generation: 1), isComplete: false)
+        host.discovery = [epoch]
+        host.descriptors = [descriptor(for: observer)]
+        host.coordinator.markDirty()
+        await host.coordinator.settle()
+        XCTAssertEqual(host.events, ["demand"])
+        host.discovery = [.init(epoch: epoch.epoch, isComplete: true)]
+        host.onPrepare = { [unowned host] requested in
+            XCTAssertEqual(requested, [saved])
+            host.candidates.append(target)
+            host.coverage = .init(generation: UUID(), counts: [:])
+        }
+        host.coordinator.markDirty()
+        await host.coordinator.settle()
+        XCTAssertEqual(host.events, ["demand", "prepare", "establish", "finish"])
+        XCTAssertEqual(host.coordinator.state(for: saved), .active)
+    }
+
+    func testVisibleRestorePrecedesUnrelatedPreparationAndDirtyRestartDoesNotRepeatIt() async {
+        let host = DormantFixture()
+        let observer = makeReadyCandidate(windowID: 1, sessionID: observerSessionID)
+        let target = makeReadyCandidate(windowID: 2, sessionID: targetSessionID)
+        let missing = AgentSessionOversightIntent(observerSessionID: observerSessionID, targetSessionID: UUID(), sourceScopeID: UUID())
+        let unscoped = AgentSessionOversightIntent(observerSessionID: UUID(), targetSessionID: targetSessionID)
+        host.coverage = .init(generation: UUID(), counts: [unscoped.observerSessionID: 1])
+        host.candidates = [observer, target]
+        host.descriptors = [descriptor(for: observer), descriptor(for: target)]
+        host.discovery = [.init(epoch: .init(windowID: 1, workspaceID: observer.workspaceID, generation: 1), isComplete: true)]
+        host.onPrepare = { [unowned host] requested in
+            XCTAssertEqual(requested, [missing])
+            XCTAssertEqual(host.coordinator.state(for: self.pair), .active)
+        }
+        host.load([missing, pair, unscoped])
+        await host.coordinator.settle()
+        XCTAssertEqual(host.events, ["establish", "prepare", "finish"])
+        XCTAssertEqual(host.coordinator.state(for: missing), .waiting)
+        XCTAssertEqual(host.coordinator.state(for: unscoped), .waiting)
+    }
+
     func testSavedPreparationOwnershipSpansEstablishmentAndIsReleasedOnEarlyExit() async {
         // The real pass owns this bracket: releasing immediately after hydration lets asynchronous
         // owner cleanup win before the restored link's actor transaction can commit.
@@ -263,6 +501,7 @@ final class AgentSessionOversightLaunchCoordinatorTests: XCTestCase {
             let launchCoordinatorHost: (any AgentSessionOversightLaunchHost)?
             var launchCoordinatorIsFrozen = false
             var freezeDuringPreparation = false
+            var publishTarget: () -> Void = {}
             var events: [String] = []
             var ownsPreparation = false
             init(host: AgentSessionLinkEndpointHost) {
@@ -272,6 +511,7 @@ final class AgentSessionOversightLaunchCoordinatorTests: XCTestCase {
             func launchCoordinatorPrepareSavedTargets(_: [AgentSessionOversightIntent]) async -> Set<UUID> {
                 ownsPreparation = true
                 events.append("prepare")
+                publishTarget()
                 launchCoordinatorIsFrozen = freezeDuringPreparation
                 return []
             }
@@ -308,10 +548,12 @@ final class AgentSessionOversightLaunchCoordinatorTests: XCTestCase {
             let host = TestAgentSessionLinkEndpointHost(topology: .completeAllEntriesConsumed)
             let observer = makeReadyCandidate(windowID: 1, sessionID: observerSessionID)
             let target = makeReadyCandidate(windowID: 2, sessionID: targetSessionID)
-            host.candidates = [observer, target]
-            host.descriptors = [descriptor(for: observer), descriptor(for: target)]
+            let pair = AgentSessionOversightIntent(observerSessionID: observerSessionID, targetSessionID: targetSessionID, sourceScopeID: UUID())
+            host.candidates = [observer]
+            host.descriptors = [descriptor(for: observer)]
             host.discovery = [.init(epoch: .init(windowID: 1, workspaceID: observer.workspaceID, generation: 1), isComplete: true)]
             let delegate = PreparationDelegate(host: host)
+            delegate.publishTarget = { host.candidates.append(target) }
             delegate.freezeDuringPreparation = interrupted
             let coordinator = AgentSessionOversightLaunchCoordinator(delegate: delegate, deletionStatus: { _ in .live })
             let token = AgentSessionOversightIntentToken(storeProcessGeneration: UUID(), pair: pair, pairRevision: 1)
@@ -437,6 +679,33 @@ final class AgentSessionOversightLaunchCoordinatorTests: XCTestCase {
         XCTAssertEqual(fixture.bridge.test_launchEntryState(for: pair), .waiting)
     }
 
+    func testBridgeBlocksDeliveryAndRollsBackNewActivationOnUnknownDormantCoverage() async throws {
+        try seedSavedPair()
+        let fixture = makeFixture()
+        defer { fixture.bridge.freezeForTermination() }
+        let observer = makeReadyCandidate(windowID: 1, sessionID: observerSessionID)
+        let target = makeReadyCandidate(windowID: 2, sessionID: targetSessionID)
+        fixture.host.candidates = [observer, target]
+        fixture.host.descriptors = [descriptor(for: observer), descriptor(for: target)]
+        var checkedActivation = false
+        fixture.bridge.test_afterActivationBeforeDeletionFence = { _ in
+            fixture.bridge.test_afterActivationBeforeDeletionFence = nil
+            guard let reference = await self.liveReference(fixture) else { return XCTFail("Expected new grant") }
+            XCTAssertTrue(fixture.bridge.restorationAllowsDelivery(reference))
+            fixture.host.topology = .settledWithDormantShells(dormant: 1, abandoned: 0)
+            XCTAssertFalse(fixture.bridge.restorationAllowsDelivery(reference))
+            checkedActivation = true
+        }
+        await fixture.bridge.bootstrapIntentStore(fixture.store)
+        await fixture.bridge.test_settleLaunchReconciliation()
+        XCTAssertTrue(checkedActivation)
+        let snapshot = await fixture.authority.snapshot()
+        XCTAssertEqual(snapshot.activeLinkCount, 0)
+        XCTAssertEqual(snapshot.pendingReservationCount, 0)
+        let token = await fixture.store.token(for: pair)
+        XCTAssertNotNil(token)
+    }
+
     func testBothExactHydrationProofsAreFreshAfterReservation() async throws {
         for driftObserver in [false, true] {
             try seedSavedPair()
@@ -483,7 +752,10 @@ final class AgentSessionOversightLaunchCoordinatorTests: XCTestCase {
         }
         await fixture.bridge.bootstrapIntentStore(fixture.store)
         await fixture.bridge.test_settleLaunchReconciliation()
-        XCTAssertEqual(fixture.bridge.test_launchReservationStartCount(), 1, "A dirty pass cannot spend the later pair's allowance")
+        let interrupted = await fixture.authority.snapshot()
+        XCTAssertEqual(interrupted.activeLinkCount, 0, "Discovery regressed before activation")
+        XCTAssertEqual(interrupted.pendingReservationCount, 0)
+        XCTAssertEqual(fixture.bridge.test_launchReservationStartCount(), 0, "The interrupted pair rearms; the later pair spends no allowance")
         fixture.host.discovery = [AgentSessionLinkDiscoveryState(epoch: epoch, isComplete: true)]
         fixture.bridge.noteTopologyMayHaveChanged()
         await fixture.bridge.test_settleLaunchReconciliation()

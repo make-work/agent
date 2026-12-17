@@ -157,6 +157,7 @@ package struct AgentSessionOversightRestorationProof: Equatable {
     package let observerReadiness: AgentSessionRestorationReadiness
     package let targetReadiness: AgentSessionRestorationReadiness
     package let requireObserverAuthoritative: Bool
+    package var dormantGeneration: UUID?
 
     /// Restoration requires two authoritative proofs. Fresh lane creation can instead carry the
     /// observer's exact current readiness while requiring the target's fresh-save proof.

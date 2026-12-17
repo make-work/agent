@@ -70,6 +70,7 @@ package protocol AgentSessionOversightLaunchCoordinatorDelegate: AnyObject {
     /// Resolves only saved targets named by waiting intents before missing classification. Returned
     /// identities have uncertain saved state and must not be retired as missing in this pass.
     func launchCoordinatorPrepareSavedTargets(_ pairs: [AgentSessionOversightIntent]) async -> Set<UUID>
+    func launchCoordinatorDemandDormantObserver(_ pair: AgentSessionOversightIntent, generation: UUID) async -> Bool
     /// Releases temporary runtime ownership after every establishment/early-exit path in the pass.
     func launchCoordinatorFinishSavedTargetPreparation()
 }
@@ -77,6 +78,10 @@ package protocol AgentSessionOversightLaunchCoordinatorDelegate: AnyObject {
 package extension AgentSessionOversightLaunchCoordinatorDelegate {
     func launchCoordinatorTargetFailure(for candidate: AgentSessionLinkEndpointCandidate, observerSessionID: UUID) -> AgentSessionLinkResolveFailure? {
         AgentSessionLinkEndpointEligibility.targetResolveFailure(for: candidate, observerSessionID: observerSessionID)
+    }
+
+    func launchCoordinatorDemandDormantObserver(_: AgentSessionOversightIntent, generation _: UUID) async -> Bool {
+        false
     }
 
     func launchCoordinatorFinishSavedTargetPreparation() {}
@@ -144,6 +149,7 @@ package final class AgentSessionOversightLaunchCoordinator {
         /// The proof the last refusal was classified against. A different proof (a new incarnation or
         /// readiness) is new evidence and earns a fresh retry budget.
         var lastRefusedProof: AgentSessionOversightRestorationProof?
+        var demandedGeneration: UUID?
         /// Sessions this launch has actually seen described or live at least once.
         ///
         /// A session that was observed and then disappeared is a *positive* fact about this process,
@@ -199,6 +205,7 @@ package final class AgentSessionOversightLaunchCoordinator {
 
     private var isDirty = false
     private var drainTask: Task<Void, Never>?
+    private var observerDemand: Task<Void, Never>?
 
     package init(
         delegate: (any AgentSessionOversightLaunchCoordinatorDelegate)? = nil,
@@ -279,9 +286,14 @@ package final class AgentSessionOversightLaunchCoordinator {
         isDirty = true
         guard drainTask == nil else { return }
         drainTask = Task { @MainActor [weak self] in
+            var work = DiscoveryWork()
             while let self, isDirty, !isFrozen {
                 isDirty = false
-                await performPass()
+                await performPass(work: &work)
+                if !isDirty || isFrozen {
+                    work.owner?.launchCoordinatorFinishSavedTargetPreparation()
+                    work.owner = nil
+                }
             }
             self?.drainTask = nil
         }
@@ -289,7 +301,7 @@ package final class AgentSessionOversightLaunchCoordinator {
 
     /// Waits for the currently queued reconciliation to settle. Test and shutdown seam only.
     package func settle() async {
-        while let task = drainTask {
+        while let task = drainTask ?? observerDemand {
             await task.value
             if drainTask == task { break }
         }
@@ -546,6 +558,8 @@ package final class AgentSessionOversightLaunchCoordinator {
     package func freeze() {
         isFrozen = true
         isDirty = false
+        observerDemand?.cancel()
+        observerDemand = nil
         drainTask?.cancel()
         drainTask = nil
         clearDuplicateFlags()
@@ -671,13 +685,21 @@ package final class AgentSessionOversightLaunchCoordinator {
 
     // MARK: Pass
 
+    /// Discovery can dirty its own pass. Keep preparation ownership and deduplicate requests
+    /// across those restarts, not across independent readiness events.
+    private struct DiscoveryWork {
+        var owner: (any AgentSessionOversightLaunchCoordinatorDelegate)?
+        var prepared: Set<AgentSessionOversightIntent> = []
+        var uncertainTargets: Set<UUID> = []
+    }
+
     /// One reconciliation pass over the launch-loaded and close-captured worklist.
     ///
     /// Barriers first, and all of them: a ready store, a host, a non-pending outer topology, and a
     /// *complete current* discovery level for every registered window. Reserving before any of these
     /// would either grant against a half-built window or misclassify a session that simply has not
     /// been described yet.
-    private func performPass() async {
+    private func performPass(work: inout DiscoveryWork) async {
         defer { synchronizeDuplicateWarning() }
         guard !isFrozen,
               storeIsReady,
@@ -702,7 +724,7 @@ package final class AgentSessionOversightLaunchCoordinator {
         // "nothing to describe".
         // Discovery and dirty-pass exits are transient: retain the last completed census until
         // a successor is available, including across unrelated synchronous entry updates.
-        guard !discovery.isEmpty, discovery.allSatisfy(\.isComplete) else {
+        guard discovery.allSatisfy(\.isComplete) else {
             #if DEBUG
                 logDiscoveryPendingOnce(discovery)
             #endif
@@ -712,11 +734,21 @@ package final class AgentSessionOversightLaunchCoordinator {
             didLogDiscoveryPending = false
         #endif
 
-        defer { delegate.launchCoordinatorFinishSavedTargetPreparation() }
-        let uncertainSavedTargets = await delegate.launchCoordinatorPrepareSavedTargets(launchPairOrder.filter {
-            entries[$0]?.state == .waiting || entries[$0]?.parkedReference != nil
-        })
-        guard !isFrozen, !delegate.launchCoordinatorIsFrozen, !isDirty else { return }
+        let coverage = host.agentSessionLinkDormantCoverage()
+        let canReserve: Bool = if case .settledWithDormantShells = topology {
+            coverage?.generation != nil
+        } else {
+            coverage != nil
+        }
+        if discovery.isEmpty, coverage?.generation == nil { return }
+        func coverageIsCurrent() -> Bool {
+            guard host.agentSessionLinkDormantCoverage() == coverage else {
+                isDirty = true
+                return false
+            }
+            return true
+        }
+
         let descriptors = host.agentSessionLinkComposeTabDescriptors()
         let candidates = host.agentSessionLinkCandidates()
         var descriptorCounts: [UUID: Int] = [:]
@@ -732,30 +764,63 @@ package final class AgentSessionOversightLaunchCoordinator {
             candidatesBySession[candidate.sessionID, default: []].append(candidate)
         }
 
+        var placementCounts = descriptorCounts
+        for (id, count) in coverage?.counts ?? [:] {
+            placementCounts[id] = max(descriptorCounts[id] ?? 0, candidatesBySession[id]?.count ?? 0) + count
+        }
         for pair in launchPairOrder {
             guard var entry = entries[pair] else { continue }
-            entry.isBlockedByDuplicate = [pair.observerSessionID, pair.targetSessionID].contains {
-                (descriptorCounts[$0] ?? 0) > 1 || (candidatesBySession[$0] ?? []).count > 1
+            let duplicate = [pair.observerSessionID, pair.targetSessionID].contains {
+                (placementCounts[$0] ?? 0) > 1 || (candidatesBySession[$0]?.count ?? 0) > 1
             }
+            if canReserve || duplicate { entry.isBlockedByDuplicate = duplicate }
             entries[pair] = entry
         }
 
-        requestHydrationForWaitingEntries(
-            descriptorCounts: descriptorCounts,
-            candidatesBySession: candidatesBySession
-        )
+        if canReserve, !discovery.isEmpty {
+            requestHydrationForWaitingEntries(
+                descriptorCounts: descriptorCounts,
+                candidatesBySession: candidatesBySession
+            )
+        }
+
+        var observerRequest: AgentSessionOversightIntent?
+        var targets: [AgentSessionOversightIntent] = []
 
         for pair in launchPairOrder {
-            guard !isFrozen, !isDirty else { return }
+            guard !isFrozen, !delegate.launchCoordinatorIsFrozen, !isDirty else { return }
             guard var entry = entries[pair] else { continue }
-            if uncertainSavedTargets.contains(pair.targetSessionID) {
-                logUnresolvedPairIfNeeded(pair)
-                continue
+            let observer = pair.observerSessionID
+            let target = pair.targetSessionID
+            let ids = [observer, target]
+            if entry.state == .waiting || entry.parkedReference != nil {
+                let deleted = ids.contains { deletionStatus($0) == .deleted }
+                if !deleted {
+                    guard canReserve, let coverage else { continue }
+                    if !entry.isBlockedByDuplicate, !isPausedForWorkspaceSwitch(pair: pair),
+                       let saved = entry.token?.pair, saved.sourceScopeID != nil,
+                       ids.allSatisfy({ deletionStatus($0) == .live })
+                    {
+                        if coverage.counts[observer] == 1, entry.demandedGeneration != coverage.generation {
+                            if observerRequest == nil { observerRequest = saved }
+                        } else if !discovery.isEmpty, candidatesBySession[observer]?.count == 1,
+                                  candidatesBySession[observer]?.first?.isClosing == false,
+                                  candidatesBySession[target] == nil, descriptorCounts[target] == nil,
+                                  !work.prepared.contains(pair)
+                        {
+                            targets.append(saved)
+                            continue
+                        }
+                    }
+                    if ids.contains(where: { (coverage.counts[$0] ?? 0) > 0 }) || work.uncertainTargets.contains(target) {
+                        continue
+                    }
+                }
             }
+            guard !discovery.isEmpty else { continue }
             if entry.parkedReference != nil {
-                let sessions = [pair.observerSessionID, pair.targetSessionID]
-                guard sessions.allSatisfy({ sessionID in
-                    (descriptorCounts[sessionID] ?? 0) == 1
+                guard !entry.isBlockedByDuplicate, ids.allSatisfy({ sessionID in
+                    (descriptorCounts[sessionID] == 1 || (sessionID == target && work.owner != nil && work.prepared.contains(pair)))
                         && (candidatesBySession[sessionID] ?? []).count == 1
                         && candidatesBySession[sessionID]?.first?.isClosing == false
                         && deletionStatus(sessionID) == .live
@@ -778,6 +843,7 @@ package final class AgentSessionOversightLaunchCoordinator {
                     #endif
                     continue
                 }
+                guard coverageIsCurrent() else { return }
                 if entry.parkedReference != nil, var current = entries[pair] {
                     current.parkedReference = nil
                     current.didStartReservation = false
@@ -791,27 +857,58 @@ package final class AgentSessionOversightLaunchCoordinator {
                     loggedUnresolvedPairs.remove(pair)
                     restorePerfRecorder.oversightRestoreAttempt(observer: pair.observerSessionID, target: pair.targetSessionID, outcome: .terminal, reason: reason.rawValue)
                     await retire(pair: pair, reason: reason)
-                case let .establish(proof):
+                case var .establish(proof):
+                    proof.dormantGeneration = coverage?.generation
                     loggedUnresolvedPairs.remove(pair)
                     #if DEBUG
                         logReconcile(pair: pair, outcome: "ready")
                     #endif
                     await establish(pair: pair, proof: proof)
+                    guard coverageIsCurrent() else { return }
                 }
             case .active:
                 // Restored grants are re-audited on every candidate/topology event. A late duplicate,
                 // a target that became a child or started closing, a permanent observer-policy loss,
                 // and drift of the exact incarnation the grant was issued against all end the entry.
                 // Only synchronous window-close capture can preserve and rearm exact saved ownership.
+                guard coverageIsCurrent() else { return }
                 await auditActiveEntry(
                     pair: pair,
-                    descriptorCounts: descriptorCounts,
+                    descriptorCounts: placementCounts,
                     candidatesBySession: candidatesBySession
                 )
             case .establishing, .cleanupPending, .terminal:
                 continue
             }
         }
+
+        // Empty discovery permits only positively identified observer demand, never reservation.
+        // Never make the event drain wait for a background workspace switch. One demand
+        // at a time also bounds construction before the switch permit is acquired.
+        if let pair = observerRequest, let generation = coverage?.generation, observerDemand == nil,
+           !isDirty, !isFrozen, !delegate.launchCoordinatorIsFrozen, coverageIsCurrent()
+        {
+            entries[pair]?.demandedGeneration = generation
+            observerDemand = Task { [weak self, weak delegate] in
+                guard let self else { return }
+                defer {
+                    observerDemand = nil
+                    markDirty()
+                }
+                guard !isFrozen, !Task.isCancelled, let delegate, !delegate.launchCoordinatorIsFrozen,
+                      entries[pair]?.demandedGeneration == generation,
+                      delegate.launchCoordinatorHost?.agentSessionLinkDormantCoverage() == coverage else { return }
+                _ = await delegate.launchCoordinatorDemandDormantObserver(pair, generation: generation)
+            }
+        }
+        guard !targets.isEmpty, !isDirty, !isFrozen, !delegate.launchCoordinatorIsFrozen,
+              coverageIsCurrent() else { return }
+        work.owner = delegate
+        work.prepared.formUnion(targets)
+        let uncertain = await delegate.launchCoordinatorPrepareSavedTargets(targets)
+        work.uncertainTargets.formUnion(uncertain)
+        // Re-read discovery, coverage and writers while preparation ownership is still held.
+        isDirty = true
     }
 
     /// Requests a passive load for every endpoint a waiting entry is blocked on only because its
@@ -827,7 +924,8 @@ package final class AgentSessionOversightLaunchCoordinator {
         guard let delegate else { return }
         var requested: Set<UUID> = []
         for pair in launchPairOrder {
-            guard entries[pair]?.state == .waiting || entries[pair]?.parkedReference != nil else { continue }
+            guard entries[pair]?.state == .waiting || entries[pair]?.parkedReference != nil,
+                  entries[pair]?.isBlockedByDuplicate == false else { continue }
             for sessionID in [pair.observerSessionID, pair.targetSessionID] {
                 guard deletionStatus(sessionID) == .live,
                       (descriptorCounts[sessionID] ?? 0) == 1

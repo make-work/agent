@@ -45,8 +45,10 @@ final class MainWindowSceneHost: ObservableObject {
         let interactive: Bool
         let authorized: @MainActor () -> Bool
         let reply: CheckedContinuation<WindowState?, Never>
+        let expiry: Task<Void, Never>
     }
 
+    @Published private(set) var wakeDelayed = false
     private var demands: [UUID: Demand] = [:]
 
     init(sceneSample: WindowRestoreCoordinator.SceneSample, windowStatesManager: WindowStatesManager? = nil, allowsDormancy: Bool = false) {
@@ -257,7 +259,7 @@ final class MainWindowSceneHost: ObservableObject {
         default: false
         }
         if !claimFirst || !coordinator.windowRegistered(windowID: windowID, intent: intent, sceneID: sceneID) {
-            materialize(manager, alreadyClaimed: claimFirst)
+            materialize(manager)
         }
         opener.mainWindowRegistered()
         guard !isClosing else { return }
@@ -305,7 +307,7 @@ final class MainWindowSceneHost: ObservableObject {
 
     func shouldDefer(_ entry: WindowSessionEntry) -> Bool {
         guard allowsDormancy, state == nil, !isClosing, !revealed, !sceneInteracted,
-              !entry.isEphemeral, !entry.isSystemWorkspace, let window = nsWindow else { return false }
+              entry.workspaceID != nil, !entry.isEphemeral, !entry.isSystemWorkspace, let window = nsWindow else { return false }
         if case .restore = openIntent { return entry.isMiniaturized == true }
         let selected = window.tabGroup?.selectedWindow ?? window
         if selected.isMiniaturized || window.isMiniaturized { return true }
@@ -372,18 +374,23 @@ final class MainWindowSceneHost: ObservableObject {
     }
 
     /// A waiter can withdraw its own request without discarding someone else's reveal.
-    func wake(reveal: Bool, interactive: Bool = true, authorized: @escaping @MainActor () -> Bool = { true }) async -> WindowState? {
+    func wake(reveal: Bool, interactive: Bool = true, timeout: Duration? = nil, authorized: @escaping @MainActor () -> Bool = { true }) async -> WindowState? {
         guard let manager = windowStatesManager, !manager.isTerminating, !isClosing,
               !Task.isCancelled, authorized(), nsWindow != nil else { return nil }
         if let readyState {
             if reveal { present(readyState) }
             return readyState
         }
-        guard isDormant else { return nil }
+        let budget = timeout ?? manager.restoreCoordinator.wakeTimeout
+        guard isDormant, budget > .zero else { return nil }
         let id = UUID()
         return await withTaskCancellationHandler {
             await withCheckedContinuation { reply in
-                demands[id] = Demand(reveal: reveal, interactive: interactive, authorized: authorized, reply: reply)
+                let expiry = Task { @MainActor [weak self] in
+                    do { try await Task.sleep(for: budget) } catch { return }
+                    self?.withdraw(id, expired: true)
+                }
+                demands[id] = Demand(reveal: reveal, interactive: interactive, authorized: authorized, reply: reply, expiry: expiry)
                 if waking {
                     manager.restoreCoordinator.updateWake(windowID: windowID, interactive: self.interactive)
                     return
@@ -405,10 +412,19 @@ final class MainWindowSceneHost: ObservableObject {
             }
         } onCancel: {
             Task { @MainActor [weak self] in
-                self?.demands.removeValue(forKey: id)?.reply.resume(returning: nil)
-                self?.withdrawIfIdle()
+                self?.withdraw(id, expired: false)
             }
         }
+    }
+
+    /// Expiry withdraws only the caller. An in-flight writer retains its dispatch permit
+    /// until real completion, even when the last request has left.
+    private func withdraw(_ id: UUID, expired: Bool) {
+        guard let demand = demands.removeValue(forKey: id) else { return }
+        demand.expiry.cancel()
+        demand.reply.resume(returning: nil)
+        if expired, demand.reveal, revealed { wakeDelayed = true }
+        withdrawIfIdle()
     }
 
     private func withdrawIfIdle() {
@@ -434,7 +450,7 @@ final class MainWindowSceneHost: ObservableObject {
         let matched = active != nil && (entry.workspaceID == nil || active == entry.workspaceID)
         let reveal = revealed || demands.values.contains { $0.reveal && $0.authorized() }
         waking = false
-        if matched || reveal {
+        if reveal || (matched && demands.values.contains(where: { $0.authorized() })) {
             publish(state, manager: manager, claimed: true, reveal: reveal)
         }
         if readyState == nil, state.restoreLifetime.hasPendingEntry {
@@ -449,6 +465,7 @@ final class MainWindowSceneHost: ObservableObject {
         let pending = demands
         demands.removeAll()
         for demand in pending.values {
+            demand.expiry.cancel()
             demand.reply.resume(returning: !isClosing && demand.authorized() ? result : nil)
         }
     }
@@ -470,9 +487,9 @@ final class MainWindowSceneHost: ObservableObject {
     }
 
     /// Only for policy-admitted explicit targets. Passive discovery never enters this path.
-    func wakeForMCP(authorized: @escaping @MainActor () -> Bool) async -> WindowState? {
+    func wakeForMCP(timeout: Duration? = nil, authorized: @escaping @MainActor () -> Bool) async -> WindowState? {
         guard allowsMCPTools, let workspaceID = savedEntry?.workspaceID,
-              let state = await wake(reveal: false, authorized: { [weak self] in
+              let state = await wake(reveal: false, timeout: timeout, authorized: { [weak self] in
                   self?.allowsMCPTools == true && authorized()
               }) else { return nil }
         let server = state.mcpServer

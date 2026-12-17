@@ -165,6 +165,10 @@ final class WindowRestoreCoordinator {
     /// Called when a restoring window finishes or state changes, so deferred persistence & consumers update.
     var onRestoreProgress: (@MainActor () -> Void)?
 
+    var wakeTimeout: Duration {
+        configuration.settleDeadline
+    }
+
     private let configuration: Configuration
     private struct DispatchWaiter {
         let id: UUID
@@ -995,6 +999,10 @@ final class WindowRestoreCoordinator {
             // A launch that restores only one window cannot prove the omitted windows' sessions are gone.
             let unobservedEntryCount = failedSlotCount + windowAbandonedCount + skippedEntryCount
                 + provisional.count + synchronizing.count + synchronizationFailures.count
+            let shells = dormantCount + wakeDemand.count
+            if shells > 0 {
+                return .settledWithDormantShells(dormant: shells, abandoned: unobservedEntryCount)
+            }
             guard unobservedEntryCount == 0 else {
                 return .incompleteLeftoversAbandoned(count: unobservedEntryCount)
             }

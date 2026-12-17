@@ -588,6 +588,7 @@ class WindowStatesManager: ObservableObject {
     /// the expected window topology was actually observed, so a saved session that is nowhere to be
     /// found is genuinely gone. "Leftovers abandoned" means windows never came back, and absence
     /// proves nothing — an oversight intent in that state must survive rather than be deleted.
+    let dormantOversight = DormantOversightObservation()
     private(set) var agentSessionOversightRestoreTopologyState: AgentSessionOversightRestoreTopologyState = .pending
     private var didBootstrapAgentSessionOversightIntentStore = false
 
@@ -644,6 +645,9 @@ class WindowStatesManager: ObservableObject {
         resumeWorkspaceLinkRestoreWaitersIfReady()
         drainPendingLinks()
         let state = computeAgentSessionOversightTopologyState()
+        if touchesProcessWideState {
+            dormantOversight.update(manager: self, topology: state)
+        }
         guard state != agentSessionOversightRestoreTopologyState else {
             notifyAgentSessionLinkTopologyChanged()
             return
@@ -656,7 +660,7 @@ class WindowStatesManager: ObservableObject {
         if AppLaunchConfiguration.current.suppressesAgentSessionOversightPersistence { return .suppressed }
         guard autoRestoreWorkspacesEnabled else { return .dormantAutoRestoreDisabled }
         guard hasLoadedRestoreSession else { return .pending }
-        let restoringWindows = sceneHosts.compactMap(\.state).filter { !$0.isClosing }
+        let restoringWindows = sceneHosts.compactMap(\.readyState).filter { !$0.isClosing }
         return restoreCoordinator.oversightTopologyState(
             hasPendingWindowExecution: restoringWindows.contains { $0.hasUnfinishedRestoreExecution },
             windowAbandonedCount: restoringWindows.reduce(0) { $0 + $1.abandonedRestoreCount }
@@ -1473,6 +1477,7 @@ class WindowStatesManager: ObservableObject {
         MainActor.assumeIsolated {
             guard !self.isTerminating else { return }
             self.isTerminating = true
+            self.dormantOversight.stop()
             self.windowSessionWriter.seal()
             self.terminationWindowSnapshot = self.deduplicatedWindows(
                 self.sceneHosts.compactMap(\.state) + self.closingWindowReferences.compactMap(\.value)

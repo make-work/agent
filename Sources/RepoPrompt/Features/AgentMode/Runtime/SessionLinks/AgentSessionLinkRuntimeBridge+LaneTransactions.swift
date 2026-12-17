@@ -1011,38 +1011,71 @@ extension AgentSessionLinkRuntimeBridge: AgentSessionOversightLaunchCoordinatorD
         isFrozenForTermination
     }
 
+    func launchCoordinatorDemandDormantObserver(_ pair: AgentSessionOversightIntent, generation: UUID) async -> Bool {
+        await performLaunchDemand(pair, observerGeneration: generation) == true
+    }
+
     func launchCoordinatorPrepareSavedTargets(_ pairs: [AgentSessionOversightIntent]) async -> Set<UUID> {
-        guard let host, let windows = host.preparedSessionRuntimes, let intentStore, !isFrozenForTermination else { return [] }
-        launchPreparationWindowHost = windows
         var uncertain: Set<UUID> = []
         for pair in pairs {
-            guard !isFrozenForTermination,
-                  host.agentSessionLinkCandidates(forSessionIDs: [pair.targetSessionID], includeLocation: false)[pair.targetSessionID]?.isEmpty != false,
-                  host.agentSessionLinkCandidates(forSessionIDs: [pair.observerSessionID], includeLocation: false)[pair.observerSessionID]?.count == 1,
-                  let token = await intentStore.token(for: pair),
-                  let scopeID = token.pair.sourceScopeID,
-                  delegationScopes.record(id: scopeID)?.grant.kind == .session(targetSessionID: pair.targetSessionID) else { continue }
-            let currentPair = token.pair
-            let consent = delegationScopes.linkConsent
-            let stillPermitted: @MainActor () -> Bool = { [weak self] in
-                guard self?.isFrozenForTermination == false else { return false }
-                guard let scopeID = currentPair.sourceScopeID else { return true }
-                return consent.permits(scopeID: scopeID, observer: currentPair.observerSessionID, target: currentPair.targetSessionID, at: Date())
-            }
-            guard stillPermitted() else { continue }
-            if launchPreparedTargetIDs.insert(pair.targetSessionID).inserted {
-                windows.beginPreparedOversightPreparation(pair.targetSessionID)
-            }
-            let prepared = await windows.prepareScopedSavedTarget(pair.targetSessionID, isStillAuthorized: stillPermitted)
-            // Keep this owner alive across the actor hops that establish the restored link. Cleanup
-            // must not retire an unlinked prepared runtime in the prepare-to-establish interval.
-            // Preparation grants nothing. Establishment below still rechecks the current token,
-            // consent provenance, exact endpoint, ambiguity, deletion and restoration proof.
-            if !prepared {
+            if await performLaunchDemand(pair, observerGeneration: nil) == false {
                 uncertain.insert(pair.targetSessionID)
             }
         }
         return uncertain
+    }
+
+    /// A nil generation requests nonvisual target preparation, never a target shell wake.
+    /// Nil result means there was no eligible demand; false means preparation was uncertain.
+    private func performLaunchDemand(_ pair: AgentSessionOversightIntent, observerGeneration: UUID?) async -> Bool? {
+        let observer = pair.observerSessionID
+        let target = pair.targetSessionID
+        guard observer != target, let scopeID = pair.sourceScopeID, let intentStore,
+              let host, let windows = host.preparedSessionRuntimes, !isFrozenForTermination,
+              pairRetirementBarriers[pair] == nil, launchDemandIDs[pair] == nil,
+              let coverage = host.agentSessionLinkDormantCoverage() else { return nil }
+        // The registry's admission callback is synchronous. Fence the actor read before it
+        // suspends, without making Stop wait behind a shell wake or saved-payload load.
+        let demandID = UUID()
+        launchDemandIDs[pair] = demandID
+        defer {
+            if launchDemandIDs[pair] == demandID { launchDemandIDs.removeValue(forKey: pair) }
+        }
+        guard let token = await intentStore.token(for: pair), token.pair.sourceScopeID == scopeID,
+              delegationScopes.record(id: scopeID)?.grant.kind == .session(targetSessionID: target) else { return nil }
+        let authorized: @MainActor () -> Bool = { [weak self] in
+            guard let self, !Task.isCancelled, !self.isFrozenForTermination, self.host === host,
+                  self.intentStore === intentStore, host.preparedSessionRuntimes === windows, launchDemandIDs[pair] == demandID,
+                  Self.deletionRefusal(for: pair) == nil, !self.isRetiringEndpoint(in: pair),
+                  launchCoordinator?.isPausedForWorkspaceSwitch(pair: pair) != true,
+                  delegationScopes.record(id: scopeID)?.grant.kind == .session(targetSessionID: target),
+                  delegationScopes.linkConsent.permits(scopeID: scopeID, observer: observer, target: target, at: Date())
+            else { return false }
+            return true
+        }
+        let stillPermitted: @MainActor () -> Bool = { [weak self] in
+            guard let self, authorized(), let current = host.agentSessionLinkDormantCoverage(),
+                  current.generation == coverage.generation,
+                  launchPlacementsAreUnambiguous(pair, coverage: current, check: observerGeneration == nil ? .targetPreparation : .observerDemand)
+            else { return false }
+            guard let observerGeneration else { return true }
+            return current.generation == observerGeneration && current.counts[observer] == 1
+        }
+        guard authorized() else { return nil }
+        guard stillPermitted() else { return false }
+        let completed: Bool
+        if let observerGeneration {
+            completed = await windows.wakeDormantObserver(observer, generation: observerGeneration, isStillAuthorized: stillPermitted)
+        } else {
+            guard host.agentSessionLinkCandidates(forSessionIDs: [target], includeLocation: false)[target]?.isEmpty != false else { return nil }
+            // Keep ownership through establishment, including a dirty pass after preparation.
+            launchPreparationWindowHost = windows
+            if launchPreparedTargetIDs.insert(target).inserted { windows.beginPreparedOversightPreparation(target) }
+            completed = await windows.prepareScopedSavedTarget(target, isStillAuthorized: stillPermitted)
+        }
+        // Admission itself can change topology. The coordinator must rediscover before reserving.
+        guard completed, await tokenIsCurrent(token) else { return false }
+        return authorized()
     }
 
     func launchCoordinatorFinishSavedTargetPreparation() {
