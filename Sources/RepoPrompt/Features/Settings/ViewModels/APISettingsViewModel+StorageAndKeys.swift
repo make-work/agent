@@ -852,20 +852,8 @@ extension APISettingsViewModel {
             modelSet.formUnion(ClaudeCodeAIModelCatalog.compatibleBackendModelsForPicker(backendID))
         }
 
-        if isCodexConnected {
-            modelSet.formUnion(AIModel.modelsForProvider(.codex))
-        }
-
-        if isOpenCodeConnected {
-            modelSet.formUnion(AIModel.modelsForProvider(.openCode))
-        }
-
         if isCursorConnected {
             modelSet.formUnion(AIModel.modelsForProvider(.cursor))
-        }
-
-        if isGrokBuildConnected {
-            modelSet.formUnion(AIModel.modelsForProvider(.grokBuild))
         }
 
         if isAntigravityCLIInstalled {
@@ -893,13 +881,32 @@ extension APISettingsViewModel {
             modelSet.formUnion(AIModel.modelsForProvider(.ollama))
         }
 
-        let groupedByProvider = Dictionary(grouping: modelSet, by: \.providerType)
+        let projection = isCodexConnected || isOpenCodeConnected || isGrokBuildConnected
+            ? CLIPickerProjection.capture(codex: isCodexConnected, openCode: isOpenCodeConnected, grokBuild: isGrokBuildConnected)
+            : nil
+        let standard = codexModelPollingService === CodexModelPollingService.shared && codexSessionFence === CodexManagedSessionFence.shared
+        let groups = projection?.orderedGroups(reusing: standard ? Self.pickerOrder : nil, fence: codexSessionFence) ?? [:]
+        setAvailableModels(Self.orderedModels(modelSet, cliGroups: groups))
+    }
+
+    private static let pickerOrder = CLIPickerProjection.Order()
+
+    static func orderedModels(
+        _ modelSet: Set<AIModel>, cliGroups: [AIProviderType: [AIModel]]
+    ) -> [AIModel] {
+        var groupedByProvider = Dictionary(grouping: modelSet, by: \.providerType).mapValues(AIModel.sortedForPicker)
+        for (provider, ordered) in cliGroups {
+            let available = ordered.filter(\.isAvailable)
+            if let existing = groupedByProvider[provider] {
+                groupedByProvider[provider] = AIModel.sortedForPicker(Array(Set(existing + available)))
+            } else if !available.isEmpty {
+                groupedByProvider[provider] = available
+            }
+        }
         let sortedProviders = groupedByProvider.keys.sorted {
             AIProviderType.displayName(for: $0).localizedCaseInsensitiveCompare(AIProviderType.displayName(for: $1)) == .orderedAscending
         }
-        setAvailableModels(sortedProviders.flatMap { provider in
-            AIModel.sortedForPicker(Array(groupedByProvider[provider] ?? []))
-        })
+        return sortedProviders.flatMap { groupedByProvider[$0] ?? [] }
     }
 
     func updateOllamaModel(_ newModel: String) {
