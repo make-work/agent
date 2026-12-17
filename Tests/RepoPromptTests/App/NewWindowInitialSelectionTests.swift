@@ -8122,6 +8122,9 @@ import XCTest
         ) async throws {
             // Must precede settings, singleton, sidecar, key, and store access.
             let sandbox = try WorkspaceTestProcessSandbox.validate()
+            let previousAutoStart = GlobalSettingsStore.shared.mcpAutoStart()
+            GlobalSettingsStore.shared.setMCPAutoStart(false, commit: false)
+            defer { GlobalSettingsStore.shared.setMCPAutoStart(previousAutoStart, commit: false) }
             let fixture = NewWindowInitialSelectionFixture(
                 sandbox: sandbox, seeds: seeds ?? standardSeeds, unavailableSeedIDs: unavailableSeedIDs
             )
@@ -8139,7 +8142,6 @@ import XCTest
             sandbox: URL, deferredStart: Bool,
             beforeRuntimeStart: ((NewWindowInitialSelectionFixture) throws -> Void)?
         ) async throws {
-            guard !GlobalSettingsStore.shared.mcpAutoStart() else { throw Failure.isolation("MCP auto-start enabled") }
             guard AppLaunchConfiguration.current.forcedRootRoute == nil,
                   !AppLaunchConfiguration.current.forcesMCPAutoStart
             else { throw Failure.isolation("forced launch configuration") }

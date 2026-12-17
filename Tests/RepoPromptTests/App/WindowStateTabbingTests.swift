@@ -190,7 +190,10 @@ final class WindowSessionMCPToolsPreferenceTests: XCTestCase {
     }
 
     func testRestoredDisabledPreferenceOverridesEnabledGlobalDefault() async throws {
-        let window = try await makeWindow(globalDefault: true)
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let fileStore = GlobalSettingsFileStore(fileURL: directory.appendingPathComponent("globalSettings.json"))
+        let window = try await makeWindow(globalDefault: GlobalSettingsStore(fileStore: fileStore).mcpAutoStart())
         try await waitUntil("global default seeds the new window") { window.mcpServer.windowToolsAreRequested }
 
         window.applyWindowRestoreEntry(makeEntry(workspaceID: UUID(), mcpToolsEnabled: false))

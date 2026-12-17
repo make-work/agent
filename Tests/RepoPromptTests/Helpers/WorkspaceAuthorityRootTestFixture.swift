@@ -190,6 +190,9 @@ import XCTest
         ) async throws {
             // Must precede every shared settings, sidecar, key, and store access.
             let sandbox = try WorkspaceTestProcessSandbox.validate()
+            let previousAutoStart = GlobalSettingsStore.shared.mcpAutoStart()
+            GlobalSettingsStore.shared.setMCPAutoStart(false, commit: false)
+            defer { GlobalSettingsStore.shared.setMCPAutoStart(previousAutoStart, commit: false) }
             let fixture = WorkspaceAuthorityRootTestFixture(sandbox: sandbox, rootNames: rootNames)
             do {
                 try await fixture.perform("real-authority fixture setup") {
@@ -216,8 +219,6 @@ import XCTest
             previousStoragePreference = UserDefaults.standard.object(forKey: "GlobalCustomStorageURL")
             changedStoragePreference = true
             UserDefaults.standard.set(storage.path, forKey: "GlobalCustomStorageURL")
-            // Isolation supplies defaults; leave optional sidecar overrides and MCP preference untouched.
-            guard !GlobalSettingsStore.shared.mcpAutoStart() else { throw IsolationFailure.mcpAutoStartEnabled }
             let agentStorage = await AgentSessionDataService.shared.test_workspaceRootURL().resolvingSymlinksInPath()
             let chatStorage = ChatDataService.test_workspaceRootURL().resolvingSymlinksInPath()
             guard agentStorage.path.hasPrefix(sandbox.path + "/"), chatStorage.path.hasPrefix(sandbox.path + "/") else {
@@ -610,7 +611,7 @@ import XCTest
         }
 
         private enum IsolationFailure: Error {
-            case sidecarOutsideSandbox, mcpAutoStartEnabled
+            case sidecarOutsideSandbox
         }
 
         enum CheckpointFailure: Error, Equatable {
