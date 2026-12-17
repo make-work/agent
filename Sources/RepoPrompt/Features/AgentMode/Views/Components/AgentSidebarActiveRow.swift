@@ -170,9 +170,16 @@ final class AgentSidebarActiveRowActions {
     /// Whether a session-link notification changed anything a rendered row shows. Global
     /// candidate notifications fire for every window on any binding or eligibility change;
     /// only a real change to these rows may re-render the list.
-    func renderedOversightFactsChanged() -> Bool {
+    func renderedOversightFactsChanged(isWindowVisible: Bool) -> Bool {
         renderedSessions.contains { session in
-            oversightFacts(for: session) != (renderedOversightFacts[session.tabID] ?? .none)
+            let rendered = renderedOversightFacts[session.tabID] ?? .none
+            // A hidden row still needs preparation if its exact endpoint disappears or changes.
+            if !isWindowVisible, let endpoint = rendered.targetEndpoint, let sessionID = session.sessionID {
+                return agentModeVM?.agentSidebarOversightTargetEndpoint(
+                    tabID: session.tabID, expectedSessionID: sessionID
+                ) != endpoint
+            }
+            return oversightFacts(for: session) != rendered
         }
     }
 

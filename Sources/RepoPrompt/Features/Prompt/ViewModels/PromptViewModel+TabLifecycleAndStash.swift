@@ -576,21 +576,21 @@ extension PromptViewModel {
     }
 
     @MainActor
-    func restoreStashedComposeTab(containingTabID tabID: UUID) async -> ComposeTabState? {
+    func restoreStashedComposeTab(containingTabID tabID: UUID, trace: WorkspaceRevealTrace? = nil) async -> ComposeTabState? {
         guard let manager = workspaceManager else { return nil }
         if manager.composeTab(with: tabID) != nil {
-            await switchComposeTab(tabID)
+            await switchComposeTab(tabID, trace: trace)
             return manager.composeTab(with: tabID)
         }
         guard let stashedTab = manager.activeWorkspace?.stashedTabs.first(where: { $0.tab.id == tabID }) else {
             return nil
         }
-        await unstashTab(stashedTab.id)
+        await unstashTab(stashedTab.id, trace: trace)
         return manager.composeTab(with: tabID)
     }
 
     @MainActor
-    func unstashTab(_ stashedTabID: UUID) async {
+    func unstashTab(_ stashedTabID: UUID, trace: WorkspaceRevealTrace? = nil) async {
         guard
             let manager = workspaceManager,
             let workspace = manager.activeWorkspace,
@@ -619,7 +619,7 @@ extension PromptViewModel {
         setCurrentStashedTabs(manager.workspaces[index].stashedTabs)
 
         // Switch to the restored tab
-        await switchComposeTab(restoredTab.id)
+        await switchComposeTab(restoredTab.id, trace: trace)
 
         manager.markWorkspaceDirty()
         manager.pollAndSaveState()

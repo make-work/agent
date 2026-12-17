@@ -306,6 +306,7 @@ private struct BulkActionChip: View {
 }
 
 struct AgentModeSessionsListView: View, Equatable {
+    @Environment(\.windowIsPresentationVisible) private var windowIsPresentationVisible
     @Environment(\.agentModePerfRecorder) private var perfRecorder
     let agentModeVM: AgentModeViewModel
     @ObservedObject var sidebarUI: AgentSessionSidebarUIStore
@@ -380,9 +381,9 @@ struct AgentModeSessionsListView: View, Equatable {
     /// Session-link notifications are global; re-render only when a rendered row's facts changed.
     /// Expanded archived rows derive creator labels from the same projections and are not tracked
     /// as facts, so they keep the previous unconditional invalidation.
-    private func reconcileSessionLinkProjection() {
+    private func reconcileSessionLinkProjection(isWindowVisible: Bool) {
         guard archivedSessionsExpanded || sidebarUI.snapshot.sidebarTab == .overseers
-            || rowActions.renderedOversightFactsChanged()
+            || rowActions.renderedOversightFactsChanged(isWindowVisible: isWindowVisible)
         else { return }
         sessionLinkProjectionRevision &+= 1
     }
@@ -482,6 +483,8 @@ struct AgentModeSessionsListView: View, Equatable {
         // bumped only when a session-link notification changed a rendered row's facts; equatable rows
         // then re-render just those rows without rebuilding row identity or row-local state.
         let _ = sessionLinkProjectionRevision
+        // Read in body so reveal recomputes all facts deferred by hidden notification filtering.
+        let isWindowVisible = windowIsPresentationVisible
         let sidebarSnapshot = sidebarUI.snapshot
         let activeWorkspaceSnapshot = workspaceSnapshot.flatMap { snapshot in
             activeWorkspaceID == snapshot.workspaceID ? snapshot : nil
@@ -773,10 +776,10 @@ struct AgentModeSessionsListView: View, Equatable {
             )
             .receive(on: DispatchQueue.main)
         ) { _ in
-            reconcileSessionLinkProjection()
+            reconcileSessionLinkProjection(isWindowVisible: isWindowVisible)
         }
         .onReceive(NotificationCenter.default.publisher(for: .agentSessionLinkCandidatesDidChange).receive(on: DispatchQueue.main)) { _ in
-            reconcileSessionLinkProjection()
+            reconcileSessionLinkProjection(isWindowVisible: isWindowVisible)
         }
         .onReceive(NotificationCenter.default.publisher(for: .NSCalendarDayChanged).receive(on: DispatchQueue.main)) { _ in
             dateSectionNow = AgentSidebarDayClock.now()

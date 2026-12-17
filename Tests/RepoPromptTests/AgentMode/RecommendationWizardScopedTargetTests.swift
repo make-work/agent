@@ -1,4 +1,5 @@
 import Combine
+import os
 import RepoPromptAIContracts
 @testable import RepoPromptApp
 import RepoPromptSecureStorage
@@ -32,6 +33,187 @@ final class RecommendationWizardScopedTargetTests: XCTestCase {
             .workspace(workspaceID)
         )
     }
+
+    func testPassiveBurstDefersUntilRevealAndPreservesStep() throws {
+        let fixture = try makeFixture()
+        let workspace = WorkspaceModel(name: "Project", repoPaths: [])
+        let manager = makeWorkspaceManager(workspaces: [workspace], store: fixture.store)
+        let visible = CurrentValueSubject<Bool, Never>(false)
+        let wizard = RecommendationWizardViewModel(
+            engine: fixture.engine, settingsStore: fixture.store, workspaceManager: manager,
+            presentationVisibility: visible.eraseToAnyPublisher()
+        )
+        defer { withExtendedLifetime(manager) {} }
+        wizard.goToStep(.summary)
+        var results = 0
+        let observation = wizard.$recommendations.dropFirst().sink { _ in results += 1 }
+        defer { observation.cancel() }
+        let recommended = try recommendedOpenAIModelRaw(from: fixture.engine)
+        for raw in [AIModel.claude4Sonnet.rawValue, recommended] {
+            fixture.store.setGlobalAgentModelsProfile(
+                AgentModelsSettingsProfile(planningModelRaw: raw, preferredComposeModelRaw: raw),
+                contextBuilderWriteIntent: .preserveExistingOwnership
+            )
+            NotificationCenter.default.post(name: .recommendationsShouldRefresh, object: nil)
+            wizard.flushPassiveRefresh()
+        }
+        XCTAssertEqual(results, 0)
+        visible.send(true)
+        XCTAssertEqual(results, 1)
+        XCTAssertEqual(wizard.currentStep, .summary)
+        XCTAssertEqual(wizard.recommendations.chatModel?.alreadySatisfied, true)
+        visible.send(false)
+        visible.send(true)
+        wizard.flushPassiveRefresh()
+        XCTAssertEqual(results, 1)
+    }
+
+    func testHiddenWizardHonorsPopoverExplicitRefreshAndTargetReplacement() throws {
+        let fixture = try makeFixture()
+        let workspace = WorkspaceModel(name: "Project", repoPaths: [])
+        let manager = makeWorkspaceManager(workspaces: [workspace], store: fixture.store)
+        let visible = CurrentValueSubject<Bool, Never>(false)
+        var open = true
+        let wizard = RecommendationWizardViewModel(
+            engine: fixture.engine, settingsStore: fixture.store, workspaceManager: manager,
+            presentationVisibility: visible.eraseToAnyPublisher(), isPopoverPresented: { open }
+        )
+        defer { withExtendedLifetime(manager) {} }
+        var results = 0
+        let observation = wizard.$recommendations.dropFirst().sink { _ in results += 1 }
+        defer { observation.cancel() }
+        NotificationCenter.default.post(name: .recommendationsShouldRefresh, object: nil)
+        wizard.flushPassiveRefresh()
+        XCTAssertEqual(results, 1)
+        open = false
+        NotificationCenter.default.post(name: .recommendationsShouldRefresh, object: nil)
+        wizard.flushPassiveRefresh()
+        wizard.refresh()
+        visible.send(true)
+        XCTAssertEqual(results, 2)
+        visible.send(false)
+        NotificationCenter.default.post(name: .recommendationsShouldRefresh, object: nil)
+        wizard.flushPassiveRefresh()
+        wizard.markCompleted()
+        XCTAssertFalse(fixture.engine.hasCompletedRecently(workspaceID: workspace.id))
+        XCTAssertEqual(results, 3)
+        NotificationCenter.default.post(name: .recommendationsShouldRefresh, object: nil)
+        fixture.store.setWorkspaceAgentModelsInheritanceMode(workspaceID: workspace.id, mode: .useWorkspaceOverrides)
+        XCTAssertEqual(wizard.target?.scope, .workspace(workspace.id))
+        let afterSwitch = results
+        visible.send(true)
+        wizard.flushPassiveRefresh()
+        XCTAssertEqual(results, afterSwitch)
+    }
+
+    func testHiddenOverrideKeepsActionsForUnrelatedGlobalEditAndRunsWorkspaceCreationRefresh() throws {
+        let fixture = try makeFixture()
+        let workspace = WorkspaceModel(name: "Project", repoPaths: [])
+        fixture.store.setWorkspaceAgentModelsInheritanceMode(workspaceID: workspace.id, mode: .useWorkspaceOverrides)
+        let manager = makeWorkspaceManager(workspaces: [workspace], store: fixture.store)
+        let wizard = RecommendationWizardViewModel(
+            engine: fixture.engine, settingsStore: fixture.store, workspaceManager: manager,
+            presentationVisibility: Just(false).eraseToAnyPublisher()
+        )
+        defer { withExtendedLifetime(manager) {} }
+        let profile = AgentModelsSettingsProfile(planningModelRaw: AIModel.gpt4o.rawValue)
+        fixture.store.setGlobalAgentModelsProfile(profile, contextBuilderWriteIntent: .userInitiated)
+        NotificationCenter.default.post(
+            name: .recommendationsShouldRefresh, object: nil,
+            userInfo: AgentModelsSettingsNotification.userInfo(scope: .global)
+        )
+        wizard.flushPassiveRefresh()
+        wizard.markCompleted()
+        XCTAssertTrue(fixture.engine.hasCompletedRecently(workspaceID: workspace.id))
+        let saved = fixture.store.globalAgentModelsProfile()
+        XCTAssertTrue(fixture.store.hasUserSetGlobalContextBuilderAgentDefaults)
+        wizard.goToStep(.summary)
+        wizard.autoApplyForNewWorkspace(workspaceID: workspace.id)
+        XCTAssertEqual(wizard.currentStep, .intro)
+        XCTAssertEqual(fixture.store.globalAgentModelsProfile(), saved)
+    }
+
+    #if DEBUG
+        func testTwoProfileEditsShareWizardResultButEmitSeparateAggregates() async throws {
+            let (store, engine) = try autoreleasepool {
+                let fixture = try makeFixture()
+                return (fixture.store, fixture.engine)
+            }
+            XCTAssertNil(engine.apiSettingsViewModel)
+            let workspace = WorkspaceModel(name: "Project", repoPaths: [])
+            let api = makeOfflineAPISettings()
+            let manager = makeWorkspaceManager(workspaces: [workspace], store: store, api: api)
+            let editor = AgentModelsSettingsViewModel(apiSettingsVM: api, workspaceID: workspace.id, settingsStore: store)
+            await withCheckedContinuation { continuation in DispatchQueue.main.async { continuation.resume() } }
+            let wizard = RecommendationWizardViewModel(engine: engine, settingsStore: store, workspaceManager: manager, windowID: 7)
+            var results = 0
+            let observation = wizard.$recommendations.dropFirst().sink { _ in results += 1 }
+            let lines = OSAllocatedUnfairLock(initialState: [String]())
+            let delivered = expectation(description: "One aggregate for each edit after shared delivery")
+            delivered.expectedFulfillmentCount = 2
+            StartupPhaseLog.installForTesting(.init(
+                uptime: { 1 }, processStartUptime: 0,
+                emit: { line in
+                    guard line.hasPrefix("phase=recommendationEdit ") else { return }
+                    lines.withLock { $0.append(line) }
+                    delivered.fulfill()
+                }
+            ))
+            defer {
+                StartupPhaseLog.resetForTesting()
+                observation.cancel()
+                api.prepareForWindowClose()
+                withExtendedLifetime((manager, wizard, editor)) {}
+            }
+            editor.setOracleModel(raw: AIModel.gpt4o.rawValue)
+            editor.addOracle()
+            await fulfillment(of: [delivered], timeout: 10)
+            XCTAssertEqual(results, 1)
+            let records = lines.withLock { $0 }
+            XCTAssertEqual(records.count, 2)
+            for record in records {
+                XCTAssertNotNil(record.wholeMatch(of: #/^phase=recommendationEdit boundary=event( [a-z_]+=\d+)+$/#))
+                let fields = Dictionary(uniqueKeysWithValues: record.split(separator: " ").compactMap { item -> (String, Int)? in
+                    let pair = item.split(separator: "=")
+                    guard pair.count == 2, let value = Int(pair[1]) else { return nil }
+                    return (String(pair[0]), value)
+                })
+                XCTAssertEqual(fields["published"], 4)
+                XCTAssertEqual(fields["accepted"], 2)
+                XCTAssertEqual(fields["deferred"], 0)
+                XCTAssertEqual(fields["window"], 7)
+                XCTAssertEqual(try XCTUnwrap(fields["work_max_ms"]), try XCTUnwrap(fields["work_ms"]))
+                XCTAssertNotNil(fields["queue_max_ms"])
+                XCTAssertGreaterThanOrEqual(try XCTUnwrap(fields["last_result_ms"]), try XCTUnwrap(fields["setter_ms"]))
+            }
+            await store.settleDeferredProfileSavesForTermination()
+        }
+
+        func testEditTraceKeepsSlowestWindowBeforeRoundingAndOmitsUnknownOrdinal() {
+            let lines = OSAllocatedUnfairLock(initialState: [String]())
+            StartupPhaseLog.installForTesting(.init(
+                uptime: { 1 }, processStartUptime: 0,
+                emit: { line in
+                    guard line.hasPrefix("phase=recommendationEdit ") else { return }
+                    lines.withLock { $0.append(line) }
+                }
+            ))
+            defer { StartupPhaseLog.resetForTesting() }
+            for ordinal in [9, 0] {
+                let trace = RecommendationEditTrace()
+                trace.recordWork(since: 1, until: 1.0041, windowID: 2)
+                trace.recordWork(since: 2, until: 2.0044, windowID: ordinal)
+                trace.recordWork(since: 3, until: 3.001, windowID: 3)
+            }
+            let records = lines.withLock { $0 }
+            XCTAssertEqual(records.count, 2)
+            XCTAssertTrue(records.first?.contains(" window=9 ") == true)
+            XCTAssertFalse(records.last?.contains(" window=") == true)
+            for record in records {
+                XCTAssertTrue(record.split(separator: " ").contains("work_max_ms=4"))
+            }
+        }
+    #endif
 
     func testWorkspaceFallbackRefreshesOnlyMatchingWizardAmong51() async throws {
         // Release the engine's weakly held API before subscribing to isolate the settings debounce.

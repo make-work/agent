@@ -457,7 +457,10 @@ package final class AgentSessionRuntimeStore {
         #if DEBUG
             test_onWriterResolution?()
         #endif
-        return resolveWriter(sessionID: sessionID, expectedWorkspaceID: expectedWorkspaceID, candidates: scopes.values)
+        // updateLiveSessionBindingIndex pairs every tab claim with scope membership on MainActor.
+        // Include all claimants across workspaces. Weak entries may outlive their scope.
+        guard let ids = scopeIDsBySessionID[sessionID] else { return .unavailable(.absent) }
+        return resolveWriter(sessionID: sessionID, expectedWorkspaceID: expectedWorkspaceID, candidates: ids.compactMap { scopes[$0] })
     }
 
     private func resolveWriter(

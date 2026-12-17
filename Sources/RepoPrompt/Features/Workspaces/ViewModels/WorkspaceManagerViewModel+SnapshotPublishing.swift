@@ -132,7 +132,7 @@ extension WorkspaceManagerViewModel {
     }
 
     @MainActor
-    func applyComposeTabStateAsync(tab: ComposeTabState, windowID: Int? = nil) async {
+    func applyComposeTabStateAsync(tab: ComposeTabState, windowID: Int? = nil, trace: WorkspaceRevealTrace? = nil) async {
         _ = windowID
         composeTabApplyTask?.cancel()
         composeTabApplyTaskID = UUID()
@@ -147,7 +147,7 @@ extension WorkspaceManagerViewModel {
                     self.composeTabApplyTaskTabID = nil
                 }
             }
-            await applyComposeTabStateInternal(tabID: tabID, markWorkspaceDirtyAfterApply: true)
+            await applyComposeTabStateInternal(tabID: tabID, markWorkspaceDirtyAfterApply: true, trace: trace)
         }
 
         composeTabApplyTask = applyTask
@@ -170,8 +170,10 @@ extension WorkspaceManagerViewModel {
     func applyComposeTabStateInternal(
         tabID: UUID,
         markWorkspaceDirtyAfterApply: Bool,
-        performFinalRecount: Bool = true
+        performFinalRecount: Bool = true,
+        trace: WorkspaceRevealTrace? = nil
     ) async {
+        trace?.mark(.tabApply)
         guard let workspaceID = activeWorkspaceID,
               canPresentComposeTab(workspaceID: workspaceID, tabID: tabID)
         else { return }
@@ -188,6 +190,7 @@ extension WorkspaceManagerViewModel {
         }
 
         await applyComposeTabFastUIState(initialTab)
+        trace?.mark(.fastState)
         #if DEBUG
             await composeTabFastStateDidApplyHandlerForTesting?(tabID)
         #endif
@@ -195,10 +198,13 @@ extension WorkspaceManagerViewModel {
         guard !Task.isCancelled, activeWorkspaceID == workspaceID,
               let refreshedTab = composeTab(for: identity)
         else { return }
+        trace?.mark(.selectionStart, fields: ["stored_paths": refreshedTab.selection.selectedPaths.count])
         await applyComposeTabHeavyFileState(refreshedTab)
+        trace?.mark(.fileState)
         guard !Task.isCancelled else { return }
         if performFinalRecount {
             await promptViewModel.tokenCountingViewModel.forceImmediateRecount(windowOrdinal: promptViewModel.windowID)
+            trace?.mark(.recount)
         }
         guard markWorkspaceDirtyAfterApply else { return }
         if markWorkspaceDirtyIfTabStillActive(tabID: tabID) {
