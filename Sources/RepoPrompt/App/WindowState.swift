@@ -134,6 +134,7 @@ class WindowState: ObservableObject {
     #endif
     let contextBuilderAgentViewModel: ContextBuilderAgentViewModel
     let agentModeViewModel: AgentModeViewModel
+    let operatorPresence: WindowOperatorPresence
     #if DEBUG
         let agentChatStressHarness: AgentChatStressHarness?
     #endif
@@ -423,6 +424,7 @@ class WindowState: ObservableObject {
             AgentSessionLinkRuntimeBridge.shared.noteOversightWindowClosing(windowID: windowID)
         }
         isClosing = true
+        operatorPresence.clear()
         windowStatesManager?.scheduleMCPApprovalHostUpdate()
         if !manager.isTerminating, preservingOversightIntent, !isRequestingWorkspaceDeletionClose,
            let host = agentModeViewModel.detachExecutionForWindowClose()
@@ -709,6 +711,7 @@ class WindowState: ObservableObject {
         makeRouterSettingsViewModel = composition.makeRouterSettingsViewModel
         contextBuilderAgentViewModel = composition.contextBuilderAgentViewModel
         agentModeViewModel = composition.agentModeViewModel
+        operatorPresence = WindowOperatorPresence(index: manager.operatorPresenceIndex, viewModel: composition.agentModeViewModel)
         #if DEBUG
             agentChatStressHarness = composition.agentChatStressHarness
         #endif
@@ -861,12 +864,27 @@ class WindowState: ObservableObject {
             self?.requestWindowTitleUpdate(reason: .activeWorkspaceModelChanged)
         }
         .store(in: &cancellables)
+        Publishers.Merge(
+            promptManager.$activeComposeTabID.removeDuplicates().dropFirst(),
+            workspaceManager.$activeWorkspaceID.removeDuplicates().dropFirst()
+        )
+        .sink { [weak self] _ in self?.operatorPresence.clear() }
+        .store(in: &cancellables)
+
+        let shared = agentModeViewModel.ui.sharedSession
+        shared.$readOnly.combineLatest(shared.$current).dropFirst()
+            .sink { [weak self] readOnly, current in
+                self?.refreshOperatorPresence(readOnly: readOnly, current: current)
+            }
+            .store(in: &cancellables)
+
         // A queued owner adoption ends when the pane publishes its installed target (awaiting owner →
         // owner); reevaluate a title retained for it. Stable targets do not retrigger on content.
         agentModeViewModel.ui.transcript.$snapshot
             .map(\.paneTarget)
             .removeDuplicates()
-            .sink { [weak self] _ in
+            .sink { [weak self] pane in
+                self?.refreshOperatorPresence(pane)
                 self?.requestWindowTitleUpdate(reason: .workspaceChanged)
             }
             .store(in: &cancellables)

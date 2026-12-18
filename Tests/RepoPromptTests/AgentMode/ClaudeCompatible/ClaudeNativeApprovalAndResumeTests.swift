@@ -844,6 +844,45 @@ final class ClaudeNativeApprovalAndResumeTests: XCTestCase {
     }
 
     @MainActor
+    func testAnnouncementWritesOnlyPresenceAndLeavesParkedNoteUnattempted() async throws {
+        let controller = applicationController()
+        let writes = WrittenLines()
+        await controller.test_installConfigurationTransport(initialized: true, write: { writes.append($0) })
+        let (coordinator, session, intent) = try ordinaryTurnFixture(controller: controller)
+        let sessionID = try XCTUnwrap(session.activeAgentSessionID)
+        guard case let .unique(writer) = AgentSessionRuntimeStore.shared.resolveWriter(sessionID: sessionID)
+        else { return XCTFail("Missing original restored writer") }
+        let observation = AgentRunDispatchObservation()
+        let launch = try AgentProviderLaunchInput(
+            origin: writer.scope.admit(session: session), workspace: .init(fallbackWorkspacePath: nil),
+            bindings: [], resourcesAreCurrent: { true }
+        ).retainingDispatchAuthority(AgentDispatchFence(isOperatorAnnouncement: true) { true }, observation: observation)
+        var state = session.selfCompactState
+        guard case let .scheduled(note) = state.reserve(
+            note: "keep this note", idempotencyKey: "announcement", maximumNoteUTF8Bytes: AgentSessionSelfCompactNotePolicy.fallbackMaximumUTF8Bytes
+        ) else { return XCTFail("Expected note reservation") }
+        state.active?.phase = .parked
+        state.active?.compactTurnSucceeded = true
+        session.selfCompactState = state
+
+        let outcome = await coordinator.test_sendClaudeNativeMessage(
+            session: session, text: "", attachments: [], intent: intent,
+            allowsCatalogRouteControllerRecovery: false, providerLaunchInput: launch
+        )
+        observation.finish()
+        let dispatch = await observation.outcome()
+        XCTAssertEqual(outcome, .sent)
+        XCTAssertEqual(dispatch, .dispatched)
+        XCTAssertEqual(writes.count, 1)
+        let frame = try XCTUnwrap(JSONSerialization.jsonObject(with: XCTUnwrap(writes.line(at: 0))) as? [String: Any])
+        let message = try XCTUnwrap(frame["message"] as? [String: Any])
+        let content = try XCTUnwrap(message["content"] as? [[String: Any]])
+        XCTAssertEqual(content.compactMap { $0["text"] as? String }, [#"<operator_presence state="here" announced="true" />"#])
+        XCTAssertEqual(session.selfCompactState.parkedNote?.dispatchID.requestID, note.id)
+        XCTAssertEqual(session.selfCompactState.active?.noteDispatchStarted, false)
+    }
+
+    @MainActor
     func testParkedNoteProofRefusalIsUnattemptedAndRetryableButWriteFailureIsUnknown() async throws {
         // Only the typed entry refusal is definitely unsent; a writer's CancellationError is not.
         for (invalidateProof, cancelBeforeWrite, writerThrowsCancellation) in [

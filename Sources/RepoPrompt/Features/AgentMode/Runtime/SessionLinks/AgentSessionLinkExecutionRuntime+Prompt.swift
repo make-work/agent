@@ -1248,11 +1248,11 @@ extension AgentSessionLinkExecutionRuntime {
                 )
                 // Periodic acceptance never emits the lane-update provenance marker.
                 session.quietLedger.retireUnmaterializedWake(attempt.wakeID)
-                return decorated
+                return operatorIsHere(for: session, dispatchID: dispatchID) ? decorated.withOperatorHere() : decorated
             }
             session.noteAcceptedTaskInput()
         }
-        return released
+        return !released.mustAbortDispatch && operatorIsHere(for: session, dispatchID: dispatchID) ? released.withOperatorHere() : released
     }
 
     /// Shared physical boundary used by native Codex (including fallback/auth replay), Claude,

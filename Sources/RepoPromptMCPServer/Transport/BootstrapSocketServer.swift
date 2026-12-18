@@ -920,7 +920,10 @@ package actor BootstrapSocketServer {
             let agentsMapVersion = request.clientName == AgentsMapDirectSend.clientName ? 1 : nil
             let externalVersion = request.clientName == ExternalClientSend.clientName ? 1 : nil
             let writeOk = await sendResponseAsync(
-                .accepted(agentsMapDirectSendVersion: agentsMapVersion, externalClientSendVersion: externalVersion),
+                .accepted(
+                    agentsMapDirectSendVersion: agentsMapVersion, externalClientSendVersion: externalVersion,
+                    operatorPresenceVersion: request.clientName == OperatorPresence.clientName ? 1 : nil
+                ),
                 to: handshakeSocket
             )
             guard writeOk, isActiveHandshake(handshakeSocket, generation: generation) else {

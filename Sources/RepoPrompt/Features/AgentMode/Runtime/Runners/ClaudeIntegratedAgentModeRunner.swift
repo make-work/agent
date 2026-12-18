@@ -293,9 +293,10 @@ final class ClaudeIntegratedAgentModeRunner {
 
         let isPeriodic = session.oversight.pendingAutoWake?.isPeriodic == true
         let recordsHandoff = !isPeriodic && providerControlCommand == nil && selfCompactDispatchID == nil
+            && providerLaunchInput?.dispatchFence?.isOperatorAnnouncement != true
         // Only the producer can identify its newly appended row. An Auto-wake can follow an
         // unanswered historical user row, so even a trailing-row check cannot establish ownership.
-        let rollbackUserItemID = providerControlCommand == nil && selfCompactDispatchID == nil && !isPeriodic
+        let rollbackUserItemID = recordsHandoff
             ? initialUserItemID
             : nil
         let queuedDelivery = startOutcome?.installQueuedClaudeDelivery()
@@ -450,7 +451,7 @@ final class ClaudeIntegratedAgentModeRunner {
                     switch sendOutcome {
                     case .sent:
                         didSendToProvider = true
-                        if !isPeriodic, providerControlCommand == nil, selfCompactDispatchID == nil { self.hooks.providerInput.recordPendingHandoffSendOutcome(session, true) }
+                        if recordsHandoff { self.hooks.providerInput.recordPendingHandoffSendOutcome(session, true) }
                     case let .failed(message):
                         nativeFailureMetadata = (errorText: nil, shouldShutdownSession: false)
                         if ClaudeCoordinatorPolicy.isRouteVerificationFailure(message) {
@@ -510,7 +511,7 @@ final class ClaudeIntegratedAgentModeRunner {
                         runID: runID,
                         for: session
                     ) {
-                        if !isPeriodic, providerControlCommand == nil, selfCompactDispatchID == nil { self.hooks.providerInput.recordPendingHandoffSendOutcome(session, false) }
+                        if recordsHandoff { self.hooks.providerInput.recordPendingHandoffSendOutcome(session, false) }
                         let revision = await self.finalize(
                             session: session,
                             runID: runID,
@@ -533,7 +534,7 @@ final class ClaudeIntegratedAgentModeRunner {
                     case .failed: .failed
                     }
                     if !didSendToProvider {
-                        if !isPeriodic, providerControlCommand == nil, selfCompactDispatchID == nil { self.hooks.providerInput.recordPendingHandoffSendOutcome(session, false) }
+                        if recordsHandoff { self.hooks.providerInput.recordPendingHandoffSendOutcome(session, false) }
                     }
                     let revision = await self.finalize(
                         session: session,

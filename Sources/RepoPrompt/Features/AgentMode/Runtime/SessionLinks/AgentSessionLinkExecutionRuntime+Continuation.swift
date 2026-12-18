@@ -160,8 +160,10 @@ extension AgentSessionLinkExecutionRuntime {
               let wait = session.instructionWait else { return false }
         defer { withExtendedLifetime(owner) {} }
         session.noteAcceptedTaskInput() // User and lane-update continuations reuse, never reset, the attempt.
-        let released = inputProof.flatMap { proof in
-            claim.map { agentSessionLinkHandoffProviderInput(for: session, dispatchID: $0.dispatchID, claim: $0, proof: proof) }
+        let released = inputProof.map { proof in
+            agentSessionLinkHandoffProviderInput(
+                for: session, dispatchID: claim?.dispatchID ?? .waitingContinuation(waitID: waitID), claim: claim, proof: proof
+            )
         }
         guard released?.mustAbortDispatch != true else { return false }
         let providerText = released.flatMap { release in undecoratedProviderText.map(release.text) } ?? providerText

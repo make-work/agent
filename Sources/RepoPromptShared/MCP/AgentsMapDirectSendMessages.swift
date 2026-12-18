@@ -1,5 +1,9 @@
 import Foundation
 
+package enum DirectSocketClient {
+    package static let names: Set<String> = [AgentsMapDirectSend.clientName, ExternalClientSend.clientName, OperatorPresence.clientName]
+}
+
 public enum AgentsMapDirectSend {
     public static let method = "repoprompt/agents-map/direct-send"
     public static let clientName = "RepoPrompt Agents Map CLI"
@@ -286,7 +290,7 @@ private struct AgentsMapWireKey: CodingKey {
     }
 }
 
-private extension Decoder {
+extension Decoder {
     func strictContainer<Key: CodingKey & CaseIterable>(_: Key.Type) throws -> KeyedDecodingContainer<Key> {
         let raw = try container(keyedBy: AgentsMapWireKey.self)
         let allowed = Set(Key.allCases.map(\.stringValue))

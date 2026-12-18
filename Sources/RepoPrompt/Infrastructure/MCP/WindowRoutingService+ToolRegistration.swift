@@ -356,7 +356,12 @@ extension WindowRoutingService {
                 isCurrentWindow: currentWindowID == window.windowID,
                 workspace: workspace.map { MCPBindContextWorkspaceSummary(id: $0.id, name: Self.bindContextWorkspaceDisplayName($0) ?? $0.name) },
                 activeContextID: activeContextID,
-                tabs: tabSummaries
+                tabs: tabSummaries,
+                operatorPresence: WindowOperatorPresence.lookup(windowID: window.windowID).flatMap { presence in
+                    guard let target = presence.target, target.workspaceID == workspaceID, target.tabID == activeContextID,
+                          WindowOperatorPresence.lookup(sessionID: target.sessionID) === presence else { return nil }
+                    return ["state": presence.state]
+                }
             )
         }
         return live + dormant.compactMap { host in

@@ -943,8 +943,11 @@ extension AgentComposerView {
             return
         }
 
+        let generation = manual ? displayedPresence(for: submitTarget.tabID)?.generation : nil
         switch actions.send(attempt, trimmed) {
         case let .accepted(submission):
+            // The claim exists now; its main-actor executor hasn't run yet. Admission can still fail.
+            if let generation { pendingSubmissionStore.pendingSubmissions[attempt.id]?.manualPresenceGeneration = generation }
             // The editor only observes this submission after handing off its input.
             setLocalInputText("", isExternalUpdate: true)
             resetTextFieldTrigger.toggle()

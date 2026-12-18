@@ -67,7 +67,9 @@ extension ACPIntegratedAgentModeRunner {
         {
             return .cancelled
         }
-        let agentMessage = carry.exactNote
+        let announcing = providerLaunchInput?.dispatchFence?.isOperatorAnnouncement == true
+        guard !announcing || carry.dispatchID == nil else { return .cancelled }
+        let agentMessage = carry.exactNote || announcing
             ? AgentMessage(systemPrompt: "", userMessage: carry.text, resumeSessionID: session.providerSessionID)
             : hooks.providerInput.buildHeadlessAgentMessage(
                 session,
@@ -75,7 +77,7 @@ extension ACPIntegratedAgentModeRunner {
                 runID,
                 attachments
             )
-        if !carry.exactNote {
+        if !carry.exactNote, !announcing {
             hooks.providerInput.recordPendingHandoffSendOutcome(session, true)
         }
         // A queued turn still owes the editor its files until the pipe receipt settles.
@@ -106,7 +108,9 @@ extension ACPIntegratedAgentModeRunner {
         // The exact framed note is the whole provider input and must not be decorated.
         if !carry.exactNote {
             validateQuietProvider()
-            let decorated = hooks.providerInput.decoratedAgentMessage(
+            let decorated = announcing ? AgentModeRunService.AgentSessionLinkDecoratedAgentMessage(
+                quietMarkerProducerLifetime: nil, dispatchContext: nil, message: agentMessage, claim: nil, mustAbortDispatch: false
+            ) : hooks.providerInput.decoratedAgentMessage(
                 agentMessage,
                 session: session,
                 dispatchID: oversightDispatch
@@ -185,7 +189,10 @@ extension ACPIntegratedAgentModeRunner {
             session.quietLedger.noteTokenProviderInputHandoff(owner: owner)
         }
         log("controller.prompt begin", runID: runID)
-        let released = inputProof.map { hooks.providerInput.handoffAgentSessionLinkProviderInput(session, oversightDispatch, monitoring?.claim, $0) }
+        let released = inputProof.map {
+            announcing ? AgentSessionLinkProviderInputRelease.ReleasedDispatchContext.operatorAnnouncement
+                : hooks.providerInput.handoffAgentSessionLinkProviderInput(session, oversightDispatch, monitoring?.claim, $0)
+        }
         guard released?.mustAbortDispatch != true else {
             recordUnwrittenPrompt(session: session, carry: carry, oversightDispatch: oversightDispatch)
             return .cancelled
@@ -199,7 +206,7 @@ extension ACPIntegratedAgentModeRunner {
         let carriesSwitchHandover = session.pendingHandoff.providerSwitchDelivery == .sending
             && session.pendingHandoff.isStagedForSend
         do {
-            let oracle = carry.exactNote ? nil : session.oracleBackgroundAwareness.reserve(session: session, providerID: ObjectIdentifier(controller))
+            let oracle = carry.exactNote || announcing ? nil : session.oracleBackgroundAwareness.reserve(session: session, providerID: ObjectIdentifier(controller))
             defer { session.oracleBackgroundAwareness.release(oracle) }
             let outbound = released?.message(agentMessage) ?? agentMessage
             let maximumTextBytes = runRequest.agentKind == .antigravity
@@ -210,7 +217,7 @@ extension ACPIntegratedAgentModeRunner {
             let activeLedger = session.acpSteeringAttemptLedger?.ownership.attemptID == runAttemptID
                 ? session.acpSteeringAttemptLedger : nil
             activeLedger?.markConsumerReady()
-            let isRowlessSystemOrWakeTurn = dedicatedNoteID != nil
+            let isRowlessSystemOrWakeTurn = dedicatedNoteID != nil || announcing
                 || session.oversight.pendingAutoWakeOwnsTransportBoundary
             let trimmedInitialUserMessage = initialUserMessage.trimmingCharacters(in: .whitespacesAndNewlines)
             let initialProvenance: [AgentACPSteeringAttemptLedger.ReplayableUserIntent] = if !isRowlessSystemOrWakeTurn {

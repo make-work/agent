@@ -74,6 +74,7 @@ struct AgentComposerPendingSubmission: Equatable, Identifiable {
     let text: String
     let repromptDraft: AgentRepromptUIStore.SubmittedDraft
     let originalDraft: String?
+    var manualPresenceGeneration: UInt64?
     var isChoosingWorkflow = false
 }
 

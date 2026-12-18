@@ -123,6 +123,7 @@ extension CodexAgentModeCoordinator {
         guard effectiveStopFence.permitsStart(of: session) else { return .cancelled }
         logCodex("[AgentModeVM] sendCodexNativeMessage called for tab \(session.tabID)")
         let isSelfNote = selfCompactDispatchID?.stage == .note
+        let announcing = providerLaunchInput?.dispatchFence?.isOperatorAnnouncement == true
         let computerUseActivationID = session.pendingCodexComputerUseActivation?.id
         if computerUseActivationID != nil || session.codexControllerFeatureState?.computerUseEnabled == true {
             guard !isSelfNote else {
@@ -153,9 +154,12 @@ extension CodexAgentModeCoordinator {
             else { return nil }
             return parked
         }
-        let auditTurnID = fallbackContext?.optimisticUserItemID
-            ?? session.pendingTurnRuntimeAnchors.first?.userItemID
+        let auditTurnID = announcing ? nil : (
+            fallbackContext?.optimisticUserItemID
+                ?? session.pendingTurnRuntimeAnchors.first?.userItemID
+        )
         let wasRunAlreadyActive = session.runState.isActive
+        if announcing, wasRunAlreadyActive { return .cancelled }
         var attemptedPhysicalSend = false {
             didSet {
                 inputAttemptChanged?(attemptedPhysicalSend)
@@ -288,7 +292,7 @@ extension CodexAgentModeCoordinator {
             serviceTier: initialSelection.serviceTier
         )
         let priorAuthRetryTurn = session.codexPendingAuthRetryTurn
-        if !isSelfNote { session.codexPendingAuthRetryTurn = .init(
+        if !isSelfNote, !announcing { session.codexPendingAuthRetryTurn = .init(
             text: text,
             attachments: attachments,
             model: selection.model,
@@ -302,7 +306,7 @@ extension CodexAgentModeCoordinator {
             autoEffortApplied: initialSelection.isAuto,
             externalInputFence: fallbackContext?.externalInputFence ?? providerLaunchInput?.dispatchFence
         ) }
-        let submissionID = isSelfNote ? nil : session.codexPendingAuthRetryTurn?.submissionID
+        let submissionID = isSelfNote || announcing ? nil : session.codexPendingAuthRetryTurn?.submissionID
         func ownsAuthRetryTurn() -> Bool {
             submissionID != nil && session.codexPendingAuthRetryTurn?.submissionID == submissionID
         }
@@ -321,7 +325,7 @@ extension CodexAgentModeCoordinator {
         await ensureCodexNativeSession(
             session: session,
             policyAlreadyInstalled: policyAlreadyInstalled,
-            allowMissingRolloutFallback: !isSelfNote,
+            allowMissingRolloutFallback: !isSelfNote && !announcing,
             deferReconnectForCurrentActiveTurn: wasRunAlreadyActive,
             skipResumeWhenNoPriorCodexHistory: !isSelfNote && !wasRunAlreadyActive && !hadResumeEligibleCodexHistoryBeforeSend,
             providerLaunchInput: providerLaunchInput,
@@ -455,6 +459,9 @@ extension CodexAgentModeCoordinator {
             else {
                 return .preDispatchRejected(message: "Codex could not start the continuation note on its original thread.")
             }
+        }
+        if announcing {
+            guard case .start = dispatchPlan else { return .cancelled }
         }
         if case let .fallback(decision) = dispatchPlan {
             // Native preparation above can suspend. Queue only for the originally admitted writer.
@@ -663,6 +670,7 @@ extension CodexAgentModeCoordinator {
             }
 
             routeReadiness = finalReadiness
+            if announcing { return nil }
             let candidate = self.linkExecutionRuntime?.agentSessionLinkDecoratedProviderText(
                 text,
                 session: session,
@@ -773,7 +781,7 @@ extension CodexAgentModeCoordinator {
                     guard await computerUsePhysicalDispatchIsCurrent() else {
                         return .preDispatchRejected(message: CodexComputerUseWorkflow.ineligibleMessage)
                     }
-                    let parkedNote = isSelfNote ? nil : parkedNoteForCurrentBinding()
+                    let parkedNote = isSelfNote || announcing ? nil : parkedNoteForCurrentBinding()
                     let noteDispatchID = selfCompactDispatchID ?? parkedNote?.dispatchID
                     beginTrackedCodexUserTurn(session)
                     updateCodexStallWatchdogState(for: session)
@@ -837,7 +845,13 @@ extension CodexAgentModeCoordinator {
                         }
                         let receipt: CodexTurnStartReceipt
                         do {
-                            let released = proof.flatMap { linkExecutionRuntime?.agentSessionLinkHandoffProviderInput(for: session, dispatchID: promptDispatchID, claim: monitoring?.claim, proof: $0) }
+                            let released: AgentSessionLinkProviderInputRelease.ReleasedDispatchContext? = if announcing {
+                                .operatorAnnouncement
+                            } else if isSelfNote {
+                                nil
+                            } else {
+                                proof.flatMap { linkExecutionRuntime?.agentSessionLinkHandoffProviderInput(for: session, dispatchID: promptDispatchID, claim: monitoring?.claim, proof: $0) }
+                            }
                             guard released?.mustAbortDispatch != true else {
                                 if let noteDispatchID {
                                     releaseParkedNoteBeforeDispatch(noteDispatchID)
@@ -847,7 +861,7 @@ extension CodexAgentModeCoordinator {
                             releasedMonitoringClaim = released?.claim
                             let baseText = released?.text(text) ?? monitoring?.text ?? text
                             let dispatchText = parkedNote.map { $0.frame + "\n\n" + baseText } ?? baseText
-                            oracleAwareness = isSelfNote ? nil : session.oracleBackgroundAwareness.reserve(session: session, providerID: ObjectIdentifier(controller))
+                            oracleAwareness = isSelfNote || announcing ? nil : session.oracleBackgroundAwareness.reserve(session: session, providerID: ObjectIdentifier(controller))
                             attemptedPhysicalSend = true
                             receipt = try await controller.startUserTurnWithPreparedPermissions(
                                 text: oracleAwareness?.decorating(dispatchText) ?? dispatchText,
@@ -856,6 +870,7 @@ extension CodexAgentModeCoordinator {
                                 reasoningEffort: physicalSelection.reasoningEffort,
                                 serviceTier: physicalSelection.serviceTier
                             ) {
+                                if announcing { throw CancellationError() }
                                 guard let claim = releasedMonitoringClaim, claim.requiresProviderInputProof || released?.disclosedLocalInputs == true else { return nil }
                                 guard ownsPhysicalSendAfterProof(allowSelfNote: false), let linkExecutionRuntime else { throw CancellationError() }
                                 releasedMonitoringClaim = try linkExecutionRuntime.agentSessionLinkRetryPendingBaseline(
@@ -1192,6 +1207,7 @@ extension CodexAgentModeCoordinator {
                 .activeTurnNotSteerable(turnKind: turnKind, failure: failure)
             }
             clearSubmittedAuthTurn()
+            if announcing { return .cancelled }
             if isSelfNote {
                 return .preDispatchRejected(message: "Codex did not queue the continuation note.")
             }

@@ -42,10 +42,10 @@ package enum AgentsMapDirectSendCLI {
         }
     }
 
-    private static func readDocument(_ input: FileHandle) throws -> Data {
+    static func readDocument(_ input: FileHandle, limit: Int = AgentsMapDirectSend.maximumRequestBytes) throws -> Data {
         var document = Data()
-        while document.count <= AgentsMapDirectSend.maximumRequestBytes {
-            let remaining = AgentsMapDirectSend.maximumRequestBytes + 1 - document.count
+        while document.count <= limit {
+            let remaining = limit + 1 - document.count
             guard let chunk = try input.read(upToCount: remaining), !chunk.isEmpty else { break }
             document.append(chunk)
         }

@@ -810,6 +810,7 @@ extension AgentModeViewModel {
                     workflow: activeWorkflow,
                     composerOrigin: isLocalComposerInput && codexAttemptID == nil ? composerOrigin : nil
                 )
+                recordManualComposerResult(.submitted, claim: providerSwitchClaim)
                 Task { [weak self] in
                     guard let self else { return }
                     if let codexAttemptID {

@@ -3853,3 +3853,63 @@ final class AgentSessionPointReadScalingTests: XCTestCase {
         return (window, workspace.id, target.id, other.id, olderID, newerID)
     }
 }
+
+@MainActor
+final class AgentInspectionPresenceTests: XCTestCase {
+    func testListProjectsOnlyLiveDisplayedSessions() throws {
+        let id = UUID()
+        let live: Value = .object(["session_id": .string(id.uuidString), "is_live": .bool(true)])
+        let saved: Value = .object(["session_id": .string(UUID().uuidString), "is_live": .bool(false)])
+        let input: Value = .object(["sessions": .array([live, saved])])
+        XCTAssertEqual(AgentInspectionPresence.project(input) { _ in nil }, input)
+        let result = AgentInspectionPresence.project(input) { target in
+            XCTAssertEqual(target, id)
+            return "here"
+        }
+        let rows = try XCTUnwrap(result.objectValue?["sessions"]?.arrayValue)
+        XCTAssertEqual(rows.first?.objectValue?["operator_presence"], .object(["state": .string("here")]))
+        XCTAssertEqual(rows.last, saved)
+        let output = try text(ToolOutputFormatter.formatAgentManage(args: ["op": .string("list_sessions")], value: result))
+        XCTAssertTrue(output.contains("`\(id)` · Here"))
+    }
+
+    func testWaitAndMultiPollProjectPerSnapshotWithoutAnnotatingCollection() throws {
+        let id = UUID()
+        let run: Value = .object(["session_id": .string(id.uuidString), "status": .string("running")])
+        let other: Value = .object(["session_id": .string(UUID().uuidString), "status": .string("running")])
+        let expired: Value = .object(["session_id": .string(id.uuidString), "status": .string("expired")])
+        let wait = AgentInspectionPresence.project(run) { _ in "away" }
+        XCTAssertEqual(wait.objectValue?["operator_presence"], .object(["state": .string("away")]))
+        XCTAssertTrue(try text(ToolOutputFormatter.formatAgentRun(args: ["op": .string("wait")], value: wait)).contains("** · Away"))
+
+        let poll = AgentInspectionPresence.project(.object([
+            "poll": .object(["mode": .string("many")]), "snapshots": .array([run, other, expired])
+        ])) { $0 == id ? "away" : nil }
+        XCTAssertNil(poll.objectValue?["operator_presence"])
+        XCTAssertEqual(poll.objectValue?["snapshots"], .array([wait, other, expired]))
+        let output = try text(ToolOutputFormatter.formatAgentRun(args: ["op": .string("poll")], value: poll))
+        XCTAssertEqual(output.components(separatedBy: " · Away").count, 2)
+    }
+
+    func testBindWindowWireAndCompactSuffix() throws {
+        let windows = [
+            MCPBindContextWindowSummary(windowID: 1, isCurrentWindow: true, workspace: nil, activeContextID: nil, tabs: [], operatorPresence: ["state": "here"]),
+            MCPBindContextWindowSummary(windowID: 2, isCurrentWindow: false, workspace: nil, activeContextID: nil, tabs: [], dormant: true)
+        ]
+        let rows = try JSONDecoder().decode([Value].self, from: JSONEncoder().encode(windows))
+        XCTAssertEqual(rows.first?.objectValue?["operator_presence"], .object(["state": .string("here")]))
+        XCTAssertNil(rows.last?.objectValue?["operator_presence"])
+        let value: Value = .object(["binding": .object(["binding_kind": .string("unbound")]), "windows": .array(rows)])
+        let output = try text(ToolOutputFormatter.formatBindContext(args: ["op": .string("list")], value: value))
+        XCTAssertTrue(output.contains("Window `1` [current] • 0 tabs · Here"))
+        XCTAssertTrue(output.contains("Window `2` [dormant]"))
+    }
+
+    private func text(_ blocks: [MCP.Tool.Content]) throws -> String {
+        guard case let .text(text, _, _) = try XCTUnwrap(blocks.first) else {
+            XCTFail("Expected formatted text")
+            return ""
+        }
+        return text
+    }
+}

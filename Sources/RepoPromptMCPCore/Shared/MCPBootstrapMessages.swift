@@ -122,19 +122,22 @@ public struct MCPBootstrapResponse: Codable, Sendable {
     public let errorCode: String?
     public let agentsMapDirectSendVersion: Int?
     public let externalClientSendVersion: Int?
+    public let operatorPresenceVersion: Int?
 
     public init(
         type: String,
         reason: String? = nil,
         errorCode: String? = nil,
         agentsMapDirectSendVersion: Int? = nil,
-        externalClientSendVersion: Int? = nil
+        externalClientSendVersion: Int? = nil,
+        operatorPresenceVersion: Int? = nil
     ) {
         self.type = type
         self.reason = reason
         self.errorCode = errorCode
         self.agentsMapDirectSendVersion = agentsMapDirectSendVersion
         self.externalClientSendVersion = externalClientSendVersion
+        self.operatorPresenceVersion = operatorPresenceVersion
     }
 
     // MARK: Factory Methods
@@ -142,12 +145,14 @@ public struct MCPBootstrapResponse: Codable, Sendable {
     /// Creates an accepted response.
     public static func accepted(
         agentsMapDirectSendVersion: Int? = nil,
-        externalClientSendVersion: Int? = nil
+        externalClientSendVersion: Int? = nil,
+        operatorPresenceVersion: Int? = nil
     ) -> MCPBootstrapResponse {
         MCPBootstrapResponse(
             type: "accepted",
             agentsMapDirectSendVersion: agentsMapDirectSendVersion,
-            externalClientSendVersion: externalClientSendVersion
+            externalClientSendVersion: externalClientSendVersion,
+            operatorPresenceVersion: operatorPresenceVersion
         )
     }
 

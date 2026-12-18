@@ -77,6 +77,8 @@ struct AgentModeGeneralSettingsView: View {
     @State private var subagentPolicyRevision = 0
     @AppStorage(SettingKeys.agentModeShowComposeTabsWithoutAgentSessions)
     private var showComposeTabsWithoutAgentSessions = false
+    @AppStorage(SettingKeys.agentModeOperatorPresenceEnabled) private var presenceEnabled = false
+    @AppStorage(SettingKeys.agentModeOperatorPresenceAutoHereOnFocus) private var autoHereOnFocus = false
 
     @State private var handoffInstructionsDraft = ""
     @State private var handoffInstructionsBaseline = ""
@@ -105,6 +107,18 @@ struct AgentModeGeneralSettingsView: View {
                 headerSection
 
                 configurationSummarySection
+
+                Divider()
+
+                VStack(alignment: .leading, spacing: 8) {
+                    SettingToggle(
+                        title: "Enable Operator Presence",
+                        description: "Share Here or Away with the displayed agent chat. Sending a message sets Here for 25 minutes. Only Announce presence requests a wake.",
+                        isOn: $presenceEnabled
+                    )
+                    Toggle("Auto-set presence to Here when opening/focusing a window", isOn: $autoHereOnFocus)
+                        .disabled(!presenceEnabled)
+                }
 
                 Divider()
 

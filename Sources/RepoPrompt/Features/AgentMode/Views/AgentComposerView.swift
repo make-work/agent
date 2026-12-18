@@ -804,6 +804,11 @@ struct AgentComposerView: View, Equatable {
 
             // Right side: Attach + Send/Cancel button
             HStack(spacing: 8) {
+                if subject.isCurrent, let currentTabID,
+                   let window = WindowStatesManager.shared.indexedRegisteredWindow(withID: windowID)
+                {
+                    OperatorPresenceMenu(presence: window.operatorPresence, tabID: currentTabID)
+                }
                 Button(action: pickFiles) {
                     Image(systemName: "paperclip")
                         .foregroundColor(canAttachFiles ? .secondary : .gray)
@@ -928,6 +933,7 @@ struct AgentComposerView: View, Equatable {
         let revision = submissionLatch.inputRevision
         switch actions.queueMessage(target, text, onlyForFollowUp) {
         case .queued:
+            if onlyForFollowUp { displayedPresence(for: target.tabID)?.setHere(true) }
             if currentTabID == target.tabID, submissionLatch.inputRevision == revision {
                 setLocalInputText("", isExternalUpdate: true)
                 resetTextFieldTrigger = true
@@ -944,6 +950,13 @@ struct AgentComposerView: View, Equatable {
         }
     }
 
+    func displayedPresence(for tabID: UUID) -> WindowOperatorPresence? {
+        guard subject.isCurrent, currentTabID == tabID,
+              let presence = WindowOperatorPresence.lookup(windowID: windowID),
+              presence.target?.tabID == tabID, presence.viewModel === repromptViewModel else { return nil }
+        return presence
+    }
+
     private func cancelQueuedMessage(_ id: UUID) {
         guard let tabID = currentTabID else { return }
         _ = actions.cancelQueuedMessage(tabID, id)
@@ -952,8 +965,39 @@ struct AgentComposerView: View, Equatable {
     private func promoteQueuedMessage(_ id: UUID) {
         guard let tabID = currentTabID else { return }
         let result = actions.promoteQueuedMessage(tabID, id)
+        if case .submitted = result { displayedPresence(for: tabID)?.setHere(true) }
         if case let .blocked(message) = result, !message.isEmpty {
             showSteeringUnsupportedNotice(message)
+        }
+    }
+}
+
+private struct OperatorPresenceMenu: View {
+    @ObservedObject var presence: WindowOperatorPresence
+    let tabID: UUID
+    @State private var noWakeGeneration: UInt64?
+
+    var body: some View {
+        if let target = presence.target, target.tabID == tabID, WindowOperatorPresence.lookup(windowID: target.windowID) === presence {
+            let here = presence.state == "here"
+            Menu {
+                Button("Announce presence") {
+                    Task { @MainActor in
+                        guard presence.target == target else { return }
+                        let wake = await presence.announce()
+                        guard presence.target == target, wake != "stale" else { return }
+                        noWakeGeneration = wake == "busy" ? presence.generation : nil
+                    }
+                }
+            } label: {
+                Text(here ? (noWakeGeneration == presence.generation ? "Here · no wake" : "Here") : "Away")
+            } primaryAction: {
+                guard presence.target == target, WindowOperatorPresence.lookup(windowID: target.windowID) === presence else { return }
+                presence.setHere(!here)
+            }
+            .controlSize(.small)
+            .fixedSize()
+            .hoverTooltip("Toggle presence silently, or announce presence to request a wake when idle.")
         }
     }
 }

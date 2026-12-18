@@ -684,7 +684,7 @@ extension ServerNetworkManager {
         let approved = await approvalHandler(connectionID, clientInfo)
         guard isCurrentConnection(connectionID, lifecycleGeneration: expectedLifecycleGeneration) else { return false }
         connectionLog("Approval handler returned \(approved) for \(connectionID)")
-        if clientInfo.name == AgentsMapDirectSend.clientName || clientInfo.name == ExternalClientSend.clientName {
+        if DirectSocketClient.names.contains(clientInfo.name) {
             // This one-shot connection does not bind a window or warm the tool catalog.
             pendingConnections.removeValue(forKey: connectionID)
             return approved && bootstrapClientName == clientInfo.name

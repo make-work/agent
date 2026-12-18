@@ -521,6 +521,31 @@ final class ACPToolObservationCorrelationTests: XCTestCase {
 
 @MainActor
 final class ACPIntegratedAgentModeRunnerExecutionTests: XCTestCase {
+    func testObservedACPRefusalCannotBorrowActiveSuccessorDuringValidation() async throws {
+        let harness = AgentSessionLinkRunnerHarness(headlessProviderFactory: { _, _ in AgentSessionLinkCapturingHeadlessProvider() })
+        let session = try harness.makeBoundSession(agent: .devin)
+        let origin = try harness.startCommand(for: session)
+        let recorder = AgentRunStartOutcomeRecorder()
+        recorder.dispatchObservation = AgentRunDispatchObservation()
+        let launch = try AgentProviderLaunchInput(
+            origin: origin, workspace: harness.workspace, bindings: [], resourcesAreCurrent: { true },
+            validateResources: {
+                session.beginRunAttempt(source: "successor during validation")
+                session.installRunID(UUID())
+                session.runState = .running
+                return false
+            }
+        ).retainingDispatchAuthority(AgentDispatchFence { true }, observation: recorder.dispatchObservation)
+        _ = await harness.service.prepareRun(
+            tabID: session.tabID, session: session, origin: origin, providerLaunchInput: launch, workspace: harness.workspace,
+            initialUserMessage: "turn", initialMessageForRun: "turn", attachments: [], startOutcome: recorder
+        )
+        XCTAssertEqual(session.runState, .running)
+        XCTAssertTrue(recorder.hasRecordedOutcome)
+        XCTAssertFalse(recorder.outcome.didStart, "No task owns this request's dispatch observation")
+        await harness.service.cancelRun(tabID: session.tabID, session: session, completion: .terminalTeardownCompleted)
+    }
+
     func testComposedStartupRefusalSettlesOnlyItsOwnAttemptAndCannotAcknowledgeSuccessor() async throws {
         for replacesAttempt in [false, true] {
             let harness = AgentSessionLinkRunnerHarness(headlessProviderFactory: { _, _ in AgentSessionLinkCapturingHeadlessProvider() })
