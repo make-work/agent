@@ -1135,6 +1135,10 @@ final class SpotlightWindowIndexerTests: XCTestCase {
             String(repeating: "a", count: 129),
             "/etc/passwd",
             "Inspect /tmp/private.env",
+            "Fix \"/etc/hosts\"",
+            "Fix \u{201C}/etc/hosts\u{201D}",
+            "Fix \u{2018}/etc/hosts\u{2019}",
+            "see //etc/passwd",
             "Check (/etc/passwd)",
             "path=/var/log/app.log",
             "Inspect `/tmp/private.env`",
@@ -2154,6 +2158,175 @@ final class SpotlightWindowIndexerTests: XCTestCase {
         await indexer.test_drainWorker()
         await SpotlightTestHelpers.tearDown(manager: manager, windows: [entry.state])
     }
+
+    func testOfflineReindexAllABARepairStartupResetBarrierAndQuitCleanupDuringDelegateDelete() async {
+        // 1. Offline reindexAll + A -> B -> A edit still replays on recovery.
+        do {
+            let manager = SpotlightTestHelpers.makeManager()
+            manager.restoreCoordinator.disable()
+            let scheduler = ManualSpotlightWindowScheduler()
+            let adapter = RecordingSpotlightIndexAdapter()
+            let appNC = NotificationCenter()
+            let indexer = SpotlightWindowIndexer(
+                windowStatesManager: manager,
+                adapter: adapter,
+                scheduler: scheduler,
+                deletionRegistry: .test_instance(scopePersistenceMode: .ephemeral),
+                notificationCenter: appNC,
+                workspaceNotificationCenter: NotificationCenter(),
+                domainIdentifier: "dev.minibrain.agent.open-windows"
+            )
+            var ws = WorkspaceModel(name: "Alpha", repoPaths: [])
+            let entry = SpotlightTestHelpers.registerEligibleWindow(manager: manager, workspace: ws)
+            let windowKey = SpotlightWindowItemID.window(sceneID: entry.state.sceneID, workspaceID: ws.id).rawValue
+
+            indexer.start()
+            await SpotlightTestHelpers.advanceAndDrain(indexer: indexer, scheduler: scheduler)
+            XCTAssertEqual(adapter.liveItems[windowKey]?.record.title, "Alpha")
+
+            // Go offline and receive reindexAll.
+            adapter.resetLog()
+            adapter.available = false
+            let ack = LockCounter()
+            await indexer.test_handleReindexAll { ack.increment() }
+            await indexer.test_drainWorker()
+            XCTAssertEqual(ack.value, 1)
+
+            // Rename Alpha -> Beta -> Alpha while still offline.
+            ws.name = "Beta"
+            entry.state.workspaceManager.workspaces = [ws]
+            entry.state.applyCoherentWindowTitle()
+            await SpotlightTestHelpers.advanceAndDrain(indexer: indexer, scheduler: scheduler)
+
+            ws.name = "Alpha"
+            entry.state.workspaceManager.workspaces = [ws]
+            entry.state.applyCoherentWindowTitle()
+            await SpotlightTestHelpers.advanceAndDrain(indexer: indexer, scheduler: scheduler)
+
+            // Recovery MUST still replay Alpha even though journal matches Alpha.
+            adapter.resetLog()
+            adapter.available = true
+            appNC.post(name: NSApplication.didBecomeActiveNotification, object: nil)
+            await SpotlightTestHelpers.drainMainQueue()
+            await indexer.test_drainWorker()
+            let upsertedTitles = adapter.operations.flatMap { op -> [String] in
+                if case let .upsert(payloads) = op { return payloads.map(\.record.title) }
+                return []
+            }
+            XCTAssertEqual(upsertedTitles, ["Alpha"], "Offline reindexAll repair must survive A->B->A edits")
+
+            indexer.freezeForTermination()
+            await indexer.test_drainWorker()
+            await SpotlightTestHelpers.tearDown(manager: manager, windows: [entry.state])
+        }
+
+        // 2. Delegate reindexIdentifiers enforces the needsStartupReset barrier before upserting.
+        do {
+            let manager = SpotlightTestHelpers.makeManager()
+            manager.restoreCoordinator.disable()
+            let scheduler = ManualSpotlightWindowScheduler()
+            let adapter = RecordingSpotlightIndexAdapter()
+            let indexer = SpotlightWindowIndexer(
+                windowStatesManager: manager,
+                adapter: adapter,
+                scheduler: scheduler,
+                deletionRegistry: .test_instance(scopePersistenceMode: .ephemeral),
+                notificationCenter: NotificationCenter(),
+                workspaceNotificationCenter: NotificationCenter(),
+                domainIdentifier: "dev.minibrain.agent.open-windows"
+            )
+            let ws = WorkspaceModel(name: "BarrierWS", repoPaths: [])
+            let entry = SpotlightTestHelpers.registerEligibleWindow(manager: manager, workspace: ws)
+            let windowKey = SpotlightWindowItemID.window(sceneID: entry.state.sceneID, workspaceID: ws.id).rawValue
+
+            adapter.available = false
+            indexer.start()
+            await SpotlightTestHelpers.advanceAndDrain(indexer: indexer, scheduler: scheduler)
+            let snapBefore = await indexer.test_workerSnapshot()
+            XCTAssertTrue(snapBefore.needsStartupReset)
+
+            // When reset fails transiently during reindexIdentifiers, upsert must NOT bypass the reset barrier.
+            adapter.resetLog()
+            adapter.available = true
+            adapter.nextError = NSError(domain: CSIndexError.errorDomain, code: CSIndexError.Code.indexUnavailableError.rawValue)
+            let failedAck = LockCounter()
+            await indexer.test_handleReindexIdentifiers([windowKey]) { failedAck.increment() }
+            await indexer.test_drainWorker()
+            XCTAssertEqual(failedAck.value, 1)
+            XCTAssertEqual(adapter.operations, [.deleteDomain(["dev.minibrain.agent.open-windows"])])
+            XCTAssertTrue(adapter.liveItems.isEmpty, "Delegate reindex must never upsert before startup reset succeeds")
+
+            // Once reset succeeds, deleteDomain runs BEFORE upsert.
+            adapter.resetLog()
+            let okAck = LockCounter()
+            await indexer.test_handleReindexIdentifiers([windowKey]) { okAck.increment() }
+            await indexer.test_drainWorker()
+            XCTAssertEqual(okAck.value, 1)
+            XCTAssertEqual(adapter.operations.count, 2)
+            XCTAssertEqual(adapter.operations[0], .deleteDomain(["dev.minibrain.agent.open-windows"]))
+            XCTAssertNotNil(adapter.liveItems[windowKey])
+
+            indexer.freezeForTermination()
+            await indexer.test_drainWorker()
+            await SpotlightTestHelpers.tearDown(manager: manager, windows: [entry.state])
+        }
+
+        // 3. freezeForTermination() during an in-flight delegate delete re-pumps quit domain cleanup.
+        do {
+            let manager = SpotlightTestHelpers.makeManager()
+            manager.restoreCoordinator.disable()
+            let scheduler = ManualSpotlightWindowScheduler()
+            let adapter = RecordingSpotlightIndexAdapter()
+            let indexer = SpotlightWindowIndexer(
+                windowStatesManager: manager,
+                adapter: adapter,
+                scheduler: scheduler,
+                deletionRegistry: .test_instance(scopePersistenceMode: .ephemeral),
+                notificationCenter: NotificationCenter(),
+                workspaceNotificationCenter: NotificationCenter(),
+                domainIdentifier: "dev.minibrain.agent.open-windows"
+            )
+            let ws = WorkspaceModel(name: "QuitCleanupWS", repoPaths: [])
+            let entry = SpotlightTestHelpers.registerEligibleWindow(manager: manager, workspace: ws)
+            let windowKey = SpotlightWindowItemID.window(sceneID: entry.state.sceneID, workspaceID: ws.id).rawValue
+            let vanishedKey = SpotlightWindowItemID.window(sceneID: UUID(), workspaceID: UUID()).rawValue
+
+            indexer.start()
+            await SpotlightTestHelpers.advanceAndDrain(indexer: indexer, scheduler: scheduler)
+            XCTAssertNotNil(adapter.liveItems[windowKey])
+
+            adapter.resetLog()
+            adapter.holdAllOperations = true
+            let ack = LockCounter()
+            let reindexTask = Task {
+                await indexer.test_handleReindexIdentifiers([vanishedKey, windowKey]) { ack.increment() }
+            }
+            let heldDelete = await adapter.waitForHeldOperation()
+            XCTAssertEqual(heldDelete.operation, .deleteIDs([vanishedKey]))
+
+            // Trigger termination freeze while delegate delete is suspended in flight.
+            indexer.freezeForTermination()
+            await indexer.test_flushWorkerDispatches()
+
+            // Release delegate delete -> quit domain cleanup MUST re-pump and run (not be stranded), with zero upserts!
+            heldDelete.resume()
+            await reindexTask.value
+            let heldTerminationReset = await adapter.waitForHeldOperation()
+            XCTAssertEqual(heldTerminationReset.operation, .deleteDomain(["dev.minibrain.agent.open-windows"]))
+            adapter.holdAllOperations = false
+            heldTerminationReset.resume()
+            await indexer.test_drainWorker()
+
+            XCTAssertEqual(ack.value, 1)
+            XCTAssertTrue(adapter.liveItems.isEmpty)
+            let postFreezeUpserts = adapter.operations.filter {
+                if case .upsert = $0 { return true }
+                return false
+            }
+            XCTAssertTrue(postFreezeUpserts.isEmpty)
+            await SpotlightTestHelpers.tearDown(manager: manager, windows: [entry.state])
+        }
+    }
 }
 
 @MainActor
@@ -2573,7 +2746,7 @@ final class SpotlightWindowRoutingTests: XCTestCase {
             router.test_spotlightBeforeHydrationHook = { _ in await gate.enterAndSuspend() }
             let task = Task { @MainActor in await router.routeSpotlightItem(coldHit) }
             await gate.waitUntilEntered()
-            sceneA.state.promptManager.setActiveComposeTabID(tab3.id)
+            await sceneA.state.promptManager.switchComposeTab(tab3.id)
             gate.release()
             let outcome = await task.value
             XCTAssertEqual(outcome, .cancelled)
@@ -2588,9 +2761,12 @@ final class SpotlightWindowRoutingTests: XCTestCase {
             router.test_spotlightBeforeHydrationHook = { _ in await gate.enterAndSuspend() }
             let task = Task { @MainActor in await router.routeSpotlightItem(coldHit) }
             await gate.waitUntilEntered()
-            sceneB.state.workspaceManager.setActiveWorkspaceID(wsC.id)
+            let opID = try XCTUnwrap(
+                sceneB.state.workspaceManager.beginWorkspaceSwitchOperation(to: wsC, reason: "user")
+            )
             gate.release()
             let outcome = await task.value
+            _ = await sceneB.state.workspaceManager.completeWorkspaceSwitchOperation(opID, originalResult: .switched)
             XCTAssertEqual(outcome, .cancelled)
             XCTAssertTrue(revealed.isEmpty)
             XCTAssertEqual(sceneA.state.promptManager.activeComposeTabID, tab1.id)
@@ -2636,7 +2812,7 @@ final class SpotlightWindowRoutingTests: XCTestCase {
             router.test_spotlightBeforeTabSwitchHook = { _ in await gate.enterAndSuspend() }
             let task = Task { @MainActor in await router.routeSpotlightItem(coldHit) }
             await gate.waitUntilEntered()
-            sceneA.state.promptManager.setActiveComposeTabID(tab3.id)
+            await sceneA.state.promptManager.switchComposeTab(tab3.id)
             gate.release()
             let outcome = await task.value
             XCTAssertEqual(outcome, .cancelled)
@@ -2647,5 +2823,64 @@ final class SpotlightWindowRoutingTests: XCTestCase {
         router.test_spotlightBeforeHydrationHook = nil
         router.test_spotlightBeforeTabSwitchHook = nil
         await SpotlightTestHelpers.tearDown(manager: manager, windows: [sceneA.state, sceneB.state])
+    }
+
+    func testAutomaticRestoreAndProgrammaticTabPublicationDoNotCancelPendingSpotlightReveal() async throws {
+        let manager = SpotlightTestHelpers.makeManager()
+        let appNC = NotificationCenter()
+        var revealed: [AppDeepLinkRouter.SpotlightRevealContext] = []
+        let router = AppDeepLinkRouter(
+            windowStatesManager: manager,
+            spotlightDeletionRegistry: .test_instance(scopePersistenceMode: .ephemeral),
+            spotlightNotificationCenter: appNC,
+            spotlightRevealOverride: { _, ctx in revealed.append(ctx) },
+            spotlightUserFocusCheck: { _ in false }
+        )
+
+        let sessionID = UUID()
+        let tab1 = ComposeTabState(name: "RestoredTab1")
+        let tab2 = ComposeTabState(name: "RestoredAgent", activeAgentSessionID: sessionID)
+        var wsA = WorkspaceModel(name: "RestoreWS-A", repoPaths: [])
+        wsA.composeTabs = [tab1, tab2]
+        wsA.activeComposeTabID = tab1.id
+        let wsB = WorkspaceModel(name: "RestoreWS-B", repoPaths: [])
+
+        let sceneA = SpotlightTestHelpers.registerEligibleWindow(
+            manager: manager, workspace: wsB, additionalWorkspaces: [wsA]
+        )
+
+        // Hold restore loading so Spotlight suspends at waitForWindowRestoreBeforeWorkspaceLink.
+        manager.restoreCoordinator.beginLoading()
+        let agentHit = SpotlightWindowItemID.agent(
+            sceneID: sceneA.state.sceneID, workspaceID: wsA.id, tabID: tab2.id, sessionID: sessionID
+        )
+        let pendingTask = Task { @MainActor in
+            await router.routeSpotlightItem(agentHit)
+        }
+        await SpotlightTestHelpers.settleAsync(turns: 6)
+
+        // Simulate automatic "restore" workspace switch and programmatic compose-tab load while Spotlight awaits restore.
+        let restoreOpID = try XCTUnwrap(
+            sceneA.state.workspaceManager.beginWorkspaceSwitchOperation(to: wsA, reason: "restore")
+        )
+        sceneA.state.workspaceManager.setActiveWorkspaceID(wsA.id)
+        sceneA.state.promptManager.loadComposeTabsFromWorkspace(wsA)
+        _ = await sceneA.state.workspaceManager.completeWorkspaceSwitchOperation(restoreOpID, originalResult: .switched)
+        sceneA.state.applyCoherentWindowTitle()
+        _ = SpotlightTestHelpers.installLoadedWriter(
+            in: sceneA.state, workspace: wsA, tab: tab2, sessionID: sessionID, installMetadata: true
+        )
+
+        // Finish restore -> Spotlight reveal MUST succeed instead of being cancelled by restore publications.
+        manager.restoreCoordinator.finishLoading(entries: [])
+        let outcome = await pendingTask.value
+        XCTAssertEqual(outcome, .revealed)
+        XCTAssertEqual(revealed.count, 1)
+        XCTAssertEqual(revealed.first?.windowID, sceneA.state.windowID)
+        XCTAssertEqual(revealed.first?.workspaceID, wsA.id)
+        XCTAssertEqual(revealed.first?.tabID, tab2.id)
+        XCTAssertEqual(sceneA.state.promptManager.activeComposeTabID, tab2.id)
+
+        await SpotlightTestHelpers.tearDown(manager: manager, windows: [sceneA.state])
     }
 }

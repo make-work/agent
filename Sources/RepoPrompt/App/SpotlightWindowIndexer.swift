@@ -102,7 +102,7 @@ enum SpotlightLabelValidator {
     private static let inlineSchemeRegex = try? NSRegularExpression(pattern: #"(?i)\b(?:mailto|data|javascript|tel|urn):"#)
     private static let wwwURLRegex = try? NSRegularExpression(pattern: #"(?i)\bwww\.[a-z0-9-]+(?:\.[a-z0-9-]+)+"#)
     private static let rejectedPathRegex = try? NSRegularExpression(
-        pattern: #"(?:^|[\s(\[{"'`=:;,])(?:/[^\s/]|~/|\.\.?/|\\|[A-Za-z]:[\\/])"#
+        pattern: #"(?:^|[\s(\[{"'`“”‘’<|=:;,])(?:/+[^\s/]|~/|\.\.?/|\\|[A-Za-z]:[\\/])"#
     )
 
     static func validate(_ raw: String, homeDirectory: String = NSHomeDirectory()) -> String? {
@@ -432,6 +432,7 @@ actor SpotlightIndexWorker {
     private var pendingReindexRequests: [PendingReindexRequest] = []
 
     private var needsStartupReset = true
+    private var needsFullReindex = false
     private var hasStarted = false
     private var isRunningOperation = false
     private var currentOperationTask: Task<Void, Never>?
@@ -574,7 +575,6 @@ actor SpotlightIndexWorker {
                 changed = true
                 if let previousID {
                     desired.removeValue(forKey: previousID)
-                    forcedUpsertIDs.remove(previousID)
                     desiredWindowItemIDByWindowID.removeValue(forKey: windowID)
                 }
                 if let nextRecord {
@@ -590,7 +590,6 @@ actor SpotlightIndexWorker {
                 changed = true
                 if let previousID {
                     desired.removeValue(forKey: previousID)
-                    forcedUpsertIDs.remove(previousID)
                     desiredAgentItemIDBySessionID.removeValue(forKey: sessionID)
                 }
                 if let nextRecord {
@@ -650,6 +649,9 @@ actor SpotlightIndexWorker {
             }
             isRunningOperation = false
             currentOperationTask = nil
+            if isFrozenForTermination, terminationCleanupQueued {
+                pumpIfNeeded()
+            }
         }
         while true {
             if isFrozenForTermination {
@@ -683,6 +685,7 @@ actor SpotlightIndexWorker {
             }
             if !hasPermanentUpsertFailure {
                 let now = scheduler.now()
+                let wasFullReindex = needsFullReindex
                 let upsertRecords = computePendingUpsertRecords(now: now)
                 if !upsertRecords.isEmpty {
                     let succeeded = await performUpsert(records: upsertRecords, now: now, using: defaultAdapter)
@@ -690,8 +693,10 @@ actor SpotlightIndexWorker {
                         if hasPermanentUpsertFailure, !hasPermanentDeleteFailure { continue }
                         return
                     }
+                    if wasFullReindex { needsFullReindex = false }
                     continue
                 }
+                if wasFullReindex, desired.isEmpty { needsFullReindex = false }
             }
             if transientRetryState == .executingSingleRetry { transientRetryState = .idle }
             scheduleRenewalTimerIfNeeded()
@@ -715,6 +720,7 @@ actor SpotlightIndexWorker {
 
     private func computePendingUpsertRecords(now: Date) -> [SpotlightWindowItemRecord] {
         desired.values.filter { record in
+            if needsFullReindex { return true }
             guard let entry = journaled[record.id] else { return true }
             return entry.record != record || uncertainIDs.contains(record.id) || forcedUpsertIDs.contains(record.id)
                 || now.timeIntervalSince(entry.indexedAt) >= Self.renewalInterval
@@ -724,6 +730,7 @@ actor SpotlightIndexWorker {
     private func recordReindexRepairIntent(for kind: PendingReindexRequest.Kind) {
         switch kind {
         case .all:
+            needsFullReindex = true
             forcedDeleteIDs.formUnion(computePendingDeleteIDs())
             forcedUpsertIDs.formUnion(desired.keys)
         case let .identifiers(rawIDs):
@@ -761,17 +768,20 @@ actor SpotlightIndexWorker {
                     guard await performDelete(ids: pendingDeletes, using: adapter) else { return false }
                 }
             }
-            guard !isFrozenForTermination else { return false }
+            guard !isFrozenForTermination, !needsStartupReset else { return false }
             let postAwaitDeletes = computePendingDeleteIDs()
             if !postAwaitDeletes.isEmpty, !hasPermanentDeleteFailure {
                 guard await performDelete(ids: postAwaitDeletes, using: adapter) else { return false }
                 guard !isFrozenForTermination else { return false }
             }
             let records = desired.values.sorted { $0.id.rawValue < $1.id.rawValue }
-            if !records.isEmpty, !hasPermanentUpsertFailure {
+            if !records.isEmpty {
+                guard !hasPermanentUpsertFailure else { return true }
                 let succeeded = await performUpsert(records: records, now: scheduler.now(), using: adapter)
+                if succeeded { needsFullReindex = false }
                 return succeeded || (hasPermanentUpsertFailure && !hasPermanentDeleteFailure)
             }
+            needsFullReindex = false
             return true
         case let .identifiers(rawIDs):
             var ownedIDs: [SpotlightWindowItemID] = []
@@ -785,17 +795,24 @@ actor SpotlightIndexWorker {
                 }
             }
             logger.info("operation=reindexIdentifiers owned=\(ownedIDs.count, privacy: .public) ignored=\(ignoredCount, privacy: .public)")
-            let toDelete = ownedIDs.filter { desired[$0] == nil }.sorted { $0.rawValue < $1.rawValue }
-            if !toDelete.isEmpty, !hasPermanentDeleteFailure {
-                guard await performDelete(ids: toDelete, using: adapter) else { return false }
-            }
-            guard !isFrozenForTermination else { return false }
-            let deletedSet = Set(toDelete)
-            let newlyVanished = ownedIDs.filter { !deletedSet.contains($0) && desired[$0] == nil }.sorted { $0.rawValue < $1.rawValue }
-            if !newlyVanished.isEmpty, !hasPermanentDeleteFailure {
-                guard await performDelete(ids: newlyVanished, using: adapter) else { return false }
+            if needsStartupReset {
+                guard !hasPermanentDeleteFailure else { return false }
+                guard await performDomainReset(using: adapter) else { return false }
                 guard !isFrozenForTermination else { return false }
+            } else {
+                let toDelete = ownedIDs.filter { desired[$0] == nil }.sorted { $0.rawValue < $1.rawValue }
+                if !toDelete.isEmpty, !hasPermanentDeleteFailure {
+                    guard await performDelete(ids: toDelete, using: adapter) else { return false }
+                }
+                guard !isFrozenForTermination else { return false }
+                let deletedSet = Set(toDelete)
+                let newlyVanished = ownedIDs.filter { !deletedSet.contains($0) && desired[$0] == nil }.sorted { $0.rawValue < $1.rawValue }
+                if !newlyVanished.isEmpty, !hasPermanentDeleteFailure {
+                    guard await performDelete(ids: newlyVanished, using: adapter) else { return false }
+                    guard !isFrozenForTermination else { return false }
+                }
             }
+            guard !needsStartupReset else { return false }
             let currentToUpsert = ownedIDs.compactMap { desired[$0] }.sorted { $0.id.rawValue < $1.id.rawValue }
             if !currentToUpsert.isEmpty, !hasPermanentUpsertFailure {
                 let succeeded = await performUpsert(records: currentToUpsert, now: scheduler.now(), using: adapter)
@@ -815,6 +832,8 @@ actor SpotlightIndexWorker {
             journaled.removeAll()
             uncertainIDs.removeAll()
             forcedDeleteIDs.removeAll()
+            forcedUpsertIDs.removeAll()
+            if desired.isEmpty { needsFullReindex = false }
             clearRetryStateAfterSuccess()
             logger.info("operation=reset status=succeeded")
             return true
@@ -837,6 +856,7 @@ actor SpotlightIndexWorker {
                 journaled.removeValue(forKey: id)
                 uncertainIDs.remove(id)
                 forcedDeleteIDs.remove(id)
+                forcedUpsertIDs.remove(id)
             }
             clearRetryStateAfterSuccess()
             logger.info("operation=delete count=\(ids.count, privacy: .public) status=succeeded")

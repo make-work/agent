@@ -1104,7 +1104,7 @@ extension PromptViewModel {
                       manager.activeWorkspaceID == workspace.id,
                       manager.composeTabCarrierWorkspace(workspaceID: workspace.id)?.workspace.activeComposeTabID == id
                 else { return }
-                setActiveComposeTabID(id)
+                setActiveComposeTabID(id, userInitiated: focusIntent == .userInitiated)
                 guard manager.activeWorkspaceID == workspace.id,
                       let selected = manager.composeTabCarrierWorkspace(workspaceID: workspace.id),
                       selected.workspace.activeComposeTabID == id

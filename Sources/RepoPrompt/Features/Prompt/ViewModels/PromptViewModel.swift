@@ -73,6 +73,7 @@ class PromptViewModel: ObservableObject {
 
     @Published private(set) var currentComposeTabs: [ComposeTabState] = []
     @Published private(set) var sidebarWorkspaceSnapshot: SidebarWorkspaceSnapshot?
+    private var isUserInitiatedComposeTabChange = false
     @Published private(set) var activeComposeTabID: UUID? {
         didSet {
             guard oldValue != activeComposeTabID else { return }
@@ -81,7 +82,8 @@ class PromptViewModel: ObservableObject {
                 object: nil,
                 userInfo: [
                     "tabID": activeComposeTabID as Any,
-                    "windowID": windowID
+                    "windowID": windowID,
+                    "userInitiated": isUserInitiatedComposeTabChange
                 ]
             )
         }
@@ -1477,7 +1479,10 @@ class PromptViewModel: ObservableObject {
         sidebarWorkspaceSnapshot = snapshot
     }
 
-    func setActiveComposeTabID(_ id: UUID?) {
+    func setActiveComposeTabID(_ id: UUID?, userInitiated: Bool = false) {
+        let previous = isUserInitiatedComposeTabChange
+        isUserInitiatedComposeTabChange = userInitiated
+        defer { isUserInitiatedComposeTabChange = previous }
         activeComposeTabID = id
     }
 

@@ -67,7 +67,7 @@ final class AppDeepLinkRouter {
     private var spotlightRequestGeneration: UInt64 = 0
     private var spotlightRequestCancel: (() -> Void)?
     private var spotlightCancellationObservers: Set<AnyCancellable> = []
-    private var activeSpotlightOwnedTabSwitch: (windowID: Int, tabID: UUID, generation: UInt64)?
+    private var observedSpotlightWorkspaceSwitchWindowIDs: Set<Int> = []
     #if DEBUG
         var test_spotlightBeforeHydrationHook: (@MainActor (SpotlightWindowItemID) async -> Void)?
         var test_spotlightBeforeTabSwitchHook: (@MainActor (SpotlightWindowItemID) async -> Void)?
@@ -1212,10 +1212,10 @@ final class AppDeepLinkRouter {
 
     func cancelSpotlightNavigation() {
         spotlightRequestGeneration &+= 1
-        activeSpotlightOwnedTabSwitch = nil
         spotlightRequestCancel?()
         spotlightRequestCancel = nil
         spotlightCancellationObservers.removeAll()
+        observedSpotlightWorkspaceSwitchWindowIDs.removeAll()
     }
 
     func receiveSpotlightItem(_ itemID: SpotlightWindowItemID) {
@@ -1244,6 +1244,7 @@ final class AppDeepLinkRouter {
 
     private func installSpotlightCancellationObservers(for generation: UInt64) {
         spotlightCancellationObservers.removeAll()
+        observedSpotlightWorkspaceSwitchWindowIDs.removeAll()
 
         spotlightNotificationCenter.publisher(for: NSApplication.didResignActiveNotification)
             .sink { [weak self] _ in
@@ -1263,41 +1264,40 @@ final class AppDeepLinkRouter {
             }
             .store(in: &spotlightCancellationObservers)
 
-        let handleComposeTabChanged: (Notification) -> Void = { [weak self] notification in
+        let handleUserTabNavigation: (Notification, Bool) -> Void = { [weak self] notification, requireUserInitiatedFlag in
             guard let self, spotlightRequestGeneration == generation,
                   let windowID = notification.userInfo?["windowID"] as? Int,
                   windowStatesManager.indexedRegisteredWindow(withID: windowID) != nil
             else { return }
-            let tabID = notification.userInfo?["tabID"] as? UUID
-            if let owned = activeSpotlightOwnedTabSwitch,
-               owned.generation == generation,
-               owned.windowID == windowID,
-               owned.tabID == tabID
-            {
+            if requireUserInitiatedFlag, (notification.userInfo?["userInitiated"] as? Bool) != true {
                 return
             }
             cancelSpotlightNavigation()
         }
-        NotificationCenter.default.publisher(for: .activeComposeTabChanged)
-            .sink(receiveValue: handleComposeTabChanged)
-            .store(in: &spotlightCancellationObservers)
-        if spotlightNotificationCenter !== NotificationCenter.default {
-            spotlightNotificationCenter.publisher(for: .activeComposeTabChanged)
-                .sink(receiveValue: handleComposeTabChanged)
+        let centers: [NotificationCenter] = spotlightNotificationCenter === NotificationCenter.default
+            ? [NotificationCenter.default]
+            : [NotificationCenter.default, spotlightNotificationCenter]
+        for center in centers {
+            center.publisher(for: .activeComposeTabChanged)
+                .sink { handleUserTabNavigation($0, true) }
+                .store(in: &spotlightCancellationObservers)
+            center.publisher(for: .composerActivationRequested)
+                .sink { handleUserTabNavigation($0, false) }
                 .store(in: &spotlightCancellationObservers)
         }
 
+        attachSpotlightWorkspaceSwitchObservers(for: generation)
+    }
+
+    private func attachSpotlightWorkspaceSwitchObservers(for generation: UInt64) {
+        guard spotlightRequestGeneration == generation else { return }
         for window in windowStatesManager.allWindows where !window.isClosing {
-            window.workspaceManager.$activeWorkspaceID.dropFirst()
-                .sink { [weak self] _ in
-                    guard let self, spotlightRequestGeneration == generation else { return }
-                    cancelSpotlightNavigation()
-                }
-                .store(in: &spotlightCancellationObservers)
+            guard observedSpotlightWorkspaceSwitchWindowIDs.insert(window.windowID).inserted else { continue }
             window.workspaceManager.$activeWorkspaceSwitch.dropFirst()
-                .filter { $0 != nil }
-                .sink { [weak self] _ in
-                    guard let self, spotlightRequestGeneration == generation else { return }
+                .sink { [weak self] activity in
+                    guard let self, spotlightRequestGeneration == generation,
+                          let activity, activity.reason != "restore"
+                    else { return }
                     cancelSpotlightNavigation()
                 }
                 .store(in: &spotlightCancellationObservers)
@@ -1319,9 +1319,9 @@ final class AppDeepLinkRouter {
     ) async -> SpotlightRouteOutcome {
         defer {
             if spotlightRequestGeneration == generation {
-                activeSpotlightOwnedTabSwitch = nil
                 spotlightRequestCancel = nil
                 spotlightCancellationObservers.removeAll()
+                observedSpotlightWorkspaceSwitchWindowIDs.removeAll()
             }
         }
 
@@ -1358,6 +1358,7 @@ final class AppDeepLinkRouter {
         guard isSpotlightRequestCurrent(generation) else { return .cancelled }
         await windowStatesManager.waitForWindowRestoreBeforeWorkspaceLink(workspaceID: workspaceID)
         guard isSpotlightRequestCurrent(generation) else { return .cancelled }
+        attachSpotlightWorkspaceSwitchObservers(for: generation)
         guard let target = eligibleSpotlightWindow(sceneID: sceneID, workspaceID: workspaceID) else {
             reconcileSpotlightStaleHitIfCurrent(itemID, generation: generation)
             return .stale
@@ -1395,6 +1396,7 @@ final class AppDeepLinkRouter {
 
         await windowStatesManager.waitForWindowRestoreBeforeWorkspaceLink(workspaceID: workspaceID)
         guard isSpotlightRequestCurrent(generation) else { return .cancelled }
+        attachSpotlightWorkspaceSwitchObservers(for: generation)
         if spotlightDeletionRegistry.isPermanentlyDeleted(sessionID: sessionID) {
             reconcileSpotlightStaleHitIfCurrent(itemID, generation: generation)
             return .stale
@@ -1510,11 +1512,6 @@ final class AppDeepLinkRouter {
                 guard isSpotlightRequestCurrent(generation) else { return .cancelled }
             }
         #endif
-        defer {
-            if activeSpotlightOwnedTabSwitch?.generation == generation {
-                activeSpotlightOwnedTabSwitch = nil
-            }
-        }
         let routeResult = await targetWindow.navigateAgentDeepLinkTab(
             tabID,
             sessionID: sessionID,
@@ -1532,10 +1529,6 @@ final class AppDeepLinkRouter {
                     tabID: tabID,
                     sessionID: sessionID
                 )
-            },
-            onWillSwitchTab: { [weak self] in
-                guard let self, spotlightRequestGeneration == generation else { return }
-                activeSpotlightOwnedTabSwitch = (windowID: targetWindow.windowID, tabID: tabID, generation: generation)
             }
         )
 
@@ -1701,12 +1694,6 @@ final class AppDeepLinkRouter {
                     }
                 #endif
                 if targetWindow.promptManager.activeComposeTabID != route.tabID {
-                    self.activeSpotlightOwnedTabSwitch = (windowID: targetWindow.windowID, tabID: route.tabID, generation: generation)
-                    defer {
-                        if self.activeSpotlightOwnedTabSwitch?.generation == generation {
-                            self.activeSpotlightOwnedTabSwitch = nil
-                        }
-                    }
                     await targetWindow.promptManager.switchComposeTab(route.tabID, focusIntent: .preservesLiveText)
                 }
             },
