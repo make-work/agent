@@ -277,6 +277,78 @@ final class AgentQuietCheckInLifecycleTests: XCTestCase {
         }
     }
 
+    func testAntigravityLegacyUsageRequiresValidCountsAndClosedCost() async throws {
+        let request = ACPRunRequest(agentKind: .antigravity, modelString: nil, workspacePath: nil, resumeSessionID: nil, attachments: [], taskLabelKind: nil)
+        let valid: [String: Any] = ["amount": 0.25, "currency": "USD"]
+        let variants: [([String: Any], Bool)] = [
+            (["used": 0, "size": 1024, "cost": valid], true),
+            (["used": -1], false), (["size": true], false), (["used": 1.0], false),
+            (["cost": 0.25], false), (["cost": NSNull()], false),
+            (["cost": valid.merging(["toolCallId": "x"]) { _, new in new }], false),
+            (["cost": ["amount": true, "currency": "USD"]], false),
+            (["cost": ["amount": -1, "currency": "USD"]], false),
+            (["cost": ["amount": Double.infinity, "currency": "USD"]], false),
+            (["cost": ["amount": 0, "currency": " "]], false)
+        ]
+        for (fields, neutral) in variants {
+            let controller = try ACPAgentSessionController(provider: antigravityReplayProvider(), runRequest: request)
+            var update = fields
+            update["sessionUpdate"] = "usage_update"
+            let events = await controller.test_replayQuietNotifications(
+                [("session/update", ["sessionId": "current", "update": update])], sessionID: "current", loadReplay: false
+            )
+            XCTAssertEqual(events.contains { event in
+                guard case let .stream(result) = event else { return false }
+                return result.antigravityQuietEvidence == .rejectedUsage
+            }, !neutral, "\(fields)")
+        }
+    }
+
+    func testAntigravityUsageMetadataVetoIsClosedAndFirstReasonWins() async throws {
+        let request = ACPRunRequest(agentKind: .antigravity, modelString: nil, workspacePath: nil, resumeSessionID: nil, attachments: [], taskLabelKind: nil)
+        let counts: [String: Any] = ["inputTokens": 22233, "outputTokens": 35, "cachedReadTokens": 0, "cachedWriteTokens": 0, "thoughtTokens": 29, "totalTokens": 22268]
+        func usage(_ metadata: [String: Any]) -> [String: Any] {
+            ["sessionUpdate": "usage_update", "used": 22268, "size": 1_048_576, "_meta": metadata]
+        }
+        func modified(_ key: String, _ value: Any?) -> [String: Any] {
+            var copy = counts
+            copy[key] = value
+            return usage(["antigravity": ["turnUsage": copy]])
+        }
+        let valid = usage(["antigravity": ["turnUsage": counts]])
+        let invalid = [
+            valid.merging(["content": "unexpected"]) { _, new in new },
+            valid.merging(["cost": 0]) { _, new in new },
+            valid.merging(["used": true]) { _, new in new },
+            valid.merging(["size": 1.5]) { _, new in new },
+            valid.merging(["_meta": NSNull()]) { _, new in new },
+            usage(["antigravity": ["turnUsage": counts], "future": 1]),
+            usage(["antigravity": ["turnUsage": counts, "toolCallId": "x"]]),
+            modified("rawInput", 0), modified("inputTokens", nil), modified("inputTokens", true),
+            modified("inputTokens", 1.0), modified("inputTokens", 1.5), modified("inputTokens", -1), modified("inputTokens", "1")
+        ]
+        let tool: [String: Any] = ["sessionUpdate": "tool_call", "toolCallId": "call", "name": "read_file", "status": "in_progress"]
+        for (index, update) in ([valid] + invalid + [tool]).enumerated() {
+            let controller = try ACPAgentSessionController(provider: antigravityReplayProvider(), runRequest: request)
+            let events = await controller.test_replayQuietNotifications(
+                [("session/update", ["sessionId": "current", "update": update])], sessionID: "current", loadReplay: false
+            )
+            let (_, session, owner, _) = fixture(.antigravity)
+            for case let .stream(result) in events {
+                session.noteAcceptedStream(result, owner: owner)
+            }
+            if index == 0 {
+                XCTAssertFalse(session.quietLedger.hasOrdinaryOccurrence(owner: owner))
+                continue
+            }
+            XCTAssertTrue(session.quietLedger.hasOrdinaryOccurrence(owner: owner))
+            session.noteAcceptedTaskInput()
+            let expected = update["_meta"] == nil ? "tool" : "rejectedUsage"
+            let summary = try XCTUnwrap(session.quietLedger.tokenEvidenceSummary(owner: owner))
+            XCTAssertTrue(summary.hasSuffix(" veto=\(expected)"), summary)
+        }
+    }
+
     func testAntigravityRawUpdatesCannotHideDiscardedContent() async throws {
         let request = ACPRunRequest(agentKind: .antigravity, modelString: nil, workspacePath: nil, resumeSessionID: nil, attachments: [], taskLabelKind: nil)
         let token: [String: Any] = ["type": "text", "text": "[rp:noop]"]
@@ -510,6 +582,7 @@ final class AgentQuietCheckInLifecycleTests: XCTestCase {
             print(json.dumps({"jsonrpc": "2.0", **frame}), flush=True)
         def update(kind, **fields):
             send(method="session/update", params={"sessionId": "restored", "update": {"sessionUpdate": kind, **fields}})
+        turn = 0
         for line in sys.stdin:
             request = json.loads(line)
             if "id" not in request:
@@ -523,13 +596,25 @@ final class AgentQuietCheckInLifecycleTests: XCTestCase {
                 update("tool_call_update", toolCallId="historical", status="completed")
                 send(id=id, result={})
             elif method == "session/prompt":
+                turn += 1
+                # agy 1.5.32 zero-tool turn, with synthetic command names and title.
+                usage = dict(inputTokens=22233, outputTokens=35, cachedReadTokens=0,
+                             cachedWriteTokens=0, thoughtTokens=29, totalTokens=22268)
+                update("available_commands_update", availableCommands=[
+                    dict(name=f"command-{i}", description="Command") for i in range(173)])
+                update("usage_update", used=0, size=1048576)
                 update("session_info_update", title="Routine check-in")
-                update("available_commands_update", availableCommands=[])
-                update("usage_update", used=100, size=1000)
-                update("config_option_update", configOptions=[])
-                update("agent_message_chunk", content={"type": "text", "text": "[rp:"})
-                update("agent_message_chunk", content={"type": "text", "text": "noop]"})
-                send(id=id, result={"stopReason": "end_turn"})
+                if turn == 2:
+                    update("available_commands_update", availableCommands=[dict(name="search", description="Search", input={"hint": "term"})])
+                    update("config_option_update", configOptions=[])
+                    update("agent_thought_chunk", content={"type": "text", "text": "Checking"}, messageId="step-0")
+                    update("agent_message_chunk", content={"type": "text", "text": "[rp:"})
+                    update("agent_message_chunk", content={"type": "text", "text": "noop]"})
+                else:
+                    reply = "[rp:noop]" if turn == 1 else "Work completed"
+                    update("agent_message_chunk", content={"type": "text", "text": reply}, messageId="step-1")
+                update("usage_update", used=22268, size=1048576, _meta={"antigravity": {"turnUsage": usage}})
+                send(id=id, result={"stopReason": "end_turn", "usage": usage})
             else:
                 send(id=id, result={})
         """#.write(to: script, atomically: true, encoding: .utf8)
@@ -545,7 +630,7 @@ final class AgentQuietCheckInLifecycleTests: XCTestCase {
         let ordinaryTurn = try XCTUnwrap(f.session.transcript.turns.last)
         let initialCompletedAt = try XCTUnwrap(f.session.quietLedger.baseline(owner: f.owner)?.local.completedAt)
         var previousWakeIDs: Set<UUID> = []
-        for wake in 1 ... 2 {
+        for wake in 1 ... 3 {
             if wake > 1 {
                 try f.beginNextAttempt()
                 let prepared = await controller.prepareForNextTurn()
@@ -580,6 +665,8 @@ final class AgentQuietCheckInLifecycleTests: XCTestCase {
             let runID = try XCTUnwrap(f.session.runID)
             let existingSourceCallback = f.session.onSourceItemsChanged
             var observedSeal = false
+            var eligible: Bool?
+            f.session.test_observeQuietSealEligibility = { eligible = $0 }
             f.session.onSourceItemsChanged = { session, mutation in
                 existingSourceCallback?(session, mutation)
                 if case .metadataRange = mutation,
@@ -595,6 +682,15 @@ final class AgentQuietCheckInLifecycleTests: XCTestCase {
                 await runner.testConsumeQuietEvents(streamed, session: f.session, runID: runID, owner: owner)
             }
             f.session.onSourceItemsChanged = existingSourceCallback
+            XCTAssertEqual(eligible, true)
+            if wake == 3 {
+                XCTAssertFalse(observedSeal)
+                XCTAssertEqual(f.session.items.last?.text, "Work completed")
+                XCTAssertNil(f.session.items.last?.quietCheckInWakeID)
+                XCTAssertEqual(Set(f.session.items.compactMap(\.quietCheckInWakeID)), previousWakeIDs)
+                XCTAssertEqual(f.session.quietLedger.facts, .init(settledThrough: 3, ordinaryThrough: 3))
+                continue
+            }
             XCTAssertTrue(observedSeal)
             XCTAssertEqual(f.session.quietLedger.facts, .init(settledThrough: UInt64(wake), ordinaryThrough: 0))
             XCTAssertEqual(f.session.derivedTranscriptSyncState, AgentSessionTranscriptRuntime.syncState(for: f.session, projectionProtection: f.session.transcriptProjectionProtection))

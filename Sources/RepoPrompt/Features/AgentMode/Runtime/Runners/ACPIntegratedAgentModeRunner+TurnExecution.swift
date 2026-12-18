@@ -100,7 +100,7 @@ extension ACPIntegratedAgentModeRunner {
             if session.quietLedger.provider(owner: owner) != .init(agentKind: runRequest.agentKind)
                 || controller.providerID != runRequest.agentKind.acpProviderID || session.acpController !== controller
             {
-                session.quietLedger.noteOccurrence(owner: owner)
+                session.quietLedger.noteOccurrence(owner: owner, reason: .provider)
             }
         }
         // The exact framed note is the whole provider input and must not be decorated.
@@ -175,10 +175,14 @@ extension ACPIntegratedAgentModeRunner {
             hooks.persistence.scheduleSave(session)
         }
 
-        if let owner = session.activeRunOwnership, session.quietLedger.quietMode(owner: owner) == .exactZeroToolToken,
-           !antigravityHostIsDrained(runID) || toolTrackingState.tracker(for: session.tabID, ownership: owner, runID: runID)?.isTracking(runID: runID, attemptID: owner.attemptID) != true
+        if let owner = session.activeRunOwnership, session.isCurrentRunAttemptForCurrentBinding(owner),
+           session.quietLedger.quietMode(owner: owner) == .exactZeroToolToken
         {
-            session.noteAcceptedTaskInput()
+            if !antigravityHostIsDrained(runID) {
+                session.quietLedger.noteOccurrence(owner: owner, reason: .hostBusy)
+            } else if toolTrackingState.tracker(for: session.tabID, ownership: owner, runID: runID)?.isTracking(runID: runID, attemptID: owner.attemptID) != true {
+                session.quietLedger.noteOccurrence(owner: owner, reason: .tracker)
+            }
         }
         validateQuietProvider()
         if let owner = session.activeRunOwnership, owner.attemptID == runAttemptID {
