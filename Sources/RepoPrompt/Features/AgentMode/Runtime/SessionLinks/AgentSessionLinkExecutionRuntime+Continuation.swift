@@ -162,7 +162,8 @@ extension AgentSessionLinkExecutionRuntime {
         session.noteAcceptedTaskInput() // User and lane-update continuations reuse, never reset, the attempt.
         let released = inputProof.map { proof in
             agentSessionLinkHandoffProviderInput(
-                for: session, dispatchID: claim?.dispatchID ?? .waitingContinuation(waitID: waitID), claim: claim, proof: proof
+                for: session, dispatchID: claim?.dispatchID ?? .waitingContinuation(waitID: waitID),
+                claim: claim, proof: proof, isInstructionResult: true
             )
         }
         guard released?.mustAbortDispatch != true else { return false }

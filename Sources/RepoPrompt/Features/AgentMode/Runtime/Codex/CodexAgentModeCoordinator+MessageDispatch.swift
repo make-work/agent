@@ -871,12 +871,17 @@ extension CodexAgentModeCoordinator {
                                 serviceTier: physicalSelection.serviceTier
                             ) {
                                 if announcing { throw CancellationError() }
-                                guard let claim = releasedMonitoringClaim, claim.requiresProviderInputProof || released?.disclosedLocalInputs == true else { return nil }
+                                guard let released else { return nil } // Standalone self-compaction notes stay byte-exact.
                                 guard ownsPhysicalSendAfterProof(allowSelfNote: false), let linkExecutionRuntime else { throw CancellationError() }
-                                releasedMonitoringClaim = try linkExecutionRuntime.agentSessionLinkRetryPendingBaseline(
-                                    for: session, dispatchID: promptDispatchID, claim: claim, proof: proof
+                                if let claim = releasedMonitoringClaim, claim.requiresProviderInputProof || released.disclosedLocalInputs {
+                                    releasedMonitoringClaim = try linkExecutionRuntime.agentSessionLinkRetryPendingBaseline(
+                                        for: session, dispatchID: promptDispatchID, claim: claim, proof: proof
+                                    )
+                                }
+                                let baseline = released.retryText(
+                                    text, baseline: releasedMonitoringClaim,
+                                    operatorHere: linkExecutionRuntime.operatorIsHere(for: session, dispatchID: promptDispatchID)
                                 )
-                                let baseline = AgentSessionLinkPromptComposer.decorated(text, with: releasedMonitoringClaim)
                                 let retry = parkedNote.map { $0.frame + "\n\n" + baseline } ?? baseline
                                 return oracleAwareness?.decorating(retry) ?? retry
                             }

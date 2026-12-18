@@ -321,7 +321,13 @@ extension WindowRoutingService {
     func listBindContextWindows(
         filterWindowID: Int?,
         currentWindowID: Int?,
-        bindingSummary: MCPBindContextBindingSummary
+        bindingSummary: MCPBindContextBindingSummary,
+        presenceState: @MainActor (Int, UUID?, UUID?) -> String? = { windowID, workspaceID, activeContextID in
+            guard let presence = WindowOperatorPresence.lookup(windowID: windowID),
+                  let target = presence.target, target.workspaceID == workspaceID, target.tabID == activeContextID,
+                  WindowOperatorPresence.lookup(sessionID: target.sessionID) === presence else { return nil }
+            return presence.state
+        }
     ) throws -> [MCPBindContextWindowSummary] {
         let windows = windowStates.allWindows
         let dormant = windowStates.dormantHosts.filter(\.allowsMCPTools)
@@ -357,11 +363,9 @@ extension WindowRoutingService {
                 workspace: workspace.map { MCPBindContextWorkspaceSummary(id: $0.id, name: Self.bindContextWorkspaceDisplayName($0) ?? $0.name) },
                 activeContextID: activeContextID,
                 tabs: tabSummaries,
-                operatorPresence: WindowOperatorPresence.lookup(windowID: window.windowID).flatMap { presence in
-                    guard let target = presence.target, target.workspaceID == workspaceID, target.tabID == activeContextID,
-                          WindowOperatorPresence.lookup(sessionID: target.sessionID) === presence else { return nil }
-                    return ["state": presence.state]
-                }
+                operatorPresence: window.mcpServer.windowToolsEnabled
+                    ? presenceState(window.windowID, workspaceID, activeContextID).map { ["state": $0] }
+                    : nil
             )
         }
         return live + dormant.compactMap { host in

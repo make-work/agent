@@ -10201,11 +10201,49 @@ final class AgentSessionLinkAutoWakeTests: XCTestCase {
         XCTAssertFalse(session.items.contains { $0.recoveryDiagnostic?.reason == "providerSwitch" && $0.recoveryDiagnostic?.outcome == "sent" })
     }
 
+    private func installOperatorHere(_ fixture: Fixture) throws -> WindowOperatorPresence {
+        let endpoint = try AgentSessionLinkEndpointTestSupport.endpoint(fixture.viewModel, tabID: fixture.tabID)
+        let binding = try XCTUnwrap(fixture.session.persistentSessionBindingIdentity)
+        let owner = AgentWorkspaceSessionIndexStore.SessionIndexOwner(workspaceID: endpoint.workspaceID, activationEpoch: 1)
+        let presence = WindowOperatorPresence(index: .init())
+        presence.install(windowID: endpoint.windowID, pane: .init(
+            owner: .owner(owner), tabID: binding.tabID, sessionActivationGeneration: 1,
+            scope: .init(
+                owner: owner, tabID: binding.tabID, sessionIdentity: ObjectIdentifier(fixture.session),
+                binding: binding, bindingTransitionGeneration: fixture.session.bindingTransitionGeneration
+            )
+        ))
+        presence.setHere(true)
+        let runtime = fixture.viewModel.linkExecutionRuntime
+        runtime.operatorPresenceLookup = { $0 == binding.sessionID ? presence : nil }
+        XCTAssertTrue(runtime.operatorIsHere(for: fixture.session, dispatchID: .acpPromptTurn(runAttemptID: UUID())))
+        return presence
+    }
+
+    func testQueuedInstructionOmitsOperatorPresenceAndAcceptsOversightClaim() async throws {
+        let fixture = try makeFixture()
+        let presence = try installOperatorHere(fixture)
+        defer { presence.clear() }
+        try publishInventory(fixture, revision: 1)
+        fixture.session.pendingInstructions = [.providerOnly("queued instruction")]
+
+        let response = try await fixture.viewModel.waitForNextUserInstruction(tabID: fixture.tabID, timeoutSeconds: 5)
+        let text = try XCTUnwrap(response.text)
+        XCTAssertTrue(text.contains("queued instruction"))
+        XCTAssertTrue(text.contains(AgentSessionLinkPrompts.envelopeTag))
+        XCTAssertFalse(text.contains("<operator_presence"))
+        XCTAssertNil(fixture.viewModel.linkExecutionRuntime.agentSessionLinkPromptClaim(
+            for: fixture.session, dispatchID: .waitingContinuation(waitID: UUID())
+        ))
+    }
+
     func testWaitingContinuationPreservesSystemOriginWithoutUserAttribution() async throws {
         let fixture = try makeFixture()
         // This assertion also covers Claude's non-Codex token accounting; the generic fixture uses
         // OpenCode only to keep unrelated exact-catalog readiness out of admission tests.
         fixture.session.selectedAgent = .claudeCode
+        let presence = try installOperatorHere(fixture)
+        defer { presence.clear() }
         #if DEBUG
             let projection = try publishCatalogProjection(
                 fixture,
@@ -10250,6 +10288,10 @@ final class AgentSessionLinkAutoWakeTests: XCTestCase {
         guard case let .laneUpdateAutoWake(wakeID) = response.origin else {
             return XCTFail("expected the waiting continuation to preserve lane-update origin")
         }
+        let text = try XCTUnwrap(response.text)
+        XCTAssertTrue(text.contains(AgentSessionLinkPrompts.statusChangeEnvelopeTag))
+        XCTAssertFalse(text.contains("<operator_presence"))
+        XCTAssertFalse(fixture.viewModel.linkExecutionRuntime.agentSessionLinkPromptClaimStore.isPending(waitingClaim))
 
         XCTAssertEqual(fixture.session.lastUserMessageAt, priorUserActivity)
         XCTAssertEqual(fixture.session.items.count(where: { $0.kind == .user }), userRowsBefore)

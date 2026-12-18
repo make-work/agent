@@ -29,7 +29,8 @@ extension AgentSessionLinkExecutionRuntime {
     }
 
     func operatorIsHere(for session: TabSession, dispatchID: AgentSessionLinkPromptDispatchID) -> Bool {
-        guard !dispatchID.isHeadlessRun, Self.supportsPresence(session), let id = session.activeAgentSessionID,
+        guard commands.isAvailable(), !dispatchID.isHeadlessRun, Self.supportsPresence(session),
+              let id = session.activeAgentSessionID,
               let presence = operatorPresenceLookup(id), presence.state == "here",
               let target = presence.target, target.tabID == session.tabID, sessions[target.tabID] === session,
               let endpoint = agentSessionLinkObserverEndpoint(tabID: target.tabID), endpoint.sessionID == id,

@@ -134,6 +134,15 @@ package enum AgentSessionLinkProviderInputRelease {
 
         package func text(_ undecorated: String) -> String {
             if announced { return #"<operator_presence state="here" announced="true" />"# }
+            return text(undecorated, fragment: fragment, operatorHere: operatorHere)
+        }
+
+        /// Keep the released quiet instruction, but never replay optional Read input or the first presence sample.
+        package func retryText(_ undecorated: String, baseline: AgentSessionLinkOutboundPromptClaim?, operatorHere: Bool) -> String {
+            text(undecorated, fragment: baseline?.fragment, operatorHere: operatorHere)
+        }
+
+        private func text(_ undecorated: String, fragment: String?, operatorHere: Bool) -> String {
             let prefix = operatorHere ? #"<operator_presence state="here" />"# + "\n" : ""
             let composed = fragment.map { AgentSessionLinkPromptComposer.decorated(undecorated, fragment: $0) } ?? undecorated
             return prefix + composed + (periodicQuietInstruction ?? "")

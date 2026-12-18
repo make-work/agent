@@ -602,16 +602,21 @@ extension CodexAgentModeCoordinator {
                     reasoningEffort: head.reasoningEffort,
                     serviceTier: head.serviceTier
                 ) {
-                    guard let claim = carryingClaim, claim.requiresProviderInputProof || released?.disclosedLocalInputs == true else { return nil }
-                    guard ownsFallbackDispatch(), !Task.isCancelled, head.externalInputFence?.isCurrent() != false,
+                    guard head.externalInputFence?.isOperatorAnnouncement != true, let released,
+                          ownsFallbackDispatch(), !Task.isCancelled, head.externalInputFence?.isCurrent() != false,
                           head.stopFence?.permitsStart(of: session) ?? true, reconnectLaunchInput?.isCurrent(for: session) != false,
                           session.codexControllerFeatureState?.computerUseEnabled != true, let linkExecutionRuntime,
                           linkExecutionRuntime.agentSessionLinkHasCurrentProviderInputRoute(for: session, qualification: qualification)
                     else { throw CancellationError() }
-                    carryingClaim = try linkExecutionRuntime.agentSessionLinkRetryPendingBaseline(
-                        for: session, dispatchID: promptDispatchID, claim: claim, proof: inputProof
+                    if let claim = carryingClaim, claim.requiresProviderInputProof || released.disclosedLocalInputs {
+                        carryingClaim = try linkExecutionRuntime.agentSessionLinkRetryPendingBaseline(
+                            for: session, dispatchID: promptDispatchID, claim: claim, proof: inputProof
+                        )
+                    }
+                    let retry = released.retryText(
+                        head.providerText, baseline: carryingClaim,
+                        operatorHere: linkExecutionRuntime.operatorIsHere(for: session, dispatchID: promptDispatchID)
                     )
-                    let retry = AgentSessionLinkPromptComposer.decorated(head.providerText, with: carryingClaim)
                     return oracle?.decorating(retry) ?? retry
                 }
             }

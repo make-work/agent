@@ -521,6 +521,50 @@ final class ACPToolObservationCorrelationTests: XCTestCase {
 
 @MainActor
 final class ACPIntegratedAgentModeRunnerExecutionTests: XCTestCase {
+    func testACPAnnouncementDispatchesOnPromptWriteBeforeTerminalFailure() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let script = try AgentSessionLinkACPServerScript.write(to: directory)
+        let gate = try AgentSessionLinkACPResponseGate(directory: directory)
+        defer { gate.release() }
+        let provider = AgentSessionLinkCapturingACPProvider(providerID: .devin, commandPath: script.path, environment: [
+            "ACP_HOLD_METHOD": "session/prompt", "ACP_RESPONSE_GATE": gate.path, "ACP_FAIL_METHOD": "session/prompt"
+        ])
+        let harness = AgentSessionLinkRunnerHarness(
+            headlessProviderFactory: { _, _ in AgentSessionLinkCapturingHeadlessProvider() },
+            acpProviderFactory: { _, _ in provider }, workspacePath: directory.path
+        )
+        let session = try harness.makeBoundSession(agent: .devin)
+        let origin = try harness.startCommand(for: session)
+        let observation = AgentRunDispatchObservation()
+        let recorder = AgentRunStartOutcomeRecorder()
+        recorder.dispatchObservation = observation
+        let launch = try AgentProviderLaunchInput(
+            origin: origin, workspace: harness.workspace, bindings: [], resourcesAreCurrent: { true }, validateResources: { true }
+        ).retainingDispatchAuthority(AgentDispatchFence(isOperatorAnnouncement: true) { true }, observation: observation)
+        await harness.composition.startRun(
+            tabID: session.tabID, session: session, origin: origin, providerLaunchInput: launch,
+            initialUserMessage: "", initialMessageForRun: "", attachments: [], startOutcome: recorder
+        )
+        let controller = try XCTUnwrap(session.acpController)
+        addTeardownBlock { await controller.shutdown() }
+        let run = try XCTUnwrap(session.agentTask)
+        try await gate.waitUntilEntered()
+        let dispatched = expectation(description: "Announce returns while session/prompt is held")
+        Task {
+            let outcome = await observation.outcome()
+            XCTAssertEqual(outcome, .dispatched)
+            dispatched.fulfill()
+        }
+        await fulfillment(of: [dispatched], timeout: 3)
+        XCTAssertTrue(session.runState.isActive)
+        gate.release()
+        await run.value
+        XCTAssertEqual(session.runState, .failed)
+        session.saveDebounceTask?.cancel()
+    }
+
     func testObservedACPRefusalCannotBorrowActiveSuccessorDuringValidation() async throws {
         let harness = AgentSessionLinkRunnerHarness(headlessProviderFactory: { _, _ in AgentSessionLinkCapturingHeadlessProvider() })
         let session = try harness.makeBoundSession(agent: .devin)

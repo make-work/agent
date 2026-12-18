@@ -236,6 +236,8 @@ extension ACPIntegratedAgentModeRunner {
             }
             let writeReceipt = ACPAgentSessionController.PromptWriteReceipt { [weak session, weak activeLedger, weak delivery = startOutcome?.acpInitialDelivery] in
                 Task { @MainActor in
+                    // Announce waits for the complete prompt write, not the provider's terminal response.
+                    if announcing { dispatchObservation?.confirmDispatch() }
                     delivery?.finish()
                     guard let session, let activeLedger,
                           session.acpSteeringAttemptLedger === activeLedger
@@ -264,7 +266,12 @@ extension ACPIntegratedAgentModeRunner {
                     dispatchObservation?.confirmNotAttempted()
                     recordUnwrittenPrompt(session: session, carry: carry, oversightDispatch: oversightDispatch)
                 } else {
-                    dispatchObservation?.finish()
+                    // A fast failure can reach the main actor before the write callback above.
+                    if announcing, writeReceipt.wasWritten {
+                        dispatchObservation?.confirmDispatch()
+                    } else {
+                        dispatchObservation?.finish()
+                    }
                     await recordPromptFailure(session: session, controller: controller, carry: carry, oversightDispatch: oversightDispatch)
                 }
                 throw error

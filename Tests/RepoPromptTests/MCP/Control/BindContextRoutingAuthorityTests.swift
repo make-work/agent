@@ -671,6 +671,27 @@ final class BindContextRoutingAuthorityTests: XCTestCase {
     }
 
     @MainActor
+    func testListOmitsOperatorPresenceOnlyForMCPDisabledWindow() async throws {
+        let enabled = try await makeWindow(activeWorkspace: workspace(name: "A", root: "/tmp/repoprompt-bind-a", contextID: UUID()))
+        let disabled = try await makeWindow(activeWorkspace: workspace(name: "B", root: "/tmp/repoprompt-bind-b", contextID: UUID()))
+        let routing = installWindows([enabled, disabled])
+        enabled.mcpServer.updateWindowToolsEnabled(true)
+        defer { enabled.mcpServer.updateWindowToolsEnabled(false) }
+        disabled.mcpServer.updateWindowToolsEnabled(false)
+        let binding = await routing.currentBindingSummary(for: nil)
+        let rows = try routing.listBindContextWindows(
+            filterWindowID: nil, currentWindowID: enabled.windowID, bindingSummary: binding
+        ) { windowID, _, _ in
+            XCTAssertEqual(windowID, enabled.windowID, "Disabled windows must not even sample presence")
+            return "here"
+        }
+        let a = try XCTUnwrap(rows.first { $0.windowID == enabled.windowID })
+        let b = try XCTUnwrap(rows.first { $0.windowID == disabled.windowID })
+        XCTAssertEqual(a.operatorPresence, ["state": "here"])
+        XCTAssertNil(b.operatorPresence)
+    }
+
+    @MainActor
     func testContextIDBindIgnoresPreferredInactiveWorkspaceMatch() async throws {
         let contextID = UUID()
         let target = workspace(name: "Target", root: "/tmp/repoprompt-bind-target", contextID: contextID)
