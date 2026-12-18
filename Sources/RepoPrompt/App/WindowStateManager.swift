@@ -146,6 +146,7 @@ class WindowStatesManager: ObservableObject {
     /// Prevent accidental secondary instances
     let agentRuntimeStore: AgentSessionRuntimeStore
     let linkCensuses = NSMapTable<NSUUID, AgentSessionLinkCensusStore>.strongToWeakObjects()
+    weak var spotlightObserver: (any WindowStatesSpotlightObserving)?
 
     private init(
         windowSessionFileURL: URL = WindowSessionStore.sessionFileURL(),
@@ -487,6 +488,7 @@ class WindowStatesManager: ObservableObject {
     private var lastUserFocusedAtByWindowID: [Int: Date] = [:]
     #if DEBUG
         private var legacyTestUnclaimedRestoreEntries: [WindowSessionEntry]?
+        var test_onWorkspaceLinkRestoreWaiterInstalled: (@MainActor (UUID) -> Void)?
     #endif
     private var explicitlyClosingWindowIDs: Set<Int> = []
     /// A closing window may leave `allWindows` before app termination starts. Weak retention
@@ -576,6 +578,9 @@ class WindowStatesManager: ObservableObject {
                     workspaceLinkRestoreWaiters[id] = WorkspaceLinkRestoreWaiter(
                         workspaceID: workspaceID, openedWindowID: openedWindowID, continuation: continuation
                     )
+                    #if DEBUG
+                        test_onWorkspaceLinkRestoreWaiterInstalled?(workspaceID)
+                    #endif
                 }
             }
         } onCancel: { [weak self] in
@@ -800,6 +805,7 @@ class WindowStatesManager: ObservableObject {
                     ]
                 )
                 flushDeferredWindowSessionPersistIfRestoreIdle()
+                spotlightObserver?.windowStatesManagerDidSettleRestore(outcome)
             }
             updateWindowRestoreConsumers()
         }
@@ -1204,6 +1210,7 @@ class WindowStatesManager: ObservableObject {
             updateKeyboardShortcutsState()
         }
         updateWindowRestoreConsumers()
+        spotlightObserver?.windowStatesManagerDidRegisterWindow(state, host: scene)
         persistWindowSession(reason: "registerWindow")
         #if DEBUG
             if let registerStartMS {
@@ -1246,6 +1253,7 @@ class WindowStatesManager: ObservableObject {
 
         // Skip notifications and updates during termination to prevent observation crashes
         guard !isTerminating else { return }
+        spotlightObserver?.windowStatesManagerDidUnregisterWindow(state)
         reconcilePendingTabAttachments()
         updateWindowRestoreConsumers()
 

@@ -284,9 +284,17 @@ final class AgentWorkspaceSessionIndexStore: ObservableObject {
         let activationEpoch: UInt64
     }
 
+    enum SessionIndexMembershipChange {
+        case added(UUID)
+        case removed(Set<UUID>)
+        case replaced
+    }
+
     weak var delegate: AgentWorkspaceSessionIndexStoreDelegate?
+    var onSessionIndexMembershipChange: ((SessionIndexMembershipChange) -> Void)?
 
     private var suppressDelegateNotifications = false
+    private var suppressMembershipNotification = false
     private var isApplyingSessionIndexDelta = false
     private var sessionIDsByTabID: [UUID: Set<UUID>] = [:]
     #if DEBUG
@@ -301,6 +309,9 @@ final class AgentWorkspaceSessionIndexStore: ObservableObject {
                 sessionIDsByTabID.removeAll(keepingCapacity: true)
                 for entry in sessionIndex.values {
                     sessionIDsByTabID[entry.tabID, default: []].insert(entry.id)
+                }
+                if !suppressMembershipNotification {
+                    onSessionIndexMembershipChange?(.replaced)
                 }
             }
             guard !suppressDelegateNotifications else { return }
@@ -318,6 +329,9 @@ final class AgentWorkspaceSessionIndexStore: ObservableObject {
     @Published private(set) var sessionListCacheReady: Bool = false {
         didSet {
             guard sessionListCacheReady != oldValue else { return }
+            if !suppressMembershipNotification {
+                onSessionIndexMembershipChange?(.replaced)
+            }
             guard !suppressDelegateNotifications else { return }
             delegate?.sessionIndexStore(self, didChangeStateWithReason: .sessionList)
         }
@@ -736,6 +750,9 @@ final class AgentWorkspaceSessionIndexStore: ObservableObject {
             }
         }
         suppressDelegateNotifications = wasSuppressed
+        if previous == nil, !suppressMembershipNotification {
+            onSessionIndexMembershipChange?(.added(entry.id))
+        }
         if !wasSuppressed {
             delegate?.sessionIndexStore(
                 self,
@@ -753,7 +770,17 @@ final class AgentWorkspaceSessionIndexStore: ObservableObject {
         }
         sessionIndexLocalUpserts.removeValue(forKey: sessionID)
         sessionIndexLocalRemovals.insert(sessionID)
-        if sessionIndex.removeValue(forKey: sessionID) != nil {
+        isApplyingSessionIndexDelta = true
+        let removed = sessionIndex.removeValue(forKey: sessionID)
+        isApplyingSessionIndexDelta = false
+        if let removed {
+            sessionIDsByTabID[removed.tabID]?.remove(sessionID)
+            if sessionIDsByTabID[removed.tabID]?.isEmpty == true {
+                sessionIDsByTabID.removeValue(forKey: removed.tabID)
+            }
+            if !suppressMembershipNotification {
+                onSessionIndexMembershipChange?(.removed([sessionID]))
+            }
             rebuildSessionSortDatesFromIndex()
         }
     }
@@ -762,13 +789,22 @@ final class AgentWorkspaceSessionIndexStore: ObservableObject {
     func applyLocalRemovals(sessionIDs: Set<UUID>) -> Bool {
         guard let owner = sessionIndexOwner, isOwnerCurrent(owner), !sessionIDs.isEmpty else { return false }
         var replacement = sessionIndex
+        var removedIDs: Set<UUID> = []
         for id in sessionIDs {
             sessionIndexLocalUpserts.removeValue(forKey: id)
             sessionIndexLocalRemovals.insert(id)
-            replacement.removeValue(forKey: id)
+            if replacement.removeValue(forKey: id) != nil {
+                removedIDs.insert(id)
+            }
         }
-        guard replacement.count != sessionIndex.count else { return false }
+        guard !removedIDs.isEmpty else { return false }
+        let wasSuppressed = suppressMembershipNotification
+        suppressMembershipNotification = true
         setSessionIndexAndRebuildSortDates(replacement)
+        suppressMembershipNotification = wasSuppressed
+        if !suppressMembershipNotification {
+            onSessionIndexMembershipChange?(.removed(removedIDs))
+        }
         return true
     }
 

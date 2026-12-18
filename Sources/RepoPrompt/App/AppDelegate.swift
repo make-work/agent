@@ -1,5 +1,6 @@
 import Cocoa
 import Combine
+import CoreSpotlight
 import Darwin
 import Logging
 import RepoPromptAgentRuntime
@@ -32,6 +33,7 @@ class AppDelegate: NSObject, ObservableObject, NSApplicationDelegate {
         }
     )
     private var remoteGatewayController: RemoteGatewayController?
+    private var spotlightWindowIndexer: SpotlightWindowIndexer?
     private let dockMenuController = DockMenuController()
     /// The app delegate retains signal routing so its Dispatch sources remain active for the
     /// entire application lifetime.
@@ -174,6 +176,29 @@ class AppDelegate: NSObject, ObservableObject, NSApplicationDelegate {
         }
     }
 
+    func application(
+        _ application: NSApplication,
+        continue userActivity: NSUserActivity,
+        restorationHandler: @escaping ([any NSUserActivityRestoring]) -> Void
+    ) -> Bool {
+        Self.handleSpotlightUserActivity(userActivity, router: AppDeepLinkRouter.shared)
+    }
+
+    @discardableResult
+    static func handleSpotlightUserActivity(
+        _ userActivity: NSUserActivity,
+        router: AppDeepLinkRouter
+    ) -> Bool {
+        guard userActivity.activityType == CSSearchableItemActionType,
+              let identifier = userActivity.userInfo?[CSSearchableItemActivityIdentifier] as? String,
+              let itemID = SpotlightWindowItemID(rawValue: identifier)
+        else {
+            return false
+        }
+        router.receiveSpotlightItem(itemID)
+        return true
+    }
+
     @objc private func finishedRestoringWindows(_ notification: Notification) {
         WindowStatesManager.shared.nativeRestorationFinished()
     }
@@ -224,6 +249,18 @@ class AppDelegate: NSObject, ObservableObject, NSApplicationDelegate {
         let remoteGateway = WindowStatesManager.shared.remoteGatewayController
         remoteGateway.configure(windowStatesManager: WindowStatesManager.shared)
         remoteGatewayController = remoteGateway
+        let isPackagedApp = Bundle.main.bundleURL.pathExtension.caseInsensitiveCompare("app") == .orderedSame
+        if isPackagedApp,
+           !AppLaunchConfiguration.isUnitTestProcess,
+           !launchConfiguration.suppressesNonessentialLaunchSideEffects
+        {
+            let indexer = SpotlightWindowIndexer(windowStatesManager: WindowStatesManager.shared)
+            spotlightWindowIndexer = indexer
+            AppDeepLinkRouter.shared.onSpotlightStaleHit = { [weak indexer] itemID in
+                indexer?.reconcileStaleHit(itemID)
+            }
+            indexer.start()
+        }
         if !launchConfiguration.suppressesNonessentialLaunchSideEffects {
             // Request notification authorization
             Task {
@@ -310,6 +347,8 @@ class AppDelegate: NSObject, ObservableObject, NSApplicationDelegate {
         // window, and an unfrozen bridge would treat that cascade as ordinary lifecycle and delete
         // exactly the saved oversight the next launch is supposed to restore.
         AgentSessionLinkRuntimeBridge.shared.freezeForTermination()
+        AppDeepLinkRouter.shared.cancelSpotlightNavigation()
+        spotlightWindowIndexer?.freezeForTermination()
         remoteGatewayController?.stop()
     }
 
@@ -357,6 +396,8 @@ class AppDelegate: NSObject, ObservableObject, NSApplicationDelegate {
         // Idempotent and synchronous only. Correctness comes from the write-through store and the
         // bounded `.terminateLater` settlement above, never from work attempted here.
         AgentSessionLinkRuntimeBridge.shared.freezeForTermination()
+        AppDeepLinkRouter.shared.cancelSpotlightNavigation()
+        spotlightWindowIndexer?.freezeForTermination()
         remoteGatewayController?.stop()
     }
 

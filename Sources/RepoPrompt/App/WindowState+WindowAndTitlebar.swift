@@ -80,6 +80,9 @@ extension WindowState {
             pendingFocusUpdateTask = nil
             scheduleFocusUpdate(from: nil)
             schedulePresentationVisibilityUpdate(from: nil)
+            if oldWindow != nil {
+                windowStatesManager?.spotlightObserver?.windowStatesManagerDidChangeWindowAttachment(self)
+            }
             return
         }
         guard let window else { return }
@@ -122,6 +125,7 @@ extension WindowState {
             Task { @MainActor [weak self] in self?.finishNavigationCleanup() }
         }
         if sceneSample == nil { StartupPhaseLog.mark(.windowAttached, window: windowID) }
+        windowStatesManager?.spotlightObserver?.windowStatesManagerDidChangeWindowAttachment(self)
     }
 
     func ensureWindowDelegateProxy(for window: NSWindow) {
@@ -294,7 +298,14 @@ extension WindowState {
     /// Installs one complete resolution and reasserts the same string to SwiftUI and AppKit.
     @MainActor
     func applyCoherentWindowTitle() {
+        let previousWorkspaceID = coherentTitlePresentation.workspaceID
+        let previousWorkspaceDisplayName = coherentTitlePresentation.workspaceDisplayName
         coherentTitlePresentation = resolveCoherentTitlePresentation()
+        if coherentTitlePresentation.workspaceID != previousWorkspaceID
+            || coherentTitlePresentation.workspaceDisplayName != previousWorkspaceDisplayName
+        {
+            windowStatesManager?.spotlightObserver?.windowStatesManagerDidChangeCoherentWorkspaceTitle(self)
+        }
         let title = coherentTitlePresentation.renderedTitle
         if displayedWindowTitle != title {
             setDisplayedWindowTitle(title)

@@ -132,6 +132,7 @@ extension WorkspaceManagerViewModel {
             refreshFailure: resolvesCurrent ? completeness.failure : current,
             unavailableWorkspaceIDs: snapshot.unavailableWorkspaceIDs
         )
+        onSpotlightCarrierChange?(.catalogAccepted)
         return .accepted(.init(
             kind: kind, publicationSequence: snapshot.publicationSequence, catalogRevision: snapshot.catalogRevision,
             reconciliationGeneration: domainCatalogReconciliationGeneration, completeness: completeness

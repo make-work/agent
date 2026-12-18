@@ -46,7 +46,11 @@ class WindowState: ObservableObject {
     private(set) var sceneID: UUID
     let sceneSample: WindowRestoreCoordinator.SceneSample?
     func commitRestoredKey(_ key: UUID) {
+        let previous = sceneID
         sceneID = key
+        if previous != key {
+            windowStatesManager?.spotlightObserver?.windowStatesManagerDidRekeyScene(for: self, previousSceneID: previous)
+        }
     }
 
     /// Registration and pending-window lookup must match the same request.
@@ -77,6 +81,9 @@ class WindowState: ObservableObject {
             // Exact candidate lookup excludes this window only after the flag changes.
             AgentSessionLinkCandidateReadinessSignal.didChange()
             WindowStatesManager.shared.schedulePreparedOversightCleanup()
+            if isClosing {
+                windowStatesManager?.spotlightObserver?.windowStatesManagerDidBeginClosingWindow(self)
+            }
         }
     }
 

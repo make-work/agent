@@ -515,6 +515,7 @@ extension WindowState {
 
     func navigateAgentDeepLinkTab(
         _ tabID: UUID, sessionID: UUID?, workspaceID: UUID, workspaceLink: Bool = false,
+        focusIntent: ComposeTabFocusIntent = .userInitiated,
         trace: WorkspaceRevealTrace? = nil,
         lookupIsCurrent: (@MainActor () -> Bool)? = nil,
         existingVisitIntent: UUID? = nil, onDeferredSuccess: (@MainActor () -> Void)? = nil
@@ -544,7 +545,8 @@ extension WindowState {
         let resume: @MainActor (UUID) async -> Void = { [weak self] intent in
             guard let self else { return }
             let result = await navigateAgentDeepLinkTab(
-                tabID, sessionID: sessionID, workspaceID: workspaceID, existingVisitIntent: intent, onDeferredSuccess: onDeferredSuccess
+                tabID, sessionID: sessionID, workspaceID: workspaceID, focusIntent: focusIntent,
+                existingVisitIntent: intent, onDeferredSuccess: onDeferredSuccess
             )
             if result == .routed { onDeferredSuccess?() }
         }
@@ -592,7 +594,7 @@ extension WindowState {
                 return .tabUnavailable
             }
         } else if promptManager.activeComposeTabID != tabID {
-            await promptManager.switchComposeTab(tabID, trace: trace)
+            await promptManager.switchComposeTab(tabID, focusIntent: focusIntent, trace: trace)
         }
 
         guard promptManager.activeComposeTabID == tabID else {
