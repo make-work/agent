@@ -366,10 +366,9 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
     /// Ephemeral cancellation generation and managed-stop gate; never persisted.
     package var stopState = AgentRunStopState() {
         didSet {
-            if oldValue.explicitStopGeneration != stopState.explicitStopGeneration {
-                directFollowUps.removeAll()
-            }
-            if oldValue.cancellationGeneration != stopState.cancellationGeneration
+            let clearQueue = oldValue.explicitStopGeneration != stopState.explicitStopGeneration && !directFollowUps.isEmpty
+            if clearQueue { directFollowUps.removeAll() }
+            if clearQueue || oldValue.cancellationGeneration != stopState.cancellationGeneration
                 || oldValue.activeManagedStopID != stopState.activeManagedStopID
             {
                 noteMonitorObservationInputsChanged()
@@ -868,9 +867,20 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
         drainingDirectFollowUps || !directFollowUps.isEmpty
     }
 
-    package func enqueueDirectFollowUp(_ submit: @escaping DirectFollowUp) {
+    package var directFollowUpQueueIsFull: Bool {
+        directFollowUps.count >= 8
+    }
+
+    package func enqueueDirectFollowUp(_ submit: @escaping DirectFollowUp) -> Bool {
+        guard !directFollowUpQueueIsFull else { return false }
+        let wasIdle = !hasDirectFollowUps
         directFollowUps.append(submit)
-        scheduleDirectFollowUps()
+        if wasIdle {
+            noteMonitorObservationInputsChanged()
+        } else {
+            scheduleDirectFollowUps()
+        }
+        return true
     }
 
     private var canDrainDirectFollowUps: Bool {
@@ -880,7 +890,7 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
             session: self, endpointMatchesGrant: true, isClosing: false,
             ignoresProviderSwitchStalenessAfterAcceptance: true
         )
-        return !AgentSessionLinkDeliveryReadiness.hasPendingWork(readiness)
+        return !AgentSessionLinkDeliveryReadiness.hasPendingWork(readiness.forDirectFollowUp)
     }
 
     private func scheduleDirectFollowUps() {
@@ -889,7 +899,10 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
         // Let the terminal barrier hand off any reserved local successor first.
         Task { [weak self] in
             guard let self else { return }
-            defer { drainingDirectFollowUps = false }
+            defer {
+                drainingDirectFollowUps = false
+                if directFollowUps.isEmpty { noteMonitorObservationInputsChanged() }
+            }
             while !directFollowUps.isEmpty, canDrainDirectFollowUps {
                 // Consume before suspension. Even an indeterminate write must never be retried.
                 let submit = directFollowUps.removeFirst()
