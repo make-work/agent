@@ -172,6 +172,17 @@ struct AgentSessionRow: View {
     @State private var oversightSessionIDSheet: OversightIDSheetRequest?
     /// Presented Link & Edit sheet for intentional directional linking or editing.
     @State private var pairEditorRequest: AgentSessionLinkPairEditorRequest?
+    /// Presented whole-pair Unlink confirmation listing every supporting record being removed.
+    @State private var pendingSidebarPairUnlink: PendingSidebarPairUnlink?
+
+    private struct PendingSidebarPairUnlink: Identifiable {
+        let id = UUID()
+        let key: AgentSidebarOversightActionKey
+        let rowEndpoint: DomainAgentSessionLinkEndpointIdentity
+        let revision: UInt64
+        let snapshot: AgentSessionLinkPairEditorSnapshot
+        let expectedReferences: Set<DomainAgentSessionLinkReference>
+    }
 
     struct OversightIDSheetRequest: Identifiable {
         enum Direction {
@@ -706,16 +717,49 @@ struct AgentSessionRow: View {
             secondEndpoint: counterpart.peerEndpoint
         )
         guard let revision = beginSidebarOversightAction(key) else { return }
+        let displayedRefs = counterpart.allLiveReferences
         Task { @MainActor in
-            let outcome = await AgentSessionLinkPairTransaction.unlink(
+            let prepared = await AgentSessionLinkPairTransaction.prepare(
                 first: rowEndpoint,
                 second: counterpart.peerEndpoint
             )
             guard sidebarOversightBusyKeys.remove(key) != nil else { return }
+            switch prepared {
+            case let .success(snapshot):
+                let expected = displayedRefs.isEmpty ? snapshot.liveGrantReferences : displayedRefs
+                pendingSidebarPairUnlink = PendingSidebarPairUnlink(
+                    key: key,
+                    rowEndpoint: rowEndpoint,
+                    revision: revision,
+                    snapshot: snapshot,
+                    expectedReferences: expected
+                )
+            case let .failure(failure):
+                finishSidebarOversightAction(
+                    .failed(message: failure.message),
+                    revision: revision,
+                    targetEndpoint: rowEndpoint
+                )
+            }
+        }
+    }
+
+    private func confirmPendingSidebarPairUnlink(_ pending: PendingSidebarPairUnlink) {
+        pendingSidebarPairUnlink = nil
+        guard let revision = beginSidebarOversightAction(pending.key) else { return }
+        Task { @MainActor in
+            let outcome = await AgentSessionLinkPairTransaction.unlink(
+                first: pending.snapshot.firstEndpoint,
+                second: pending.snapshot.secondEndpoint,
+                expectedReferences: pending.expectedReferences,
+                expectedPairState: pending.snapshot.pairState,
+                expectedPairReview: pending.snapshot.pairReview
+            )
+            guard sidebarOversightBusyKeys.remove(pending.key) != nil else { return }
             finishSidebarOversightAction(
                 outcome.sidebarActionOutcome,
                 revision: revision,
-                targetEndpoint: rowEndpoint
+                targetEndpoint: pending.rowEndpoint
             )
         }
     }
@@ -1143,12 +1187,33 @@ struct AgentSessionRow: View {
                     pairEditorRequest = nil
                 }
             }
+            .alert(
+                pendingSidebarPairUnlink?.snapshot.unlinkConfirmation.title
+                    ?? AgentSessionLinkPairEditorCopy.unlinkSessionsActionTitle,
+                isPresented: Binding(
+                    get: { pendingSidebarPairUnlink != nil },
+                    set: { presented in
+                        if !presented { pendingSidebarPairUnlink = nil }
+                    }
+                ),
+                presenting: pendingSidebarPairUnlink
+            ) { pending in
+                Button(pending.snapshot.unlinkConfirmation.confirmButtonTitle, role: .destructive) {
+                    confirmPendingSidebarPairUnlink(pending)
+                }
+                Button(pending.snapshot.unlinkConfirmation.cancelButtonTitle, role: .cancel) {
+                    pendingSidebarPairUnlink = nil
+                }
+            } message: { pending in
+                Text(pending.snapshot.unlinkConfirmation.message)
+            }
             .onChange(of: isInteractionEnabled) { _, isEnabled in
                 guard !isEnabled else { return }
                 showDeleteConfirmation = false
                 showRenameAlert = false
                 oversightSessionIDSheet = nil
                 pairEditorRequest = nil
+                pendingSidebarPairUnlink = nil
             }
     }
 

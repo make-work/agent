@@ -221,7 +221,10 @@ extension AgentSessionLinkRuntimeBridge {
         case .full: Set(passiveNoticesByObserver.keys)
         case let .sessions(sessionIDs): Set(passiveNoticesByObserver.keys.filter { sessionIDs.contains($0.sessionID) })
         }
-        let retained = previousKeys.union(projectedEndpoints).union(scopedReducers).union(knownMessagesEndpoints)
+        let scopedMessages: Set<DomainAgentSessionLinkEndpointIdentity> = if case let .sessions(sessionIDs) = scope {
+            knownMessagesEndpoints.filter { sessionIDs.contains($0.sessionID) }
+        } else { [] }
+        let retained = previousKeys.union(projectedEndpoints).union(scopedReducers).union(scopedMessages)
         var trackedByEndpoint: [DomainAgentSessionLinkEndpointIdentity: Set<DomainAgentSessionLinkEndpointIdentity>] = [:]
         let monoNow = monotonicNow()
         for endpoint in scopedReducers {
@@ -318,7 +321,7 @@ extension AgentSessionLinkRuntimeBridge {
             if let passiveNotices = projection.passiveNotices {
                 host.agentSessionLinkPublishPassiveStatusNotices(passiveNotices, to: endpoint)
             }
-            if snapshot.endpoints.contains(endpoint) || knownMessagesEndpoints.contains(endpoint) {
+            if snapshot.endpoints.contains(endpoint) {
                 projectedEndpoints.insert(endpoint)
             } else {
                 projectedEndpoints.remove(endpoint)
@@ -375,7 +378,8 @@ extension AgentSessionLinkRuntimeBridge {
             outbound: DomainAgentSessionLinkInventory(sessionID: endpoint.sessionID, linkSetRevision: 0, authorityRevision: catalog.authorityRevision, items: []),
             inbound: DomainAgentSessionLinkInventory(sessionID: endpoint.sessionID, linkSetRevision: 0, authorityRevision: catalog.authorityRevision, items: []),
             outboundTargetEndpoints: [:], inboundObserverEndpoints: [:],
-            activeOutboundObserverEndpoints: catalog.activeOutboundObserverEndpoints, notices: []
+            activeOutboundObserverEndpoints: catalog.activeOutboundObserverEndpoints, notices: [],
+            messagesPeers: cachedMessagesPeersByEndpoint[endpoint] ?? []
         )
     }
 

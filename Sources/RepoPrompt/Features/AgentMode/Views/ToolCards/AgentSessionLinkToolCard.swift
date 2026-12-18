@@ -181,21 +181,39 @@ struct AgentSessionLinkCardPresentation: Equatable {
     ) -> (OutcomeKind?, String?) {
         guard resultJSON != nil || toolIsError == true else { return (nil, nil) }
         let refusalCodes: Set = [
-            "message_pending", "message_rate_limited", "message_queue_full",
+            "message_pending", "message_rate_limited", "rate_limited", "message_queue_full",
+            "management_not_granted", "management_revoked",
+            "pending_send_exists", "pending_send_mismatch", "too_late",
+            "target_not_idle", "target_busy", "target_awaiting_interaction", "target_stopped",
+            "target_loading", "target_restore_unavailable", "target_creation_incomplete",
+            "target_subscription_read_only", "link_revoked", "endpoint_invalidated",
+            "steer_unavailable", "steer_not_accepted", "steer_unconfirmed",
+            "idempotency_conflict", "send_already_in_progress", "compaction_in_progress",
+            "delivery_ledger_full", "delivery_ledger_exhausted",
+            "persistence_failed", "persistence_indeterminate",
+            "workflow_unavailable", "not_supported", "no_provider_session", "shutting_down",
+            "no_pending_interaction", "interaction_mismatch", "manual_only",
+            "invalid_response", "not_started", "cursor_expired",
             "refused", "rejected", "blocked", "denied", "unavailable", "not_applied", "failed",
             "ambiguous_observer", "no_observer"
         ]
         if toolIsError == true {
             return (.refused, "refused")
         }
-        guard let result = ToolJSON.structuredResultObject(from: resultJSON) else {
+        guard let parsed = ToolJSON.structuredResultObject(from: resultJSON) else {
             return (nil, nil)
         }
+        let result = (parsed["structuredContent"] as? [String: Any])
+            ?? (parsed["structured_content"] as? [String: Any])
+            ?? parsed
         let code = (result["result"] as? String)?.lowercased()
         let statusText = (result["status"] as? String)?.lowercased()
         let acceptedFlag = result["accepted"] as? Bool
+        let deliveredFlag = result["delivered"] as? Bool
         let deliveryState = (result["delivery_state"] as? String)?.lowercased()
         let isExplicitRefusal = acceptedFlag == false
+            || deliveredFlag == false
+            || deliveryState == "run_start_failed"
             || code.map(refusalCodes.contains) == true
             || statusText == "failed"
             || result["error"] != nil
@@ -215,21 +233,40 @@ struct AgentSessionLinkCardPresentation: Equatable {
             return (nil, nil)
         case "steer":
             if isExplicitRefusal { return (.refused, "refused") }
-            if deliveryState != nil
+            if deliveryState == "queued_interrupt" {
+                return (.messageQueued, "queued (interrupt)")
+            }
+            if deliveryState == "queued_follow_up" {
+                return (.messageQueued, "queued (follow-up)")
+            }
+            if deliveryState == "queued" || code == "queued" {
+                return (.messageQueued, "queued")
+            }
+            if deliveryState == "run_started"
+                || deliveryState == "steered"
+                || deliveryState == "sent"
+                || deliveryState == "provider_prompt_written"
+                || deliveryState == "delivered_to_waiting_instruction"
                 || code == "accepted" || code == "steered" || code == "injected" || code == "sent"
-                || code == "applied" || code == "task_assigned" || code == "queued"
+                || code == "applied" || code == "task_assigned" || code == "delivered" || code == "submitted"
             {
                 return (.taskAssigned, "task assigned")
             }
             return (nil, nil)
         case "send":
             if isExplicitRefusal { return (.refused, "refused") }
-            let framing = (result["framing"] as? String)?.lowercased()
-            if framing == "user_delegated_management" || code == "task_assigned" {
-                return (.taskAssigned, "task assigned")
+            if deliveryState == "queued_interrupt" {
+                return (.messageQueued, "queued (interrupt)")
+            }
+            if deliveryState == "queued_follow_up" {
+                return (.messageQueued, "queued (follow-up)")
             }
             if deliveryState == "queued" || code == "queued" {
                 return (.messageQueued, "queued")
+            }
+            let framing = (result["framing"] as? String)?.lowercased()
+            if framing == "user_delegated_management" || code == "task_assigned" {
+                return (.taskAssigned, "task assigned")
             }
             return (nil, nil)
         default:

@@ -154,6 +154,37 @@ extension AgentMonitorPillProps {
         var unlinkActionLabel: String {
             "Unlink sessions with \(displayName)"
         }
+
+        /// Exact live references displayed for this counterpart, used to fence Unlink against drift.
+        var allLiveReferences: Set<DomainAgentSessionLinkReference> {
+            var refs: Set<DomainAgentSessionLinkReference> = []
+            if let outbound {
+                refs.insert(DomainAgentSessionLinkReference(linkID: outbound.linkID, generation: outbound.generation))
+            }
+            if let inbound {
+                refs.insert(DomainAgentSessionLinkReference(linkID: inbound.linkID, generation: inbound.generation))
+            }
+            if let messagesPeer {
+                refs.insert(DomainAgentSessionLinkReference(linkID: messagesPeer.linkID, generation: messagesPeer.generation))
+            }
+            return refs
+        }
+
+        /// Only a single, unilateral, user-owned (unscoped) legacy Manage link may use the bounded
+        /// Undo banner that recreates an unscoped Manage link. Scoped links and multi-record/Messages/
+        /// Observe pairs must never enter the unscoped Undo path.
+        var allowsLegacyUnscopedUndoOnUnlink: Bool {
+            guard !isScopeLocked, messagesPeer == nil else { return false }
+            let singleManagedOutbound = outbound != nil && outbound?.level == .manage && inbound == nil
+            let singleManagedInbound = inbound != nil && inbound?.level == .manage && outbound == nil
+            return singleManagedOutbound || singleManagedInbound
+        }
+    }
+
+    /// Only already-managed outbound targets block the legacy Oversee preview; Observe-only
+    /// targets stay previewable so submitting hands off to the Link & Edit editor.
+    var existingManagedOutboundTargetIDs: Set<UUID> {
+        Set(outbound.filter { $0.level == .manage }.map(\.targetSessionID))
     }
 
     var resolvedSelfDisplayName: String {

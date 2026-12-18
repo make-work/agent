@@ -813,6 +813,11 @@ enum AgentSessionLinkPeerCommunication {
                 }
             }
             guard let inputs = resolvedInputs else { continue }
+            if inputs.messagesPeers.isEmpty {
+                bridge.cachedMessagesPeersByEndpoint.removeValue(forKey: endpoint)
+            } else {
+                bridge.cachedMessagesPeersByEndpoint[endpoint] = inputs.messagesPeers
+            }
             let effectiveComm = inputs.communication
             guard let currentCandidate = host.agentSessionLinkCandidate(for: endpoint, includeLocation: false) else {
                 continue

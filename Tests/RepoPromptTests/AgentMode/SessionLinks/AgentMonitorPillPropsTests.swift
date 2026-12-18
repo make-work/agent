@@ -1906,4 +1906,103 @@ final class AgentMonitorPillPropsTests: XCTestCase {
         XCTAssertFalse(AgentOversightLinkConfirmation.shouldSkipConfirmation(for: .linkOrEditEditor, settings: settings))
         XCTAssertFalse(AgentOversightLinkConfirmation.shouldSkipConfirmation(for: .escalation, settings: settings))
     }
+
+    func testScopedAndPairUnlinksExcludeUnscopedUndoAndObservePreviewRemainsSubmittable() throws {
+        let selfID = try XCTUnwrap(UUID(uuidString: "00000000-0000-0000-0000-00000000DD01"))
+        let managedPeerID = try XCTUnwrap(UUID(uuidString: "00000000-0000-0000-0000-00000000DD02"))
+        let scopedPeerID = try XCTUnwrap(UUID(uuidString: "00000000-0000-0000-0000-00000000DD03"))
+        let observePeerID = try XCTUnwrap(UUID(uuidString: "00000000-0000-0000-0000-00000000DD04"))
+        let messagesPeerID = try XCTUnwrap(UUID(uuidString: "00000000-0000-0000-0000-00000000DD05"))
+
+        let managedEndpoint = AgentSessionLinkIdentityTestSupport.endpoint(sessionID: managedPeerID, windowID: 2)
+        let scopedEndpoint = AgentSessionLinkIdentityTestSupport.endpoint(sessionID: scopedPeerID, windowID: 3)
+        let observeEndpoint = AgentSessionLinkIdentityTestSupport.endpoint(sessionID: observePeerID, windowID: 4)
+        let messagesEndpoint = AgentSessionLinkIdentityTestSupport.endpoint(sessionID: messagesPeerID, windowID: 5)
+
+        var props = AgentMonitorPillProps(
+            sessionID: selfID,
+            endpoint: AgentSessionLinkIdentityTestSupport.endpoint(sessionID: selfID, windowID: 1),
+            outbound: [
+                AgentMonitorPillProps.Outbound(
+                    linkID: UUID(),
+                    generation: 1,
+                    targetSessionID: managedPeerID,
+                    targetEndpoint: managedEndpoint,
+                    displayName: "Managed",
+                    providerDisplayName: "Codex CLI",
+                    locationLabel: nil,
+                    status: .idle,
+                    level: .manage,
+                    sourceScopeID: nil
+                ),
+                AgentMonitorPillProps.Outbound(
+                    linkID: UUID(),
+                    generation: 1,
+                    targetSessionID: scopedPeerID,
+                    targetEndpoint: scopedEndpoint,
+                    displayName: "Scoped",
+                    providerDisplayName: "Codex CLI",
+                    locationLabel: nil,
+                    status: .idle,
+                    level: .manage,
+                    sourceScopeID: UUID()
+                ),
+                AgentMonitorPillProps.Outbound(
+                    linkID: UUID(),
+                    generation: 1,
+                    targetSessionID: observePeerID,
+                    targetEndpoint: observeEndpoint,
+                    displayName: "Observed",
+                    providerDisplayName: "Codex CLI",
+                    locationLabel: nil,
+                    status: .idle,
+                    level: .observe,
+                    sourceScopeID: nil
+                )
+            ],
+            inbound: [],
+            recentNotices: [],
+            canAddReason: nil
+        )
+        props.messagesPeers = [
+            AgentMonitorPillProps.MessagesPeer(
+                linkID: UUID(),
+                generation: 1,
+                peerSessionID: messagesPeerID,
+                peerEndpoint: messagesEndpoint,
+                displayName: "Peer",
+                providerDisplayName: "Claude Code"
+            )
+        ]
+
+        let byID = Dictionary(uniqueKeysWithValues: props.counterparts.map { ($0.peerSessionID, $0) })
+        XCTAssertTrue(try XCTUnwrap(byID[managedPeerID]).allowsLegacyUnscopedUndoOnUnlink)
+        XCTAssertFalse(
+            try XCTUnwrap(byID[scopedPeerID]).allowsLegacyUnscopedUndoOnUnlink,
+            "Scoped Manage links must never use the unscoped Undo path"
+        )
+        XCTAssertFalse(try XCTUnwrap(byID[observePeerID]).allowsLegacyUnscopedUndoOnUnlink)
+        XCTAssertFalse(try XCTUnwrap(byID[messagesPeerID]).allowsLegacyUnscopedUndoOnUnlink)
+
+        // Legacy Oversee preview blocks only Manage targets, never Observe-only targets.
+        XCTAssertEqual(props.existingManagedOutboundTargetIDs, [managedPeerID, scopedPeerID])
+        XCTAssertFalse(props.existingManagedOutboundTargetIDs.contains(observePeerID))
+
+        // Whole-pair Unlink confirmation lists every supporting record and notes independent scopes.
+        let confirmation = AgentSessionLinkPairUnlinkConfirmation(
+            firstName: "Primary",
+            secondName: "Secondary",
+            supportingRecordDescriptions: [
+                "Primary → Secondary: Observe",
+                "Secondary → Primary: Manage (scope-owned)"
+            ],
+            independentScopeSummaries: ["Secondary: only session Primary · observe, control"]
+        )
+        XCTAssertEqual(confirmation.title, "Unlink Primary and Secondary?")
+        XCTAssertEqual(confirmation.confirmButtonTitle, "Unlink sessions")
+        XCTAssertEqual(confirmation.cancelButtonTitle, "Cancel")
+        XCTAssertTrue(confirmation.message.contains("Primary → Secondary: Observe"))
+        XCTAssertTrue(confirmation.message.contains("Secondary → Primary: Manage (scope-owned)"))
+        XCTAssertTrue(confirmation.message.contains("Independent delegation scopes are not revoked"))
+    }
 }

@@ -151,6 +151,8 @@ package enum AgentSessionLinkPairEditorCopy {
     package static let scopeLockedBadge = "Scope-owned (locked)"
     package static let scopeLockedExplanation =
         "This direction is owned by an active delegation scope. Manage or revoke it under Active delegations."
+    package static let dormantScopedLinkWarning =
+        "A saved scope-owned link for this pair is not currently active. Manage or revoke its delegation scope, or unlink this pair before changing permissions."
     package static let unavailablePeerWarning = "This session is currently unavailable."
     package static let unsavedLinkWarning = "Link changes are active locally but not saved on disk yet."
     package static let restrictedLinkWarning =
@@ -268,5 +270,53 @@ package struct AgentSessionLinkPairConfirmationSummary: Equatable, Sendable {
 
     package var turnCostLine: String {
         AgentSessionLinkPairEditorCopy.possibleTurnCostNote
+    }
+}
+
+/// Explicit confirmation payload for whole-pair Unlink across the sidebar, popover, and editor.
+package struct AgentSessionLinkPairUnlinkConfirmation: Equatable, Sendable {
+    package let firstName: String
+    package let secondName: String
+    package let supportingRecordDescriptions: [String]
+    package let independentScopeSummaries: [String]
+
+    package init(
+        firstName: String,
+        secondName: String,
+        supportingRecordDescriptions: [String],
+        independentScopeSummaries: [String] = []
+    ) {
+        self.firstName = firstName
+        self.secondName = secondName
+        self.supportingRecordDescriptions = supportingRecordDescriptions
+        self.independentScopeSummaries = independentScopeSummaries
+    }
+
+    package var title: String {
+        "Unlink \(firstName) and \(secondName)?"
+    }
+
+    package var confirmButtonTitle: String {
+        AgentSessionLinkPairEditorCopy.unlinkSessionsActionTitle
+    }
+
+    package var cancelButtonTitle: String {
+        AgentSessionLinkPairEditorCopy.cancelButtonTitle
+    }
+
+    package var message: String {
+        var lines: [String] = []
+        if supportingRecordDescriptions.isEmpty {
+            lines.append("Removes all saved and live link permissions between \(firstName) and \(secondName).")
+        } else {
+            lines.append("This removes every supporting link record between \(firstName) and \(secondName):")
+            for record in supportingRecordDescriptions {
+                lines.append("• \(record)")
+            }
+        }
+        if !independentScopeSummaries.isEmpty {
+            lines.append("Independent delegation scopes are not revoked: " + independentScopeSummaries.joined(separator: "; "))
+        }
+        return lines.joined(separator: "\n")
     }
 }

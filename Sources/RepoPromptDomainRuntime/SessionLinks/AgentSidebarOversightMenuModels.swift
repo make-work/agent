@@ -96,6 +96,10 @@ package struct AgentSidebarOversightMenuProps: Equatable {
             outboundReference != nil
         }
 
+        package var allLiveReferences: Set<DomainAgentSessionLinkReference> {
+            Set([outboundReference, inboundReference, messagesReference].compactMap(\.self))
+        }
+
         package func compactSummary(selfName: String) -> String {
             AgentSessionLinkPairEditorCopy.compactDirectionSummary(
                 selfName: selfName,

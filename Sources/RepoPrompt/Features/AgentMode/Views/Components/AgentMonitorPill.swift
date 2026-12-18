@@ -257,6 +257,14 @@ struct AgentMonitorPopoverView: View {
     @State private var freshnessTickAnchor = Date()
     @State private var showLinkPeerSheet = false
     @State private var pairEditorRequest: AgentSessionLinkPairEditorRequest?
+    @State private var pendingPairUnlink: PendingPairUnlink?
+
+    private struct PendingPairUnlink: Identifiable {
+        let id = UUID()
+        let rowKey: String
+        let snapshot: AgentSessionLinkPairEditorSnapshot
+        let expectedReferences: Set<DomainAgentSessionLinkReference>
+    }
 
     private enum Layout {
         /// Wide enough for identity plus the inline action strip; the plan's starting value for live
@@ -280,7 +288,7 @@ struct AgentMonitorPopoverView: View {
     }
 
     private var existingOutboundTargetIDs: Set<UUID> {
-        Set(props.outbound.map(\.targetSessionID))
+        props.existingManagedOutboundTargetIDs
     }
 
     /// Generation-qualified identity of every visible row, watched so retired rows can drop their
@@ -400,6 +408,25 @@ struct AgentMonitorPopoverView: View {
             AgentSessionLinkPairEditorSheet(request: request) {
                 pairEditorRequest = nil
             }
+        }
+        .alert(
+            pendingPairUnlink?.snapshot.unlinkConfirmation.title ?? AgentSessionLinkPairEditorCopy.unlinkSessionsActionTitle,
+            isPresented: Binding(
+                get: { pendingPairUnlink != nil },
+                set: { presented in
+                    if !presented { pendingPairUnlink = nil }
+                }
+            ),
+            presenting: pendingPairUnlink
+        ) { pending in
+            Button(pending.snapshot.unlinkConfirmation.confirmButtonTitle, role: .destructive) {
+                confirmPendingPairUnlink(pending)
+            }
+            Button(pending.snapshot.unlinkConfirmation.cancelButtonTitle, role: .cancel) {
+                pendingPairUnlink = nil
+            }
+        } message: { pending in
+            Text(pending.snapshot.unlinkConfirmation.message)
         }
     }
 
@@ -580,51 +607,75 @@ struct AgentMonitorPopoverView: View {
             setRowFeedback(rowKey, .failure(AgentMonitorAutoWakeCopy.unavailableMessage))
             return
         }
-        // Single unilateral legacy Manage direction keeps the bounded Undo banner;
-        // full pair unlink removes all supporting records atomically without revoking scopes.
-        let isSingleManagedOutbound = counterpart.outbound != nil
-            && counterpart.outbound?.level == .manage
-            && counterpart.inbound == nil
-            && counterpart.messagesPeer == nil
-        let isSingleManagedInbound = counterpart.inbound != nil
-            && counterpart.inbound?.level == .manage
-            && counterpart.outbound == nil
-            && counterpart.messagesPeer == nil
-        if isSingleManagedOutbound, let outbound = counterpart.outbound {
-            unlinkOutbound(outbound)
-            return
-        }
-        if isSingleManagedInbound, let inbound = counterpart.inbound {
-            performUnlink(
-                rowKey: rowKey,
-                undo: props.sessionID.map { targetSessionID in
-                    UndoSlot(
-                        direction: .inbound,
-                        observerSessionID: inbound.observerSessionID,
-                        targetSessionID: targetSessionID,
-                        displayName: inbound.displayName,
-                        restoreAutoWakeSelection: AgentSessionLinkRuntimeBridge.shared
-                            .autoWakeTargetSelection(observerSessionID: inbound.observerSessionID)
-                            .contains(targetSessionID)
+        // Only a single unilateral, user-owned (unscoped) legacy Manage link may use the bounded
+        // Undo banner. Scoped links and multi-record / Messages / Observe pairs require explicit
+        // whole-pair confirmation listing every supporting record being removed.
+        if counterpart.allowsLegacyUnscopedUndoOnUnlink {
+            if let outbound = counterpart.outbound {
+                unlinkOutbound(outbound)
+                return
+            }
+            if let inbound = counterpart.inbound {
+                performUnlink(
+                    rowKey: rowKey,
+                    undo: props.sessionID.map { targetSessionID in
+                        UndoSlot(
+                            direction: .inbound,
+                            observerSessionID: inbound.observerSessionID,
+                            targetSessionID: targetSessionID,
+                            displayName: inbound.displayName,
+                            restoreAutoWakeSelection: AgentSessionLinkRuntimeBridge.shared
+                                .autoWakeTargetSelection(observerSessionID: inbound.observerSessionID)
+                                .contains(targetSessionID)
+                        )
+                    }
+                ) {
+                    await AgentSessionLinkRuntimeBridge.shared.stopMonitorLink(
+                        observerEndpoint: inbound.observerEndpoint,
+                        targetEndpoint: endpoint,
+                        expectedReference: DomainAgentSessionLinkReference(
+                            linkID: inbound.linkID,
+                            generation: inbound.generation
+                        )
                     )
                 }
-            ) {
-                await AgentSessionLinkRuntimeBridge.shared.stopMonitorLink(
-                    observerEndpoint: inbound.observerEndpoint,
-                    targetEndpoint: endpoint,
-                    expectedReference: DomainAgentSessionLinkReference(
-                        linkID: inbound.linkID,
-                        generation: inbound.generation
-                    )
-                )
+                return
             }
-            return
         }
+        let displayedRefs = counterpart.allLiveReferences
+        beginRowAction(rowKey)
+        Task {
+            let prepared = await AgentSessionLinkPairTransaction.prepare(
+                first: endpoint,
+                second: counterpart.peerEndpoint
+            )
+            busyRowKeys.remove(rowKey)
+            switch prepared {
+            case let .success(snapshot):
+                let expected = displayedRefs.isEmpty ? snapshot.liveGrantReferences : displayedRefs
+                pendingPairUnlink = PendingPairUnlink(
+                    rowKey: rowKey,
+                    snapshot: snapshot,
+                    expectedReferences: expected
+                )
+            case let .failure(failure):
+                setRowFeedback(rowKey, .failure(failure.message))
+            }
+        }
+    }
+
+    private func confirmPendingPairUnlink(_ pending: PendingPairUnlink) {
+        pendingPairUnlink = nil
+        let rowKey = pending.rowKey
+        guard !busyRowKeys.contains(rowKey) else { return }
         beginRowAction(rowKey)
         Task {
             let outcome = await AgentSessionLinkPairTransaction.unlink(
-                first: endpoint,
-                second: counterpart.peerEndpoint
+                first: pending.snapshot.firstEndpoint,
+                second: pending.snapshot.secondEndpoint,
+                expectedReferences: pending.expectedReferences,
+                expectedPairState: pending.snapshot.pairState,
+                expectedPairReview: pending.snapshot.pairReview
             )
             busyRowKeys.remove(rowKey)
             setRowFeedback(rowKey, outcome.failureMessage.map(AgentMonitorRowFeedback.failure))
@@ -1416,10 +1467,13 @@ struct AgentMonitorPopoverView: View {
                 sessionIDEditor.validationMessage = AgentMonitorAutoWakeCopy.unavailableMessage
                 return
             }
-            if await AgentSessionLinkPairTransaction.hasExistingNonManagedOrPairLink(
+            let suppress = AgentOversightLinkConfirmation.shouldSkipConfirmation(for: .legacyOverseeShortcut)
+            switch await AgentSessionLinkPairTransaction.evaluateLegacyOverseeShortcut(
                 observer: observerEndpoint,
-                target: candidate.domainEndpoint
+                target: candidate.domainEndpoint,
+                suppressConfirmation: suppress
             ) {
+            case .routeToPairEditor:
                 isWorking = false
                 sessionIDEditor.identifierText = ""
                 sessionIDEditor.preview = nil
@@ -1429,6 +1483,19 @@ struct AgentMonitorPopoverView: View {
                     secondEndpoint: candidate.domainEndpoint
                 )
                 return
+            case .appliedDirectly:
+                isWorking = false
+                sessionIDEditor.identifierText = ""
+                sessionIDEditor.preview = nil
+                sessionIDEditor.validationMessage = nil
+                return
+            case let .failed(message):
+                isWorking = false
+                sessionIDEditor.validationMessage = message
+                sessionIDEditor.preview = nil
+                return
+            case .proceedWithLegacyConfirmation:
+                break
             }
             // Shared UI confirmation gate — the same dialog the sidebar Session-ID and menu
             // paths present. Undo (performUndo) intentionally does not pass through here.

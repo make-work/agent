@@ -452,6 +452,52 @@ final class AgentSessionLinkToolCardPresentationTests: XCTestCase {
         XCTAssertEqual(segments.link?.label, label)
         XCTAssertEqual(presentation.subtitle(displayName: label), "send · \(label)")
     }
+
+    func testQueuedSteerStatesAndRealRefusalCodesAreClassifiedTruthfully() throws {
+        // 1. queued_interrupt and queued_follow_up are queued, never described as delivered/task assigned
+        let queuedInterrupt = try XCTUnwrap(AgentSessionLinkCardPresentation.build(
+            argsJSON: #"{"op":"steer","session_id":"\#(firstID)","message":"pivot"}"#,
+            resultJSON: #"{"structuredContent":{"result":"delivered","delivery_state":"queued_interrupt"}}"#
+        ))
+        XCTAssertEqual(queuedInterrupt.outcomeKind, .messageQueued)
+        XCTAssertEqual(queuedInterrupt.outcomeLabel, "queued (interrupt)")
+
+        let queuedFollowUp = try XCTUnwrap(AgentSessionLinkCardPresentation.build(
+            argsJSON: #"{"op":"steer","session_id":"\#(firstID)","message":"afterwards"}"#,
+            resultJSON: #"{"structuredContent":{"result":"delivered","delivery_state":"queued_follow_up"}}"#
+        ))
+        XCTAssertEqual(queuedFollowUp.outcomeKind, .messageQueued)
+        XCTAssertEqual(queuedFollowUp.outcomeLabel, "queued (follow-up)")
+
+        // 2. Real wire refusal codes and delivered:false / run_start_failed classify as refused
+        let runStartFailed = try XCTUnwrap(AgentSessionLinkCardPresentation.build(
+            argsJSON: #"{"op":"steer","session_id":"\#(firstID)","message":"go"}"#,
+            resultJSON: #"{"structuredContent":{"result":"delivered","delivery_state":"run_start_failed"}}"#
+        ))
+        XCTAssertEqual(runStartFailed.outcomeKind, .refused)
+        XCTAssertEqual(runStartFailed.outcomeLabel, "refused")
+
+        let managementDenied = try XCTUnwrap(AgentSessionLinkCardPresentation.build(
+            argsJSON: #"{"op":"steer","session_id":"\#(firstID)","message":"go"}"#,
+            resultJSON: #"{"structuredContent":{"result":"management_not_granted"}}"#
+        ))
+        XCTAssertEqual(managementDenied.outcomeKind, .refused)
+        XCTAssertEqual(managementDenied.outcomeLabel, "refused")
+
+        let sendBlocked = try XCTUnwrap(AgentSessionLinkCardPresentation.build(
+            argsJSON: #"{"op":"send","session_id":"\#(firstID)","message":"go"}"#,
+            resultJSON: #"{"structuredContent":{"result":"target_not_idle","delivered":false}}"#
+        ))
+        XCTAssertEqual(sendBlocked.outcomeKind, .refused)
+        XCTAssertEqual(sendBlocked.outcomeLabel, "refused")
+
+        let peerRateLimited = try XCTUnwrap(AgentSessionLinkCardPresentation.build(
+            argsJSON: #"{"op":"message","session_id":"\#(firstID)","message":"ping"}"#,
+            resultJSON: #"{"structuredContent":{"result":"rate_limited"}}"#
+        ))
+        XCTAssertEqual(peerRateLimited.outcomeKind, .refused)
+        XCTAssertEqual(peerRateLimited.outcomeLabel, "refused")
+    }
 }
 
 @MainActor

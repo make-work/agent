@@ -303,6 +303,9 @@ struct AgentSessionLinkPairEditorSheet: View {
             let outcome = await AgentSessionLinkPairTransaction.unlink(
                 first: current.firstEndpoint,
                 second: current.secondEndpoint,
+                expectedReferences: current.liveGrantReferences,
+                expectedPairState: current.pairState,
+                expectedPairReview: current.pairReview,
                 bridge: bridge
             )
             isWorking = false

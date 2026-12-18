@@ -635,6 +635,35 @@ package actor AgentSessionOversightIntentStore {
         return enqueuePair(reviewed, before: before, transitions: transitions, guards: guards)
     }
 
+    /// Unlinks every slot of a pair in one FIFO operation. When `reviewed` is provided, requires
+    /// an exact clean three-slot fence; when `reviewed` is `nil` (a prior save for this pair is
+    /// pending retry), queues the withdrawal behind the pending outbox entry so tombstones are
+    /// never skipped and a queued grant cannot resurrect on relaunch.
+    package func unlinkPair(
+        _ intent: AgentSessionOversightIntent,
+        reviewed: AgentSessionLinkPairReview? = nil
+    ) -> AgentSessionOversightIntentMutationReceipt {
+        if let reviewed {
+            return confirmPair(reviewed, decision: .unlink)
+        }
+        guard let current = review(intent) else {
+            return receipt(.blocked, before: storeRevision, transitions: [])
+        }
+        let before = storeRevision
+        var transitions: [Transition] = []
+        var guards: [Intent] = []
+        for slot in [current.forward, current.reverse, current.messages] {
+            if let old = slot.token {
+                storeRevision &+= 1
+                removeToken(for: slot.key)
+                transitions.append(.init(pair: old.pair, before: old, after: nil))
+            } else if mode.performsProductionFileIO, slot.revision == nil, !slot.key.isMessages {
+                guards.append(slot.key)
+            }
+        }
+        return enqueuePair(current, before: before, transitions: transitions, guards: guards, chainedAdd: true)
+    }
+
     private func enqueuePair(
         _ reviewed: AgentSessionLinkPairReview,
         before: UInt64,

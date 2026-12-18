@@ -1001,6 +1001,7 @@ package actor DomainAgentSessionLinkAuthority {
         package let outbound: DomainAgentSessionLinkInventory
         package let communication: CommunicationEndpointSnapshot
         package let hasFullOutboundManageSurface: Bool
+        package let messagesPeers: [DomainAgentSessionLinkMessagesPeer]
     }
 
     /// Reads ONLY this exact endpoint's outbound links and bounded communication snapshot without
@@ -1038,7 +1039,8 @@ package actor DomainAgentSessionLinkAuthority {
         return PromptInventoryInputs(
             outbound: outbound,
             communication: comm,
-            hasFullOutboundManageSurface: hasFullOutboundManageSurface
+            hasFullOutboundManageSurface: hasFullOutboundManageSurface,
+            messagesPeers: messagesPeers(for: endpoint)
         )
     }
 

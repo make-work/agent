@@ -427,6 +427,7 @@ final class AgentSessionLinkRuntimeBridge {
         menuCatalog = nil
         sidebarObserverIndex = nil
         projectedEndpoints.removeAll()
+        cachedMessagesPeersByEndpoint.removeAll()
         // Queued sends die with the process by design. They are pre-authorization for a delivery the
         // user is not present for, and quitting ends the turn that authorized them; nothing about a
         // queued message is expected back next launch.
@@ -524,6 +525,7 @@ final class AgentSessionLinkRuntimeBridge {
     var knownTargetEndpoints: Set<DomainAgentSessionLinkEndpointIdentity> = []
     /// Lifecycle coverage only. These endpoints imply neither role nor live rights.
     var knownMessagesEndpoints: Set<DomainAgentSessionLinkEndpointIdentity> = []
+    var cachedMessagesPeersByEndpoint: [DomainAgentSessionLinkEndpointIdentity: [DomainAgentSessionLinkMessagesPeer]] = [:]
     /// Last snapshot accepted for each observed target.
     ///
     /// `@Published` inputs replay their current value to every new subscriber, so installing an

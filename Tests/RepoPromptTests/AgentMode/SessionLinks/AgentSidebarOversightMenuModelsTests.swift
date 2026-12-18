@@ -2066,6 +2066,64 @@ final class AgentSidebarOversightStableMenuTests: XCTestCase {
         let unlinkItem = try XCTUnwrap(menu.items.first { $0.title == "Unlink" })
         XCTAssertEqual(unlinkItem.accessibilityValue() as? String, "2 linked")
     }
+
+    func testCreatorProvenancePreservedWhenSoleOverseerIsCreatorAndAnotherCounterpartExists() throws {
+        let rowEndpoint = endpoint(99)
+        let creator = peer("Coordinator", seed: 1, relationship: .linked(reference: link(1), peerCurrentlyEligible: true))
+        let peerSession = peer("Reviewer", seed: 2, relationship: .linked(reference: link(2), peerCurrentlyEligible: true))
+        let menuProps = AgentSidebarOversightMenuProps(
+            targetEndpoint: rowEndpoint,
+            targetSessionID: rowEndpoint.sessionID,
+            targetDisplayName: "Worker",
+            observerOptions: [creator],
+            createdByLabel: "Coordinator",
+            targetOptions: [],
+            creatorSessionID: creator.peerSessionID,
+            linkedCounterparts: [
+                AgentSidebarOversightMenuProps.Counterpart(
+                    peerEndpoint: creator.peerEndpoint,
+                    peerSessionID: creator.peerSessionID,
+                    displayName: "Coordinator",
+                    providerDisplayName: "Codex CLI",
+                    menuLabel: "Coordinator",
+                    fullIdentityDescription: "Coordinator",
+                    yourLevel: .messages,
+                    peerLevel: .manage,
+                    inboundReference: link(1)
+                ),
+                AgentSidebarOversightMenuProps.Counterpart(
+                    peerEndpoint: peerSession.peerEndpoint,
+                    peerSessionID: peerSession.peerSessionID,
+                    displayName: "Reviewer",
+                    providerDisplayName: "Claude Code",
+                    menuLabel: "Reviewer",
+                    fullIdentityDescription: "Reviewer",
+                    yourLevel: .messages,
+                    peerLevel: .messages,
+                    messagesReference: link(2)
+                )
+            ]
+        )
+
+        var openedCreator = 0
+        let menu = NSMenu.stableMenu(from: AgentSessionRow.sidebarOversightMenuItems(
+            menuProps,
+            busyKeys: [],
+            actions: .init(openCreator: { openedCreator += 1 })
+        ))
+
+        let titles = menu.items.map(\.title)
+        XCTAssertTrue(titles.contains(AgentSessionLinkPairEditorCopy.linkedSessionsSectionHeader))
+        XCTAssertTrue(
+            titles.contains(AgentOversightUICopy.createdBySectionLabel),
+            "Creator provenance must stay visible when another counterpart prevents collapsing into Created & overseen by"
+        )
+        let createdByHeaderIdx = try XCTUnwrap(titles.firstIndex(of: AgentOversightUICopy.createdBySectionLabel))
+        let creatorActionItem = menu.items[createdByHeaderIdx + 1]
+        XCTAssertEqual(creatorActionItem.title, "Coordinator")
+        fire(creatorActionItem)
+        XCTAssertEqual(openedCreator, 1)
+    }
 }
 
 /// Records entry into the forbidden hydration boundary, separately from provider factories.

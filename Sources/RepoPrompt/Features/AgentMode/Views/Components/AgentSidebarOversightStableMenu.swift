@@ -118,22 +118,37 @@ extension AgentSessionRow {
             items.append(.header(AgentOversightUICopy.oversightMenuHeader))
         }
 
+        let creatorCombinedIntoSoleCounterpart = menu.creatorIsSoleOverseer && menu.linkedCounterparts.count == 1
         if hasLinkedCounterparts {
             items.append(.header(
-                menu.creatorIsSoleOverseer && menu.linkedCounterparts.count == 1
+                creatorCombinedIntoSoleCounterpart
                     ? AgentOversightUICopy.createdAndOverseenBySectionLabel
                     : AgentSessionLinkPairEditorCopy.linkedSessionsSectionHeader
             ))
             items += menu.linkedCounterparts.map(counterpartSubmenu)
         }
-        if menu.showsCreatedBySection, let creatorLabel = menu.createdByLabel {
+        let creatorCounterpart = menu.creatorSessionID.flatMap { creatorID in
+            menu.linkedCounterparts.first { $0.peerSessionID == creatorID }
+        }
+        let preservedCreatorLabel: String? = if menu.showsCreatedBySection {
+            menu.createdByLabel
+        } else if menu.creatorIsSoleOverseer, !creatorCombinedIntoSoleCounterpart {
+            menu.createdByLabel ?? creatorCounterpart?.menuLabel
+        } else {
+            nil
+        }
+        if let creatorLabel = preservedCreatorLabel {
             items.append(.header(AgentOversightUICopy.createdBySectionLabel))
             items.append(.action(
                 creatorLabel,
                 imageSystemName: AgentOversightUICopy.jumpItemIcon,
                 accessibilityHint: AgentOversightUICopy.openHint(creatorLabel)
             ) {
-                actions.openCreator?()
+                if let openCreator = actions.openCreator {
+                    openCreator()
+                } else if let creatorEndpoint = creatorCounterpart?.peerEndpoint {
+                    actions.openLinkedSession(creatorEndpoint)
+                }
             })
         }
 
