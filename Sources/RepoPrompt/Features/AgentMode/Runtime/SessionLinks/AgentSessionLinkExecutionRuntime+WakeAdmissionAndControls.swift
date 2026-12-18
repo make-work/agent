@@ -1070,7 +1070,7 @@ extension AgentSessionLinkExecutionRuntime {
               let snapshot = agentSessionLinkPassiveNoticesBySessionID[attempt.observerEndpoint.sessionID],
               snapshot.observerEndpoint == attempt.observerEndpoint,
               snapshot.queueEpoch == attempt.queueEpoch,
-              snapshot.isDeliverable,
+              snapshot.isAnyDeliverable,
               snapshot.hasDeliverableContent
         else { return false }
         let admission = agentSessionLinkAutoWakeAdmission(

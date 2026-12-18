@@ -900,6 +900,10 @@ extension AgentSessionLinkExecutionRuntime {
             else {
                 return false
             }
+            let isWaitingContinuation = agentSessionLinkAutoWakeRoute(session, refusalPhase: attempt.phase) == .waitingContinuation
+            if isWaitingContinuation, claim.overseerMessage?.kind == .peer {
+                return false
+            }
             if let requiredMessage = attempt.requiredOverseerMessageOccurrence {
                 if !session.isExcludedFromOverseerMessages,
                    claim.overseerMessage?.occurrence == requiredMessage,
@@ -1015,6 +1019,9 @@ extension AgentSessionLinkExecutionRuntime {
             return false
         }
         let isWaitingContinuation = agentSessionLinkAutoWakeRoute(session, refusalPhase: attempt.phase) == .waitingContinuation
+        if isWaitingContinuation, claim.overseerMessage?.kind == .peer {
+            return false
+        }
         let lanesByReference = agentSessionLinkAutoWakeLanesByReference(snapshot)
         // Under the reservation's own basis, so the fence asks what admission asked. A manual attempt
         // still requires rendered content that is live under exact current membership.
@@ -1161,7 +1168,9 @@ extension AgentSessionLinkExecutionRuntime {
         case .peer:
             guard snapshot.isCommunicationDeliverable else { return false }
             return snapshot.communicationPeers.contains {
-                $0.endpoint == message.sourceEndpoint && $0.references.contains(message.reference)
+                $0.endpoint == message.sourceEndpoint
+                    && $0.references.contains(message.reference)
+                    && (message.membershipGeneration == nil || $0.membershipGeneration == message.membershipGeneration)
             }
         }
     }
@@ -1193,11 +1202,17 @@ extension AgentSessionLinkExecutionRuntime {
         case .peer:
             guard allowPeerMessages,
                   context.epoch.allowsCommunicationSupplement,
+                  context.inventory.hasConnections,
                   snapshot.communicationRevision == context.inventory.communicationRevision
             else { return false }
-            return context.inventory.communicationPeers.contains {
-                $0.endpoint == message.sourceEndpoint && $0.references.contains(message.reference)
+            if !context.inventory.communicationPeers.isEmpty {
+                return context.inventory.communicationPeers.contains {
+                    $0.endpoint == message.sourceEndpoint
+                        && $0.references.contains(message.reference)
+                        && (message.membershipGeneration == nil || $0.membershipGeneration == message.membershipGeneration)
+                }
             }
+            return true
         }
     }
 

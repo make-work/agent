@@ -811,7 +811,7 @@ extension AgentSessionLinkRuntimeBridge {
         }
         // Only reserveLink can return collateral revocations. Retaining the whole table
         // across a typed restore would force a copy on every reservation insertion.
-        let capturedBookkeeping = pair.level == .manage ? bookkeepingByReference : [:]
+        let capturedBookkeeping = pair.level == .manage ? bookkeepingByReference : AgentSessionLinkBookkeepingStore()
         let reservation: DomainAgentSessionLinkPendingReservation
         var collateralRevocations: [DomainAgentSessionLinkRevocationNotice] = []
         let edit: DomainAgentSessionLinkPairReservation?
@@ -1882,7 +1882,7 @@ extension AgentSessionLinkRuntimeBridge {
     ///   retirement lane. The caller republishes outside the reentrancy-sensitive section.
     func reconcile(
         after notices: [DomainAgentSessionLinkRevocationNotice],
-        capturedBookkeeping: [DomainAgentSessionLinkReference: ReferenceBookkeeping],
+        capturedBookkeeping: AgentSessionLinkBookkeepingStore,
         refreshingProjections: Bool = true,
         settlesDurableIntent: Bool = true
     ) async {

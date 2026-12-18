@@ -119,10 +119,14 @@ package final class DomainDelegationScopeLinkConsent: @unchecked Sendable {
     /// Acquire readiness and link fences before calling. The body must stay bounded and local.
     func withPermittedLinks<T>(
         _ checks: [(scopeID: UUID, observer: UUID, target: UUID)],
+        requiredPublicationRevisions: [UInt64] = [],
         at date: Date,
         _ body: () throws -> T
     ) rethrows -> T? {
         try lock.withLock {
+            for expectedRevision in requiredPublicationRevisions where revision != expectedRevision {
+                return nil
+            }
             for check in checks {
                 guard let grant = grants[check.scopeID], grant.granteeSessionID == check.observer,
                       grant.capabilities.isSuperset(of: [.observe, .control, .restructure]),

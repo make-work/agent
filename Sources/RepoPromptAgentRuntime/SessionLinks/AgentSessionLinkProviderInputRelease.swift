@@ -32,6 +32,7 @@ package enum AgentSessionLinkProviderInputRelease {
         package let claim: AgentSessionLinkOutboundPromptClaim?
         /// Legacy Bool fallback only for unit tests that supply a Bool `readProof` closure.
         fileprivate let legacyReadAuthorized: Bool
+        fileprivate let enforcesMembershipProof: Bool
         fileprivate let readAuthorizations: [DomainAgentSessionLinkCommitAuthorization]?
         fileprivate let managedAuthorizations: [DomainAgentSessionManagedObservationRequirement: DomainAgentSessionLinkCommitAuthorization]?
         fileprivate let messageProof: DomainAgentSessionLinkMessageProof?
@@ -50,16 +51,16 @@ package enum AgentSessionLinkProviderInputRelease {
                 return proof
             }
             let sameLocalInput = replacement?.localInput == claim?.localInput
-            let sameMembershipPeers = replacement?.membership?.renderedPeerSessionIDs == claim?.membership?.renderedPeerSessionIDs
-                && replacement?.membership?.communicationRevision == claim?.membership?.communicationRevision
+            let sameMembership = replacement?.membership == claim?.membership
             return Proof(
                 periodicQuiet: retainedProof,
                 claim: replacement,
                 legacyReadAuthorized: legacyReadAuthorized && sameLocalInput,
+                enforcesMembershipProof: enforcesMembershipProof,
                 readAuthorizations: sameLocalInput ? readAuthorizations : nil,
                 managedAuthorizations: managedAuthorizations,
                 messageProof: replacement?.overseerMessage == claim?.overseerMessage ? messageProof : nil,
-                membershipProof: sameMembershipPeers ? membershipProof : nil
+                membershipProof: sameMembership ? membershipProof : nil
             )
         }
 
@@ -84,17 +85,28 @@ package enum AgentSessionLinkProviderInputRelease {
         }
 
         fileprivate func resolvedMembershipProof(
-            for candidate: AgentSessionLinkOutboundPromptClaim
+            for candidate: AgentSessionLinkOutboundPromptClaim,
+            stillAuthorized: (AgentSessionLinkOutboundPromptClaim.MembershipComponent) -> Bool
         ) -> (required: Bool, proof: DomainAgentSessionLinkMembershipProof?) {
-            guard let membership = candidate.membership, !membership.renderedPeerSessionIDs.isEmpty else {
+            guard let membership = candidate.membership, membership.kind == .inventory else {
                 return (false, nil)
             }
-            guard !Task.isCancelled,
-                  let membershipProof,
+            guard !Task.isCancelled, stillAuthorized(membership) else {
+                return (true, nil)
+            }
+            let mustProve = enforcesMembershipProof || membership.hasConnections || membershipProof != nil
+            guard mustProve else {
+                return (false, nil)
+            }
+            guard let membershipProof,
                   let observerEndpoint = candidate.observerEndpoint,
                   membershipProof.endpoint == observerEndpoint,
                   membershipProof.communicationRevision == membership.communicationRevision,
-                  Set(membership.renderedPeerSessionIDs).isSubset(of: Set(membershipProof.renderedPeerSessionIDs))
+                  membershipProof.outboundLinkSetRevision == membership.linkSetRevision,
+                  membershipProof.requiresConnections == membership.hasConnections,
+                  membershipProof.requiresOutbound == membership.hasOutboundLinks,
+                  Set(membership.renderedPeerSessionIDs).isSubset(of: Set(membershipProof.renderedPeerSessionIDs)),
+                  Set(membership.renderedOutboundReferences).isSubset(of: Set(membershipProof.renderedOutboundReferences))
             else {
                 return (true, nil)
             }
@@ -116,7 +128,8 @@ package enum AgentSessionLinkProviderInputRelease {
                       reference: message.reference,
                       recipient: message.observerEndpoint,
                       source: message.sourceEndpoint,
-                      direction: message.proofDirection
+                      direction: message.proofDirection,
+                      membershipGeneration: message.membershipGeneration
                   ),
                   stillAuthorized(message),
                   !Task.isCancelled
@@ -163,11 +176,15 @@ package enum AgentSessionLinkProviderInputRelease {
             includeRead: Bool,
             allowsOverseerMessages: Bool,
             isOverseerMessageStillAuthorized: (AgentSessionLinkOutboundPromptClaim.OverseerMessageComponent) -> Bool,
+            isMembershipStillAuthorized: (AgentSessionLinkOutboundPromptClaim.MembershipComponent) -> Bool,
             _ body: () -> T?
         ) -> T? {
             guard !Task.isCancelled else { return nil }
             guard let managed = resolvedManagedAuthorizations(for: candidate) else { return nil }
-            let membershipResolution = resolvedMembershipProof(for: candidate)
+            let membershipResolution = resolvedMembershipProof(
+                for: candidate,
+                stillAuthorized: isMembershipStillAuthorized
+            )
             if membershipResolution.required, membershipResolution.proof == nil {
                 return nil
             }
@@ -274,12 +291,14 @@ package enum AgentSessionLinkProviderInputRelease {
         }
     }
 
-    /// Production proof gatherer returning lock-backed proofs for every required component.
+    /// Production proof gatherer returning lock-backed proofs for every required component,
+    /// including dual-revision and zero-row inventory membership proofs.
     package static func prove(
         _ claim: AgentSessionLinkOutboundPromptClaim?,
         managedProof: (DomainAgentSessionLinkEndpointIdentity, [DomainAgentSessionManagedObservationRequirement]) async -> [DomainAgentSessionLinkCommitAuthorization]? = { _, _ in nil },
         messageProof: (AgentSessionLinkOutboundPromptClaim.OverseerMessageComponent) async -> DomainAgentSessionLinkMessageProof? = { _ in nil },
-        membershipProof: (DomainAgentSessionLinkEndpointIdentity, UInt64, [UUID]) async -> DomainAgentSessionLinkMembershipProof? = { _, _, _ in nil },
+        membershipProof: (DomainAgentSessionLinkEndpointIdentity, AgentSessionLinkOutboundPromptClaim.MembershipComponent) async -> DomainAgentSessionLinkMembershipProof? = { _, _ in nil },
+        enforcesMembershipProof: Bool = true,
         readAuthorizations: (AgentSessionLinkLocalInputDecoration) async -> [DomainAgentSessionLinkCommitAuthorization]?
     ) async -> Proof {
         var managedAuthorizations: [DomainAgentSessionManagedObservationRequirement: DomainAgentSessionLinkCommitAuthorization]?
@@ -296,9 +315,10 @@ package enum AgentSessionLinkProviderInputRelease {
             nil
         }
         let capturedMembershipProof: DomainAgentSessionLinkMembershipProof? =
-            if let membership = claim?.membership, !membership.renderedPeerSessionIDs.isEmpty,
-            let observer = claim?.observerEndpoint {
-                await membershipProof(observer, membership.communicationRevision, membership.renderedPeerSessionIDs)
+            if let membership = claim?.membership, membership.kind == .inventory,
+            let observer = claim?.observerEndpoint,
+            enforcesMembershipProof || membership.hasConnections {
+                await membershipProof(observer, membership)
             } else {
                 nil
             }
@@ -310,6 +330,7 @@ package enum AgentSessionLinkProviderInputRelease {
         return Proof(
             claim: claim,
             legacyReadAuthorized: false,
+            enforcesMembershipProof: enforcesMembershipProof,
             readAuthorizations: Task.isCancelled ? nil : capturedReadAuthorizations,
             managedAuthorizations: Task.isCancelled ? nil : managedAuthorizations,
             messageProof: Task.isCancelled ? nil : capturedMessageProof,
@@ -322,6 +343,7 @@ package enum AgentSessionLinkProviderInputRelease {
         _ claim: AgentSessionLinkOutboundPromptClaim?,
         managedProof: (DomainAgentSessionLinkEndpointIdentity, [DomainAgentSessionManagedObservationRequirement]) async -> [DomainAgentSessionLinkCommitAuthorization]? = { _, _ in nil },
         overseerMessageProof: (AgentSessionLinkOutboundPromptClaim.OverseerMessageComponent) async -> DomainOverseerMessageWithdrawal? = { _ in nil },
+        membershipProof: ((DomainAgentSessionLinkEndpointIdentity, AgentSessionLinkOutboundPromptClaim.MembershipComponent) async -> DomainAgentSessionLinkMembershipProof?)? = nil,
         readProof: (AgentSessionLinkLocalInputDecoration) async -> Bool
     ) async -> Proof {
         var managedAuthorizations: [DomainAgentSessionManagedObservationRequirement: DomainAgentSessionLinkCommitAuthorization]?
@@ -337,6 +359,13 @@ package enum AgentSessionLinkProviderInputRelease {
         } else {
             nil
         }
+        let capturedMembershipProof: DomainAgentSessionLinkMembershipProof? =
+            if let membershipProof, let membership = claim?.membership, membership.kind == .inventory,
+            let observer = claim?.observerEndpoint {
+                await membershipProof(observer, membership)
+            } else {
+                nil
+            }
         let authorized: Bool = if let decoration = claim?.localInput {
             await readProof(decoration)
         } else {
@@ -345,10 +374,11 @@ package enum AgentSessionLinkProviderInputRelease {
         return Proof(
             claim: claim,
             legacyReadAuthorized: authorized && !Task.isCancelled,
+            enforcesMembershipProof: membershipProof != nil,
             readAuthorizations: nil,
             managedAuthorizations: Task.isCancelled ? nil : managedAuthorizations,
             messageProof: Task.isCancelled ? nil : withdrawal.map { .overseer($0) },
-            membershipProof: nil
+            membershipProof: Task.isCancelled ? nil : capturedMembershipProof
         )
     }
 
@@ -360,13 +390,14 @@ package enum AgentSessionLinkProviderInputRelease {
         requiresLaneBatch: Bool,
         allowsOverseerMessages: Bool = false,
         isOverseerMessageStillAuthorized: (AgentSessionLinkOutboundPromptClaim.OverseerMessageComponent) -> Bool = { _ in false },
+        isMembershipStillAuthorized: (AgentSessionLinkOutboundPromptClaim.MembershipComponent) -> Bool = { _ in true },
         wakeClaimSupportsAdmission: (AgentSessionLinkOutboundPromptClaim) -> Bool = { _ in false }
     ) -> ReleasedDispatchContext {
         guard let claim, isCurrent, claim.localInput == nil else {
             return ReleasedDispatchContext(claim: nil, fragment: nil, mustAbortDispatch: requiresLaneBatch, disclosedLocalInputs: false)
         }
         let effectiveProof = proof ?? Proof(
-            claim: nil, legacyReadAuthorized: false, readAuthorizations: nil,
+            claim: nil, legacyReadAuthorized: false, enforcesMembershipProof: false, readAuthorizations: nil,
             managedAuthorizations: nil, messageProof: nil, membershipProof: nil
         )
         if let validated = effectiveProof.withValidatedClaim(
@@ -375,6 +406,7 @@ package enum AgentSessionLinkProviderInputRelease {
             includeRead: false,
             allowsOverseerMessages: allowsOverseerMessages,
             isOverseerMessageStillAuthorized: isOverseerMessageStillAuthorized,
+            isMembershipStillAuthorized: isMembershipStillAuthorized,
             { () -> ReleasedDispatchContext? in
                 if requiresLaneBatch, !wakeClaimSupportsAdmission(claim) {
                     return ReleasedDispatchContext(claim: nil, fragment: nil, mustAbortDispatch: true, disclosedLocalInputs: false)
@@ -391,6 +423,7 @@ package enum AgentSessionLinkProviderInputRelease {
                 includeRead: false,
                 allowsOverseerMessages: allowsOverseerMessages,
                 isOverseerMessageStillAuthorized: isOverseerMessageStillAuthorized,
+                isMembershipStillAuthorized: isMembershipStillAuthorized,
                 { () -> ReleasedDispatchContext? in
                     if requiresLaneBatch {
                         guard stripped.passive != nil, wakeClaimSupportsAdmission(stripped) else {
@@ -414,6 +447,7 @@ package enum AgentSessionLinkProviderInputRelease {
         proof: Proof,
         allowsOverseerMessages: Bool = false,
         isOverseerMessageStillAuthorized: (AgentSessionLinkOutboundPromptClaim.OverseerMessageComponent) -> Bool = { _ in false },
+        isMembershipStillAuthorized: (AgentSessionLinkOutboundPromptClaim.MembershipComponent) -> Bool = { _ in true },
         wakeClaimSupportsAdmission: (AgentSessionLinkOutboundPromptClaim) -> Bool = { _ in false },
         current: () -> AgentSessionLinkPromptClaimOutcome,
         isPending: (AgentSessionLinkOutboundPromptClaim) -> Bool,
@@ -426,7 +460,7 @@ package enum AgentSessionLinkProviderInputRelease {
            original.localInput == nil,
            original.routineQuietMode == nil,
            original.overseerMessage == nil,
-           original.membership?.renderedPeerSessionIDs.isEmpty != false,
+           !proof.enforcesMembershipProof && original.membership?.hasConnections != true,
            !original.dispatchID.isAutoWakeFamily || isPending(original)
         {
             return ReleasedDispatchContext(claim: original, fragment: original.fragment, mustAbortDispatch: false, disclosedLocalInputs: false)
@@ -450,6 +484,7 @@ package enum AgentSessionLinkProviderInputRelease {
                 includeRead: true,
                 allowsOverseerMessages: allowsOverseerMessages,
                 isOverseerMessageStillAuthorized: isOverseerMessageStillAuthorized,
+                isMembershipStillAuthorized: isMembershipStillAuthorized,
                 { () -> ReleasedDispatchContext? in
                     if requiresWakeAdmissionCheck, !wakeClaimSupportsAdmission(original) {
                         return nil
@@ -475,6 +510,7 @@ package enum AgentSessionLinkProviderInputRelease {
             includeRead: false,
             allowsOverseerMessages: allowsOverseerMessages,
             isOverseerMessageStillAuthorized: isOverseerMessageStillAuthorized,
+            isMembershipStillAuthorized: isMembershipStillAuthorized,
             { () -> ReleasedDispatchContext? in
                 if requiresWakeAdmissionCheck, !wakeClaimSupportsAdmission(candidate) {
                     return ReleasedDispatchContext(claim: nil, fragment: nil, mustAbortDispatch: true, disclosedLocalInputs: false)
@@ -500,6 +536,7 @@ package enum AgentSessionLinkProviderInputRelease {
                 includeRead: false,
                 allowsOverseerMessages: allowsOverseerMessages,
                 isOverseerMessageStillAuthorized: isOverseerMessageStillAuthorized,
+                isMembershipStillAuthorized: isMembershipStillAuthorized,
                 { () -> ReleasedDispatchContext? in
                     if isAutoWake {
                         guard stripped.passive != nil, wakeClaimSupportsAdmission(stripped) else {

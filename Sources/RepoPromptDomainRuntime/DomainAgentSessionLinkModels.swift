@@ -711,14 +711,74 @@ package struct DomainAgentSessionLinkEndpointProjectionInputs: Equatable {
     }
 }
 
+/// Coherent per-endpoint communication projection captured from one authority turn.
+/// Distinguishes unavailable/suspended states (`isAvailable == false` or `hasSuspendedLinks == true`)
+/// from genuinely empty membership, and bounds `peers` to tracked senders rather than enumerating hubs.
+package struct DomainAgentSessionCommunicationEndpointSnapshot: Equatable {
+    package struct PeerReferences: Equatable {
+        package let endpoint: DomainAgentSessionLinkEndpointIdentity
+        package let references: Set<DomainAgentSessionLinkReference>
+        package let membershipGeneration: UInt64
+
+        package init(
+            endpoint: DomainAgentSessionLinkEndpointIdentity,
+            references: Set<DomainAgentSessionLinkReference>,
+            membershipGeneration: UInt64 = 0
+        ) {
+            self.endpoint = endpoint
+            self.references = references
+            self.membershipGeneration = membershipGeneration
+        }
+    }
+
+    package let revision: UInt64
+    package let page: DomainAgentSessionCommunicationPage?
+    package let peers: [PeerReferences]
+    package let isAvailable: Bool
+    package let hasSuspendedLinks: Bool
+
+    package var isCommunicationSuspended: Bool {
+        revision > 0 && (!isAvailable || hasSuspendedLinks)
+    }
+
+    package init(
+        revision: UInt64,
+        page: DomainAgentSessionCommunicationPage?,
+        peers: [PeerReferences],
+        isAvailable: Bool? = nil,
+        hasSuspendedLinks: Bool = false
+    ) {
+        self.revision = revision
+        self.page = page
+        self.peers = peers
+        self.isAvailable = isAvailable ?? (page != nil)
+        self.hasSuspendedLinks = hasSuspendedLinks
+    }
+}
+
 /// A single authority turn for sparse presentation and authoritative final clears.
 /// `endpoints` names retained oversight/notice keys, not neutral links or additional empty clears.
-/// Communication pages are read separately via the exact endpoint projection.
+/// Bounded communication snapshots for those same endpoints are captured atomically in the same turn.
 package struct DomainAgentSessionLinkPresentationSnapshot {
     package let authorityRevision: UInt64
     package let endpoints: Set<DomainAgentSessionLinkEndpointIdentity>
     package let activeOutboundObserverEndpoints: Set<DomainAgentSessionLinkEndpointIdentity>
     package let inputs: [DomainAgentSessionLinkEndpointIdentity: DomainAgentSessionLinkEndpointProjectionInputs]
+    package let communicationSnapshots: [DomainAgentSessionLinkEndpointIdentity: DomainAgentSessionCommunicationEndpointSnapshot]
+
+    package init(
+        authorityRevision: UInt64,
+        endpoints: Set<DomainAgentSessionLinkEndpointIdentity>,
+        activeOutboundObserverEndpoints: Set<DomainAgentSessionLinkEndpointIdentity>,
+        inputs: [DomainAgentSessionLinkEndpointIdentity: DomainAgentSessionLinkEndpointProjectionInputs],
+        communicationSnapshots: [DomainAgentSessionLinkEndpointIdentity: DomainAgentSessionCommunicationEndpointSnapshot] = [:]
+    ) {
+        self.authorityRevision = authorityRevision
+        self.endpoints = endpoints
+        self.activeOutboundObserverEndpoints = activeOutboundObserverEndpoints
+        self.inputs = inputs
+        self.communicationSnapshots = communicationSnapshots
+    }
 }
 
 // MARK: - Errors

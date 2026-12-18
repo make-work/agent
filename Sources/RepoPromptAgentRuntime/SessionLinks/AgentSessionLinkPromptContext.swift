@@ -130,6 +130,10 @@ package struct AgentSessionLinkPromptInventory: Hashable {
     package let connections: [AgentSessionLinkPromptConnectionItem]
     /// Internal communication peer endpoints and supporting references (never rendered).
     package let communicationPeers: [AgentSessionLinkPassiveStatusNotices.CommunicationPeer]
+    /// True when communication context is temporarily unavailable/suspended (e.g. tool disabled,
+    /// Computer Use armed, restoration gate blocked, or peer temporarily ineligible) rather than
+    /// genuinely ended. Keeps empty transitions classified as `.suspension` instead of `.revocation`.
+    package let isCommunicationSuspended: Bool
 
     package init(
         observerSessionID: UUID,
@@ -138,7 +142,8 @@ package struct AgentSessionLinkPromptInventory: Hashable {
         communicationRevision: UInt64 = 0,
         eligiblePeerCount: Int? = nil,
         connections: [AgentSessionLinkPromptConnectionItem] = [],
-        communicationPeers: [AgentSessionLinkPassiveStatusNotices.CommunicationPeer] = []
+        communicationPeers: [AgentSessionLinkPassiveStatusNotices.CommunicationPeer] = [],
+        isCommunicationSuspended: Bool = false
     ) {
         self.observerSessionID = observerSessionID
         self.linkSetRevision = linkSetRevision
@@ -148,6 +153,7 @@ package struct AgentSessionLinkPromptInventory: Hashable {
         self.connections = sortedConnections
         self.eligiblePeerCount = max(eligiblePeerCount ?? sortedConnections.count, sortedConnections.count)
         self.communicationPeers = communicationPeers.sorted { $0.sessionID.uuidString < $1.sessionID.uuidString }
+        self.isCommunicationSuspended = isCommunicationSuspended
     }
 
     package init(
@@ -156,7 +162,8 @@ package struct AgentSessionLinkPromptInventory: Hashable {
         communicationRevision: UInt64 = 0,
         eligiblePeerCount: Int? = nil,
         connections: [AgentSessionLinkPromptConnectionItem] = [],
-        communicationPeers: [AgentSessionLinkPassiveStatusNotices.CommunicationPeer] = []
+        communicationPeers: [AgentSessionLinkPassiveStatusNotices.CommunicationPeer] = [],
+        isCommunicationSuspended: Bool = false
     ) {
         self.init(
             observerSessionID: inventory.sessionID,
@@ -177,7 +184,8 @@ package struct AgentSessionLinkPromptInventory: Hashable {
             communicationRevision: communicationRevision,
             eligiblePeerCount: eligiblePeerCount,
             connections: connections,
-            communicationPeers: communicationPeers
+            communicationPeers: communicationPeers,
+            isCommunicationSuspended: isCommunicationSuspended
         )
     }
 
@@ -622,19 +630,23 @@ package struct AgentSessionLinkPromptRenderResult {
     package let routineQuietMode: AgentQuietCheckInMode?
     /// Exact peer session IDs rendered into `<connections>`, used to pin synchronous handoff proofs.
     package let renderedPeerSessionIDs: [UUID]
+    /// Exact outbound grant references rendered into `<overseen_sessions>`, used to pin synchronous handoff proofs.
+    package let renderedOutboundReferences: [DomainAgentSessionLinkReference]
 
     package init(
         fragment: String,
         fragmentWithoutOverseerMessage: String? = nil,
         passiveBatch: RenderedPassiveBatch? = nil,
         routineQuietMode: AgentQuietCheckInMode? = nil,
-        renderedPeerSessionIDs: [UUID] = []
+        renderedPeerSessionIDs: [UUID] = [],
+        renderedOutboundReferences: [DomainAgentSessionLinkReference] = []
     ) {
         self.fragment = fragment
         self.fragmentWithoutOverseerMessage = fragmentWithoutOverseerMessage
         self.passiveBatch = passiveBatch
         self.routineQuietMode = routineQuietMode
         self.renderedPeerSessionIDs = renderedPeerSessionIDs
+        self.renderedOutboundReferences = renderedOutboundReferences
     }
 }
 
@@ -656,6 +668,7 @@ package struct AgentSessionLinkOutboundPromptClaim: Hashable {
         package let hasOutboundLinks: Bool
         package let hasConnections: Bool
         package let renderedPeerSessionIDs: [UUID]
+        package let renderedOutboundReferences: [DomainAgentSessionLinkReference]
 
         package var revision: AgentSessionLinkPromptMembershipRevision {
             AgentSessionLinkPromptMembershipRevision(
@@ -671,7 +684,8 @@ package struct AgentSessionLinkOutboundPromptClaim: Hashable {
             hasLinks: Bool,
             hasOutboundLinks: Bool? = nil,
             hasConnections: Bool = false,
-            renderedPeerSessionIDs: [UUID] = []
+            renderedPeerSessionIDs: [UUID] = [],
+            renderedOutboundReferences: [DomainAgentSessionLinkReference] = []
         ) {
             self.linkSetRevision = linkSetRevision
             self.communicationRevision = communicationRevision
@@ -680,6 +694,7 @@ package struct AgentSessionLinkOutboundPromptClaim: Hashable {
             self.hasOutboundLinks = hasOutboundLinks ?? (hasLinks && !hasConnections)
             self.hasConnections = hasConnections
             self.renderedPeerSessionIDs = renderedPeerSessionIDs
+            self.renderedOutboundReferences = renderedOutboundReferences
         }
     }
 
@@ -759,6 +774,7 @@ package struct AgentSessionLinkOutboundPromptClaim: Hashable {
         package let kind: AgentSessionLinkPassiveStatusNotices.MessageKind
         package let proofDirection: DomainAgentSessionCommunicationProof.Direction?
         package let sourceScopeID: UUID?
+        package let membershipGeneration: UInt64?
 
         package var reference: DomainAgentSessionLinkReference {
             occurrence.reference
@@ -771,7 +787,8 @@ package struct AgentSessionLinkOutboundPromptClaim: Hashable {
             renderedBytes: Int,
             kind: AgentSessionLinkPassiveStatusNotices.MessageKind = .overseer,
             proofDirection: DomainAgentSessionCommunicationProof.Direction? = nil,
-            sourceScopeID: UUID? = nil
+            sourceScopeID: UUID? = nil,
+            membershipGeneration: UInt64? = nil
         ) {
             self.occurrence = occurrence
             self.sourceEndpoint = sourceEndpoint
@@ -780,6 +797,7 @@ package struct AgentSessionLinkOutboundPromptClaim: Hashable {
             self.kind = kind
             self.proofDirection = proofDirection
             self.sourceScopeID = sourceScopeID
+            self.membershipGeneration = membershipGeneration
         }
     }
 
@@ -836,7 +854,7 @@ package struct AgentSessionLinkOutboundPromptClaim: Hashable {
     package var requiresProviderInputProof: Bool {
         !managedMetadataRequirements.isEmpty
             || overseerMessage != nil
-            || !(membership?.renderedPeerSessionIDs.isEmpty ?? true)
+            || membership?.kind == .inventory
     }
 
     /// Internal recovery is baseline-only even when the original handoff disclosed optional data.
@@ -1159,6 +1177,7 @@ package final class AgentSessionLinkOutboundPromptClaimStore {
         let routineQuietMode: AgentQuietCheckInMode?
         let requiredOverseerMessageOccurrence: AgentSessionLinkPassiveStatusNotices.OverseerMessageOccurrenceIdentity?
         let allowsOverseerMessages: Bool
+        let allowsPeerMessages: Bool
 
         init(
             membershipKind: AgentSessionLinkPromptSupplementKind?,
@@ -1168,7 +1187,8 @@ package final class AgentSessionLinkOutboundPromptClaimStore {
             inventoryGuidanceRevision: UInt64?,
             routineQuietMode: AgentQuietCheckInMode?,
             requiredOverseerMessageOccurrence: AgentSessionLinkPassiveStatusNotices.OverseerMessageOccurrenceIdentity? = nil,
-            allowsOverseerMessages: Bool = true
+            allowsOverseerMessages: Bool = true,
+            allowsPeerMessages: Bool = true
         ) {
             membershipRevision = membershipKind == nil ? nil : inventory.membershipRevision
             self.membershipKind = membershipKind
@@ -1185,12 +1205,14 @@ package final class AgentSessionLinkOutboundPromptClaimStore {
             self.routineQuietMode = routineQuietMode
             self.requiredOverseerMessageOccurrence = requiredOverseerMessageOccurrence
             self.allowsOverseerMessages = allowsOverseerMessages
+            self.allowsPeerMessages = allowsPeerMessages
         }
 
         init(
             _ claim: AgentSessionLinkOutboundPromptClaim,
             requiredOverseerMessageOccurrence: AgentSessionLinkPassiveStatusNotices.OverseerMessageOccurrenceIdentity? = nil,
-            allowsOverseerMessages: Bool = true
+            allowsOverseerMessages: Bool = true,
+            allowsPeerMessages: Bool = true
         ) {
             membershipRevision = claim.membership?.revision
             membershipKind = claim.membership?.kind
@@ -1202,6 +1224,7 @@ package final class AgentSessionLinkOutboundPromptClaimStore {
             routineQuietMode = claim.routineQuietMode
             self.requiredOverseerMessageOccurrence = requiredOverseerMessageOccurrence
             self.allowsOverseerMessages = allowsOverseerMessages
+            self.allowsPeerMessages = allowsPeerMessages
         }
     }
 
@@ -1249,6 +1272,7 @@ package final class AgentSessionLinkOutboundPromptClaimStore {
         routineQuietMode: AgentQuietCheckInMode? = nil,
         requiredOverseerMessageOccurrence: AgentSessionLinkPassiveStatusNotices.OverseerMessageOccurrenceIdentity? = nil,
         allowsOverseerMessages: Bool = true,
+        allowsPeerMessages: Bool = true,
         decorateLocalInputs: (AgentSessionLinkPromptRenderResult) -> AgentSessionLinkLocalInputDecoration? = { _ in nil },
         inventoryGuidanceRevision: UInt64 = AgentSessionLinkPrompts.currentInventoryGuidanceRevision,
         render: (AgentSessionLinkPromptRenderRequest) -> AgentSessionLinkPromptRenderResult
@@ -1275,7 +1299,7 @@ package final class AgentSessionLinkOutboundPromptClaimStore {
             hasLinks: inventory.hasAnyMembership,
             hasOutboundLinks: !inventory.isEmpty,
             hasConnections: inventory.hasConnections,
-            isEligibilitySuppressed: !epoch.allowsAnySupplement,
+            isEligibilitySuppressed: !epoch.allowsAnySupplement || inventory.isCommunicationSuspended,
             lastAcceptedRevision: state.lastAcceptedRevision,
             lastAcceptedHadLinks: state.lastAcceptedHadLinks,
             lastAcceptedHadOutboundLinks: state.lastAcceptedHadOutboundLinks,
@@ -1288,7 +1312,8 @@ package final class AgentSessionLinkOutboundPromptClaimStore {
             passiveNotices,
             epoch: epoch,
             inventory: inventory,
-            allowsOverseerMessages: allowsOverseerMessages
+            allowsOverseerMessages: allowsOverseerMessages,
+            allowsPeerMessages: allowsPeerMessages
         )
         guard membershipKind != nil || passiveBatch != nil else {
             // Nothing owed: drop any claim still parked against this dispatch so a superseded
@@ -1318,16 +1343,19 @@ package final class AgentSessionLinkOutboundPromptClaimStore {
             inventoryGuidanceRevision: membershipKind == .inventory ? inventoryGuidanceRevision : nil,
             routineQuietMode: routineQuietMode,
             requiredOverseerMessageOccurrence: requiredOverseerMessageOccurrence,
-            allowsOverseerMessages: allowsOverseerMessages
+            allowsOverseerMessages: allowsOverseerMessages,
+            allowsPeerMessages: allowsPeerMessages
         )
 
         if let existing = state.pending[dispatchID],
            ClaimFingerprint(
                existing,
                requiredOverseerMessageOccurrence: requiredOverseerMessageOccurrence,
-               allowsOverseerMessages: allowsOverseerMessages
+               allowsOverseerMessages: allowsOverseerMessages,
+               allowsPeerMessages: allowsPeerMessages
            ) == fingerprint,
            allowsOverseerMessages || existing.overseerMessage == nil,
+           allowsPeerMessages || existing.overseerMessage?.kind != .peer,
            requiredOverseerMessageOccurrence == nil || existing.overseerMessage?.occurrence == requiredOverseerMessageOccurrence
         {
             state.recordPossibleDelivery(of: existing)
@@ -1359,13 +1387,15 @@ package final class AgentSessionLinkOutboundPromptClaimStore {
                ClaimFingerprint(
                    reserved,
                    requiredOverseerMessageOccurrence: requiredOverseerMessageOccurrence,
-                   allowsOverseerMessages: allowsOverseerMessages
+                   allowsOverseerMessages: allowsOverseerMessages,
+                   allowsPeerMessages: allowsPeerMessages
                ) == ClaimFingerprint(
                    membershipKind: membershipKind, inventory: inventory, passiveNotices: passiveBatch,
                    laneGuidanceMode: laneGuidanceMode, inventoryGuidanceRevision: fingerprint.inventoryGuidanceRevision,
                    routineQuietMode: nil,
                    requiredOverseerMessageOccurrence: requiredOverseerMessageOccurrence,
-                   allowsOverseerMessages: allowsOverseerMessages
+                   allowsOverseerMessages: allowsOverseerMessages,
+                   allowsPeerMessages: allowsPeerMessages
                )
             {
                 // An optional hint cannot destroy the same valid ordinary reservation.
@@ -1388,15 +1418,18 @@ package final class AgentSessionLinkOutboundPromptClaimStore {
             inventoryGuidanceRevision: fingerprint.inventoryGuidanceRevision,
             routineQuietMode: effectiveRoutineQuietCheckIn,
             requiredOverseerMessageOccurrence: requiredOverseerMessageOccurrence,
-            allowsOverseerMessages: allowsOverseerMessages
+            allowsOverseerMessages: allowsOverseerMessages,
+            allowsPeerMessages: allowsPeerMessages
         )
         if let existing = state.pending[dispatchID],
            ClaimFingerprint(
                existing,
                requiredOverseerMessageOccurrence: requiredOverseerMessageOccurrence,
-               allowsOverseerMessages: allowsOverseerMessages
+               allowsOverseerMessages: allowsOverseerMessages,
+               allowsPeerMessages: allowsPeerMessages
            ) == reuseFingerprint,
            allowsOverseerMessages || existing.overseerMessage == nil,
+           allowsPeerMessages || existing.overseerMessage?.kind != .peer,
            requiredOverseerMessageOccurrence == nil || existing.overseerMessage?.occurrence == requiredOverseerMessageOccurrence
         {
             state.recordPossibleDelivery(of: existing)
@@ -1417,7 +1450,8 @@ package final class AgentSessionLinkOutboundPromptClaimStore {
                     renderedBytes: AgentSessionLinkPrompts.overseerMessageBlock(message).utf8.count,
                     kind: message.kind,
                     proofDirection: message.proofDirection,
-                    sourceScopeID: message.sourceScopeID
+                    sourceScopeID: message.sourceScopeID,
+                    membershipGeneration: message.membershipGeneration
                 )
             }
             passiveComponent = AgentSessionLinkOutboundPromptClaim.PassiveStatusComponent(
@@ -1464,7 +1498,8 @@ package final class AgentSessionLinkOutboundPromptClaimStore {
                     hasLinks: inventory.hasAnyMembership,
                     hasOutboundLinks: !inventory.isEmpty,
                     hasConnections: inventory.hasConnections,
-                    renderedPeerSessionIDs: rendered.renderedPeerSessionIDs
+                    renderedPeerSessionIDs: rendered.renderedPeerSessionIDs,
+                    renderedOutboundReferences: rendered.renderedOutboundReferences
                 )
             },
             passiveQueue: fingerprint.passiveQueue,
@@ -1507,10 +1542,17 @@ package final class AgentSessionLinkOutboundPromptClaimStore {
     }
 
     /// A refused write has no acceptance revision. Only its original pending baseline is eligible.
-    package func canRetryPendingClaim(_ claim: AgentSessionLinkOutboundPromptClaim, context: AgentSessionLinkPromptContext) -> Bool {
+    package func canRetryPendingClaim(
+        _ claim: AgentSessionLinkOutboundPromptClaim,
+        context: AgentSessionLinkPromptContext,
+        allowsOverseerMessages: Bool = true,
+        allowsPeerMessages: Bool = true
+    ) -> Bool {
         guard let state = states[claim.observerSessionID], state.epochIdentity == context.epoch,
               state.epochToken == claim.epochToken, isPending(claim),
               context.inventory.observerSessionID == claim.observerSessionID else { return false }
+        if !allowsOverseerMessages, claim.overseerMessage != nil { return false }
+        if !allowsPeerMessages, claim.overseerMessage?.kind == .peer { return false }
         if let membership = claim.membership,
            membership.revision != context.inventory.membershipRevision
            || membership.hasLinks != context.inventory.hasAnyMembership
@@ -1518,8 +1560,14 @@ package final class AgentSessionLinkOutboundPromptClaimStore {
            || membership.hasConnections != context.inventory.hasConnections
         { return false }
         guard let queue = claim.passiveQueue else { return true }
-        guard let snapshot = Self.deliverablePassiveBatch(context.passiveNotices, epoch: context.epoch, inventory: context.inventory),
-              snapshot.queueEpoch == queue.queueEpoch else { return false }
+        guard let snapshot = Self.deliverablePassiveBatch(
+            context.passiveNotices,
+            epoch: context.epoch,
+            inventory: context.inventory,
+            allowsOverseerMessages: allowsOverseerMessages,
+            allowsPeerMessages: allowsPeerMessages
+        ),
+            snapshot.queueEpoch == queue.queueEpoch else { return false }
         if snapshot.queueRevision == queue.queueRevision { return true }
         // A newer correction can advance an existing status. Keep only the old receipt and
         // only while the same links and target incarnations are still pending.
@@ -1596,7 +1644,7 @@ package final class AgentSessionLinkOutboundPromptClaimStore {
         }
         let expectedKind: AgentSessionLinkPromptSupplementKind = if hasLinks {
             .inventory
-        } else if epoch.allowsAnySupplement {
+        } else if epoch.allowsAnySupplement, !inventory.isCommunicationSuspended {
             .revocation
         } else {
             .suspension
@@ -1608,7 +1656,8 @@ package final class AgentSessionLinkOutboundPromptClaimStore {
             hasLinks: hasLinks,
             hasOutboundLinks: hasOutboundLinks,
             hasConnections: hasConnections,
-            renderedPeerSessionIDs: membership.renderedPeerSessionIDs
+            renderedPeerSessionIDs: membership.renderedPeerSessionIDs,
+            renderedOutboundReferences: membership.renderedOutboundReferences
         )
     }
 
@@ -1616,7 +1665,8 @@ package final class AgentSessionLinkOutboundPromptClaimStore {
         _ snapshot: AgentSessionLinkPassiveStatusNotices.Snapshot?,
         epoch: AgentSessionLinkPromptEpoch,
         inventory: AgentSessionLinkPromptInventory,
-        allowsOverseerMessages: Bool = true
+        allowsOverseerMessages: Bool = true,
+        allowsPeerMessages: Bool = true
     ) -> AgentSessionLinkPassiveStatusNotices.Snapshot? {
         guard let snapshot,
               epoch.allowsAnySupplement,
@@ -1644,7 +1694,7 @@ package final class AgentSessionLinkOutboundPromptClaimStore {
                 case .overseer:
                     observationDeliverable
                 case .peer:
-                    communicationDeliverable
+                    allowsPeerMessages && communicationDeliverable
                 }
             }
         } else {
@@ -1689,7 +1739,12 @@ package final class AgentSessionLinkOutboundPromptClaimStore {
             }) else { return nil }
         }
 
-        let peersByEndpoint = Dictionary(uniqueKeysWithValues: inventory.communicationPeers.map { ($0.endpoint, $0) })
+        let snapshotPeersByEndpoint = Dictionary(
+            uniqueKeysWithValues: effectiveSnapshot.communicationPeers.map { ($0.endpoint, $0) }
+        )
+        let inventoryPeersByEndpoint = inventory.communicationPeers.isEmpty
+            ? nil
+            : Dictionary(uniqueKeysWithValues: inventory.communicationPeers.map { ($0.endpoint, $0) })
         guard effectiveSnapshot.overseerMessages.allSatisfy({ message in
             guard message.occurrence.queueEpoch == effectiveSnapshot.queueEpoch,
                   message.observerEndpoint == epoch.endpoint else { return false }
@@ -1700,7 +1755,17 @@ package final class AgentSessionLinkOutboundPromptClaimStore {
                         && $0.reference == message.reference
                 })
             case .peer:
-                return peersByEndpoint[message.sourceEndpoint]?.references.contains(message.reference) == true
+                guard let snapPeer = snapshotPeersByEndpoint[message.sourceEndpoint],
+                      snapPeer.references.contains(message.reference),
+                      message.membershipGeneration == nil || snapPeer.membershipGeneration == message.membershipGeneration
+                else { return false }
+                if let inventoryPeersByEndpoint {
+                    guard let invPeer = inventoryPeersByEndpoint[message.sourceEndpoint],
+                          invPeer.references.contains(message.reference),
+                          message.membershipGeneration == nil || invPeer.membershipGeneration == message.membershipGeneration
+                    else { return false }
+                }
+                return true
             }
         }) else { return nil }
         return effectiveSnapshot
@@ -1968,7 +2033,8 @@ package enum AgentSessionLinkPromptEligibility {
             communicationRevision: inventory.communicationRevision,
             eligiblePeerCount: allowsCommunication ? inventory.eligiblePeerCount : 0,
             connections: allowsCommunication ? inventory.connections : [],
-            communicationPeers: allowsCommunication ? inventory.communicationPeers : []
+            communicationPeers: allowsCommunication ? inventory.communicationPeers : [],
+            isCommunicationSuspended: inventory.isCommunicationSuspended || (!allowsCommunication && inventory.hasConnections)
         )
     }
 }

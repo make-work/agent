@@ -508,7 +508,11 @@ final class AgentSessionLinkRuntimeBridge {
     /// establishment, and compensation. This is distinct from the retirement lane so Stop can still
     /// settle an in-flight establishment without deadlocking its rollback.
     var pairEstablishmentBarriers: [AgentSessionOversightIntent: PairEstablishmentLane] = [:]
-    var bookkeepingByReference: [DomainAgentSessionLinkReference: ReferenceBookkeeping] = [:]
+    var bookkeepingByReference = AgentSessionLinkBookkeepingStore()
+    var lastPublishedCommunicationSurfaceByEndpoint: [DomainAgentSessionLinkEndpointIdentity: AgentSessionLinkPeerCommunication.SurfaceStamp] = [:]
+    #if DEBUG
+        var test_afterListPeersAuthorityRead: (() async -> Void)?
+    #endif
     /// Process-memory, observer-local unread baselines. Never persisted and never agent-visible.
     var monitorSeenByReference: [DomainAgentSessionLinkReference: MonitorSeenRecord] = [:]
 
@@ -873,10 +877,10 @@ final class AgentSessionLinkRuntimeBridge {
 
     func applyChangeEvent(_ event: DomainAgentSessionLinkChangeEvent) async {
         if event.communicationOnly {
-            // Peer readiness is already reflected in the index, not the observation catalog.
-            // Even a redundant relist advances the watermark of an in-flight self_noop offer.
-            guard event.kind != .targetStateChanged else { return }
-            await refreshCommunicationProjection(for: event.affectedEndpoints)
+            if event.kind != .targetStateChanged {
+                await invalidateToolAdvertisement(for: event)
+            }
+            await refreshCommunicationProjection(for: event.affectedEndpoints, invalidateCatalog: false)
             return
         }
         // Activation retracts catalog readiness before active inventory can publish; revocation

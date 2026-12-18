@@ -75,7 +75,7 @@ final class AgentSessionLinkPeerMessagingTests: XCTestCase {
             samples: [],
             linkSetRevision: 0,
             deliverable: false,
-            communicationPeers: [.init(endpoint: sender, references: [pairRef])],
+            communicationPeers: [.init(endpoint: sender, references: [pairRef], membershipGeneration: proof.membershipGeneration)],
             communicationRevision: commPage.communicationRevision,
             communicationDeliverable: true
         )
@@ -141,7 +141,7 @@ final class AgentSessionLinkPeerMessagingTests: XCTestCase {
             samples: [],
             linkSetRevision: 0,
             deliverable: false,
-            communicationPeers: [.init(endpoint: sender, references: [replacementRef])],
+            communicationPeers: [.init(endpoint: sender, references: [replacementRef], membershipGeneration: proof.membershipGeneration)],
             communicationRevision: commPage.communicationRevision + 1,
             communicationDeliverable: true
         )
@@ -194,7 +194,7 @@ final class AgentSessionLinkPeerMessagingTests: XCTestCase {
             samples: [sample],
             linkSetRevision: activation.observerInventory.linkSetRevision,
             deliverable: true,
-            communicationPeers: [.init(endpoint: target, references: [ref])],
+            communicationPeers: [.init(endpoint: target, references: [ref], membershipGeneration: proof.membershipGeneration)],
             communicationRevision: commPage.communicationRevision,
             communicationDeliverable: true
         )
@@ -314,7 +314,7 @@ final class AgentSessionLinkPeerMessagingTests: XCTestCase {
         XCTAssertEqual(rendered.renderedPeerSessionIDs.count, 12)
         XCTAssertTrue(rendered.fragment.contains("<connections count=\"40\" omitted=\"28\">"))
         XCTAssertTrue(rendered.fragment.contains("name=\"\""))
-        XCTAssertTrue(rendered.fragment.contains("op=list and view=&quot;peers&quot;"))
+        XCTAssertTrue(rendered.fragment.contains("op=list with view=&quot;peers&quot; on demand when needed; do not call list on a quiet turn"))
         XCTAssertLessThanOrEqual(rendered.fragment.utf8.count, AgentSessionLinkPrompts.maximumRenderedBytes)
     }
 
@@ -482,7 +482,7 @@ final class AgentSessionLinkPeerMessagingTests: XCTestCase {
             samples: [],
             linkSetRevision: 0,
             deliverable: false,
-            communicationPeers: [.init(endpoint: sender, references: [pairRef])],
+            communicationPeers: [.init(endpoint: sender, references: [pairRef], membershipGeneration: proof.membershipGeneration)],
             communicationRevision: commPage.communicationRevision,
             communicationDeliverable: true
         )
@@ -509,7 +509,7 @@ final class AgentSessionLinkPeerMessagingTests: XCTestCase {
             communicationRevision: commPage.communicationRevision,
             eligiblePeerCount: 1,
             connections: [.init(sessionID: sender.sessionID, name: "Sender", yourLevel: .messages, peerLevel: .messages)],
-            communicationPeers: [.init(endpoint: sender, references: [pairRef])]
+            communicationPeers: [.init(endpoint: sender, references: [pairRef], membershipGeneration: proof.membershipGeneration)]
         )
         let dispatchID = AgentSessionLinkPromptDispatchID.claudeNativeSend(UUID())
         let outcome = store.claimOutcome(
@@ -527,13 +527,16 @@ final class AgentSessionLinkPeerMessagingTests: XCTestCase {
 
         let membershipProof = await authority.membershipProof(
             for: recipient,
+            outboundLinkSetRevision: 0,
             communicationRevision: commPage.communicationRevision,
+            requiresOutbound: false,
+            requiresConnections: true,
             renderedPeerSessionIDs: [sender.sessionID]
         )
         let releaseProof = await AgentSessionLinkProviderInputRelease.prove(
             claim,
             messageProof: { _ in .communication(proof) },
-            membershipProof: { _, _, _ in membershipProof },
+            membershipProof: { _, _ in membershipProof },
             readAuthorizations: { _ in nil }
         )
 
@@ -569,5 +572,309 @@ final class AgentSessionLinkPeerMessagingTests: XCTestCase {
         XCTAssertFalse(revokedReleased.mustAbortDispatch, "independent user turn omits supplement rather than aborting")
         XCTAssertNil(revokedReleased.claim)
         XCTAssertNil(revokedReleased.fragment)
+    }
+
+    @MainActor
+    func testWaitingContinuationExcludesPendingPeerTextWhileAttentionAndOverseerMessageStillWork() async throws {
+        let authority = makeAuthority()
+        let observer = makeEndpoint(windowID: 1)
+        let observedTarget = makeEndpoint(windowID: 2)
+        let peerOnly = makeEndpoint(windowID: 3)
+        await authority.updateCommunicationEligibility([
+            observer.sessionID: observer,
+            observedTarget.sessionID: observedTarget,
+            peerOnly.sessionID: peerOnly
+        ])
+
+        guard case let .reserved(obsRes, _) = await authority.reserveLink(observer: observer, target: observedTarget),
+              case let .activated(obsAct) = await authority.activateLink(
+                  reservation: obsRes,
+                  initialSnapshot: makeObservationSnapshot(sessionID: observedTarget.sessionID, name: "Worker"),
+                  sourcePublicationSequence: 1
+              )
+        else { return XCTFail("expected observation activation") }
+
+        let rawPeerState = await authority.pairState(between: observer, and: peerOnly)
+        let peerState = try XCTUnwrap(rawPeerState)
+        let peerRes = try await authority.reservePairEdit(expected: peerState, edit: .confirm(first: .messages, second: .messages))
+        _ = try await authority.commitPairEdit(peerRes, seeds: [:])
+        let peerProof = try await makePeerProof(authority: authority, sender: peerOnly, recipient: observer)
+
+        var notices = AgentSessionLinkPassiveStatusNotices(observerEndpoint: observer)
+        let sample = AgentSessionLinkPassiveStatusNotices.Sample(
+            reference: obsAct.grant.reference,
+            targetEndpoint: observedTarget,
+            targetSessionID: observedTarget.sessionID,
+            displayName: "Worker",
+            status: .idle,
+            idleForSend: true
+        )
+        notices.enable(
+            samples: [sample],
+            linkSetRevision: obsAct.observerInventory.linkSetRevision,
+            deliverable: true,
+            communicationPeers: [.init(endpoint: peerOnly, references: [peerProof.reference], membershipGeneration: peerProof.membershipGeneration)],
+            communicationRevision: peerProof.communicationRevision,
+            communicationDeliverable: true
+        )
+        XCTAssertEqual(
+            notices.enqueuePeerMessage(proof: peerProof, communicationRevision: peerProof.communicationRevision, body: "Peer must stay queued"),
+            .accepted
+        )
+        XCTAssertEqual(
+            notices.requestAttention(
+                reference: obsAct.grant.reference,
+                targetEndpoint: observedTarget,
+                targetSessionID: observedTarget.sessionID,
+                linkSetRevision: obsAct.observerInventory.linkSetRevision
+            ),
+            .accepted
+        )
+
+        let inv = AgentSessionLinkPromptInventory(
+            observerSessionID: observer.sessionID,
+            linkSetRevision: obsAct.observerInventory.linkSetRevision,
+            items: [.init(targetSessionID: observedTarget.sessionID, displayName: "Worker", capabilityNames: ["poll", "wait", "read", "manage"], reference: obsAct.grant.reference)],
+            communicationRevision: peerProof.communicationRevision,
+            eligiblePeerCount: 2,
+            connections: [
+                .init(sessionID: observedTarget.sessionID, name: "Worker", yourLevel: .manage, peerLevel: .messages),
+                .init(sessionID: peerOnly.sessionID, name: "Peer", yourLevel: .messages, peerLevel: .messages)
+            ]
+        )
+        let store = AgentSessionLinkOutboundPromptClaimStore()
+        let epoch = AgentSessionLinkPromptEpoch(endpoint: observer, allowsSupplement: true, allowsCommunicationSupplement: true, agentKind: .codexExec)
+
+        // Waiting continuation (`allowsPeerMessages: false`) must deliver attention alone and leave peer text queued.
+        let waitingOutcome = store.claimOutcome(
+            dispatchID: .autoWake(wakeID: UUID()),
+            epoch: epoch,
+            inventory: inv,
+            passiveNotices: notices.snapshot,
+            allowsOverseerMessages: true,
+            allowsPeerMessages: false,
+            render: AgentSessionLinkPrompts.rendered
+        )
+        let waitingClaim = try XCTUnwrap(waitingOutcome.claim)
+        XCTAssertNil(waitingClaim.overseerMessage)
+        XCTAssertFalse(waitingClaim.fragment.contains("Peer must stay queued"))
+        XCTAssertEqual(waitingClaim.passive?.receipt.deliveredAttentionOccurrences.count, 1)
+        XCTAssertEqual(waitingClaim.passive?.receipt.deliveredOverseerMessageOccurrences.count, 0)
+
+        // Accepting the waiting continuation clears attention, NOT the peer message!
+        store.accept(waitingClaim)
+        try notices.apply(XCTUnwrap(waitingClaim.passive?.receipt))
+        XCTAssertEqual(notices.pendingAttentionOccurrenceCount, 0)
+        XCTAssertEqual(notices.pendingOverseerMessageCount, 1)
+
+        // Normal idle turn (`allowsPeerMessages: true`) then delivers the peer message!
+        let normalOutcome = store.claimOutcome(
+            dispatchID: .codexNativeSend(UUID()),
+            epoch: epoch,
+            inventory: inv,
+            passiveNotices: notices.snapshot,
+            allowsOverseerMessages: true,
+            allowsPeerMessages: true,
+            render: AgentSessionLinkPrompts.rendered
+        )
+        let normalClaim = try XCTUnwrap(normalOutcome.claim)
+        XCTAssertEqual(normalClaim.overseerMessage?.kind, .peer)
+        XCTAssertTrue(normalClaim.fragment.contains("Peer must stay queued"))
+
+        // Inverse `message_overseer` (`.overseer`) still works even when `allowsPeerMessages: false`!
+        XCTAssertEqual(
+            notices.enqueueOverseerMessage(
+                reference: obsAct.grant.reference,
+                sourceEndpoint: observedTarget,
+                linkSetRevision: obsAct.observerInventory.linkSetRevision,
+                body: "Overseer continuation ok"
+            ),
+            .accepted
+        )
+        let overseerWaiting = store.claimOutcome(
+            dispatchID: .autoWake(wakeID: UUID()),
+            epoch: epoch,
+            inventory: inv,
+            passiveNotices: notices.snapshot,
+            allowsOverseerMessages: true,
+            allowsPeerMessages: false,
+            render: AgentSessionLinkPrompts.rendered
+        )
+        let overseerClaim = try XCTUnwrap(overseerWaiting.claim)
+        XCTAssertEqual(overseerClaim.overseerMessage?.kind, .overseer)
+        XCTAssertTrue(overseerClaim.fragment.contains("Overseer continuation ok"))
+    }
+
+    @MainActor
+    func testZeroRowInventoryAndOffPrefixRevocationOmitSupplementWhilePreservingIndependentInput() async throws {
+        let authority = makeAuthority()
+        let observer = makeEndpoint(windowID: 1)
+        let peer1 = makeEndpoint(windowID: 2)
+        let peer2 = makeEndpoint(windowID: 3)
+        await authority.updateCommunicationEligibility([
+            observer.sessionID: observer,
+            peer1.sessionID: peer1,
+            peer2.sessionID: peer2
+        ])
+
+        for peer in [peer1, peer2] {
+            let rawState = await authority.pairState(between: observer, and: peer)
+            let state = try XCTUnwrap(rawState)
+            let res = try await authority.reservePairEdit(expected: state, edit: .confirm(first: .messages, second: .messages))
+            _ = try await authority.commitPairEdit(res, seeds: [:])
+        }
+        let commRev = await authority.communicationRevision(for: observer)
+        // Construct a zero-row active inventory claim (e.g. tight budget omitted all connection rows).
+        let zeroRowClaim = AgentSessionLinkOutboundPromptClaim(
+            observerSessionID: observer.sessionID,
+            dispatchID: .codexNativeSend(UUID()),
+            epochToken: AgentSessionLinkPromptEpochToken(),
+            membership: .init(
+                linkSetRevision: 0,
+                communicationRevision: commRev,
+                kind: .inventory,
+                hasLinks: true,
+                hasOutboundLinks: false,
+                hasConnections: true,
+                renderedPeerSessionIDs: [],
+                renderedOutboundReferences: []
+            ),
+            passiveQueue: nil,
+            passive: nil,
+            laneGuidanceMode: nil,
+            inventoryGuidanceRevision: AgentSessionLinkPrompts.currentInventoryGuidanceRevision,
+            fragment: "<repoprompt_session_oversight revision=\"0\" communication_revision=\"\(commRev)\" status=\"active\"><connections count=\"2\" omitted=\"2\" /></repoprompt_session_oversight>",
+            observerEndpoint: observer
+        )
+        XCTAssertTrue(zeroRowClaim.requiresProviderInputProof, "zero-row active inventory must still require proof")
+
+        let membershipProof = await authority.membershipProof(
+            for: observer,
+            outboundLinkSetRevision: 0,
+            communicationRevision: commRev,
+            requiresOutbound: false,
+            requiresConnections: true,
+            renderedPeerSessionIDs: [],
+            renderedOutboundReferences: []
+        )
+        let releaseProof = await AgentSessionLinkProviderInputRelease.prove(
+            zeroRowClaim,
+            membershipProof: { _, _ in membershipProof },
+            readAuthorizations: { _ in nil }
+        )
+
+        // Revoke off-prefix peer2 across await -> handoff must call `current()`, fail closed, and preserve independent input.
+        let rawUnlink = await authority.pairState(between: observer, and: peer2)
+        let unlinkState = try XCTUnwrap(rawUnlink)
+        let unlinkRes = try await authority.reservePairEdit(expected: unlinkState, edit: .unlink)
+        _ = try await authority.commitPairEdit(unlinkRes, seeds: [:])
+
+        var currentCalls = 0
+        let released = AgentSessionLinkProviderInputRelease.handoff(
+            original: zeroRowClaim,
+            proof: releaseProof,
+            current: {
+                currentCalls += 1
+                return .claimed(zeroRowClaim)
+            },
+            isPending: { _ in true },
+            consume: { _ in false }
+        )
+        XCTAssertEqual(currentCalls, 1, "zero-row active inventory must never bypass current()")
+        XCTAssertFalse(released.mustAbortDispatch, "independent turn must not abort when stale inventory is omitted")
+        XCTAssertNil(released.claim)
+        XCTAssertNil(released.fragment)
+    }
+
+    func testReducerRejectsRegressingCommunicationRevisionAndPreservesUnrelatedPeersOnUnavailable() async throws {
+        let authority = makeAuthority()
+        let recipient = makeEndpoint(windowID: 1)
+        let sender1 = makeEndpoint(windowID: 2)
+        let sender2 = makeEndpoint(windowID: 3)
+        await authority.updateCommunicationEligibility([
+            recipient.sessionID: recipient,
+            sender1.sessionID: sender1,
+            sender2.sessionID: sender2
+        ])
+        for peer in [sender1, sender2] {
+            let rawState = await authority.pairState(between: recipient, and: peer)
+            let state = try XCTUnwrap(rawState)
+            let res = try await authority.reservePairEdit(expected: state, edit: .confirm(first: .messages, second: .messages))
+            _ = try await authority.commitPairEdit(res, seeds: [:])
+        }
+        let proof1 = try await makePeerProof(authority: authority, sender: sender1, recipient: recipient)
+        let proof2 = try await makePeerProof(authority: authority, sender: sender2, recipient: recipient)
+
+        var notices = AgentSessionLinkPassiveStatusNotices(observerEndpoint: recipient)
+        let enqueue1 = notices.enqueuePeerMessageSynchronously(
+            proof: proof1,
+            communicationRevision: proof1.communicationRevision,
+            body: "Keep me"
+        )
+        XCTAssertEqual(enqueue1.result, .accepted)
+        XCTAssertTrue(enqueue1.mutated)
+        let enqueue2 = notices.enqueuePeerMessageSynchronously(
+            proof: proof2,
+            communicationRevision: proof2.communicationRevision + 1,
+            body: "Newer peer message"
+        )
+        XCTAssertEqual(enqueue2.result, .accepted)
+        XCTAssertEqual(notices.pendingOverseerMessageCount, 2)
+
+        // Regressing revision (from a delayed projection) must NOT delete the newer peer message!
+        notices.reconcile(
+            samples: [],
+            linkSetRevision: 0,
+            deliverable: false,
+            communicationPeers: [.init(endpoint: sender1, references: [proof1.reference], membershipGeneration: proof1.membershipGeneration)],
+            communicationRevision: proof1.communicationRevision,
+            communicationDeliverable: true,
+            communicationAvailable: true
+        )
+        XCTAssertEqual(notices.pendingOverseerMessageCount, 2, "regressing communicationRevision must be ignored")
+
+        // Temporary unavailability (`communicationAvailable: false`) must pause delivery WITHOUT wiping unrelated queued messages!
+        notices.reconcileCommunication(
+            communicationPeers: [],
+            communicationRevision: proof2.communicationRevision + 1,
+            communicationDeliverable: false,
+            communicationAvailable: false
+        )
+        XCTAssertTrue(notices.isEnabled)
+        XCTAssertFalse(notices.isCommunicationDeliverable)
+        XCTAssertEqual(notices.pendingOverseerMessageCount, 2, "unavailable state must not wipe unrelated queued peer text")
+    }
+
+    func testObserveOnlyPromptOmitsUnavailableOperationsAndOmittedConnectionsForbidsQuietList() {
+        let observerID = UUID()
+        let targetID = UUID()
+        let peers = (0 ..< 14).map { idx in
+            AgentSessionLinkPromptConnectionItem(
+                sessionID: UUID(),
+                name: "Peer \(idx)",
+                yourLevel: .messages,
+                peerLevel: .messages
+            )
+        }
+        let observeOnlyInventory = AgentSessionLinkPromptInventory(
+            observerSessionID: observerID,
+            linkSetRevision: 1,
+            items: [.init(targetSessionID: targetID, displayName: "Observed", capabilityNames: ["poll", "wait", "read"])],
+            communicationRevision: 2,
+            eligiblePeerCount: 14,
+            connections: Array(peers.prefix(12))
+        )
+        let rendered = AgentSessionLinkPrompts.render(
+            kind: .inventory,
+            inventory: observeOnlyInventory,
+            toolReference: "agent_session_link"
+        )
+        // Observe-only must NOT advertise unavailable write/manage/lane operations!
+        for unavailable in ["`send`", "`cancel_pending_send`", "`compact`", "`respond`", "`steer`", "`stop`", "`create_lane`", "`retire_lane`"] {
+            XCTAssertFalse(rendered.contains(unavailable), "Observe-only prompt must not advertise \(unavailable)")
+        }
+        // Omitted connections note must NOT instruct quiet turns to call `list`!
+        XCTAssertTrue(rendered.contains("do not call list on a quiet turn"))
+        XCTAssertTrue(rendered.contains("omitted=\"2\""))
     }
 }

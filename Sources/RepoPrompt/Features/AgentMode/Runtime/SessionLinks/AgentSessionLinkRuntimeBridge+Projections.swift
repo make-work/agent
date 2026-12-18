@@ -168,8 +168,15 @@ extension AgentSessionLinkRuntimeBridge {
 
     // MARK: - Projections
 
-    func refreshCommunicationProjection(for endpoints: Set<DomainAgentSessionLinkEndpointIdentity>) async {
-        await AgentSessionLinkPeerCommunication.refreshCommunicationProjection(bridge: self, for: endpoints)
+    func refreshCommunicationProjection(
+        for endpoints: Set<DomainAgentSessionLinkEndpointIdentity>,
+        invalidateCatalog: Bool = true
+    ) async {
+        await AgentSessionLinkPeerCommunication.refreshCommunicationProjection(
+            bridge: self,
+            for: endpoints,
+            invalidateCatalog: invalidateCatalog
+        )
     }
 
     /// Coalesces refreshes so a burst of authority events produces one projection pass.
@@ -210,10 +217,27 @@ extension AgentSessionLinkRuntimeBridge {
         }
         let previousCatalog = menuCatalog
         let previousKeys = previousCatalog?.endpoints ?? []
-        let retained = previousKeys
-            .union(projectedEndpoints)
-            .union(passiveNoticesByObserver.keys)
-        let snapshot = await authority.presentationSnapshot(additionalEndpoints: retained)
+        let scopedReducers: Set<DomainAgentSessionLinkEndpointIdentity> = switch scope {
+        case .full: Set(passiveNoticesByObserver.keys)
+        case let .sessions(sessionIDs): Set(passiveNoticesByObserver.keys.filter { sessionIDs.contains($0.sessionID) })
+        }
+        let retained = previousKeys.union(projectedEndpoints).union(scopedReducers)
+        var trackedByEndpoint: [DomainAgentSessionLinkEndpointIdentity: Set<DomainAgentSessionLinkEndpointIdentity>] = [:]
+        for endpoint in scopedReducers {
+            if let tracked = passiveNoticesByObserver[endpoint]?.trackedCommunicationPeerEndpoints, !tracked.isEmpty {
+                trackedByEndpoint[endpoint] = tracked
+            }
+        }
+        let excludedRefs = AgentSessionLinkPeerCommunication.blockedRestoredReferences(
+            for: Set(retained.map(\.sessionID)).union(bookkeepingByReference.restoredBySessionID.keys),
+            bridge: self
+        )
+        let snapshot = await authority.presentationSnapshot(
+            additionalEndpoints: retained,
+            communicationPageLimit: AgentSessionLinkPrompts.maximumPromptConnectionRows,
+            trackedPeerEndpointsByEndpoint: trackedByEndpoint,
+            excludingCommunicationReferencesBySessionID: excludedRefs
+        )
         #if DEBUG
             await test_afterPresentationSnapshot?()
         #endif
@@ -239,14 +263,7 @@ extension AgentSessionLinkRuntimeBridge {
         }
         endpoints.formUnion(removed)
         endpoints.formUnion(changedNoticeOwners)
-        endpoints.formUnion(Set(passiveNoticesByObserver.keys).subtracting(snapshot.endpoints))
-        let commByEndpoint = endpoints.isEmpty
-            ? [:]
-            : await authority.communicationSnapshots(
-                for: endpoints,
-                limit: AgentSessionLinkPrompts.maximumPromptConnectionRows
-            )
-        guard !isFrozenForTermination, self.host === host else { return }
+        let commByEndpoint = snapshot.communicationSnapshots
         var fullMap: [DomainAgentSessionLinkEndpointIdentity: AgentSessionLinkEndpointCandidate] = [:]
         if scope.isFull {
             // Discovery proves topology without resolving N execution locations. Only exact peers
@@ -503,15 +520,18 @@ extension AgentSessionLinkRuntimeBridge {
             (communication?.peers ?? []).map { peer in
                 AgentSessionLinkPassiveStatusNotices.CommunicationPeer(
                     endpoint: peer.endpoint,
-                    references: peer.references
+                    references: peer.references,
+                    membershipGeneration: peer.membershipGeneration
                 )
             }
+        let commAvailable = communication?.isAvailable ?? true
         let commDeliverable = currentCandidate.map { current in
             Self.communicationDeliveryIsPermitted(for: current)
                 && communicationToolEnabled()
                 && !host.agentSessionLinkIsExcludedFromOverseerMessages(for: current.domainEndpoint)
                 && !AgentSessionDeletionRegistry.shared.blocksNewOversight(sessionID: current.sessionID)
-                && communication?.page != nil
+                && commAvailable
+                && (communication?.page?.eligiblePeerCount ?? 0) > 0
         } ?? false
         let passiveNotices = reconcilePassiveNotices(
             for: candidate,
@@ -520,6 +540,7 @@ extension AgentSessionLinkRuntimeBridge {
             communicationPeers: communicationPeers,
             communicationRevision: communication?.revision ?? 0,
             communicationDeliverable: commDeliverable,
+            communicationAvailable: commAvailable,
             currentCandidate: currentCandidate,
             localInputSources: inputs.outbound.items.compactMap { item in
                 guard item.capabilities.contains(.read),

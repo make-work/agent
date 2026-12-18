@@ -43,9 +43,18 @@ final class TestAgentSessionLinkEndpointHost: AgentSessionLinkEndpointHost {
     private(set) var passiveNoticePublicationCount = 0
     private(set) var observationSnapshotCount = 0
     var messageSessions: [DomainAgentSessionLinkEndpointIdentity: AgentTabSession] = [:]
+    var excludedFromOverseerMessages: Set<DomainAgentSessionLinkEndpointIdentity> = []
+    var dormantCoverageOverride: AgentSessionDormantCoverage?
 
     func agentSessionLinkIsExcludedFromOverseerMessages(for endpoint: DomainAgentSessionLinkEndpointIdentity) -> Bool {
-        messageSessions[endpoint]?.isExcludedFromOverseerMessages ?? false
+        excludedFromOverseerMessages.contains(endpoint)
+            || (messageSessions[endpoint]?.isExcludedFromOverseerMessages ?? false)
+    }
+
+    func agentSessionLinkDormantCoverage() -> AgentSessionDormantCoverage? {
+        if let dormantCoverageOverride { return dormantCoverageOverride }
+        if case .settledWithDormantShells = topology { return nil }
+        return .empty
     }
 
     private(set) var boundedCandidateVisits = 0

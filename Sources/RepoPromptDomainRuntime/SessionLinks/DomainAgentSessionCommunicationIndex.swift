@@ -23,6 +23,7 @@ struct DomainAgentSessionCommunicationIndex {
     private struct Entry: Equatable {
         let peer: Page.Peer
         let references: Set<DomainAgentSessionLinkReference>
+        let membershipGeneration: UInt64
     }
 
     private struct Freshness {
@@ -64,8 +65,12 @@ struct DomainAgentSessionCommunicationIndex {
     }
 
     private(set) var epochs: [Pair: UInt64] = [:]
+    private var membershipGenerations: [Pair: UInt64] = [:]
     private var inventories: [Endpoint: Inventory] = [:]
-    private var visible: [Pair: (Endpoint, Endpoint, DomainAgentSessionLinkRevocationFence)] = [:]
+    private var visible: [Pair: (Endpoint, Endpoint, UInt64, DomainAgentSessionLinkRevocationFence)] = [:]
+    #if DEBUG
+        private(set) var test_peerScanVisits = 0
+    #endif
 
     mutating func setEligible(_ endpoint: Endpoint?, for id: UUID) {
         guard eligible[id] != endpoint else { return }
@@ -124,16 +129,22 @@ struct DomainAgentSessionCommunicationIndex {
             $0.level != nil && eligible[$0.observer.sessionID] == $0.observer && eligible[$0.target.sessionID] == $0.target
         }
         if let previous, !allowed || previous.0 != low || previous.1 != high {
-            previous.2.revoke()
+            previous.3.revoke()
             visible[key] = nil
             membershipChanges.append((key, -1))
             if inventories[previous.0]?.update(nil, for: key.highID) == true { touched.insert(previous.0) }
             if inventories[previous.1]?.update(nil, for: key.lowID) == true { touched.insert(previous.1) }
         }
         guard allowed, let low, let high else { return }
-        if visible[key] == nil {
-            visible[key] = (low, high, .init())
+        let generation: UInt64
+        if let current = visible[key] {
+            generation = current.2
+        } else {
+            let nextGeneration = membershipGenerations[key, default: 0] &+ 1
+            membershipGenerations[key] = nextGeneration
+            visible[key] = (low, high, nextGeneration, .init())
             membershipChanges.append((key, 1))
+            generation = nextGeneration
         }
         let references = Set(valid.map(\.reference))
         for (caller, peer) in [(low, high), (high, low)] {
@@ -142,7 +153,7 @@ struct DomainAgentSessionCommunicationIndex {
                 yourLevel: valid.first { $0.isObservation && $0.observer == caller }?.level ?? .messages,
                 peerLevel: valid.first { $0.isObservation && $0.observer == peer }?.level ?? .messages
             )
-            let entry = Entry(peer: row, references: references)
+            let entry = Entry(peer: row, references: references, membershipGeneration: generation)
             if inventories[caller, default: Inventory()].update(entry, for: peer.sessionID) { touched.insert(caller) }
         }
     }
@@ -167,52 +178,119 @@ struct DomainAgentSessionCommunicationIndex {
         eligible[id].flatMap { inventories[$0]?.keys } ?? []
     }
 
-    func page(
-        _ endpoint: Endpoint, offset: Int, limit: Int, consent: DomainDelegationScopeLinkConsent?, at date: Date,
-        readiness: DomainAgentSessionCommunicationReadiness
+    func freshness(for endpoint: Endpoint) -> (oldestRevision: UInt64?, earliestExpiry: Date?) {
+        let inventory = inventories[endpoint]
+        return (inventory?.oldestRevision, inventory?.earliestExpiry)
+    }
+
+    mutating func page(
+        _ endpoint: Endpoint,
+        offset: Int,
+        limit: Int,
+        consent: DomainDelegationScopeLinkConsent?,
+        at date: Date,
+        readiness: DomainAgentSessionCommunicationReadiness,
+        excludingReferences: Set<DomainAgentSessionLinkReference> = [],
+        grantLookup: ((DomainAgentSessionLinkReference) -> Grant?)? = nil
     ) -> Page? {
         guard eligible[endpoint.sessionID] == endpoint, offset >= 0, limit >= 0 else { return nil }
         let inventory = inventories[endpoint] ?? Inventory()
         if let stamp = inventory.oldestRevision, stamp != consent?.publicationRevision { return nil }
         if let deadline = inventory.earliestExpiry, deadline <= date { return nil }
-        var items: [Page.Peer] = []
-        for id in inventory.keys.dropFirst(offset).prefix(limit) {
-            guard let row = inventory.entries[id]?.peer, row.endpoint == eligible[id] else { return nil }
-            items.append(row)
+        if excludingReferences.isEmpty {
+            var items: [Page.Peer] = []
+            if limit > 0 {
+                for id in inventory.keys.dropFirst(offset).prefix(limit) {
+                    #if DEBUG
+                        test_peerScanVisits += 1
+                    #endif
+                    guard let row = inventory.entries[id]?.peer, row.endpoint == eligible[id] else { return nil }
+                    items.append(row)
+                }
+            }
+            // A withdrawn peer beyond this page still invalidates the count and cursor.
+            guard readiness.permitsPage(endpoint.sessionID) else { return nil }
+            return Page(communicationRevision: inventory.revision, eligiblePeerCount: inventory.keys.count, items: items)
         }
-        // A withdrawn peer beyond this page still invalidates the count and cursor.
+        var eligibleCount = 0
+        var items: [Page.Peer] = []
+        for id in inventory.keys {
+            #if DEBUG
+                test_peerScanVisits += 1
+            #endif
+            guard let entry = inventory.entries[id], entry.peer.endpoint == eligible[id] else { return nil }
+            let remaining = entry.references.subtracting(excludingReferences)
+            guard !remaining.isEmpty else { continue }
+            if eligibleCount >= offset, items.count < limit {
+                if remaining.count == entry.references.count || grantLookup == nil {
+                    items.append(entry.peer)
+                } else if let grantLookup {
+                    let liveGrants = remaining.compactMap(grantLookup)
+                    guard !liveGrants.isEmpty else { continue }
+                    let row = Page.Peer(
+                        endpoint: entry.peer.endpoint,
+                        yourLevel: liveGrants.first { $0.isObservation && $0.observer == endpoint }?.level ?? .messages,
+                        peerLevel: liveGrants.first { $0.isObservation && $0.observer == entry.peer.endpoint }?.level ?? .messages
+                    )
+                    items.append(row)
+                }
+            }
+            eligibleCount += 1
+        }
         guard readiness.permitsPage(endpoint.sessionID) else { return nil }
-        return Page(communicationRevision: inventory.revision, eligiblePeerCount: inventory.keys.count, items: items)
+        return Page(communicationRevision: inventory.revision, eligiblePeerCount: eligibleCount, items: items)
     }
 
-    func evidence(sender: Endpoint, pair: Pair, destination: UUID) -> (Endpoint, Set<DomainAgentSessionLinkReference>, DomainAgentSessionLinkRevocationFence)? {
+    func evidence(
+        sender: Endpoint, pair: Pair, destination: UUID
+    ) -> (Endpoint, Set<DomainAgentSessionLinkReference>, UInt64, DomainAgentSessionLinkRevocationFence)? {
         guard eligible[sender.sessionID] == sender, let entry = inventories[sender]?.entries[destination],
-              eligible[destination] == entry.peer.endpoint, let membership = visible[pair] else { return nil }
-        return (entry.peer.endpoint, entry.references, membership.2)
+              eligible[destination] == entry.peer.endpoint, let membership = visible[pair],
+              membership.2 == entry.membershipGeneration else { return nil }
+        return (entry.peer.endpoint, entry.references, membership.2, membership.3)
     }
 
     func revision(for endpoint: Endpoint) -> UInt64 {
         inventories[endpoint]?.revision ?? 0
     }
 
-    func peers(
+    /// Bounded O(onlyEndpoints.count) peer lookup for tracked senders (at most 8 pending messages
+    /// plus active spacing entries), avoiding whole-neighbor scans on hub sessions.
+    mutating func trackedPeers(
         for endpoint: Endpoint,
+        onlyEndpoints: Set<Endpoint>,
         consent: DomainDelegationScopeLinkConsent?,
         at date: Date,
-        readiness: DomainAgentSessionCommunicationReadiness
-    ) -> (revision: UInt64, peers: [(endpoint: Endpoint, references: Set<DomainAgentSessionLinkReference>)])? {
+        readiness: DomainAgentSessionCommunicationReadiness,
+        excludingReferences: Set<DomainAgentSessionLinkReference> = []
+    ) -> [(endpoint: Endpoint, references: Set<DomainAgentSessionLinkReference>, membershipGeneration: UInt64)]? {
         guard eligible[endpoint.sessionID] == endpoint else { return nil }
         let inventory = inventories[endpoint] ?? Inventory()
         if let stamp = inventory.oldestRevision, stamp != consent?.publicationRevision { return nil }
         if let deadline = inventory.earliestExpiry, deadline <= date { return nil }
         guard readiness.permitsPage(endpoint.sessionID) else { return nil }
-        var result: [(endpoint: Endpoint, references: Set<DomainAgentSessionLinkReference>)] = []
-        result.reserveCapacity(inventory.keys.count)
-        for id in inventory.keys {
-            guard let entry = inventory.entries[id], entry.peer.endpoint == eligible[id] else { return nil }
-            result.append((endpoint: entry.peer.endpoint, references: entry.references))
+        guard !onlyEndpoints.isEmpty else { return [] }
+        var result: [(endpoint: Endpoint, references: Set<DomainAgentSessionLinkReference>, membershipGeneration: UInt64)] = []
+        result.reserveCapacity(onlyEndpoints.count)
+        for peerEndpoint in onlyEndpoints {
+            #if DEBUG
+                test_peerScanVisits += 1
+            #endif
+            guard let entry = inventory.entries[peerEndpoint.sessionID],
+                  entry.peer.endpoint == peerEndpoint,
+                  eligible[peerEndpoint.sessionID] == peerEndpoint
+            else { continue }
+            let references = excludingReferences.isEmpty
+                ? entry.references
+                : entry.references.subtracting(excludingReferences)
+            guard !references.isEmpty else { continue }
+            result.append((
+                endpoint: entry.peer.endpoint,
+                references: references,
+                membershipGeneration: entry.membershipGeneration
+            ))
         }
-        return (revision: inventory.revision, peers: result)
+        return result
     }
 
     var activeEndpoints: Set<Endpoint> {

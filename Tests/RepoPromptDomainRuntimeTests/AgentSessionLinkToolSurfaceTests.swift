@@ -170,5 +170,19 @@ final class AgentSessionLinkToolSurfaceTests: XCTestCase {
         let legacyInbound = try opsAndFields(.overseenOnly)
         XCTAssertEqual(legacyInbound.ops, ["set_waiting_on", "request_attention", "message_overseer", "create_lane"])
         XCTAssertFalse(legacyInbound.fields.contains("view"))
+
+        // 6. Restricted legacy outbound (.version1 / poll-only): retains legacy outbound ops WITHOUT message or view="peers".
+        let restrictedOutbound = try opsAndFields(.init(routes: [.outboundRestricted]))
+        XCTAssertFalse(restrictedOutbound.ops.contains("message"))
+        XCTAssertFalse(restrictedOutbound.fields.contains("view"))
+        XCTAssertTrue(restrictedOutbound.ops.contains("list"))
+        XCTAssertTrue(restrictedOutbound.ops.contains("send"))
+        XCTAssertFalse(restrictedOutbound.schemaDesc.contains("view"))
+
+        // 7. Restricted legacy outbound + separate standard peer communication: gains message + optional view="peers".
+        let restrictedPlusPeer = try opsAndFields(.init(routes: [.outboundRestricted, .peerCommunication]))
+        XCTAssertTrue(restrictedPlusPeer.ops.contains("message"))
+        XCTAssertTrue(restrictedPlusPeer.fields.contains("view"))
+        XCTAssertFalse(restrictedPlusPeer.viewDesc?.contains("Required") == true)
     }
 }

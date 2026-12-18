@@ -759,6 +759,7 @@ extension AgentSessionLinkRuntimeBridge {
         communicationPeers: [AgentSessionLinkPassiveStatusNotices.CommunicationPeer] = [],
         communicationRevision: UInt64 = 0,
         communicationDeliverable: Bool = false,
+        communicationAvailable: Bool = true,
         currentCandidate current: AgentSessionLinkEndpointCandidate?,
         localInputSources: [AgentSessionLinkPassiveStatusNotices.LocalInputSource]
     ) -> AgentSessionLinkPassiveStatusNotices.Snapshot? {
@@ -770,7 +771,8 @@ extension AgentSessionLinkRuntimeBridge {
             guard !allowed.isEmpty else { return nil }
             return AgentSessionLinkPassiveStatusNotices.CommunicationPeer(
                 endpoint: peer.endpoint,
-                references: allowed
+                references: allowed,
+                membershipGeneration: peer.membershipGeneration
             )
         }
         // Peer-only recipients without observation samples allocate reducers lazily on first
@@ -787,6 +789,7 @@ extension AgentSessionLinkRuntimeBridge {
             communicationPeers: filteredPeers,
             communicationRevision: communicationRevision,
             communicationDeliverable: communicationDeliverable,
+            communicationAvailable: communicationAvailable,
             observedAt: observedAt
         )
         let masterEnabled = current.map {
@@ -806,7 +809,7 @@ extension AgentSessionLinkRuntimeBridge {
         notices.setAutoWakeLanes(autoWakeLanes)
         notices.reconcileLocalInputSources(localInputSources)
         let snapshot = notices.snapshot
-        if samples.isEmpty && filteredPeers.isEmpty {
+        if !notices.isEnabled {
             passiveNoticesByObserver.removeValue(forKey: endpoint)
         } else {
             passiveNoticesByObserver[endpoint] = notices

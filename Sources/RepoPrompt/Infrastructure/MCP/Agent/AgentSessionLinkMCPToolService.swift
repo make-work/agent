@@ -96,9 +96,11 @@ struct AgentSessionLinkPeerListCursor: Equatable {
               !parts[2].isEmpty,
               let revision = UInt64(parts[3]),
               let offset = Int(parts[4]),
-              offset >= 0
+              offset > 0
         else { return nil }
-        return Self(endpointKey: String(parts[2]), communicationRevision: revision, offset: offset)
+        let decoded = Self(endpointKey: String(parts[2]), communicationRevision: revision, offset: offset)
+        guard decoded.encoded() == raw else { return nil }
+        return decoded
     }
 }
 
@@ -989,8 +991,10 @@ struct AgentSessionLinkMCPToolService {
             max(1, Self.parseInt(args["max_items"]) ?? Self.listDefaultMaxItems)
         )
         var decodedCursor: AgentSessionLinkPeerListCursor?
-        if let rawCursor = AgentMCPToolHelpers.normalizedString(args["cursor"]) {
-            guard let cursor = AgentSessionLinkPeerListCursor.decode(rawCursor),
+        if let cursorValue = args["cursor"], cursorValue != .null {
+            guard case let .string(rawCursor) = cursorValue,
+                  !rawCursor.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                  let cursor = AgentSessionLinkPeerListCursor.decode(rawCursor),
                   cursor.matches(endpoint: callerEndpoint)
             else {
                 throw MCPError.invalidParams(
@@ -1031,6 +1035,10 @@ struct AgentSessionLinkMCPToolService {
                     eligiblePeerCount = resetTotal
                     items = resetRows
                 }
+            } else if let cursor = decodedCursor, cursor.offset >= total {
+                throw MCPError.invalidParams(
+                    "agent_session_link list (view=\"peers\") cursor offset is out of range."
+                )
             } else {
                 communicationRevision = rev
                 eligiblePeerCount = total

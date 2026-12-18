@@ -64,6 +64,7 @@ package final class DomainAgentSessionCommunicationReadiness: @unchecked Sendabl
 
     private let lock = NSLock()
     private var sequence: UInt64 = 0
+    private var isShutDownOrDraining = false
     /// Share the index's ordered keys (copy-on-write), not grants or a second peer graph.
     /// Only one binding per session can be visible. A loss vetoes the caller and every
     /// inventory containing it, even when the affected row is outside the requested page.
@@ -73,7 +74,16 @@ package final class DomainAgentSessionCommunicationReadiness: @unchecked Sendabl
         var withdrawnPeers = 0
     }
 
+    private struct Freshness {
+        var oldestRevision: UInt64?
+        var earliestExpiry: Date?
+    }
+
     private var inventories: [UUID: Inventory] = [:]
+    private var communicationRevisions: [DomainAgentSessionLinkEndpointIdentity: UInt64] = [:]
+    private var outboundLinkSetRevisions: [UUID: UInt64] = [:]
+    private var communicationFreshness: [DomainAgentSessionLinkEndpointIdentity: Freshness] = [:]
+    private var outboundFreshness: [DomainAgentSessionLinkEndpointIdentity: Freshness] = [:]
     #if DEBUG
         private var visits = 0
         var test_inventoryVisits: Int {
@@ -94,6 +104,52 @@ package final class DomainAgentSessionCommunicationReadiness: @unchecked Sendabl
         }
     }
 
+    func markDrainingOrShutDown() {
+        lock.withLock { isShutDownOrDraining = true }
+    }
+
+    func recordCommunicationState(
+        for endpoint: DomainAgentSessionLinkEndpointIdentity,
+        revision: UInt64,
+        oldestConsentRevision: UInt64?,
+        earliestExpiry: Date?
+    ) {
+        lock.withLock {
+            communicationRevisions[endpoint] = revision
+            if oldestConsentRevision == nil, earliestExpiry == nil {
+                communicationFreshness.removeValue(forKey: endpoint)
+            } else {
+                communicationFreshness[endpoint] = Freshness(
+                    oldestRevision: oldestConsentRevision,
+                    earliestExpiry: earliestExpiry
+                )
+            }
+        }
+    }
+
+    func recordOutboundLinkSetRevision(_ revision: UInt64, for sessionID: UUID) {
+        lock.withLock {
+            outboundLinkSetRevisions[sessionID] = revision
+        }
+    }
+
+    func recordOutboundFreshness(
+        for endpoint: DomainAgentSessionLinkEndpointIdentity,
+        oldestConsentRevision: UInt64?,
+        earliestExpiry: Date?
+    ) {
+        lock.withLock {
+            if oldestConsentRevision == nil, earliestExpiry == nil {
+                outboundFreshness.removeValue(forKey: endpoint)
+            } else {
+                outboundFreshness[endpoint] = Freshness(
+                    oldestRevision: oldestConsentRevision,
+                    earliestExpiry: earliestExpiry
+                )
+            }
+        }
+    }
+
     /// Publish the index delta atomically with respect to sampling. Edges added or
     /// removed during a pending withdrawal must inherit or shed that veto too.
     func updatePeers(_ changes: [(DomainAgentSessionLinkPairKey, Int)], keys: (UUID) -> [UUID]) {
@@ -110,7 +166,14 @@ package final class DomainAgentSessionCommunicationReadiness: @unchecked Sendabl
     }
 
     func clearInventories() {
-        lock.withLock { inventories.removeAll() }
+        lock.withLock {
+            isShutDownOrDraining = true
+            inventories.removeAll()
+            communicationRevisions.removeAll()
+            outboundLinkSetRevisions.removeAll()
+            communicationFreshness.removeAll()
+            outboundFreshness.removeAll()
+        }
     }
 
     package func sample(_ changes: [UUID: DomainAgentSessionLinkEndpointIdentity?]) -> Sample {
@@ -153,27 +216,43 @@ package final class DomainAgentSessionCommunicationReadiness: @unchecked Sendabl
 
     package func permitsPage(_ caller: UUID) -> Bool {
         lock.withLock {
+            guard !isShutDownOrDraining else { return false }
             let inventory = self[caller]
             return inventory.loss == nil && inventory.withdrawnPeers == 0
         }
     }
 
     func permitsPair(_ first: UUID, _ second: UUID) -> Bool {
-        lock.withLock { self[first].loss == nil && self[second].loss == nil }
+        lock.withLock { !isShutDownOrDraining && self[first].loss == nil && self[second].loss == nil }
+    }
+
+    fileprivate struct ReadyMembershipCheck {
+        let endpoint: DomainAgentSessionLinkEndpointIdentity
+        let expectedCommunicationRevision: UInt64?
+        let expectedOutboundLinkSetRevision: UInt64?
+        let requiresConnections: Bool
+        let requiresOutbound: Bool
+        let now: @Sendable () -> Date
     }
 
     fileprivate func withReadyPair<T>(_ first: UUID, _ second: UUID, _ body: () throws -> T) throws -> T {
-        try withReadyState(pages: [], pairs: [(first, second)], body)
+        try withReadyState(pages: [], pairs: [(first, second)], membershipChecks: []) { _ in
+            try body()
+        }
     }
 
-    /// Acquires the readiness lock once for all required page and pair checks.
+    /// Acquires the readiness lock once for all required page, pair, revision, and freshness checks.
     /// Body must be bounded and synchronous with no readiness mutations or authority calls.
     fileprivate func withReadyState<T>(
         pages: [UUID],
         pairs: [(UUID, UUID)],
-        _ body: () throws -> T
+        membershipChecks: [ReadyMembershipCheck],
+        _ body: ([UInt64]) throws -> T
     ) throws -> T {
         try lock.withLock {
+            guard !isShutDownOrDraining else {
+                throw DomainAgentSessionLinkError.linkRevoked
+            }
             for page in pages {
                 let inventory = self[page]
                 guard inventory.loss == nil, inventory.withdrawnPeers == 0 else {
@@ -185,7 +264,36 @@ package final class DomainAgentSessionCommunicationReadiness: @unchecked Sendabl
                     throw DomainAgentSessionLinkError.linkRevoked
                 }
             }
-            return try body()
+            var requiredConsentRevisions: [UInt64] = []
+            for check in membershipChecks {
+                if let expectedComm = check.expectedCommunicationRevision,
+                   (communicationRevisions[check.endpoint] ?? 0) != expectedComm
+                {
+                    throw DomainAgentSessionLinkError.linkRevoked
+                }
+                if let expectedOutbound = check.expectedOutboundLinkSetRevision,
+                   (outboundLinkSetRevisions[check.endpoint.sessionID] ?? 0) != expectedOutbound
+                {
+                    throw DomainAgentSessionLinkError.linkRevoked
+                }
+                if check.requiresConnections, let freshness = communicationFreshness[check.endpoint] {
+                    if let deadline = freshness.earliestExpiry, deadline <= check.now() {
+                        throw DomainAgentSessionLinkError.linkRevoked
+                    }
+                    if let stamp = freshness.oldestRevision {
+                        requiredConsentRevisions.append(stamp)
+                    }
+                }
+                if check.requiresOutbound, let freshness = outboundFreshness[check.endpoint] {
+                    if let deadline = freshness.earliestExpiry, deadline <= check.now() {
+                        throw DomainAgentSessionLinkError.linkRevoked
+                    }
+                    if let stamp = freshness.oldestRevision {
+                        requiredConsentRevisions.append(stamp)
+                    }
+                }
+            }
+            return try body(requiredConsentRevisions)
         }
     }
 }
@@ -199,6 +307,8 @@ package struct DomainAgentSessionCommunicationProof {
     package let direction: Direction
     package let reference: DomainAgentSessionLinkReference
     package let sourceScopeID: UUID?
+    package let membershipGeneration: UInt64
+    package let communicationRevision: UInt64
     let readiness: DomainAgentSessionCommunicationReadiness
     let pairKey: DomainAgentSessionLinkPairKey
     let membership: DomainAgentSessionLinkRevocationFence
@@ -294,7 +404,8 @@ package enum DomainAgentSessionLinkMessageProof {
         reference: DomainAgentSessionLinkReference,
         recipient: DomainAgentSessionLinkEndpointIdentity,
         source: DomainAgentSessionLinkEndpointIdentity,
-        direction: DomainAgentSessionCommunicationProof.Direction?
+        direction: DomainAgentSessionCommunicationProof.Direction?,
+        membershipGeneration: UInt64? = nil
     ) -> Bool {
         switch self {
         case let .communication(proof):
@@ -302,6 +413,7 @@ package enum DomainAgentSessionLinkMessageProof {
                 && proof.recipient == recipient
                 && proof.sender == source
                 && (direction == nil || proof.direction == direction)
+                && (membershipGeneration == nil || proof.membershipGeneration == membershipGeneration)
         case let .overseer(withdrawal):
             withdrawal.grant.reference == reference
                 && withdrawal.grant.observer == recipient
@@ -311,19 +423,64 @@ package enum DomainAgentSessionLinkMessageProof {
     }
 }
 
-/// Authority-issued synchronous handoff proof for rendered communication membership rows.
-/// Captures the endpoint's readiness gate, each rendered peer's membership fence, and any
-/// scoped grant consents supporting those rows.
+/// Authority-issued synchronous handoff proof for rendered membership (both outbound oversight
+/// and communication connections, including zero-row budget-constrained inventories).
+/// Captures the endpoint's dual-revision and scope-freshness gates, each rendered peer's
+/// membership fence, each rendered peer/outbound grant fence, and scoped grant consents.
 package struct DomainAgentSessionLinkMembershipProof {
     package let endpoint: DomainAgentSessionLinkEndpointIdentity
     package let communicationRevision: UInt64
+    package let outboundLinkSetRevision: UInt64
+    package let requiresConnections: Bool
+    package let requiresOutbound: Bool
     package let renderedPeerSessionIDs: [UUID]
+    package let renderedOutboundReferences: [DomainAgentSessionLinkReference]
+    fileprivate let checksOutboundRevision: Bool
     fileprivate let readiness: DomainAgentSessionCommunicationReadiness
     fileprivate let membershipFences: [(pair: DomainAgentSessionLinkPairKey, fence: DomainAgentSessionLinkRevocationFence)]
     fileprivate let grantFences: [(linkID: UUID, fence: DomainAgentSessionLinkRevocationFence)]
     fileprivate let consentChecks: [(scopeID: UUID, observer: UUID, target: UUID)]
     fileprivate let consent: DomainDelegationScopeLinkConsent?
     fileprivate let now: @Sendable () -> Date
+
+    init(
+        endpoint: DomainAgentSessionLinkEndpointIdentity,
+        communicationRevision: UInt64,
+        outboundLinkSetRevision: UInt64 = 0,
+        checksOutboundRevision: Bool = true,
+        requiresConnections: Bool = true,
+        requiresOutbound: Bool = false,
+        renderedPeerSessionIDs: [UUID],
+        renderedOutboundReferences: [DomainAgentSessionLinkReference] = [],
+        readiness: DomainAgentSessionCommunicationReadiness,
+        membershipFences: [(pair: DomainAgentSessionLinkPairKey, fence: DomainAgentSessionLinkRevocationFence)],
+        grantFences: [(linkID: UUID, fence: DomainAgentSessionLinkRevocationFence)],
+        consentChecks: [(scopeID: UUID, observer: UUID, target: UUID)],
+        consent: DomainDelegationScopeLinkConsent?,
+        now: @escaping @Sendable () -> Date
+    ) {
+        self.endpoint = endpoint
+        self.communicationRevision = communicationRevision
+        self.outboundLinkSetRevision = outboundLinkSetRevision
+        self.checksOutboundRevision = checksOutboundRevision
+        self.requiresConnections = requiresConnections
+        self.requiresOutbound = requiresOutbound
+        self.renderedPeerSessionIDs = renderedPeerSessionIDs
+        self.renderedOutboundReferences = renderedOutboundReferences
+        self.readiness = readiness
+        self.membershipFences = membershipFences
+        self.grantFences = grantFences
+        self.consentChecks = consentChecks
+        self.consent = consent
+        self.now = now
+    }
+}
+
+/// Authority-issued synchronous response fence for `list view=peers`.
+/// Revalidates readiness, exact `communicationRevision`, off-page scoped consent freshness,
+/// and every rendered page row's membership/grant fences before returning the page.
+package struct DomainAgentSessionLinkPeerPageProof {
+    fileprivate let membershipProof: DomainAgentSessionLinkMembershipProof
 
     init(
         endpoint: DomainAgentSessionLinkEndpointIdentity,
@@ -336,15 +493,26 @@ package struct DomainAgentSessionLinkMembershipProof {
         consent: DomainDelegationScopeLinkConsent?,
         now: @escaping @Sendable () -> Date
     ) {
-        self.endpoint = endpoint
-        self.communicationRevision = communicationRevision
-        self.renderedPeerSessionIDs = renderedPeerSessionIDs
-        self.readiness = readiness
-        self.membershipFences = membershipFences
-        self.grantFences = grantFences
-        self.consentChecks = consentChecks
-        self.consent = consent
-        self.now = now
+        membershipProof = DomainAgentSessionLinkMembershipProof(
+            endpoint: endpoint,
+            communicationRevision: communicationRevision,
+            outboundLinkSetRevision: 0,
+            checksOutboundRevision: false,
+            requiresConnections: true,
+            requiresOutbound: false,
+            renderedPeerSessionIDs: renderedPeerSessionIDs,
+            renderedOutboundReferences: [],
+            readiness: readiness,
+            membershipFences: membershipFences,
+            grantFences: grantFences,
+            consentChecks: consentChecks,
+            consent: consent,
+            now: now
+        )
+    }
+
+    package func withValidatedPage<T>(_ body: () throws -> T) throws -> T {
+        try DomainAgentSessionLinkHandoffProof.withValidatedProofs(membership: membershipProof, body)
     }
 }
 
@@ -395,6 +563,7 @@ package enum DomainAgentSessionLinkHandoffProof {
         var readinessOwner: DomainAgentSessionCommunicationReadiness?
         var readinessPages: [UUID] = []
         var readinessPairs: [(UUID, UUID)] = []
+        var readinessMembershipChecks: [DomainAgentSessionCommunicationReadiness.ReadyMembershipCheck] = []
 
         var membershipFencesByID: [ObjectIdentifier: (pair: DomainAgentSessionLinkPairKey, fence: DomainAgentSessionLinkRevocationFence)] = [:]
         var grantFencesByID: [ObjectIdentifier: (linkID: UUID, fence: DomainAgentSessionLinkRevocationFence)] = [:]
@@ -408,12 +577,26 @@ package enum DomainAgentSessionLinkHandoffProof {
 
         if let membership {
             readinessOwner = membership.readiness
-            readinessPages.append(membership.endpoint.sessionID)
+            if membership.requiresConnections {
+                readinessPages.append(membership.endpoint.sessionID)
+            }
+            readinessMembershipChecks.append(.init(
+                endpoint: membership.endpoint,
+                expectedCommunicationRevision: membership.communicationRevision,
+                expectedOutboundLinkSetRevision: membership.checksOutboundRevision ? membership.outboundLinkSetRevision : nil,
+                requiresConnections: membership.requiresConnections,
+                requiresOutbound: membership.requiresOutbound,
+                now: membership.now
+            ))
             for item in membership.membershipFences {
                 membershipFencesByID[ObjectIdentifier(item.fence)] = item
             }
             for item in membership.grantFences {
                 grantFencesByID[ObjectIdentifier(item.fence)] = item
+            }
+            if let owner = membership.consent {
+                consentOwner = owner
+                clock = membership.now
             }
             if !membership.consentChecks.isEmpty {
                 guard let owner = membership.consent else { throw DomainAgentSessionLinkError.linkRevoked }
@@ -501,7 +684,7 @@ package enum DomainAgentSessionLinkHandoffProof {
 
         let orderedFences = orderedMembershipFences + orderedGrantFences
 
-        func runUnderConsentAndElevation() throws -> T {
+        func runUnderConsentAndElevation(requiredConsentRevisions: [UInt64]) throws -> T {
             func runUnderElevation() throws -> T {
                 guard !elevationChecks.isEmpty else { return try body() }
                 guard let elevationOwner else { throw DomainAgentSessionLinkError.capabilityDenied }
@@ -510,26 +693,37 @@ package enum DomainAgentSessionLinkHandoffProof {
                 }
                 return value
             }
-            guard !consentChecks.isEmpty else { return try runUnderElevation() }
+            guard !consentChecks.isEmpty || !requiredConsentRevisions.isEmpty else { return try runUnderElevation() }
             guard let consentOwner, let clock else { throw DomainAgentSessionLinkError.linkRevoked }
-            guard let value = try consentOwner.withPermittedLinks(consentChecks, at: clock(), runUnderElevation) else {
+            guard let value = try consentOwner.withPermittedLinks(
+                consentChecks,
+                requiredPublicationRevisions: requiredConsentRevisions,
+                at: clock(),
+                runUnderElevation
+            ) else {
                 throw DomainAgentSessionLinkError.linkRevoked
             }
             return value
         }
 
-        func runUnderFences(index: Int) throws -> T {
-            guard index < orderedFences.count else { return try runUnderConsentAndElevation() }
+        func runUnderFences(index: Int, requiredConsentRevisions: [UInt64]) throws -> T {
+            guard index < orderedFences.count else {
+                return try runUnderConsentAndElevation(requiredConsentRevisions: requiredConsentRevisions)
+            }
             return try orderedFences[index].withLiveLink {
-                try runUnderFences(index: index + 1)
+                try runUnderFences(index: index + 1, requiredConsentRevisions: requiredConsentRevisions)
             }
         }
 
         if let readinessOwner {
-            return try readinessOwner.withReadyState(pages: readinessPages, pairs: readinessPairs) {
-                try runUnderFences(index: 0)
+            return try readinessOwner.withReadyState(
+                pages: readinessPages,
+                pairs: readinessPairs,
+                membershipChecks: readinessMembershipChecks
+            ) { requiredConsentRevisions in
+                try runUnderFences(index: 0, requiredConsentRevisions: requiredConsentRevisions)
             }
         }
-        return try runUnderFences(index: 0)
+        return try runUnderFences(index: 0, requiredConsentRevisions: [])
     }
 }

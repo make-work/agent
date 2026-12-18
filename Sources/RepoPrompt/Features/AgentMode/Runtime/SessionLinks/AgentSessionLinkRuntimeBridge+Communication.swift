@@ -10,45 +10,18 @@ extension AgentSessionLinkRuntimeBridge {
     }
 
     func communicationEligibility(for ids: Set<UUID>) -> [UUID: DomainAgentSessionLinkEndpointIdentity?] {
-        guard let host else { return [:] }
-        let candidates = host.agentSessionLinkCandidates(forSessionIDs: ids, includeLocation: false)
-        let enabled = communicationToolEnabled()
-        var changes: [UUID: DomainAgentSessionLinkEndpointIdentity?] = [:]
-        for id in ids {
-            let matches = candidates[id] ?? []
-            let excluded = matches.count != 1 || host.agentSessionLinkIsExcludedFromOverseerMessages(for: matches[0].domainEndpoint)
-            let endpoint = AgentSessionLinkEndpointResolver.communicationEndpoint(
-                sessionID: id, candidates: matches,
-                toolEnabled: enabled && !AgentSessionDeletionRegistry.shared.blocksNewOversight(sessionID: id),
-                computerUseActive: excluded
-            )
-            // updateValue stores an explicit nil for loss of proof, not a missing delta.
-            changes.updateValue(endpoint, forKey: id)
-        }
-        return changes
+        AgentSessionLinkPeerCommunication.communicationEligibility(bridge: self, for: ids)
     }
 
-    /// A reservation can already be active in the authority before it enters either
-    /// known endpoint set. Include both sides even while a pair is awaiting its first hop.
     func communicationAuditIDs(sessionID: UUID?) -> Set<UUID> {
-        guard !knownObserverEndpoints.isEmpty || !knownTargetEndpoints.isEmpty || !knownMessagesEndpoints.isEmpty
-            || !pairEstablishmentBarriers.isEmpty || !establishmentTasks.isEmpty else { return [] }
-        var ids: Set<UUID> = if let sessionID { [sessionID] } else { Set(knownRelationshipEndpoints.map(\.sessionID)) }
-        for pair in pairEstablishmentBarriers.keys {
-            ids.insert(pair.observerSessionID)
-            ids.insert(pair.targetSessionID)
-        }
-        for key in establishmentTasks.keys {
-            ids.insert(key.pair.observerSessionID)
-            ids.insert(key.pair.targetSessionID)
-        }
-        return ids
+        AgentSessionLinkPeerCommunication.communicationAuditIDs(bridge: self, sessionID: sessionID)
     }
 
     func refreshCommunicationEligibility(for ids: Set<UUID>) async {
         guard !ids.isEmpty, !isFrozenForTermination else { return }
         let sample = authority.communicationReadiness.sample(communicationEligibility(for: ids))
-        await authority.applyCommunicationReadiness(sample)
+        let touched = await authority.applyCommunicationReadiness(sample)
+        if !touched.isEmpty { await refreshCommunicationProjection(for: touched) }
     }
 
     func launchCoordinatorCommunicationReady(_ proof: AgentSessionOversightRestorationProof) -> Bool {
@@ -128,10 +101,12 @@ extension AgentSessionLinkRuntimeBridge {
         await AgentSessionLinkPeerCommunication.proveMessageLinkActive(bridge: self, message)
     }
 
-    func proveMembership(endpoint: DomainAgentSessionLinkEndpointIdentity, communicationRevision: UInt64, renderedPeerSessionIDs: [UUID]) async -> DomainAgentSessionLinkMembershipProof? {
-        await AgentSessionLinkPeerCommunication.proveMembership(
-            bridge: self, endpoint: endpoint, communicationRevision: communicationRevision, renderedPeerSessionIDs: renderedPeerSessionIDs
-        )
+    func proveMembership(endpoint: DomainAgentSessionLinkEndpointIdentity, membership: AgentSessionLinkOutboundPromptClaim.MembershipComponent) async -> DomainAgentSessionLinkMembershipProof? {
+        await AgentSessionLinkPeerCommunication.proveMembership(bridge: self, endpoint: endpoint, membership: membership)
+    }
+
+    func restorationAllowsMembership(endpoint: DomainAgentSessionLinkEndpointIdentity, membership: AgentSessionLinkOutboundPromptClaim.MembershipComponent) -> Bool {
+        AgentSessionLinkPeerCommunication.restorationAllowsMembership(bridge: self, endpoint: endpoint, membership: membership)
     }
 
     func proveLocalInputReadAuthorizations(_ decoration: AgentSessionLinkLocalInputDecoration, observer: DomainAgentSessionLinkEndpointIdentity) async -> [DomainAgentSessionLinkCommitAuthorization]? {

@@ -864,6 +864,13 @@ extension AgentSessionLinkExecutionRuntime {
         } else {
             nil
         }
+        let isWaitingContinuationWake: Bool = {
+            guard let wakeID = effectiveID.autoWakeID,
+                  let attempt = session.oversight.pendingAutoWake,
+                  attempt.wakeID == wakeID
+            else { return false }
+            return agentSessionLinkAutoWakeRoute(session, refusalPhase: attempt.phase) == .waitingContinuation
+        }()
         return agentSessionLinkPromptClaimStore.claimOutcome(
             dispatchID: effectiveID,
             epoch: context.epoch,
@@ -874,6 +881,7 @@ extension AgentSessionLinkExecutionRuntime {
             routineQuietMode: routineQuietMode,
             requiredOverseerMessageOccurrence: requiredOverseerMessageOccurrence(for: session, autoWakeID: effectiveID.autoWakeID),
             allowsOverseerMessages: !session.isExcludedFromOverseerMessages,
+            allowsPeerMessages: !isWaitingContinuationWake,
             decorateLocalInputs: { baseline in
                 #if DEBUG
                     if let decorate = self.test_agentSessionLinkLocalInputDecoration { return decorate(baseline) }
@@ -1039,6 +1047,29 @@ extension AgentSessionLinkExecutionRuntime {
             && attempt?.phase == .preparingDispatch && attempt?.routineQuietCandidate == true
         let proof: AgentSessionLinkProviderInputRelease.Proof
         #if DEBUG
+            let authorityHasHistoryForObserver: Bool
+            if let observer = claim?.observerEndpoint {
+                let outboundRev = await AgentSessionLinkRuntimeBridge.shared.authority.observerLinkSetRevision(observer.sessionID)
+                let commRev = await AgentSessionLinkRuntimeBridge.shared.authority.communicationRevision(for: observer)
+                authorityHasHistoryForObserver = outboundRev > 0 || commRev > 0
+            } else {
+                authorityHasHistoryForObserver = false
+            }
+            let enforcesMembershipProof = test_agentSessionLinkMembershipProof != nil
+                || authorityHasHistoryForObserver
+                || claim?.membership?.hasConnections == true
+                || (claim?.membership?.communicationRevision ?? 0) > 0
+            let proveMembershipClosure: (DomainAgentSessionLinkEndpointIdentity, AgentSessionLinkOutboundPromptClaim.MembershipComponent) async -> DomainAgentSessionLinkMembershipProof? = { observer, membership in
+                guard self.sessions[session.tabID] === session else { return nil }
+                if membership.hasConnections, session.isExcludedFromOverseerMessages { return nil }
+                if let customProof = self.test_agentSessionLinkMembershipProof {
+                    return await customProof(observer, membership)
+                }
+                return await AgentSessionLinkRuntimeBridge.shared.proveMembership(
+                    endpoint: observer,
+                    membership: membership
+                )
+            }
             if let readProofHook = test_agentSessionLinkLocalInputReadProof {
                 proof = await AgentSessionLinkProviderInputRelease.prove(
                     claim,
@@ -1067,6 +1098,7 @@ extension AgentSessionLinkExecutionRuntime {
                         guard self.sessions[session.tabID] === session, !session.isExcludedFromOverseerMessages else { return nil }
                         return withdrawal
                     },
+                    membershipProof: enforcesMembershipProof ? proveMembershipClosure : nil,
                     readProof: { decoration in
                         guard self.sessions[session.tabID] === session else { return false }
                         return await readProofHook(decoration)
@@ -1096,16 +1128,8 @@ extension AgentSessionLinkExecutionRuntime {
                         guard self.sessions[session.tabID] === session, !session.isExcludedFromOverseerMessages else { return nil }
                         return resolved
                     },
-                    membershipProof: { observer, commRevision, peerIDs in
-                        guard self.sessions[session.tabID] === session,
-                              !session.isExcludedFromOverseerMessages
-                        else { return nil }
-                        return await AgentSessionLinkRuntimeBridge.shared.proveMembership(
-                            endpoint: observer,
-                            communicationRevision: commRevision,
-                            renderedPeerSessionIDs: peerIDs
-                        )
-                    },
+                    membershipProof: proveMembershipClosure,
+                    enforcesMembershipProof: enforcesMembershipProof,
                     readAuthorizations: { decoration in
                         guard let observer = claim?.observerEndpoint,
                               self.sessions[session.tabID] === session else { return nil }
@@ -1132,16 +1156,15 @@ extension AgentSessionLinkExecutionRuntime {
                     guard self.sessions[session.tabID] === session, !session.isExcludedFromOverseerMessages else { return nil }
                     return resolved
                 },
-                membershipProof: { observer, commRevision, peerIDs in
-                    guard self.sessions[session.tabID] === session,
-                          !session.isExcludedFromOverseerMessages
-                    else { return nil }
+                membershipProof: { observer, membership in
+                    guard self.sessions[session.tabID] === session else { return nil }
+                    if membership.hasConnections, session.isExcludedFromOverseerMessages { return nil }
                     return await AgentSessionLinkRuntimeBridge.shared.proveMembership(
                         endpoint: observer,
-                        communicationRevision: commRevision,
-                        renderedPeerSessionIDs: peerIDs
+                        membership: membership
                     )
                 },
+                enforcesMembershipProof: true,
                 readAuthorizations: { decoration in
                     guard let observer = claim?.observerEndpoint,
                           self.sessions[session.tabID] === session else { return nil }
@@ -1302,7 +1325,14 @@ extension AgentSessionLinkExecutionRuntime {
             allowsOverseerMessages: sessions[session.tabID] === session && !session.isExcludedFromOverseerMessages,
             isOverseerMessageStillAuthorized: { message in
                 session.oversight.overseerMessageOwners[message.occurrence] == nil
-                    && self.overseerMessageLinkStillAuthorized(message, for: session)
+                    && self.overseerMessageLinkStillAuthorized(
+                        message,
+                        for: session,
+                        isWaitingContinuation: isInstructionResult || self.isWaitingContinuationDispatch(session, dispatchID: dispatchID)
+                    )
+            },
+            isMembershipStillAuthorized: { membership in
+                self.membershipStillAuthorized(membership, for: session)
             },
             wakeClaimSupportsAdmission: { candidate in
                 self.agentSessionLinkWakeClaimSupportsAdmission(candidate, for: session)
@@ -1377,7 +1407,15 @@ extension AgentSessionLinkExecutionRuntime {
               agentSessionLinkEffectiveDispatchID(for: session, dispatchID: dispatchID) == claim.dispatchID
         else { throw CancellationError() }
         let context = agentSessionLinkPromptContext(for: session)
-        let current = context.map { agentSessionLinkPromptClaimStore.canRetryPendingClaim(claim, context: $0) } ?? false
+        let isWaitingContinuation = isWaitingContinuationDispatch(session, dispatchID: dispatchID)
+        let current = context.map {
+            agentSessionLinkPromptClaimStore.canRetryPendingClaim(
+                claim,
+                context: $0,
+                allowsOverseerMessages: !session.isExcludedFromOverseerMessages,
+                allowsPeerMessages: !isWaitingContinuation
+            )
+        } ?? false
         // Only an already acquired periodic turn has independent input after losing its lane batch.
         var requiresLaneBatch = claim.dispatchID.isAutoWakeFamily
         if let attempt = session.oversight.pendingAutoWake, attempt.isPeriodic, attempt.wakeID == claim.dispatchID.autoWakeID {
@@ -1423,16 +1461,26 @@ extension AgentSessionLinkExecutionRuntime {
         requiresLaneBatch: Bool, accepted: Bool, retrying dispatchID: AgentSessionLinkPromptDispatchID? = nil
     ) -> AgentSessionLinkProviderInputRelease.ReleasedDispatchContext {
         let allowsOverseerMessages = sessions[session.tabID] === session && !session.isExcludedFromOverseerMessages
+        let isWaitingContinuation = claim.map {
+            isWaitingContinuationDispatch(session, dispatchID: dispatchID ?? $0.dispatchID)
+        } ?? false
         return AgentSessionLinkProviderInputRelease.handoffAcceptedReplay(
             claim, proof: proof, isCurrent: isCurrent, requiresLaneBatch: requiresLaneBatch,
             allowsOverseerMessages: allowsOverseerMessages,
             isOverseerMessageStillAuthorized: { message in
-                guard self.overseerMessageLinkStillAuthorized(message, for: session) else { return false }
+                guard self.overseerMessageLinkStillAuthorized(
+                    message,
+                    for: session,
+                    isWaitingContinuation: isWaitingContinuation
+                ) else { return false }
                 // An accepted replay has already removed this occurrence from the queue.
                 if accepted { return true }
                 guard let dispatchID, session.oversight.overseerMessageOwners[message.occurrence] == dispatchID else { return false }
                 return self.agentSessionLinkCurrentPassiveSnapshot(for: message.observerEndpoint)?
                     .overseerMessages.contains { $0.occurrence == message.occurrence && $0.sourceEndpoint == message.sourceEndpoint } == true
+            },
+            isMembershipStillAuthorized: { membership in
+                self.membershipStillAuthorized(membership, for: session)
             },
             wakeClaimSupportsAdmission: { candidate in
                 self.agentSessionLinkWakeClaimSupportsAdmission(
@@ -1445,13 +1493,54 @@ extension AgentSessionLinkExecutionRuntime {
         )
     }
 
+    private func isWaitingContinuationDispatch(
+        _ session: TabSession,
+        dispatchID: AgentSessionLinkPromptDispatchID
+    ) -> Bool {
+        let effectiveID = agentSessionLinkEffectiveDispatchID(for: session, dispatchID: dispatchID)
+        guard let wakeID = effectiveID.autoWakeID,
+              let attempt = session.oversight.pendingAutoWake,
+              attempt.wakeID == wakeID
+        else { return false }
+        return agentSessionLinkAutoWakeRoute(session, refusalPhase: attempt.phase) == .waitingContinuation
+    }
+
+    private func membershipStillAuthorized(
+        _ membership: AgentSessionLinkOutboundPromptClaim.MembershipComponent,
+        for session: TabSession
+    ) -> Bool {
+        guard commands.isAvailable(),
+              !AgentSessionLinkRuntimeBridge.shared.isFrozenForTermination,
+              sessions[session.tabID] === session,
+              let context = agentSessionLinkPromptContext(for: session)
+        else {
+            return false
+        }
+        if membership.hasConnections, session.isExcludedFromOverseerMessages {
+            return false
+        }
+        guard context.inventory.linkSetRevision == membership.linkSetRevision,
+              context.inventory.communicationRevision == membership.communicationRevision,
+              context.inventory.hasConnections == membership.hasConnections,
+              !context.inventory.isEmpty == membership.hasOutboundLinks
+        else {
+            return false
+        }
+        return AgentSessionLinkRuntimeBridge.shared.restorationAllowsMembership(
+            endpoint: context.epoch.endpoint,
+            membership: membership
+        )
+    }
+
     private func overseerMessageLinkStillAuthorized(
         _ message: AgentSessionLinkOutboundPromptClaim.OverseerMessageComponent,
-        for session: TabSession
+        for session: TabSession,
+        isWaitingContinuation: Bool = false
     ) -> Bool {
         guard commands.isAvailable(), !AgentSessionLinkRuntimeBridge.shared.isFrozenForTermination,
               sessions[session.tabID] === session,
               !session.isExcludedFromOverseerMessages,
+              AgentSessionLinkRuntimeBridge.shared.restorationAllowsDelivery(message.reference),
               let context = agentSessionLinkPromptContext(for: session),
               context.epoch.endpoint == message.observerEndpoint
         else {
@@ -1464,10 +1553,21 @@ extension AgentSessionLinkExecutionRuntime {
                 $0.targetSessionID == message.sourceEndpoint.sessionID && $0.reference == message.reference
             }
         case .peer:
-            guard context.epoch.allowsCommunicationSupplement else { return false }
-            return context.inventory.communicationPeers.contains {
-                $0.endpoint == message.sourceEndpoint && $0.references.contains(message.reference)
+            guard !isWaitingContinuation,
+                  context.epoch.allowsCommunicationSupplement,
+                  context.inventory.hasConnections
+            else { return false }
+            if let snapshot = context.passiveNotices, !snapshot.isCommunicationDeliverable {
+                return false
             }
+            if !context.inventory.communicationPeers.isEmpty {
+                return context.inventory.communicationPeers.contains {
+                    $0.endpoint == message.sourceEndpoint
+                        && $0.references.contains(message.reference)
+                        && (message.membershipGeneration == nil || $0.membershipGeneration == message.membershipGeneration)
+                }
+            }
+            return true
         }
     }
 

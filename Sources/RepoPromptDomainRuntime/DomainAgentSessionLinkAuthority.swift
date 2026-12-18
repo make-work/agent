@@ -83,6 +83,9 @@ package actor DomainAgentSessionLinkAuthority {
     package func installScopeConsent(_ consent: DomainDelegationScopeLinkConsent) -> Bool {
         guard scopeConsent == nil || scopeConsent === consent else { return false }
         scopeConsent = consent
+        for observer in outboundLinksByEndpoint.keys {
+            syncOutboundFreshness(for: observer)
+        }
         return true
     }
 
@@ -407,7 +410,19 @@ package actor DomainAgentSessionLinkAuthority {
     private func advanceObserverLinkSetRevision(_ observerSessionID: UUID) -> UInt64 {
         let next = (observerLinkSetRevisions[observerSessionID] ?? 0) &+ 1
         observerLinkSetRevisions[observerSessionID] = next
+        communicationReadiness.recordOutboundLinkSetRevision(next, for: observerSessionID)
         return next
+    }
+
+    private func syncOutboundFreshness(for observer: DomainAgentSessionLinkEndpointIdentity) {
+        let scopes = Set((outboundLinksByEndpoint[observer] ?? []).compactMap { links[$0]?.grant.sourceScopeID })
+        guard !scopes.isEmpty else {
+            communicationReadiness.recordOutboundFreshness(for: observer, oldestConsentRevision: nil, earliestExpiry: nil)
+            return
+        }
+        let stamp = scopeConsent?.publicationRevision ?? 0
+        let expiry = scopeConsent?.earliestExpiry(scopeIDs: scopes, at: now())
+        communicationReadiness.recordOutboundFreshness(for: observer, oldestConsentRevision: stamp, earliestExpiry: expiry)
     }
 
     @discardableResult
@@ -500,8 +515,11 @@ package actor DomainAgentSessionLinkAuthority {
     /// Until then a stale scoped page is suppressed, never repaired by a read.
     @discardableResult
     package func refreshCommunicationConsent() -> Set<DomainAgentSessionLinkEndpointIdentity> {
+        for observer in outboundLinksByEndpoint.keys {
+            syncOutboundFreshness(for: observer)
+        }
         // Source consent also gates observation grants and their catalog surface.
-        refreshCommunication(communication.scopedPairs, communicationOnly: false)
+        return refreshCommunication(communication.scopedPairs, communicationOnly: false)
     }
 
     private func refreshCommunication(
@@ -533,6 +551,15 @@ package actor DomainAgentSessionLinkAuthority {
             )
         }
         communication.finish(committed ? pairs : [], touched: touched, freshnessChanges: freshnessChanges)
+        for endpoint in touched.union(freshnessChanges) {
+            let freshness = communication.freshness(for: endpoint)
+            communicationReadiness.recordCommunicationState(
+                for: endpoint,
+                revision: communication.revision(for: endpoint),
+                oldestConsentRevision: freshness.oldestRevision,
+                earliestExpiry: freshness.earliestExpiry
+            )
+        }
         communicationReadiness.updatePeers(membershipChanges, keys: communication.peerIDs(for:))
         return touched
     }
@@ -546,32 +573,87 @@ package actor DomainAgentSessionLinkAuthority {
         return communication.activeEndpoints
     }
 
-    package struct CommunicationEndpointSnapshot: Equatable {
-        package struct PeerReferences: Equatable {
-            package let endpoint: DomainAgentSessionLinkEndpointIdentity
-            package let references: Set<DomainAgentSessionLinkReference>
+    #if DEBUG
+        package var test_communicationPeerScanVisits: Int {
+            communication.test_peerScanVisits
         }
+    #endif
 
-        package let revision: UInt64
-        package let page: DomainAgentSessionCommunicationPage?
-        package let peers: [PeerReferences]
+    package typealias CommunicationEndpointSnapshot = DomainAgentSessionCommunicationEndpointSnapshot
+
+    private func hasSuspendedCommunicationLinks(
+        for endpoint: DomainAgentSessionLinkEndpointIdentity
+    ) -> Bool {
+        guard let pairKeys = communication.pairs[endpoint.sessionID], !pairKeys.isEmpty else {
+            return false
+        }
+        for pair in pairKeys {
+            let grants = (communication.ids[pair] ?? []).compactMap { links[$0]?.grant }
+            let hasLiveStandardGrant = grants.contains {
+                $0.level != nil
+                    && ($0.observer == endpoint || $0.target == endpoint)
+                    && hasSourceConsent($0)
+            }
+            if hasLiveStandardGrant {
+                return true
+            }
+        }
+        return false
     }
 
     package func communicationSnapshot(
         for endpoint: DomainAgentSessionLinkEndpointIdentity,
-        limit: Int = 12
+        limit: Int = 12,
+        trackedPeerEndpoints: Set<DomainAgentSessionLinkEndpointIdentity> = [],
+        excludingReferences: Set<DomainAgentSessionLinkReference> = []
     ) -> CommunicationEndpointSnapshot {
         let rev = communication.revision(for: endpoint)
+        let hasSuspended = hasSuspendedCommunicationLinks(for: endpoint)
         guard !isDraining, !isShutDown,
-              let page = communicationPage(for: endpoint, offset: 0, limit: limit),
-              let peerData = communication.peers(for: endpoint, consent: scopeConsent, at: now(), readiness: communicationReadiness)
+              let page = communicationPage(
+                  for: endpoint,
+                  offset: 0,
+                  limit: limit,
+                  excludingReferences: excludingReferences
+              )
         else {
-            return CommunicationEndpointSnapshot(revision: rev, page: nil, peers: [])
+            return CommunicationEndpointSnapshot(
+                revision: rev,
+                page: nil,
+                peers: [],
+                isAvailable: false,
+                hasSuspendedLinks: hasSuspended
+            )
+        }
+        let tracked = communication.trackedPeers(
+            for: endpoint,
+            onlyEndpoints: trackedPeerEndpoints,
+            consent: scopeConsent,
+            at: now(),
+            readiness: communicationReadiness,
+            excludingReferences: excludingReferences
+        )
+        guard let tracked else {
+            return CommunicationEndpointSnapshot(
+                revision: rev,
+                page: nil,
+                peers: [],
+                isAvailable: false,
+                hasSuspendedLinks: hasSuspended
+            )
         }
         return CommunicationEndpointSnapshot(
             revision: page.communicationRevision,
             page: page,
-            peers: peerData.peers.map { .init(endpoint: $0.endpoint, references: $0.references) }
+            peers: tracked.map {
+                .init(
+                    endpoint: $0.endpoint,
+                    references: $0.references,
+                    membershipGeneration: $0.membershipGeneration
+                )
+            },
+            isAvailable: true,
+            hasSuspendedLinks: page.eligiblePeerCount == 0 && hasSuspended
         )
     }
 
@@ -584,7 +666,9 @@ package actor DomainAgentSessionLinkAuthority {
     /// scanning inbound targets or the full presentation catalog.
     package func promptInventoryInputs(
         for endpoint: DomainAgentSessionLinkEndpointIdentity,
-        communicationPageLimit: Int = 12
+        communicationPageLimit: Int = 12,
+        trackedPeerEndpoints: Set<DomainAgentSessionLinkEndpointIdentity> = [],
+        excludingReferences: Set<DomainAgentSessionLinkReference> = []
     ) -> PromptInventoryInputs {
         var items: [DomainAgentSessionLinkInventoryItem] = []
         for id in outboundLinksByEndpoint[endpoint] ?? [] {
@@ -600,41 +684,131 @@ package actor DomainAgentSessionLinkAuthority {
             authorityRevision: authorityRevision,
             items: items
         )
-        let comm = communicationSnapshot(for: endpoint, limit: communicationPageLimit)
+        let comm = communicationSnapshot(
+            for: endpoint,
+            limit: communicationPageLimit,
+            trackedPeerEndpoints: trackedPeerEndpoints,
+            excludingReferences: excludingReferences
+        )
         return PromptInventoryInputs(outbound: outbound, communication: comm)
     }
 
     package func communicationSnapshots(
         for endpoints: Set<DomainAgentSessionLinkEndpointIdentity>,
-        limit: Int = 12
+        limit: Int = 12,
+        trackedPeerEndpointsByEndpoint: [DomainAgentSessionLinkEndpointIdentity: Set<DomainAgentSessionLinkEndpointIdentity>] = [:],
+        excludingReferencesBySessionID: [UUID: Set<DomainAgentSessionLinkReference>] = [:]
     ) -> [DomainAgentSessionLinkEndpointIdentity: CommunicationEndpointSnapshot] {
         var result: [DomainAgentSessionLinkEndpointIdentity: CommunicationEndpointSnapshot] = [:]
         result.reserveCapacity(endpoints.count)
         for endpoint in endpoints {
-            result[endpoint] = communicationSnapshot(for: endpoint, limit: limit)
+            result[endpoint] = communicationSnapshot(
+                for: endpoint,
+                limit: limit,
+                trackedPeerEndpoints: trackedPeerEndpointsByEndpoint[endpoint] ?? [],
+                excludingReferences: excludingReferencesBySessionID[endpoint.sessionID] ?? []
+            )
         }
         return result
     }
 
     package func communicationPage(
-        for endpoint: DomainAgentSessionLinkEndpointIdentity, offset: Int = 0, limit: Int = 12
+        for endpoint: DomainAgentSessionLinkEndpointIdentity,
+        offset: Int = 0,
+        limit: Int = 12,
+        excludingReferences: Set<DomainAgentSessionLinkReference> = []
     ) -> DomainAgentSessionCommunicationPage? {
         guard !isDraining, !isShutDown, limit <= 100 else { return nil }
-        return communication.page(endpoint, offset: offset, limit: limit, consent: scopeConsent, at: now(), readiness: communicationReadiness)
+        return communication.page(
+            endpoint,
+            offset: offset,
+            limit: limit,
+            consent: scopeConsent,
+            at: now(),
+            readiness: communicationReadiness,
+            excludingReferences: excludingReferences,
+            grantLookup: excludingReferences.isEmpty ? nil : { [links] ref in
+                guard let record = links[ref.linkID], record.grant.generation == ref.generation else { return nil }
+                return record.grant
+            }
+        )
     }
 
-    package func hasActiveCommunication(endpoint: DomainAgentSessionLinkEndpointIdentity) -> Bool {
-        (communicationPage(for: endpoint, limit: 0)?.eligiblePeerCount ?? 0) > 0
+    /// Returns one paged view of direct connections together with its synchronous response fence.
+    package func communicationPageWithProof(
+        for endpoint: DomainAgentSessionLinkEndpointIdentity,
+        offset: Int = 0,
+        limit: Int = 12,
+        excludingReferences: Set<DomainAgentSessionLinkReference> = []
+    ) -> (page: DomainAgentSessionCommunicationPage, proof: DomainAgentSessionLinkPeerPageProof)? {
+        guard let page = communicationPage(
+            for: endpoint,
+            offset: offset,
+            limit: limit,
+            excludingReferences: excludingReferences
+        ) else { return nil }
+        var membershipFences: [(pair: DomainAgentSessionLinkPairKey, fence: DomainAgentSessionLinkRevocationFence)] = []
+        var grantFences: [(linkID: UUID, fence: DomainAgentSessionLinkRevocationFence)] = []
+        var consentChecks: [(scopeID: UUID, observer: UUID, target: UUID)] = []
+        for peer in page.items {
+            guard let pair = DomainAgentSessionLinkPairKey(endpoint.sessionID, peer.endpoint.sessionID),
+                  let (resolvedPeer, references, _, membership) = communication.evidence(
+                      sender: endpoint, pair: pair, destination: peer.endpoint.sessionID
+                  ),
+                  resolvedPeer == peer.endpoint
+            else { return nil }
+            let liveRefs = excludingReferences.isEmpty ? references : references.subtracting(excludingReferences)
+            guard !liveRefs.isEmpty else { return nil }
+            membershipFences.append((pair: pair, fence: membership))
+            for reference in liveRefs {
+                guard let record = activeRecord(for: reference), record.grant.level != nil else { return nil }
+                grantFences.append((linkID: record.grant.id, fence: record.revocationFence))
+                if let scopeID = record.grant.sourceScopeID {
+                    consentChecks.append((
+                        scopeID: scopeID,
+                        observer: record.grant.observer.sessionID,
+                        target: record.grant.target.sessionID
+                    ))
+                }
+            }
+        }
+        let proof = DomainAgentSessionLinkPeerPageProof(
+            endpoint: endpoint,
+            communicationRevision: page.communicationRevision,
+            renderedPeerSessionIDs: page.items.map(\.endpoint.sessionID),
+            readiness: communicationReadiness,
+            membershipFences: membershipFences,
+            grantFences: grantFences,
+            consentChecks: consentChecks,
+            consent: scopeConsent,
+            now: now
+        )
+        return (page, proof)
+    }
+
+    package func hasActiveCommunication(
+        endpoint: DomainAgentSessionLinkEndpointIdentity,
+        excludingReferences: Set<DomainAgentSessionLinkReference> = []
+    ) -> Bool {
+        (communicationPage(for: endpoint, limit: 0, excludingReferences: excludingReferences)?.eligiblePeerCount ?? 0) > 0
     }
 
     package func communicationProof(
-        sender: DomainAgentSessionLinkEndpointIdentity, destinationSessionID: UUID
+        sender: DomainAgentSessionLinkEndpointIdentity,
+        destinationSessionID: UUID,
+        excludingReferences: Set<DomainAgentSessionLinkReference> = []
     ) -> DomainAgentSessionCommunicationProof? {
         guard let key = DomainAgentSessionLinkPairKey(sender.sessionID, destinationSessionID),
-              let (recipient, references, membership) = communication.evidence(sender: sender, pair: key, destination: destinationSessionID),
-              communicationPage(for: sender, limit: 0) != nil, communicationPage(for: recipient, limit: 0) != nil else { return nil }
+              let (recipient, references, membershipGeneration, membership) = communication.evidence(
+                  sender: sender, pair: key, destination: destinationSessionID
+              ),
+              communicationPage(for: sender, limit: 0, excludingReferences: excludingReferences) != nil,
+              let recipientPage = communicationPage(for: recipient, limit: 0, excludingReferences: excludingReferences)
+        else { return nil }
+        let liveRefs = excludingReferences.isEmpty ? references : references.subtracting(excludingReferences)
+        guard !liveRefs.isEmpty else { return nil }
         var records: [LinkRecord] = []
-        for reference in references {
+        for reference in liveRefs {
             guard let record = activeRecord(for: reference), record.grant.level != nil else { return nil }
             records.append(record)
         }
@@ -642,30 +816,43 @@ package actor DomainAgentSessionLinkAuthority {
         let pair = records.first { !$0.grant.isObservation }
         guard let selected = inverse ?? pair ?? records.first(where: { $0.grant.observer == sender }) else { return nil }
         return .init(
-            sender: sender, recipient: recipient, direction: inverse != nil ? .recipient : pair != nil ? .pair : .sender,
-            reference: selected.grant.reference, sourceScopeID: selected.grant.sourceScopeID,
-            readiness: communicationReadiness, pairKey: key, membership: membership,
-            fence: selected.revocationFence, consent: scopeConsent, now: now
+            sender: sender,
+            recipient: recipient,
+            direction: inverse != nil ? .recipient : pair != nil ? .pair : .sender,
+            reference: selected.grant.reference,
+            sourceScopeID: selected.grant.sourceScopeID,
+            membershipGeneration: membershipGeneration,
+            communicationRevision: recipientPage.communicationRevision,
+            readiness: communicationReadiness,
+            pairKey: key,
+            membership: membership,
+            fence: selected.revocationFence,
+            consent: scopeConsent,
+            now: now
         )
     }
 
     /// Re-proves an already-queued message's exact pinned communication evidence without
-    /// substituting a newer generation or an alternate direction.
+    /// substituting a newer generation, a successor membership generation, or an alternate direction.
     package func communicationProof(
         forReference reference: DomainAgentSessionLinkReference,
         direction: DomainAgentSessionCommunicationProof.Direction,
+        membershipGeneration: UInt64? = nil,
         sender: DomainAgentSessionLinkEndpointIdentity,
-        recipient: DomainAgentSessionLinkEndpointIdentity
+        recipient: DomainAgentSessionLinkEndpointIdentity,
+        excludingReferences: Set<DomainAgentSessionLinkReference> = []
     ) -> DomainAgentSessionCommunicationProof? {
         guard !isDraining, !isShutDown,
+              !excludingReferences.contains(reference),
               let key = DomainAgentSessionLinkPairKey(sender.sessionID, recipient.sessionID),
-              let (resolvedRecipient, references, membership) = communication.evidence(
+              let (resolvedRecipient, references, currentMembershipGeneration, membership) = communication.evidence(
                   sender: sender, pair: key, destination: recipient.sessionID
               ),
               resolvedRecipient == recipient,
+              membershipGeneration == nil || currentMembershipGeneration == membershipGeneration,
               references.contains(reference),
-              communicationPage(for: sender, limit: 0) != nil,
-              communicationPage(for: recipient, limit: 0) != nil,
+              communicationPage(for: sender, limit: 0, excludingReferences: excludingReferences) != nil,
+              let recipientPage = communicationPage(for: recipient, limit: 0, excludingReferences: excludingReferences),
               let record = activeRecord(for: reference),
               record.grant.level != nil
         else { return nil }
@@ -683,33 +870,91 @@ package actor DomainAgentSessionLinkAuthority {
         }
         guard matchesDirection else { return nil }
         return .init(
-            sender: sender, recipient: recipient, direction: direction,
-            reference: reference, sourceScopeID: record.grant.sourceScopeID,
-            readiness: communicationReadiness, pairKey: key, membership: membership,
-            fence: record.revocationFence, consent: scopeConsent, now: now
+            sender: sender,
+            recipient: recipient,
+            direction: direction,
+            reference: reference,
+            sourceScopeID: record.grant.sourceScopeID,
+            membershipGeneration: currentMembershipGeneration,
+            communicationRevision: recipientPage.communicationRevision,
+            readiness: communicationReadiness,
+            pairKey: key,
+            membership: membership,
+            fence: record.revocationFence,
+            consent: scopeConsent,
+            now: now
         )
     }
 
-    /// Captures synchronous handoff fences for a rendered communication membership prefix.
+    /// Captures synchronous handoff fences for a rendered membership inventory (both outbound
+    /// oversight and communication connections, including zero-row budget-constrained inventories).
     package func membershipProof(
         for endpoint: DomainAgentSessionLinkEndpointIdentity,
+        outboundLinkSetRevision: UInt64? = nil,
         communicationRevision: UInt64,
-        renderedPeerSessionIDs: [UUID]
+        requiresOutbound: Bool = false,
+        requiresConnections: Bool? = nil,
+        renderedPeerSessionIDs: [UUID],
+        renderedOutboundReferences: [DomainAgentSessionLinkReference] = [],
+        excludingReferences: Set<DomainAgentSessionLinkReference> = []
     ) -> DomainAgentSessionLinkMembershipProof? {
-        guard !isDraining, !isShutDown,
-              let page = communicationPage(for: endpoint, limit: 0),
-              page.communicationRevision == communicationRevision
-        else { return nil }
+        guard !isDraining, !isShutDown else { return nil }
+        let checksOutbound = outboundLinkSetRevision != nil
+        let expectedOutbound = outboundLinkSetRevision ?? (observerLinkSetRevisions[endpoint.sessionID] ?? 0)
+        if checksOutbound, (observerLinkSetRevisions[endpoint.sessionID] ?? 0) != expectedOutbound {
+            return nil
+        }
+        let needsConnections = requiresConnections ?? !renderedPeerSessionIDs.isEmpty
+        if needsConnections {
+            guard let page = communicationPage(for: endpoint, limit: 0, excludingReferences: excludingReferences),
+                  page.communicationRevision == communicationRevision,
+                  page.eligiblePeerCount > 0
+            else { return nil }
+        } else if communication.revision(for: endpoint) != communicationRevision {
+            return nil
+        }
         var membershipFences: [(pair: DomainAgentSessionLinkPairKey, fence: DomainAgentSessionLinkRevocationFence)] = []
         var grantFences: [(linkID: UUID, fence: DomainAgentSessionLinkRevocationFence)] = []
         var consentChecks: [(scopeID: UUID, observer: UUID, target: UUID)] = []
         for peerID in renderedPeerSessionIDs {
             guard let pair = DomainAgentSessionLinkPairKey(endpoint.sessionID, peerID),
-                  let (_, references, membership) = communication.evidence(sender: endpoint, pair: pair, destination: peerID)
+                  let (_, references, _, membership) = communication.evidence(sender: endpoint, pair: pair, destination: peerID)
             else { return nil }
+            let liveRefs = excludingReferences.isEmpty ? references : references.subtracting(excludingReferences)
+            guard !liveRefs.isEmpty else { return nil }
             membershipFences.append((pair: pair, fence: membership))
-            for reference in references {
+            for reference in liveRefs {
                 guard let record = activeRecord(for: reference), record.grant.level != nil else { return nil }
+                grantFences.append((linkID: record.grant.id, fence: record.revocationFence))
+                if let scopeID = record.grant.sourceScopeID {
+                    consentChecks.append((
+                        scopeID: scopeID,
+                        observer: record.grant.observer.sessionID,
+                        target: record.grant.target.sessionID
+                    ))
+                }
+            }
+        }
+        if requiresOutbound {
+            let liveOutboundIDs = outboundLinksByEndpoint[endpoint] ?? []
+            var hasAnyConsentedOutbound = false
+            for id in liveOutboundIDs {
+                if let record = links[id], record.grant.isObservation,
+                   record.grant.observer == endpoint, hasSourceConsent(record.grant),
+                   !excludingReferences.contains(record.grant.reference)
+                {
+                    hasAnyConsentedOutbound = true
+                    break
+                }
+            }
+            guard hasAnyConsentedOutbound else { return nil }
+            for reference in renderedOutboundReferences {
+                guard !excludingReferences.contains(reference),
+                      let record = activeRecord(for: reference),
+                      record.grant.isObservation,
+                      record.grant.observer == endpoint,
+                      hasSourceConsent(record.grant)
+                else { return nil }
                 grantFences.append((linkID: record.grant.id, fence: record.revocationFence))
                 if let scopeID = record.grant.sourceScopeID {
                     consentChecks.append((
@@ -723,7 +968,12 @@ package actor DomainAgentSessionLinkAuthority {
         return DomainAgentSessionLinkMembershipProof(
             endpoint: endpoint,
             communicationRevision: communicationRevision,
+            outboundLinkSetRevision: expectedOutbound,
+            checksOutboundRevision: checksOutbound,
+            requiresConnections: needsConnections,
+            requiresOutbound: requiresOutbound,
             renderedPeerSessionIDs: renderedPeerSessionIDs,
+            renderedOutboundReferences: renderedOutboundReferences,
             readiness: communicationReadiness,
             membershipFences: membershipFences,
             grantFences: grantFences,
@@ -741,10 +991,15 @@ package actor DomainAgentSessionLinkAuthority {
         var routes: AgentSessionLinkToolSurface.Routes = []
         for id in outboundLinksByEndpoint[endpoint] ?? [] {
             guard let record = links[id], record.grant.observer == endpoint, hasSourceConsent(record.grant) else { continue }
-            if record.grant.level == .observe {
+            switch record.grant.level {
+            case .observe:
                 routes.insert(.outboundObserve)
-            } else {
+            case .manage:
                 routes.insert(.full)
+            case .messages:
+                routes.insert(.peerCommunication)
+            case nil:
+                routes.insert(.outboundRestricted)
             }
         }
         if let target = targets[endpoint.sessionID], target.endpoint == endpoint {
@@ -1086,6 +1341,7 @@ package actor DomainAgentSessionLinkAuthority {
         activeObservers.insert(grant.observer)
         authorizationLinks[AuthorizationKey(observer: grant.observer, targetSessionID: grant.target.sessionID), default: []].insert(grant.id)
         outboundLinksByEndpoint[grant.observer, default: []].insert(grant.id)
+        syncOutboundFreshness(for: grant.observer)
 
         // The installer role belongs to the activation that actually creates the target record, not
         // to whichever reservation was provisionally elected. An elected reservation can be abandoned
@@ -1345,7 +1601,10 @@ package actor DomainAgentSessionLinkAuthority {
     /// not the shared status/menu catalog. Additional endpoints receive real empty inventories for final
     /// agent publications, but never become retained catalog keys merely by being requested.
     package func presentationSnapshot(
-        additionalEndpoints: Set<DomainAgentSessionLinkEndpointIdentity> = []
+        additionalEndpoints: Set<DomainAgentSessionLinkEndpointIdentity> = [],
+        communicationPageLimit: Int = 12,
+        trackedPeerEndpointsByEndpoint: [DomainAgentSessionLinkEndpointIdentity: Set<DomainAgentSessionLinkEndpointIdentity>] = [:],
+        excludingCommunicationReferencesBySessionID: [UUID: Set<DomainAgentSessionLinkReference>] = [:]
     ) -> DomainAgentSessionLinkPresentationSnapshot {
         #if DEBUG
             let scanStart = test_scanObserver.map { _ in ContinuousClock.now }
@@ -1375,8 +1634,10 @@ package actor DomainAgentSessionLinkAuthority {
         }
         let activeObservers = Set(outbound.keys)
         let endpoints = activeObservers.union(inbound.keys).union(recentRevocationNotices.keys)
+        let requestedEndpoints = endpoints.union(additionalEndpoints)
         var inputs: [DomainAgentSessionLinkEndpointIdentity: DomainAgentSessionLinkEndpointProjectionInputs] = [:]
-        for endpoint in endpoints.union(additionalEndpoints) {
+        var communicationSnapshots: [DomainAgentSessionLinkEndpointIdentity: DomainAgentSessionCommunicationEndpointSnapshot] = [:]
+        for endpoint in requestedEndpoints {
             inputs[endpoint] = DomainAgentSessionLinkEndpointProjectionInputs(
                 outbound: DomainAgentSessionLinkInventory(
                     sessionID: endpoint.sessionID,
@@ -1395,12 +1656,19 @@ package actor DomainAgentSessionLinkAuthority {
                 activeOutboundObserverEndpoints: activeObservers,
                 notices: recentRevocationNotices[endpoint] ?? []
             )
+            communicationSnapshots[endpoint] = communicationSnapshot(
+                for: endpoint,
+                limit: communicationPageLimit,
+                trackedPeerEndpoints: trackedPeerEndpointsByEndpoint[endpoint] ?? [],
+                excludingReferences: excludingCommunicationReferencesBySessionID[endpoint.sessionID] ?? []
+            )
         }
         return DomainAgentSessionLinkPresentationSnapshot(
             authorityRevision: authorityRevision,
             endpoints: endpoints,
             activeOutboundObserverEndpoints: activeObservers,
-            inputs: inputs
+            inputs: inputs,
+            communicationSnapshots: communicationSnapshots
         )
     }
 
@@ -2840,6 +3108,7 @@ package actor DomainAgentSessionLinkAuthority {
                 outboundLinksByEndpoint.removeValue(forKey: grant.observer)
                 activeObservers.remove(grant.observer)
             }
+            syncOutboundFreshness(for: grant.observer)
             // Neutral evidence never receives a target name, even if another grant shares it.
             let targetDisplayName = grant.isObservation ? targets[grant.target.sessionID]?.snapshot.displayName : nil
 
@@ -2939,6 +3208,7 @@ package actor DomainAgentSessionLinkAuthority {
     package func beginDrain() {
         guard !isDraining, !isShutDown else { return }
         isDraining = true
+        communicationReadiness.markDrainingOrShutDown()
         pairReservations.removeAll()
         pendingReservations.removeAll()
         let revision = advanceAuthorityRevision()

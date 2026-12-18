@@ -435,6 +435,7 @@ package struct AgentSessionLinkPassiveStatusNotices {
     package struct CommunicationPeer: Hashable {
         package let endpoint: DomainAgentSessionLinkEndpointIdentity
         package let references: Set<DomainAgentSessionLinkReference>
+        package let membershipGeneration: UInt64
 
         package var sessionID: UUID {
             endpoint.sessionID
@@ -442,10 +443,12 @@ package struct AgentSessionLinkPassiveStatusNotices {
 
         package init(
             endpoint: DomainAgentSessionLinkEndpointIdentity,
-            references: Set<DomainAgentSessionLinkReference>
+            references: Set<DomainAgentSessionLinkReference>,
+            membershipGeneration: UInt64 = 0
         ) {
             self.endpoint = endpoint
             self.references = references
+            self.membershipGeneration = membershipGeneration
         }
     }
 
@@ -471,6 +474,7 @@ package struct AgentSessionLinkPassiveStatusNotices {
         package let kind: MessageKind
         package let proofDirection: DomainAgentSessionCommunicationProof.Direction?
         package let sourceScopeID: UUID?
+        package let membershipGeneration: UInt64?
 
         package var reference: DomainAgentSessionLinkReference {
             occurrence.reference
@@ -492,7 +496,8 @@ package struct AgentSessionLinkPassiveStatusNotices {
             body: String,
             kind: MessageKind = .overseer,
             proofDirection: DomainAgentSessionCommunicationProof.Direction? = nil,
-            sourceScopeID: UUID? = nil
+            sourceScopeID: UUID? = nil,
+            membershipGeneration: UInt64? = nil
         ) {
             self.occurrence = occurrence
             self.sourceEndpoint = sourceEndpoint
@@ -502,6 +507,7 @@ package struct AgentSessionLinkPassiveStatusNotices {
             self.kind = kind
             self.proofDirection = proofDirection
             self.sourceScopeID = sourceScopeID
+            self.membershipGeneration = membershipGeneration
         }
     }
 
@@ -874,6 +880,7 @@ package struct AgentSessionLinkPassiveStatusNotices {
     private var nextOverseerMessageSequence: UInt64 = 0
     private var lastObservedStatus: [DomainAgentSessionLinkReference: Observation] = [:]
     private var communicationPeersByEndpoint: [DomainAgentSessionLinkEndpointIdentity: CommunicationPeer] = [:]
+    private var cachedOrderedCommunicationPeers: [CommunicationPeer] = []
     private var pendingByReference: [DomainAgentSessionLinkReference: PendingEntry] = [:]
     private var pendingAttentionByReference:
         [DomainAgentSessionLinkReference: PendingAttentionRequest] = [:]
@@ -907,6 +914,50 @@ package struct AgentSessionLinkPassiveStatusNotices {
         pendingOverseerMessagesBySource.count
     }
 
+    /// Bounded set of communication peer endpoints currently referenced by pending peer messages
+    /// or active per-sender spacing timers (never enumerates idle hub neighbors).
+    package var trackedCommunicationPeerEndpoints: Set<DomainAgentSessionLinkEndpointIdentity> {
+        var result: Set<DomainAgentSessionLinkEndpointIdentity> = Set(communicationPeersByEndpoint.keys)
+        for message in pendingOverseerMessagesBySource.values where message.kind == .peer {
+            result.insert(message.sourceEndpoint)
+        }
+        result.formUnion(lastAcceptedOverseerMessageMonotonicBySource.keys)
+        return result
+    }
+
+    private mutating func setCommunicationPeers(_ next: [DomainAgentSessionLinkEndpointIdentity: CommunicationPeer]) {
+        guard communicationPeersByEndpoint != next else { return }
+        communicationPeersByEndpoint = next
+        cachedOrderedCommunicationPeers = next.values.sorted { $0.sessionID.uuidString < $1.sessionID.uuidString }
+    }
+
+    private mutating func upsertCommunicationPeer(_ peer: CommunicationPeer) {
+        if let existing = communicationPeersByEndpoint[peer.endpoint] {
+            let merged = existing.membershipGeneration == peer.membershipGeneration
+                ? CommunicationPeer(
+                    endpoint: peer.endpoint,
+                    references: existing.references.union(peer.references),
+                    membershipGeneration: peer.membershipGeneration
+                )
+                : peer
+            guard merged != existing else { return }
+            communicationPeersByEndpoint[peer.endpoint] = merged
+        } else {
+            communicationPeersByEndpoint[peer.endpoint] = peer
+        }
+        cachedOrderedCommunicationPeers = communicationPeersByEndpoint.values.sorted {
+            $0.sessionID.uuidString < $1.sessionID.uuidString
+        }
+    }
+
+    private func peerMessageMatches(_ message: PendingOverseerMessage, peer: CommunicationPeer?) -> Bool {
+        guard let peer, peer.references.contains(message.reference) else { return false }
+        if let expectedGeneration = message.membershipGeneration {
+            return peer.membershipGeneration == expectedGeneration
+        }
+        return true
+    }
+
     package var snapshot: Snapshot {
         // Reuse the existing <=16 sorted entry buffer. Projection does not mutate the queue or own
         // payment state; admission must see payment even when status cleanup intentionally retained
@@ -929,7 +980,7 @@ package struct AgentSessionLinkPassiveStatusNotices {
             entries: entries,
             attentionRequests: orderedPendingAttentionRequests,
             overseerMessages: orderedPendingOverseerMessages,
-            communicationPeers: orderedCommunicationPeers,
+            communicationPeers: cachedOrderedCommunicationPeers,
             unacknowledgedOverflowCount: overflowProduced - overflowAcknowledged,
             overflowProduced: overflowProduced,
             autoWakeLanes: autoWakeLanes
@@ -953,9 +1004,10 @@ package struct AgentSessionLinkPassiveStatusNotices {
         communicationPeers: [CommunicationPeer] = [],
         communicationRevision: UInt64 = 0,
         communicationDeliverable: Bool = false,
+        communicationAvailable: Bool = true,
         observedAt: Date = Date()
     ) {
-        guard !samples.isEmpty || !communicationPeers.isEmpty else {
+        guard !samples.isEmpty || !communicationPeers.isEmpty || (!communicationAvailable && isEnabled) else {
             invalidateLastLink(linkSetRevision: linkSetRevision, communicationRevision: communicationRevision)
             return
         }
@@ -968,6 +1020,7 @@ package struct AgentSessionLinkPassiveStatusNotices {
                 communicationPeers: communicationPeers,
                 communicationRevision: communicationRevision,
                 communicationDeliverable: communicationDeliverable,
+                communicationAvailable: communicationAvailable,
                 observedAt: observedAt
             )
             return
@@ -976,10 +1029,10 @@ package struct AgentSessionLinkPassiveStatusNotices {
         localInputFrontiers.removeAll()
         isEnabled = true
         isDeliverable = !samples.isEmpty && deliverable
-        isCommunicationDeliverable = !communicationPeers.isEmpty && communicationDeliverable
+        isCommunicationDeliverable = communicationAvailable && !communicationPeers.isEmpty && communicationDeliverable
         self.linkSetRevision = linkSetRevision
         self.communicationRevision = communicationRevision
-        communicationPeersByEndpoint = peersByEndpoint(communicationPeers)
+        setCommunicationPeers(peersByEndpoint(communicationPeers))
         pendingByReference.removeAll()
         pendingAttentionByReference.removeAll()
         clearOverseerMessages()
@@ -1010,7 +1063,7 @@ package struct AgentSessionLinkPassiveStatusNotices {
         self.linkSetRevision = linkSetRevision
         self.communicationRevision = nextCommunicationRevision
         lastObservedStatus.removeAll()
-        communicationPeersByEndpoint.removeAll()
+        setCommunicationPeers([:])
         deliveredRunThrough.removeAll()
         pendingByReference.removeAll()
         pendingAttentionByReference.removeAll()
@@ -1023,14 +1076,16 @@ package struct AgentSessionLinkPassiveStatusNotices {
     }
 
     /// Reconciles ONLY the communication peer set on an already-enabled reducer without touching
-    /// observation samples, baselines, or attention state. Disables the reducer if both observation
-    /// baselines and communication peers are now empty.
+    /// observation samples, baselines, or attention state. Rejects regressing revisions before
+    /// mutation, separates temporary unavailability (`communicationAvailable == false`) from empty
+    /// membership, and disables the reducer only when both observation and communication are empty.
     package mutating func reconcileCommunication(
         communicationPeers: [CommunicationPeer],
         communicationRevision: UInt64,
-        communicationDeliverable: Bool
+        communicationDeliverable: Bool,
+        communicationAvailable: Bool = true
     ) {
-        let nextCommunicationDeliverable = !communicationPeers.isEmpty && communicationDeliverable
+        guard communicationRevision >= self.communicationRevision else { return }
         guard isEnabled else {
             if self.communicationRevision != communicationRevision {
                 self.communicationRevision = communicationRevision
@@ -1038,6 +1093,18 @@ package struct AgentSessionLinkPassiveStatusNotices {
             }
             return
         }
+        if !communicationAvailable {
+            // Temporary unavailability (e.g. readiness veto on an unrelated peer or stale consent)
+            // pauses peer delivery without wiping existing tracked peers or unrelated queued text.
+            let changed = self.communicationRevision != communicationRevision || isCommunicationDeliverable
+            self.communicationRevision = communicationRevision
+            isCommunicationDeliverable = false
+            if changed {
+                advanceQueueRevision()
+            }
+            return
+        }
+        let nextCommunicationDeliverable = !communicationPeers.isEmpty && communicationDeliverable
         if lastObservedStatus.isEmpty && !isDeliverable && communicationPeers.isEmpty {
             invalidateLastLink(linkSetRevision: linkSetRevision, communicationRevision: communicationRevision)
             return
@@ -1047,11 +1114,10 @@ package struct AgentSessionLinkPassiveStatusNotices {
             || isCommunicationDeliverable != nextCommunicationDeliverable
             || communicationPeersByEndpoint != nextPeers
         self.communicationRevision = communicationRevision
-        communicationPeersByEndpoint = nextPeers
+        setCommunicationPeers(nextPeers)
         isCommunicationDeliverable = nextCommunicationDeliverable
         for (source, message) in Array(pendingOverseerMessagesBySource) where message.kind == .peer {
-            let live = nextCommunicationDeliverable
-                && communicationPeersByEndpoint[source]?.references.contains(message.reference) == true
+            let live = nextCommunicationDeliverable && peerMessageMatches(message, peer: communicationPeersByEndpoint[source])
             if !live {
                 removePendingOverseerMessage(for: source)
                 changed = true
@@ -1077,11 +1143,12 @@ package struct AgentSessionLinkPassiveStatusNotices {
         communicationPeers: [CommunicationPeer] = [],
         communicationRevision: UInt64? = nil,
         communicationDeliverable: Bool? = nil,
+        communicationAvailable: Bool = true,
         observedAt: Date = Date()
     ) {
-        let nextCommunicationRevision = communicationRevision ?? self.communicationRevision
-        let nextCommunicationDeliverable = !communicationPeers.isEmpty
-            && (communicationDeliverable ?? isCommunicationDeliverable)
+        let suppliedCommRevision = communicationRevision ?? self.communicationRevision
+        let acceptCommunicationUpdate = suppliedCommRevision >= self.communicationRevision
+        let nextCommunicationRevision = acceptCommunicationUpdate ? suppliedCommRevision : self.communicationRevision
         guard isEnabled else {
             if self.linkSetRevision != linkSetRevision || self.communicationRevision != nextCommunicationRevision {
                 self.linkSetRevision = linkSetRevision
@@ -1090,29 +1157,42 @@ package struct AgentSessionLinkPassiveStatusNotices {
             }
             return
         }
-        guard !samples.isEmpty || !communicationPeers.isEmpty else {
+        let effectivePeersAfterComm: [DomainAgentSessionLinkEndpointIdentity: CommunicationPeer]
+        let nextCommunicationDeliverable: Bool
+        if !acceptCommunicationUpdate {
+            effectivePeersAfterComm = communicationPeersByEndpoint
+            nextCommunicationDeliverable = isCommunicationDeliverable
+        } else if !communicationAvailable {
+            effectivePeersAfterComm = communicationPeersByEndpoint
+            nextCommunicationDeliverable = false
+        } else {
+            effectivePeersAfterComm = peersByEndpoint(communicationPeers)
+            nextCommunicationDeliverable = !effectivePeersAfterComm.isEmpty
+                && (communicationDeliverable ?? isCommunicationDeliverable)
+        }
+        guard !samples.isEmpty || !effectivePeersAfterComm.isEmpty || (!communicationAvailable && !communicationPeersByEndpoint.isEmpty) else {
             invalidateLastLink(linkSetRevision: linkSetRevision, communicationRevision: nextCommunicationRevision)
             return
         }
 
-        let nextPeers = peersByEndpoint(communicationPeers)
         var changed = self.linkSetRevision != linkSetRevision
             || self.communicationRevision != nextCommunicationRevision
             || isCommunicationDeliverable != nextCommunicationDeliverable
-            || communicationPeersByEndpoint != nextPeers
+            || communicationPeersByEndpoint != effectivePeersAfterComm
         self.linkSetRevision = linkSetRevision
         self.communicationRevision = nextCommunicationRevision
-        communicationPeersByEndpoint = nextPeers
+        setCommunicationPeers(effectivePeersAfterComm)
         isCommunicationDeliverable = nextCommunicationDeliverable
 
-        // Retire any pending peer message whose pinned proof reference disappeared or whose
-        // communication deliverability became false.
-        for (source, message) in Array(pendingOverseerMessagesBySource) where message.kind == .peer {
-            let live = nextCommunicationDeliverable
-                && communicationPeersByEndpoint[source]?.references.contains(message.reference) == true
-            if !live {
-                removePendingOverseerMessage(for: source)
-                changed = true
+        // Retire any pending peer message whose pinned proof reference or membership generation
+        // disappeared (only when an authoritative non-regressing available snapshot confirms it).
+        if acceptCommunicationUpdate && communicationAvailable {
+            for (source, message) in Array(pendingOverseerMessagesBySource) where message.kind == .peer {
+                let live = nextCommunicationDeliverable && peerMessageMatches(message, peer: communicationPeersByEndpoint[source])
+                if !live {
+                    removePendingOverseerMessage(for: source)
+                    changed = true
+                }
             }
         }
 
@@ -1202,6 +1282,12 @@ package struct AgentSessionLinkPassiveStatusNotices {
             }
         }
 
+        var referenceCountByTargetEndpoint: [DomainAgentSessionLinkEndpointIdentity: Int] = [:]
+        referenceCountByTargetEndpoint.reserveCapacity(currentByReference.count)
+        for sample in currentByReference.values {
+            referenceCountByTargetEndpoint[sample.targetEndpoint, default: 0] += 1
+        }
+
         for var sample in sortedSamples(currentByReference.values) {
             let reference = sample.reference
             let priorPosition = deliveredRunThrough[reference]
@@ -1217,7 +1303,7 @@ package struct AgentSessionLinkPassiveStatusNotices {
                     removePendingOverseerMessage(for: sample.targetEndpoint)
                 }
                 // Reset spacing on brand-new lane only when no other live reference for this source remains.
-                let hasOtherLiveProof = currentByReference.contains { $0.key != reference && $0.value.targetEndpoint == sample.targetEndpoint }
+                let hasOtherLiveProof = (referenceCountByTargetEndpoint[sample.targetEndpoint] ?? 0) > 1
                     || (nextCommunicationDeliverable && communicationPeersByEndpoint[sample.targetEndpoint] != nil)
                 if !hasOtherLiveProof {
                     lastAcceptedOverseerMessageMonotonicBySource.removeValue(forKey: sample.targetEndpoint)
@@ -1463,7 +1549,9 @@ package struct AgentSessionLinkPassiveStatusNotices {
               isCommunicationDeliverable,
               self.communicationRevision == communicationRevision,
               proof.recipient == observerEndpoint,
-              communicationPeersByEndpoint[proof.sender]?.references.contains(proof.reference) == true
+              let peer = communicationPeersByEndpoint[proof.sender],
+              peer.references.contains(proof.reference),
+              peer.membershipGeneration == proof.membershipGeneration
         else {
             return .unavailable
         }
@@ -1473,10 +1561,79 @@ package struct AgentSessionLinkPassiveStatusNotices {
             kind: .peer,
             proofDirection: proof.direction,
             sourceScopeID: proof.sourceScopeID,
+            membershipGeneration: proof.membershipGeneration,
             body: body,
             queuedAt: queuedAt,
             nowMonotonic: nowMonotonic
         )
+    }
+
+    /// Lock-safe O(1) enqueue for `sendPeerMessage`: updates ONLY the single proven sender peer
+    /// (never walks or sorts hub neighbors and never allocates a snapshot under lock), rejects
+    /// regressing revisions, and reports whether queue state mutated so the caller can publish
+    /// outside every lock.
+    package mutating func enqueuePeerMessageSynchronously(
+        proof: DomainAgentSessionCommunicationProof,
+        communicationRevision: UInt64,
+        body: String,
+        queuedAt: Date = Date(),
+        nowMonotonic: ContinuousClock.Instant = ContinuousClock.now
+    ) -> (result: OverseerMessageEnqueueResult, mutated: Bool) {
+        guard proof.recipient == observerEndpoint else {
+            return (.unavailable, false)
+        }
+        let beforeQueueRevision = queueRevision
+        let peer = CommunicationPeer(
+            endpoint: proof.sender,
+            references: [proof.reference],
+            membershipGeneration: proof.membershipGeneration
+        )
+        if !isEnabled {
+            enable(
+                samples: [],
+                linkSetRevision: linkSetRevision,
+                deliverable: false,
+                communicationPeers: [peer],
+                communicationRevision: communicationRevision,
+                communicationDeliverable: true,
+                communicationAvailable: true,
+                observedAt: queuedAt
+            )
+        } else {
+            guard communicationRevision >= self.communicationRevision else {
+                return (.unavailable, false)
+            }
+            var preChanged = self.communicationRevision != communicationRevision || !isCommunicationDeliverable
+            self.communicationRevision = communicationRevision
+            isCommunicationDeliverable = true
+            let previousPeer = communicationPeersByEndpoint[proof.sender]
+            upsertCommunicationPeer(peer)
+            if communicationPeersByEndpoint[proof.sender] != previousPeer {
+                preChanged = true
+            }
+            if let existing = pendingOverseerMessagesBySource[proof.sender],
+               existing.kind == .peer,
+               !peerMessageMatches(existing, peer: communicationPeersByEndpoint[proof.sender])
+            {
+                removePendingOverseerMessage(for: proof.sender)
+                preChanged = true
+            }
+            if preChanged {
+                advanceQueueRevision()
+            }
+        }
+        let result = enqueueValidatedMessage(
+            reference: proof.reference,
+            sourceEndpoint: proof.sender,
+            kind: .peer,
+            proofDirection: proof.direction,
+            sourceScopeID: proof.sourceScopeID,
+            membershipGeneration: proof.membershipGeneration,
+            body: body,
+            queuedAt: queuedAt,
+            nowMonotonic: nowMonotonic
+        )
+        return (result, queueRevision != beforeQueueRevision)
     }
 
     private mutating func enqueueValidatedMessage(
@@ -1485,6 +1642,7 @@ package struct AgentSessionLinkPassiveStatusNotices {
         kind: MessageKind,
         proofDirection: DomainAgentSessionCommunicationProof.Direction?,
         sourceScopeID: UUID?,
+        membershipGeneration: UInt64? = nil,
         body: String,
         queuedAt: Date,
         nowMonotonic: ContinuousClock.Instant
@@ -1517,7 +1675,8 @@ package struct AgentSessionLinkPassiveStatusNotices {
             body: body,
             kind: kind,
             proofDirection: proofDirection,
-            sourceScopeID: sourceScopeID
+            sourceScopeID: sourceScopeID,
+            membershipGeneration: membershipGeneration
         )
         pendingOverseerMessageRawBytes += byteCount
         lastAcceptedOverseerMessageMonotonicBySource[sourceEndpoint] = nowMonotonic
@@ -1549,9 +1708,11 @@ package struct AgentSessionLinkPassiveStatusNotices {
         var result: [DomainAgentSessionLinkEndpointIdentity: CommunicationPeer] = [:]
         for peer in peers {
             if let existing = result[peer.endpoint] {
+                let mergedGeneration = max(existing.membershipGeneration, peer.membershipGeneration)
                 result[peer.endpoint] = CommunicationPeer(
                     endpoint: peer.endpoint,
-                    references: existing.references.union(peer.references)
+                    references: existing.references.union(peer.references),
+                    membershipGeneration: mergedGeneration
                 )
             } else {
                 result[peer.endpoint] = peer
@@ -1710,12 +1871,6 @@ package struct AgentSessionLinkPassiveStatusNotices {
 
     private var orderedPendingOverseerMessages: [PendingOverseerMessage] {
         pendingOverseerMessagesBySource.values.sorted(by: Self.overseerMessagePrecedes)
-    }
-
-    private var orderedCommunicationPeers: [CommunicationPeer] {
-        communicationPeersByEndpoint.values.sorted {
-            $0.sessionID.uuidString < $1.sessionID.uuidString
-        }
     }
 
     private mutating func invalidateLastLink(linkSetRevision: UInt64, communicationRevision: UInt64? = nil) {
