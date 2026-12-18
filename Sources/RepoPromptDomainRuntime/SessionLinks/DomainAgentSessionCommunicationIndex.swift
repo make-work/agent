@@ -26,7 +26,7 @@ struct DomainAgentSessionCommunicationIndex {
         let membershipGeneration: UInt64
     }
 
-    private struct Freshness {
+    private struct Freshness: Equatable {
         let revision: UInt64
         let expiry: Date?
     }
@@ -40,7 +40,56 @@ struct DomainAgentSessionCommunicationIndex {
         var peerIDByReference: [DomainAgentSessionLinkReference: UUID] = [:]
         var scoped: [Pair: Freshness] = [:]
         var earliestExpiry: Date?
+        var earliestExpiryPair: Pair?
         var oldestRevision: UInt64?
+        var oldestRevisionPair: Pair?
+        var scopedMinsDirty = false
+
+        /// Updates `scoped[pair]` incrementally in O(1) whenever the change cannot invalidate an
+        /// existing minimum; sets `scopedMinsDirty = true` only when `finish` must recompute.
+        /// Returns `true` whenever `scoped[pair]` changed so readiness stays synchronized.
+        mutating func setScoped(_ next: Freshness?, for pair: Pair) -> Bool {
+            let previous = scoped[pair]
+            if previous == next { return false }
+            scoped[pair] = next
+            guard !scoped.isEmpty else {
+                earliestExpiry = nil
+                earliestExpiryPair = nil
+                oldestRevision = nil
+                oldestRevisionPair = nil
+                scopedMinsDirty = false
+                return true
+            }
+            if scopedMinsDirty { return true }
+            let ownedExpiry = earliestExpiryPair == pair
+            let ownedRevision = oldestRevisionPair == pair
+            if let next {
+                if scoped.count == 1 {
+                    earliestExpiry = next.expiry
+                    earliestExpiryPair = next.expiry != nil ? pair : nil
+                    oldestRevision = next.revision
+                    oldestRevisionPair = pair
+                    return true
+                }
+                if !ownedExpiry, !ownedRevision {
+                    if let exp = next.expiry, earliestExpiry == nil || exp < earliestExpiry! {
+                        earliestExpiry = exp
+                        earliestExpiryPair = pair
+                    }
+                    if oldestRevision == nil || next.revision < oldestRevision! {
+                        oldestRevision = next.revision
+                        oldestRevisionPair = pair
+                    }
+                    return true
+                }
+                scopedMinsDirty = true
+                return true
+            }
+            if ownedExpiry || ownedRevision {
+                scopedMinsDirty = true
+            }
+            return true
+        }
 
         /// O(log N) binary-search index of `id` in sorted `keys`, or `nil` when absent.
         func keyIndex(for id: UUID) -> Int? {
@@ -96,6 +145,7 @@ struct DomainAgentSessionCommunicationIndex {
     private var visible: [Pair: (Endpoint, Endpoint, UInt64, DomainAgentSessionLinkRevocationFence)] = [:]
     #if DEBUG
         private(set) var test_peerScanVisits = 0
+        private(set) var test_scopedFreshnessScanVisits = 0
     #endif
 
     mutating func setEligible(_ endpoint: Endpoint?, for id: UUID) {
@@ -144,8 +194,10 @@ struct DomainAgentSessionCommunicationIndex {
         if !scopes.isEmpty || scopedEndpoints[key] != nil {
             let freshness = Freshness(revision: stamp, expiry: consent?.earliestExpiry(scopeIDs: scopes, at: date))
             for endpoint in priorEndpoints {
-                inventories[endpoint, default: Inventory()].scoped[key] = !scopes.isEmpty && endpoints.contains(endpoint) ? freshness : nil
-                freshnessChanges.insert(endpoint)
+                let nextFreshness: Freshness? = !scopes.isEmpty && endpoints.contains(endpoint) ? freshness : nil
+                if inventories[endpoint, default: Inventory()].setScoped(nextFreshness, for: key) {
+                    freshnessChanges.insert(endpoint)
+                }
             }
             scopedEndpoints[key] = scopes.isEmpty ? nil : endpoints
         }
@@ -192,9 +244,30 @@ struct DomainAgentSessionCommunicationIndex {
             inventories[endpoint, default: Inventory()].revision &+= 1
         }
         for endpoint in freshnessChanges {
-            let stamps = inventories[endpoint]?.scoped.values
-            inventories[endpoint]?.earliestExpiry = stamps?.compactMap(\.expiry).min()
-            inventories[endpoint]?.oldestRevision = stamps?.map(\.revision).min()
+            guard var inv = inventories[endpoint], inv.scopedMinsDirty else { continue }
+            var minExpiry: Date?
+            var minExpiryPair: Pair?
+            var minRevision: UInt64?
+            var minRevisionPair: Pair?
+            for (pair, stamp) in inv.scoped {
+                #if DEBUG
+                    test_scopedFreshnessScanVisits += 1
+                #endif
+                if let exp = stamp.expiry, minExpiry == nil || exp < minExpiry! {
+                    minExpiry = exp
+                    minExpiryPair = pair
+                }
+                if minRevision == nil || stamp.revision < minRevision! {
+                    minRevision = stamp.revision
+                    minRevisionPair = pair
+                }
+            }
+            inv.earliestExpiry = minExpiry
+            inv.earliestExpiryPair = minExpiryPair
+            inv.oldestRevision = minRevision
+            inv.oldestRevisionPair = minRevisionPair
+            inv.scopedMinsDirty = false
+            inventories[endpoint] = inv
         }
     }
 
@@ -249,8 +322,8 @@ struct DomainAgentSessionCommunicationIndex {
         }
         let eligiblePeerCount = inventory.keys.count - excludedPeerIDs.count
         var items: [Page.Peer] = []
-        if limit > 0 {
-            items.reserveCapacity(min(limit, max(0, eligiblePeerCount - offset)))
+        if limit > 0, offset < eligiblePeerCount {
+            items.reserveCapacity(min(limit, eligiblePeerCount - offset))
             if excludedPeerIDs.isEmpty {
                 for id in inventory.keys.dropFirst(offset).prefix(limit) {
                     #if DEBUG

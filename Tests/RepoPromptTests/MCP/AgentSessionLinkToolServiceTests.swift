@@ -8431,4 +8431,78 @@ final class AgentSessionLinkPeerMessagingIntegrationTests: XCTestCase {
         )
         XCTAssertFalse(dupInv.hasConnections)
     }
+
+    func testSeventyThreeScopedAddsThroughBridgeAvoidQuadraticConsentAndFreshnessScans() async throws {
+        let h = makeHarness()
+        defer { h.tearDown() }
+
+        let hub = makeCandidate(windowID: 1, displayName: "Scoped Hub")
+        let targets = (0 ..< 73).map { makeCandidate(windowID: 2 + ($0 % 4), displayName: "Scoped Target \($0)") }
+        h.host.candidates = [hub] + targets
+        h.bridge.delegationScopes.test_suppressDecisionDelivery = true
+
+        // Pre-approve 73 distinct scopes in `delegationScopes`, then drive all 73 scoped
+        // `addMonitorLink` calls through the real bridge (`ensureScopedLinkConsent` + `authority`)!
+        var scopeIDs: [UUID] = []
+        scopeIDs.reserveCapacity(73)
+        for target in targets {
+            let request = try h.bridge.delegationScopes.requestScope(
+                requesterSessionID: hub.sessionID,
+                requesterTabID: nil,
+                kind: .session(targetSessionID: target.sessionID),
+                capabilities: [.observe, .control, .restructure],
+                guardrails: .init(),
+                expiresInSeconds: 300,
+                reason: nil,
+                idempotencyKey: nil
+            ).get()
+            let approved = try h.bridge.delegationScopes.approve(requestID: request.id).get()
+            scopeIDs.append(approved.id)
+        }
+
+        let outboundVisitsBefore = await h.authority.test_outboundFreshnessScopeVisits
+        let commScopedBefore = await h.authority.test_communicationScopedFreshnessVisits
+        for (target, scopeID) in zip(targets, scopeIDs) {
+            let outcome = await h.bridge.addMonitorLink(
+                pair: AgentSessionOversightIntent(
+                    observerSessionID: hub.sessionID,
+                    targetSessionID: target.sessionID,
+                    sourceScopeID: scopeID
+                )
+            )
+            guard case .added = outcome else {
+                return XCTFail("expected scoped bridge add to succeed, got \(outcome)")
+            }
+        }
+        let outboundVisitsAfter = await h.authority.test_outboundFreshnessScopeVisits
+        let commScopedAfter = await h.authority.test_communicationScopedFreshnessVisits
+
+        XCTAssertLessThanOrEqual(
+            outboundVisitsAfter - outboundVisitsBefore,
+            73,
+            "73 scoped adds through the bridge must stay O(N) (<= 73 scope visits, never 2,701 quadratic reinstall/refresh scans)"
+        )
+        XCTAssertEqual(
+            commScopedAfter - commScopedBefore,
+            0,
+            "73 scoped adds through the bridge must update communication scoped mins in O(1) (0 full scans, never 5,402)"
+        )
+
+        // Zero-row membership proof on the 73-scoped hub must also stay O(1) with 0 proof scope visits!
+        let outRev = await h.authority.observerLinkSetRevision(hub.sessionID)
+        let commRev = await h.authority.communicationRevision(for: hub.domainEndpoint)
+        let proofVisitsBefore = await h.authority.test_membershipProofScopeVisits
+        let zeroRowProof = await h.authority.membershipProof(
+            for: hub.domainEndpoint,
+            outboundLinkSetRevision: outRev,
+            communicationRevision: commRev,
+            requiresOutbound: true,
+            requiresConnections: false,
+            renderedPeerSessionIDs: [],
+            renderedOutboundReferences: []
+        )
+        let proofVisitsAfter = await h.authority.test_membershipProofScopeVisits
+        XCTAssertNotNil(zeroRowProof)
+        XCTAssertEqual(proofVisitsAfter - proofVisitsBefore, 0, "zero-row proof on 73-scoped hub must not scan all 73 outbound links")
+    }
 }

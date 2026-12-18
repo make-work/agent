@@ -1049,6 +1049,130 @@ final class AgentSessionLinkPeerMessagingTests: XCTestCase {
         XCTAssertEqual(afterWindow.result, .accepted)
     }
 
+    func testTenSecondSpacingSurvivesReciprocalObserveArrivalDuringTemporaryCommunicationSuspension() async throws {
+        let authority = makeAuthority()
+        let senderA = makeEndpoint(windowID: 1)
+        let observerB = makeEndpoint(windowID: 2)
+        let targetD = makeEndpoint(windowID: 3)
+        await authority.updateCommunicationEligibility([
+            senderA.sessionID: senderA,
+            observerB.sessionID: observerB,
+            targetD.sessionID: targetD
+        ])
+
+        // Observer B already observes D (`deliverable == true`) AND has a Messages link with A.
+        guard case let .reserved(obsDRes, _) = await authority.reserveLink(observer: observerB, target: targetD),
+              case let .activated(obsDAct) = await authority.activateLink(
+                  reservation: obsDRes,
+                  initialSnapshot: makeObservationSnapshot(sessionID: targetD.sessionID, name: "Target D"),
+                  sourcePublicationSequence: 1
+              )
+        else { return XCTFail("expected B->D observation activation") }
+
+        let rawABState = await authority.pairState(between: observerB, and: senderA)
+        let abState = try XCTUnwrap(rawABState)
+        let abRes = try await authority.reservePairEdit(expected: abState, edit: .confirm(first: .messages, second: .messages))
+        _ = try await authority.commitPairEdit(abRes, seeds: [:])
+        let proofA = try await makePeerProof(authority: authority, sender: senderA, recipient: observerB)
+
+        let sampleD = AgentSessionLinkPassiveStatusNotices.Sample(
+            reference: obsDAct.grant.reference,
+            targetEndpoint: targetD,
+            targetSessionID: targetD.sessionID,
+            displayName: "Target D",
+            status: .idle,
+            idleForSend: true
+        )
+        var notices = AgentSessionLinkPassiveStatusNotices(observerEndpoint: observerB)
+        let t0 = ContinuousClock.now
+        notices.enable(
+            samples: [sampleD],
+            linkSetRevision: obsDAct.observerInventory.linkSetRevision,
+            deliverable: true,
+            communicationPeers: [.init(endpoint: senderA, references: proofA.pairReferences, membershipGeneration: proofA.membershipGeneration)],
+            communicationRevision: proofA.communicationRevision,
+            communicationDeliverable: true
+        )
+
+        // A sends and gets acknowledged at t0 (starts 10s spacing timer).
+        let accepted = notices.enqueuePeerMessageSynchronously(
+            proof: proofA,
+            communicationRevision: proofA.communicationRevision,
+            body: "First A->B message",
+            nowMonotonic: t0
+        )
+        XCTAssertEqual(accepted.result, .accepted)
+        notices.prepareSnapshotOutsideLock(nowMonotonic: t0)
+        let snap1 = notices.snapshot
+        let occ = try XCTUnwrap(snap1.overseerMessages.first?.occurrence)
+        notices.apply(.init(
+            queueEpoch: snap1.queueEpoch,
+            queueRevision: snap1.queueRevision,
+            deliveredStatuses: [],
+            deliveredAttentionOccurrences: [],
+            deliveredOverseerMessageOccurrences: [occ],
+            overflowProducedThrough: snap1.overflowProduced
+        ))
+
+        // At t+2s: a brand-new reciprocal Observe lane B->A arrives DURING temporary communication
+        // page loss (`communicationAvailable: false`, so `nextCommunicationDeliverable == false`)
+        // while B still observes D (`samples` non-empty, `deliverable == true`).
+        let newObsARef = DomainAgentSessionLinkReference(linkID: UUID(), generation: 1)
+        let sampleA = AgentSessionLinkPassiveStatusNotices.Sample(
+            reference: newObsARef,
+            targetEndpoint: senderA,
+            targetSessionID: senderA.sessionID,
+            displayName: "Sender A",
+            status: .idle,
+            idleForSend: true
+        )
+        notices.reconcile(
+            samples: [sampleD, sampleA],
+            linkSetRevision: obsDAct.observerInventory.linkSetRevision + 1,
+            deliverable: true,
+            communicationPeers: [],
+            communicationRevision: proofA.communicationRevision,
+            communicationDeliverable: false,
+            communicationAvailable: false,
+            hasActiveCommunicationPeers: false,
+            queriedCommunicationPeers: nil,
+            nowMonotonic: t0.advanced(by: .seconds(2))
+        )
+
+        // Recover communication at t+4s -> A's 10s spacing timer MUST still hold at t+5s!
+        notices.reconcile(
+            samples: [sampleD, sampleA],
+            linkSetRevision: obsDAct.observerInventory.linkSetRevision + 1,
+            deliverable: true,
+            communicationPeers: [.init(endpoint: senderA, references: proofA.pairReferences.union([newObsARef]), membershipGeneration: proofA.membershipGeneration)],
+            communicationRevision: proofA.communicationRevision,
+            communicationDeliverable: true,
+            communicationAvailable: true,
+            hasActiveCommunicationPeers: true,
+            queriedCommunicationPeers: [senderA],
+            nowMonotonic: t0.advanced(by: .seconds(4))
+        )
+        let earlyRetry = notices.enqueuePeerMessageSynchronously(
+            proof: proofA,
+            communicationRevision: proofA.communicationRevision,
+            body: "Early retry after reciprocal observe during suspension",
+            nowMonotonic: t0.advanced(by: .seconds(5))
+        )
+        XCTAssertEqual(
+            earlyRetry.result,
+            .rateLimited,
+            "new reciprocal Observe lane arriving during temporary page loss must not wipe A's unexpired spacing timer"
+        )
+
+        let afterWindow = notices.enqueuePeerMessageSynchronously(
+            proof: proofA,
+            communicationRevision: proofA.communicationRevision,
+            body: "Allowed after 10s",
+            nowMonotonic: t0.advanced(by: .seconds(11))
+        )
+        XCTAssertEqual(afterWindow.result, .accepted)
+    }
+
     @MainActor
     func testPassiveOnlyRetryRejectsExcludedObservationLaneWhenOtherPeerSurvives() async throws {
         let authority = makeAuthority()

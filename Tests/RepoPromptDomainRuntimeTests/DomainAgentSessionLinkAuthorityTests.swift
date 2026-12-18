@@ -4358,6 +4358,13 @@ extension DomainAgentSessionLinkAuthorityTests {
         // 3. Scoped 73-link Observe hub (73 distinct scopes): bulk teardown batches 1 sync with 0 scope visits (never N(N-1)/2 = 2628)!
         let scopedHubDistinct = makeEndpoint(windowID: 20)
         let distinctTargets = (0 ..< 73).map { makeEndpoint(windowID: 21 + ($0 % 4)) }
+        var distinctEligibility: [UUID: DomainAgentSessionLinkEndpointIdentity?] = [
+            scopedHubDistinct.sessionID: scopedHubDistinct
+        ]
+        for target in distinctTargets {
+            distinctEligibility[target.sessionID] = target
+        }
+        _ = await authority.updateCommunicationEligibility(distinctEligibility)
         let distinctScopeIDs = distinctTargets.map { _ in UUID() }
         consent.replace(zip(distinctTargets, distinctScopeIDs).map { target, scopeID in
             DomainDelegationScopeGrant(
@@ -4373,17 +4380,21 @@ extension DomainAgentSessionLinkAuthorityTests {
         })
         let syncBeforeDistinctInsert = await authority.test_outboundFreshnessSyncCalls
         let visitsBeforeDistinctInsert = await authority.test_outboundFreshnessScopeVisits
+        let commScopedBeforeInsert = await authority.test_communicationScopedFreshnessVisits
+        var distinctGrants: [DomainAgentSessionLinkGrant] = []
         for (target, scopeID) in zip(distinctTargets, distinctScopeIDs) {
-            _ = try await activateLink(
+            let grant = try await activateLink(
                 authority,
                 observer: scopedHubDistinct,
                 target: target,
                 capabilities: DomainAgentSessionLinkCapability.version1,
                 sourceScopeID: scopeID
             )
+            distinctGrants.append(grant)
         }
         let syncAfterDistinctInsert = await authority.test_outboundFreshnessSyncCalls
         let visitsAfterDistinctInsert = await authority.test_outboundFreshnessScopeVisits
+        let commScopedAfterInsert = await authority.test_communicationScopedFreshnessVisits
         XCTAssertEqual(
             syncAfterDistinctInsert - syncBeforeDistinctInsert,
             73,
@@ -4393,6 +4404,11 @@ extension DomainAgentSessionLinkAuthorityTests {
             visitsAfterDistinctInsert - visitsBeforeDistinctInsert,
             73,
             "73 distinct scoped inserts must visit 1 scope each (73 total, never N(N+1)/2 = 2701)"
+        )
+        XCTAssertEqual(
+            commScopedAfterInsert - commScopedBeforeInsert,
+            0,
+            "73 distinct scoped inserts on a communication-eligible hub must update scoped mins in O(1), never scanning all hub pairs twice (5402)"
         )
 
         // Membership proof AND catalog consent ingress on the 73-distinct-scope hub must both read
@@ -4414,7 +4430,22 @@ extension DomainAgentSessionLinkAuthorityTests {
         let proofScopeVisitsAfter = await authority.test_membershipProofScopeVisits
         XCTAssertNotNil(distinctProof)
         XCTAssertEqual(visitsAfterProof - visitsBeforeProof, 0, "membershipProof must read cached freshness with 0 scope scans")
-        XCTAssertEqual(proofScopeVisitsAfter - proofScopeVisitsBefore, 0)
+        XCTAssertEqual(proofScopeVisitsAfter - proofScopeVisitsBefore, 0, "zero-row proof on 73-scoped hub must take O(1) fast path with 0 scans")
+
+        // Verify `test_membershipProofScopeVisits` genuinely instruments rendered/fallback proof visits!
+        let renderedVisitsBefore = await authority.test_membershipProofScopeVisits
+        let renderedProof = await authority.membershipProof(
+            for: scopedHubDistinct,
+            outboundLinkSetRevision: distinctOutRev,
+            communicationRevision: distinctCommRev,
+            requiresOutbound: true,
+            requiresConnections: false,
+            renderedPeerSessionIDs: [],
+            renderedOutboundReferences: [distinctGrants[0].reference]
+        )
+        let renderedVisitsAfter = await authority.test_membershipProofScopeVisits
+        XCTAssertNotNil(renderedProof)
+        XCTAssertEqual(renderedVisitsAfter - renderedVisitsBefore, 1, "rendered scoped outbound ref must visit exactly 1 scope")
 
         let ingressVisitsBefore = await authority.test_catalogConsentIngressVisits
         let distinctIngressExpiry = await authority.catalogConsentExpiresAt(endpoint: scopedHubDistinct)
@@ -4727,5 +4758,245 @@ extension DomainAgentSessionLinkAuthorityTests {
             renderedOutboundReferences: [grantL1.reference]
         )
         XCTAssertNil(staleAfterRevoke, "proof minted AFTER consent-revocation refresh against pre-refresh inventory must be rejected")
+    }
+
+    func testReinstallBeforeRefreshAndClockCrossingDuringConsentRefreshRejectStalePreRefreshInventory() async throws {
+        // Route A: Same-owner `installScopeConsent` reinstall after expiry (before `refreshCommunicationConsent`)
+        // must be an O(1) idempotent no-op that NEVER wipes elapsed deadlines or hides the revision bump!
+        final class StepClock: @unchecked Sendable {
+            private let lock = NSLock()
+            private var value: Date
+            private var scripted: [Date] = []
+            init(_ initial: Date) {
+                value = initial
+            }
+
+            func now() -> Date {
+                lock.withLock {
+                    if !scripted.isEmpty {
+                        value = scripted.removeFirst()
+                    }
+                    return value
+                }
+            }
+
+            func set(_ next: Date) {
+                lock.withLock {
+                    scripted.removeAll()
+                    value = next
+                }
+            }
+
+            func enqueue(_ dates: [Date]) {
+                lock.withLock { scripted.append(contentsOf: dates) }
+            }
+        }
+        let baseDate = Date(timeIntervalSince1970: 3000)
+        let expiry = baseDate.addingTimeInterval(60)
+        let clock = StepClock(baseDate)
+        let authority = makeAuthority(now: { clock.now() })
+        let consent = DomainDelegationScopeLinkConsent()
+        let installedA = await authority.installScopeConsent(consent)
+        XCTAssertTrue(installedA)
+
+        let observer = makeEndpoint(windowID: 1)
+        let liveL1 = makeEndpoint(windowID: 2)
+        let scopedL2 = makeEndpoint(windowID: 3)
+        let scope2 = UUID()
+        consent.replace([
+            DomainDelegationScopeGrant(
+                id: scope2,
+                granteeSessionID: observer.sessionID,
+                kind: .session(targetSessionID: scopedL2.sessionID),
+                capabilities: [.observe, .control, .restructure],
+                guardrails: DomainDelegationScopeGuardrails(expiresAt: expiry),
+                origin: .user,
+                grantedAt: baseDate
+            )
+        ])
+        let grantL1 = try await activateLink(authority, observer: observer, target: liveL1)
+        _ = try await activateLink(authority, observer: observer, target: scopedL2, sourceScopeID: scope2)
+
+        let preOutRev = await authority.observerLinkSetRevision(observer.sessionID)
+        let commRev = await authority.communicationRevision(for: observer)
+
+        // Advance past expiry, then reinstall same-owner `consent` BEFORE `refreshCommunicationConsent`!
+        clock.set(expiry.addingTimeInterval(1))
+        let syncBeforeReinstall = await authority.test_outboundFreshnessSyncCalls
+        let reinstalledA = await authority.installScopeConsent(consent)
+        XCTAssertTrue(reinstalledA)
+        let syncAfterReinstall = await authority.test_outboundFreshnessSyncCalls
+        XCTAssertEqual(syncAfterReinstall - syncBeforeReinstall, 0, "same-owner reinstall must be O(1) idempotent and never restamp caches")
+
+        // Even before refresh, stale pre-expiry proof minting MUST fail!
+        let staleAfterReinstallBeforeRefresh = await authority.membershipProof(
+            for: observer,
+            outboundLinkSetRevision: preOutRev,
+            communicationRevision: commRev,
+            requiresOutbound: true,
+            requiresConnections: false,
+            renderedPeerSessionIDs: [],
+            renderedOutboundReferences: [grantL1.reference]
+        )
+        XCTAssertNil(staleAfterReinstallBeforeRefresh, "reinstalling same consent must not restamp elapsed deadline")
+
+        // Now refresh -> MUST advance `observerLinkSetRevision`, rejecting stale pre-refresh inventory!
+        _ = await authority.refreshCommunicationConsent()
+        let postReinstallRefreshRev = await authority.observerLinkSetRevision(observer.sessionID)
+        XCTAssertGreaterThan(postReinstallRefreshRev, preOutRev, "refresh after reinstall must still advance outboundLinkSetRevision")
+        let staleAfterReinstallAndRefresh = await authority.membershipProof(
+            for: observer,
+            outboundLinkSetRevision: preOutRev,
+            communicationRevision: commRev,
+            requiresOutbound: true,
+            requiresConnections: false,
+            renderedPeerSessionIDs: [],
+            renderedOutboundReferences: [grantL1.reference]
+        )
+        XCTAssertNil(staleAfterReinstallAndRefresh)
+
+        // Route B: Clock crossing / single-date sampling during `refreshCommunicationConsent`:
+        // install fresh scoped L3 with expiry2, then script clock to cross expiry2 on the very next read!
+        let scopedL3 = makeEndpoint(windowID: 4)
+        let scope3 = UUID()
+        let base2 = expiry.addingTimeInterval(10)
+        let expiry2 = base2.addingTimeInterval(60)
+        clock.set(base2)
+        consent.replace([
+            DomainDelegationScopeGrant(
+                id: scope3,
+                granteeSessionID: observer.sessionID,
+                kind: .session(targetSessionID: scopedL3.sessionID),
+                capabilities: [.observe, .control, .restructure],
+                guardrails: DomainDelegationScopeGuardrails(expiresAt: expiry2),
+                origin: .user,
+                grantedAt: base2
+            )
+        ])
+        _ = await authority.refreshCommunicationConsent()
+        _ = try await activateLink(authority, observer: observer, target: scopedL3, sourceScopeID: scope3)
+        let revBeforeCross = await authority.observerLinkSetRevision(observer.sessionID)
+
+        // Script clock: first `now()` inside `refreshCommunicationConsent` is BEFORE expiry2,
+        // second `now()` (if any second read occurred) would cross AFTER expiry2!
+        // Because refresh samples `date` ONCE and compares `previous != next`:
+        // - Call 1 at `expiry2 - 1` keeps cache intact (no missed crossing).
+        // - Call 2 at `expiry2 + 1` detects expiry cleanly and advances `observerLinkSetRevision`!
+        clock.enqueue([expiry2.addingTimeInterval(-1), expiry2.addingTimeInterval(1)])
+        _ = await authority.refreshCommunicationConsent()
+        let revAfterPreCross = await authority.observerLinkSetRevision(observer.sessionID)
+        XCTAssertEqual(revAfterPreCross, revBeforeCross, "single-date sample before expiry must not erase deadline via a second clock read")
+        // Now the clock is at `expiry2 + 1`; proof minting before refresh fails closed!
+        let staleBeforeSecondRefresh = await authority.membershipProof(
+            for: observer,
+            outboundLinkSetRevision: revBeforeCross,
+            communicationRevision: commRev,
+            requiresOutbound: true,
+            requiresConnections: false,
+            renderedPeerSessionIDs: [],
+            renderedOutboundReferences: [grantL1.reference]
+        )
+        XCTAssertNil(staleBeforeSecondRefresh, "deadline must remain intact after pre-crossing refresh so expiry is never lost")
+        // Second refresh observes `expiry2 + 1` and advances revision!
+        _ = await authority.refreshCommunicationConsent()
+        let revAfterCross = await authority.observerLinkSetRevision(observer.sessionID)
+        XCTAssertGreaterThan(revAfterCross, revBeforeCross)
+        let staleAfterCrossRefresh = await authority.membershipProof(
+            for: observer,
+            outboundLinkSetRevision: revBeforeCross,
+            communicationRevision: commRev,
+            requiresOutbound: true,
+            requiresConnections: false,
+            renderedPeerSessionIDs: [],
+            renderedOutboundReferences: [grantL1.reference]
+        )
+        XCTAssertNil(staleAfterCrossRefresh)
+    }
+
+    func testCommunicationPageExtremeOffsetsWithExclusionsAndStaleRevisionNeverOverflow() async throws {
+        let baseDate = Date(timeIntervalSince1970: 4000)
+        let authority = makeAuthority(now: { baseDate })
+        let consent = DomainDelegationScopeLinkConsent()
+        let installedA = await authority.installScopeConsent(consent)
+        XCTAssertTrue(installedA)
+
+        let hub = makeEndpoint(windowID: 1)
+        let peers = (0 ..< 5).map { makeEndpoint(windowID: $0 + 2) }
+        var eligibility: [UUID: DomainAgentSessionLinkEndpointIdentity?] = [hub.sessionID: hub]
+        for peer in peers {
+            eligibility[peer.sessionID] = peer
+        }
+        _ = await authority.updateCommunicationEligibility(eligibility)
+
+        var refs: [DomainAgentSessionLinkReference] = []
+        for peer in peers {
+            let rawState = await authority.pairState(between: hub, and: peer)
+            let state = try XCTUnwrap(rawState)
+            let res = try await authority.reservePairEdit(expected: state, edit: .confirm(first: .messages, second: .messages))
+            let committed = try await authority.commitPairEdit(res)
+            try refs.append(XCTUnwrap(committed.state.grants.values.first?.reference))
+        }
+        let commRev = await authority.communicationRevision(for: hub)
+
+        // 1. Int.max and Int.max - 1 with 1 exclusion and 2 exclusions must NEVER overflow, must do
+        //    0 scan visits, and must preserve exact revision and eligiblePeerCount!
+        for offset in [Int.max, Int.max - 1] {
+            for exclusionCount in [1, 2] {
+                let excluded = Set(refs.prefix(exclusionCount))
+                let visitsBefore = await authority.test_communicationPeerScanVisits
+                let page = await authority.communicationPage(
+                    for: hub,
+                    offset: offset,
+                    limit: 12,
+                    excludingReferences: excluded
+                )
+                let visitsAfter = await authority.test_communicationPeerScanVisits
+                XCTAssertEqual(page?.communicationRevision, commRev)
+                XCTAssertEqual(page?.eligiblePeerCount, 5 - exclusionCount)
+                XCTAssertEqual(page?.items, [])
+                XCTAssertEqual(visitsAfter - visitsBefore, 0)
+            }
+        }
+
+        // 2. Stale consent revision at Int.max with 1 and 2 exclusions must STILL fail closed (`nil`)!
+        let scopedPeer = makeEndpoint(windowID: 9)
+        _ = await authority.updateCommunicationEligibility([scopedPeer.sessionID: scopedPeer])
+        let scopeID = UUID()
+        consent.replace([
+            DomainDelegationScopeGrant(
+                id: scopeID,
+                granteeSessionID: hub.sessionID,
+                kind: .session(targetSessionID: scopedPeer.sessionID),
+                capabilities: [.observe, .control, .restructure],
+                guardrails: DomainDelegationScopeGuardrails(expiresAt: baseDate.addingTimeInterval(300)),
+                origin: .user,
+                grantedAt: baseDate
+            )
+        ])
+        _ = try await activateLink(authority, observer: hub, target: scopedPeer, sourceScopeID: scopeID)
+        // Advance consent publication revision without calling refresh -> stale consent revision!
+        consent.replace([])
+        for offset in [Int.max, Int.max - 1] {
+            for exclusionCount in [1, 2] {
+                let stalePage = await authority.communicationPage(
+                    for: hub,
+                    offset: offset,
+                    limit: 12,
+                    excludingReferences: Set(refs.prefix(exclusionCount))
+                )
+                XCTAssertNil(stalePage, "stale consent revision must still fail closed at extreme offsets")
+            }
+        }
+
+        // 3. After consent refresh, readiness withdrawal at Int.max must STILL fail closed (`nil`)!
+        _ = await authority.refreshCommunicationConsent()
+        _ = authority.communicationReadiness.sample([peers[0].sessionID: nil])
+        let withdrawnPage = await authority.communicationPage(
+            for: hub,
+            offset: Int.max,
+            limit: 12,
+            excludingReferences: Set(refs.prefix(2))
+        )
+        XCTAssertNil(withdrawnPage, "readiness withdrawal must still fail closed at Int.max offset")
     }
 }

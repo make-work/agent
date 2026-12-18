@@ -332,27 +332,31 @@ final class AgentSessionLinkRuntimeBridge {
     private var scopedLinkConsentInstalled = false
 
     func ensureScopedLinkConsent() async -> Bool {
-        if !scopedLinkConsentInstalled {
-            scopedLinkConsentInstalled = true
-            delegationScopes.liveScopesDidChange = { [weak self] in
-                Task { @MainActor [weak self] in
-                    guard let self, !isFrozenForTermination else { return }
-                    // Includes the existing expiry timer; peer reads never repair stale consent.
-                    _ = await authority.refreshCommunicationConsent()
-                    noteTopologyMayHaveChanged()
-                }
+        if scopedLinkConsentInstalled {
+            return await authority.installScopeConsent(delegationScopes.linkConsent)
+        }
+        scopedLinkConsentInstalled = true
+        delegationScopes.liveScopesDidChange = { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self, !isFrozenForTermination else { return }
+                // Includes the existing expiry timer; peer reads never repair stale consent.
+                _ = await authority.refreshCommunicationConsent()
+                noteTopologyMayHaveChanged()
             }
-            delegationScopes.scopesDidInvalidate = { [weak self] ids in
-                Task { @MainActor [weak self] in
-                    guard let self, !isFrozenForTermination else { return }
-                    let captured = bookkeepingByReference
-                    let notices = await authority.revokeLinks(sourceScopeIDs: ids)
-                    await reconcile(after: notices, capturedBookkeeping: captured)
-                }
+        }
+        delegationScopes.scopesDidInvalidate = { [weak self] ids in
+            Task { @MainActor [weak self] in
+                guard let self, !isFrozenForTermination else { return }
+                let captured = bookkeepingByReference
+                let notices = await authority.revokeLinks(sourceScopeIDs: ids)
+                await reconcile(after: notices, capturedBookkeeping: captured)
             }
         }
         await authority.installCapabilityElevation(delegationScopes.authorization.linkCapabilityElevation)
-        guard await authority.installScopeConsent(delegationScopes.linkConsent) else { return false }
+        guard await authority.installScopeConsent(delegationScopes.linkConsent) else {
+            scopedLinkConsentInstalled = false
+            return false
+        }
         _ = await authority.refreshCommunicationConsent()
         return true
     }

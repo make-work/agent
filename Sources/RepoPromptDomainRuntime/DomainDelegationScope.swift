@@ -103,29 +103,36 @@ package final class DomainDelegationScopeLinkConsent: @unchecked Sendable {
         }
     }
 
-    /// Atomically captures the current consent publication revision and earliest future expiry
-    /// (plus the owning scope ID) for `scopeIDs` under one lock so proofs and freshness caches
-    /// cannot observe a torn pair and incremental updates stay O(1).
+    /// Atomically captures the current consent publication revision, earliest future expiry
+    /// (plus the owning scope ID), and active-unexpired grant count for `scopeIDs` under one lock
+    /// so proofs and freshness caches cannot observe a torn state and incremental updates stay O(1).
     func freshnessSnapshot(
         scopeIDs: Set<UUID>,
         at date: Date
-    ) -> (revision: UInt64, earliestExpiry: Date?, earliestExpiryScopeID: UUID?) {
+    ) -> (revision: UInt64, earliestExpiry: Date?, earliestExpiryScopeID: UUID?, activeGrantCount: Int) {
         lock.withLock {
             var earliest: Date?
             var earliestScopeID: UUID?
+            var activeGrantCount = 0
             for scopeID in scopeIDs {
-                guard let expiry = grants[scopeID]?.guardrails.expiresAt, expiry > date else { continue }
-                if let current = earliest {
-                    if expiry < current || (expiry == current && scopeID.uuidString < (earliestScopeID?.uuidString ?? "")) {
+                guard let grant = grants[scopeID] else { continue }
+                if let expiry = grant.guardrails.expiresAt {
+                    guard expiry > date else { continue }
+                    activeGrantCount += 1
+                    if let current = earliest {
+                        if expiry < current || (expiry == current && scopeID.uuidString < (earliestScopeID?.uuidString ?? "")) {
+                            earliest = expiry
+                            earliestScopeID = scopeID
+                        }
+                    } else {
                         earliest = expiry
                         earliestScopeID = scopeID
                     }
                 } else {
-                    earliest = expiry
-                    earliestScopeID = scopeID
+                    activeGrantCount += 1
                 }
             }
-            return (revision, earliest, earliestScopeID)
+            return (revision, earliest, earliestScopeID, activeGrantCount)
         }
     }
 

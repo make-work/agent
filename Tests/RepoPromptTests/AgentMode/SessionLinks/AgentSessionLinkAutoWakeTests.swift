@@ -15192,8 +15192,20 @@ extension AgentSessionLinkAutoWakeTests {
         let observer = try AgentSessionLinkEndpointTestSupport.endpoint(fixture.viewModel, tabID: fixture.tabID)
         let refE1 = Self.laneReference(0)
         let targetE1 = Self.laneTargetEndpoint(0)
-        let refM2 = Self.laneReference(1)
         let peerM2 = Self.laneTargetEndpoint(1)
+
+        // Establish the real authority Messages pair FIRST so M2 uses the exact live proof reference!
+        let authority = DomainAgentSessionLinkAuthority(
+            identity: DomainRuntimeIdentity(runtimeID: UUID(), lifecycleGeneration: 1, processID: 1, mode: .app, createdAt: .distantPast)
+        )
+        _ = await authority.updateCommunicationEligibility([observer.sessionID: observer, peerM2.sessionID: peerM2])
+        let rawPair = await authority.pairState(between: observer, and: peerM2)
+        let pairState = try XCTUnwrap(rawPair)
+        let pairRes = try await authority.reservePairEdit(expected: pairState, edit: .confirm(first: .messages, second: .messages))
+        _ = try await authority.commitPairEdit(pairRes)
+        let rawCommProof = await authority.communicationProof(sender: peerM2, destinationSessionID: observer.sessionID)
+        let liveCommProof = try XCTUnwrap(rawCommProof)
+        let refM2 = liveCommProof.reference
 
         // Plain Observe link E1 (NO `manage` capability -> zero managed metadata proofs!) + Messages peer M2.
         let baseInventory = AgentSessionLinkPromptInventory(
@@ -15220,7 +15232,8 @@ extension AgentSessionLinkAutoWakeTests {
         let settleClaim = try XCTUnwrap(runtime.agentSessionLinkPromptClaim(for: session, dispatchID: settleID))
         runtime.acceptAgentSessionLinkPromptClaim(settleClaim)
 
-        // Publish passive snapshot containing BOTH E1 plain-Observe status AND M2 peer message.
+        // Publish passive snapshot containing BOTH E1 plain-Observe status AND M2 peer message
+        // pinned to the exact live `liveCommProof.reference`, direction, and membershipGeneration!
         let m2Occurrence = AgentSessionLinkPassiveStatusNotices.OverseerMessageOccurrenceIdentity(
             queueEpoch: Self.laneQueueEpoch,
             reference: refM2,
@@ -15233,8 +15246,8 @@ extension AgentSessionLinkAutoWakeTests {
             queuedAt: .distantPast,
             body: "Peer M2 body",
             kind: .peer,
-            proofDirection: .pair,
-            membershipGeneration: 1
+            proofDirection: liveCommProof.direction,
+            membershipGeneration: liveCommProof.membershipGeneration
         )
         let e1Entry = AgentSessionLinkPassiveStatusNotices.PendingEntry(
             reference: refE1,
@@ -15261,32 +15274,19 @@ extension AgentSessionLinkAutoWakeTests {
             entries: [e1Entry],
             attentionRequests: [],
             overseerMessages: [m2Message],
-            communicationPeers: [.init(endpoint: peerM2, references: [refM2], membershipGeneration: 1)],
+            communicationPeers: [.init(endpoint: peerM2, references: liveCommProof.pairReferences, membershipGeneration: liveCommProof.membershipGeneration)],
             unacknowledgedOverflowCount: 0,
             overflowProduced: 0,
             autoWakeLanes: []
         )
         runtime.agentSessionLinkPublishPassiveStatusNotices(stalePassiveSnapshot, to: observer)
 
-        // First Codex RPC attempt claims the passive-only E1 + M2 batch, then the RPC is rejected!
-        let authority = DomainAgentSessionLinkAuthority(
-            identity: DomainRuntimeIdentity(runtimeID: UUID(), lifecycleGeneration: 1, processID: 1, mode: .app, createdAt: .distantPast)
-        )
-        _ = await authority.updateCommunicationEligibility([observer.sessionID: observer, peerM2.sessionID: peerM2])
-        let rawPair = await authority.pairState(between: observer, and: peerM2)
-        let pairState = try XCTUnwrap(rawPair)
-        let pairRes = try await authority.reservePairEdit(expected: pairState, edit: .confirm(first: .messages, second: .messages))
-        _ = try await authority.commitPairEdit(pairRes)
-        let rawCommProof = await authority.communicationProof(sender: peerM2, destinationSessionID: observer.sessionID)
-        let liveCommProof = try XCTUnwrap(rawCommProof)
-
+        // First Codex RPC attempt claims AND hands off BOTH E1 + M2 (real matching proof preserves M2!).
         let rpcDispatchID = AgentSessionLinkPromptDispatchID.codexNativeSend(UUID())
         let initialDecorated = runtime.agentSessionLinkDecoratedProviderText("User turn", session: session, dispatchID: rpcDispatchID)
         let initialClaim = try XCTUnwrap(initialDecorated.claim)
         XCTAssertNil(initialClaim.membership, "must be a passive-only claim")
         XCTAssertTrue(initialClaim.managedMetadataRequirements.isEmpty, "plain Observe carries no managed proof")
-        XCTAssertTrue(initialClaim.fragment.contains("EXCLUDED-E1-SECRET-BYTES"))
-        XCTAssertTrue(initialClaim.fragment.contains("Peer M2 body"))
 
         let proof = await AgentSessionLinkProviderInputRelease.prove(
             initialClaim,
@@ -15295,6 +15295,9 @@ extension AgentSessionLinkAutoWakeTests {
         )
         let firstRelease = runtime.agentSessionLinkHandoffProviderInput(for: session, dispatchID: rpcDispatchID, claim: initialClaim, proof: proof)
         let firstClaim = try XCTUnwrap(firstRelease.claim)
+        XCTAssertEqual(firstClaim.overseerMessage?.occurrence, m2Occurrence, "real matching proof must retain M2 through first handoff")
+        XCTAssertTrue(firstClaim.fragment.contains("EXCLUDED-E1-SECRET-BYTES"), "first handoff must include E1 before exclusion")
+        XCTAssertTrue(firstClaim.fragment.contains("Peer M2 body"), "first handoff must include M2 alongside E1")
 
         // Exclude E1 BEFORE passive snapshot catches up (same queueEpoch & queueRevision, M2 still alive!).
         let excludedInventory = AgentSessionLinkPromptInventory(
@@ -15310,7 +15313,7 @@ extension AgentSessionLinkAutoWakeTests {
         )
         runtime.agentSessionLinkPublishPromptInventory(excludedInventory, to: observer)
 
-        // Codex retries the rejected RPC via `agentSessionLinkRetryPendingBaseline`!
+        // 1. Codex retries the rejected RPC via `agentSessionLinkRetryPendingBaseline`!
         let retriedBaseline = try runtime.agentSessionLinkRetryPendingBaseline(
             for: session,
             dispatchID: rpcDispatchID,
@@ -15320,6 +15323,39 @@ extension AgentSessionLinkAutoWakeTests {
         XCTAssertNil(retriedBaseline, "stale E1+M2 baseline must be rejected when E1 is excluded before passive snapshot catches up")
         let retriedPrompt = firstRelease.retryText("User turn", baseline: retriedBaseline, operatorHere: false)
         XCTAssertFalse(retriedPrompt.contains("EXCLUDED-E1-SECRET-BYTES"), "zero excluded E1 bytes may appear in retried Codex prompt")
+
+        // 2. Also verify accepted-replay (`canReuseAcceptedClaim` + `agentSessionLinkHandoffAcceptedReplay`)
+        //    blocks replaying an already-accepted passive claim once E1 is excluded!
+        runtime.agentSessionLinkPublishPromptInventory(baseInventory, to: observer)
+        let acceptedDispatchID = AgentSessionLinkPromptDispatchID.codexNativeSend(UUID())
+        let acceptedClaim = try XCTUnwrap(runtime.agentSessionLinkDecoratedProviderText("Auth turn", session: session, dispatchID: acceptedDispatchID).claim)
+        let acceptedProof = await AgentSessionLinkProviderInputRelease.prove(
+            acceptedClaim,
+            messageProof: { _ in .communication(liveCommProof) },
+            readAuthorizations: { _ in nil }
+        )
+        let acceptedRelease = runtime.agentSessionLinkHandoffProviderInput(for: session, dispatchID: acceptedDispatchID, claim: acceptedClaim, proof: acceptedProof)
+        let releasedAcceptedClaim = try XCTUnwrap(acceptedRelease.claim)
+        XCTAssertTrue(releasedAcceptedClaim.fragment.contains("EXCLUDED-E1-SECRET-BYTES"))
+        XCTAssertTrue(releasedAcceptedClaim.fragment.contains("Peer M2 body"))
+        runtime.acceptAgentSessionLinkPromptClaim(releasedAcceptedClaim)
+
+        // Before exclusion, accepted replay is eligible; after excluding E1, BOTH `canReuseAcceptedClaim`
+        // and `agentSessionLinkHandoffAcceptedReplay` MUST fail closed with zero E1 bytes!
+        XCTAssertTrue(runtime.agentSessionLinkCanReuseAcceptedPromptClaim(releasedAcceptedClaim, for: session, dispatchID: acceptedDispatchID))
+        runtime.agentSessionLinkPublishPromptInventory(excludedInventory, to: observer)
+        XCTAssertFalse(
+            runtime.agentSessionLinkCanReuseAcceptedPromptClaim(releasedAcceptedClaim, for: session, dispatchID: acceptedDispatchID),
+            "canReuseAcceptedClaim must block excluded passive references"
+        )
+        let replayedAfterExclusion = runtime.agentSessionLinkHandoffAcceptedReplay(
+            for: session,
+            claim: releasedAcceptedClaim,
+            proof: acceptedProof,
+            requiresLaneBatch: false
+        )
+        XCTAssertNil(replayedAfterExclusion.claim)
+        XCTAssertNil(replayedAfterExclusion.fragment)
     }
 
     func testIndependentPeriodicWakePhysicallyDispatchesSuspensionNoticeWhenCommunicationSuspended() async throws {

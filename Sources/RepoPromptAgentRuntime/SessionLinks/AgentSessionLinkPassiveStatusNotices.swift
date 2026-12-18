@@ -1496,9 +1496,10 @@ package struct AgentSessionLinkPassiveStatusNotices {
                 {
                     removePendingOverseerMessage(for: sample.targetEndpoint)
                 }
-                // Reset spacing on brand-new lane only when no other live reference for this source remains.
+                // Reset spacing on brand-new lane only when no other live reference for this source
+                // remains (including tracked communication peers preserved across temporary suspension).
                 let hasOtherLiveProof = (referenceCountByTargetEndpoint[sample.targetEndpoint] ?? 0) > 1
-                    || (nextCommunicationDeliverable && communicationPeersByEndpoint[sample.targetEndpoint] != nil)
+                    || communicationPeersByEndpoint[sample.targetEndpoint] != nil
                 if !hasOtherLiveProof {
                     lastAcceptedOverseerMessageMonotonicBySource.removeValue(forKey: sample.targetEndpoint)
                 }
