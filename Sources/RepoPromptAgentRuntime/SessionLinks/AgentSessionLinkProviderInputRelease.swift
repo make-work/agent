@@ -168,6 +168,18 @@ package enum AgentSessionLinkProviderInputRelease {
             return (legacyReadAuthorized, [])
         }
 
+        fileprivate func permitsManagedMetadata(
+            _ candidate: AgentSessionLinkOutboundPromptClaim
+        ) -> Bool {
+            guard !candidate.managedMetadataRequirements.isEmpty else { return true }
+            guard let managed = resolvedManagedAuthorizations(for: candidate) else { return false }
+            return (try? DomainAgentSessionLinkHandoffProof.withValidatedProofs(
+                message: nil,
+                membership: nil,
+                commitAuthorizations: managed
+            ) { true }) == true
+        }
+
         /// Synchronously revalidates the entire proof set together under deduplicated, stably ordered
         /// nonrecursive locks, running `body` while all required fences/consents/elevations are held.
         fileprivate func withValidatedClaim<T>(
@@ -455,6 +467,14 @@ package enum AgentSessionLinkProviderInputRelease {
     ) -> ReleasedDispatchContext {
         guard let original else {
             return ReleasedDispatchContext(claim: nil, fragment: nil, mustAbortDispatch: false, disclosedLocalInputs: false)
+        }
+        guard proof.permitsManagedMetadata(original) else {
+            return ReleasedDispatchContext(
+                claim: nil,
+                fragment: nil,
+                mustAbortDispatch: original.dispatchID.isAutoWakeFamily,
+                disclosedLocalInputs: false
+            )
         }
         if original.managedMetadataRequirements.isEmpty,
            original.localInput == nil,

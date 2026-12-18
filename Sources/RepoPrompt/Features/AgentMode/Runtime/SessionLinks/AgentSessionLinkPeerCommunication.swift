@@ -787,8 +787,13 @@ enum AgentSessionLinkPeerCommunication {
                 )
                 if invalidateCatalog, bridge.lastPublishedCommunicationSurfaceByEndpoint[endpoint] != stamp {
                     bridge.lastPublishedCommunicationSurfaceByEndpoint[endpoint] = stamp
-                    await bridge.toolAdvertisementInvalidator(endpoint.sessionID)
-                    guard !bridge.isFrozenForTermination, bridge.host === host else { return [] }
+                    // An active outbound Manage grant already exposes the `.full` catalog surface;
+                    // a peer-communication readiness toggle does not change its advertised tools
+                    // and must not spuriously bump the run catalog watermark of an in-flight offer.
+                    if !fetched.hasFullOutboundManageSurface {
+                        await bridge.toolAdvertisementInvalidator(endpoint.sessionID)
+                        guard !bridge.isFrozenForTermination, bridge.host === host else { return [] }
+                    }
                 }
                 let check = evaluatePostAwaitCommunication(
                     bridge: bridge,

@@ -1200,6 +1200,14 @@ extension ServerNetworkManager {
                 && revalidatedAuthority.inboundLinkSetRevision == authoritySnapshot.inboundLinkSetRevision
                 && revalidatedAuthority.communicationRevision == authoritySnapshot.communicationRevision
                 && revalidatedAuthority.hasActiveCommunication == authoritySnapshot.hasActiveCommunication
+        } else if authoritySnapshot.derivedSurface == .full, revalidatedAuthority.derivedSurface == .full {
+            // Outbound Manage already exposes the complete `.full` catalog surface; a concurrent
+            // peer-communication readiness recovery/suspension does not alter catalog advertisement
+            // or `self_noop` eligibility.
+            revalidatedAuthority.outboundLinkSetRevision == authoritySnapshot.outboundLinkSetRevision
+                && revalidatedAuthority.inboundLinkSetRevision == authoritySnapshot.inboundLinkSetRevision
+                && revalidatedAuthority.hasObservationLink == authoritySnapshot.hasObservationLink
+                && revalidatedAuthority.hasActiveOutboundLink == authoritySnapshot.hasActiveOutboundLink
         } else {
             revalidatedAuthority == authoritySnapshot
         }

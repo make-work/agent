@@ -1000,6 +1000,7 @@ package actor DomainAgentSessionLinkAuthority {
     package struct PromptInventoryInputs {
         package let outbound: DomainAgentSessionLinkInventory
         package let communication: CommunicationEndpointSnapshot
+        package let hasFullOutboundManageSurface: Bool
     }
 
     /// Reads ONLY this exact endpoint's outbound links and bounded communication snapshot without
@@ -1011,10 +1012,14 @@ package actor DomainAgentSessionLinkAuthority {
         excludingReferences: Set<DomainAgentSessionLinkReference> = []
     ) -> PromptInventoryInputs {
         var items: [DomainAgentSessionLinkInventoryItem] = []
+        var hasFullOutboundManageSurface = false
         for id in outboundLinksByEndpoint[endpoint] ?? [] {
             guard let record = links[id], record.grant.isObservation,
                   record.grant.observer == endpoint, hasSourceConsent(record.grant)
             else { continue }
+            if record.grant.level == .manage {
+                hasFullOutboundManageSurface = true
+            }
             items.append(inventoryItem(record, outbound: true))
         }
         items.sort(by: Self.orderedByTarget)
@@ -1030,7 +1035,11 @@ package actor DomainAgentSessionLinkAuthority {
             trackedPeerEndpoints: trackedPeerEndpoints,
             excludingReferences: excludingReferences
         )
-        return PromptInventoryInputs(outbound: outbound, communication: comm)
+        return PromptInventoryInputs(
+            outbound: outbound,
+            communication: comm,
+            hasFullOutboundManageSurface: hasFullOutboundManageSurface
+        )
     }
 
     package func communicationSnapshots(

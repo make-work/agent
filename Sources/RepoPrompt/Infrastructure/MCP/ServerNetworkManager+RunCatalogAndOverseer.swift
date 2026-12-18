@@ -665,9 +665,10 @@ extension ServerNetworkManager {
         let registryRevision = await registry.scopePresence(requiredToolNames: [], scope: scope).revision
         let selfNoopRegistration = await registry.resolve(toolName: MCPWindowToolName.selfNoop, scope: scope)?.handle
         let authority = AppDomainRuntimeComposition.shared.runtime.agentSessionLinkAuthority
-        let outbound = await authority.observerLinkSetRevision(route.observerEndpoint.sessionID)
-        let inbound = await authority.targetLinkSetRevision(route.observerEndpoint.sessionID)
-        let communication = await authority.communicationRevision(for: route.observerEndpoint)
+        let surface = await authority.catalogSurfaceSnapshot(for: route.observerEndpoint)
+        let outbound = surface.outboundLinkSetRevision
+        let inbound = surface.inboundLinkSetRevision
+        let communication = surface.derivedSurface == .full ? 0 : surface.communicationRevision
         guard revision == Self.catalogAdvertisementRevision, isCurrentCatalogRouteToken(route) else { return nil }
         return MCPRunCatalogOfferInputs(
             advertisementRevision: revision, registryID: registry.registryID, registryRevision: registryRevision,
