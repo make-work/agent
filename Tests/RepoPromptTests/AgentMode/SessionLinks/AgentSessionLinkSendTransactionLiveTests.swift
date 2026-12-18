@@ -771,17 +771,20 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
             return XCTFail("Expected first turn to dispatch cleanly, got \(firstReply)")
         }
         XCTAssertEqual(firstStatus, .sent)
-        let firstTask = try XCTUnwrap(fixture.session.agentTask)
-        await firstTask.value
-        XCTAssertEqual(fixture.session.runState, .completed)
-        XCTAssertNil(fixture.session.activeRunOwnership)
+        try await AsyncTestWait.waitUntil("First Antigravity turn completed and released run ownership", timeout: 4) {
+            fixture.session.runState == .completed
+                && fixture.session.activeRunOwnership == nil
+                && fixture.session.agentTask == nil
+        }
         let reusedController = try XCTUnwrap(fixture.session.acpController)
 
         let secondID = UUID()
-        let secondReply = await model.agentsMapSubmitResidentTask(
-            resident, incarnation: incarnation, requestID: secondID, text: "Second long turn",
-            writer: writer, windowIsCurrent: { true }
-        )
+        let secondReply = try await awaitHeldACPDirectSend(gate: gate, session: fixture.session) {
+            await model.agentsMapSubmitResidentTask(
+                resident, incarnation: incarnation, requestID: secondID, text: "Second long turn",
+                writer: writer, windowIsCurrent: { true }
+            )
+        }
         guard case let .receipt(id, status, accepted, persisted, dispatched, itemID, target, reason) = secondReply else {
             return XCTFail("Expected second receipt")
         }
@@ -794,14 +797,39 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
         XCTAssertNil(reason)
         XCTAssertEqual(itemID, fixture.session.items.last { $0.kind == .user }?.id.uuidString)
         XCTAssertTrue(fixture.session.acpController === reusedController, "Turn 2 should reuse the live ACP controller")
-        try await gate.waitUntilEntered()
-        XCTAssertTrue(fixture.session.runState.isActive, "Turn 2 must still be active while direct send already settled")
-        gate.release()
         try await AsyncTestWait.waitUntil("Second Antigravity turn completed", timeout: 4) {
             fixture.session.runState == .completed
+                && fixture.session.activeRunOwnership == nil
+                && fixture.session.agentTask == nil
         }
         await model.runService.cancelRun(tabID: fixture.tabID, session: fixture.session, completion: .terminalTeardownCompleted)
         await reusedController.shutdown()
+    }
+
+    private func awaitHeldACPDirectSend(
+        gate: AgentSessionLinkACPResponseGate,
+        session: AgentTabSession,
+        submit: @escaping @MainActor () async -> AgentsMapDirectSend.Response
+    ) async throws -> AgentsMapDirectSend.Response {
+        var settledReply: AgentsMapDirectSend.Response?
+        let submission = Task { @MainActor in
+            let reply = await submit()
+            settledReply = reply
+            return reply
+        }
+        do {
+            try await gate.waitUntilEntered()
+            try await AsyncTestWait.waitUntil("ACP direct send settled while session/prompt was held", timeout: 4) {
+                settledReply != nil
+            }
+            XCTAssertTrue(session.runState.isActive, "ACP direct send must settle while session/prompt is still held open")
+            gate.release()
+            return await submission.value
+        } catch {
+            gate.release()
+            _ = await submission.value
+            throw error
+        }
     }
 
     func testExternalClientIdleVisualDispatchAcrossProviders() async throws {
@@ -933,16 +961,18 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
         }
         let requestID = UUID()
         let text = scenario == .acpPartialWrite ? String(repeating: "x", count: 256 * 1024) : "Run the test"
-        let reply = await model.agentsMapSubmitResidentTask(
-            resident, incarnation: incarnation, requestID: requestID, text: text, writer: writer, externalInputMetadata: metadata,
-            windowIsCurrent: {
-                windowCurrent && (scenario != .closeDuringConstruction || !fixture.events.contains(.providerControllerCreated))
-            }
-        )
-        if let gate {
-            try await gate.waitUntilEntered()
-            XCTAssertTrue(fixture.session.runState.isActive, "ACP direct send must settle while session/prompt is still held open")
-            gate.release()
+        let submitDirect: @MainActor () async -> AgentsMapDirectSend.Response = {
+            await model.agentsMapSubmitResidentTask(
+                resident, incarnation: incarnation, requestID: requestID, text: text, writer: writer, externalInputMetadata: metadata,
+                windowIsCurrent: {
+                    windowCurrent && (scenario != .closeDuringConstruction || !fixture.events.contains(.providerControllerCreated))
+                }
+            )
+        }
+        let reply: AgentsMapDirectSend.Response = if let gate {
+            try await awaitHeldACPDirectSend(gate: gate, session: fixture.session, submit: submitDirect)
+        } else {
+            await submitDirect()
         }
         guard case let .receipt(id, status, accepted, persisted, dispatched, itemID, target, reason) = reply else {
             return XCTFail("Expected receipt")
