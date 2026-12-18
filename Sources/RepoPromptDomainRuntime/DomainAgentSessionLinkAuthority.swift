@@ -333,22 +333,78 @@ package actor DomainAgentSessionLinkAuthority {
     }
 
     private struct ScopedLinkBucket {
+        #if DEBUG
+            private final class UniquenessToken {}
+            private var test_uniquenessToken = UniquenessToken()
+        #endif
+
+        struct InsertResult {
+            let wasEmpty: Bool
+            let becameMultiple: Bool
+            let cachedPermitsMultipleTargets: Bool
+            let cachedConsentRevision: UInt64
+            let targetRequirement: DomainDelegationScopeLinkConsent.ScopeTargetRequirement
+            let singlePeerSessionID: UUID?
+            #if DEBUG
+                let wasNonUnique: Bool
+            #endif
+        }
+
+        struct RemoveResult {
+            let becameEmpty: Bool
+            let becameSingle: Bool
+            #if DEBUG
+                let wasNonUnique: Bool
+            #endif
+        }
+
         var countsByPeerSessionID: [UUID: Int] = [:]
         var totalCount: Int = 0
         var cachedPermitsMultipleTargets: Bool = false
         var cachedConsentRevision: UInt64 = 0
 
-        mutating func insert(peerSessionID: UUID) -> (wasEmpty: Bool, becameMultiple: Bool) {
+        mutating func insert(peerSessionID: UUID) -> InsertResult {
+            #if DEBUG
+                let wasNonUnique = !isKnownUniquelyReferenced(&test_uniquenessToken)
+            #endif
             let wasEmpty = totalCount == 0
             let previousPeerCount = countsByPeerSessionID.count
             countsByPeerSessionID[peerSessionID, default: 0] += 1
             totalCount += 1
             let becameMultiple = previousPeerCount == 1 && countsByPeerSessionID.count == 2
-            return (wasEmpty, becameMultiple)
+            #if DEBUG
+                return InsertResult(
+                    wasEmpty: wasEmpty,
+                    becameMultiple: becameMultiple,
+                    cachedPermitsMultipleTargets: cachedPermitsMultipleTargets,
+                    cachedConsentRevision: cachedConsentRevision,
+                    targetRequirement: targetRequirement,
+                    singlePeerSessionID: singlePeerSessionID,
+                    wasNonUnique: wasNonUnique
+                )
+            #else
+                return InsertResult(
+                    wasEmpty: wasEmpty,
+                    becameMultiple: becameMultiple,
+                    cachedPermitsMultipleTargets: cachedPermitsMultipleTargets,
+                    cachedConsentRevision: cachedConsentRevision,
+                    targetRequirement: targetRequirement,
+                    singlePeerSessionID: singlePeerSessionID
+                )
+            #endif
         }
 
-        mutating func remove(peerSessionID: UUID) -> (becameEmpty: Bool, becameSingle: Bool) {
-            guard totalCount > 0 else { return (true, false) }
+        mutating func remove(peerSessionID: UUID) -> RemoveResult {
+            #if DEBUG
+                let wasNonUnique = !isKnownUniquelyReferenced(&test_uniquenessToken)
+            #endif
+            guard totalCount > 0 else {
+                #if DEBUG
+                    return RemoveResult(becameEmpty: true, becameSingle: false, wasNonUnique: wasNonUnique)
+                #else
+                    return RemoveResult(becameEmpty: true, becameSingle: false)
+                #endif
+            }
             let previousPeerCount = countsByPeerSessionID.count
             totalCount -= 1
             if let current = countsByPeerSessionID[peerSessionID] {
@@ -360,7 +416,11 @@ package actor DomainAgentSessionLinkAuthority {
             }
             let becameEmpty = totalCount == 0
             let becameSingle = previousPeerCount == 2 && countsByPeerSessionID.count == 1
-            return (becameEmpty, becameSingle)
+            #if DEBUG
+                return RemoveResult(becameEmpty: becameEmpty, becameSingle: becameSingle, wasNonUnique: wasNonUnique)
+            #else
+                return RemoveResult(becameEmpty: becameEmpty, becameSingle: becameSingle)
+            #endif
         }
 
         var singlePeerSessionID: UUID? {
@@ -539,7 +599,7 @@ package actor DomainAgentSessionLinkAuthority {
     private func insertOutboundScopeFreshness(
         observer: DomainAgentSessionLinkEndpointIdentity,
         scopeID: UUID,
-        bucket: ScopedLinkBucket
+        targetRequirement: DomainDelegationScopeLinkConsent.ScopeTargetRequirement
     ) -> (permitsMultipleTargets: Bool, consentRevision: UInt64) {
         let date = now()
         guard let scopeConsent else {
@@ -553,7 +613,7 @@ package actor DomainAgentSessionLinkAuthority {
         let requirement = DomainDelegationScopeLinkConsent.ScopeFreshnessRequirement(
             scopeID: scopeID,
             observer: observer.sessionID,
-            target: bucket.targetRequirement
+            target: targetRequirement
         )
         let snapshot = scopeConsent.freshnessSnapshot(scopeRequirements: [requirement], at: date)
         if var existing = outboundFreshnessByObserver[observer],
@@ -618,7 +678,7 @@ package actor DomainAgentSessionLinkAuthority {
     private func insertInboundScopeFreshness(
         target: DomainAgentSessionLinkEndpointIdentity,
         scopeID: UUID,
-        bucket: ScopedLinkBucket
+        singleObserverSessionID: UUID?
     ) {
         let date = now()
         guard let scopeConsent else {
@@ -627,7 +687,7 @@ package actor DomainAgentSessionLinkAuthority {
         }
         let requirement = DomainDelegationScopeLinkConsent.ScopeFreshnessRequirement(
             scopeID: scopeID,
-            observer: bucket.singlePeerSessionID,
+            observer: singleObserverSessionID,
             target: .single(target.sessionID)
         )
         let snapshot = scopeConsent.freshnessSnapshot(scopeRequirements: [requirement], at: date)
@@ -856,6 +916,7 @@ package actor DomainAgentSessionLinkAuthority {
         package private(set) var test_outboundFreshnessScopeVisits = 0
         package private(set) var test_membershipProofScopeVisits = 0
         package private(set) var test_catalogConsentIngressVisits = 0
+        package private(set) var test_scopedLinkBucketNonUniqueMutations = 0
     #endif
 
     package typealias CommunicationEndpointSnapshot = DomainAgentSessionCommunicationEndpointSnapshot
@@ -1725,28 +1786,38 @@ package actor DomainAgentSessionLinkAuthority {
         authorizationLinks[AuthorizationKey(observer: grant.observer, targetSessionID: grant.target.sessionID), default: []].insert(grant.id)
         outboundLinksByEndpoint[grant.observer, default: []].insert(grant.id)
         if let scopeID = grant.sourceScopeID {
-            var buckets = outboundScopesByObserver[grant.observer] ?? [:]
-            var bucket = buckets[scopeID] ?? ScopedLinkBucket()
-            let change = bucket.insert(peerSessionID: grant.target.sessionID)
-            buckets[scopeID] = bucket
-            outboundScopesByObserver[grant.observer] = buckets
+            let change = outboundScopesByObserver[grant.observer, default: [:]][scopeID, default: ScopedLinkBucket()]
+                .insert(peerSessionID: grant.target.sessionID)
+            #if DEBUG
+                if change.wasNonUnique {
+                    test_scopedLinkBucketNonUniqueMutations += 1
+                }
+            #endif
             let currentConsentRev = scopeConsent?.publicationRevision ?? 0
             let needsOutboundInsertSync = change.wasEmpty
-                || (change.becameMultiple && !(bucket.cachedPermitsMultipleTargets && bucket.cachedConsentRevision == currentConsentRev))
+                || (change.becameMultiple && !(change.cachedPermitsMultipleTargets && change.cachedConsentRevision == currentConsentRev))
             if needsOutboundInsertSync {
-                let meta = insertOutboundScopeFreshness(observer: grant.observer, scopeID: scopeID, bucket: bucket)
-                bucket.cachedPermitsMultipleTargets = meta.permitsMultipleTargets
-                bucket.cachedConsentRevision = meta.consentRevision
-                buckets[scopeID] = bucket
-                outboundScopesByObserver[grant.observer] = buckets
+                let meta = insertOutboundScopeFreshness(
+                    observer: grant.observer,
+                    scopeID: scopeID,
+                    targetRequirement: change.targetRequirement
+                )
+                outboundScopesByObserver[grant.observer]?[scopeID]?.cachedPermitsMultipleTargets = meta.permitsMultipleTargets
+                outboundScopesByObserver[grant.observer]?[scopeID]?.cachedConsentRevision = meta.consentRevision
             }
-            var targetBuckets = inboundScopesByTarget[grant.target] ?? [:]
-            var targetBucket = targetBuckets[scopeID] ?? ScopedLinkBucket()
-            let targetChange = targetBucket.insert(peerSessionID: grant.observer.sessionID)
-            targetBuckets[scopeID] = targetBucket
-            inboundScopesByTarget[grant.target] = targetBuckets
+            let targetChange = inboundScopesByTarget[grant.target, default: [:]][scopeID, default: ScopedLinkBucket()]
+                .insert(peerSessionID: grant.observer.sessionID)
+            #if DEBUG
+                if targetChange.wasNonUnique {
+                    test_scopedLinkBucketNonUniqueMutations += 1
+                }
+            #endif
             if targetChange.wasEmpty || targetChange.becameMultiple {
-                insertInboundScopeFreshness(target: grant.target, scopeID: scopeID, bucket: targetBucket)
+                insertInboundScopeFreshness(
+                    target: grant.target,
+                    scopeID: scopeID,
+                    singleObserverSessionID: targetChange.singlePeerSessionID
+                )
             }
         }
 
@@ -3579,40 +3650,36 @@ package actor DomainAgentSessionLinkAuthority {
                 activeObservers.remove(grant.observer)
             }
             if grant.isObservation, let scopeID = grant.sourceScopeID {
-                if var buckets = outboundScopesByObserver[grant.observer], var bucket = buckets[scopeID] {
-                    let change = bucket.remove(peerSessionID: grant.target.sessionID)
+                if let change = outboundScopesByObserver[grant.observer]?[scopeID]?.remove(peerSessionID: grant.target.sessionID) {
+                    #if DEBUG
+                        if change.wasNonUnique {
+                            test_scopedLinkBucketNonUniqueMutations += 1
+                        }
+                    #endif
                     if change.becameEmpty {
-                        buckets.removeValue(forKey: scopeID)
-                        if buckets.isEmpty {
+                        outboundScopesByObserver[grant.observer]?.removeValue(forKey: scopeID)
+                        if outboundScopesByObserver[grant.observer]?.isEmpty == true {
                             outboundScopesByObserver.removeValue(forKey: grant.observer)
-                        } else {
-                            outboundScopesByObserver[grant.observer] = buckets
                         }
                         removedOutboundScopesByObserver[grant.observer, default: []].insert(scopeID)
-                    } else {
-                        buckets[scopeID] = bucket
-                        outboundScopesByObserver[grant.observer] = buckets
-                        if change.becameSingle, outboundFreshnessByObserver[grant.observer]?.allScopesConsented == false {
-                            removedOutboundScopesByObserver[grant.observer, default: []].insert(scopeID)
-                        }
+                    } else if change.becameSingle, outboundFreshnessByObserver[grant.observer]?.allScopesConsented == false {
+                        removedOutboundScopesByObserver[grant.observer, default: []].insert(scopeID)
                     }
                 }
-                if var targetBuckets = inboundScopesByTarget[grant.target], var targetBucket = targetBuckets[scopeID] {
-                    let change = targetBucket.remove(peerSessionID: grant.observer.sessionID)
+                if let change = inboundScopesByTarget[grant.target]?[scopeID]?.remove(peerSessionID: grant.observer.sessionID) {
+                    #if DEBUG
+                        if change.wasNonUnique {
+                            test_scopedLinkBucketNonUniqueMutations += 1
+                        }
+                    #endif
                     if change.becameEmpty {
-                        targetBuckets.removeValue(forKey: scopeID)
-                        if targetBuckets.isEmpty {
+                        inboundScopesByTarget[grant.target]?.removeValue(forKey: scopeID)
+                        if inboundScopesByTarget[grant.target]?.isEmpty == true {
                             inboundScopesByTarget.removeValue(forKey: grant.target)
-                        } else {
-                            inboundScopesByTarget[grant.target] = targetBuckets
                         }
                         removedInboundScopesByTarget[grant.target, default: []].insert(scopeID)
-                    } else {
-                        targetBuckets[scopeID] = targetBucket
-                        inboundScopesByTarget[grant.target] = targetBuckets
-                        if change.becameSingle, inboundFreshnessByTarget[grant.target]?.allScopesConsented == false {
-                            removedInboundScopesByTarget[grant.target, default: []].insert(scopeID)
-                        }
+                    } else if change.becameSingle, inboundFreshnessByTarget[grant.target]?.allScopesConsented == false {
+                        removedInboundScopesByTarget[grant.target, default: []].insert(scopeID)
                     }
                 }
             }

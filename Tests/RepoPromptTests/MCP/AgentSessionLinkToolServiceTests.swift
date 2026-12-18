@@ -8534,6 +8534,7 @@ final class AgentSessionLinkPeerMessagingIntegrationTests: XCTestCase {
         let h = makeHarness()
         defer {
             AgentSessionLinkPeerCommunication.test_beforeScopedConsentElevationInstall = nil
+            AgentSessionLinkPeerCommunication.test_onScopedConsentInstallJoin = nil
             h.tearDown()
         }
 
@@ -8566,6 +8567,8 @@ final class AgentSessionLinkPeerMessagingIntegrationTests: XCTestCase {
         final class CoalesceGate {
             var enteredFirstInstall = false
             var enteredContinuation: CheckedContinuation<Void, Never>?
+            var secondJoinedInFlightInstall = false
+            var joinedContinuation: CheckedContinuation<Void, Never>?
             var releaseContinuation: CheckedContinuation<Void, Never>?
             var secondFinishedEarly = false
         }
@@ -8577,6 +8580,11 @@ final class AgentSessionLinkPeerMessagingIntegrationTests: XCTestCase {
             await withCheckedContinuation { continuation in
                 gate.releaseContinuation = continuation
             }
+        }
+        AgentSessionLinkPeerCommunication.test_onScopedConsentInstallJoin = {
+            gate.secondJoinedInFlightInstall = true
+            gate.joinedContinuation?.resume()
+            gate.joinedContinuation = nil
         }
 
         let firstInstallTask = Task { @MainActor in
@@ -8606,9 +8614,19 @@ final class AgentSessionLinkPeerMessagingIntegrationTests: XCTestCase {
             return result
         }
 
-        for _ in 0 ..< 10 {
-            await Task.yield()
+        if !gate.secondJoinedInFlightInstall {
+            await withCheckedContinuation { continuation in
+                if gate.secondJoinedInFlightInstall {
+                    continuation.resume()
+                } else {
+                    gate.joinedContinuation = continuation
+                }
+            }
         }
+        XCTAssertTrue(
+            gate.secondJoinedInFlightInstall,
+            "concurrent authorization must explicitly join the in-flight scoped-consent setup task"
+        )
         XCTAssertFalse(
             gate.secondFinishedEarly,
             "concurrent authorization must wait for in-flight scoped-consent + elevation setup to complete"

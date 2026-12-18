@@ -426,6 +426,9 @@ enum AgentSessionLinkPeerCommunication {
         /// Test hook invoked inside `ensureScopedLinkConsent` right before installing capability
         /// elevation so concurrent authorization coalescing can be tested deterministically.
         static var test_beforeScopedConsentElevationInstall: (@MainActor () async -> Void)?
+        /// Test hook invoked synchronously when a concurrent caller joins an in-flight
+        /// `ensureScopedLinkConsent` setup task.
+        static var test_onScopedConsentInstallJoin: (@MainActor () -> Void)?
         /// Counts individual restored-reference gate checks across sends/projections for O(1) tests.
         static var test_restoredBlockedCheckVisits = 0
     #endif
@@ -478,6 +481,9 @@ enum AgentSessionLinkPeerCommunication {
         }
         let key = ObjectIdentifier(bridge)
         if let inFlight = scopedConsentInstallTaskByBridge[key] {
+            #if DEBUG
+                test_onScopedConsentInstallJoin?()
+            #endif
             return await inFlight.value
         }
         let task = Task<Bool, Never> { @MainActor [weak bridge] in

@@ -4339,6 +4339,7 @@ extension DomainAgentSessionLinkAuthorityTests {
         ])
         let syncBeforeSharedInsert = await authority.test_outboundFreshnessSyncCalls
         let visitsBeforeSharedInsert = await authority.test_outboundFreshnessScopeVisits
+        let nonUniqueBeforeSharedInsert = await authority.test_scopedLinkBucketNonUniqueMutations
         for target in sharedTargets {
             _ = try await activateLink(
                 authority,
@@ -4350,16 +4351,29 @@ extension DomainAgentSessionLinkAuthorityTests {
         }
         let syncAfterSharedInsert = await authority.test_outboundFreshnessSyncCalls
         let visitsAfterSharedInsert = await authority.test_outboundFreshnessScopeVisits
+        let nonUniqueAfterSharedInsert = await authority.test_scopedLinkBucketNonUniqueMutations
         XCTAssertEqual(syncAfterSharedInsert - syncBeforeSharedInsert, 1, "73 links sharing one scope must sync freshness once on insert")
         XCTAssertEqual(visitsAfterSharedInsert - visitsBeforeSharedInsert, 1)
+        XCTAssertEqual(
+            nonUniqueAfterSharedInsert - nonUniqueBeforeSharedInsert,
+            0,
+            "73 links sharing one scope must mutate ScopedLinkBucket in place with zero non-unique CoW copies on insert"
+        )
 
         let syncBeforeSharedTeardown = await authority.test_outboundFreshnessSyncCalls
         let visitsBeforeSharedTeardown = await authority.test_outboundFreshnessScopeVisits
+        let nonUniqueBeforeSharedTeardown = await authority.test_scopedLinkBucketNonUniqueMutations
         _ = await authority.invalidateSession(sessionID: scopedHubShared.sessionID, reason: .sessionDeleted)
         let syncAfterSharedTeardown = await authority.test_outboundFreshnessSyncCalls
         let visitsAfterSharedTeardown = await authority.test_outboundFreshnessScopeVisits
+        let nonUniqueAfterSharedTeardown = await authority.test_scopedLinkBucketNonUniqueMutations
         XCTAssertEqual(syncAfterSharedTeardown - syncBeforeSharedTeardown, 1, "bulk teardown must batch freshness sync once per observer")
         XCTAssertEqual(visitsAfterSharedTeardown - visitsBeforeSharedTeardown, 0)
+        XCTAssertEqual(
+            nonUniqueAfterSharedTeardown - nonUniqueBeforeSharedTeardown,
+            0,
+            "73-link shared-scope bulk teardown must mutate ScopedLinkBucket in place with zero non-unique CoW copies"
+        )
 
         // 3. Scoped 73-link Observe hub (73 distinct scopes): bulk teardown batches 1 sync with 0 scope visits (never N(N-1)/2 = 2628)!
         let scopedHubDistinct = makeEndpoint(windowID: 20)
