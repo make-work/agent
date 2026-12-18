@@ -256,6 +256,7 @@ package actor DomainAgentSessionLinkAuthority {
 
     private struct SendLedgerEntry {
         let lease: DomainAgentSessionLinkLease
+        let managementElevationID: UUID?
         let reservation: DomainAgentSessionLinkSendReservation
         var isCommitted: Bool
         var receipt: RetainedReceipt?
@@ -477,20 +478,26 @@ package actor DomainAgentSessionLinkAuthority {
         for edit in pairReservations.values where changed.contains(edit.expected.key.lowID) || changed.contains(edit.expected.key.highID) {
             abandonPairEdit(edit)
         }
-        return refreshCommunication(affected)
+        return refreshCommunication(affected, communicationOnly: true)
     }
 
     /// Invoke after replacing the consent input and at the existing expiry boundary.
     /// Until then a stale scoped page is suppressed, never repaired by a read.
     @discardableResult
     package func refreshCommunicationConsent() -> Set<DomainAgentSessionLinkEndpointIdentity> {
-        refreshCommunication(communication.scopedPairs)
+        // Source consent also gates observation grants and their catalog surface.
+        refreshCommunication(communication.scopedPairs, communicationOnly: false)
     }
 
-    private func refreshCommunication(_ pairs: Set<DomainAgentSessionLinkPairKey>) -> Set<DomainAgentSessionLinkEndpointIdentity> {
+    private func refreshCommunication(
+        _ pairs: Set<DomainAgentSessionLinkPairKey>, communicationOnly: Bool
+    ) -> Set<DomainAgentSessionLinkEndpointIdentity> {
         let touched = reconcile(pairs, committed: false)
         if !touched.isEmpty {
-            publish(.init(kind: .targetStateChanged, authorityRevision: advanceAuthorityRevision(), affectedEndpoints: touched))
+            publish(.init(
+                kind: .targetStateChanged, authorityRevision: advanceAuthorityRevision(),
+                affectedEndpoints: touched, communicationOnly: communicationOnly
+            ))
         }
         return touched
     }
@@ -501,12 +508,17 @@ package actor DomainAgentSessionLinkAuthority {
         let date = now()
         var touched: Set<DomainAgentSessionLinkEndpointIdentity> = []
         var freshnessChanges: Set<DomainAgentSessionLinkEndpointIdentity> = []
+        var membershipChanges: [(DomainAgentSessionLinkPairKey, Int)] = []
         for pair in pairs {
             if committed, let edit = pairReservations[pair] { abandonPairEdit(edit) }
             let grants = (communication.ids[pair] ?? []).compactMap { links[$0]?.grant }
-            communication.reconcile(pair, grants: grants, consent: scopeConsent, at: date, touched: &touched, freshnessChanges: &freshnessChanges)
+            communication.reconcile(
+                pair, grants: grants, consent: scopeConsent, at: date,
+                touched: &touched, freshnessChanges: &freshnessChanges, membershipChanges: &membershipChanges
+            )
         }
         communication.finish(committed ? pairs : [], touched: touched, freshnessChanges: freshnessChanges)
+        communicationReadiness.updatePeers(membershipChanges, keys: communication.peerIDs(for:))
         return touched
     }
 
@@ -2164,6 +2176,11 @@ package actor DomainAgentSessionLinkAuthority {
         let retained = sendLedger.values.filter(\.isSettled).count
         guard retained < Self.retainedSendOutcomeLimit else { return .retainedOutcomeLimitReached }
 
+        // A restricted grant can authorize send natively but need elevation for managed framing.
+        // Choose framing from the very token we retain; never refresh an already elevated lease.
+        guard let grant = links[lease.linkID]?.grant else { return .rejected(.linkRevoked) }
+        let nativeManagement = grant.capabilities.contains(.manage)
+        let managementElevationID = nativeManagement ? nil : lease.elevationID ?? capabilityElevation?.token(for: lease.observer.sessionID)
         let reservation = DomainAgentSessionLinkSendReservation(
             id: UUID(),
             linkID: lease.linkID,
@@ -2171,9 +2188,13 @@ package actor DomainAgentSessionLinkAuthority {
             observerSessionID: lease.observer.sessionID,
             targetSessionID: lease.target.sessionID,
             idempotencyKey: trimmedKey,
-            messageDigest: messageDigest
+            messageDigest: messageDigest,
+            hasManagement: nativeManagement || managementElevationID != nil
         )
-        sendLedger[key] = SendLedgerEntry(lease: lease, reservation: reservation, isCommitted: false, receipt: nil)
+        sendLedger[key] = SendLedgerEntry(
+            lease: lease, managementElevationID: managementElevationID,
+            reservation: reservation, isCommitted: false, receipt: nil
+        )
         sendLedgerOrder.append(key)
         return .reserved(reservation)
     }
@@ -2314,17 +2335,12 @@ package actor DomainAgentSessionLinkAuthority {
             }
             return .linkRevoked
         }
-        if requiresManagement, !effectiveCapabilities(of: record.grant).contains(.manage) {
-            if let entry = sendLedger[key], entry.reservation.id == reservation.id, !entry.isCommitted {
-                sendLedger.removeValue(forKey: key)
-                sendLedgerOrder.removeAll { $0 == key }
-            }
-            return .managementRevoked
-        }
         guard var entry = sendLedger[key], entry.reservation.id == reservation.id else {
             return .unknownReservation
         }
-        if let token = entry.lease.elevationID, capabilityElevation?.token(for: entry.lease.observer.sessionID) != token {
+        let requiredElevation = entry.lease.elevationID ?? (requiresManagement ? entry.managementElevationID : nil)
+        let elevationRevoked = requiredElevation.map { capabilityElevation?.token(for: entry.lease.observer.sessionID) != $0 } ?? false
+        if (requiresManagement && !entry.reservation.hasManagement) || elevationRevoked {
             if !entry.isCommitted {
                 sendLedger[key] = nil
                 sendLedgerOrder.removeAll { $0 == key }
@@ -2709,6 +2725,7 @@ package actor DomainAgentSessionLinkAuthority {
         links.removeAll()
         activeObservers.removeAll()
         communication = .init()
+        communicationReadiness.clearInventories()
         pairReservations.removeAll()
         authorizationLinks.removeAll()
         outboundLinksByEndpoint.removeAll()

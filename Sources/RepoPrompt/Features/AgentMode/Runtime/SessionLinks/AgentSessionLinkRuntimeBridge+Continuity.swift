@@ -83,7 +83,7 @@ extension AgentSessionLinkRuntimeBridge {
     /// oversee — MCP control attaching, the effective task-label role changing — without its endpoint
     /// identity changing at all, so neither the stale-endpoint sweep nor identity revalidation would
     /// ever notice.
-    func noteCandidateReadinessChanged(sessionID: UUID? = nil) {
+    func noteCandidateReadinessChanged(sessionID: UUID? = nil, toolDisabled: Bool = false) {
         guard !isFrozenForTermination else { return }
         launchCoordinator?.markDirty()
         requestCandidatePresentationRefresh()
@@ -91,7 +91,9 @@ extension AgentSessionLinkRuntimeBridge {
         guard !ids.isEmpty else { return }
         // Capture the negative edge in this didSet turn, not in the queued audit. A
         // same-turn recovery must not make a previously issued proof usable again.
-        let sample = authority.communicationReadiness.sample(communicationEligibility(for: ids))
+        let sample = authority.communicationReadiness.sample(
+            toolDisabled ? Dictionary(uniqueKeysWithValues: ids.map { ($0, nil) }) : communicationEligibility(for: ids)
+        )
         Task { @MainActor [weak self] in
             await self?.auditObserverEligibility(sample, sessionID: sessionID)
         }

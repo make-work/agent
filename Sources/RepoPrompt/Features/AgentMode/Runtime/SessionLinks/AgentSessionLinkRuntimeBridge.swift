@@ -799,17 +799,7 @@ final class AgentSessionLinkRuntimeBridge {
             self?.noteCandidateReadinessChanged()
         }
         observeBindingChangesIfNeeded()
-        if communicationAvailability == nil {
-            let tools = ToolAvailabilityStore.shared
-            communicationAvailability = tools.$disabledTools.combineLatest(tools.$globallySuppressedTools)
-                .map { disabled, suppressed in
-                    disabled.contains(MCPWindowToolName.agentSessionLink) || suppressed.contains(MCPWindowToolName.agentSessionLink)
-                }
-                .removeDuplicates().dropFirst()
-                .sink { [weak self] _ in
-                    Task { @MainActor in self?.noteCandidateReadinessChanged() }
-                }
-        }
+        observeCommunicationAvailability(.shared)
         startChangeFeedIfNeeded()
         // An attach can arrive *after* the store load, the restore gate, or a discovery level already
         // settled. Republishing the current level and marking reconciliation dirty is what keeps a
@@ -819,6 +809,24 @@ final class AgentSessionLinkRuntimeBridge {
         Task { @MainActor [weak self] in
             await self?.requestProjectionRefresh()
         }
+    }
+
+    func observeCommunicationAvailability(_ tools: ToolAvailabilityStore) {
+        guard communicationAvailability == nil else { return }
+        let name = MCPWindowToolName.agentSessionLink
+        communicationToolEnabled = { tools.isEnabled(name) }
+        communicationAvailability = tools.$disabledTools.combineLatest(tools.$globallySuppressedTools)
+            .map { disabled, suppressed in disabled.contains(name) || suppressed.contains(name) }
+            .removeDuplicates().dropFirst()
+            .sink { [weak self] disabled in
+                // @Published sends in willSet. Fence the proposed loss now; only a
+                // post-set audit of the live store and bindings can restore eligibility.
+                if disabled {
+                    MainActor.assumeIsolated { self?.noteCandidateReadinessChanged(toolDisabled: true) }
+                } else {
+                    Task { @MainActor [weak self] in self?.noteCandidateReadinessChanged() }
+                }
+            }
     }
 
     /// Qualifies passive row preparation without inventing an endpoint or accepting duplicate claims.
@@ -865,6 +873,9 @@ final class AgentSessionLinkRuntimeBridge {
 
     func applyChangeEvent(_ event: DomainAgentSessionLinkChangeEvent) async {
         if event.communicationOnly {
+            // Peer readiness is already reflected in the index, not the observation catalog.
+            // Even a redundant relist advances the watermark of an in-flight self_noop offer.
+            guard event.kind != .targetStateChanged else { return }
             await refreshCommunicationProjection(for: event.affectedEndpoints)
             return
         }

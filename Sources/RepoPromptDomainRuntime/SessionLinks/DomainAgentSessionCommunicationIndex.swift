@@ -92,7 +92,7 @@ struct DomainAgentSessionCommunicationIndex {
     /// needed to clear a replaced incarnation even when its final record is gone.
     mutating func reconcile(
         _ key: Pair, grants: [Grant], consent: DomainDelegationScopeLinkConsent?, at date: Date,
-        touched: inout Set<Endpoint>, freshnessChanges: inout Set<Endpoint>
+        touched: inout Set<Endpoint>, freshnessChanges: inout Set<Endpoint>, membershipChanges: inout [(Pair, Int)]
     ) {
         let previous = visible[key]
         let scopes = Set(grants.compactMap(\.sourceScopeID))
@@ -123,11 +123,15 @@ struct DomainAgentSessionCommunicationIndex {
         if let previous, !allowed || previous.0 != low || previous.1 != high {
             previous.2.revoke()
             visible[key] = nil
+            membershipChanges.append((key, -1))
             if inventories[previous.0]?.update(nil, for: key.highID) == true { touched.insert(previous.0) }
             if inventories[previous.1]?.update(nil, for: key.lowID) == true { touched.insert(previous.1) }
         }
         guard allowed, let low, let high else { return }
-        if visible[key] == nil { visible[key] = (low, high, .init()) }
+        if visible[key] == nil {
+            visible[key] = (low, high, .init())
+            membershipChanges.append((key, 1))
+        }
         let references = Set(valid.map(\.reference))
         for (caller, peer) in [(low, high), (high, low)] {
             let row = Page.Peer(
@@ -150,6 +154,12 @@ struct DomainAgentSessionCommunicationIndex {
         }
     }
 
+    /// A batch may replace an incarnation in either pair order. Publish only the
+    /// final visible keys for each session, never the retired binding's inventory.
+    func peerIDs(for id: UUID) -> [UUID] {
+        eligible[id].flatMap { inventories[$0]?.keys } ?? []
+    }
+
     func page(
         _ endpoint: Endpoint, offset: Int, limit: Int, consent: DomainDelegationScopeLinkConsent?, at date: Date,
         readiness: DomainAgentSessionCommunicationReadiness
@@ -164,7 +174,7 @@ struct DomainAgentSessionCommunicationIndex {
             items.append(row)
         }
         // A withdrawn peer beyond this page still invalidates the count and cursor.
-        guard readiness.permitsPage(endpoint.sessionID, containsPeer: { inventory.entries[$0] != nil }) else { return nil }
+        guard readiness.permitsPage(endpoint.sessionID) else { return nil }
         return Page(communicationRevision: inventory.revision, eligiblePeerCount: inventory.keys.count, items: items)
     }
 

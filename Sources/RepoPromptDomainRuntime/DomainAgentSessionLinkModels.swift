@@ -1066,6 +1066,8 @@ package struct DomainAgentSessionLinkSendReservation: Hashable, Sendable {
     package let targetSessionID: UUID
     package let idempotencyKey: String
     package let messageDigest: String
+    /// Whether this reservation pinned Manage for the target's delivery framing.
+    package let hasManagement: Bool
 
     package init(
         id: UUID,
@@ -1074,7 +1076,8 @@ package struct DomainAgentSessionLinkSendReservation: Hashable, Sendable {
         observerSessionID: UUID,
         targetSessionID: UUID,
         idempotencyKey: String,
-        messageDigest: String
+        messageDigest: String,
+        hasManagement: Bool = false
     ) {
         self.id = id
         self.linkID = linkID
@@ -1083,6 +1086,7 @@ package struct DomainAgentSessionLinkSendReservation: Hashable, Sendable {
         self.targetSessionID = targetSessionID
         self.idempotencyKey = idempotencyKey
         self.messageDigest = messageDigest
+        self.hasManagement = hasManagement
     }
 }
 

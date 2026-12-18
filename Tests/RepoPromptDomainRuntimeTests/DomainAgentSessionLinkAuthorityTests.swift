@@ -314,6 +314,58 @@ final class DomainAgentSessionLinkAuthorityTests: XCTestCase {
         XCTAssertEqual(try fresh?.withLiveProof { true }, true)
     }
 
+    func testCommunicationReadsStayBoundedWithTenThousandPendingLossesAndHiddenWithdrawals() async throws {
+        let authority = makeAuthority()
+        let readiness = authority.communicationReadiness
+        let hub = makeEndpoint()
+        let peers = (2...4).map { makeEndpoint(windowID: $0) }.sorted { $0.sessionID.uuidString < $1.sessionID.uuidString }
+        let first = peers[0], hidden = peers[1], late = peers[2]
+        await authority.updateCommunicationEligibility([
+            hub.sessionID: hub, first.sessionID: first, hidden.sessionID: hidden, late.sessionID: late
+        ])
+        try await activateLink(authority, observer: hub, target: first)
+        try await activateLink(authority, observer: hub, target: hidden)
+        _ = readiness.sample(Dictionary(uniqueKeysWithValues: (0..<10_000).map { _ in (UUID(), nil) }))
+        #if DEBUG
+            let baseline = readiness.test_inventoryVisits
+        #endif
+        let count = await authority.communicationPage(for: hub, limit: 0)
+        let prefix = await authority.communicationPage(for: hub, limit: 1)
+        let proof = await authority.communicationProof(sender: hub, destinationSessionID: first.sessionID)
+        XCTAssertEqual(count?.eligiblePeerCount, 2)
+        XCTAssertEqual(count?.items, [])
+        XCTAssertEqual(prefix?.items.map(\.endpoint), [first])
+        XCTAssertNotNil(proof)
+        #if DEBUG
+            // One readiness lookup per page, including both count-only checks for proof selection.
+            XCTAssertEqual(readiness.test_inventoryVisits - baseline, 4)
+        #endif
+
+        let loss = readiness.sample([hidden.sessionID: nil])
+        let repeated = readiness.sample([hidden.sessionID: nil])
+        let stalePrefix = await authority.communicationPage(for: hub, limit: 1)
+        let staleCount = await authority.communicationPage(for: hub, limit: 0)
+        XCTAssertNil(stalePrefix)
+        XCTAssertNil(staleCount)
+        XCTAssertEqual(try proof?.withLiveProof { true }, true, "The veto affects counts, not an unrelated pair's proof")
+
+        // A new edge to an already withdrawn endpoint inherits its veto. Acknowledging
+        // the first loss must neither clear that veto nor leave a duplicate behind.
+        let lateLoss = readiness.sample([late.sessionID: nil])
+        let grant = try await activateLink(authority, observer: hub, target: late)
+        await authority.applyCommunicationReadiness(loss)
+        await authority.applyCommunicationReadiness(repeated)
+        let stillStale = await authority.communicationPage(for: hub, limit: 0)
+        XCTAssertNil(stillStale)
+        _ = await authority.revoke(linkID: grant.id, generation: grant.generation, reason: .userRequested)
+        let reduced = await authority.communicationPage(for: hub)
+        XCTAssertEqual(reduced?.items.map(\.endpoint), [first])
+        XCTAssertEqual(reduced?.eligiblePeerCount, 1)
+        await authority.applyCommunicationReadiness(lateLoss)
+        let settled = await authority.communicationPage(for: hub)
+        XCTAssertEqual(settled, reduced)
+    }
+
     func testIndexedHubVisibilityHiddenChangesExactIdentityAndBulkRemoval() async throws {
         let authority = makeAuthority()
         let hub = makeEndpoint()

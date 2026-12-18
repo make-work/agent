@@ -64,12 +64,62 @@ package final class DomainAgentSessionCommunicationReadiness: @unchecked Sendabl
 
     private let lock = NSLock()
     private var sequence: UInt64 = 0
-    private var pending: [UUID: UInt64] = [:]
+    /// Share the index's ordered keys (copy-on-write), not grants or a second peer graph.
+    /// Only one binding per session can be visible. A loss vetoes the caller and every
+    /// inventory containing it, even when the affected row is outside the requested page.
+    private struct Inventory {
+        var peers: [UUID] = []
+        var loss: UInt64?
+        var withdrawnPeers = 0
+    }
+
+    private var inventories: [UUID: Inventory] = [:]
+    #if DEBUG
+        private var visits = 0
+        var test_inventoryVisits: Int { lock.withLock { visits } }
+    #endif
+
+    private subscript(id: UUID) -> Inventory {
+        get {
+            #if DEBUG
+                visits += 1
+            #endif
+            return inventories[id] ?? Inventory()
+        }
+        set {
+            let empty = newValue.peers.isEmpty && newValue.loss == nil && newValue.withdrawnPeers == 0
+            inventories[id] = empty ? nil : newValue
+        }
+    }
+
+    /// Publish the index delta atomically with respect to sampling. Edges added or
+    /// removed during a pending withdrawal must inherit or shed that veto too.
+    func updatePeers(_ changes: [(DomainAgentSessionLinkPairKey, Int)], keys: (UUID) -> [UUID]) {
+        guard !changes.isEmpty else { return }
+        lock.withLock {
+            for (pair, delta) in changes {
+                let a = pair.lowID, b = pair.highID
+                self[a].peers = keys(a)
+                self[b].peers = keys(b)
+                if self[a].loss != nil { self[b].withdrawnPeers += delta }
+                if self[b].loss != nil { self[a].withdrawnPeers += delta }
+            }
+        }
+    }
+
+    func clearInventories() {
+        lock.withLock { inventories.removeAll() }
+    }
 
     package func sample(_ changes: [UUID: DomainAgentSessionLinkEndpointIdentity?]) -> Sample {
         lock.withLock {
             sequence &+= 1
-            for (id, endpoint) in changes where endpoint == nil { pending[id] = sequence }
+            for (id, endpoint) in changes where endpoint == nil {
+                if self[id].loss == nil {
+                    for peer in self[id].peers { self[peer].withdrawnPeers += 1 }
+                }
+                self[id].loss = sequence
+            }
             return Sample(owner: self, sequence: sequence, changes: changes)
         }
     }
@@ -78,9 +128,8 @@ package final class DomainAgentSessionCommunicationReadiness: @unchecked Sendabl
     /// once, even when several recoveries were sampled before the first acknowledgment.
     func withdrawals(for sample: Sample) -> Set<UUID> {
         lock.withLock {
-            guard !pending.isEmpty else { return [] }
-            return Set(sample.changes.keys.filter { id in
-                guard let loss = pending[id] else { return false }
+            Set(sample.changes.keys.filter { id in
+                guard let loss = self[id].loss else { return false }
                 return loss <= sample.sequence
             })
         }
@@ -89,22 +138,27 @@ package final class DomainAgentSessionCommunicationReadiness: @unchecked Sendabl
     func acknowledge(_ ids: Set<UUID>, through sample: Sample) {
         lock.withLock {
             for id in ids {
-                if let loss = pending[id], loss <= sample.sequence { pending[id] = nil }
+                guard let loss = self[id].loss, loss <= sample.sequence else { continue }
+                for peer in self[id].peers { self[peer].withdrawnPeers -= 1 }
+                self[id].loss = nil
             }
         }
     }
 
-    func permitsPage(_ caller: UUID, containsPeer: (UUID) -> Bool) -> Bool {
-        lock.withLock { pending.isEmpty || (pending[caller] == nil && !pending.keys.contains(where: containsPeer)) }
+    func permitsPage(_ caller: UUID) -> Bool {
+        lock.withLock {
+            let inventory = self[caller]
+            return inventory.loss == nil && inventory.withdrawnPeers == 0
+        }
     }
 
     func permitsPair(_ first: UUID, _ second: UUID) -> Bool {
-        lock.withLock { pending[first] == nil && pending[second] == nil }
+        lock.withLock { self[first].loss == nil && self[second].loss == nil }
     }
 
     fileprivate func withReadyPair<T>(_ first: UUID, _ second: UUID, _ body: () throws -> T) throws -> T {
         try lock.withLock {
-            guard pending[first] == nil, pending[second] == nil else { throw DomainAgentSessionLinkError.linkRevoked }
+            guard self[first].loss == nil, self[second].loss == nil else { throw DomainAgentSessionLinkError.linkRevoked }
             return try body()
         }
     }

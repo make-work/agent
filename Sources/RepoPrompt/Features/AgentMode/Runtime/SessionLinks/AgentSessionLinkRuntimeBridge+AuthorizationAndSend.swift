@@ -1042,10 +1042,6 @@ extension AgentSessionLinkRuntimeBridge {
         // incarnation that was granted the link.
         guard let observer = await authorizedObserver(target: target, host: host) else { return .rejected(.denied) }
 
-        // Managed task assignment includes idle sends and create_lane's first task, not just
-        // steer. Sample exact management authority and require it again at the final dispatch fence.
-        let managedTargets = await authority.managedObservationTargetsIfValid(leases: [target.lease])
-        let requiresManagement = delivery == .managedSteer || managedTargets?.contains(target.candidate.sessionID) == true
         let disposition = await authority.beginSend(
             lease: target.lease,
             idempotencyKey: idempotencyKey,
@@ -1084,6 +1080,8 @@ extension AgentSessionLinkRuntimeBridge {
             }
         }
 
+        // Idle sends and create_lane's first task use the same pinned Manage proof as the commit fence.
+        let requiresManagement = delivery == .managedSteer || reservation.hasManagement
         var request = AgentSessionLinkSendRequest(
             linkID: target.lease.linkID,
             linkGeneration: target.lease.linkGeneration,

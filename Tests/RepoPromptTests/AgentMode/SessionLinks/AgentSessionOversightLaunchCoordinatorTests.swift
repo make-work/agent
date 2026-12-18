@@ -327,6 +327,59 @@ final class AgentSessionOversightLaunchCoordinatorTests: XCTestCase {
         await fixture.store.serializationBarrier()
     }
 
+    func testPublishedToolWithdrawalFencesPendingAndRegisteredProofsAcrossSameTurnRecovery() async throws {
+        try seedLinkRows([pair])
+        let fixture = makeFixture()
+        defer { fixture.bridge.freezeForTermination() }
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: "link-readiness-\(UUID())"))
+        let tools = ToolAvailabilityStore(defaults: defaults)
+        let name = MCPWindowToolName.agentSessionLink
+        fixture.bridge.observeCommunicationAvailability(tools)
+        let a = makeReadyCandidate(windowID: 1, sessionID: observerSessionID)
+        let b = makeReadyCandidate(windowID: 2, sessionID: targetSessionID)
+        replaceTopology(fixture, with: [a, b])
+        let authority = fixture.authority
+
+        @MainActor func checkWithdrawal() async throws {
+            guard let before = await authority.communicationPage(for: a.domainEndpoint),
+                  let forward = await authority.communicationProof(sender: a.domainEndpoint, destinationSessionID: b.sessionID),
+                  let inverse = await authority.communicationProof(sender: b.domainEndpoint, destinationSessionID: a.sessionID)
+            else { return XCTFail("Missing pre-withdrawal membership") }
+            for proof in [forward, inverse] {
+                XCTAssertTrue(try proof.withLiveProof { true })
+            }
+            tools.debugDisableAndReenableWithoutPersistenceForTesting(name)
+            // Both publications completed without yielding to a queued audit.
+            for proof in [forward, inverse] {
+                XCTAssertThrowsError(try proof.withLiveProof { true })
+            }
+            try await AsyncTestWait.waitUntil("Tool recovery installed a new membership") {
+                guard let page = await authority.communicationPage(for: a.domainEndpoint) else { return false }
+                return page.eligiblePeerCount == 1 && page.communicationRevision > before.communicationRevision
+            }
+            for proof in [forward, inverse] {
+                XCTAssertThrowsError(try proof.withLiveProof { true })
+                let recovered = await authority.communicationProof(sender: proof.sender, destinationSessionID: proof.recipient.sessionID)
+                let fresh = try XCTUnwrap(recovered)
+                XCTAssertEqual(try fresh.withLiveProof { fresh.reference }, proof.reference)
+            }
+        }
+
+        var checkedPending = false
+        fixture.bridge.test_afterActivationBeforeDeletionFence = { _ in
+            fixture.bridge.test_afterActivationBeforeDeletionFence = nil
+            do {
+                try await checkWithdrawal()
+                checkedPending = true
+            } catch { XCTFail("Pending membership: \(error)") }
+        }
+        await fixture.bridge.bootstrapIntentStore(fixture.store)
+        await fixture.bridge.test_settleLaunchReconciliation()
+        XCTAssertTrue(checkedPending)
+        XCTAssertEqual(fixture.bridge.test_launchEntryState(for: pair), .active)
+        try await checkWithdrawal()
+    }
+
     private enum ComputerUseInput: CaseIterable {
         case arming, pending, controller
 

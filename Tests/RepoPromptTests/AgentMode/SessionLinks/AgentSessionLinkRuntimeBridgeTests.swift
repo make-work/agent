@@ -716,9 +716,7 @@ final class AgentSessionLinkRuntimeBridgeTests: XCTestCase {
                 let commit = await commitAuthorization()
                 sendCommitOutcomes.append(commit)
                 await afterSendCommit?()
-                guard commit == .committed else {
-                    return .blocked(commit == .shuttingDown ? .shuttingDown : .linkRevoked)
-                }
+                guard commit == .committed else { return .blocked(commit.refusal) }
                 if readsLivenessAfterCommit {
                     let postCommitLiveness = liveness()
                     sendLivenessReadings.append(postCommitLiveness)
@@ -6939,6 +6937,64 @@ final class AgentSessionLinkRuntimeBridgeTests: XCTestCase {
         }
     }
 
+    func testVersion1ManagedFramingCannotBorrowRestoredFullAccessAtCommit() async {
+        for drained in [false, true] {
+            let fixture = makeFixture()
+            let observer = fixture.observer.domainEndpoint
+            let target = fixture.target.domainEndpoint
+            guard case let .reserved(reservation, _) = await fixture.authority.reserveLink(
+                observer: observer, target: target, capabilities: DomainAgentSessionLinkCapability.version1
+            ), case .activated = await fixture.authority.activateLink(
+                reservation: reservation, initialSnapshot: fixture.host.agentSessionLinkObservationSnapshot(for: fixture.target),
+                sourcePublicationSequence: 1
+            ) else { return XCTFail("Expected a restricted link") }
+
+            // Send itself is native. A separate Manage authorization supplies only the framing proof.
+            fixture.bridge.delegationScopes.isGlobalAutoApproveEnabled = { true }
+            guard case .success = await fixture.bridge.authorizeTarget(
+                operation: .monitorSteer, observerEndpoint: observer, targetSessionID: target.sessionID,
+                allowLinkEstablishment: false
+            ), let send = await authorizedSendTarget(fixture) else { return XCTFail("Expected elevated Manage and native send") }
+            XCTAssertEqual(send.lease.capability, .sendWhenIdle)
+            if drained {
+                stageBusyTarget(fixture)
+                let queued = await queueSend(fixture)
+                XCTAssertEqual(queued, .queued(replaced: false, duplicate: false))
+                XCTAssertTrue(fixture.bridge.hasPendingSend(on: send.lease.reference))
+            }
+            stageReadyTarget(fixture)
+            defer { fixture.host.beforeSendCommit = nil }
+            fixture.host.beforeSendCommit = {
+                fixture.host.beforeSendCommit = nil
+                self.withdrawFullAccess(fixture, restore: true)
+            }
+            if drained {
+                fixture.bridge.notePendingSendReadiness(forTargetSession: target.sessionID)
+                await settleDrains { !fixture.bridge.hasPendingSend(on: send.lease.reference) }
+                XCTAssertFalse(fixture.bridge.hasPendingSend(on: send.lease.reference))
+                let projection = fixture.bridge.pendingSendProjection(for: send.lease)
+                XCTAssertEqual(projection.lastResult?.outcome, .failed(.managementRevoked))
+            } else {
+                let result = await fixture.bridge.send(target: send, message: "ship it", idempotencyKey: "key-1")
+                XCTAssertEqual(result, .blocked(.managementRevoked))
+            }
+            XCTAssertEqual(fixture.host.sendRequests.last?.request.framing, .management)
+            XCTAssertEqual(fixture.host.sendCommitOutcomes, [.managementRevoked])
+            let ledger = await fixture.authority.snapshot()
+            XCTAssertEqual(ledger.inFlightSendCount, 0)
+            XCTAssertEqual(ledger.retainedSendOutcomeCount, 0)
+
+            // A fresh reservation can use the new elevation or send ordinary coordination without it.
+            if !drained { withdrawFullAccess(fixture, restore: false) }
+            guard case let .receipt(receipt) = await fixture.bridge.send(
+                target: send, message: "ship it", idempotencyKey: "key-1"
+            ) else { return XCTFail("The refused key must remain reusable") }
+            XCTAssertFalse(receipt.duplicate)
+            XCTAssertEqual(fixture.host.sendRequests.last?.request.framing, drained ? .management : .coordination)
+            XCTAssertEqual(fixture.host.sendCommitOutcomes, [.managementRevoked, .committed])
+        }
+    }
+
     func testQueuedObserveSendCannotBorrowRestoredFullAccessAtIdleOrCommit() async throws {
         for withdrawAtCommit in [false, true] {
             let fixture = makeFixture()
@@ -8473,6 +8529,28 @@ final class AgentSessionLinkRuntimeBridgeTests: XCTestCase {
         XCTAssertEqual(activeLinks, 1, "only the new observer's link survives the drift")
         let survivor = await linkReference(fixture, observer: secondObserver.sessionID)
         XCTAssertNotNil(survivor)
+    }
+
+    func testCommunicationReadinessRollbackDoesNotInvalidateObservationCatalog() async throws {
+        let fixture = makeFixture()
+        fixture.bridge.test_startChangeFeed()
+        guard case .added = await addLink(fixture) else { return XCTFail("add failed") }
+        _ = try await awaitInvalidations(
+            fixture, count: Self.invalidationsPerMembershipChange * 2, "both add invalidations"
+        )
+
+        // Model the two peer samples from a reversible deletion. Both change the peer
+        // index, but neither changes the outbound grant that advertises self_noop.
+        let observer = fixture.observer.domainEndpoint
+        let target = fixture.target.domainEndpoint
+        let endpoints = Set([observer, target])
+        await fixture.authority.updateCommunicationEligibility([observer.sessionID: observer, target.sessionID: target])
+        let suspended = await fixture.authority.updateCommunicationEligibility([observer.sessionID: nil])
+        let restored = await fixture.authority.updateCommunicationEligibility([observer.sessionID: observer])
+        XCTAssertEqual(suspended, endpoints)
+        XCTAssertEqual(restored, endpoints)
+        let recorded = try await drainInvalidationsBehindFence(fixture)
+        XCTAssertEqual(recorded, [], "Delayed peer readiness must not supersede a fresh tools/list")
     }
 
     /// A target running, asking for approval, and going idle changes nobody's grant, so it must
