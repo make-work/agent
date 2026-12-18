@@ -642,12 +642,12 @@ extension AgentSessionLinkRuntimeBridge {
         return await receipt(true, nil, firstTask, firstTaskReason)
     }
 
-    /// Exact-inventory proof that the granted link is still the target's only live relationship and
-    /// no send is in flight on it. Runs before preflight and again immediately before unlinking.
+    /// Prove this is the only live or saved relationship before preflight and again before unlink.
     private func retireRelationshipFence(
         targetSessionID: UUID,
-        lease: DomainAgentSessionLinkLease
+        authorization: DomainAgentSessionLinkCommitAuthorization
     ) async -> AgentSessionLaneRetireOutcome.Reason? {
+        let lease = authorization.lease
         let relationships = await authority.relationshipInventories(forSessionID: targetSessionID)
         guard relationships.inbound.items.count == 1 else { return .laneInUseInboundCount }
         guard relationships.inbound.items[0].linkID == lease.linkID else { return .laneInUseInboundLink }
@@ -659,6 +659,13 @@ extension AgentSessionLinkRuntimeBridge {
         guard await !authority.hasOtherRelationship(forSessionID: targetSessionID, excluding: lease.reference) else {
             return .laneInUseInboundCount
         }
+        // A missing or waiting endpoint can have saved relationships with no live reference.
+        let direction = AgentSessionOversightIntent(observerSessionID: lease.observer.sessionID, targetSessionID: targetSessionID)
+        if await intentStore?.hasOtherRelationship(forSessionID: targetSessionID, excluding: direction) == true {
+            return .laneInUseInboundCount
+        }
+        delegationScopes.reconcileGlobalAutoApprove()
+        guard (try? authorization.withAuthorization { true }) == true else { return .managementNotGranted }
         guard !hasPendingSend(on: lease.reference) else { return .laneInUsePending }
         return nil
     }
@@ -695,6 +702,9 @@ extension AgentSessionLinkRuntimeBridge {
         guard host.agentSessionLinkLaneProvenance(for: endpoint) == observerEndpoint.sessionID else {
             return .notRetired(sessionID: targetSessionID, reason: .notRetirable)
         }
+        guard let authorization = await managementCommitAuthorization(for: target.lease) else {
+            return .notRetired(sessionID: targetSessionID, reason: .managementNotGranted)
+        }
         #if DEBUG
             await test_afterRetireAuthorizationBeforeFence?()
         #endif
@@ -728,7 +738,7 @@ extension AgentSessionLinkRuntimeBridge {
         }
         retiringTargets.insert(endpoint)
         defer { retiringTargets.remove(endpoint) }
-        if let refusal = await retireRelationshipFence(targetSessionID: targetSessionID, lease: target.lease) {
+        if let refusal = await retireRelationshipFence(targetSessionID: targetSessionID, authorization: authorization) {
             return .notRetired(sessionID: targetSessionID, reason: refusal)
         }
         #if DEBUG
@@ -766,7 +776,7 @@ extension AgentSessionLinkRuntimeBridge {
         guard stillRetirable() else {
             return .notRetired(sessionID: targetSessionID, reason: .laneBusy)
         }
-        if let refusal = await retireRelationshipFence(targetSessionID: targetSessionID, lease: target.lease) {
+        if let refusal = await retireRelationshipFence(targetSessionID: targetSessionID, authorization: authorization) {
             return .notRetired(sessionID: targetSessionID, reason: refusal)
         }
         // The fence's awaits kept the grant live, so revalidate synchronously before unlinking.
@@ -780,7 +790,8 @@ extension AgentSessionLinkRuntimeBridge {
         let stop = await stopMonitorLink(
             observerEndpoint: observerEndpoint,
             targetEndpoint: endpoint,
-            expectedReference: target.lease.reference
+            expectedReference: target.lease.reference,
+            retirementAuthorization: authorization
         )
         switch stop {
         case .failed: return .notRetired(sessionID: targetSessionID, reason: .stopFailed)
@@ -789,6 +800,7 @@ extension AgentSessionLinkRuntimeBridge {
         }
         guard await !(host.agentSessionLinkHasBlockingPersistedLaneDescendants(endpoint: endpoint)),
               await !authority.hasOtherRelationship(forSessionID: targetSessionID),
+              await intentStore?.hasOtherRelationship(forSessionID: targetSessionID) != true,
               !isFrozenForTermination, stillRetirable()
         else { return .unlinkedNotStashed(sessionID: targetSessionID) }
         return await host.agentSessionLinkRetireLane(

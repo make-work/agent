@@ -11,8 +11,11 @@ final class AgentTabSessionSubStatesTests: XCTestCase {
         let session = AgentTabSession(tabID: UUID(), reconcileContextWindow: { _ in })
         let previous = AgentSessionLinkCandidateReadinessSignal.onChange
         defer { AgentSessionLinkCandidateReadinessSignal.onChange = previous }
+        let sessionID = UUID()
+        session.installPersistentSessionBinding(.init(tabID: session.tabID, sessionID: sessionID, workspaceID: UUID()))
         var exclusions: [Bool] = []
-        AgentSessionLinkCandidateReadinessSignal.onChange = {
+        AgentSessionLinkCandidateReadinessSignal.onChange = { changedID in
+            XCTAssertEqual(changedID, sessionID)
             exclusions.append(
                 session.codexComputerUseArmingRequestID != nil || session.isCodexComputerUseArmed
                     || session.codexControllerFeatureState?.computerUseEnabled == true

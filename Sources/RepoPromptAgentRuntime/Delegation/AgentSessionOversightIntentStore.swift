@@ -372,6 +372,9 @@ package actor AgentSessionOversightIntentStore {
     private let beforeCommit: @Sendable () throws -> Void
     private let processGeneration: UUID
     private var tokenByPair: [AgentSessionOversightIntent: AgentSessionOversightIntentToken] = [:]
+    /// Counts live intent slots, not counterparts or saved rows. A waiting Messages slot
+    /// counts separately from either direction; terminal downgrade guards have no token.
+    private var relationshipCountBySession: [UUID: Int] = [:]
     private var assertions: [AgentSessionOversightIntent: UInt64] = [:]
     /// Only the initial validated load and this outbox's own acknowledgments advance the base.
     private var savedRows: [String: OverseerContinuityRow] = [:]
@@ -480,7 +483,7 @@ package actor AgentSessionOversightIntentStore {
                 recoveryWarning = invalidIDs.isEmpty ? nil : "Invalid link entries remain preserved and inactive for recovery: \(invalidIDs.joined(separator: ", ")). Other valid rows restore normally."
                 for (row, pair) in validated {
                     savedRows[row.id] = row
-                    if !row.terminal { tokenByPair[pair] = mint(pair) }
+                    if !row.terminal { installToken(mint(pair)) }
                 }
                 didLoad = true
                 lastFailure = nil
@@ -504,6 +507,31 @@ package actor AgentSessionOversightIntentStore {
 
     private typealias Intent = AgentSessionOversightIntent
     private typealias Transition = AgentSessionOversightIntentTokenTransition
+
+    private func installToken(_ token: AgentSessionOversightIntentToken) {
+        let pair = token.pair
+        guard tokenByPair.updateValue(token, forKey: pair) == nil else { return }
+        relationshipCountBySession[pair.observerSessionID, default: 0] += 1
+        relationshipCountBySession[pair.targetSessionID, default: 0] += 1
+    }
+
+    private func removeToken(for pair: Intent) {
+        guard tokenByPair.removeValue(forKey: pair) != nil else { return }
+        for id in [pair.observerSessionID, pair.targetSessionID] {
+            relationshipCountBySession[id, default: 0] -= 1
+            if relationshipCountBySession[id] == 0 { relationshipCountBySession[id] = nil }
+        }
+    }
+
+    /// Retirement must not interpret a missing launch baseline as an empty inventory.
+    package func hasOtherRelationship(forSessionID id: UUID, excluding direction: AgentSessionOversightIntent? = nil) -> Bool {
+        guard didLoad || !mode.performsProductionFileIO else { return true }
+        let count = relationshipCountBySession[id, default: 0]
+        guard let direction, !direction.isMessages, direction.touches(sessionID: id), tokenByPair[direction] != nil else {
+            return count > 0
+        }
+        return count > 1
+    }
 
     private func review(_ intent: Intent) -> AgentSessionLinkPairReview? {
         guard let key = intent.pairKey, didLoad || !mode.performsProductionFileIO else { return nil }
@@ -550,11 +578,11 @@ package actor AgentSessionOversightIntentStore {
         let before = storeRevision
         storeRevision &+= 1
         let token = old ?? mint(pair)
-        tokenByPair[token.pair] = token
+        installToken(token)
         assertions[token.pair, default: 0] &+= 1
         var transitions = [Transition(pair: token.pair, before: old, after: token)]
         if consumesMessages {
-            tokenByPair.removeValue(forKey: messages.key)
+            removeToken(for: messages.key)
             transitions.append(.init(pair: messages.key, before: messages.token, after: nil))
         }
         var result = enqueuePair(current, before: before, transitions: transitions, chainedAdd: confirmed == nil)
@@ -592,13 +620,13 @@ package actor AgentSessionOversightIntentStore {
                 if slot.token?.pair.matchesValue(value) == true { continue }
                 storeRevision &+= 1
                 let token = mint(value)
-                tokenByPair.removeValue(forKey: slot.key)
-                tokenByPair[value] = token
+                removeToken(for: slot.key)
+                installToken(token)
                 assertions[value, default: 0] &+= 1
                 transitions.append(.init(pair: value, before: slot.token, after: token))
             } else if let old = slot.token {
                 storeRevision &+= 1
-                tokenByPair.removeValue(forKey: slot.key)
+                removeToken(for: slot.key)
                 transitions.append(.init(pair: old.pair, before: old, after: nil))
             } else if mode.performsProductionFileIO, slot.revision == nil, !slot.key.isMessages {
                 guards.append(slot.key)
@@ -635,14 +663,31 @@ package actor AgentSessionOversightIntentStore {
     package func remove(
         _ pair: AgentSessionOversightIntent,
         ifCurrent token: AgentSessionOversightIntentToken,
-        assertedAt generation: UInt64? = nil
+        assertedAt generation: UInt64? = nil,
+        retirementAuthorization: DomainAgentSessionLinkCommitAuthorization? = nil
     ) async -> AgentSessionOversightIntentMutationReceipt {
         let before = storeRevision
+        if let retirementAuthorization {
+            let lease = retirementAuthorization.lease
+            guard lease.capability == .manage, !pair.isMessages,
+                  lease.observer.sessionID == pair.observerSessionID, lease.target.sessionID == pair.targetSessionID,
+                  tokenByPair[pair] == token, !hasOtherRelationship(forSessionID: pair.targetSessionID, excluding: pair)
+            else { return receipt(.blocked, before: before, transitions: []) }
+        }
         guard let current = tokenByPair[pair] else { return receipt(.absent, before: before, transitions: []) }
         guard current == token, generation.map({ $0 == assertions[pair, default: 0] }) ?? true else {
             return receipt(.tokenMismatch, before: before, transitions: [.init(pair: pair, before: current, after: current)])
         }
-        tokenByPair.removeValue(forKey: pair)
+        if let retirementAuthorization {
+            // Linearize withdrawal against the local mutation, never against disk I/O.
+            do {
+                try retirementAuthorization.withAuthorization { removeToken(for: pair) }
+            } catch {
+                return receipt(.blocked, before: before, transitions: [])
+            }
+        } else {
+            removeToken(for: pair)
+        }
         storeRevision &+= 1
         let transitions = [AgentSessionOversightIntentTokenTransition(pair: current.pair, before: current, after: nil)]
         let operation = mode.performsProductionFileIO ? UUID() : nil
@@ -660,7 +705,7 @@ package actor AgentSessionOversightIntentStore {
         let transitions = tokenByPair.filter { $0.key.touches(sessionID: sessionID) }.map { AgentSessionOversightIntentTokenTransition(pair: $0.key, before: $0.value, after: nil) }
         guard !transitions.isEmpty else { return receipt(.unchanged, before: before, transitions: []) }
         for transition in transitions {
-            tokenByPair.removeValue(forKey: transition.pair)
+            removeToken(for: transition.pair)
         }
         storeRevision &+= 1
         let operation = mode.performsProductionFileIO ? UUID() : nil

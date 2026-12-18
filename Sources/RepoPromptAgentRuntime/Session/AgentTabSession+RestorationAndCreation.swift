@@ -20,7 +20,7 @@ package extension AgentTabSession {
             if oldValue != bindingTransitionInProgress {
                 writerRunStateDidChange?()
                 noteMonitorObservationInputsChanged()
-                AgentSessionLinkCandidateReadinessSignal.didChange()
+                AgentSessionLinkCandidateReadinessSignal.didChange(sessionID: activeAgentSessionID)
                 if !bindingTransitionInProgress {
                     onBindingTransitionSettled?(self)
                 }
@@ -47,7 +47,7 @@ package extension AgentTabSession {
             bindingRestoration.restorationReadiness = newValue
             if oldValue != restorationReadiness {
                 noteMonitorObservationInputsChanged()
-                AgentSessionLinkCandidateReadinessSignal.didChange()
+                AgentSessionLinkCandidateReadinessSignal.didChange(sessionID: activeAgentSessionID)
             }
         }
     }

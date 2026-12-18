@@ -282,6 +282,8 @@ package actor DomainAgentSessionLinkAuthority {
 
     private var links: [UUID: LinkRecord] = [:]
     private var communication = DomainAgentSessionCommunicationIndex()
+    package nonisolated let communicationReadiness = DomainAgentSessionCommunicationReadiness()
+    private var lastReadinessSample: [UUID: UInt64] = [:]
     private var pairReservations: [DomainAgentSessionLinkPairKey: DomainAgentSessionLinkPairReservation] = [:]
     private var activeObservers: Set<DomainAgentSessionLinkEndpointIdentity> = []
     private struct AuthorizationKey: Hashable {
@@ -435,7 +437,33 @@ package actor DomainAgentSessionLinkAuthority {
     package func updateCommunicationEligibility(
         _ changes: [UUID: DomainAgentSessionLinkEndpointIdentity?]
     ) -> Set<DomainAgentSessionLinkEndpointIdentity> {
-        guard !isDraining, !isShutDown else { return [] }
+        applyCommunicationReadiness(communicationReadiness.sample(changes))
+    }
+
+    @discardableResult
+    package func applyCommunicationReadiness(
+        _ sample: DomainAgentSessionCommunicationReadiness.Sample
+    ) -> Set<DomainAgentSessionLinkEndpointIdentity> {
+        guard !isDraining, !isShutDown, sample.owner === communicationReadiness else { return [] }
+        let losses = communicationReadiness.withdrawals(for: sample)
+        var changes: [UUID: DomainAgentSessionLinkEndpointIdentity?] = [:]
+        var withdrawals: [UUID: DomainAgentSessionLinkEndpointIdentity?] = [:]
+        for (id, endpoint) in sample.changes where sample.sequence > lastReadinessSample[id, default: 0] {
+            lastReadinessSample[id] = sample.sequence
+            if endpoint != nil, losses.contains(id) { withdrawals.updateValue(nil, forKey: id) }
+            changes.updateValue(endpoint, forKey: id)
+        }
+        // Retire the old membership even when eligibility already recovered. Acknowledge
+        // only after reconciliation revoked its fence and installed the latest sample.
+        var touched = installCommunicationEligibility(withdrawals)
+        touched.formUnion(installCommunicationEligibility(changes))
+        if !losses.isEmpty { communicationReadiness.acknowledge(losses, through: sample) }
+        return touched
+    }
+
+    private func installCommunicationEligibility(
+        _ changes: [UUID: DomainAgentSessionLinkEndpointIdentity?]
+    ) -> Set<DomainAgentSessionLinkEndpointIdentity> {
         var affected: Set<DomainAgentSessionLinkPairKey> = []
         var changed: Set<UUID> = []
         for (id, candidate) in changes {
@@ -486,7 +514,7 @@ package actor DomainAgentSessionLinkAuthority {
         for endpoint: DomainAgentSessionLinkEndpointIdentity, offset: Int = 0, limit: Int = 12
     ) -> DomainAgentSessionCommunicationPage? {
         guard !isDraining, !isShutDown, limit <= 100 else { return nil }
-        return communication.page(endpoint, offset: offset, limit: limit, consent: scopeConsent, at: now())
+        return communication.page(endpoint, offset: offset, limit: limit, consent: scopeConsent, at: now(), readiness: communicationReadiness)
     }
 
     package func hasActiveCommunication(endpoint: DomainAgentSessionLinkEndpointIdentity) -> Bool {
@@ -510,7 +538,7 @@ package actor DomainAgentSessionLinkAuthority {
         return .init(
             sender: sender, recipient: recipient, direction: inverse != nil ? .recipient : pair != nil ? .pair : .sender,
             reference: selected.grant.reference, sourceScopeID: selected.grant.sourceScopeID,
-            membership: membership, fence: selected.revocationFence, consent: scopeConsent, now: now
+            readiness: communicationReadiness, membership: membership, fence: selected.revocationFence, consent: scopeConsent, now: now
         )
     }
 
@@ -537,7 +565,8 @@ package actor DomainAgentSessionLinkAuthority {
     }
 
     private func canEdit(_ state: DomainAgentSessionLinkPairState) -> Bool {
-        communication.eligible[state.first.sessionID] == state.first && communication.eligible[state.second.sessionID] == state.second
+        communicationReadiness.permitsPair(state.first.sessionID, state.second.sessionID)
+            && communication.eligible[state.first.sessionID] == state.first && communication.eligible[state.second.sessionID] == state.second
             && state.grants.values.allSatisfy { hasSourceConsent($0) }
     }
 
@@ -649,7 +678,10 @@ package actor DomainAgentSessionLinkAuthority {
             guard grant.isObservation else { return nil }
             return .init(grant: grant, installsTargetObservation: installs, observerInventory: links(forObserverEndpoint: grant.observer))
         }
-        publish(.init(kind: inserted.isEmpty ? .revoked : .activated, authorityRevision: revision, affectedEndpoints: affected))
+        publish(.init(
+            kind: inserted.isEmpty ? .revoked : .activated, authorityRevision: revision,
+            affectedEndpoints: affected, communicationOnly: changed.isEmpty
+        ))
         // The validated exact slots were the only records changed in this actor turn.
         let result = pairState(between: state.first, and: state.second)!
         return .init(state: result, activations: activations, revocations: notices)
@@ -1083,8 +1115,8 @@ package actor DomainAgentSessionLinkAuthority {
         targetLinkSetRevisions[targetSessionID] ?? 0
     }
 
-    /// Groups exact membership once, sharing inventory ordering and revision semantics with the
-    /// ordinary inventory queries. Additional endpoints receive real empty inventories for final
+    /// Group only oversight membership. Peer pages belong to projectionInputs(forEndpoint:),
+    /// not the shared status/menu catalog. Additional endpoints receive real empty inventories for final
     /// agent publications, but never become retained catalog keys merely by being requested.
     package func presentationSnapshot(
         additionalEndpoints: Set<DomainAgentSessionLinkEndpointIdentity> = []
@@ -1102,22 +1134,21 @@ package actor DomainAgentSessionLinkAuthority {
         var inbound: [DomainAgentSessionLinkEndpointIdentity: [DomainAgentSessionLinkInventoryItem]] = [:]
         var targetEndpoints: [DomainAgentSessionLinkEndpointIdentity: [UUID: DomainAgentSessionLinkEndpointIdentity]] = [:]
         var observerEndpoints: [DomainAgentSessionLinkEndpointIdentity: [UUID: DomainAgentSessionLinkEndpointIdentity]] = [:]
-        var relationshipEndpoints: Set<DomainAgentSessionLinkEndpointIdentity> = []
-        for record in links.values {
-            #if DEBUG
-                if scanStart != nil { recordVisits += 1 }
-            #endif
-            guard hasSourceConsent(record.grant) else { continue }
-            let grant = record.grant
-            relationshipEndpoints.formUnion([grant.observer, grant.target])
-            guard grant.isObservation else { continue }
-            outbound[grant.observer, default: []].append(inventoryItem(record, outbound: true))
-            inbound[grant.target, default: []].append(inventoryItem(record, outbound: false))
-            targetEndpoints[grant.observer, default: [:]][grant.id] = grant.target
-            observerEndpoints[grant.target, default: [:]][grant.id] = grant.observer
+        for ids in outboundLinksByEndpoint.values {
+            for id in ids {
+                #if DEBUG
+                    if scanStart != nil { recordVisits += 1 }
+                #endif
+                guard let record = links[id], hasSourceConsent(record.grant) else { continue }
+                let grant = record.grant
+                outbound[grant.observer, default: []].append(inventoryItem(record, outbound: true))
+                inbound[grant.target, default: []].append(inventoryItem(record, outbound: false))
+                targetEndpoints[grant.observer, default: [:]][grant.id] = grant.target
+                observerEndpoints[grant.target, default: [:]][grant.id] = grant.observer
+            }
         }
         let activeObservers = Set(outbound.keys)
-        let endpoints = relationshipEndpoints.union(recentRevocationNotices.keys)
+        let endpoints = activeObservers.union(inbound.keys).union(recentRevocationNotices.keys)
         var inputs: [DomainAgentSessionLinkEndpointIdentity: DomainAgentSessionLinkEndpointProjectionInputs] = [:]
         for endpoint in endpoints.union(additionalEndpoints) {
             inputs[endpoint] = DomainAgentSessionLinkEndpointProjectionInputs(
@@ -1136,8 +1167,7 @@ package actor DomainAgentSessionLinkAuthority {
                 outboundTargetEndpoints: targetEndpoints[endpoint] ?? [:],
                 inboundObserverEndpoints: observerEndpoints[endpoint] ?? [:],
                 activeOutboundObserverEndpoints: activeObservers,
-                notices: recentRevocationNotices[endpoint] ?? [],
-                communication: communicationPage(for: endpoint)
+                notices: recentRevocationNotices[endpoint] ?? []
             )
         }
         return DomainAgentSessionLinkPresentationSnapshot(
@@ -2386,6 +2416,15 @@ package actor DomainAgentSessionLinkAuthority {
 
     // MARK: - Revocation
 
+    /// Without an intent store, revocation itself is the lane retirement commit. Validate
+    /// the original Manage lease in this actor turn, before touching the grant or its fence.
+    package func revokeForLaneRetirement(lease: DomainAgentSessionLinkLease) -> DomainAgentSessionLinkRevocationDisposition? {
+        guard lease.capability == .manage, validate(lease: lease) == nil,
+              !hasOtherRelationship(forSessionID: lease.target.sessionID, excluding: lease.reference)
+        else { return nil }
+        return revoke(linkID: lease.linkID, generation: lease.linkGeneration, reason: .userRequested)
+    }
+
     package func revoke(
         linkID: UUID,
         generation: UInt64,
@@ -2518,7 +2557,8 @@ package actor DomainAgentSessionLinkAuthority {
         publish(.init(
             kind: .revoked, authorityRevision: revision, linkID: notice?.linkID, linkGeneration: notice?.generation,
             observerSessionID: notice?.observerSessionID, targetSessionID: notice?.targetSessionID,
-            observerLinkSetRevision: notice.flatMap { observerLinkSetRevisions[$0.observerSessionID] }, affectedEndpoints: affected
+            observerLinkSetRevision: notice.flatMap { observerLinkSetRevisions[$0.observerSessionID] },
+            affectedEndpoints: affected, communicationOnly: notice == nil
         ))
         return notices
     }

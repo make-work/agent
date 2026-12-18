@@ -277,6 +277,43 @@ final class DomainAgentSessionLinkAuthorityTests: XCTestCase {
         XCTAssertTrue(unlinked.state.grants.isEmpty)
     }
 
+    func testReadinessRecoveryOvertakingLossRetiresProofAndPendingEdit() async throws {
+        let authority = makeAuthority()
+        let hub = makeEndpoint()
+        let a = makeEndpoint(windowID: 2)
+        let b = makeEndpoint(windowID: 3)
+        await authority.updateCommunicationEligibility([hub.sessionID: hub, a.sessionID: a, b.sessionID: b])
+        try await edit(authority, hub, a, .confirm(first: .messages, second: .messages))
+        try await edit(authority, hub, b, .confirm(first: .messages, second: .messages))
+        let issued = await authority.communicationProof(sender: hub, destinationSessionID: a.sessionID)
+        let unaffected = await authority.communicationProof(sender: hub, destinationSessionID: b.sessionID)
+        let proof = try XCTUnwrap(issued)
+        let capture = await authority.pairState(between: hub, and: a)
+        let pending = try await authority.reservePairEdit(expected: XCTUnwrap(capture), edit: .unlink)
+        let loss = authority.communicationReadiness.sample([a.sessionID: nil])
+        let recovery = authority.communicationReadiness.sample([a.sessionID: a])
+        let repeated = authority.communicationReadiness.sample([a.sessionID: a])
+        XCTAssertThrowsError(try proof.withLiveProof { true })
+        XCTAssertEqual(try unaffected?.withLiveProof { true }, true)
+        let staleCount = await authority.communicationPage(for: hub, limit: 0)
+        XCTAssertNil(staleCount, "Even an omitted peer affects counts")
+        let other = await authority.communicationPage(for: b)
+        XCTAssertEqual(other?.eligiblePeerCount, 1)
+        await authority.applyCommunicationReadiness(recovery)
+        await authority.applyCommunicationReadiness(loss)
+        do {
+            _ = try await authority.commitPairEdit(pending)
+            XCTFail("A reserved edit cannot cross a withdrawn endpoint epoch")
+        } catch { XCTAssertEqual(error as? DomainAgentSessionLinkPairError, .stale) }
+        XCTAssertThrowsError(try proof.withLiveProof { true })
+        let fresh = await authority.communicationProof(sender: hub, destinationSessionID: a.sessionID)
+        XCTAssertEqual(try fresh?.withLiveProof { true }, true)
+        XCTAssertEqual(fresh?.reference, proof.reference)
+        let unchanged = await authority.applyCommunicationReadiness(repeated)
+        XCTAssertTrue(unchanged.isEmpty)
+        XCTAssertEqual(try fresh?.withLiveProof { true }, true)
+    }
+
     func testIndexedHubVisibilityHiddenChangesExactIdentityAndBulkRemoval() async throws {
         let authority = makeAuthority()
         let hub = makeEndpoint()

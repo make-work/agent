@@ -4148,23 +4148,18 @@ final class AgentSessionLinkToolServiceTests: XCTestCase {
 
         let pending = AgentSessionLinkPendingSend(
             revision: UUID(),
-            reference: DomainAgentSessionLinkReference(linkID: UUID(), generation: 3),
-            observerEndpoint: DomainAgentSessionLinkEndpointIdentity(
-                windowID: 1,
-                workspaceID: UUID(),
-                tabID: UUID(),
-                sessionID: UUID(),
-                persistentBindingGeneration: UUID(),
-                bindingTransitionGeneration: 1
-            ),
-            targetSessionID: sessionID,
-            targetEndpoint: DomainAgentSessionLinkEndpointIdentity(
-                windowID: 2,
-                workspaceID: UUID(),
-                tabID: UUID(),
-                sessionID: sessionID,
-                persistentBindingGeneration: UUID(),
-                bindingTransitionGeneration: 1
+            lease: .init(
+                leaseID: UUID(), runtimeID: UUID(), runtimeGeneration: 1,
+                linkID: UUID(), linkGeneration: 3, capability: .sendWhenIdle,
+                observer: .init(
+                    windowID: 1, workspaceID: UUID(), tabID: UUID(), sessionID: UUID(),
+                    persistentBindingGeneration: UUID(), bindingTransitionGeneration: 1
+                ),
+                target: .init(
+                    windowID: 2, workspaceID: UUID(), tabID: UUID(), sessionID: sessionID,
+                    persistentBindingGeneration: UUID(), bindingTransitionGeneration: 1
+                ),
+                issuedAt: Date(timeIntervalSince1970: 1000)
             ),
             message: "first line\nsecond\u{7} line",
             idempotencyKey: "key-1",

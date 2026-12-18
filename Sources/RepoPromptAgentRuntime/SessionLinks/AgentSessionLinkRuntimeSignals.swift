@@ -17,14 +17,15 @@ package enum AgentRuntimeCatalogAdvertisementSignal {
 /// oversight link, and none of them produces a `DomainAgentSessionLinkChangeEvent`. Without this the
 /// launch coordinator would have to poll, which is exactly what the design forbids.
 ///
-/// Deliberately payload-free: it is a wake-up, never authority. Every consumer rereads current state.
+/// The persistent session ID scopes the lookup, never grants authority. Unscoped changes
+/// (such as window closure) require a topology-wide audit.
 @MainActor
 package enum AgentSessionLinkCandidateReadinessSignal {
-    package static var onChange: (() -> Void)?
+    package static var onChange: ((UUID?) -> Void)?
 
-    package static func didChange() {
+    package static func didChange(sessionID: UUID? = nil) {
         AgentRuntimeCatalogAdvertisementSignal.didChange()
-        onChange?()
+        onChange?(sessionID)
     }
 }
 

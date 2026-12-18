@@ -83,25 +83,44 @@ extension AgentSessionLinkRuntimeBridge {
     /// oversee — MCP control attaching, the effective task-label role changing — without its endpoint
     /// identity changing at all, so neither the stale-endpoint sweep nor identity revalidation would
     /// ever notice.
-    func noteCandidateReadinessChanged() {
+    func noteCandidateReadinessChanged(sessionID: UUID? = nil) {
         guard !isFrozenForTermination else { return }
         launchCoordinator?.markDirty()
         requestCandidatePresentationRefresh()
-        guard !bookkeepingByReference.isEmpty || !knownObserverEndpoints.isEmpty else { return }
+        let ids = communicationAuditIDs(sessionID: sessionID)
+        guard !ids.isEmpty else { return }
+        // Capture the negative edge in this didSet turn, not in the queued audit. A
+        // same-turn recovery must not make a previously issued proof usable again.
+        let sample = authority.communicationReadiness.sample(communicationEligibility(for: ids))
         Task { @MainActor [weak self] in
-            await self?.auditObserverEligibility()
+            await self?.auditObserverEligibility(sample, sessionID: sessionID)
         }
     }
 
-    /// Revokes the outbound grants of every known observer that permanently lost the capability.
+    /// Revokes outbound grants for affected observers that permanently lost the capability.
     ///
     /// Transient states (hydrating, rebinding) are deliberately left alone: revoking a healthy link
     /// every time the user reloads a thread would destroy exactly the relationship this feature
     /// exists to keep.
-    private func auditObserverEligibility() async {
+    private func auditObserverEligibility(
+        _ sample: DomainAgentSessionCommunicationReadiness.Sample? = nil, sessionID: UUID? = nil
+    ) async {
         guard !isFrozenForTermination, let host else { return }
-        await refreshCommunicationEligibility(for: Set(knownRelationshipEndpoints.map(\.sessionID)))
-        for endpoint in knownObserverEndpoints {
+        if let sample {
+            await authority.applyCommunicationReadiness(sample)
+        } else {
+            await refreshCommunicationEligibility(for: communicationAuditIDs(sessionID: sessionID))
+        }
+        guard !knownObserverEndpoints.isEmpty else { return }
+        let observers: Set<DomainAgentSessionLinkEndpointIdentity>
+        if let sessionID {
+            // Resolve by UUID after the hop; filtering the entire observer set would still scan every peer.
+            let matches = host.agentSessionLinkCandidates(forSessionIDs: [sessionID], includeLocation: false)[sessionID] ?? []
+            observers = Set(matches.map(\.domainEndpoint).filter { knownObserverEndpoints.contains($0) })
+        } else {
+            observers = knownObserverEndpoints
+        }
+        for endpoint in observers {
             guard let candidate = host.agentSessionLinkCandidate(for: endpoint, includeLocation: false) else { continue }
             guard AgentSessionLinkEndpointEligibility.observerOperationEligibility(
                 candidate.eligibilityInput,

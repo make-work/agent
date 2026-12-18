@@ -687,7 +687,8 @@ package struct DomainAgentSessionLinkEndpointProjectionInputs: Equatable, Sendab
 }
 
 /// A single authority turn for sparse presentation and authoritative final clears.
-/// `endpoints` names retained link/notice keys, not the additional empty clear inputs.
+/// `endpoints` names retained oversight/notice keys, not neutral links or additional empty clears.
+/// Communication pages are read separately via the exact endpoint projection.
 package struct DomainAgentSessionLinkPresentationSnapshot: Sendable {
     package let authorityRevision: UInt64
     package let endpoints: Set<DomainAgentSessionLinkEndpointIdentity>
@@ -1220,6 +1221,8 @@ package struct DomainAgentSessionLinkChangeEvent: Hashable, Sendable {
     package let kind: Kind
     /// All exact endpoints touched by this membership commit, including bulk withdrawals.
     package let affectedEndpoints: Set<DomainAgentSessionLinkEndpointIdentity>
+    /// No observation was added or removed, even when a direction coexists with Messages.
+    package let communicationOnly: Bool
     package let authorityRevision: UInt64
     package let linkID: UUID?
     package let linkGeneration: UInt64?
@@ -1236,9 +1239,11 @@ package struct DomainAgentSessionLinkChangeEvent: Hashable, Sendable {
         observerSessionID: UUID? = nil,
         targetSessionID: UUID? = nil,
         observerLinkSetRevision: UInt64? = nil,
-        affectedEndpoints: Set<DomainAgentSessionLinkEndpointIdentity> = []
+        affectedEndpoints: Set<DomainAgentSessionLinkEndpointIdentity> = [],
+        communicationOnly: Bool = false
     ) {
         self.affectedEndpoints = affectedEndpoints
+        self.communicationOnly = communicationOnly
         self.kind = kind
         self.authorityRevision = authorityRevision
         self.linkID = linkID

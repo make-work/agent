@@ -809,7 +809,9 @@ extension AgentSessionLinkRuntimeBridge {
         else {
             return EstablishmentResult(outcome: .failed(.rebinding))
         }
-        let capturedBookkeeping = bookkeepingByReference
+        // Only reserveLink can return collateral revocations. Retaining the whole table
+        // across a typed restore would force a copy on every reservation insertion.
+        let capturedBookkeeping = pair.level == .manage ? bookkeepingByReference : [:]
         let reservation: DomainAgentSessionLinkPendingReservation
         var collateralRevocations: [DomainAgentSessionLinkRevocationNotice] = []
         let edit: DomainAgentSessionLinkPairReservation?
@@ -1101,6 +1103,9 @@ extension AgentSessionLinkRuntimeBridge {
             // published. Awaiting the existing invalidation path keeps the prompt hold across both
             // authority activation and projection application.
             await invalidateToolAdvertisement(forObserverSession: observerEndpoint.sessionID)
+            // Activation and advertisement both suspend. Refresh peer eligibility before
+            // releasing the inventory hold; loss alone does not retire legacy Manage.
+            await refreshCommunicationEligibility(for: [observerSessionID, targetSessionID])
             if let refusal = await settleStaleLaneActivation(value) { return refusal }
             host.agentSessionLinkReleasePromptInventoryHold(
                 hold,
@@ -1135,6 +1140,9 @@ extension AgentSessionLinkRuntimeBridge {
         #if DEBUG
             await test_afterActivationBeforeDeletionFence?(pair)
         #endif
+        // Still pending registration: sample both ends again before the final token and
+        // deletion fences. The synchronous readiness veto covers their suspension points.
+        await refreshCommunicationEligibility(for: [observerSessionID, targetSessionID])
         // Third token fence. The grant is live from the instant `activateLink` committed, so a Stop
         // that removed this token while this task was suspended on that hop has already reported the
         // link gone. Revoking here — rather than leaving it and trusting a later sweep — is what
@@ -1412,11 +1420,13 @@ extension AgentSessionLinkRuntimeBridge {
     func stopMonitorLink(
         observerEndpoint: DomainAgentSessionLinkEndpointIdentity,
         targetEndpoint: DomainAgentSessionLinkEndpointIdentity,
-        expectedReference: DomainAgentSessionLinkReference
+        expectedReference: DomainAgentSessionLinkReference,
+        retirementAuthorization: DomainAgentSessionLinkCommitAuthorization? = nil
     ) async -> AgentMonitorStopOutcome {
         await performStop(
             observerEndpoint: observerEndpoint, targetEndpoint: targetEndpoint,
-            expectedReference: expectedReference, admitted: admittedRetirement(for: expectedReference)
+            expectedReference: expectedReference, admitted: admittedRetirement(for: expectedReference),
+            retirementAuthorization: retirementAuthorization
         )
     }
 
@@ -1435,6 +1445,7 @@ extension AgentSessionLinkRuntimeBridge {
         targetEndpoint: DomainAgentSessionLinkEndpointIdentity,
         expectedReference: DomainAgentSessionLinkReference,
         admitted: ReferenceBookkeeping?,
+        retirementAuthorization: DomainAgentSessionLinkCommitAuthorization? = nil,
         isStillAuthorized: (@MainActor () -> Bool)? = nil
     ) async -> AgentMonitorStopOutcome {
         let pair = AgentSessionOversightIntent(
@@ -1460,7 +1471,17 @@ extension AgentSessionLinkRuntimeBridge {
             guard !isFrozenForTermination else {
                 return .failed(message: AgentSessionOversightPersistenceCopy.shutdownBeforeInsert)
             }
-            if let admitted, admitted.pair == pair,
+            // A lane retirement, unlike explicit user Stop, cannot follow a parked close
+            // or borrow a later Full Access grant after waiting for this pair's lane.
+            if let retirementAuthorization {
+                delegationScopes.reconcileGlobalAutoApprove()
+                let lease = retirementAuthorization.lease
+                guard lease.capability == .manage, lease.reference == expectedReference,
+                      lease.observer == observerEndpoint, lease.target == targetEndpoint,
+                      (try? retirementAuthorization.withAuthorization { true }) == true
+                else { return .failed(message: Self.staleRelationshipMessage) }
+            }
+            if retirementAuthorization == nil, let admitted, admitted.pair == pair,
                admitted.observerEndpoint == observerEndpoint, admitted.targetEndpoint == targetEndpoint,
                launchCoordinator?.permitsCloseRetirement(
                    expectedReference, pair: pair, token: admitted.token, assertedAt: admitted.assertionGeneration
@@ -1477,7 +1498,8 @@ extension AgentSessionLinkRuntimeBridge {
             }
             if let admitted, bookkeepingByReference[expectedReference] != admitted { return .alreadyStopped }
             return await performPairRetirement(
-                pair: pair, reference: expectedReference, isStillAuthorized: isStillAuthorized
+                pair: pair, reference: expectedReference, retirementAuthorization: retirementAuthorization,
+                isStillAuthorized: isStillAuthorized
             )
         }
         #if DEBUG
@@ -1508,6 +1530,7 @@ extension AgentSessionLinkRuntimeBridge {
         pair: AgentSessionOversightIntent,
         reference: DomainAgentSessionLinkReference,
         admittedClose: ReferenceBookkeeping? = nil,
+        retirementAuthorization: DomainAgentSessionLinkCommitAuthorization? = nil,
         isStillAuthorized: (@MainActor () -> Bool)? = nil
     ) async -> AgentMonitorStopOutcome {
         guard isStillAuthorized?() ?? true else {
@@ -1534,7 +1557,11 @@ extension AgentSessionLinkRuntimeBridge {
             #if DEBUG
                 if mapped == nil { logPairLane(pair: pair, outcome: "unmapped_reference") }
             #endif
-            return await revoke(reference: reference, refreshingProjections: false) ? .stopped : .alreadyStopped
+            if await revoke(
+                reference: reference, refreshingProjections: false, retirementLease: retirementAuthorization?.lease
+            ) { return .stopped }
+            // A conditional retirement can be refused while the grant is still live.
+            return retirementAuthorization == nil ? .alreadyStopped : .failed(message: Self.staleRelationshipMessage)
         }
         guard let mapped, let token = mapped.token else {
             // Production persistence is installed but this exact reference owns no durable token.
@@ -1552,7 +1579,8 @@ extension AgentSessionLinkRuntimeBridge {
         let receipt = await intentStore.remove(
             pair,
             ifCurrent: token,
-            assertedAt: mapped.assertionGeneration
+            assertedAt: mapped.assertionGeneration,
+            retirementAuthorization: retirementAuthorization
         )
         // A retired close reference cannot retry against a newer assertion, even of the same token.
         if admittedClose != nil, receipt.outcome == .tokenMismatch { return .alreadyStopped }
@@ -1566,6 +1594,7 @@ extension AgentSessionLinkRuntimeBridge {
             // durable write still cannot report that the user's saved relationship was forgotten.
             return .failed(message: AgentSessionOversightPersistenceCopy.stopWriteFailed)
         case .blocked:
+            if retirementAuthorization != nil { return .failed(message: Self.staleRelationshipMessage) }
             return .failed(message: AgentSessionOversightPersistenceCopy.unreadable)
         case .absent, .tokenMismatch:
             if admittedClose != nil, receipt.outcome == .absent {
@@ -1634,17 +1663,26 @@ extension AgentSessionLinkRuntimeBridge {
         reference: DomainAgentSessionLinkReference,
         reason: DomainAgentSessionLinkRevocationReason = .userRequested,
         settlesDurableIntent: Bool = true,
-        refreshingProjections: Bool = true
+        refreshingProjections: Bool = true,
+        retirementLease: DomainAgentSessionLinkLease? = nil
     ) async -> Bool {
         // Captured before the authority hop, exactly like every other lifecycle owner: the mapping
         // this revocation owns has to be read from a value it took while it still held MainActor,
         // not from a table concurrent work may have replaced meanwhile.
         let capturedBookkeeping = bookkeepingByReference
-        let disposition = await authority.revoke(
-            linkID: reference.linkID,
-            generation: reference.generation,
-            reason: reason
-        )
+        let disposition: DomainAgentSessionLinkRevocationDisposition
+        if let retirementLease {
+            guard retirementLease.reference == reference,
+                  let result = await authority.revokeForLaneRetirement(lease: retirementLease)
+            else { return false }
+            disposition = result
+        } else {
+            disposition = await authority.revoke(
+                linkID: reference.linkID,
+                generation: reference.generation,
+                reason: reason
+            )
+        }
         // Routed through the common reconcile so a manual Stop prunes the known endpoint sets on the
         // same path lifecycle invalidation does; otherwise a revoked incarnation would linger and a
         // later sweep could act on it. The reference mapping is deliberately *not* dropped first:

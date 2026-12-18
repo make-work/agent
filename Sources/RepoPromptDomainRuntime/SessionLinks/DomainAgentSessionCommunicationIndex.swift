@@ -151,7 +151,8 @@ struct DomainAgentSessionCommunicationIndex {
     }
 
     func page(
-        _ endpoint: Endpoint, offset: Int, limit: Int, consent: DomainDelegationScopeLinkConsent?, at date: Date
+        _ endpoint: Endpoint, offset: Int, limit: Int, consent: DomainDelegationScopeLinkConsent?, at date: Date,
+        readiness: DomainAgentSessionCommunicationReadiness
     ) -> Page? {
         guard eligible[endpoint.sessionID] == endpoint, offset >= 0, limit >= 0 else { return nil }
         let inventory = inventories[endpoint] ?? Inventory()
@@ -162,6 +163,8 @@ struct DomainAgentSessionCommunicationIndex {
             guard let row = inventory.entries[id]?.peer, row.endpoint == eligible[id] else { return nil }
             items.append(row)
         }
+        // A withdrawn peer beyond this page still invalidates the count and cursor.
+        guard readiness.permitsPage(endpoint.sessionID, containsPeer: { inventory.entries[$0] != nil }) else { return nil }
         return Page(communicationRevision: inventory.revision, eligiblePeerCount: inventory.keys.count, items: items)
     }
 

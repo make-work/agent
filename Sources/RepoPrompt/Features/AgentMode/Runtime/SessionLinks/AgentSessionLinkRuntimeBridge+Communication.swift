@@ -54,9 +54,27 @@ extension AgentSessionLinkRuntimeBridge {
         return changes
     }
 
+    /// A reservation can already be active in the authority before it enters either
+    /// known endpoint set. Include both sides even while a pair is awaiting its first hop.
+    func communicationAuditIDs(sessionID: UUID?) -> Set<UUID> {
+        guard !knownObserverEndpoints.isEmpty || !knownTargetEndpoints.isEmpty || !knownMessagesEndpoints.isEmpty
+            || !pairEstablishmentBarriers.isEmpty || !establishmentTasks.isEmpty else { return [] }
+        var ids: Set<UUID> = if let sessionID { [sessionID] } else { Set(knownRelationshipEndpoints.map(\.sessionID)) }
+        for pair in pairEstablishmentBarriers.keys {
+            ids.insert(pair.observerSessionID)
+            ids.insert(pair.targetSessionID)
+        }
+        for key in establishmentTasks.keys {
+            ids.insert(key.pair.observerSessionID)
+            ids.insert(key.pair.targetSessionID)
+        }
+        return ids
+    }
+
     func refreshCommunicationEligibility(for ids: Set<UUID>) async {
         guard !ids.isEmpty, !isFrozenForTermination else { return }
-        _ = await authority.updateCommunicationEligibility(communicationEligibility(for: ids))
+        let sample = authority.communicationReadiness.sample(communicationEligibility(for: ids))
+        await authority.applyCommunicationReadiness(sample)
     }
 
     func launchCoordinatorCommunicationReady(_ proof: AgentSessionOversightRestorationProof) -> Bool {
@@ -117,16 +135,13 @@ extension AgentSessionLinkRuntimeBridge {
             bookkeepingByReference.removeValue(forKey: reference)
             return failure
         }
+        await refreshCommunicationEligibility(for: [pair.observerSessionID, pair.targetSessionID])
         guard bookkeepingByReference[reference] != nil else {
             await revoke(reference: reference, settlesDurableIntent: false)
             return failure
         }
         knownMessagesEndpoints.formUnion([reservation.observer, reservation.target])
-        let ids: Set<UUID> = [pair.observerSessionID, pair.targetSessionID]
-        for id in ids {
-            await toolAdvertisementInvalidator(id)
-        }
-        await requestProjectionRefresh(.sessions(ids))
+        await refreshCommunicationProjection(for: [reservation.observer, reservation.target])
         guard await intentStore?.linkPairAssertions(pair) == fence.assertions,
               await authority.activeGrant(for: reference)?.level == .messages,
               !isFrozenForTermination, !isRetiringEndpoint(in: pair), liveCandidatesStillMatch(proof, pair: pair),

@@ -770,8 +770,8 @@ final class AgentSessionLinkRuntimeBridge {
                 await self.invalidateToolAdvertisement(forObserverSession: sessionID)
             }
         }
-        AgentSessionLinkCandidateReadinessSignal.onChange = { [weak self] in
-            self?.noteCandidateReadinessChanged()
+        AgentSessionLinkCandidateReadinessSignal.onChange = { [weak self] sessionID in
+            self?.noteCandidateReadinessChanged(sessionID: sessionID)
         }
         AgentSessionLinkLocationInvalidationSink.refreshExactTargets = { [weak self] endpoints in
             self?.requestMonitorLocationRefresh(forExactTargetEndpoints: endpoints)
@@ -858,22 +858,30 @@ final class AgentSessionLinkRuntimeBridge {
             let events = await authority.changeEvents()
             for await event in events {
                 guard let self else { return }
-                // Activation retracts catalog readiness before active inventory can publish; revocation
-                // publishes the reduced inventory before retracting the obsolete catalog observation.
-                switch event.kind {
-                case .activated:
-                    await invalidateToolAdvertisement(for: event)
-                    await requestProjectionRefresh(scope(for: event))
-                case .revoked, .targetStateChanged, .draining, .shutdown:
-                    if event.kind == .targetStateChanged, let target = event.targetSessionID {
-                        // Preserve producer completion ordering before the ordinary event refresh.
-                        // The accepted snapshot and facts themselves already live atomically in authority.
-                        await chains[target]?.tail?.value
-                    }
-                    await requestProjectionRefresh(scope(for: event))
-                    await invalidateToolAdvertisement(for: event)
-                }
+                await applyChangeEvent(event)
             }
+        }
+    }
+
+    func applyChangeEvent(_ event: DomainAgentSessionLinkChangeEvent) async {
+        if event.communicationOnly {
+            await refreshCommunicationProjection(for: event.affectedEndpoints)
+            return
+        }
+        // Activation retracts catalog readiness before active inventory can publish; revocation
+        // publishes the reduced inventory before retracting the obsolete catalog observation.
+        switch event.kind {
+        case .activated:
+            await invalidateToolAdvertisement(for: event)
+            await requestProjectionRefresh(scope(for: event))
+        case .revoked, .targetStateChanged, .draining, .shutdown:
+            if event.kind == .targetStateChanged, let target = event.targetSessionID {
+                // Preserve producer completion ordering before the ordinary event refresh.
+                // The accepted snapshot and facts themselves already live atomically in authority.
+                await chains[target]?.tail?.value
+            }
+            await requestProjectionRefresh(scope(for: event))
+            await invalidateToolAdvertisement(for: event)
         }
     }
 

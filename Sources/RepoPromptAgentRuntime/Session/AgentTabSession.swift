@@ -762,7 +762,7 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
             else {
                 return
             }
-            AgentSessionLinkCandidateReadinessSignal.didChange()
+            AgentSessionLinkCandidateReadinessSignal.didChange(sessionID: activeAgentSessionID)
         }
     }
 
@@ -809,7 +809,7 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
     package var isMCPOriginated: Bool = false {
         didSet {
             if isMCPOriginated { oversight.overseerActivation = nil }
-            if oldValue != isMCPOriginated { AgentSessionLinkCandidateReadinessSignal.didChange() }
+            if oldValue != isMCPOriginated { AgentSessionLinkCandidateReadinessSignal.didChange(sessionID: activeAgentSessionID) }
         }
     }
 
@@ -1669,7 +1669,7 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
     package var codexComputerUseArmingRequestID: UUID? {
         didSet {
             if (oldValue == nil) != (codexComputerUseArmingRequestID == nil) {
-                AgentSessionLinkCandidateReadinessSignal.didChange()
+                AgentSessionLinkCandidateReadinessSignal.didChange(sessionID: activeAgentSessionID)
             }
         }
     }
@@ -1677,7 +1677,7 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
     package var pendingCodexComputerUseActivation: CodexComputerUseActivation? {
         didSet {
             if (oldValue == nil) != (pendingCodexComputerUseActivation == nil) {
-                AgentSessionLinkCandidateReadinessSignal.didChange()
+                AgentSessionLinkCandidateReadinessSignal.didChange(sessionID: activeAgentSessionID)
             }
         }
     }
@@ -1685,7 +1685,7 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
     package var codexControllerFeatureState: CodexControllerFeatureState? {
         didSet {
             if (oldValue?.computerUseEnabled == true) != (codexControllerFeatureState?.computerUseEnabled == true) {
-                AgentSessionLinkCandidateReadinessSignal.didChange()
+                AgentSessionLinkCandidateReadinessSignal.didChange(sessionID: activeAgentSessionID)
             }
         }
     }
@@ -1862,7 +1862,7 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
     @Published package var parentSessionID: UUID? {
         didSet {
             if parentSessionID != nil { oversight.overseerActivation = nil }
-            if (oldValue == nil) != (parentSessionID == nil) { AgentSessionLinkCandidateReadinessSignal.didChange() }
+            if (oldValue == nil) != (parentSessionID == nil) { AgentSessionLinkCandidateReadinessSignal.didChange(sessionID: activeAgentSessionID) }
         }
     }
 
@@ -1892,7 +1892,7 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
         didSet {
             if oldValue != hasLoadedPersistedState {
                 noteMonitorObservationInputsChanged()
-                AgentSessionLinkCandidateReadinessSignal.didChange()
+                AgentSessionLinkCandidateReadinessSignal.didChange(sessionID: activeAgentSessionID)
             }
         }
     }
