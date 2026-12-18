@@ -238,6 +238,11 @@ extension ServerNetworkManager {
         }
 
         // 3. Terminate the connection (writes "killed" to meta.json for filesystem)
+        #if DEBUG
+            if let beforeTerminate = debugBeforeConnectionTerminateForTesting {
+                await beforeTerminate(id)
+            }
+        #endif
         await connection.terminate(reason: reason, message: message)
 
         // 4. Finish the same removal owner committed before transport termination.
@@ -501,6 +506,7 @@ extension ServerNetworkManager {
                 )
             }
             runIDByConnectionID.removeValue(forKey: displacedConnectionID)
+            antigravityToolListPacer.dropWaiters(connectionID: displacedConnectionID)
             advanceRunCatalogCausalWatermark(for: token.runID)
         }
         #if DEBUG
@@ -699,6 +705,8 @@ extension ServerNetworkManager {
         else { return nil }
         connectionsBeingRemoved.insert(connectionID)
         invalidateBootstrapReplacementCredits(predecessorConnectionID: connectionID)
+        antigravityToolListPacer.dropWaiters(connectionID: connectionID)
+        cancelToolListChangedDelivery(forConnectionID: connectionID)
         let removal = CommittedConnectionRemoval(
             connectionID: connectionID,
             connectionIdentity: expectedIdentity,
@@ -855,6 +863,8 @@ extension ServerNetworkManager {
             connectionsBeingRemoved.insert(id)
             invalidateBootstrapReplacementCredits(predecessorConnectionID: id)
         }
+        antigravityToolListPacer.dropWaiters(connectionID: id)
+        cancelToolListChangedDelivery(forConnectionID: id)
         #if DEBUG
             let debugRemovalToken = committedRemoval?.debugOperationToken ?? UUID()
             if committedRemoval == nil {

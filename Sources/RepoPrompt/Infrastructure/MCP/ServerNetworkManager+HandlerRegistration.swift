@@ -269,7 +269,7 @@ extension ServerNetworkManager {
         await server.withMethodHandler(ListTools.self) { [weak self] _ in
             guard let self, let listSocketIncarnation else { throw MCPError.internalError(Self.runCatalogNotReadyDetail) }
             do {
-                return try await listTools(incarnation: listSocketIncarnation)
+                return try await handleListTools(incarnation: listSocketIncarnation)
             } catch is CatalogSampleRejected {
                 throw MCPError.internalError(Self.runCatalogNotReadyDetail)
             }
@@ -320,6 +320,118 @@ extension ServerNetworkManager {
             }
         #endif
         return CatalogSampleRejected()
+    }
+
+    struct AntigravityListAdmissionToken: Equatable {
+        let socket: RunCatalogSocketIncarnation
+        let runID: UUID
+        let routingGeneration: UInt64
+        let admissionRevision: UUID
+    }
+
+    /// Verifies that a live socket belongs to an app-managed Antigravity run using either
+    /// current run-owned Antigravity PID ancestry or exact current ticket ownership bound to
+    /// run/policy/helper PID. Client name or submitted ticket alone never qualifies.
+    func verifiedAntigravityListAdmissionToken(
+        for incarnation: RunCatalogSocketIncarnation
+    ) -> AntigravityListAdmissionToken? {
+        guard runCatalogSocketIsCurrent(incarnation),
+              let antigravityFamily = AgentProviderKind.antigravity.mcpClientNameHint
+        else { return nil }
+        let connectionID = incarnation.connectionID
+        let admittedClientName: String? = if let admitted = clientIDByConnection[connectionID] {
+            admitted
+        } else if let context = identityContextByConnection[connectionID], context.hasHandshake {
+            context.clientName
+        } else {
+            nil
+        }
+        guard let admittedClientName,
+              MCPClientIdentity.sameFamily(admittedClientName, antigravityFamily),
+              let runID = runIDByConnectionID[connectionID],
+              admittedPolicyRunIDs.contains(runID),
+              let state = runPolicyStateByRunID[runID],
+              let routingGeneration = runRoutingAuthorityGenerationByRunID[runID],
+              revocationFenceGenerationByRunID[runID] != routingGeneration,
+              let observedPeerPID = bootstrapObservedPeerPIDByConnectionID[connectionID],
+              observedPeerPID > 1
+        else { return nil }
+        if let receipt = state.cleanupReceipt, receipt.routeOwner != nil, !ownsRunRegistration(receipt) {
+            return nil
+        }
+
+        let antigravityPIDs = expectedAgentPIDs(for: antigravityFamily)
+            .intersection(expectedAgentPIDs(for: antigravityFamily, runID: runID))
+        if !antigravityPIDs.isEmpty,
+           isAncestor(expectedPIDs: antigravityPIDs, ofPid: pid_t(observedPeerPID))
+        {
+            return AntigravityListAdmissionToken(
+                socket: incarnation,
+                runID: runID,
+                routingGeneration: routingGeneration,
+                admissionRevision: state.admissionRevision
+            )
+        }
+
+        if let ticket = bootstrapRunBindingTicketByConnectionID[connectionID],
+           let receipt = state.cleanupReceipt,
+           isCurrentTicket(ticket, receipt: receipt),
+           let sessionKey = connections[connectionID]?.capabilityToken ?? capabilityTokenByConnection[connectionID],
+           connectionIDBySessionToken[sessionKey] == connectionID,
+           let affinity = preferredLiveRunAffinity(for: antigravityFamily, sessionKey: sessionKey),
+           affinity.runID == runID,
+           let ticketOwner = affinity.ticketOwner,
+           ticketOwner.policyID == receipt.policyID,
+           ticketOwner.helperPID == observedPeerPID
+        {
+            return AntigravityListAdmissionToken(
+                socket: incarnation,
+                runID: runID,
+                routingGeneration: routingGeneration,
+                admissionRevision: state.admissionRevision
+            )
+        }
+
+        return nil
+    }
+
+    private func isCurrentAntigravityListAdmission(_ token: AntigravityListAdmissionToken) -> Bool {
+        verifiedAntigravityListAdmissionToken(for: token.socket) == token
+    }
+
+    private func handleListTools(incarnation: RunCatalogSocketIncarnation) async throws -> ListTools.Result {
+        try Task.checkCancellation()
+        if let admissionToken = verifiedAntigravityListAdmissionToken(for: incarnation) {
+            let pacer = antigravityToolListPacer
+            let outcome: MCPToolListAdmissionPacer.Outcome
+            switch pacer.reserve(
+                connectionID: incarnation.connectionID,
+                runID: admissionToken.runID
+            ) {
+            case let .resolved(resolved):
+                outcome = resolved
+            case let .pending(ticket):
+                #if DEBUG
+                    if let beforeWait = debugBeforeAntigravityPacerWaitForTesting {
+                        await beforeWait(incarnation.connectionID, admissionToken.runID)
+                    }
+                #endif
+                outcome = await pacer.wait(for: ticket)
+            }
+            switch outcome {
+            case .immediate, .paced, .overflowBypass, .maxWaitBypass:
+                break
+            case .cancelled:
+                throw CancellationError()
+            case .dropped:
+                throw MCPError.internalError(Self.runCatalogNotReadyDetail)
+            }
+            try Task.checkCancellation()
+            guard isCurrentAntigravityListAdmission(admissionToken) else {
+                throw MCPError.internalError(Self.runCatalogNotReadyDetail)
+            }
+        }
+        return try await listTools(incarnation: incarnation)
     }
 
     private func listTools(incarnation: RunCatalogSocketIncarnation) async throws -> ListTools.Result {
@@ -694,27 +806,185 @@ extension ServerNetworkManager {
 
         let liveSockets = connections.keys.compactMap { runCatalogSocketIncarnation(for: $0) }
         for incarnation in liveSockets {
-            Task {
-                guard self.runCatalogSocketIsCurrent(incarnation), let manager = self.connections[incarnation.connectionID] else { return }
-                await manager.notifyToolListChanged()
-            }
+            enqueueToolListChangedNotification(for: incarnation, force: false)
         }
     }
 
     /// Notify every connected client that the advertised tool catalogue
     /// has changed (e.g. user enabled/disabled a tool in Settings).
     func broadcastToolListChanged() async {
-        connectionLog("Broadcasting ToolListChanged notification to all clients")
+        await broadcastToolListChanged(affectedWindowIDs: nil)
+    }
+
+    /// Notify clients affected by a tool catalogue change.
+    ///
+    /// Pass `nil` (or an empty set) for global invalidation; pass explicit window IDs to scope
+    /// invalidation and notifications to those windows plus unbound/ambiguous clients.
+    func broadcastToolListChanged(affectedWindowIDs: Set<Int>?) async {
+        let scopedWindows: Set<Int>? = if let affectedWindowIDs, !affectedWindowIDs.isEmpty {
+            affectedWindowIDs
+        } else {
+            nil
+        }
+        if let scopedWindows {
+            connectionLog("Broadcasting ToolListChanged notification to windows \(scopedWindows.sorted()) and unbound clients")
+        } else {
+            connectionLog("Broadcasting ToolListChanged notification to all clients")
+        }
         invalidateToolSchemaCache()
         for runID in Array(runCatalogCausalWatermarkByRunID.keys) {
+            if let scopedWindows,
+               let targetWindow = broadcastTargetWindowID(forRunID: runID),
+               !scopedWindows.contains(targetWindow)
+            {
+                continue
+            }
             advanceRunCatalogCausalWatermark(for: runID)
         }
         for connectionID in connections.keys {
-            guard let incarnation = runCatalogSocketIncarnation(for: connectionID) else { continue }
-            Task {
-                guard self.runCatalogSocketIsCurrent(incarnation) else { return }
-                await self.notifyToolListChanged(connectionID: connectionID)
+            if let scopedWindows,
+               let targetWindow = broadcastTargetWindowID(forConnection: connectionID),
+               !scopedWindows.contains(targetWindow)
+            {
+                continue
             }
+            guard let incarnation = runCatalogSocketIncarnation(for: connectionID) else { continue }
+            enqueueToolListChangedNotification(for: incarnation, force: false)
+        }
+    }
+
+    private func broadcastTargetWindowID(forRunID runID: UUID) -> Int? {
+        let policyWindow = runPolicyStateByRunID[runID]?.windowID
+        let runWindow = presentationWindowByRun[runID]
+        if let policyWindow, let runWindow, policyWindow != runWindow {
+            return nil
+        }
+        if let resolved = policyWindow ?? runWindow {
+            return resolved
+        }
+        if let observedWindow = runCatalogObservationByRunID[runID]?.observerEndpoint?.windowID {
+            return observedWindow
+        }
+        let connectionWindows = Set(runIDByConnectionID.compactMap { connectionID, mappedRunID -> Int? in
+            guard mappedRunID == runID else { return nil }
+            return connectionPresentationWindowID(for: connectionID)
+        })
+        return connectionWindows.count == 1 ? connectionWindows.first : nil
+    }
+
+    private func connectionPresentationWindowID(for connectionID: UUID) -> Int? {
+        let explicitWindow = presentationWindowByConnection[connectionID]
+        let resolvedWindow = resolvedPresentationWindowByConnection[connectionID]
+        if let explicitWindow, let resolvedWindow, explicitWindow != resolvedWindow {
+            return nil
+        }
+        return explicitWindow ?? resolvedWindow
+    }
+
+    private func broadcastTargetWindowID(forConnection connectionID: UUID) -> Int? {
+        if let runID = runIDByConnectionID[connectionID] {
+            return broadcastTargetWindowID(forRunID: runID)
+        }
+        return connectionPresentationWindowID(for: connectionID)
+    }
+
+    @discardableResult
+    func enqueueToolListChangedNotification(
+        for incarnation: RunCatalogSocketIncarnation,
+        force: Bool = false
+    ) -> Task<Void, Never>? {
+        guard runCatalogSocketIsCurrent(incarnation), connections[incarnation.connectionID] != nil else {
+            return nil
+        }
+        var state = toolListChangedDeliveryByIncarnation[incarnation] ?? ToolListChangedDeliveryState()
+        if force {
+            state.pendingForcedCount += 1
+        } else {
+            state.hasPendingOrdinary = true
+        }
+        if let existingTask = state.drainTask {
+            toolListChangedDeliveryByIncarnation[incarnation] = state
+            return existingTask
+        }
+        let task = Task<Void, Never> { [weak self] in
+            guard let self else { return }
+            await drainToolListChanged(for: incarnation)
+        }
+        state.drainTask = task
+        toolListChangedDeliveryByIncarnation[incarnation] = state
+        return task
+    }
+
+    private func drainToolListChanged(for incarnation: RunCatalogSocketIncarnation) async {
+        while true {
+            guard var state = toolListChangedDeliveryByIncarnation[incarnation] else { return }
+            guard runCatalogSocketIsCurrent(incarnation),
+                  let manager = connections[incarnation.connectionID]
+            else {
+                toolListChangedDeliveryByIncarnation.removeValue(forKey: incarnation)
+                return
+            }
+
+            let shouldSendForced = state.pendingForcedCount > 0
+            let shouldSendOrdinary = !shouldSendForced && state.hasPendingOrdinary
+            guard shouldSendForced || shouldSendOrdinary else {
+                toolListChangedDeliveryByIncarnation.removeValue(forKey: incarnation)
+                return
+            }
+
+            // Clear pending state BEFORE awaiting send so invalidations arriving during
+            // delivery schedule one follow-up rather than being lost.
+            if shouldSendForced {
+                state.pendingForcedCount -= 1
+            } else {
+                state.hasPendingOrdinary = false
+            }
+            state.isSending = true
+            toolListChangedDeliveryByIncarnation[incarnation] = state
+
+            #if DEBUG
+                if let beforeSend = debugBeforeToolListChangedSendForTesting {
+                    await beforeSend(incarnation.connectionID)
+                }
+            #endif
+            guard runCatalogSocketIsCurrent(incarnation),
+                  let currentManager = connections[incarnation.connectionID],
+                  ObjectIdentifier(currentManager as AnyObject) == ObjectIdentifier(manager as AnyObject)
+            else {
+                toolListChangedDeliveryByIncarnation.removeValue(forKey: incarnation)
+                return
+            }
+            await currentManager.notifyToolListChanged()
+
+            guard var postState = toolListChangedDeliveryByIncarnation[incarnation] else { return }
+            postState.isSending = false
+            guard runCatalogSocketIsCurrent(incarnation) else {
+                toolListChangedDeliveryByIncarnation.removeValue(forKey: incarnation)
+                return
+            }
+            if postState.pendingForcedCount > 0 || postState.hasPendingOrdinary {
+                toolListChangedDeliveryByIncarnation[incarnation] = postState
+                continue
+            }
+            toolListChangedDeliveryByIncarnation.removeValue(forKey: incarnation)
+            return
+        }
+    }
+
+    func cancelToolListChangedDelivery(forConnectionID connectionID: UUID) {
+        let matching = toolListChangedDeliveryByIncarnation.keys.filter { $0.connectionID == connectionID }
+        for incarnation in matching {
+            if let removed = toolListChangedDeliveryByIncarnation.removeValue(forKey: incarnation) {
+                removed.drainTask?.cancel()
+            }
+        }
+    }
+
+    func cancelAllToolListChangedDeliveries() {
+        let deliveries = toolListChangedDeliveryByIncarnation
+        toolListChangedDeliveryByIncarnation.removeAll()
+        for state in deliveries.values {
+            state.drainTask?.cancel()
         }
     }
 }

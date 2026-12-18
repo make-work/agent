@@ -1039,6 +1039,8 @@ extension ServerNetworkManager {
         runCatalogListSuccessByConnectionID.removeAll()
         runCatalogCausalWatermarkByRunID.removeAll()
         runCatalogWaitersByRunID.removeAll()
+        cancelAllToolListChangedDeliveries()
+        antigravityToolListPacer.dropAllWaiters()
         for projection in invalidatedProjections {
             await MainActor.run {
                 WindowStatesManager.shared.agentSessionLinkPublishRunCatalogProjection(projection)

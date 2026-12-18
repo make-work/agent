@@ -831,6 +831,7 @@ extension ServerNetworkManager {
     }
 
     func terminateRunCatalogObservation(runID: UUID) async {
+        antigravityToolListPacer.dropWaiters(runID: runID)
         guard let ownedObservation = runCatalogObservationByRunID[runID] else {
             guard runCatalogWaitersByRunID[runID] != nil else { return }
             let projection = await publishRunCatalogObservation(
@@ -1104,7 +1105,7 @@ extension ServerNetworkManager {
                           liveRoute.connectionLifecycleGeneration == incarnation.lifecycleGeneration,
                           liveRoute.observerEndpoint.sessionID == sessionID,
                           isCurrentCatalogRouteToken(liveRoute) else { continue }
-                    await notifyToolListChanged(connectionID: connectionID)
+                    await notifyToolListChanged(connectionID: connectionID, force: forceRelist)
                     continue
                 }
                 guard let observedRoute = runCatalogObservationByRunID[runID]?.routeToken,
@@ -1125,7 +1126,7 @@ extension ServerNetworkManager {
                 // A newer owner already published during shaping. Its expected fingerprint covers
                 // configuration/client shaping as well as membership; role equality cannot make
                 // this older computation authoritative again.
-                await notifyToolListChanged(connectionID: connectionID)
+                await notifyToolListChanged(connectionID: connectionID, force: forceRelist)
                 continue
             }
             let expectedSurface = computedSurface
@@ -1165,7 +1166,7 @@ extension ServerNetworkManager {
                 origin: sameRoute ? (observation?.origin ?? .invalidation) : .invalidation
             )
             if isCurrentAgentSessionRelistRecipient(recipient), runCatalogSocketIsCurrent(incarnation) {
-                await notifyToolListChanged(connectionID: connectionID)
+                await notifyToolListChanged(connectionID: connectionID, force: forceRelist)
             }
         }
     }
