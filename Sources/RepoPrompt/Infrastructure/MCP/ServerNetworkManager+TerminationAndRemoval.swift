@@ -501,6 +501,7 @@ extension ServerNetworkManager {
                 )
             }
             runIDByConnectionID.removeValue(forKey: displacedConnectionID)
+            antigravityToolListPacer.dropWaiters(connectionID: displacedConnectionID)
             advanceRunCatalogCausalWatermark(for: token.runID)
         }
         #if DEBUG
@@ -699,6 +700,8 @@ extension ServerNetworkManager {
         else { return nil }
         connectionsBeingRemoved.insert(connectionID)
         invalidateBootstrapReplacementCredits(predecessorConnectionID: connectionID)
+        antigravityToolListPacer.dropWaiters(connectionID: connectionID)
+        cancelToolListChangedDelivery(forConnectionID: connectionID)
         let removal = CommittedConnectionRemoval(
             connectionID: connectionID,
             connectionIdentity: expectedIdentity,

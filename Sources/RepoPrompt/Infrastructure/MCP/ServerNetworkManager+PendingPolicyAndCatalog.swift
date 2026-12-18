@@ -1426,12 +1426,14 @@ extension ServerNetworkManager {
             admittedPolicyRunIDs.insert(policyRunID)
         } else {
             admittedPolicyRunIDs.remove(policyRunID)
+            antigravityToolListPacer.dropWaiters(runID: policyRunID)
         }
         if let runPolicyState = restorePoint.runPolicyState, !registrationWasRetired {
             setRunPolicyState(runPolicyState, for: policyRunID)
         } else {
             runPolicyStateByRunID.removeValue(forKey: policyRunID)
             runCatalogCausalWatermarkByRunID.removeValue(forKey: policyRunID)
+            antigravityToolListPacer.dropWaiters(runID: policyRunID)
         }
         if let runWindowID = restorePoint.runWindowID, !registrationWasRetired {
             presentationWindowByRun[policyRunID] = runWindowID

@@ -51,9 +51,21 @@ package final class MCPToolListAdmissionPacer: Sendable {
         package let queuedWaiterCount: Int
     }
 
+    package struct WaiterTicket: Hashable, Sendable {
+        package let id: UUID
+        package let connectionID: UUID
+        package let runID: UUID
+    }
+
+    package enum Reservation: Equatable, Sendable {
+        case resolved(Outcome)
+        case pending(WaiterTicket)
+    }
+
     private struct RegisteringWaiter: Sendable {
         let connectionID: UUID
         let runID: UUID
+        let enqueuedAt: Duration
         var preDisposition: Outcome?
     }
 
@@ -130,41 +142,59 @@ package final class MCPToolListAdmissionPacer: Sendable {
         }
     }
 
-    package func acquire(connectionID: UUID, runID: UUID) async -> Outcome {
+    /// Synchronously resolves immediate admission/overflow or reserves a FIFO waiter slot
+    /// before any actor suspension so synchronous invalidations cannot miss a pre-suspended waiter.
+    package func reserve(connectionID: UUID, runID: UUID) -> Reservation {
         if Task.isCancelled {
             state.withLock { $0.cancelledWaiters += 1 }
-            return .cancelled
+            return .resolved(.cancelled)
         }
 
         let waiterID = UUID()
-        let fastResult: Outcome? = state.withLock { state in
+        return state.withLock { state in
             let now = clock.now()
-            if state.waiters.isEmpty, state.nextEligibleAt.map({ now >= $0 }) ?? true {
+            let activeRegisteringCount = state.registeringWaiters.values.reduce(0) { partial, entry in
+                entry.preDisposition == nil ? partial + 1 : partial
+            }
+            if state.waiters.isEmpty, activeRegisteringCount == 0,
+               state.nextEligibleAt.map({ now >= $0 }) ?? true
+            {
                 state.nextEligibleAt = spacing > .zero ? now + spacing : now
                 state.immediateAdmissions += 1
-                return .immediate
+                return .resolved(.immediate)
             }
-            if state.waiters.count >= maxQueuedWaiters {
+            if state.waiters.count + activeRegisteringCount >= maxQueuedWaiters {
                 state.overflowBypasses += 1
-                return .overflowBypass
+                return .resolved(.overflowBypass)
             }
             state.registeringWaiters[waiterID] = RegisteringWaiter(
                 connectionID: connectionID,
                 runID: runID,
+                enqueuedAt: now,
                 preDisposition: nil
             )
-            return nil
+            return .pending(WaiterTicket(id: waiterID, connectionID: connectionID, runID: runID))
         }
-        if let fastResult {
-            return fastResult
+    }
+
+    package func wait(for ticket: WaiterTicket) async -> Outcome {
+        if Task.isCancelled {
+            return state.withLock { state in
+                if let entry = state.registeringWaiters.removeValue(forKey: ticket.id) {
+                    if let preDisposition = entry.preDisposition {
+                        return preDisposition
+                    }
+                    state.cancelledWaiters += 1
+                    return .cancelled
+                }
+                return .cancelled
+            }
         }
 
         return await withTaskCancellationHandler {
             await withCheckedContinuation { continuation in
                 let (immediateOutcome, pumpTransition) = registerContinuation(
-                    waiterID: waiterID,
-                    connectionID: connectionID,
-                    runID: runID,
+                    ticket: ticket,
                     continuation: continuation
                 )
                 applyPumpTransition(pumpTransition)
@@ -173,7 +203,16 @@ package final class MCPToolListAdmissionPacer: Sendable {
                 }
             }
         } onCancel: {
-            self.cancelWaiter(id: waiterID)
+            self.cancelWaiter(id: ticket.id)
+        }
+    }
+
+    package func acquire(connectionID: UUID, runID: UUID) async -> Outcome {
+        switch reserve(connectionID: connectionID, runID: runID) {
+        case let .resolved(outcome):
+            outcome
+        case let .pending(ticket):
+            await wait(for: ticket)
         }
     }
 
@@ -204,14 +243,14 @@ package final class MCPToolListAdmissionPacer: Sendable {
     }
 
     private func registerContinuation(
-        waiterID: UUID,
-        connectionID: UUID,
-        runID: UUID,
+        ticket: WaiterTicket,
         continuation: CheckedContinuation<Outcome, Never>
     ) -> (Outcome?, PumpTransition) {
         state.withLock { state in
-            let registering = state.registeringWaiters.removeValue(forKey: waiterID)
-            if let preDisposition = registering?.preDisposition {
+            guard let registering = state.registeringWaiters.removeValue(forKey: ticket.id) else {
+                return (.dropped, PumpTransition())
+            }
+            if let preDisposition = registering.preDisposition {
                 return (preDisposition, PumpTransition())
             }
             let now = clock.now()
@@ -220,16 +259,21 @@ package final class MCPToolListAdmissionPacer: Sendable {
                 state.immediateAdmissions += 1
                 return (.immediate, PumpTransition())
             }
+            let deadline = registering.enqueuedAt + maxWait
+            if now >= deadline {
+                state.maxWaitBypasses += 1
+                return (.maxWaitBypass, PumpTransition())
+            }
             if state.waiters.count >= maxQueuedWaiters {
                 state.overflowBypasses += 1
                 return (.overflowBypass, PumpTransition())
             }
             state.waiters.append(
                 Waiter(
-                    id: waiterID,
-                    connectionID: connectionID,
-                    runID: runID,
-                    deadline: now + maxWait,
+                    id: ticket.id,
+                    connectionID: ticket.connectionID,
+                    runID: ticket.runID,
+                    deadline: deadline,
                     continuation: continuation
                 )
             )

@@ -422,7 +422,7 @@ final class MCPToolListAdmissionPacerTests: XCTestCase {
         let outcome2 = await task2.value
         XCTAssertTrue(outcome2 == .cancelled || outcome2 == .paced)
 
-        if pacer.diagnostics().queuedWaiterCount > 0 {
+        if outcome2 == .paced {
             await clock.waitUntilSleeperCount(atLeast: 1)
             clock.advance(by: .milliseconds(100))
         }
@@ -432,5 +432,48 @@ final class MCPToolListAdmissionPacerTests: XCTestCase {
         let diag = pacer.diagnostics()
         XCTAssertEqual(diag.queuedWaiterCount, 0)
         XCTAssertEqual(diag.immediateAdmissions + diag.pacedAdmissions + diag.cancelledWaiters, 3)
+    }
+
+    func testPreSuspensionReserveIsDroppedSynchronouslyBeforeWaitWithoutConsumingSlot() async {
+        let clock = VirtualPacerClock()
+        let pacer = MCPToolListAdmissionPacer(clock: clock.pacerClock)
+
+        let first = await pacer.acquire(connectionID: UUID(), runID: UUID())
+        XCTAssertEqual(first, .immediate)
+
+        let droppedConn = UUID()
+        let droppedRun = UUID()
+        let reservation = pacer.reserve(connectionID: droppedConn, runID: droppedRun)
+        guard case let .pending(ticket) = reservation else {
+            return XCTFail("Expected pending reservation, got \(reservation)")
+        }
+
+        let survivorAt = OSAllocatedUnfairLock<Duration?>(initialState: nil)
+        let survivorTask = Task { () -> MCPToolListAdmissionPacer.Outcome in
+            let outcome = await pacer.acquire(connectionID: UUID(), runID: UUID())
+            survivorAt.withLock { $0 = clock.currentTime() }
+            return outcome
+        }
+        await waitUntilQueued(pacer, equals: 1)
+        await clock.waitUntilSleeperCount(atLeast: 1)
+
+        // Drop synchronously BEFORE wait(for: ticket) is ever entered.
+        pacer.dropWaiters(connectionID: droppedConn)
+        XCTAssertEqual(pacer.diagnostics().droppedWaiters, 1)
+
+        let droppedOutcome = await pacer.wait(for: ticket)
+        XCTAssertEqual(droppedOutcome, .dropped)
+
+        // Survivor claims the 100 ms slot directly without losing a spacing slot.
+        clock.advance(by: .milliseconds(100))
+        let survivorOutcome = await survivorTask.value
+        XCTAssertEqual(survivorOutcome, .paced)
+        XCTAssertEqual(survivorAt.withLock { $0 }, .milliseconds(100))
+
+        let diag = pacer.diagnostics()
+        XCTAssertEqual(diag.immediateAdmissions, 1)
+        XCTAssertEqual(diag.pacedAdmissions, 1)
+        XCTAssertEqual(diag.droppedWaiters, 1)
+        XCTAssertEqual(diag.queuedWaiterCount, 0)
     }
 }

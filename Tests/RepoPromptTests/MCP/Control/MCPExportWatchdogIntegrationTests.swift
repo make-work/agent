@@ -2852,23 +2852,33 @@ import XCTest
 
                     // Consume immediate slot at t=0.
                     let resp1 = try await agent1.client.request(method: "tools/list", params: [:], timeoutSeconds: 5)
-                    _ = try XCTUnwrap(Self.responseObject(from: resp1)["result"] as? [String: Any], resp1.rawJSON)
+                    let resp1Obj = try Self.responseObject(from: resp1)
+                    let resp1Tools = try XCTUnwrap((resp1Obj["result"] as? [String: Any])?["tools"] as? [[String: Any]])
+                    let resp1Names = Set(resp1Tools.compactMap { $0["name"] as? String })
+                    XCTAssertTrue(resp1Names.contains(MCPWindowToolName.readFile))
+                    XCTAssertTrue(resp1Names.contains(MCPWindowToolName.search))
 
-                    // Queue agent2 at t=0; broadcast arrives while queued, and a live ping succeeds concurrently.
+                    // Queue agent2 at t=0; verify same-socket ping succeeds concurrently while queued,
+                    // and catalog mutation + broadcast arriving while queued are reflected on release.
                     let queuedAgent2 = Task {
                         try await agent2.client.request(method: "tools/list", params: [:], timeoutSeconds: 5)
                     }
                     await waitUntilPacerQueued(pacer, equals: 1)
                     await clock.waitUntilSleeperCount(atLeast: 1)
 
-                    let pingResponse = try await agent1.client.request(method: "ping", params: [:], timeoutSeconds: 5)
-                    _ = try XCTUnwrap(Self.responseObject(from: pingResponse)["result"] as? [String: Any], pingResponse.rawJSON)
+                    let sameSocketPing = try await agent2.client.request(method: "ping", params: [:], timeoutSeconds: 5)
+                    _ = try XCTUnwrap(Self.responseObject(from: sameSocketPing)["result"] as? [String: Any], sameSocketPing.rawJSON)
 
-                    // Broadcast invalidates watermarks BEFORE agent2 enters listTools; on release it sees the latest catalog.
+                    // Mutate catalog and broadcast BEFORE agent2 enters listTools; on release it sees the latest catalog contents.
+                    await manager.addRestrictedTools(for: agent2.connectionID, names: [MCPWindowToolName.search])
                     await manager.broadcastToolListChanged()
                     clock.advance(by: .milliseconds(100))
                     let resp2 = try await queuedAgent2.value
-                    _ = try XCTUnwrap(Self.responseObject(from: resp2)["result"] as? [String: Any], resp2.rawJSON)
+                    let resp2Obj = try Self.responseObject(from: resp2)
+                    let resp2Tools = try XCTUnwrap((resp2Obj["result"] as? [String: Any])?["tools"] as? [[String: Any]])
+                    let resp2Names = Set(resp2Tools.compactMap { $0["name"] as? String })
+                    XCTAssertTrue(resp2Names.contains(MCPWindowToolName.readFile))
+                    XCTAssertFalse(resp2Names.contains(MCPWindowToolName.search), "Queued Antigravity tools/list must see post-broadcast catalog contents")
                     XCTAssertEqual(pacer.diagnostics().pacedAdmissions, 1)
 
                     // Queue agent2 and agent3 at t=100 ms, then cancel/clean up agent2's run while queued.
@@ -2898,6 +2908,29 @@ import XCTest
                     _ = try XCTUnwrap(Self.responseObject(from: survivorResp)["result"] as? [String: Any], survivorResp.rawJSON)
                     XCTAssertEqual(pacer.diagnostics().pacedAdmissions, 2)
                     XCTAssertEqual(pacer.diagnostics().queuedWaiterCount, 0)
+
+                    // Queue agent3 again at t=200 ms, send same-socket cancel via connection stop, and verify
+                    // agent1 claims the freed t=300 ms slot immediately without consuming a slot.
+                    let sameSocketCancelledList = Task {
+                        try? await agent3.client.request(method: "tools/list", params: [:], timeoutSeconds: 5)
+                    }
+                    await waitUntilPacerQueued(pacer, equals: 1)
+                    let postCancelSurvivor = Task {
+                        try await agent1.client.request(method: "tools/list", params: [:], timeoutSeconds: 5)
+                    }
+                    await waitUntilPacerQueued(pacer, equals: 2)
+                    await clock.waitUntilSleeperCount(atLeast: 1)
+
+                    await agent3.connectionManager.stop()
+                    _ = await sameSocketCancelledList.value
+                    XCTAssertEqual(pacer.diagnostics().queuedWaiterCount, 1)
+                    XCTAssertGreaterThanOrEqual(pacer.diagnostics().cancelledWaiters + pacer.diagnostics().droppedWaiters, 2)
+
+                    clock.advance(by: .milliseconds(100))
+                    let postCancelResp = try await postCancelSurvivor.value
+                    _ = try XCTUnwrap(Self.responseObject(from: postCancelResp)["result"] as? [String: Any], postCancelResp.rawJSON)
+                    XCTAssertEqual(pacer.diagnostics().pacedAdmissions, 3)
+                    XCTAssertEqual(pacer.diagnostics().queuedWaiterCount, 0)
                 } catch {
                     await manager.debugResetAntigravityToolListPacerForTesting()
                     for entry in runIDsToCleanup {
@@ -2920,6 +2953,398 @@ import XCTest
                     await Self.cleanupEndpoint(endpoint, manager: manager)
                 }
                 await manager.setEnabled(wasEnabled)
+                await fixture.cleanup()
+            }
+        }
+
+        func testSynchronousWaiterDropOnDisconnectDisplacedMappingAndSameRunGenerationReplacement() async throws {
+            try await MCPSharedServerTestLease.shared.withLease { lease in
+                let fixture = try await PersistentMCPTestFixture.make(
+                    lease: lease,
+                    domainRuntime: AppDomainRuntimeComposition.shared.runtime
+                )
+                let manager = fixture.networkManager
+                let wasEnabled = await manager.isEnabledState
+                await manager.setEnabled(true)
+                let preWaitGate = TestReleaseFence(name: "Reserved waiter before wait(for:)")
+                var endpointsToCleanup: [PersistentMCPTestEndpoint] = []
+                var runIDsToCleanup: [(runID: UUID, windowID: Int)] = []
+                do {
+                    let context = fixture.contextA
+                    let window = context.window
+                    let windowID = window.windowID
+                    try await Self.activateWorkspace(for: context)
+
+                    func makeAntigravityAgent(label: String) async throws -> (PersistentMCPTestEndpoint, UUID) {
+                        let runID = UUID()
+                        let installedReceipt = await manager.installClientConnectionPolicy(
+                            for: "antigravity-client",
+                            windowID: windowID,
+                            restrictedTools: [],
+                            oneShot: true,
+                            reason: "Synchronous drop test \(label)",
+                            ttl: 60,
+                            tabID: context.tabID,
+                            runID: runID,
+                            additionalTools: [],
+                            purpose: .agentModeRun,
+                            allowsAgentExternalControlTools: true,
+                            requiresExpectedAgentPID: true
+                        )
+                        let receipt = try XCTUnwrap(installedReceipt)
+                        let ticket = try XCTUnwrap(receipt.runBindingTicket)
+                        runIDsToCleanup.append((runID, windowID))
+                        await manager.registerExpectedAgentPID(getpid(), for: "antigravity-client", runID: runID)
+                        let endpoint = try await PersistentMCPTestEndpoint.make(
+                            label: label,
+                            networkManager: manager,
+                            clientName: "antigravity-client",
+                            useProductionAgentAdmission: true,
+                            verifyHelper: false,
+                            runBindingTicket: ticket,
+                            requiredToolNames: [MCPWindowToolName.readFile]
+                        )
+                        endpointsToCleanup.append(endpoint)
+                        return (endpoint, runID)
+                    }
+
+                    let (anchor, _) = try await makeAntigravityAgent(label: "sync-anchor")
+                    let (disconnectTarget, _) = try await makeAntigravityAgent(label: "sync-disconnect")
+                    let (displacedTarget, displacedRunID) = try await makeAntigravityAgent(label: "sync-displaced")
+                    let (genReplacedTarget, genReplacedRunID) = try await makeAntigravityAgent(label: "sync-genreplaced")
+                    let (survivor, _) = try await makeAntigravityAgent(label: "sync-survivor")
+
+                    let clock = IntegrationVirtualPacerClock()
+                    let pacer = MCPToolListAdmissionPacer(clock: clock.pacerClock)
+                    await manager.debugInstallAntigravityToolListPacerForTesting(pacer)
+
+                    // Consume immediate slot at t=0.
+                    let anchorResp = try await anchor.client.request(method: "tools/list", params: [:], timeoutSeconds: 5)
+                    _ = try XCTUnwrap(Self.responseObject(from: anchorResp)["result"] as? [String: Any], anchorResp.rawJSON)
+
+                    // 1. Pre-suspension disconnect: pause disconnectTarget between synchronous reserve() and wait(for:).
+                    //    Terminating the connection must synchronously drop the reserved waiter BEFORE wait(for:) runs.
+                    await manager.debugSetBeforeAntigravityPacerWaitForTesting { connID, _ in
+                        if connID == disconnectTarget.connectionID {
+                            await preWaitGate.enterAndWait()
+                        }
+                    }
+                    let disconnectList = Task {
+                        try? await disconnectTarget.client.request(method: "tools/list", params: [:], timeoutSeconds: 5)
+                    }
+                    guard await preWaitGate.waitUntilEntered() else {
+                        throw CancellationError()
+                    }
+                    await manager.debugSetBeforeAntigravityPacerWaitForTesting(nil)
+
+                    let survivorAfterDisconnect = Task {
+                        try await survivor.client.request(method: "tools/list", params: [:], timeoutSeconds: 5)
+                    }
+                    await waitUntilPacerQueued(pacer, equals: 1)
+                    await clock.waitUntilSleeperCount(atLeast: 1)
+
+                    await manager.terminateConnection(
+                        disconnectTarget.connectionID,
+                        reason: .userBootFromDashboard,
+                        message: "test pre-suspension disconnect"
+                    )
+                    XCTAssertEqual(pacer.diagnostics().droppedWaiters, 1)
+                    preWaitGate.release()
+                    _ = await disconnectList.value
+
+                    // Survivor claims the t=100 ms slot cleanly without losing a slot to the disconnected waiter.
+                    clock.advance(by: .milliseconds(100))
+                    let survivorResp1 = try await survivorAfterDisconnect.value
+                    _ = try XCTUnwrap(Self.responseObject(from: survivorResp1)["result"] as? [String: Any], survivorResp1.rawJSON)
+                    XCTAssertEqual(pacer.diagnostics().pacedAdmissions, 1)
+
+                    // 2. Displaced mapping (schedulePendingPolicyConnectionReplacement): drops synchronously without consuming slot.
+                    let displacedList = Task {
+                        try await displacedTarget.client.request(method: "tools/list", params: [:], timeoutSeconds: 5)
+                    }
+                    await waitUntilPacerQueued(pacer, equals: 1)
+                    let survivorAfterDisplaced = Task {
+                        try await survivor.client.request(method: "tools/list", params: [:], timeoutSeconds: 5)
+                    }
+                    await waitUntilPacerQueued(pacer, equals: 2)
+                    await clock.waitUntilSleeperCount(atLeast: 1)
+
+                    let displacementToken = MCPRunRouteBindings.PendingPolicyToken(
+                        id: UUID(),
+                        connectionID: UUID(),
+                        runID: displacedRunID,
+                        displacedConnectionID: displacedTarget.connectionID,
+                        displacedConnectionRunID: displacedRunID,
+                        displacedPendingPolicyTokenID: nil,
+                        previousRunID: nil,
+                        previousRunPrimaryConnectionID: nil,
+                        previousPendingPolicyTokenID: nil,
+                        previousWindowID: nil,
+                        previousCleanupOwnership: nil,
+                        displacedCleanupOwnership: nil
+                    )
+                    await manager.schedulePendingPolicyConnectionReplacement(displacementToken, windowID: windowID)
+                    let displacedResp = try await displacedList.value
+                    let displacedObj = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(displacedResp.rawJSON.utf8)) as? [String: Any])
+                    XCTAssertNil(displacedObj["result"])
+                    XCTAssertNotNil(displacedObj["error"])
+                    XCTAssertEqual(pacer.diagnostics().droppedWaiters, 2)
+                    XCTAssertEqual(pacer.diagnostics().queuedWaiterCount, 1)
+
+                    clock.advance(by: .milliseconds(100))
+                    let survivorResp2 = try await survivorAfterDisplaced.value
+                    _ = try XCTUnwrap(Self.responseObject(from: survivorResp2)["result"] as? [String: Any], survivorResp2.rawJSON)
+                    XCTAssertEqual(pacer.diagnostics().pacedAdmissions, 2)
+
+                    // 3. Same-run generation replacement (installClientConnectionPolicy): drops synchronously without consuming slot.
+                    let genReplacedList = Task {
+                        try await genReplacedTarget.client.request(method: "tools/list", params: [:], timeoutSeconds: 5)
+                    }
+                    await waitUntilPacerQueued(pacer, equals: 1)
+                    let survivorAfterGenReplace = Task {
+                        try await survivor.client.request(method: "tools/list", params: [:], timeoutSeconds: 5)
+                    }
+                    await waitUntilPacerQueued(pacer, equals: 2)
+                    await clock.waitUntilSleeperCount(atLeast: 1)
+
+                    _ = await manager.installClientConnectionPolicy(
+                        for: "antigravity-client",
+                        windowID: windowID,
+                        restrictedTools: [],
+                        oneShot: true,
+                        reason: "Same-run generation replacement",
+                        ttl: 60,
+                        tabID: context.tabID,
+                        runID: genReplacedRunID,
+                        additionalTools: [],
+                        purpose: .agentModeRun,
+                        allowsAgentExternalControlTools: true,
+                        requiresExpectedAgentPID: true
+                    )
+                    let genReplacedResp = try await genReplacedList.value
+                    let genReplacedObj = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(genReplacedResp.rawJSON.utf8)) as? [String: Any])
+                    XCTAssertNil(genReplacedObj["result"])
+                    XCTAssertNotNil(genReplacedObj["error"])
+                    XCTAssertEqual(pacer.diagnostics().droppedWaiters, 3)
+                    XCTAssertEqual(pacer.diagnostics().queuedWaiterCount, 1)
+
+                    clock.advance(by: .milliseconds(100))
+                    let survivorResp3 = try await survivorAfterGenReplace.value
+                    _ = try XCTUnwrap(Self.responseObject(from: survivorResp3)["result"] as? [String: Any], survivorResp3.rawJSON)
+                    XCTAssertEqual(pacer.diagnostics().pacedAdmissions, 3)
+                    XCTAssertEqual(pacer.diagnostics().queuedWaiterCount, 0)
+                } catch {
+                    preWaitGate.release()
+                    await manager.debugSetBeforeAntigravityPacerWaitForTesting(nil)
+                    await manager.debugResetAntigravityToolListPacerForTesting()
+                    for entry in runIDsToCleanup {
+                        await manager.cleanupRunRoutingState(for: entry.runID, windowID: entry.windowID)
+                    }
+                    await manager.clearExpectedAgentPID(getpid(), for: "antigravity-client")
+                    for endpoint in endpointsToCleanup {
+                        await Self.cleanupEndpoint(endpoint, manager: manager)
+                    }
+                    await manager.setEnabled(wasEnabled)
+                    await fixture.cleanup()
+                    throw error
+                }
+                await manager.debugSetBeforeAntigravityPacerWaitForTesting(nil)
+                await manager.debugResetAntigravityToolListPacerForTesting()
+                for entry in runIDsToCleanup {
+                    await manager.cleanupRunRoutingState(for: entry.runID, windowID: entry.windowID)
+                }
+                await manager.clearExpectedAgentPID(getpid(), for: "antigravity-client")
+                for endpoint in endpointsToCleanup {
+                    await Self.cleanupEndpoint(endpoint, manager: manager)
+                }
+                await manager.setEnabled(wasEnabled)
+                await fixture.cleanup()
+            }
+        }
+
+        func testMappedWrongPIDTicketBypassesPacingAndRealAutoApproveAllClientsPacesVerifiedAntigravity() async throws {
+            try await MCPSharedServerTestLease.shared.withLease { lease in
+                let fixture = try await PersistentMCPTestFixture.make(
+                    lease: lease,
+                    domainRuntime: AppDomainRuntimeComposition.shared.runtime
+                )
+                let manager = fixture.networkManager
+                let wasEnabled = await manager.isEnabledState
+                await manager.setEnabled(true)
+                let suiteName = "antigravity-autoapprove-test-\(UUID().uuidString)"
+                let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+                let controller = ServerController(
+                    networkManager: manager,
+                    globalRegistrationOperation: {},
+                    beforeTransportActivationOperation: {},
+                    installNetworkCallbacks: false,
+                    approvalDefaults: defaults
+                )
+                await controller.setAutoApproveAllClients(true)
+                var endpointsToCleanup: [PersistentMCPTestEndpoint] = []
+                var runIDsToCleanup: [(runID: UUID, windowID: Int)] = []
+                do {
+                    let context = fixture.contextA
+                    let window = context.window
+                    let windowID = window.windowID
+                    try await Self.activateWorkspace(for: context)
+
+                    // 1. Ticket-admitted Antigravity run with no expected PID registered.
+                    let ticketRunID = UUID()
+                    let installedTicketReceipt = await manager.installClientConnectionPolicy(
+                        for: "antigravity-client",
+                        windowID: windowID,
+                        restrictedTools: [],
+                        oneShot: true,
+                        reason: "Wrong-PID ticket bypass test",
+                        ttl: 60,
+                        tabID: context.tabID,
+                        runID: ticketRunID,
+                        additionalTools: [],
+                        purpose: .agentModeRun,
+                        allowsAgentExternalControlTools: true,
+                        requiresExpectedAgentPID: false
+                    )
+                    let ticketReceipt = try XCTUnwrap(installedTicketReceipt)
+                    let issuedTicket = try XCTUnwrap(ticketReceipt.runBindingTicket)
+                    runIDsToCleanup.append((ticketRunID, windowID))
+                    let wrongPIDTicketEndpoint = try await PersistentMCPTestEndpoint.make(
+                        label: "wrong-pid-ticket",
+                        networkManager: manager,
+                        clientName: "antigravity-client",
+                        useProductionAgentAdmission: true,
+                        verifyHelper: false,
+                        runBindingTicket: issuedTicket,
+                        requiredToolNames: [MCPWindowToolName.readFile]
+                    )
+                    endpointsToCleanup.append(wrongPIDTicketEndpoint)
+                    let verifiedBeforeMismatch = await manager.debugIsVerifiedAntigravityListConnection(wrongPIDTicketEndpoint.connectionID)
+                    XCTAssertTrue(verifiedBeforeMismatch)
+
+                    // Mutate observed peer PID so the mapped ticket owner no longer matches this socket's peer PID.
+                    await manager.debugSetObservedPeerPIDForTesting(Int(getpid()) + 1, connectionID: wrongPIDTicketEndpoint.connectionID)
+                    let verifiedAfterMismatch = await manager.debugIsVerifiedAntigravityListConnection(wrongPIDTicketEndpoint.connectionID)
+                    XCTAssertFalse(verifiedAfterMismatch, "Mapped ticket with mismatched helper PID must bypass Antigravity pacing")
+
+                    // 2. Real ServerController autoApproveAllClients=true (bypasses verifiedAgentHelper) + verified PID proof.
+                    let autoRunID = UUID()
+                    let installedAutoReceipt = await manager.installClientConnectionPolicy(
+                        for: "antigravity-client",
+                        windowID: windowID,
+                        restrictedTools: [],
+                        oneShot: true,
+                        reason: "Real ServerController autoApproveAllClients PID proof",
+                        ttl: 60,
+                        tabID: context.tabID,
+                        runID: autoRunID,
+                        additionalTools: [],
+                        purpose: .agentModeRun,
+                        allowsAgentExternalControlTools: true,
+                        requiresExpectedAgentPID: true
+                    )
+                    let autoReceipt = try XCTUnwrap(installedAutoReceipt)
+                    _ = autoReceipt
+                    runIDsToCleanup.append((autoRunID, windowID))
+                    await manager.registerExpectedAgentPID(getpid(), for: "antigravity-client", runID: autoRunID)
+                    let autoApproveEndpoint = try await PersistentMCPTestEndpoint.make(
+                        label: "real-autoapprove-pid",
+                        networkManager: manager,
+                        clientName: "antigravity-client",
+                        useProductionAgentAdmission: true,
+                        verifyHelper: false,
+                        autoApproveController: controller,
+                        requiredToolNames: [MCPWindowToolName.readFile]
+                    )
+                    endpointsToCleanup.append(autoApproveEndpoint)
+
+                    let autoRun2ID = UUID()
+                    let installedAuto2Receipt = await manager.installClientConnectionPolicy(
+                        for: "antigravity-client",
+                        windowID: windowID,
+                        restrictedTools: [],
+                        oneShot: true,
+                        reason: "Real ServerController autoApproveAllClients PID proof 2",
+                        ttl: 60,
+                        tabID: context.tabID,
+                        runID: autoRun2ID,
+                        additionalTools: [],
+                        purpose: .agentModeRun,
+                        allowsAgentExternalControlTools: true,
+                        requiresExpectedAgentPID: true
+                    )
+                    let auto2Receipt = try XCTUnwrap(installedAuto2Receipt)
+                    let auto2Ticket = try XCTUnwrap(auto2Receipt.runBindingTicket)
+                    runIDsToCleanup.append((autoRun2ID, windowID))
+                    await manager.registerExpectedAgentPID(getpid(), for: "antigravity-client", runID: autoRun2ID)
+                    let autoApproveEndpoint2 = try await PersistentMCPTestEndpoint.make(
+                        label: "real-autoapprove-pid-2",
+                        networkManager: manager,
+                        clientName: "antigravity-client",
+                        useProductionAgentAdmission: true,
+                        verifyHelper: false,
+                        runBindingTicket: auto2Ticket,
+                        autoApproveController: controller,
+                        requiredToolNames: [MCPWindowToolName.readFile]
+                    )
+                    endpointsToCleanup.append(autoApproveEndpoint2)
+                    // Clear bootstrap ticket after handshake so both real auto-approve endpoints are verified strictly via PID ancestry.
+                    await manager.debugSetBootstrapRunBindingTicketForTesting(nil, connectionID: autoApproveEndpoint2.connectionID)
+
+                    let autoVerified1 = await manager.debugIsVerifiedAntigravityListConnection(autoApproveEndpoint.connectionID)
+                    let autoVerified2 = await manager.debugIsVerifiedAntigravityListConnection(autoApproveEndpoint2.connectionID)
+                    XCTAssertTrue(autoVerified1, "Real autoApproveAllClients with verified PID proof must be verified")
+                    XCTAssertTrue(autoVerified2, "Second real autoApproveAllClients with verified PID proof must be verified")
+
+                    let clock = IntegrationVirtualPacerClock()
+                    let pacer = MCPToolListAdmissionPacer(clock: clock.pacerClock)
+                    await manager.debugInstallAntigravityToolListPacerForTesting(pacer)
+
+                    // First auto-approve Antigravity consumes the immediate slot; second queues.
+                    let firstAutoResp = try await autoApproveEndpoint.client.request(method: "tools/list", params: [:], timeoutSeconds: 5)
+                    _ = try XCTUnwrap(Self.responseObject(from: firstAutoResp)["result"] as? [String: Any], firstAutoResp.rawJSON)
+                    XCTAssertEqual(pacer.diagnostics().immediateAdmissions, 1)
+
+                    let queuedAuto2 = Task {
+                        try await autoApproveEndpoint2.client.request(method: "tools/list", params: [:], timeoutSeconds: 5)
+                    }
+                    await waitUntilPacerQueued(pacer, equals: 1)
+                    await clock.waitUntilSleeperCount(atLeast: 1)
+
+                    // Mapped wrong-PID ticket bypasses pacing completely even while the gate is occupied.
+                    let wrongPIDResp = try await wrongPIDTicketEndpoint.client.request(method: "tools/list", params: [:], timeoutSeconds: 5)
+                    _ = try XCTUnwrap(Self.responseObject(from: wrongPIDResp)["result"] as? [String: Any], wrongPIDResp.rawJSON)
+                    XCTAssertEqual(pacer.diagnostics().queuedWaiterCount, 1)
+                    XCTAssertEqual(pacer.diagnostics().pacedAdmissions, 0)
+
+                    clock.advance(by: .milliseconds(100))
+                    let secondAutoResp = try await queuedAuto2.value
+                    _ = try XCTUnwrap(Self.responseObject(from: secondAutoResp)["result"] as? [String: Any], secondAutoResp.rawJSON)
+                    XCTAssertEqual(pacer.diagnostics().pacedAdmissions, 1)
+                    XCTAssertEqual(pacer.diagnostics().queuedWaiterCount, 0)
+                } catch {
+                    await manager.debugResetAntigravityToolListPacerForTesting()
+                    for entry in runIDsToCleanup {
+                        await manager.cleanupRunRoutingState(for: entry.runID, windowID: entry.windowID)
+                    }
+                    await manager.clearExpectedAgentPID(getpid(), for: "antigravity-client")
+                    for endpoint in endpointsToCleanup {
+                        await Self.cleanupEndpoint(endpoint, manager: manager)
+                    }
+                    await manager.setEnabled(wasEnabled)
+                    defaults.removePersistentDomain(forName: suiteName)
+                    await fixture.cleanup()
+                    throw error
+                }
+                await manager.debugResetAntigravityToolListPacerForTesting()
+                for entry in runIDsToCleanup {
+                    await manager.cleanupRunRoutingState(for: entry.runID, windowID: entry.windowID)
+                }
+                await manager.clearExpectedAgentPID(getpid(), for: "antigravity-client")
+                for endpoint in endpointsToCleanup {
+                    await Self.cleanupEndpoint(endpoint, manager: manager)
+                }
+                await manager.setEnabled(wasEnabled)
+                defaults.removePersistentDomain(forName: suiteName)
                 await fixture.cleanup()
             }
         }
@@ -7584,6 +8009,7 @@ import XCTest
             verifyHelper: Bool = false,
             sessionToken overrideSessionToken: String? = nil,
             runBindingTicket: String? = nil,
+            autoApproveController: ServerController? = nil,
             requiredToolNames: Set<String> = [
                 MCPWindowToolName.readFile,
                 MCPWindowToolName.search,
@@ -7658,6 +8084,12 @@ import XCTest
             let startTask = Task {
                 try await manager.start { clientInfo in
                     guard clientInfo.name == clientName else { return false }
+                    if let autoApproveController {
+                        guard await autoApproveController.test_authorizeConnection(
+                            connectionID: connectionID,
+                            clientName: clientInfo.name
+                        ) else { return false }
+                    }
                     if useProductionAgentAdmission {
                         if verifyHelper {
                             guard await networkManager.authorizeAutomaticAppManagedAgentAdmission(

@@ -403,10 +403,21 @@ extension ServerNetworkManager {
         try Task.checkCancellation()
         if let admissionToken = verifiedAntigravityListAdmissionToken(for: incarnation) {
             let pacer = antigravityToolListPacer
-            let outcome = await pacer.acquire(
+            let outcome: MCPToolListAdmissionPacer.Outcome
+            switch pacer.reserve(
                 connectionID: incarnation.connectionID,
                 runID: admissionToken.runID
-            )
+            ) {
+            case let .resolved(resolved):
+                outcome = resolved
+            case let .pending(ticket):
+                #if DEBUG
+                    if let beforeWait = debugBeforeAntigravityPacerWaitForTesting {
+                        await beforeWait(incarnation.connectionID, admissionToken.runID)
+                    }
+                #endif
+                outcome = await pacer.wait(for: ticket)
+            }
             switch outcome {
             case .immediate, .paced, .overflowBypass, .maxWaitBypass:
                 break
