@@ -661,6 +661,9 @@ package actor AgentSessionOversightIntentStore {
                 guards.append(slot.key)
             }
         }
+        guard !transitions.isEmpty else {
+            return receipt(.unchanged, before: before, transitions: [])
+        }
         return enqueuePair(current, before: before, transitions: transitions, guards: guards, chainedAdd: true)
     }
 
@@ -804,6 +807,10 @@ package actor AgentSessionOversightIntentStore {
             return try .put(pair.linkRow(terminal: true), expectedRevision: nil)
         }
         for key in operation.guards {
+            if let existing = savedRows[key.continuityID] {
+                guard existing.terminal else { throw OverseerContinuityError.revisionConflict }
+                continue
+            }
             try mutations.append(.put(key.linkRow(terminal: true), expectedRevision: nil))
         }
         prepared.mutations = mutations

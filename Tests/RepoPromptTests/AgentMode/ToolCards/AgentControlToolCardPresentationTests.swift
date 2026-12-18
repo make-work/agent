@@ -491,6 +491,30 @@ final class AgentSessionLinkToolCardPresentationTests: XCTestCase {
         XCTAssertEqual(sendBlocked.outcomeKind, .refused)
         XCTAssertEqual(sendBlocked.outcomeLabel, "refused")
 
+        // Exact payload emitted by AgentSessionLinkResponseRenderer.queuedValue has result:"queued"
+        // with delivered:false and must classify as queued, never refused.
+        let sendQueuedPayload = try XCTUnwrap(AgentSessionLinkCardPresentation.build(
+            argsJSON: #"{"op":"send","session_id":"\#(firstID)","message":"next turn"}"#,
+            resultJSON: #"{"structuredContent":{"result":"queued","session_id":"\#(firstID)","delivered":false,"replaced":false,"duplicate":false,"detail":"Queued for next turn."}}"#
+        ))
+        XCTAssertEqual(sendQueuedPayload.outcomeKind, .messageQueued)
+        XCTAssertEqual(sendQueuedPayload.outcomeLabel, "queued")
+        XCTAssertEqual(sendQueuedPayload.subtitle(displayName: "Worker"), "send (queued) · Worker")
+
+        let steerQueuedWithDeliveredFalse = try XCTUnwrap(AgentSessionLinkCardPresentation.build(
+            argsJSON: #"{"op":"steer","session_id":"\#(firstID)","message":"follow up"}"#,
+            resultJSON: #"{"structuredContent":{"result":"queued","delivery_state":"queued_follow_up","delivered":false}}"#
+        ))
+        XCTAssertEqual(steerQueuedWithDeliveredFalse.outcomeKind, .messageQueued)
+        XCTAssertEqual(steerQueuedWithDeliveredFalse.outcomeLabel, "queued (follow-up)")
+
+        let sendQueuedRejected = try XCTUnwrap(AgentSessionLinkCardPresentation.build(
+            argsJSON: #"{"op":"send","session_id":"\#(firstID)","message":"blocked"}"#,
+            resultJSON: #"{"structuredContent":{"result":"queued","accepted":false,"delivered":false}}"#
+        ))
+        XCTAssertEqual(sendQueuedRejected.outcomeKind, .refused)
+        XCTAssertEqual(sendQueuedRejected.outcomeLabel, "refused")
+
         let peerRateLimited = try XCTUnwrap(AgentSessionLinkCardPresentation.build(
             argsJSON: #"{"op":"message","session_id":"\#(firstID)","message":"ping"}"#,
             resultJSON: #"{"structuredContent":{"result":"rate_limited"}}"#

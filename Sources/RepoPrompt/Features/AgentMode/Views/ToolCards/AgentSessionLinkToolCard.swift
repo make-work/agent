@@ -211,8 +211,18 @@ struct AgentSessionLinkCardPresentation: Equatable {
         let acceptedFlag = result["accepted"] as? Bool
         let deliveredFlag = result["delivered"] as? Bool
         let deliveryState = (result["delivery_state"] as? String)?.lowercased()
+        let isAcceptedQueued = (
+            code == "queued"
+                || deliveryState == "queued"
+                || deliveryState == "queued_interrupt"
+                || deliveryState == "queued_follow_up"
+        )
+            && acceptedFlag != false
+            && statusText != "failed"
+            && result["error"] == nil
+            && code.map(refusalCodes.contains) != true
         let isExplicitRefusal = acceptedFlag == false
-            || deliveredFlag == false
+            || (!isAcceptedQueued && deliveredFlag == false)
             || deliveryState == "run_start_failed"
             || code.map(refusalCodes.contains) == true
             || statusText == "failed"

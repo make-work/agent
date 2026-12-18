@@ -301,11 +301,7 @@ struct AgentSessionLinkPairEditorSheet: View {
         errorMessage = nil
         Task { @MainActor in
             let outcome = await AgentSessionLinkPairTransaction.unlink(
-                first: current.firstEndpoint,
-                second: current.secondEndpoint,
-                expectedReferences: current.liveGrantReferences,
-                expectedPairState: current.pairState,
-                expectedPairReview: current.pairReview,
+                snapshot: current,
                 bridge: bridge
             )
             isWorking = false

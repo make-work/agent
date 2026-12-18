@@ -524,7 +524,7 @@ final class AgentSessionLinkRuntimeBridge {
     var knownObserverEndpoints: Set<DomainAgentSessionLinkEndpointIdentity> = []
     var knownTargetEndpoints: Set<DomainAgentSessionLinkEndpointIdentity> = []
     /// Lifecycle coverage only. These endpoints imply neither role nor live rights.
-    var knownMessagesEndpoints: Set<DomainAgentSessionLinkEndpointIdentity> = []
+    var knownMessagesEndpoints = AgentSessionLinkIndexedEndpointSet()
     var cachedMessagesPeersByEndpoint: [DomainAgentSessionLinkEndpointIdentity: [DomainAgentSessionLinkMessagesPeer]] = [:]
     /// Last snapshot accepted for each observed target.
     ///

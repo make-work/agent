@@ -6,7 +6,7 @@ import RepoPromptDomainRuntime
 extension AgentSessionLinkRuntimeBridge {
     /// Only for lifecycle sweeps. A neutral endpoint never enters either observation set.
     var knownRelationshipEndpoints: Set<DomainAgentSessionLinkEndpointIdentity> {
-        knownObserverEndpoints.union(knownTargetEndpoints).union(knownMessagesEndpoints)
+        knownObserverEndpoints.union(knownTargetEndpoints).union(knownMessagesEndpoints.all)
     }
 
     func communicationEligibility(for ids: Set<UUID>) -> [UUID: DomainAgentSessionLinkEndpointIdentity?] {

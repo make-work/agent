@@ -150,7 +150,7 @@ extension AgentSessionLinkRuntimeBridge {
             guard let self else {
                 return .rejected(message: Self.unavailableMessage)
             }
-            return await performAddMonitorLink(
+            return await performAddMonitorLinkLocked(
                 pair: pair,
                 expectedEndpoints: expectedEndpoints,
                 proof: proof
@@ -158,7 +158,7 @@ extension AgentSessionLinkRuntimeBridge {
         }
     }
 
-    private func performAddMonitorLink(
+    func performAddMonitorLinkLocked(
         pair: AgentSessionOversightIntent,
         expectedEndpoints: AddEndpointExpectations,
         proof: AgentSessionOversightRestorationProof?

@@ -28,6 +28,71 @@ extension AgentSessionOversightIntentStore {
     }
 }
 
+/// Value-type endpoint set maintaining an O(1) index by session UUID so scoped refreshes never scan
+/// unrelated Messages endpoints.
+struct AgentSessionLinkIndexedEndpointSet {
+    private(set) var all: Set<DomainAgentSessionLinkEndpointIdentity> = []
+    private(set) var bySessionID: [UUID: Set<DomainAgentSessionLinkEndpointIdentity>] = [:]
+
+    var isEmpty: Bool {
+        all.isEmpty
+    }
+
+    var count: Int {
+        all.count
+    }
+
+    func contains(_ endpoint: DomainAgentSessionLinkEndpointIdentity) -> Bool {
+        all.contains(endpoint)
+    }
+
+    func endpoints(forSessionIDs sessionIDs: Set<UUID>) -> Set<DomainAgentSessionLinkEndpointIdentity> {
+        guard !all.isEmpty, !sessionIDs.isEmpty else { return [] }
+        var matched: Set<DomainAgentSessionLinkEndpointIdentity> = []
+        for id in sessionIDs {
+            if let endpoints = bySessionID[id] {
+                matched.formUnion(endpoints)
+            }
+        }
+        return matched
+    }
+
+    mutating func insert(_ endpoint: DomainAgentSessionLinkEndpointIdentity) {
+        if all.insert(endpoint).inserted {
+            bySessionID[endpoint.sessionID, default: []].insert(endpoint)
+        }
+    }
+
+    mutating func formUnion(_ endpoints: some Sequence<DomainAgentSessionLinkEndpointIdentity>) {
+        for endpoint in endpoints {
+            insert(endpoint)
+        }
+    }
+
+    @discardableResult
+    mutating func remove(_ endpoint: DomainAgentSessionLinkEndpointIdentity) -> DomainAgentSessionLinkEndpointIdentity? {
+        guard let removed = all.remove(endpoint) else { return nil }
+        bySessionID[endpoint.sessionID]?.remove(endpoint)
+        if bySessionID[endpoint.sessionID]?.isEmpty == true {
+            bySessionID.removeValue(forKey: endpoint.sessionID)
+        }
+        return removed
+    }
+
+    mutating func formIntersection(_ live: Set<DomainAgentSessionLinkEndpointIdentity>) {
+        guard !all.isEmpty else { return }
+        let removed = all.subtracting(live)
+        for endpoint in removed {
+            remove(endpoint)
+        }
+    }
+
+    mutating func removeAll() {
+        all.removeAll()
+        bySessionID.removeAll()
+    }
+}
+
 /// Value-type bookkeeping store maintaining an O(1) index of automatic restoration references
 /// by session UUID so every communication path shares the exact restoration gate without scans.
 struct AgentSessionLinkBookkeepingStore: Sequence {
@@ -813,6 +878,8 @@ enum AgentSessionLinkPeerCommunication {
                 }
             }
             guard let inputs = resolvedInputs else { continue }
+            let previousMessagesPeers = bridge.cachedMessagesPeersByEndpoint[endpoint] ?? []
+            let messagesPeersChanged = previousMessagesPeers != inputs.messagesPeers
             if inputs.messagesPeers.isEmpty {
                 bridge.cachedMessagesPeersByEndpoint.removeValue(forKey: endpoint)
             } else {
@@ -825,6 +892,9 @@ enum AgentSessionLinkPeerCommunication {
             var lookupIDs = Set(inputs.outbound.items.map(\.targetSessionID))
             if let page = effectiveComm.page {
                 lookupIDs.formUnion(page.items.map(\.endpoint.sessionID))
+            }
+            if messagesPeersChanged {
+                lookupIDs.formUnion(inputs.messagesPeers.map(\.peerEndpoint.sessionID))
             }
             let candidatesByID = lookupIDs.isEmpty
                 ? [:]
@@ -839,6 +909,41 @@ enum AgentSessionLinkPeerCommunication {
                 excludedRestoredReferences: blocked
             )
             host.agentSessionLinkPublishPromptInventory(inventory, to: endpoint)
+            if messagesPeersChanged {
+                if bridge.menuCatalog?.endpoints.contains(endpoint) == true {
+                    await bridge.requestProjectionRefresh(.sessions([endpoint.sessionID]))
+                } else {
+                    let candidatesByEndpoint = Dictionary(
+                        flatCandidates.map { ($0.domainEndpoint, $0) },
+                        uniquingKeysWith: { first, _ in first }
+                    )
+                    var props = AgentMonitorPillProps(
+                        sessionID: endpoint.sessionID,
+                        endpoint: endpoint,
+                        outbound: [],
+                        inbound: [],
+                        recentNotices: [],
+                        canAddReason: AgentSessionLinkEndpointEligibility.addDisabledReason(
+                            currentCandidate.eligibilityInput,
+                            roleAllowsOutboundMonitoring: currentCandidate.roleAllowsOutboundMonitoring
+                        ),
+                        autoWakeOnUpdatesEnabled: host.agentSessionLinkAutoWakeOnUpdatesEnabled(for: currentCandidate),
+                        autoWakeTargetSessionIDs: host.agentSessionLinkAutoWakeTargetSessionIDs(for: currentCandidate),
+                        autoWakeUnavailableReason: AgentSessionLinkRuntimeBridge.autoWakeUnavailableReason(
+                            for: currentCandidate,
+                            isFrozenForTermination: bridge.isFrozenForTermination
+                        )
+                    )
+                    props.readOnlyAutoApprovalEnabled = bridge.isReadOnlyAutoApprovalEnabled(for: endpoint)
+                    props.selfDisplayName = currentCandidate.resolvedDisplayName
+                    props.messagesPeers = messagesPeerProps(
+                        peers: inputs.messagesPeers,
+                        candidatesByEndpoint: candidatesByEndpoint,
+                        host: host
+                    )
+                    host.agentSessionLinkPublishProjection(props, to: endpoint)
+                }
+            }
 
             // Reconcile an already-active passive reducer (e.g. from observation or a queued peer
             // message) using the exact same verified coherent snapshot, without allocating reducers
@@ -1291,14 +1396,22 @@ enum AgentSessionLinkPeerCommunication {
         candidatesByEndpoint: [DomainAgentSessionLinkEndpointIdentity: AgentSessionLinkEndpointCandidate],
         host: (any AgentSessionLinkEndpointHost)?
     ) -> [AgentMonitorPillProps.MessagesPeer] {
-        guard !inputs.messagesPeers.isEmpty else { return [] }
-        let missingIDs = Set(inputs.messagesPeers.compactMap {
+        messagesPeerProps(peers: inputs.messagesPeers, candidatesByEndpoint: candidatesByEndpoint, host: host)
+    }
+
+    static func messagesPeerProps(
+        peers: [DomainAgentSessionLinkMessagesPeer],
+        candidatesByEndpoint: [DomainAgentSessionLinkEndpointIdentity: AgentSessionLinkEndpointCandidate],
+        host: (any AgentSessionLinkEndpointHost)?
+    ) -> [AgentMonitorPillProps.MessagesPeer] {
+        guard !peers.isEmpty else { return [] }
+        let missingIDs = Set(peers.compactMap {
             candidatesByEndpoint[$0.peerEndpoint] == nil ? $0.peerEndpoint.sessionID : nil
         })
         let bySession = missingIDs.isEmpty ? [:] : (host?.agentSessionLinkCandidates(
             forSessionIDs: missingIDs, includeLocation: false
         ).compactMapValues { $0.first } ?? [:])
-        return inputs.messagesPeers.map { item in
+        return peers.map { item in
             let exact = candidatesByEndpoint[item.peerEndpoint]
             let fallback = bySession[item.peerEndpoint.sessionID]
             return AgentMonitorPillProps.MessagesPeer(

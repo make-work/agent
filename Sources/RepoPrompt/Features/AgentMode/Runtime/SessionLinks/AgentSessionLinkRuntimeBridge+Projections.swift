@@ -222,7 +222,7 @@ extension AgentSessionLinkRuntimeBridge {
         case let .sessions(sessionIDs): Set(passiveNoticesByObserver.keys.filter { sessionIDs.contains($0.sessionID) })
         }
         let scopedMessages: Set<DomainAgentSessionLinkEndpointIdentity> = if case let .sessions(sessionIDs) = scope {
-            knownMessagesEndpoints.filter { sessionIDs.contains($0.sessionID) }
+            knownMessagesEndpoints.endpoints(forSessionIDs: sessionIDs)
         } else { [] }
         let retained = previousKeys.union(projectedEndpoints).union(scopedReducers).union(scopedMessages)
         var trackedByEndpoint: [DomainAgentSessionLinkEndpointIdentity: Set<DomainAgentSessionLinkEndpointIdentity>] = [:]
@@ -846,7 +846,7 @@ extension AgentSessionLinkRuntimeBridge {
     /// Deliberately only lifecycle states in which the write itself would fail. Zero links and
     /// temporary prompt-ineligibility are *not* reasons: the setting is session configuration, it is
     /// saved either way, and turning it off has to stay reachable from every state it can be on in.
-    private static func autoWakeUnavailableReason(
+    static func autoWakeUnavailableReason(
         for candidate: AgentSessionLinkEndpointCandidate,
         isFrozenForTermination: Bool
     ) -> String? {

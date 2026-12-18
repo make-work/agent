@@ -675,7 +675,8 @@ struct AgentMonitorPopoverView: View {
                 second: pending.snapshot.secondEndpoint,
                 expectedReferences: pending.expectedReferences,
                 expectedPairState: pending.snapshot.pairState,
-                expectedPairReview: pending.snapshot.pairReview
+                expectedPairReview: pending.snapshot.pairReview,
+                expectedPairAssertions: pending.snapshot.pairAssertions
             )
             busyRowKeys.remove(rowKey)
             setRowFeedback(rowKey, outcome.failureMessage.map(AgentMonitorRowFeedback.failure))
@@ -1483,7 +1484,7 @@ struct AgentMonitorPopoverView: View {
                     secondEndpoint: candidate.domainEndpoint
                 )
                 return
-            case .appliedDirectly:
+            case .appliedDirectly, .alreadyLinked:
                 isWorking = false
                 sessionIDEditor.identifierText = ""
                 sessionIDEditor.preview = nil
@@ -1511,18 +1512,31 @@ struct AgentMonitorPopoverView: View {
                 isWorking = false
                 return
             }
-            let outcome = await AgentSessionLinkRuntimeBridge.shared.addMonitorLink(
-                observerEndpoint: observerEndpoint,
-                targetEndpoint: candidate.domainEndpoint
-            )
-            isWorking = false
-            if let message = outcome.failureMessage {
-                sessionIDEditor.validationMessage = message
-                sessionIDEditor.preview = nil
-            } else {
+            // Re-verify pair state and execute Add atomically inside ONE establishment lane so a
+            // reverse-only or Messages link arriving while the dialog was open routes to the editor.
+            switch await AgentSessionLinkPairTransaction.evaluateLegacyOverseeShortcut(
+                observer: observerEndpoint,
+                target: candidate.domainEndpoint,
+                suppressConfirmation: true
+            ) {
+            case .routeToPairEditor:
+                isWorking = false
                 sessionIDEditor.identifierText = ""
                 sessionIDEditor.preview = nil
                 sessionIDEditor.validationMessage = nil
+                pairEditorRequest = AgentSessionLinkPairEditorRequest(
+                    firstEndpoint: observerEndpoint,
+                    secondEndpoint: candidate.domainEndpoint
+                )
+            case .appliedDirectly, .alreadyLinked, .proceedWithLegacyConfirmation:
+                isWorking = false
+                sessionIDEditor.identifierText = ""
+                sessionIDEditor.preview = nil
+                sessionIDEditor.validationMessage = nil
+            case let .failed(message):
+                isWorking = false
+                sessionIDEditor.validationMessage = message
+                sessionIDEditor.preview = nil
             }
         }
     }
