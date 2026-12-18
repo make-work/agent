@@ -1203,14 +1203,14 @@ extension AgentSessionLinkExecutionRuntime {
             guard allowPeerMessages,
                   context.epoch.allowsCommunicationSupplement,
                   context.inventory.hasConnections,
-                  snapshot.communicationRevision == context.inventory.communicationRevision
+                  snapshot.communicationRevision == context.inventory.communicationRevision,
+                  let snapPeer = snapshot.communicationPeers.first(where: { $0.endpoint == message.sourceEndpoint }),
+                  snapPeer.references.contains(message.reference),
+                  message.membershipGeneration == nil || snapPeer.membershipGeneration == message.membershipGeneration
             else { return false }
-            if !context.inventory.communicationPeers.isEmpty {
-                return context.inventory.communicationPeers.contains {
-                    $0.endpoint == message.sourceEndpoint
-                        && $0.references.contains(message.reference)
-                        && (message.membershipGeneration == nil || $0.membershipGeneration == message.membershipGeneration)
-                }
+            if let invPeer = context.inventory.communicationPeers.first(where: { $0.endpoint == message.sourceEndpoint }) {
+                return invPeer.references.contains(message.reference)
+                    && (message.membershipGeneration == nil || invPeer.membershipGeneration == message.membershipGeneration)
             }
             return true
         }

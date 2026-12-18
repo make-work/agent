@@ -134,6 +134,9 @@ package struct AgentSessionLinkPromptInventory: Hashable {
     /// Computer Use armed, restoration gate blocked, or peer temporarily ineligible) rather than
     /// genuinely ended. Keeps empty transitions classified as `.suspension` instead of `.revocation`.
     package let isCommunicationSuspended: Bool
+    /// Exact restoration-blocked references already excluded when projecting this inventory, so
+    /// unrelated live peers remain deliverable while a restored peer stays blocked.
+    package let excludedRestoredReferences: Set<DomainAgentSessionLinkReference>
 
     package init(
         observerSessionID: UUID,
@@ -143,7 +146,8 @@ package struct AgentSessionLinkPromptInventory: Hashable {
         eligiblePeerCount: Int? = nil,
         connections: [AgentSessionLinkPromptConnectionItem] = [],
         communicationPeers: [AgentSessionLinkPassiveStatusNotices.CommunicationPeer] = [],
-        isCommunicationSuspended: Bool = false
+        isCommunicationSuspended: Bool = false,
+        excludedRestoredReferences: Set<DomainAgentSessionLinkReference> = []
     ) {
         self.observerSessionID = observerSessionID
         self.linkSetRevision = linkSetRevision
@@ -154,6 +158,7 @@ package struct AgentSessionLinkPromptInventory: Hashable {
         self.eligiblePeerCount = max(eligiblePeerCount ?? sortedConnections.count, sortedConnections.count)
         self.communicationPeers = communicationPeers.sorted { $0.sessionID.uuidString < $1.sessionID.uuidString }
         self.isCommunicationSuspended = isCommunicationSuspended
+        self.excludedRestoredReferences = excludedRestoredReferences
     }
 
     package init(
@@ -163,7 +168,8 @@ package struct AgentSessionLinkPromptInventory: Hashable {
         eligiblePeerCount: Int? = nil,
         connections: [AgentSessionLinkPromptConnectionItem] = [],
         communicationPeers: [AgentSessionLinkPassiveStatusNotices.CommunicationPeer] = [],
-        isCommunicationSuspended: Bool = false
+        isCommunicationSuspended: Bool = false,
+        excludedRestoredReferences: Set<DomainAgentSessionLinkReference> = []
     ) {
         self.init(
             observerSessionID: inventory.sessionID,
@@ -185,7 +191,8 @@ package struct AgentSessionLinkPromptInventory: Hashable {
             eligiblePeerCount: eligiblePeerCount,
             connections: connections,
             communicationPeers: communicationPeers,
-            isCommunicationSuspended: isCommunicationSuspended
+            isCommunicationSuspended: isCommunicationSuspended,
+            excludedRestoredReferences: excludedRestoredReferences
         )
     }
 
@@ -455,13 +462,16 @@ package enum AgentSessionLinkPromptSupplementDecision {
         lastAcceptedHadConnections: Bool,
         possiblyDeliveredLinkRevision: AgentSessionLinkPromptMembershipRevision? = nil,
         acceptedInventoryGuidanceRevision: UInt64? = AgentSessionLinkPrompts.currentInventoryGuidanceRevision,
-        currentInventoryGuidanceRevision: UInt64 = AgentSessionLinkPrompts.currentInventoryGuidanceRevision
+        currentInventoryGuidanceRevision: UInt64 = AgentSessionLinkPrompts.currentInventoryGuidanceRevision,
+        excludedRestoredReferences: Set<DomainAgentSessionLinkReference> = [],
+        lastAcceptedExcludedRestoredReferences: Set<DomainAgentSessionLinkReference> = []
     ) -> AgentSessionLinkPromptSupplementKind? {
         if let lastAcceptedRevision,
            lastAcceptedRevision == currentRevision,
            lastAcceptedHadLinks == hasLinks,
            lastAcceptedHadOutboundLinks == hasOutboundLinks,
            lastAcceptedHadConnections == hasConnections,
+           lastAcceptedExcludedRestoredReferences == excludedRestoredReferences,
            !hasLinks || (acceptedInventoryGuidanceRevision ?? 0) >= currentInventoryGuidanceRevision,
            hasLinks || possiblyDeliveredLinkRevision == nil
         {
@@ -511,7 +521,9 @@ package enum AgentSessionLinkPromptSupplementDecision {
         claimRevision: AgentSessionLinkPromptMembershipRevision,
         claimHasLinks: Bool,
         claimHasOutboundLinks: Bool,
-        claimHasConnections: Bool
+        claimHasConnections: Bool,
+        lastAcceptedExcludedRestoredReferences: Set<DomainAgentSessionLinkReference> = [],
+        claimExcludedRestoredReferences: Set<DomainAgentSessionLinkReference> = []
     ) -> Bool {
         guard let lastAcceptedRevision else { return true }
         if claimRevision.strictlyAdvances(over: lastAcceptedRevision) { return true }
@@ -519,6 +531,7 @@ package enum AgentSessionLinkPromptSupplementDecision {
         return lastAcceptedHadLinks != claimHasLinks
             || lastAcceptedHadOutboundLinks != claimHasOutboundLinks
             || lastAcceptedHadConnections != claimHasConnections
+            || lastAcceptedExcludedRestoredReferences != claimExcludedRestoredReferences
     }
 }
 
@@ -669,6 +682,7 @@ package struct AgentSessionLinkOutboundPromptClaim: Hashable {
         package let hasConnections: Bool
         package let renderedPeerSessionIDs: [UUID]
         package let renderedOutboundReferences: [DomainAgentSessionLinkReference]
+        package let excludedRestoredReferences: Set<DomainAgentSessionLinkReference>
 
         package var revision: AgentSessionLinkPromptMembershipRevision {
             AgentSessionLinkPromptMembershipRevision(
@@ -685,7 +699,8 @@ package struct AgentSessionLinkOutboundPromptClaim: Hashable {
             hasOutboundLinks: Bool? = nil,
             hasConnections: Bool = false,
             renderedPeerSessionIDs: [UUID] = [],
-            renderedOutboundReferences: [DomainAgentSessionLinkReference] = []
+            renderedOutboundReferences: [DomainAgentSessionLinkReference] = [],
+            excludedRestoredReferences: Set<DomainAgentSessionLinkReference> = []
         ) {
             self.linkSetRevision = linkSetRevision
             self.communicationRevision = communicationRevision
@@ -695,6 +710,7 @@ package struct AgentSessionLinkOutboundPromptClaim: Hashable {
             self.hasConnections = hasConnections
             self.renderedPeerSessionIDs = renderedPeerSessionIDs
             self.renderedOutboundReferences = renderedOutboundReferences
+            self.excludedRestoredReferences = excludedRestoredReferences
         }
     }
 
@@ -1083,6 +1099,7 @@ package final class AgentSessionLinkOutboundPromptClaimStore {
         var lastAcceptedHadConnections = false
         var lastAcceptedInventoryGuidanceRevision: UInt64?
         var lastAcceptedLaneGuidanceRevision: UInt64?
+        var lastAcceptedExcludedRestoredReferences: Set<DomainAgentSessionLinkReference> = []
         var possiblyDeliveredLinkRevision: AgentSessionLinkPromptMembershipRevision?
         var epochToken = AgentSessionLinkPromptEpochToken()
         var epochIdentity: AgentSessionLinkPromptEpoch?
@@ -1123,6 +1140,7 @@ package final class AgentSessionLinkOutboundPromptClaimStore {
                 lastAcceptedHadConnections = false
                 lastAcceptedInventoryGuidanceRevision = nil
                 lastAcceptedLaneGuidanceRevision = nil
+                lastAcceptedExcludedRestoredReferences = []
                 possiblyDeliveredLinkRevision = nil
                 return
             }
@@ -1138,6 +1156,7 @@ package final class AgentSessionLinkOutboundPromptClaimStore {
             lastAcceptedHadLinks = false
             lastAcceptedHadOutboundLinks = false
             lastAcceptedHadConnections = false
+            lastAcceptedExcludedRestoredReferences = []
         }
 
         mutating func recordPossibleDelivery(of claim: AgentSessionLinkOutboundPromptClaim) {
@@ -1171,6 +1190,7 @@ package final class AgentSessionLinkOutboundPromptClaimStore {
         let membershipKind: AgentSessionLinkPromptSupplementKind?
         let hasOutboundLinks: Bool
         let hasConnections: Bool
+        let excludedRestoredReferences: Set<DomainAgentSessionLinkReference>
         let passiveQueue: AgentSessionLinkOutboundPromptClaim.PassiveQueueFingerprint?
         let laneGuidanceMode: AgentSessionLinkPrompts.LaneGuidanceMode?
         let inventoryGuidanceRevision: UInt64?
@@ -1194,6 +1214,7 @@ package final class AgentSessionLinkOutboundPromptClaimStore {
             self.membershipKind = membershipKind
             hasOutboundLinks = membershipKind != nil && !inventory.isEmpty
             hasConnections = membershipKind != nil && inventory.hasConnections
+            excludedRestoredReferences = membershipKind == nil ? [] : inventory.excludedRestoredReferences
             passiveQueue = passiveNotices.map {
                 AgentSessionLinkOutboundPromptClaim.PassiveQueueFingerprint(
                     queueEpoch: $0.queueEpoch,
@@ -1218,6 +1239,7 @@ package final class AgentSessionLinkOutboundPromptClaimStore {
             membershipKind = claim.membership?.kind
             hasOutboundLinks = claim.membership?.hasOutboundLinks ?? false
             hasConnections = claim.membership?.hasConnections ?? false
+            excludedRestoredReferences = claim.membership?.excludedRestoredReferences ?? []
             passiveQueue = claim.passiveQueue
             laneGuidanceMode = claim.laneGuidanceMode
             inventoryGuidanceRevision = claim.inventoryGuidanceRevision
@@ -1306,7 +1328,9 @@ package final class AgentSessionLinkOutboundPromptClaimStore {
             lastAcceptedHadConnections: state.lastAcceptedHadConnections,
             possiblyDeliveredLinkRevision: state.possiblyDeliveredLinkRevision,
             acceptedInventoryGuidanceRevision: state.lastAcceptedInventoryGuidanceRevision,
-            currentInventoryGuidanceRevision: inventoryGuidanceRevision
+            currentInventoryGuidanceRevision: inventoryGuidanceRevision,
+            excludedRestoredReferences: inventory.excludedRestoredReferences,
+            lastAcceptedExcludedRestoredReferences: state.lastAcceptedExcludedRestoredReferences
         )
         let passiveBatch = Self.deliverablePassiveBatch(
             passiveNotices,
@@ -1499,7 +1523,8 @@ package final class AgentSessionLinkOutboundPromptClaimStore {
                     hasOutboundLinks: !inventory.isEmpty,
                     hasConnections: inventory.hasConnections,
                     renderedPeerSessionIDs: rendered.renderedPeerSessionIDs,
-                    renderedOutboundReferences: rendered.renderedOutboundReferences
+                    renderedOutboundReferences: rendered.renderedOutboundReferences,
+                    excludedRestoredReferences: inventory.excludedRestoredReferences
                 )
             },
             passiveQueue: fingerprint.passiveQueue,
@@ -1631,7 +1656,8 @@ package final class AgentSessionLinkOutboundPromptClaimStore {
               state.lastAcceptedRevision == inventory.membershipRevision,
               state.lastAcceptedHadLinks == hasLinks,
               state.lastAcceptedHadOutboundLinks == hasOutboundLinks,
-              state.lastAcceptedHadConnections == hasConnections
+              state.lastAcceptedHadConnections == hasConnections,
+              state.lastAcceptedExcludedRestoredReferences == inventory.excludedRestoredReferences
         else {
             return false
         }
@@ -1657,7 +1683,8 @@ package final class AgentSessionLinkOutboundPromptClaimStore {
             hasOutboundLinks: hasOutboundLinks,
             hasConnections: hasConnections,
             renderedPeerSessionIDs: membership.renderedPeerSessionIDs,
-            renderedOutboundReferences: membership.renderedOutboundReferences
+            renderedOutboundReferences: membership.renderedOutboundReferences,
+            excludedRestoredReferences: inventory.excludedRestoredReferences
         )
     }
 
@@ -1742,9 +1769,9 @@ package final class AgentSessionLinkOutboundPromptClaimStore {
         let snapshotPeersByEndpoint = Dictionary(
             uniqueKeysWithValues: effectiveSnapshot.communicationPeers.map { ($0.endpoint, $0) }
         )
-        let inventoryPeersByEndpoint = inventory.communicationPeers.isEmpty
-            ? nil
-            : Dictionary(uniqueKeysWithValues: inventory.communicationPeers.map { ($0.endpoint, $0) })
+        let inventoryPeersByEndpoint = Dictionary(
+            uniqueKeysWithValues: inventory.communicationPeers.map { ($0.endpoint, $0) }
+        )
         guard effectiveSnapshot.overseerMessages.allSatisfy({ message in
             guard message.occurrence.queueEpoch == effectiveSnapshot.queueEpoch,
                   message.observerEndpoint == epoch.endpoint else { return false }
@@ -1755,13 +1782,14 @@ package final class AgentSessionLinkOutboundPromptClaimStore {
                         && $0.reference == message.reference
                 })
             case .peer:
+                // Reducer peer evidence is authoritative for every accepted sender; never treat
+                // absence from a partial tracked inventory cache as denial.
                 guard let snapPeer = snapshotPeersByEndpoint[message.sourceEndpoint],
                       snapPeer.references.contains(message.reference),
                       message.membershipGeneration == nil || snapPeer.membershipGeneration == message.membershipGeneration
                 else { return false }
-                if let inventoryPeersByEndpoint {
-                    guard let invPeer = inventoryPeersByEndpoint[message.sourceEndpoint],
-                          invPeer.references.contains(message.reference),
+                if let invPeer = inventoryPeersByEndpoint[message.sourceEndpoint] {
+                    guard invPeer.references.contains(message.reference),
                           message.membershipGeneration == nil || invPeer.membershipGeneration == message.membershipGeneration
                     else { return false }
                 }
@@ -1856,7 +1884,9 @@ package final class AgentSessionLinkOutboundPromptClaimStore {
             claimRevision: membership.revision,
             claimHasLinks: membership.hasLinks,
             claimHasOutboundLinks: membership.hasOutboundLinks,
-            claimHasConnections: membership.hasConnections
+            claimHasConnections: membership.hasConnections,
+            lastAcceptedExcludedRestoredReferences: state.lastAcceptedExcludedRestoredReferences,
+            claimExcludedRestoredReferences: membership.excludedRestoredReferences
         ) else {
             states[claim.observerSessionID] = state
             return
@@ -1865,6 +1895,7 @@ package final class AgentSessionLinkOutboundPromptClaimStore {
         state.lastAcceptedHadLinks = membership.hasLinks
         state.lastAcceptedHadOutboundLinks = membership.hasOutboundLinks
         state.lastAcceptedHadConnections = membership.hasConnections
+        state.lastAcceptedExcludedRestoredReferences = membership.excludedRestoredReferences
         if membership.hasLinks {
             state.possiblyDeliveredLinkRevision = membership.revision
         }
@@ -1890,6 +1921,7 @@ package final class AgentSessionLinkOutboundPromptClaimStore {
         state.lastAcceptedHadLinks = false
         state.lastAcceptedHadOutboundLinks = false
         state.lastAcceptedHadConnections = false
+        state.lastAcceptedExcludedRestoredReferences = []
         state.lastAcceptedInventoryGuidanceRevision = nil
         state.possiblyDeliveredLinkRevision = nil
         state.lastAcceptedLaneGuidanceRevision = nil
@@ -2034,7 +2066,8 @@ package enum AgentSessionLinkPromptEligibility {
             eligiblePeerCount: allowsCommunication ? inventory.eligiblePeerCount : 0,
             connections: allowsCommunication ? inventory.connections : [],
             communicationPeers: allowsCommunication ? inventory.communicationPeers : [],
-            isCommunicationSuspended: inventory.isCommunicationSuspended || (!allowsCommunication && inventory.hasConnections)
+            isCommunicationSuspended: inventory.isCommunicationSuspended || (!allowsCommunication && inventory.hasConnections),
+            excludedRestoredReferences: allowsCommunication ? inventory.excludedRestoredReferences : []
         )
     }
 }

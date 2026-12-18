@@ -223,14 +223,18 @@ extension AgentSessionLinkRuntimeBridge {
         }
         let retained = previousKeys.union(projectedEndpoints).union(scopedReducers)
         var trackedByEndpoint: [DomainAgentSessionLinkEndpointIdentity: Set<DomainAgentSessionLinkEndpointIdentity>] = [:]
+        let monoNow = monotonicNow()
         for endpoint in scopedReducers {
-            if let tracked = passiveNoticesByObserver[endpoint]?.trackedCommunicationPeerEndpoints, !tracked.isEmpty {
+            if let tracked = passiveNoticesByObserver[endpoint]?.trackedCommunicationPeerEndpoints(nowMonotonic: monoNow), !tracked.isEmpty {
                 trackedByEndpoint[endpoint] = tracked
             }
         }
+        let exclusionSessionIDs: Set<UUID> = switch scope {
+        case .full: Set(retained.map(\.sessionID)).union(bookkeepingByReference.restoredBySessionID.keys)
+        case let .sessions(sessionIDs): sessionIDs
+        }
         let excludedRefs = AgentSessionLinkPeerCommunication.blockedRestoredReferences(
-            for: Set(retained.map(\.sessionID)).union(bookkeepingByReference.restoredBySessionID.keys),
-            bridge: self
+            for: exclusionSessionIDs, bridge: self
         )
         let snapshot = await authority.presentationSnapshot(
             additionalEndpoints: retained,
@@ -297,6 +301,8 @@ extension AgentSessionLinkRuntimeBridge {
                 for: candidate,
                 inputs: inputs,
                 communication: commByEndpoint[endpoint],
+                queriedCommunicationPeers: trackedByEndpoint[endpoint] ?? [],
+                excludedRestoredReferences: excludedRefs[endpoint.sessionID] ?? [],
                 candidatesByEndpoint: scope.isFull ? fullMap : presentationCandidates(inputs: inputs)
             )
             guard !isFrozenForTermination, self.host === host else { return }
@@ -463,6 +469,8 @@ extension AgentSessionLinkRuntimeBridge {
         for candidate: AgentSessionLinkEndpointCandidate,
         inputs: DomainAgentSessionLinkEndpointProjectionInputs,
         communication: DomainAgentSessionLinkAuthority.CommunicationEndpointSnapshot? = nil,
+        queriedCommunicationPeers: Set<DomainAgentSessionLinkEndpointIdentity> = [],
+        excludedRestoredReferences: Set<DomainAgentSessionLinkReference> = [],
         candidatesByEndpoint: [DomainAgentSessionLinkEndpointIdentity: AgentSessionLinkEndpointCandidate]
     ) async -> EndpointProjection? {
         guard !isFrozenForTermination, let host else { return nil }
@@ -516,31 +524,32 @@ extension AgentSessionLinkRuntimeBridge {
         let currentCandidate = needsPassiveCandidate
             ? host.agentSessionLinkCandidate(for: candidate.domainEndpoint, includeLocation: false) : nil
         scheduleReadOnlyApprovals(observer: candidate.domainEndpoint, targetIDs: inputs.outbound.items.map(\.targetSessionID))
+        let resolvedComm = await AgentSessionLinkPeerCommunication.resolveCommunicationAfterProjectionAwait(
+            bridge: self, endpoint: candidate.domainEndpoint, snapshot: communication,
+            queriedBefore: queriedCommunicationPeers, blockedBefore: excludedRestoredReferences
+        )
+        let effectiveComm = resolvedComm.snapshot
         let communicationPeers: [AgentSessionLinkPassiveStatusNotices.CommunicationPeer] =
-            (communication?.peers ?? []).map { peer in
+            (effectiveComm?.peers ?? []).map { peer in
                 AgentSessionLinkPassiveStatusNotices.CommunicationPeer(
-                    endpoint: peer.endpoint,
-                    references: peer.references,
-                    membershipGeneration: peer.membershipGeneration
+                    endpoint: peer.endpoint, references: peer.references, membershipGeneration: peer.membershipGeneration
                 )
             }
-        let commAvailable = communication?.isAvailable ?? true
+        let commAvailable = effectiveComm?.isAvailable ?? true
+        let hasActiveCommPeers = (effectiveComm?.page?.eligiblePeerCount ?? 0) > 0
         let commDeliverable = currentCandidate.map { current in
             Self.communicationDeliveryIsPermitted(for: current)
                 && communicationToolEnabled()
                 && !host.agentSessionLinkIsExcludedFromOverseerMessages(for: current.domainEndpoint)
                 && !AgentSessionDeletionRegistry.shared.blocksNewOversight(sessionID: current.sessionID)
                 && commAvailable
-                && (communication?.page?.eligiblePeerCount ?? 0) > 0
+                && hasActiveCommPeers
         } ?? false
         let passiveNotices = reconcilePassiveNotices(
-            for: candidate,
-            samples: monitor.statusSamples,
-            linkSetRevision: inputs.outbound.linkSetRevision,
-            communicationPeers: communicationPeers,
-            communicationRevision: communication?.revision ?? 0,
-            communicationDeliverable: commDeliverable,
-            communicationAvailable: commAvailable,
+            for: candidate, samples: monitor.statusSamples, linkSetRevision: inputs.outbound.linkSetRevision,
+            communicationPeers: communicationPeers, communicationRevision: effectiveComm?.revision ?? 0,
+            communicationDeliverable: commDeliverable, communicationAvailable: commAvailable,
+            hasActiveCommunicationPeers: hasActiveCommPeers, queriedCommunicationPeers: resolvedComm.queriedPeers,
             currentCandidate: currentCandidate,
             localInputSources: inputs.outbound.items.compactMap { item in
                 guard item.capabilities.contains(.read),
@@ -552,10 +561,9 @@ extension AgentSessionLinkRuntimeBridge {
             }
         )
         let builtInventory = promptInventory(
-            outbound: inputs.outbound,
-            communication: communication,
-            freshCandidatesBySessionID: freshBySessionID,
-            freshCandidates: freshCandidates
+            outbound: inputs.outbound, communication: effectiveComm,
+            freshCandidatesBySessionID: freshBySessionID, freshCandidates: freshCandidates,
+            excludedRestoredReferences: excludedRestoredReferences
         )
         return EndpointProjection(
             props: monitor.props,
@@ -571,14 +579,13 @@ extension AgentSessionLinkRuntimeBridge {
         outbound: DomainAgentSessionLinkInventory,
         communication: DomainAgentSessionLinkAuthority.CommunicationEndpointSnapshot?,
         freshCandidatesBySessionID: [UUID: [AgentSessionLinkEndpointCandidate]],
-        freshCandidates: [AgentSessionLinkEndpointCandidate]
+        freshCandidates: [AgentSessionLinkEndpointCandidate],
+        excludedRestoredReferences: Set<DomainAgentSessionLinkReference> = []
     ) -> AgentSessionLinkPromptInventory {
         AgentSessionLinkPeerCommunication.promptInventory(
-            outbound: outbound,
-            communication: communication,
-            host: host,
-            freshCandidatesBySessionID: freshCandidatesBySessionID,
-            freshCandidates: freshCandidates
+            outbound: outbound, communication: communication, host: host,
+            freshCandidatesBySessionID: freshCandidatesBySessionID, freshCandidates: freshCandidates,
+            excludedRestoredReferences: excludedRestoredReferences
         )
     }
 

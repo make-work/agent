@@ -881,6 +881,19 @@ package struct AgentSessionLinkPassiveStatusNotices {
     private var lastObservedStatus: [DomainAgentSessionLinkReference: Observation] = [:]
     private var communicationPeersByEndpoint: [DomainAgentSessionLinkEndpointIdentity: CommunicationPeer] = [:]
     private var cachedOrderedCommunicationPeers: [CommunicationPeer] = []
+    private var communicationPeersOrderDirty = false
+    #if DEBUG
+        package private(set) var test_peerSortCount = 0
+        package private(set) var test_peerSortUnderLockCount = 0
+        package private(set) var test_peerEntriesInsertedCount = 0
+        package var test_trackedPeerCount: Int {
+            communicationPeersByEndpoint.count
+        }
+
+        package var test_spacingEntryCount: Int {
+            lastAcceptedOverseerMessageMonotonicBySource.count
+        }
+    #endif
     private var pendingByReference: [DomainAgentSessionLinkReference: PendingEntry] = [:]
     private var pendingAttentionByReference:
         [DomainAgentSessionLinkReference: PendingAttentionRequest] = [:]
@@ -915,39 +928,79 @@ package struct AgentSessionLinkPassiveStatusNotices {
     }
 
     /// Bounded set of communication peer endpoints currently referenced by pending peer messages
-    /// or active per-sender spacing timers (never enumerates idle hub neighbors).
+    /// or unexpired per-sender spacing timers (never enumerates idle hub neighbors or stale keys).
     package var trackedCommunicationPeerEndpoints: Set<DomainAgentSessionLinkEndpointIdentity> {
-        var result: Set<DomainAgentSessionLinkEndpointIdentity> = Set(communicationPeersByEndpoint.keys)
+        trackedCommunicationPeerEndpoints(nowMonotonic: .now)
+    }
+
+    package func trackedCommunicationPeerEndpoints(
+        nowMonotonic: ContinuousClock.Instant
+    ) -> Set<DomainAgentSessionLinkEndpointIdentity> {
+        var result: Set<DomainAgentSessionLinkEndpointIdentity> = []
         for message in pendingOverseerMessagesBySource.values where message.kind == .peer {
             result.insert(message.sourceEndpoint)
         }
-        result.formUnion(lastAcceptedOverseerMessageMonotonicBySource.keys)
+        for (source, acceptedAt) in lastAcceptedOverseerMessageMonotonicBySource
+            where nowMonotonic < acceptedAt.advanced(by: Self.overseerMessageSpacingDuration)
+        {
+            if communicationPeersByEndpoint[source] != nil {
+                result.insert(source)
+            }
+        }
         return result
     }
 
     private mutating func setCommunicationPeers(_ next: [DomainAgentSessionLinkEndpointIdentity: CommunicationPeer]) {
         guard communicationPeersByEndpoint != next else { return }
         communicationPeersByEndpoint = next
-        cachedOrderedCommunicationPeers = next.values.sorted { $0.sessionID.uuidString < $1.sessionID.uuidString }
+        if next.isEmpty {
+            cachedOrderedCommunicationPeers = []
+            communicationPeersOrderDirty = false
+        } else {
+            cachedOrderedCommunicationPeers = next.values.sorted { $0.sessionID.uuidString < $1.sessionID.uuidString }
+            communicationPeersOrderDirty = false
+            #if DEBUG
+                test_peerSortCount += 1
+            #endif
+        }
     }
 
-    private mutating func upsertCommunicationPeer(_ peer: CommunicationPeer) {
-        if let existing = communicationPeersByEndpoint[peer.endpoint] {
-            let merged = existing.membershipGeneration == peer.membershipGeneration
-                ? CommunicationPeer(
-                    endpoint: peer.endpoint,
-                    references: existing.references.union(peer.references),
-                    membershipGeneration: peer.membershipGeneration
-                )
-                : peer
-            guard merged != existing else { return }
-            communicationPeersByEndpoint[peer.endpoint] = merged
-        } else {
-            communicationPeersByEndpoint[peer.endpoint] = peer
+    /// Rebuilds the cached peer order and prunes expired spacing timers strictly outside proof locks.
+    package mutating func prepareSnapshotOutsideLock(nowMonotonic: ContinuousClock.Instant? = nil) {
+        if let nowMonotonic {
+            pruneExpiredMessageSpacing(nowMonotonic: nowMonotonic)
         }
-        cachedOrderedCommunicationPeers = communicationPeersByEndpoint.values.sorted {
-            $0.sessionID.uuidString < $1.sessionID.uuidString
+        if communicationPeersOrderDirty {
+            cachedOrderedCommunicationPeers = communicationPeersByEndpoint.values.sorted {
+                $0.sessionID.uuidString < $1.sessionID.uuidString
+            }
+            communicationPeersOrderDirty = false
+            #if DEBUG
+                test_peerSortCount += 1
+            #endif
         }
+    }
+
+    private mutating func pruneExpiredMessageSpacing(nowMonotonic: ContinuousClock.Instant) {
+        for (source, acceptedAt) in Array(lastAcceptedOverseerMessageMonotonicBySource)
+            where nowMonotonic >= acceptedAt.advanced(by: Self.overseerMessageSpacingDuration)
+        {
+            lastAcceptedOverseerMessageMonotonicBySource.removeValue(forKey: source)
+        }
+    }
+
+    private func isCommunicationPeerTracked(
+        _ endpoint: DomainAgentSessionLinkEndpointIdentity,
+        nowMonotonic: ContinuousClock.Instant?
+    ) -> Bool {
+        if let pending = pendingOverseerMessagesBySource[endpoint], pending.kind == .peer {
+            return true
+        }
+        if let acceptedAt = lastAcceptedOverseerMessageMonotonicBySource[endpoint] {
+            guard let nowMonotonic else { return true }
+            return nowMonotonic < acceptedAt.advanced(by: Self.overseerMessageSpacingDuration)
+        }
+        return false
     }
 
     private func peerMessageMatches(_ message: PendingOverseerMessage, peer: CommunicationPeer?) -> Bool {
@@ -980,7 +1033,9 @@ package struct AgentSessionLinkPassiveStatusNotices {
             entries: entries,
             attentionRequests: orderedPendingAttentionRequests,
             overseerMessages: orderedPendingOverseerMessages,
-            communicationPeers: cachedOrderedCommunicationPeers,
+            communicationPeers: communicationPeersOrderDirty
+                ? communicationPeersByEndpoint.values.sorted { $0.sessionID.uuidString < $1.sessionID.uuidString }
+                : cachedOrderedCommunicationPeers,
             unacknowledgedOverflowCount: overflowProduced - overflowAcknowledged,
             overflowProduced: overflowProduced,
             autoWakeLanes: autoWakeLanes
@@ -1005,9 +1060,17 @@ package struct AgentSessionLinkPassiveStatusNotices {
         communicationRevision: UInt64 = 0,
         communicationDeliverable: Bool = false,
         communicationAvailable: Bool = true,
+        hasActiveCommunicationPeers: Bool? = nil,
+        queriedCommunicationPeers: Set<DomainAgentSessionLinkEndpointIdentity>? = nil,
+        nowMonotonic: ContinuousClock.Instant? = nil,
         observedAt: Date = Date()
     ) {
-        guard !samples.isEmpty || !communicationPeers.isEmpty || (!communicationAvailable && isEnabled) else {
+        let hasActivePeers = hasActiveCommunicationPeers ?? !communicationPeers.isEmpty
+        guard !samples.isEmpty
+            || hasActivePeers
+            || !communicationPeers.isEmpty
+            || (isEnabled && (!communicationAvailable || (queriedCommunicationPeers != nil && !communicationPeersByEndpoint.isEmpty)))
+        else {
             invalidateLastLink(linkSetRevision: linkSetRevision, communicationRevision: communicationRevision)
             return
         }
@@ -1021,6 +1084,9 @@ package struct AgentSessionLinkPassiveStatusNotices {
                 communicationRevision: communicationRevision,
                 communicationDeliverable: communicationDeliverable,
                 communicationAvailable: communicationAvailable,
+                hasActiveCommunicationPeers: hasActiveCommunicationPeers,
+                queriedCommunicationPeers: queriedCommunicationPeers,
+                nowMonotonic: nowMonotonic,
                 observedAt: observedAt
             )
             return
@@ -1029,7 +1095,7 @@ package struct AgentSessionLinkPassiveStatusNotices {
         localInputFrontiers.removeAll()
         isEnabled = true
         isDeliverable = !samples.isEmpty && deliverable
-        isCommunicationDeliverable = communicationAvailable && !communicationPeers.isEmpty && communicationDeliverable
+        isCommunicationDeliverable = communicationAvailable && (hasActivePeers || !communicationPeers.isEmpty) && communicationDeliverable
         self.linkSetRevision = linkSetRevision
         self.communicationRevision = communicationRevision
         setCommunicationPeers(peersByEndpoint(communicationPeers))
@@ -1083,9 +1149,15 @@ package struct AgentSessionLinkPassiveStatusNotices {
         communicationPeers: [CommunicationPeer],
         communicationRevision: UInt64,
         communicationDeliverable: Bool,
-        communicationAvailable: Bool = true
+        communicationAvailable: Bool = true,
+        hasActiveCommunicationPeers: Bool? = nil,
+        queriedCommunicationPeers: Set<DomainAgentSessionLinkEndpointIdentity>? = nil,
+        nowMonotonic: ContinuousClock.Instant? = nil
     ) {
         guard communicationRevision >= self.communicationRevision else { return }
+        if let nowMonotonic {
+            pruneExpiredMessageSpacing(nowMonotonic: nowMonotonic)
+        }
         guard isEnabled else {
             if self.communicationRevision != communicationRevision {
                 self.communicationRevision = communicationRevision
@@ -1104,12 +1176,19 @@ package struct AgentSessionLinkPassiveStatusNotices {
             }
             return
         }
-        let nextCommunicationDeliverable = !communicationPeers.isEmpty && communicationDeliverable
-        if lastObservedStatus.isEmpty && !isDeliverable && communicationPeers.isEmpty {
+        let sameRevision = communicationRevision == self.communicationRevision
+        let nextPeers = mergedCommunicationPeers(
+            incoming: communicationPeers,
+            queried: queriedCommunicationPeers,
+            preserveUnqueried: sameRevision,
+            nowMonotonic: nowMonotonic
+        )
+        let hasActivePeers = hasActiveCommunicationPeers ?? !nextPeers.isEmpty
+        let nextCommunicationDeliverable = (hasActivePeers || !nextPeers.isEmpty) && communicationDeliverable
+        if lastObservedStatus.isEmpty, !isDeliverable, !hasActivePeers, nextPeers.isEmpty {
             invalidateLastLink(linkSetRevision: linkSetRevision, communicationRevision: communicationRevision)
             return
         }
-        let nextPeers = peersByEndpoint(communicationPeers)
         var changed = self.communicationRevision != communicationRevision
             || isCommunicationDeliverable != nextCommunicationDeliverable
             || communicationPeersByEndpoint != nextPeers
@@ -1117,7 +1196,11 @@ package struct AgentSessionLinkPassiveStatusNotices {
         setCommunicationPeers(nextPeers)
         isCommunicationDeliverable = nextCommunicationDeliverable
         for (source, message) in Array(pendingOverseerMessagesBySource) where message.kind == .peer {
-            let live = nextCommunicationDeliverable && peerMessageMatches(message, peer: communicationPeersByEndpoint[source])
+            let shouldValidate = queriedCommunicationPeers == nil
+                || queriedCommunicationPeers?.contains(source) == true
+                || !sameRevision
+            let live = nextCommunicationDeliverable
+                && (!shouldValidate || peerMessageMatches(message, peer: communicationPeersByEndpoint[source]))
             if !live {
                 removePendingOverseerMessage(for: source)
                 changed = true
@@ -1144,10 +1227,17 @@ package struct AgentSessionLinkPassiveStatusNotices {
         communicationRevision: UInt64? = nil,
         communicationDeliverable: Bool? = nil,
         communicationAvailable: Bool = true,
+        hasActiveCommunicationPeers: Bool? = nil,
+        queriedCommunicationPeers: Set<DomainAgentSessionLinkEndpointIdentity>? = nil,
+        nowMonotonic: ContinuousClock.Instant? = nil,
         observedAt: Date = Date()
     ) {
+        if let nowMonotonic {
+            pruneExpiredMessageSpacing(nowMonotonic: nowMonotonic)
+        }
         let suppliedCommRevision = communicationRevision ?? self.communicationRevision
         let acceptCommunicationUpdate = suppliedCommRevision >= self.communicationRevision
+        let sameCommunicationRevision = suppliedCommRevision == self.communicationRevision
         let nextCommunicationRevision = acceptCommunicationUpdate ? suppliedCommRevision : self.communicationRevision
         guard isEnabled else {
             if self.linkSetRevision != linkSetRevision || self.communicationRevision != nextCommunicationRevision {
@@ -1158,19 +1248,32 @@ package struct AgentSessionLinkPassiveStatusNotices {
             return
         }
         let effectivePeersAfterComm: [DomainAgentSessionLinkEndpointIdentity: CommunicationPeer]
+        let hasActivePeers: Bool
         let nextCommunicationDeliverable: Bool
         if !acceptCommunicationUpdate {
             effectivePeersAfterComm = communicationPeersByEndpoint
+            hasActivePeers = !effectivePeersAfterComm.isEmpty || isCommunicationDeliverable
             nextCommunicationDeliverable = isCommunicationDeliverable
         } else if !communicationAvailable {
             effectivePeersAfterComm = communicationPeersByEndpoint
+            hasActivePeers = !effectivePeersAfterComm.isEmpty
             nextCommunicationDeliverable = false
         } else {
-            effectivePeersAfterComm = peersByEndpoint(communicationPeers)
-            nextCommunicationDeliverable = !effectivePeersAfterComm.isEmpty
+            effectivePeersAfterComm = mergedCommunicationPeers(
+                incoming: communicationPeers,
+                queried: queriedCommunicationPeers,
+                preserveUnqueried: sameCommunicationRevision,
+                nowMonotonic: nowMonotonic
+            )
+            hasActivePeers = hasActiveCommunicationPeers ?? !effectivePeersAfterComm.isEmpty
+            nextCommunicationDeliverable = (hasActivePeers || !effectivePeersAfterComm.isEmpty)
                 && (communicationDeliverable ?? isCommunicationDeliverable)
         }
-        guard !samples.isEmpty || !effectivePeersAfterComm.isEmpty || (!communicationAvailable && !communicationPeersByEndpoint.isEmpty) else {
+        guard !samples.isEmpty
+            || hasActivePeers
+            || !effectivePeersAfterComm.isEmpty
+            || (!communicationAvailable && !communicationPeersByEndpoint.isEmpty)
+        else {
             invalidateLastLink(linkSetRevision: linkSetRevision, communicationRevision: nextCommunicationRevision)
             return
         }
@@ -1185,10 +1288,15 @@ package struct AgentSessionLinkPassiveStatusNotices {
         isCommunicationDeliverable = nextCommunicationDeliverable
 
         // Retire any pending peer message whose pinned proof reference or membership generation
-        // disappeared (only when an authoritative non-regressing available snapshot confirms it).
-        if acceptCommunicationUpdate && communicationAvailable {
+        // disappeared (only when an authoritative non-regressing available snapshot confirms it,
+        // never deleting an unqueried peer concurrently accepted at the exact same revision).
+        if acceptCommunicationUpdate, communicationAvailable {
             for (source, message) in Array(pendingOverseerMessagesBySource) where message.kind == .peer {
-                let live = nextCommunicationDeliverable && peerMessageMatches(message, peer: communicationPeersByEndpoint[source])
+                let shouldValidate = queriedCommunicationPeers == nil
+                    || queriedCommunicationPeers?.contains(source) == true
+                    || !sameCommunicationRevision
+                let live = nextCommunicationDeliverable
+                    && (!shouldValidate || peerMessageMatches(message, peer: communicationPeersByEndpoint[source]))
                 if !live {
                     removePendingOverseerMessage(for: source)
                     changed = true
@@ -1568,10 +1676,10 @@ package struct AgentSessionLinkPassiveStatusNotices {
         )
     }
 
-    /// Lock-safe O(1) enqueue for `sendPeerMessage`: updates ONLY the single proven sender peer
-    /// (never walks or sorts hub neighbors and never allocates a snapshot under lock), rejects
-    /// regressing revisions, and reports whether queue state mutated so the caller can publish
-    /// outside every lock.
+    /// Lock-safe O(1) enqueue for `sendPeerMessage`: NEVER sorts or walks hub neighbors under lock
+    /// and NEVER inserts refused peers (`messagePending`, `rateLimited`, `queueFull`) into the peer
+    /// cache. Rejects regressing revisions and reports whether queue state mutated so the caller
+    /// rebuilds sorted snapshot caches and publishes strictly outside every lock.
     package mutating func enqueuePeerMessageSynchronously(
         proof: DomainAgentSessionCommunicationProof,
         communicationRevision: UInt64,
@@ -1588,39 +1696,72 @@ package struct AgentSessionLinkPassiveStatusNotices {
             references: [proof.reference],
             membershipGeneration: proof.membershipGeneration
         )
-        if !isEnabled {
-            enable(
-                samples: [],
-                linkSetRevision: linkSetRevision,
-                deliverable: false,
-                communicationPeers: [peer],
-                communicationRevision: communicationRevision,
-                communicationDeliverable: true,
-                communicationAvailable: true,
-                observedAt: queuedAt
-            )
-        } else {
+        if isEnabled {
             guard communicationRevision >= self.communicationRevision else {
                 return (.unavailable, false)
             }
-            var preChanged = self.communicationRevision != communicationRevision || !isCommunicationDeliverable
-            self.communicationRevision = communicationRevision
-            isCommunicationDeliverable = true
-            let previousPeer = communicationPeersByEndpoint[proof.sender]
-            upsertCommunicationPeer(peer)
-            if communicationPeersByEndpoint[proof.sender] != previousPeer {
-                preChanged = true
-            }
+            // Drop any stale pending peer message from this exact sender before checking per-sender slot.
             if let existing = pendingOverseerMessagesBySource[proof.sender],
                existing.kind == .peer,
-               !peerMessageMatches(existing, peer: communicationPeersByEndpoint[proof.sender])
+               !peerMessageMatches(existing, peer: peer)
             {
                 removePendingOverseerMessage(for: proof.sender)
-                preChanged = true
-            }
-            if preChanged {
                 advanceQueueRevision()
             }
+            // Check every refusal gate in O(1) BEFORE inserting into `communicationPeersByEndpoint`.
+            if pendingOverseerMessagesBySource[proof.sender] != nil {
+                if self.communicationRevision != communicationRevision || !isCommunicationDeliverable {
+                    self.communicationRevision = communicationRevision
+                    isCommunicationDeliverable = true
+                    advanceQueueRevision()
+                }
+                return (.messagePending, queueRevision != beforeQueueRevision)
+            }
+            if let lastAccepted = lastAcceptedOverseerMessageMonotonicBySource[proof.sender],
+               nowMonotonic < lastAccepted.advanced(by: Self.overseerMessageSpacingDuration)
+            {
+                if self.communicationRevision != communicationRevision || !isCommunicationDeliverable {
+                    self.communicationRevision = communicationRevision
+                    isCommunicationDeliverable = true
+                    advanceQueueRevision()
+                }
+                return (.rateLimited, queueRevision != beforeQueueRevision)
+            }
+            let byteCount = body.utf8.count
+            guard pendingOverseerMessagesBySource.count < Self.maximumPendingOverseerMessageCount,
+                  pendingOverseerMessageRawBytes + byteCount <= Self.maximumPendingOverseerMessageRawBytes
+            else {
+                if self.communicationRevision != communicationRevision || !isCommunicationDeliverable {
+                    self.communicationRevision = communicationRevision
+                    isCommunicationDeliverable = true
+                    advanceQueueRevision()
+                }
+                return (.queueFull, queueRevision != beforeQueueRevision)
+            }
+            self.communicationRevision = communicationRevision
+            isCommunicationDeliverable = true
+            upsertCommunicationPeerWithoutSorting(peer)
+        } else {
+            let byteCount = body.utf8.count
+            guard byteCount <= Self.maximumPendingOverseerMessageRawBytes else {
+                return (.queueFull, false)
+            }
+            localInputFrontiers.removeAll()
+            isEnabled = true
+            isDeliverable = false
+            isCommunicationDeliverable = true
+            self.communicationRevision = communicationRevision
+            communicationPeersByEndpoint = [proof.sender: peer]
+            cachedOrderedCommunicationPeers = [peer]
+            communicationPeersOrderDirty = false
+            #if DEBUG
+                test_peerEntriesInsertedCount += 1
+            #endif
+            pendingByReference.removeAll()
+            pendingAttentionByReference.removeAll()
+            clearOverseerMessages()
+            lastObservedStatus.removeAll()
+            deliveredRunThrough.removeAll()
         }
         let result = enqueueValidatedMessage(
             reference: proof.reference,
@@ -1634,6 +1775,48 @@ package struct AgentSessionLinkPassiveStatusNotices {
             nowMonotonic: nowMonotonic
         )
         return (result, queueRevision != beforeQueueRevision)
+    }
+
+    private mutating func upsertCommunicationPeerWithoutSorting(_ peer: CommunicationPeer) {
+        if let existing = communicationPeersByEndpoint[peer.endpoint] {
+            let merged = existing.membershipGeneration == peer.membershipGeneration
+                ? CommunicationPeer(
+                    endpoint: peer.endpoint,
+                    references: existing.references.union(peer.references),
+                    membershipGeneration: peer.membershipGeneration
+                )
+                : peer
+            guard merged != existing else { return }
+            communicationPeersByEndpoint[peer.endpoint] = merged
+        } else {
+            communicationPeersByEndpoint[peer.endpoint] = peer
+            #if DEBUG
+                test_peerEntriesInsertedCount += 1
+            #endif
+        }
+        communicationPeersOrderDirty = true
+    }
+
+    private func mergedCommunicationPeers(
+        incoming: [CommunicationPeer],
+        queried: Set<DomainAgentSessionLinkEndpointIdentity>?,
+        preserveUnqueried: Bool,
+        nowMonotonic: ContinuousClock.Instant?
+    ) -> [DomainAgentSessionLinkEndpointIdentity: CommunicationPeer] {
+        let incomingMap = peersByEndpoint(incoming)
+        guard let queried else { return incomingMap }
+        var merged: [DomainAgentSessionLinkEndpointIdentity: CommunicationPeer] = [:]
+        if preserveUnqueried {
+            for (endpoint, existing) in communicationPeersByEndpoint
+                where !queried.contains(endpoint) && isCommunicationPeerTracked(endpoint, nowMonotonic: nowMonotonic)
+            {
+                merged[endpoint] = existing
+            }
+        }
+        for (endpoint, peer) in incomingMap where isCommunicationPeerTracked(endpoint, nowMonotonic: nowMonotonic) {
+            merged[endpoint] = peer
+        }
+        return merged
     }
 
     private mutating func enqueueValidatedMessage(

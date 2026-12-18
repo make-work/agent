@@ -760,14 +760,23 @@ extension AgentSessionLinkRuntimeBridge {
         communicationRevision: UInt64 = 0,
         communicationDeliverable: Bool = false,
         communicationAvailable: Bool = true,
+        hasActiveCommunicationPeers: Bool? = nil,
+        queriedCommunicationPeers: Set<DomainAgentSessionLinkEndpointIdentity>? = nil,
         currentCandidate current: AgentSessionLinkEndpointCandidate?,
         localInputSources: [AgentSessionLinkPassiveStatusNotices.LocalInputSource]
     ) -> AgentSessionLinkPassiveStatusNotices.Snapshot? {
         let endpoint = candidate.domainEndpoint
         let existing = passiveNoticesByObserver[endpoint]
-        let samples = samples.filter { restorationAllowsDelivery($0.reference) }
+        let census = (bookkeepingByReference.restoredBySessionID[endpoint.sessionID]?.isEmpty ?? true)
+            ? nil
+            : AgentSessionLinkPeerCommunication.RestorationCensus.capture(bridge: self)
+        let allowsRef: (DomainAgentSessionLinkReference) -> Bool = { ref in
+            guard let census, let record = self.bookkeepingByReference[ref] else { return true }
+            return census.allows(record)
+        }
+        let samples = samples.filter { allowsRef($0.reference) }
         let filteredPeers = communicationPeers.compactMap { peer -> AgentSessionLinkPassiveStatusNotices.CommunicationPeer? in
-            let allowed = peer.references.filter { restorationAllowsDelivery($0) }
+            let allowed = peer.references.filter(allowsRef)
             guard !allowed.isEmpty else { return nil }
             return AgentSessionLinkPassiveStatusNotices.CommunicationPeer(
                 endpoint: peer.endpoint,
@@ -783,14 +792,12 @@ extension AgentSessionLinkRuntimeBridge {
             ?? AgentSessionLinkPassiveStatusNotices(observerEndpoint: endpoint)
         let observedAt = now()
         notices.enable(
-            samples: samples,
-            linkSetRevision: linkSetRevision,
-            deliverable: deliverable,
-            communicationPeers: filteredPeers,
-            communicationRevision: communicationRevision,
-            communicationDeliverable: communicationDeliverable,
-            communicationAvailable: communicationAvailable,
-            observedAt: observedAt
+            samples: samples, linkSetRevision: linkSetRevision, deliverable: deliverable,
+            communicationPeers: filteredPeers, communicationRevision: communicationRevision,
+            communicationDeliverable: communicationDeliverable, communicationAvailable: communicationAvailable,
+            hasActiveCommunicationPeers: hasActiveCommunicationPeers,
+            queriedCommunicationPeers: queriedCommunicationPeers,
+            nowMonotonic: monotonicNow(), observedAt: observedAt
         )
         let masterEnabled = current.map {
             host?.agentSessionLinkAutoWakeOnUpdatesEnabled(for: $0) ?? false

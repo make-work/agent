@@ -1929,6 +1929,7 @@ extension AgentSessionLinkRuntimeBridge {
         }
         await reconcile(afterTargetSessions: Set(notices.filter { !$0.isMessagesPair }.map(\.targetSessionID)))
         await pruneKnownEndpoints(sessionIDs: touched)
+        let departedMessages = Set(notices.filter(\.isMessagesPair).flatMap { [$0.observerEndpoint, $0.targetEndpoint].compactMap(\.self) })
         if !knownMessagesEndpoints.isEmpty {
             let departed = Set(notices.flatMap { [$0.observerEndpoint, $0.targetEndpoint].compactMap(\.self) })
             for endpoint in departed where knownMessagesEndpoints.contains(endpoint) {
@@ -1940,6 +1941,7 @@ extension AgentSessionLinkRuntimeBridge {
         if refreshingProjections {
             await sweepKnownEndpointsForMembershipRefresh()
             await requestProjectionRefresh(.sessions(touched))
+            if !departedMessages.isEmpty { await refreshCommunicationProjection(for: departedMessages, invalidateCatalog: false) }
         }
         // Every revocation path — manual Stop, lifecycle invalidation, stale-endpoint sweep — funnels
         // through here, so this is the one place that covers losing a link the way the add path covers

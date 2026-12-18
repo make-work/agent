@@ -1522,7 +1522,8 @@ extension AgentSessionLinkExecutionRuntime {
         guard context.inventory.linkSetRevision == membership.linkSetRevision,
               context.inventory.communicationRevision == membership.communicationRevision,
               context.inventory.hasConnections == membership.hasConnections,
-              !context.inventory.isEmpty == membership.hasOutboundLinks
+              !context.inventory.isEmpty == membership.hasOutboundLinks,
+              context.inventory.excludedRestoredReferences == membership.excludedRestoredReferences
         else {
             return false
         }
@@ -1557,15 +1558,20 @@ extension AgentSessionLinkExecutionRuntime {
                   context.epoch.allowsCommunicationSupplement,
                   context.inventory.hasConnections
             else { return false }
-            if let snapshot = context.passiveNotices, !snapshot.isCommunicationDeliverable {
-                return false
-            }
-            if !context.inventory.communicationPeers.isEmpty {
-                return context.inventory.communicationPeers.contains {
-                    $0.endpoint == message.sourceEndpoint
-                        && $0.references.contains(message.reference)
-                        && (message.membershipGeneration == nil || $0.membershipGeneration == message.membershipGeneration)
+            if let snapshot = context.passiveNotices {
+                guard snapshot.isCommunicationDeliverable,
+                      snapshot.communicationRevision == context.inventory.communicationRevision
+                else { return false }
+                if let snapPeer = snapshot.communicationPeers.first(where: { $0.endpoint == message.sourceEndpoint }) {
+                    guard snapPeer.references.contains(message.reference),
+                          message.membershipGeneration == nil || snapPeer.membershipGeneration == message.membershipGeneration
+                    else { return false }
                 }
+            }
+            if let invPeer = context.inventory.communicationPeers.first(where: { $0.endpoint == message.sourceEndpoint }) {
+                guard invPeer.references.contains(message.reference),
+                      message.membershipGeneration == nil || invPeer.membershipGeneration == message.membershipGeneration
+                else { return false }
             }
             return true
         }
