@@ -3,6 +3,7 @@ import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptDomainRuntime
 import RepoPromptFoundation
+import RepoPromptWorkspaceCore
 
 enum AgentSidebarThreadKey: Hashable, Equatable {
     case session(UUID)
@@ -237,6 +238,7 @@ extension AgentModeViewModel {
         let pinnedOrder: Int?
         let sidebarGroup: String?
         let sidebarGroupOrder: Int?
+        let color: String?
         let lastModified: Date
     }
 
@@ -489,6 +491,8 @@ extension AgentModeViewModel {
         let lastUserMessageAt: Date?
         let activityDate: Date
         let isPinned: Bool
+        /// User-chosen sidebar colour (`ComposeTabState.color`); nil means None.
+        let color: WorkspaceColor?
         let sessionID: UUID?
         let canStash: Bool
         let parentSessionID: UUID?
@@ -530,6 +534,7 @@ extension AgentModeViewModel {
             lastUserMessageAt: Date?,
             activityDate: Date,
             isPinned: Bool,
+            color: WorkspaceColor? = nil,
             sessionID: UUID?,
             canStash: Bool = false,
             parentSessionID: UUID?,
@@ -553,6 +558,7 @@ extension AgentModeViewModel {
             self.lastUserMessageAt = lastUserMessageAt
             self.activityDate = activityDate
             self.isPinned = isPinned
+            self.color = color
             self.sessionID = sessionID
             self.canStash = canStash
             self.parentSessionID = parentSessionID
@@ -588,6 +594,7 @@ extension AgentModeViewModel {
                 lastUserMessageAt: lastUserMessageAt,
                 activityDate: activityDate,
                 isPinned: isPinned,
+                color: color,
                 sessionID: sessionID,
                 canStash: canStash,
                 parentSessionID: parentSessionID,
