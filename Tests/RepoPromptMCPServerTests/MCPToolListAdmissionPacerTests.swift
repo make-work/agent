@@ -569,4 +569,51 @@ final class MCPToolListAdmissionPacerTests: XCTestCase {
         XCTAssertEqual(finalDiag.maxWaitBypasses, 1)
         XCTAssertEqual(finalDiag.queuedWaiterCount, 0)
     }
+
+    func testExpiredUnattachedHeadWakesPumpAtHeadDeadlineToReleaseAttachedFollower() async {
+        let clock = VirtualPacerClock()
+        let pacer = MCPToolListAdmissionPacer(clock: clock.pacerClock)
+
+        // Anchor consumes immediate slot at t=0.
+        let anchor = await pacer.acquire(connectionID: UUID(), runID: UUID())
+        XCTAssertEqual(anchor, .immediate)
+        XCTAssertEqual(clock.currentTime(), .zero)
+
+        // Reserve unattached head A at t=0 (deadline t=1500 ms).
+        let reservationA = pacer.reserve(connectionID: UUID(), runID: UUID())
+        guard case let .pending(ticketA) = reservationA else {
+            return XCTFail("Expected pending reservation A, got \(reservationA)")
+        }
+
+        // Advance to t=500 ms and attach follower B (deadline t=2000 ms).
+        clock.advance(by: .milliseconds(500))
+        let resultB = OSAllocatedUnfairLock(initialState: (MCPToolListAdmissionPacer.Outcome?, Duration?)(nil, nil))
+        let taskB = Task {
+            let outcome = await pacer.acquire(connectionID: UUID(), runID: UUID())
+            resultB.withLock { $0 = (outcome, clock.currentTime()) }
+        }
+        await waitUntilQueued(pacer, equals: 1)
+        await clock.waitUntilSleeperCount(atLeast: 1)
+
+        // Advancing to A's t=1500 ms deadline must prune expired unattached A and immediately
+        // release attached follower B as .paced at t=1500 ms (not delayed to t=1900/2000 ms).
+        clock.advance(by: .milliseconds(1000))
+        await taskB.value
+        let outcomeB = resultB.withLock { $0 }
+        XCTAssertEqual(outcomeB.0, .paced)
+        XCTAssertEqual(outcomeB.1, .milliseconds(1500))
+        XCTAssertEqual(pacer.diagnostics().maxWaitBypasses, 1)
+        XCTAssertEqual(pacer.diagnostics().queuedWaiterCount, 0)
+
+        // Advancing to t=1900 ms and attaching A must deliver .maxWaitBypass without double-counting.
+        clock.advance(by: .milliseconds(400))
+        let outcomeA = await pacer.wait(for: ticketA)
+        XCTAssertEqual(outcomeA, .maxWaitBypass)
+
+        let finalDiag = pacer.diagnostics()
+        XCTAssertEqual(finalDiag.immediateAdmissions, 1)
+        XCTAssertEqual(finalDiag.pacedAdmissions, 1)
+        XCTAssertEqual(finalDiag.maxWaitBypasses, 1)
+        XCTAssertEqual(finalDiag.queuedWaiterCount, 0)
+    }
 }

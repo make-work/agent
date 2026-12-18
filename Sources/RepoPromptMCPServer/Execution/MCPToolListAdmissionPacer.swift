@@ -456,6 +456,12 @@ package final class MCPToolListAdmissionPacer: Sendable {
             }
             state.waiters = afterStrictExpiry
 
+            while let head = state.waiters.first, head.continuation == nil, now >= head.deadline {
+                state.waiters.removeFirst()
+                state.maxWaitBypasses += 1
+                state.preResolvedOutcomes[head.id] = .maxWaitBypass
+            }
+
             if let head = state.waiters.first,
                let headContinuation = head.continuation,
                state.nextEligibleAt.map({ now >= $0 }) ?? true
@@ -511,10 +517,14 @@ package final class MCPToolListAdmissionPacer: Sendable {
         guard let earliestAttachedDeadline else {
             return nil
         }
+        var deadlineWakeAt = earliestAttachedDeadline
+        if let head = state.waiters.first, head.continuation == nil {
+            deadlineWakeAt = min(deadlineWakeAt, head.deadline)
+        }
         let slotWakeAt = state.nextEligibleAt ?? now
         if state.waiters.first?.continuation != nil || slotWakeAt > now {
-            return min(slotWakeAt, earliestAttachedDeadline)
+            return min(slotWakeAt, deadlineWakeAt)
         }
-        return earliestAttachedDeadline
+        return deadlineWakeAt
     }
 }
