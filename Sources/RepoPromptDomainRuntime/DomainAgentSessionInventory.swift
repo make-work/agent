@@ -165,6 +165,23 @@ package struct DomainAgentSessionInventoryEdge: Hashable, Sendable {
         observerSessionID == sessionID || targetSessionID == sessionID
     }
 
+    /// Filter before collapsing to directed tuples: canonical pair ordering has no
+    /// observer meaning, even when one or both sessions also have directed grants.
+    package static func merge(
+        liveItems: [DomainAgentSessionLinkInventoryItem], persistedKeys: [DomainAgentSessionLinkKey]
+    ) -> [Self] {
+        merge(
+            live: liveItems.compactMap { item in
+                guard item.level != .messages else { return nil }
+                return (item.observerSessionID, item.targetSessionID, item.linkID, item.generation)
+            },
+            persisted: persistedKeys.compactMap { key in
+                guard case let .direction(holder, subject) = key else { return nil }
+                return (holder, subject)
+            }
+        )
+    }
+
     /// Merges live links and persisted intents into one edge per directed pair.
     package static func merge(
         live: [(observer: UUID, target: UUID, linkID: UUID, generation: UInt64)],

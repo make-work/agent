@@ -334,7 +334,14 @@ final class AgentSessionLinkRuntimeBridge {
     func ensureScopedLinkConsent() async -> Bool {
         if !scopedLinkConsentInstalled {
             scopedLinkConsentInstalled = true
-            delegationScopes.liveScopesDidChange = { [weak self] in self?.noteTopologyMayHaveChanged() }
+            delegationScopes.liveScopesDidChange = { [weak self] in
+                Task { @MainActor [weak self] in
+                    guard let self, !isFrozenForTermination else { return }
+                    // Includes the existing expiry timer; peer reads never repair stale consent.
+                    _ = await authority.refreshCommunicationConsent()
+                    noteTopologyMayHaveChanged()
+                }
+            }
             delegationScopes.scopesDidInvalidate = { [weak self] ids in
                 Task { @MainActor [weak self] in
                     guard let self, !isFrozenForTermination else { return }
@@ -345,7 +352,9 @@ final class AgentSessionLinkRuntimeBridge {
             }
         }
         await authority.installCapabilityElevation(delegationScopes.authorization.linkCapabilityElevation)
-        return await authority.installScopeConsent(delegationScopes.linkConsent)
+        guard await authority.installScopeConsent(delegationScopes.linkConsent) else { return false }
+        _ = await authority.refreshCommunicationConsent()
+        return true
     }
 
     /// Durable worktree ownership for delegated worktree creation/release; installed at launch.
@@ -385,7 +394,7 @@ final class AgentSessionLinkRuntimeBridge {
             .union(host?.agentSessionLinkCandidates(includeLocation: includeLocation).map(\.sessionID) ?? [])
         let live = await authority.linkItems(forObservers: observers)
         let persisted = await intentStore?.allIntents() ?? []
-        return (live, persisted)
+        return (live.filter { $0.level != .messages }, persisted)
     }
 
     /// Durable oversight intent, installed by app composition.
@@ -527,6 +536,8 @@ final class AgentSessionLinkRuntimeBridge {
     /// sets keeps the revocation reason accurate at each end of the link.
     var knownObserverEndpoints: Set<DomainAgentSessionLinkEndpointIdentity> = []
     var knownTargetEndpoints: Set<DomainAgentSessionLinkEndpointIdentity> = []
+    /// Lifecycle coverage only. These endpoints imply neither role nor live rights.
+    var knownMessagesEndpoints: Set<DomainAgentSessionLinkEndpointIdentity> = []
     /// Last snapshot accepted for each observed target.
     ///
     /// `@Published` inputs replay their current value to every new subscriber, so installing an
@@ -541,7 +552,6 @@ final class AgentSessionLinkRuntimeBridge {
     let now: @Sendable () -> Date
     let monotonicNow: @Sendable () -> ContinuousClock.Instant
     private var changeFeedTask: Task<Void, Never>?
-    private var inboundAdvertisementCountByTargetSession: [UUID: Int] = [:]
     var refreshTask: Task<Void, Never>?
     /// Derived UI inputs only. The coalesced authoritative refresh lane is the sole installer.
     var menuCatalog: DomainAgentSessionLinkPresentationSnapshot?
@@ -571,6 +581,11 @@ final class AgentSessionLinkRuntimeBridge {
     var pendingMonitorObserverEndpoints: Set<DomainAgentSessionLinkEndpointIdentity> = []
     var monitorProjectionRefreshTask: Task<Void, Never>?
     private var bindingChangeCancellable: AnyCancellable?
+    private var communicationAvailability: AnyCancellable?
+    var communicationToolEnabled: @MainActor () -> Bool = {
+        ToolAvailabilityStore.shared.isEnabled(MCPWindowToolName.agentSessionLink)
+    }
+
     private var continuityChangeCancellable: AnyCancellable?
 
     #if DEBUG
@@ -784,6 +799,17 @@ final class AgentSessionLinkRuntimeBridge {
             self?.noteCandidateReadinessChanged()
         }
         observeBindingChangesIfNeeded()
+        if communicationAvailability == nil {
+            let tools = ToolAvailabilityStore.shared
+            communicationAvailability = tools.$disabledTools.combineLatest(tools.$globallySuppressedTools)
+                .map { disabled, suppressed in
+                    disabled.contains(MCPWindowToolName.agentSessionLink) || suppressed.contains(MCPWindowToolName.agentSessionLink)
+                }
+                .removeDuplicates().dropFirst()
+                .sink { [weak self] _ in
+                    Task { @MainActor in self?.noteCandidateReadinessChanged() }
+                }
+        }
         startChangeFeedIfNeeded()
         // An attach can arrive *after* the store load, the restore gate, or a discovery level already
         // settled. Republishing the current level and marking reconciliation dirty is what keeps a
@@ -853,6 +879,9 @@ final class AgentSessionLinkRuntimeBridge {
 
     /// Narrowest projection scope that can possibly have changed for one authority event.
     func scope(for event: DomainAgentSessionLinkChangeEvent) async -> ProjectionRefreshScope {
+        if !event.affectedEndpoints.isEmpty {
+            return .sessions(Set(event.affectedEndpoints.map(\.sessionID)))
+        }
         switch event.kind {
         case .targetStateChanged:
             // Status-only: link membership did not change, so only the *observers* of this target can
@@ -876,35 +905,12 @@ final class AgentSessionLinkRuntimeBridge {
     /// grant decides catalog visibility. Advertisement is never authority, so a lost or late
     /// notification only costs one stale `tools/list`; execution recomputes the exact live grant.
     func invalidateToolAdvertisement(for event: DomainAgentSessionLinkChangeEvent) async {
-        switch event.kind {
-        case .activated, .revoked:
-            if event.observerLinkSetRevision != nil,
-               let observerSessionID = event.observerSessionID
-            {
-                await toolAdvertisementInvalidator(observerSessionID)
-            }
-            if let targetSessionID = event.targetSessionID {
-                switch event.kind {
-                case .activated:
-                    let previous = inboundAdvertisementCountByTargetSession[targetSessionID] ?? 0
-                    inboundAdvertisementCountByTargetSession[targetSessionID] = previous + 1
-                    if previous == 0 {
-                        await toolAdvertisementInvalidator(targetSessionID)
-                    }
-                case .revoked:
-                    let previous = inboundAdvertisementCountByTargetSession[targetSessionID] ?? 1
-                    let remaining = max(0, previous - 1)
-                    inboundAdvertisementCountByTargetSession[targetSessionID] = remaining
-                    if remaining == 0 {
-                        inboundAdvertisementCountByTargetSession.removeValue(forKey: targetSessionID)
-                        await toolAdvertisementInvalidator(targetSessionID)
-                    }
-                case .targetStateChanged, .draining, .shutdown:
-                    break
-                }
-            }
-        case .targetStateChanged, .draining, .shutdown:
-            return
+        var ids = Set(event.affectedEndpoints.map(\.sessionID))
+        if event.kind == .activated || event.kind == .revoked {
+            ids.formUnion([event.observerSessionID, event.targetSessionID].compactMap(\.self))
+        }
+        for id in ids {
+            await toolAdvertisementInvalidator(id)
         }
     }
 
@@ -1036,7 +1042,7 @@ final class AgentSessionLinkRuntimeBridge {
         }
         var loadFields = ["recovered": 0, "outcome": outcome]
         if case let .ready(load) = result {
-            loadFields["entries"] = load.tokenByPair.count
+            loadFields["entries"] = load.allLinkTokens.count
             loadFields["repository_rows"] = load.repositoryRowCount
             loadFields["invalid_rows"] = load.invalidRowCount
         }
@@ -1075,7 +1081,7 @@ final class AgentSessionLinkRuntimeBridge {
         guard !didSeedLaunchEntries, !isFrozenForTermination else { return }
         didSeedLaunchEntries = true
         if recovered {
-            restorePerfRecorder.startupPhase(.oversightIntentLoad, fields: ["recovered": 1, "outcome": 2, "entries": load.tokenByPair.count, "repository_rows": load.repositoryRowCount, "invalid_rows": load.invalidRowCount])
+            restorePerfRecorder.startupPhase(.oversightIntentLoad, fields: ["recovered": 1, "outcome": 2, "entries": load.allLinkTokens.count, "repository_rows": load.repositoryRowCount, "invalid_rows": load.invalidRowCount])
         }
         let topology = host?.agentSessionLinkRestoreTopologyState()
         restorePerfRecorder.startupPhase(.oversightRestoreAdmission, fields: [

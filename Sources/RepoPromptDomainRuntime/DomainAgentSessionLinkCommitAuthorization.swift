@@ -52,6 +52,37 @@ private extension DomainAgentSessionLinkGrant {
     }
 }
 
+/// Exact, occurrence-local communication evidence. Adding another proof does not
+/// replace this one. Losing the original grant or the eligible binding withdraws it.
+package struct DomainAgentSessionCommunicationProof: Sendable {
+    package enum Direction: Sendable { case recipient, pair, sender }
+    package let sender: DomainAgentSessionLinkEndpointIdentity
+    package let recipient: DomainAgentSessionLinkEndpointIdentity
+    package let direction: Direction
+    package let reference: DomainAgentSessionLinkReference
+    package let sourceScopeID: UUID?
+    let membership: DomainAgentSessionLinkRevocationFence
+    let fence: DomainAgentSessionLinkRevocationFence
+    let consent: DomainDelegationScopeLinkConsent?
+    let now: @Sendable () -> Date
+
+    /// Bounded local mutation only. Do not call the authority, reenter a grant
+    /// fence or perform I/O inside this closure.
+    package func withLiveProof<T>(_ body: () -> T) throws -> T {
+        try membership.withLiveLink {
+            try fence.withLiveLink {
+                guard let sourceScopeID else { return body() }
+                let holder = direction == .recipient ? recipient : sender
+                let subject = direction == .recipient ? sender : recipient
+                guard let value = consent?.withPermittedLink(
+                    scopeID: sourceScopeID, observer: holder.sessionID, target: subject.sessionID, at: now(), body
+                ) else { throw DomainAgentSessionLinkError.linkRevoked }
+                return value
+            }
+        }
+    }
+}
+
 /// Veto only for an already selected inverse message. Does not authorize a monitor operation.
 package struct DomainOverseerMessageWithdrawal {
     private let grant: DomainAgentSessionLinkGrant
@@ -114,8 +145,8 @@ package struct DomainAgentSessionLinkCommitAuthorization {
     package func withAuthorization<T>(_ body: () throws -> T) throws -> T {
         try fence.withLiveLink {
             try grant.checkSourceConsent(consent, now: now)
-            guard grant.capabilities.contains(lease.capability)
-                || elevation?.isElevated(observer: grant.observer.sessionID) == true
+            guard grant.isObservation, grant.capabilities.contains(lease.capability)
+                || (lease.elevationID != nil && elevation?.token(for: grant.observer.sessionID) == lease.elevationID)
             else {
                 throw DomainAgentSessionLinkError.capabilityDenied
             }

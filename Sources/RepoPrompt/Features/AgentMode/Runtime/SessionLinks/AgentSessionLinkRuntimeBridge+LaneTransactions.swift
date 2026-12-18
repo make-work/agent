@@ -84,7 +84,7 @@ extension AgentSessionLinkRuntimeBridge {
     ) async -> Bool {
         guard !isFrozenForTermination, !Task.isCancelled, isEnabled(), let host,
               host.agentSessionLinkBootstrapState(for: endpoint) == expected,
-              await !(authority.hasActiveLink(endpoint: endpoint))
+              await !(authority.hasLaneQualifyingLink(endpoint: endpoint))
         else { return false }
         // Like tool bootstrap, consent linearizes at the no-link authority sample. Any relationship
         // committed after that sample is independently ordered; re-fence the captured incarnation.
@@ -107,7 +107,7 @@ extension AgentSessionLinkRuntimeBridge {
               let initial = host.agentSessionLinkBootstrapState(for: endpoint),
               continuingTargetedRequest || initial.activation == nil
         else { return nil }
-        if !continuingTargetedRequest, await authority.hasActiveLink(endpoint: endpoint) { return nil }
+        if !continuingTargetedRequest, await authority.hasLaneQualifyingLink(endpoint: endpoint) { return nil }
         guard await revalidateRoute() else { return nil }
         #if DEBUG
             await test_afterBootstrapRouteValidation?()
@@ -115,7 +115,7 @@ extension AgentSessionLinkRuntimeBridge {
         // Bootstrap may linearize at this no-link sample while the route proof is valid. A grant
         // committed after the sample is an independently ordered inbound/outbound relationship;
         // activation plus inbound is supported. This is not physical cross-actor atomicity.
-        if !continuingTargetedRequest, await authority.hasActiveLink(endpoint: endpoint) { return nil }
+        if !continuingTargetedRequest, await authority.hasLaneQualifyingLink(endpoint: endpoint) { return nil }
         guard commitIfCurrent({
             guard !isFrozenForTermination, !Task.isCancelled, isEnabled(), self.host === host,
                   host.agentSessionLinkBootstrapState(for: endpoint) == initial
@@ -131,9 +131,9 @@ extension AgentSessionLinkRuntimeBridge {
         basis: LaneCreationCallerBasis
     ) async -> Bool {
         guard !isFrozenForTermination, !Task.isCancelled, host != nil else { return false }
-        // Global Overseer full access: an eligible caller creates lanes without activation or a link.
+        // Full Access can waive early admission, not the direct-link fence at managed Add.
         if case .linked = basis, delegationScopes.authorization.laneCreatorRequiresActiveLink {
-            guard await authority.hasActiveLink(endpoint: endpoint) else { return false }
+            guard await authority.hasLaneQualifyingLink(endpoint: endpoint) else { return false }
         }
         return laneCreationCallerEndpointIsCurrent(endpoint, basis: basis)
     }
@@ -199,7 +199,7 @@ extension AgentSessionLinkRuntimeBridge {
                 return laneCreationCallerBasis(for: endpoint)
             }
             let pairs = Set(current.map(\.pair))
-            let owners = pairs.compactMap { pairEstablishmentBarriers[$0]?.task }
+            let owners = pairs.compactMap { pairEstablishmentBarriers[$0.messagesKey]?.task }
             guard owners.count == pairs.count else { return nil }
             guard !owners.isEmpty else { return laneCreationCallerBasis(for: endpoint) }
             #if DEBUG
@@ -655,6 +655,10 @@ extension AgentSessionLinkRuntimeBridge {
             return .laneInUseInboundGeneration
         }
         guard relationships.outbound.items.isEmpty else { return .laneInUseOutbound }
+        // The directed inventories deliberately omit independent Messages evidence.
+        guard await !authority.hasOtherRelationship(forSessionID: targetSessionID, excluding: lease.reference) else {
+            return .laneInUseInboundCount
+        }
         guard !hasPendingSend(on: lease.reference) else { return .laneInUsePending }
         return nil
     }
@@ -783,12 +787,9 @@ extension AgentSessionLinkRuntimeBridge {
         case .alreadyStopped: return .notRetired(sessionID: targetSessionID, reason: .alreadyStopped)
         case .stopped: break
         }
-        let remaining = await authority.relationshipInventories(forSessionID: targetSessionID)
-        guard await !(host.agentSessionLinkHasBlockingPersistedLaneDescendants(endpoint: endpoint))
-        else { return .unlinkedNotStashed(sessionID: targetSessionID) }
-        guard !isFrozenForTermination, stillRetirable(),
-              remaining.inbound.items.isEmpty,
-              remaining.outbound.items.isEmpty
+        guard await !(host.agentSessionLinkHasBlockingPersistedLaneDescendants(endpoint: endpoint)),
+              await !authority.hasOtherRelationship(forSessionID: targetSessionID),
+              !isFrozenForTermination, stillRetirable()
         else { return .unlinkedNotStashed(sessionID: targetSessionID) }
         return await host.agentSessionLinkRetireLane(
             endpoint: endpoint, commit: true, isStillRetirable: stillRetirable
@@ -1030,22 +1031,22 @@ extension AgentSessionLinkRuntimeBridge: AgentSessionOversightLaunchCoordinatorD
     private func performLaunchDemand(_ pair: AgentSessionOversightIntent, observerGeneration: UUID?) async -> Bool? {
         let observer = pair.observerSessionID
         let target = pair.targetSessionID
-        guard observer != target, let scopeID = pair.sourceScopeID, let intentStore,
+        guard pair.level == .manage, observer != target, let scopeID = pair.sourceScopeID, let intentStore,
               let host, let windows = host.preparedSessionRuntimes, !isFrozenForTermination,
-              pairRetirementBarriers[pair] == nil, launchDemandIDs[pair] == nil,
+              pairRetirementBarriers[pair.messagesKey] == nil, launchDemandIDs[pair.messagesKey] == nil,
               let coverage = host.agentSessionLinkDormantCoverage() else { return nil }
         // The registry's admission callback is synchronous. Fence the actor read before it
         // suspends, without making Stop wait behind a shell wake or saved-payload load.
         let demandID = UUID()
-        launchDemandIDs[pair] = demandID
+        launchDemandIDs[pair.messagesKey] = demandID
         defer {
-            if launchDemandIDs[pair] == demandID { launchDemandIDs.removeValue(forKey: pair) }
+            if launchDemandIDs[pair.messagesKey] == demandID { launchDemandIDs.removeValue(forKey: pair.messagesKey) }
         }
         guard let token = await intentStore.token(for: pair), token.pair.sourceScopeID == scopeID,
               delegationScopes.record(id: scopeID)?.grant.kind == .session(targetSessionID: target) else { return nil }
         let authorized: @MainActor () -> Bool = { [weak self] in
             guard let self, !Task.isCancelled, !self.isFrozenForTermination, self.host === host,
-                  self.intentStore === intentStore, host.preparedSessionRuntimes === windows, launchDemandIDs[pair] == demandID,
+                  self.intentStore === intentStore, host.preparedSessionRuntimes === windows, launchDemandIDs[pair.messagesKey] == demandID,
                   Self.deletionRefusal(for: pair) == nil, !self.isRetiringEndpoint(in: pair),
                   launchCoordinator?.isPausedForWorkspaceSwitch(pair: pair) != true,
                   delegationScopes.record(id: scopeID)?.grant.kind == .session(targetSessionID: target),

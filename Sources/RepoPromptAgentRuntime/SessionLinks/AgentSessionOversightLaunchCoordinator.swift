@@ -28,6 +28,10 @@ package protocol AgentSessionOversightLaunchCoordinatorDelegate: AnyObject {
     /// Termination freeze. A frozen process makes no new missing classification and performs no
     /// cleanup, so grace-uncertain and lazy entries stay durable for the next launch.
     var launchCoordinatorIsFrozen: Bool { get }
+
+    /// Typed links require two eligible peers. A transient refusal here must not spend
+    /// the bounded establishment budget for this unchanged hydration proof.
+    func launchCoordinatorCommunicationReady(_ proof: AgentSessionOversightRestorationProof) -> Bool
     func launchCoordinatorTargetFailure(for candidate: AgentSessionLinkEndpointCandidate, observerSessionID: UUID) -> AgentSessionLinkResolveFailure?
 
     /// The one shared fresh-establishment path. Restoration never reconstructs a grant itself.
@@ -76,6 +80,10 @@ package protocol AgentSessionOversightLaunchCoordinatorDelegate: AnyObject {
 }
 
 package extension AgentSessionOversightLaunchCoordinatorDelegate {
+    func launchCoordinatorCommunicationReady(_: AgentSessionOversightRestorationProof) -> Bool {
+        false
+    }
+
     func launchCoordinatorTargetFailure(for candidate: AgentSessionLinkEndpointCandidate, observerSessionID: UUID) -> AgentSessionLinkResolveFailure? {
         AgentSessionLinkEndpointEligibility.targetResolveFailure(for: candidate, observerSessionID: observerSessionID)
     }
@@ -234,7 +242,7 @@ package final class AgentSessionOversightLaunchCoordinator {
         let previousCount = launchPairOrder.count
         defer {
             restorePerfRecorder.startupPhase(.oversightLaunchSeed, fields: [
-                "entries": load.tokenByPair.count,
+                "entries": load.allLinkTokens.count,
                 "appended": launchPairOrder.count - previousCount,
                 "launch_entries": launchPairOrder.count,
                 "automatic_restore_enabled": automaticRestoreEnabled ? 1 : 0,
@@ -248,10 +256,10 @@ package final class AgentSessionOversightLaunchCoordinator {
             return
         }
         didLoadLaunchEntries = true
-        let ordered = load.tokenByPair.keys.sorted(by: AgentSessionOversightIntent.canonicallyOrdered)
+        let ordered = load.allLinkTokens.keys.sorted(by: AgentSessionOversightIntent.canonicallyOrdered)
         for pair in ordered where entries[pair] == nil {
             launchPairOrder.append(pair)
-            entries[pair] = Entry(pair: pair, token: load.tokenByPair[pair])
+            entries[pair] = Entry(pair: pair, token: load.allLinkTokens[pair])
         }
         markDirty()
     }
@@ -798,7 +806,7 @@ package final class AgentSessionOversightLaunchCoordinator {
                 if !deleted {
                     guard canReserve, let coverage else { continue }
                     if !entry.isBlockedByDuplicate, !isPausedForWorkspaceSwitch(pair: pair),
-                       let saved = entry.token?.pair, saved.sourceScopeID != nil,
+                       let saved = entry.token?.pair, saved.level == .manage, saved.sourceScopeID != nil,
                        ids.allSatisfy({ deletionStatus($0) == .live })
                     {
                         if coverage.counts[observer] == 1, entry.demandedGeneration != coverage.generation {
@@ -923,7 +931,9 @@ package final class AgentSessionOversightLaunchCoordinator {
     ) {
         guard let delegate else { return }
         var requested: Set<UUID> = []
-        for pair in launchPairOrder {
+        // A neutral record describes no observer or observed target. Only ordinary
+        // session loading (or an independent direction) may hydrate its endpoints.
+        for pair in launchPairOrder where !pair.isMessages {
             guard entries[pair]?.state == .waiting || entries[pair]?.parkedReference != nil,
                   entries[pair]?.isBlockedByDuplicate == false else { continue }
             for sessionID in [pair.observerSessionID, pair.targetSessionID] {
@@ -1016,7 +1026,9 @@ package final class AgentSessionOversightLaunchCoordinator {
                 // Otherwise absence is only terminal when the topology proves the expected windows
                 // were all observed. The entry waits — possibly for the whole process lifetime —
                 // rather than deleting an intent whose window may simply never have come back.
-                return topology.provesAbsence ? .terminal(.missing) : .wait
+                // There is no managed discovery or hydration request for a Messages
+                // endpoint. Its ordinary tab may appear after window restore settles.
+                return !pair.isMessages && topology.provesAbsence ? .terminal(.missing) : .wait
             }
             // A described-but-unhydrated background tab. Waiting here is the entire reason
             // descriptors exist: restoration must never force-hydrate a lazy tab.
@@ -1025,15 +1037,14 @@ package final class AgentSessionOversightLaunchCoordinator {
             // Candidate construction carries the same transient marker for UI eligibility. Keep the
             // registry check above as the authority because it closes the gap before candidates update.
             if candidate.isDeletionInProgress { return .wait }
-            if sessionID == pair.observerSessionID, !candidate.isTopLevel { return .terminal(.ineligible) }
-            if sessionID == pair.targetSessionID,
-               delegate?.launchCoordinatorTargetFailure(for: candidate, observerSessionID: pair.observerSessionID) == .childSession { return .terminal(.ineligible) }
             if candidate.isClosing { return .terminal(.ineligible) }
-            if sessionID == pair.observerSessionID, !candidate.roleAllowsOutboundMonitoring {
-                return .terminal(.ineligible)
-            }
-            if sessionID == pair.observerSessionID, candidate.isMCPControlled || candidate.isMCPOriginated {
-                return .terminal(.ineligible)
+            if !pair.isMessages {
+                if sessionID == pair.observerSessionID {
+                    guard candidate.isTopLevel, candidate.roleAllowsOutboundMonitoring,
+                          !candidate.isMCPControlled, !candidate.isMCPOriginated else { return .terminal(.ineligible) }
+                } else if delegate?.launchCoordinatorTargetFailure(for: candidate, observerSessionID: pair.observerSessionID) == .childSession {
+                    return .terminal(.ineligible)
+                }
             }
 
             switch candidate.restorationReadiness {
@@ -1059,6 +1070,11 @@ package final class AgentSessionOversightLaunchCoordinator {
               let target = resolved[pair.targetSessionID],
               let proof = AgentSessionOversightRestorationProof(observer: observer, target: target)
         else {
+            return .wait
+        }
+        // Directional dictionary keys ignore level; the current token owns the choice.
+        let saved = entries[pair]?.token?.pair ?? pair
+        if saved.level != .manage, delegate?.launchCoordinatorCommunicationReady(proof) != true {
             return .wait
         }
         return .establish(proof)
@@ -1121,6 +1137,9 @@ package final class AgentSessionOversightLaunchCoordinator {
         else {
             return .bindingDrift
         }
+        // For Messages neither UUID is the observer. Temporary role, tool or Computer
+        // Use exclusion withdraws peer visibility through the eligibility index only.
+        if pair.isMessages { return observer.isClosing || target.isClosing ? .ineligible : nil }
         if !observer.isTopLevel || observer.isClosing { return .ineligible }
         if !observer.roleAllowsOutboundMonitoring || observer.isMCPControlled || observer.isMCPOriginated {
             return .ineligible

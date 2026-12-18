@@ -1065,6 +1065,82 @@ final class AgentSessionOversightPersistenceTransactionTests: XCTestCase {
         XCTAssertEqual(inventory.items.count, 1, "Stale cleanup must not revoke or strand the reasserted grant.")
     }
 
+    func testStopReleasesPairLaneBeforeSettlingStaleReciprocalLink() async throws {
+        let fixture = makeFixture()
+        guard case .added = await add(fixture),
+              case .added = await fixture.bridge.addMonitorLink(
+                  observerEndpoint: fixture.target.domainEndpoint, targetEndpoint: fixture.observer.domainEndpoint
+              ) else { return XCTFail("Expected reciprocal grants") }
+        let current = await liveReference(fixture)
+        let reference = try XCTUnwrap(current)
+        let before = await fixture.store.allLinkIntents()
+        XCTAssertEqual(before.count, 2)
+        fixture.host.candidates = [fixture.target]
+
+        let outcome = await stop(fixture, linkID: reference.linkID, generation: reference.generation)
+        XCTAssertEqual(outcome, .stopped)
+        let remaining = await fixture.store.allLinkIntents()
+        let snapshot = await fixture.authority.snapshot()
+        XCTAssertTrue(remaining.isEmpty, "The membership sweep must also settle the stale reverse token")
+        XCTAssertEqual(snapshot.activeLinkCount, 0)
+        await fixture.store.serializationBarrier()
+    }
+
+    func testStopPreemptsOppositeAddBeforeReservationAndCompensatesOnlyItsFreshSlot() async throws {
+        let fixture = makeFixture()
+        guard case .added = await add(fixture) else { return XCTFail("setup failed") }
+        let current = await liveReference(fixture)
+        let reference = try XCTUnwrap(current)
+        let reverse = AgentSessionOversightIntent(observerSessionID: fixture.target.sessionID, targetSessionID: fixture.observer.sessionID)
+        var stopped: AgentMonitorStopOutcome?
+        fixture.bridge.test_afterAddInsertionBeforeEstablishment = { pending in
+            fixture.bridge.test_afterAddInsertionBeforeEstablishment = nil
+            XCTAssertEqual(pending, reverse)
+            let token = await fixture.store.token(for: pending)
+            XCTAssertNotNil(token)
+            stopped = await fixture.bridge.stopMonitorLink(
+                observerEndpoint: fixture.observer.domainEndpoint,
+                targetEndpoint: fixture.target.domainEndpoint,
+                expectedReference: reference
+            )
+            let grant = await fixture.authority.activeGrant(for: reference)
+            XCTAssertNil(grant, "Stop must settle without waiting for the opposite Add")
+        }
+        let result = await fixture.bridge.addMonitorLink(observerEndpoint: fixture.target.domainEndpoint, targetEndpoint: fixture.observer.domainEndpoint)
+        XCTAssertEqual(stopped, .stopped)
+        XCTAssertNotNil(result.failureMessage)
+        let saved = await fixture.store.allLinkIntents()
+        XCTAssertTrue(saved.isEmpty)
+        let snapshot = await fixture.authority.snapshot()
+        XCTAssertEqual(snapshot.activeLinkCount, 0)
+        XCTAssertEqual(snapshot.pendingReservationCount, 0)
+        await fixture.store.serializationBarrier()
+    }
+
+    func testOppositeSameTokenAssertionDuringReservationRefusesAddWithoutRevokingExistingGrant() async throws {
+        let fixture = makeFixture()
+        guard case .added = await add(fixture) else { return XCTFail("setup failed") }
+        let before = await liveReference(fixture)
+        let reference = try XCTUnwrap(before)
+        let original = await fixture.store.token(for: fixture.pair)
+        fixture.bridge.test_afterReservationBeforeActivation = { _ in
+            fixture.bridge.test_afterReservationBeforeActivation = nil
+            let receipt = await fixture.store.insert(fixture.pair)
+            XCTAssertEqual(receipt.outcome, .unchanged)
+            XCTAssertEqual(receipt.token(for: fixture.pair), original)
+        }
+        let result = await fixture.bridge.addMonitorLink(observerEndpoint: fixture.target.domainEndpoint, targetEndpoint: fixture.observer.domainEndpoint)
+        XCTAssertNotNil(result.failureMessage)
+        let after = await liveReference(fixture)
+        XCTAssertEqual(after, reference)
+        let saved = await fixture.store.allLinkIntents()
+        XCTAssertEqual(saved, [fixture.pair])
+        let snapshot = await fixture.authority.snapshot()
+        XCTAssertEqual(snapshot.activeLinkCount, 1)
+        XCTAssertEqual(snapshot.pendingReservationCount, 0)
+        await fixture.store.serializationBarrier()
+    }
+
     func testStopAfterActivationSettlesWithoutDeadlockOrStaleAddSuccess() async throws {
         let fixture = makeFixture()
         let fence = TestReleaseFence(name: "post-activation stop fence")

@@ -6,6 +6,35 @@ import RepoPromptSettingsCore
 import XCTest
 
 final class AgentTabSessionSubStatesTests: XCTestCase {
+    @MainActor
+    func testComputerUseReadinessSignalsBothEdgesButNotUnrelatedNegotiation() {
+        let session = AgentTabSession(tabID: UUID(), reconcileContextWindow: { _ in })
+        let previous = AgentSessionLinkCandidateReadinessSignal.onChange
+        defer { AgentSessionLinkCandidateReadinessSignal.onChange = previous }
+        var exclusions: [Bool] = []
+        AgentSessionLinkCandidateReadinessSignal.onChange = {
+            exclusions.append(
+                session.codexComputerUseArmingRequestID != nil || session.isCodexComputerUseArmed
+                    || session.codexControllerFeatureState?.computerUseEnabled == true
+            )
+        }
+
+        session.codexComputerUseArmingRequestID = UUID()
+        session.codexComputerUseArmingRequestID = UUID()
+        session.codexComputerUseArmingRequestID = nil
+        XCTAssertEqual(exclusions, [true, false])
+        session.pendingCodexComputerUseActivation = .init(id: UUID(), createdAt: Date())
+        session.pendingCodexComputerUseActivation = nil
+        XCTAssertEqual(exclusions, [true, false, true, false])
+        session.codexControllerFeatureState = .init(
+            computerUseEnabled: false, goalSupportEnabled: false, reasoningSummariesEnabled: false, memoriesEnabled: false
+        )
+        session.codexControllerFeatureState?.computerUseEnabled = true
+        session.codexControllerFeatureState?.goalSupportEnabled = true
+        session.codexControllerFeatureState = nil
+        XCTAssertEqual(exclusions, [true, false, true, false, true, false])
+    }
+
     func testEphemeralToolResultPayloadStoreTracksMonotonicRevisionsAndPrunesStaleIDs() {
         var store = AgentEphemeralToolResultPayloadStore()
         let firstID = UUID()

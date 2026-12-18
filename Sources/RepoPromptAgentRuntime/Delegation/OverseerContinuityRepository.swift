@@ -118,10 +118,15 @@ package final class OverseerContinuityRepository: @unchecked Sendable {
         }
     }
 
-    package func commit(operationID: UUID, mutations: [OverseerContinuityMutation], origin: String) throws -> OverseerContinuityReceipt {
+    package func commit(
+        operationID: UUID,
+        mutations: [OverseerContinuityMutation],
+        origin: String,
+        linkPair: OverseerLinkPairExpectation? = nil
+    ) throws -> OverseerContinuityReceipt {
         guard mode.performsProductionFileIO else { throw OverseerContinuityError.unsafeLocation }
         do {
-            let receipt = try database.commit(operationID: operationID, origin: origin, mutations: mutations)
+            let receipt = try database.commit(operationID: operationID, origin: origin, mutations: mutations, linkPair: linkPair)
             lock.withLock { failure = nil }
             return receipt
         } catch {
@@ -156,13 +161,14 @@ package final class OverseerContinuityRepository: @unchecked Sendable {
         let reason = legacyPolicy == .sameProfile ? "same_profile_migration" : "user_review_required"
         let source = OverseerLegacySource(id: "\(kind.rawValue):\(OverseerContinuityStore.digest(Data(legacyURL.path.utf8))):\(digest)", path: legacyURL.path, digest: digest, bytes: bytes, reason: reason)
         let rows = Self.legacyRows(bytes, kind: kind)
-        try database.archive(source, rows: rows)
+        let pendingActivation = try database.archive(source, rows: rows)
         if rows.contains(where: { $0.mutation == nil }) {
             lock.withLock { migration = "Some legacy \(kind.rawValue) entries could not be validated (including any malformed terminal history). Their original bytes are preserved for recovery; only independently validated entries can restore. Existing database rows are unchanged." }
         }
         if legacyPolicy == .sameProfile {
-            // Stable operation ID is kept in the ledger; archive outcomes make subsequent opens
-            // idempotent even when the caller died immediately after activation.
+            // Do not append an empty activation receipt on each launch. The archive still
+            // reports pending candidates if the process died before the activation commit.
+            guard kind != .link || pendingActivation else { return }
             _ = try database.activateLegacy(sourceID: source.id, operationID: UUID(), origin: "same-profile-migration")
         } else {
             lock.withLock { migration = "Legacy \(kind.rawValue) continuity is preserved for explicit recovery (\(reason)); no unknown saved authority was activated. New user approvals remain usable." }
@@ -233,14 +239,26 @@ package final class OverseerContinuityRepository: @unchecked Sendable {
         return result
     }
 
+    private struct LinkHeader: Decodable { let version: Int }
+
     private static func legacyRows(_ bytes: Data, kind: OverseerContinuityKind) -> [OverseerLegacyRow] {
         guard let document = try? JSONSerialization.jsonObject(with: bytes) as? [String: Any],
-              let version = document["version"] as? Int, (1 ... (kind == .scope ? 2 : 1)).contains(version)
+              let version = document["version"] as? Int, (1 ... (kind == .scope ? 2 : 1)).contains(version),
+              kind != .link || (try? JSONDecoder().decode(LinkHeader.self, from: bytes).version) == 1
         else {
             return [.init(ordinal: 0, raw: bytes, mutation: nil, outcome: "rejected_document_schema")]
         }
         let key = kind == .scope ? "scopes" : kind == .link ? "links" : "worktrees"
         let values = document[key] as? [Any] ?? []
+        let linkBytes: [Data]
+        if kind == .link {
+            guard document[key] is [Any], let members = try? AgentSessionOversightIntent.legacyLinkPayloads(bytes),
+                  members.count == values.count
+            else {
+                return [.init(ordinal: 0, raw: bytes, mutation: nil, outcome: "rejected_document_schema")]
+            }
+            linkBytes = members
+        } else { linkBytes = [] }
         let decoder = JSONDecoder()
         if kind == .worktree { decoder.dateDecodingStrategy = .iso8601 }
         var result: [OverseerLegacyRow] = []
@@ -254,16 +272,13 @@ package final class OverseerContinuityRepository: @unchecked Sendable {
         for id in revoked.sorted(by: { $0.uuidString < $1.uuidString }) {
             result.append(.init(ordinal: result.count, raw: Data(id.uuidString.utf8), mutation: .revokeScope(id.uuidString), outcome: "review"))
         }
-        var pending: [(Data, OverseerContinuityMutation?)] = values.map { value in
-            let data = (try? JSONSerialization.data(withJSONObject: value, options: [.fragmentsAllowed, .sortedKeys])) ?? Data()
+        var pending: [(Data, OverseerContinuityMutation?)] = values.enumerated().map { index, value in
+            let data = kind == .link ? Data(linkBytes[index]) : (try? JSONSerialization.data(withJSONObject: value, options: [.fragmentsAllowed, .sortedKeys])) ?? Data()
             let mutation: OverseerContinuityMutation? = switch kind {
             case .scope:
                 (try? decoder.decode(DomainDelegationScopeGrant.self, from: data)).flatMap { try? .grant(scopeRow($0)) }
             case .link:
-                (try? decoder.decode(AgentSessionOversightIntent.self, from: data)).flatMap { pair in
-                    guard !pair.isSelfPair else { return nil }
-                    return .put(.init(kind: .link, id: pair.continuityID, ownerID: pair.observerSessionID.uuidString, anchorID: pair.targetSessionID.uuidString, payload: data), expectedRevision: nil)
-                }
+                (try? AgentSessionOversightIntent.legacyLinkRow(data)).map { .put($0, expectedRevision: nil) }
             case .worktree:
                 (try? decoder.decode(WorktreeOwnershipRecord.self, from: data)).map { .put(.init(kind: .worktree, id: $0.worktreeID, ownerID: $0.createdBySessionID?.uuidString, payload: data), expectedRevision: nil) }
             }
@@ -295,6 +310,6 @@ package final class OverseerContinuityRepository: @unchecked Sendable {
 
 package extension AgentSessionOversightIntent {
     var continuityID: String {
-        observerSessionID.uuidString + ":" + targetSessionID.uuidString
+        (isMessages ? "pair:" : "") + observerSessionID.uuidString + ":" + targetSessionID.uuidString
     }
 }

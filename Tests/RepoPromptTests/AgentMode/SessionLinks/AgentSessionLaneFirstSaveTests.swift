@@ -1018,6 +1018,43 @@ final class AgentSessionLaneFirstSaveTests: XCTestCase {
         }
     }
 
+    func testObserveDoesNotSuppressIndependentToolbarActivationAtEitherEndpoint() async throws {
+        try await withFixture(ephemeral: false) { fixture in
+            let host = WindowStatesManager.shared
+            let viewModel = fixture.window.agentModeViewModel
+            var candidates: [AgentSessionLinkEndpointCandidate] = []
+            for _ in 0 ..< 2 {
+                let seed = try await host.agentSessionLinkCreateLane(
+                    destinationWindowID: fixture.window.windowID, workspaceID: fixture.workspaceID,
+                    creatorSessionID: UUID(), sessionName: "Independent consent", selection: fixture.selection
+                )
+                guard case let .created(sessionID, tabID, _) = seed else { return XCTFail("seed must save") }
+                viewModel.sessions[tabID]?.createdByOverseerSessionID = nil
+                try candidates.append(XCTUnwrap(host.agentSessionLinkCandidates().first { $0.sessionID == sessionID }))
+            }
+            let authority = DomainAgentSessionLinkAuthority(identity: DomainRuntimeIdentity(
+                runtimeID: UUID(), lifecycleGeneration: 1, processID: 1, mode: .app, createdAt: Date()
+            ))
+            let bridge = AgentSessionLinkRuntimeBridge(authority: authority, host: host, toolAdvertisementInvalidator: { _ in })
+            let a = candidates[0].domainEndpoint, b = candidates[1].domainEndpoint
+            await authority.updateCommunicationEligibility([a.sessionID: a, b.sessionID: b])
+            let state = await authority.pairState(between: a, and: b)
+            let seed = DomainAgentSessionLinkObservationSeed(
+                endpoint: b, snapshot: host.agentSessionLinkObservationSnapshot(for: candidates[1]), sourcePublicationSequence: 1
+            )
+            _ = try await authority.applyPairEdit(expected: XCTUnwrap(state), edit: .restore(level: .observe), seedsByTarget: [b: seed])
+            for endpoint in [a, b] {
+                let before = await bridge.laneCreationCallerPreflight(endpoint)
+                XCTAssertEqual(before, .denied)
+                let expected = try XCTUnwrap(viewModel.linkExecutionRuntime.agentSessionLinkBootstrapState(for: endpoint))
+                let enabled = await bridge.enableOverseerFromToolbar(endpoint: endpoint, expected: expected, isEnabled: { true })
+                XCTAssertTrue(enabled)
+                let after = await bridge.laneCreationCallerPreflight(endpoint)
+                XCTAssertNil(after)
+            }
+        }
+    }
+
     func testToolbarActivationRejectsDisabledStaleAndIneligibleIncarnations() async throws {
         try await withFixture(ephemeral: false) { fixture in
             let retired = AdvertisementRecorder()

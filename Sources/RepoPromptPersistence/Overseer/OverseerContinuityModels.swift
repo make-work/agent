@@ -46,6 +46,33 @@ package struct OverseerContinuityRow: Codable, Equatable {
     }
 }
 
+/// The complete reviewed read set, in stable UUID order. A nil revision means expected absence,
+/// not a wildcard. This is digest input only; operations and receipts retain their v1 format.
+package struct OverseerLinkPairExpectation: Encodable, Equatable {
+    package let lowID: UUID
+    package let highID: UUID
+    package let forward: Int64?
+    package let reverse: Int64?
+    package let messages: Int64?
+
+    package init(lowID: UUID, highID: UUID, forward: Int64?, reverse: Int64?, messages: Int64?) {
+        self.lowID = lowID
+        self.highID = highID
+        self.forward = forward
+        self.reverse = reverse
+        self.messages = messages
+    }
+
+    var slots: [(id: String, owner: String, anchor: String, revision: Int64?)] {
+        let low = lowID.uuidString, high = highID.uuidString
+        return [
+            (low + ":" + high, low, high, forward),
+            (high + ":" + low, high, low, reverse),
+            ("pair:" + low + ":" + high, low, high, messages)
+        ]
+    }
+}
+
 package enum OverseerContinuityMutation: Codable, Equatable {
     /// Immutable scope identity; a terminal ID can never be reused, including by an importer.
     case grant(OverseerContinuityRow)

@@ -8298,10 +8298,11 @@ final class AgentSessionLinkRuntimeBridgeTests: XCTestCase {
     /// Returns everything recorded up to the fence, with the fence's own notifications removed.
     private func drainInvalidationsBehindFence(_ fixture: Fixture) async throws -> [UUID] {
         let fence = makeCandidate(windowID: 97, displayName: "Fence")
-        fixture.host.candidates.append(fence)
+        let fenceTarget = makeCandidate(windowID: 98, displayName: "Fence target")
+        fixture.host.candidates.append(contentsOf: [fence, fenceTarget])
         guard case .added = await fixture.bridge.addMonitorLink(
             observerSessionID: fence.sessionID,
-            rawTargetSessionID: fixture.target.sessionID.uuidString
+            rawTargetSessionID: fenceTarget.sessionID.uuidString
         ) else {
             XCTFail("fence link add failed")
             return []
@@ -8310,7 +8311,7 @@ final class AgentSessionLinkRuntimeBridgeTests: XCTestCase {
             await fixture.advertisement.count(of: fence.sessionID)
                 >= Self.invalidationsPerMembershipChange
         }
-        return await fixture.advertisement.drain().filter { $0 != fence.sessionID }
+        return await fixture.advertisement.drain().filter { $0 != fence.sessionID && $0 != fenceTarget.sessionID }
     }
 
     /// The first inbound link advertises the self-scoped waiting declaration to the target; the last
@@ -8429,7 +8430,7 @@ final class AgentSessionLinkRuntimeBridgeTests: XCTestCase {
         guard case .added = await addLink(fixture) else { return XCTFail("add failed") }
         _ = try await awaitInvalidations(
             fixture,
-            count: Self.invalidationsPerMembershipChange,
+            count: Self.invalidationsPerMembershipChange * 2,
             "both add invalidations"
         )
 
@@ -8445,9 +8446,8 @@ final class AgentSessionLinkRuntimeBridgeTests: XCTestCase {
         )
     }
 
-    /// Two observers of one target are independent grants. Adding the second must re-advertise only
-    /// the second observer, leaving the first observer's connection untouched.
-    func testASecondObserverInvalidatesOnlyItsOwnAdvertisement() async throws {
+    /// Only the new observer and the shared target change membership.
+    func testASecondObserverInvalidatesBothChangedEndpointsButNotTheFirstObserver() async throws {
         let fixture = makeFixture()
         let secondObserver = makeCandidate(windowID: 3, displayName: "Docs")
         fixture.host.candidates = [fixture.observer, fixture.target, secondObserver]
@@ -8455,7 +8455,7 @@ final class AgentSessionLinkRuntimeBridgeTests: XCTestCase {
         guard case .added = await addLink(fixture) else { return XCTFail("first add failed") }
         _ = try await awaitInvalidations(
             fixture,
-            count: Self.invalidationsPerMembershipChange,
+            count: Self.invalidationsPerMembershipChange * 2,
             "both first-add invalidations"
         )
 
@@ -8467,10 +8467,10 @@ final class AgentSessionLinkRuntimeBridgeTests: XCTestCase {
 
         let recorded = try await awaitInvalidations(
             fixture,
-            count: Self.invalidationsPerMembershipChange,
+            count: Self.invalidationsPerMembershipChange * 2,
             "both second-add invalidations"
         )
-        XCTAssertEqual(Set(recorded), [secondObserver.sessionID])
+        XCTAssertEqual(Set(recorded), [secondObserver.sessionID, fixture.target.sessionID])
 
         // Each observer's inventory names the shared target without referencing the other observer.
         await fixture.bridge.test_settleProjections()
@@ -8489,7 +8489,7 @@ final class AgentSessionLinkRuntimeBridgeTests: XCTestCase {
         guard case .added = await addLink(fixture) else { return XCTFail("add failed") }
         _ = try await awaitInvalidations(
             fixture,
-            count: Self.invalidationsPerMembershipChange,
+            count: Self.invalidationsPerMembershipChange * 2,
             "both add invalidations"
         )
 
@@ -8501,6 +8501,28 @@ final class AgentSessionLinkRuntimeBridgeTests: XCTestCase {
             [],
             "the duplicate add re-advertised despite creating no new grant"
         )
+    }
+
+    func testBulkRevokeEventRefreshesEveryProjectionAndAdvertisement() async {
+        let fixture = makeFixture()
+        let other = makeCandidate(windowID: 3)
+        fixture.host.candidates.append(other)
+        guard case .added = await addLink(fixture),
+              case .added = await fixture.bridge.addMonitorLink(
+                  observerEndpoint: fixture.observer.domainEndpoint, targetEndpoint: other.domainEndpoint
+              ) else { return XCTFail("Expected two outbound grants") }
+        _ = await fixture.advertisement.drain()
+        let events = await fixture.authority.changeEvents()
+        await fixture.authority.invalidateSession(sessionID: fixture.observer.sessionID, reason: .tabClosed)
+        await fixture.authority.finishShutdown() // Bound the feed even if revocation failed to publish.
+        var iterator = events.makeAsyncIterator()
+        guard let event = await iterator.next(), event.kind == .revoked,
+              case let .sessions(ids) = await fixture.bridge.scope(for: event) else { return XCTFail("Missing bulk event") }
+        let expected: Set<UUID> = [fixture.observer.sessionID, fixture.target.sessionID, other.sessionID]
+        XCTAssertEqual(ids, expected)
+        await fixture.bridge.invalidateToolAdvertisement(for: event)
+        let recorded = await fixture.advertisement.drain()
+        XCTAssertEqual(Set(recorded), expected)
     }
 
     // MARK: - Overseer-created lanes
@@ -8683,6 +8705,92 @@ final class AgentSessionLinkRuntimeBridgeTests: XCTestCase {
         XCTAssertNil(receipt.sessionID)
         XCTAssertFalse(receipt.linked)
         XCTAssertEqual(fixture.host.laneCreationCount, 0)
+    }
+
+    private func installTypedFixture(_ fixture: Fixture, level: DomainAgentSessionLinkLevel) async throws {
+        let a = fixture.observer.domainEndpoint, b = fixture.target.domainEndpoint
+        await fixture.authority.updateCommunicationEligibility([a.sessionID: a, b.sessionID: b])
+        let state = await fixture.authority.pairState(between: a, and: b)
+        var seeds: [DomainAgentSessionLinkEndpointIdentity: DomainAgentSessionLinkObservationSeed] = [:]
+        if level != .messages {
+            seeds[b] = .init(endpoint: b, snapshot: fixture.host.agentSessionLinkObservationSnapshot(for: fixture.target), sourcePublicationSequence: 1)
+        }
+        _ = try await fixture.authority.applyPairEdit(expected: XCTUnwrap(state), edit: .restore(level: level), seedsByTarget: seeds)
+    }
+
+    func testNeitherEndOfMessagesOrObserveAloneCanCreateLaneButIndependentInboundManageQualifies() async throws {
+        for level in [DomainAgentSessionLinkLevel.messages, .observe] {
+            let fixture = makeFixture()
+            try await installTypedFixture(fixture, level: level)
+            for caller in [fixture.observer, fixture.target] {
+                let refused = await createLane(
+                    fixture,
+                    observerEndpoint: caller.domainEndpoint,
+                    request: laneRequest(fixture, key: caller.sessionID.uuidString)
+                )
+                XCTAssertEqual(refused.reason, .denied)
+            }
+            XCTAssertEqual(fixture.host.laneCreationCount, 0)
+            let manager = makeCandidate(windowID: 3)
+            fixture.host.candidates.append(manager)
+            guard case .added = await fixture.bridge.addMonitorLink(observerEndpoint: manager.domainEndpoint, targetEndpoint: fixture.target.domainEndpoint)
+            else { return XCTFail("independent management grant failed") }
+            let admitted = await createLane(fixture, observerEndpoint: fixture.target.domainEndpoint, request: laneRequest(fixture))
+            XCTAssertEqual(admitted.reason, .hostUnavailable)
+            XCTAssertEqual(fixture.host.laneCreationCount, 1)
+        }
+    }
+
+    func testFullAccessWithoutActivationCannotBypassLaneAddLinkRequirement() async throws {
+        let fixture = makeFixture()
+        fixture.bridge.delegationScopes.isGlobalAutoApproveEnabled = { true }
+        try await installTypedFixture(fixture, level: .observe)
+        let lane = prepareCreatedLane(fixture)
+        let receipt = await createLane(
+            fixture, observerEndpoint: fixture.observer.domainEndpoint, request: laneRequest(fixture, message: "Do work")
+        )
+        XCTAssertEqual(receipt.sessionID, lane.sessionID)
+        XCTAssertEqual(receipt.result, .creationIncomplete)
+        XCTAssertEqual(receipt.reason, .addFailed)
+        XCTAssertFalse(receipt.linked)
+        XCTAssertTrue(fixture.host.sendRequests.isEmpty)
+        let inbound = await fixture.authority.links(forTarget: lane.sessionID)
+        XCTAssertTrue(inbound.items.isEmpty)
+    }
+
+    func testExplicitSidebarAddFromObserverCreatesOnlyTheRequestedManageDirection() async throws {
+        let fixture = makeFixture()
+        try await installTypedFixture(fixture, level: .observe)
+        let other = makeCandidate(windowID: 3)
+        fixture.host.candidates.append(other)
+        let observer = fixture.observer.domainEndpoint
+        guard case .added = await fixture.bridge.addSidebarMonitorLink(observerEndpoint: observer, targetEndpoint: other.domainEndpoint)
+        else { return XCTFail("Explicit user Add should accept an existing outbound observer") }
+        let original = await fixture.authority.pairState(between: observer, and: fixture.target.domainEndpoint)
+        let added = await fixture.authority.pairState(between: observer, and: other.domainEndpoint)
+        XCTAssertEqual(original?.grants.values.first?.level, .observe)
+        XCTAssertEqual(added?.grants.values.first?.level, .manage)
+    }
+
+    func testRetirementCannotIgnoreSameCounterpartMessagesAtEitherFence() async throws {
+        for late in [false, true] {
+            let fixture = makeFixture()
+            fixture.host.laneProvenance[fixture.target.domainEndpoint] = fixture.observer.sessionID
+            guard case .added = await addLink(fixture) else { return XCTFail("seed failed") }
+            if late {
+                fixture.bridge.test_afterRetireRelationshipPrecheck = {
+                    fixture.bridge.test_afterRetireRelationshipPrecheck = nil
+                    do { try await self.installTypedFixture(fixture, level: .messages) }
+                    catch { XCTFail("fixture insertion failed: \(error)") }
+                }
+            } else {
+                try await installTypedFixture(fixture, level: .messages)
+            }
+            let outcome = await fixture.bridge.retireLane(observerEndpoint: fixture.observer.domainEndpoint, targetSessionID: fixture.target.sessionID)
+            XCTAssertEqual(outcome, .notRetired(sessionID: fixture.target.sessionID, reason: .laneInUseInboundCount))
+            let state = await fixture.authority.pairState(between: fixture.observer.domainEndpoint, and: fixture.target.domainEndpoint)
+            XCTAssertEqual(state?.grants.count, 2)
+        }
     }
 
     func testLaneWithoutContinuityStoreStillReachesHostAdmission() async {
@@ -11183,9 +11291,11 @@ extension AgentSessionLinkRuntimeBridgeTests {
                 let scanMS = measured.reduce(0.0) { $0 + milliseconds($1.elapsed) }
                 let recordVisits = measured.reduce(0) { $0 + $1.recordVisits }
                 let measuredFanout = try XCTUnwrap(currentFanout)
-                XCTAssertEqual(measured.count, 2, "one inherited inbound scan and one presentation pass")
-                XCTAssertEqual(recordVisits, linkCount * 2)
-                let affectedObservers = Set(links.filter { $0.1 == targetIndex }.map(\.0))
+                let inbound = links.filter { $0.1 == targetIndex }
+                XCTAssertEqual(measured.filter { $0.kind == .inboundInventory }.map(\.recordVisits), [inbound.count])
+                XCTAssertEqual(measured.filter { $0.kind == .presentationSnapshot }.map(\.recordVisits), [linkCount])
+                XCTAssertEqual(recordVisits, linkCount + inbound.count)
+                let affectedObservers = Set(inbound.map(\.0))
                 let affectedUnits = links.count(where: { affectedObservers.contains($0.0) })
                 XCTAssertEqual(sampleCount, affectedUnits, "reduction visits only affected observers' outbound units")
                 if warmup > 0 { warmup -= 1

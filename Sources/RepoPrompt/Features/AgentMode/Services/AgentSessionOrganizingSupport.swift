@@ -577,8 +577,11 @@ final class LiveAgentSessionInventorySource: AgentSessionInventorySource {
             throw AgentSessionInventoryReadFailure.budgetExceeded
         }
         let edges = DomainAgentSessionInventoryEdge.merge(
-            live: live.map { ($0.observerSessionID, $0.targetSessionID, $0.linkID, $0.generation) },
-            persisted: persisted.map { ($0.observerSessionID, $0.targetSessionID) }
+            liveItems: live,
+            persistedKeys: persisted.compactMap { intent in
+                guard !intent.isMessages else { return nil }
+                return .direction(holder: intent.observerSessionID, subject: intent.targetSessionID)
+            }
         )
         try Task.checkCancellation()
         let snapshot = DomainAgentSessionInventorySnapshot(

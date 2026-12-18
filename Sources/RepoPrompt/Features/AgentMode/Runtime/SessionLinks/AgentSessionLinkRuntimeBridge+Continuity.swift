@@ -63,6 +63,12 @@ extension AgentSessionLinkRuntimeBridge {
     func noteTopologyMayHaveChanged() {
         guard !isFrozenForTermination else { return }
         requestCandidatePresentationRefresh()
+        if !bookkeepingByReference.isEmpty {
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                await refreshCommunicationEligibility(for: Set(knownRelationshipEndpoints.map(\.sessionID)))
+            }
+        }
         guard let launchCoordinator else { return }
         if let host {
             launchCoordinator.updateTopologyState(host.agentSessionLinkRestoreTopologyState())
@@ -81,7 +87,7 @@ extension AgentSessionLinkRuntimeBridge {
         guard !isFrozenForTermination else { return }
         launchCoordinator?.markDirty()
         requestCandidatePresentationRefresh()
-        guard !knownObserverEndpoints.isEmpty else { return }
+        guard !bookkeepingByReference.isEmpty || !knownObserverEndpoints.isEmpty else { return }
         Task { @MainActor [weak self] in
             await self?.auditObserverEligibility()
         }
@@ -94,6 +100,7 @@ extension AgentSessionLinkRuntimeBridge {
     /// exists to keep.
     private func auditObserverEligibility() async {
         guard !isFrozenForTermination, let host else { return }
+        await refreshCommunicationEligibility(for: Set(knownRelationshipEndpoints.map(\.sessionID)))
         for endpoint in knownObserverEndpoints {
             guard let candidate = host.agentSessionLinkCandidate(for: endpoint, includeLocation: false) else { continue }
             guard AgentSessionLinkEndpointEligibility.observerOperationEligibility(
@@ -395,7 +402,7 @@ extension AgentSessionLinkRuntimeBridge {
                 )
                 switch receipt.outcome {
                 case .applied, .unchanged, .absent:
-                    self.activityRecorder?.retire(activityLink)
+                    if !bookkeeping.pair.isMessages { self.activityRecorder?.retire(activityLink) }
                 case .tokenMismatch, .writeFailed, .blocked:
                     break
                 }
@@ -577,13 +584,13 @@ extension AgentSessionLinkRuntimeBridge {
     /// overlap the lane exists to prevent. Termination is unaffected — quitting freezes admission
     /// rather than waiting here.
     func awaitPairRetirement(_ pair: AgentSessionOversightIntent) async {
-        while let lane = pairRetirementBarriers[pair] {
+        while let lane = pairRetirementBarriers[pair.messagesKey] {
             await lane.task.value
             // A lane releases itself before its task finishes, so a surviving entry is normally a
             // *newer* lane and must also be waited for. Finding the same identity means the release
             // was lost; clearing it here is the only branch that could otherwise spin.
-            guard pairRetirementBarriers[pair]?.id != lane.id else {
-                pairRetirementBarriers.removeValue(forKey: pair)
+            guard pairRetirementBarriers[pair.messagesKey]?.id != lane.id else {
+                pairRetirementBarriers.removeValue(forKey: pair.messagesKey)
                 return
             }
         }
@@ -601,7 +608,7 @@ extension AgentSessionLinkRuntimeBridge {
         operation: @escaping @MainActor () async -> T
     ) async -> T {
         await awaitPairRetirement(pair)
-        launchDemandIDs.removeValue(forKey: pair)
+        launchDemandIDs.removeValue(forKey: pair.messagesKey)
         let id = UUID()
         let work = Task { @MainActor [weak self] in
             let value = await operation()
@@ -610,7 +617,7 @@ extension AgentSessionLinkRuntimeBridge {
         }
         // Installed synchronously, before the first suspension, so a concurrent caller can never
         // observe an unlaned window between the lane's creation and its registration.
-        pairRetirementBarriers[pair] = PairRetirementLane(
+        pairRetirementBarriers[pair.messagesKey] = PairRetirementLane(
             id: id,
             task: Task { @MainActor in _ = await work.value }
         )
@@ -618,8 +625,8 @@ extension AgentSessionLinkRuntimeBridge {
     }
 
     private func releasePairRetirementLane(_ pair: AgentSessionOversightIntent, id: UUID) {
-        guard pairRetirementBarriers[pair]?.id == id else { return }
-        pairRetirementBarriers.removeValue(forKey: pair)
+        guard pairRetirementBarriers[pair.messagesKey]?.id == id else { return }
+        pairRetirementBarriers.removeValue(forKey: pair.messagesKey)
     }
 
     /// Runs one complete Add or restoration at a time for a semantic UUID pair.
@@ -632,13 +639,13 @@ extension AgentSessionLinkRuntimeBridge {
         _ pair: AgentSessionOversightIntent,
         operation: @escaping @MainActor () async -> T
     ) async -> T {
-        while let lane = pairEstablishmentBarriers[pair] {
+        while let lane = pairEstablishmentBarriers[pair.messagesKey] {
             #if DEBUG
                 await test_beforePairEstablishmentWait?(pair)
             #endif
             await lane.task.value
-            guard pairEstablishmentBarriers[pair]?.id != lane.id else {
-                pairEstablishmentBarriers.removeValue(forKey: pair)
+            guard pairEstablishmentBarriers[pair.messagesKey]?.id != lane.id else {
+                pairEstablishmentBarriers.removeValue(forKey: pair.messagesKey)
                 break
             }
         }
@@ -648,7 +655,7 @@ extension AgentSessionLinkRuntimeBridge {
             self?.releasePairEstablishmentLane(pair, id: id)
             return value
         }
-        pairEstablishmentBarriers[pair] = PairEstablishmentLane(
+        pairEstablishmentBarriers[pair.messagesKey] = PairEstablishmentLane(
             id: id,
             task: Task { @MainActor in _ = await work.value }
         )
@@ -656,13 +663,14 @@ extension AgentSessionLinkRuntimeBridge {
     }
 
     private func releasePairEstablishmentLane(_ pair: AgentSessionOversightIntent, id: UUID) {
-        guard pairEstablishmentBarriers[pair]?.id == id else { return }
-        pairEstablishmentBarriers.removeValue(forKey: pair)
+        guard pairEstablishmentBarriers[pair.messagesKey]?.id == id else { return }
+        pairEstablishmentBarriers.removeValue(forKey: pair.messagesKey)
     }
 
     /// Starts or joins the `(pair, token)` establishment.
     func establish(
         pair: AgentSessionOversightIntent,
+        capturedFence: PairFence? = nil,
         token: AgentSessionOversightIntentToken?,
         assertedAt generation: UInt64?,
         proof: AgentSessionOversightRestorationProof? = nil,
@@ -707,6 +715,7 @@ extension AgentSessionLinkRuntimeBridge {
             }
             return await performFreshEstablishment(
                 pair: pair,
+                capturedFence: capturedFence,
                 token: token,
                 assertedAt: generation,
                 proof: proof,
@@ -733,10 +742,10 @@ extension AgentSessionLinkRuntimeBridge {
             expectedEndpoints: expectedEndpoints,
             preserveOnExpectationMismatch: false
         )
-        if case .added = outcome.outcome, let reference = outcome.reference {
-            if proof?.requireObserverAuthoritative == true {
-                bookkeepingByReference[reference]?.restoration = .active
-            }
+        if case .added = outcome.outcome, let reference = outcome.reference, proof?.requireObserverAuthoritative == true {
+            bookkeepingByReference[reference]?.restoration = .active
+        }
+        if !pair.isMessages, case .added = outcome.outcome, let reference = outcome.reference {
             activityRecorder?.bind(
                 .init(
                     id: reference.linkID,
@@ -802,7 +811,11 @@ extension AgentSessionLinkRuntimeBridge {
             result, pair: pair, proof: proof, reference: reference,
             preserveOnExpectationMismatch: preserveOnExpectationMismatch
         ) { return failure }
-        guard await tokenIsCurrent(token) else {
+        guard await tokenIsCurrent(token),
+              let grant = await authority.activeGrant(for: reference),
+              grant.observer == result.observerEndpoint, grant.target == result.targetEndpoint,
+              grant.level == pair.level, grant.sourceScopeID == pair.sourceScopeID
+        else {
             await revoke(reference: reference, settlesDurableIntent: false)
             return EstablishmentResult(outcome: .rejected(message: Self.retiredMessage))
         }
@@ -849,25 +862,12 @@ extension AgentSessionLinkRuntimeBridge {
         reference: DomainAgentSessionLinkReference,
         preserveOnExpectationMismatch: Bool
     ) async -> EstablishmentResult? {
-        guard isRetiringEndpoint(in: pair) || (proof.map { !liveCandidatesStillMatch($0) } ?? false)
+        guard isRetiringEndpoint(in: pair) || (proof.map { !liveCandidatesStillMatch($0, pair: pair) } ?? false)
         else { return nil }
         let preserve = preserveOnExpectationMismatch || result.isAlreadyLinked
         if !preserve { await revoke(reference: reference, settlesDurableIntent: false) }
         return EstablishmentResult(
             outcome: .failed(.rebinding), preservesDurableIntentOnFailure: preserve
         )
-    }
-
-    /// Waits for one exact `(pair, token)` establishment to finish, without starting one.
-    func settleEstablishment(
-        pair: AgentSessionOversightIntent,
-        token: AgentSessionOversightIntentToken?
-    ) async {
-        let tasks = establishmentTasks.compactMap { key, task in
-            key.pair == pair && key.token == token ? task : nil
-        }
-        for task in tasks {
-            _ = await task.value
-        }
     }
 }

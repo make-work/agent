@@ -199,6 +199,7 @@ extension AgentSessionLinkRuntimeBridge {
         guard !isFrozenForTermination, let host else { return }
         var fullCandidates: [AgentSessionLinkEndpointCandidate] = []
         if scope.isFull {
+            await refreshCommunicationEligibility(for: Set(knownRelationshipEndpoints.map(\.sessionID)))
             await sweepStaleEndpoints(liveCandidates: host.agentSessionLinkCandidates(includeLocation: false))
             guard !isFrozenForTermination, self.host === host else { return }
             fullCandidates = host.agentSessionLinkCandidates(includeLocation: false)
@@ -559,11 +560,20 @@ extension AgentSessionLinkRuntimeBridge {
     ) async -> MonitorProjection? {
         let sessionID = candidate.sessionID
         let endpoint = candidate.domainEndpoint
-        // Display names resolve app-wide by session ID: a linked peer whose exact endpoint
-        // incarnation moved (rebind or another window) still names itself, and the compact ID
-        // only shows for a truly unknown session.
-        let peerIDs = Set(inputs.outbound.items.map(\.targetSessionID)).union(inputs.inbound.items.map(\.observerSessionID))
-        let candidatesBySessionID = host?.agentSessionLinkCandidates(forSessionIDs: peerIDs, includeLocation: true).compactMapValues { $0.first } ?? [:]
+        // Only look up a fallback name by UUID when the row cannot use its grant or exact
+        // endpoint. A moved incarnation may supply a label, never status or location.
+        var fallbackIDs = Set<UUID>()
+        for item in inputs.outbound.items where item.displayName == nil {
+            if let target = inputs.outboundTargetEndpoints[item.linkID], candidatesByEndpoint[target] == nil {
+                fallbackIDs.insert(item.targetSessionID)
+            }
+        }
+        for observer in inputs.inboundObserverEndpoints.values where candidatesByEndpoint[observer] == nil {
+            fallbackIDs.insert(observer.sessionID)
+        }
+        let candidatesBySessionID = fallbackIDs.isEmpty ? [:] : host?.agentSessionLinkCandidates(
+            forSessionIDs: fallbackIDs, includeLocation: false
+        ).compactMapValues { $0.first } ?? [:]
 
         var outbound: [AgentMonitorPillProps.Outbound] = []
         var statusSamples: [AgentSessionLinkPassiveStatusNotices.Sample] = []

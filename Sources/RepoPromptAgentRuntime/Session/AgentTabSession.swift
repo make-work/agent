@@ -1662,11 +1662,34 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
         }
     }
 
-    // In-memory authority for this chat, never written to AgentSession persistence. Runtime
-    // reconnects and ownership transitions may reuse it; session shutdown and explicit off revoke it.
-    package var codexComputerUseArmingRequestID: UUID?
-    package var pendingCodexComputerUseActivation: CodexComputerUseActivation?
-    package var codexControllerFeatureState: CodexControllerFeatureState?
+    /// In-memory authority for this chat, never written to AgentSession persistence. Runtime
+    /// reconnects and ownership transitions may reuse it; session shutdown and explicit off revoke it.
+    /// Each input can independently exclude the exact endpoint from messages. Signal
+    /// presence edges, not request replacement or unrelated controller negotiation.
+    package var codexComputerUseArmingRequestID: UUID? {
+        didSet {
+            if (oldValue == nil) != (codexComputerUseArmingRequestID == nil) {
+                AgentSessionLinkCandidateReadinessSignal.didChange()
+            }
+        }
+    }
+
+    package var pendingCodexComputerUseActivation: CodexComputerUseActivation? {
+        didSet {
+            if (oldValue == nil) != (pendingCodexComputerUseActivation == nil) {
+                AgentSessionLinkCandidateReadinessSignal.didChange()
+            }
+        }
+    }
+
+    package var codexControllerFeatureState: CodexControllerFeatureState? {
+        didSet {
+            if (oldValue?.computerUseEnabled == true) != (codexControllerFeatureState?.computerUseEnabled == true) {
+                AgentSessionLinkCandidateReadinessSignal.didChange()
+            }
+        }
+    }
+
     package var isCodexComputerUseArmed: Bool {
         pendingCodexComputerUseActivation != nil
     }

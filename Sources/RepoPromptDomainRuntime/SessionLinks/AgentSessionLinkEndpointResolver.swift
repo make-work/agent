@@ -445,6 +445,26 @@ package enum AgentSessionLinkResolveFailure: String, Error, Equatable {
 /// Ambiguity is never silently resolved: two live bindings for the same session ID mean the app has
 /// two candidate incarnations and neither may be granted.
 package enum AgentSessionLinkEndpointResolver {
+    /// Supply all exact candidates for just this UUID (includeLocation=false).
+    /// Neither creator exceptions nor ordinary target-only eligibility apply to peers.
+    package static func communicationEndpoint(
+        sessionID: UUID, candidates: [AgentSessionLinkEndpointCandidate],
+        toolEnabled: Bool, computerUseActive: Bool
+    ) -> DomainAgentSessionLinkEndpointIdentity? {
+        guard toolEnabled, !computerUseActive,
+              case let .success(candidate) = resolve(sessionID: sessionID, candidates: candidates),
+              candidate.parentSessionID == nil,
+              let token = candidate.restorationReadiness.bindingToken,
+              token.bindingTransitionGeneration == candidate.bindingTransitionGeneration,
+              token.bindingIdentity.tabID == candidate.tabID, token.bindingIdentity.sessionID == sessionID,
+              token.bindingIdentity.generation == candidate.persistentBindingGeneration,
+              token.bindingIdentity.workspaceID.map({ $0 == candidate.workspaceID }) ?? true,
+              AgentSessionLinkEndpointEligibility.observerOperationEligibility(
+                  candidate.eligibilityInput, roleAllowsOutboundMonitoring: candidate.roleAllowsOutboundMonitoring
+              ) == .eligible else { return nil }
+        return candidate.domainEndpoint
+    }
+
     /// Parses only a canonical UUID. Short aliases and routing URLs are rejected by construction.
     package static func parseSessionID(_ raw: String) -> UUID? {
         UUID(uuidString: raw.trimmingCharacters(in: .whitespacesAndNewlines))
