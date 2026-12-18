@@ -48,6 +48,11 @@ final class TestAgentSessionLinkEndpointHost: AgentSessionLinkEndpointHost {
     var dormantCoverageOverride: AgentSessionDormantCoverage?
     private(set) var dormantCoverageCallCount = 0
     private(set) var discoveryStatesCallCount = 0
+    var enforcesPromptInventoryHolds = false
+    private var nextPromptHoldToken: UInt64 = 1
+    private(set) var activePromptHoldTokensByEndpoint: [DomainAgentSessionLinkEndpointIdentity: Set<UInt64>] = [:]
+    private var retractedPromptInventoryByEndpoint: [DomainAgentSessionLinkEndpointIdentity: AgentSessionLinkPromptInventory] = [:]
+    private var committedPromptInventoryByEndpoint: [DomainAgentSessionLinkEndpointIdentity: AgentSessionLinkPromptInventory] = [:]
 
     func agentSessionLinkIsExcludedFromOverseerMessages(for endpoint: DomainAgentSessionLinkEndpointIdentity) -> Bool {
         excludedFromOverseerMessages.contains(endpoint)
@@ -193,6 +198,9 @@ final class TestAgentSessionLinkEndpointHost: AgentSessionLinkEndpointHost {
         _ inventory: AgentSessionLinkPromptInventory,
         to endpoint: DomainAgentSessionLinkEndpointIdentity
     ) {
+        if enforcesPromptInventoryHolds, activePromptHoldTokensByEndpoint[endpoint]?.isEmpty == false {
+            return
+        }
         inventoryPublicationCount += 1
         publishedInventoriesByEndpoint[endpoint] = inventory
     }
@@ -206,16 +214,46 @@ final class TestAgentSessionLinkEndpointHost: AgentSessionLinkEndpointHost {
     }
 
     func agentSessionLinkWithholdPromptInventory(
-        for _: DomainAgentSessionLinkEndpointIdentity
+        for endpoint: DomainAgentSessionLinkEndpointIdentity
     ) -> UInt64? {
-        nil
+        guard enforcesPromptInventoryHolds else { return nil }
+        let token = nextPromptHoldToken
+        nextPromptHoldToken += 1
+        if activePromptHoldTokensByEndpoint[endpoint, default: []].isEmpty {
+            retractedPromptInventoryByEndpoint[endpoint] = publishedInventoriesByEndpoint.removeValue(forKey: endpoint)
+        }
+        activePromptHoldTokensByEndpoint[endpoint, default: []].insert(token)
+        return token
     }
 
     func agentSessionLinkReleasePromptInventoryHold(
-        _: UInt64?,
-        for _: DomainAgentSessionLinkEndpointIdentity,
-        publishing _: AgentSessionLinkPromptInventory?
-    ) {}
+        _ token: UInt64?,
+        for endpoint: DomainAgentSessionLinkEndpointIdentity,
+        publishing inventory: AgentSessionLinkPromptInventory?
+    ) {
+        guard enforcesPromptInventoryHolds, let token else { return }
+        guard var outstanding = activePromptHoldTokensByEndpoint[endpoint], outstanding.contains(token) else {
+            if let inventory {
+                inventoryPublicationCount += 1
+                publishedInventoriesByEndpoint[endpoint] = inventory
+            }
+            return
+        }
+        outstanding.remove(token)
+        if let inventory {
+            committedPromptInventoryByEndpoint[endpoint] = inventory
+        }
+        guard outstanding.isEmpty else {
+            activePromptHoldTokensByEndpoint[endpoint] = outstanding
+            return
+        }
+        activePromptHoldTokensByEndpoint.removeValue(forKey: endpoint)
+        let retracted = retractedPromptInventoryByEndpoint.removeValue(forKey: endpoint)
+        let committed = committedPromptInventoryByEndpoint.removeValue(forKey: endpoint)
+        guard let finalValue = committed ?? retracted else { return }
+        inventoryPublicationCount += 1
+        publishedInventoriesByEndpoint[endpoint] = finalValue
+    }
 
     func agentSessionLinkTranscriptPage(
         for _: AgentSessionLinkEndpointCandidate,

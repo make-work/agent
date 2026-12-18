@@ -1783,7 +1783,7 @@ package struct AgentSessionLinkPassiveStatusNotices {
         let beforeQueueRevision = queueRevision
         let peer = CommunicationPeer(
             endpoint: proof.sender,
-            references: [proof.reference],
+            references: proof.pairReferences.isEmpty ? [proof.reference] : proof.pairReferences,
             membershipGeneration: proof.membershipGeneration
         )
         if isEnabled {
@@ -2010,8 +2010,10 @@ package struct AgentSessionLinkPassiveStatusNotices {
     }
 
     private mutating func pruneOrphanMessageSpacing(activeObservationSources: Set<DomainAgentSessionLinkEndpointIdentity>) {
-        let activeCommunicationSources = isCommunicationDeliverable ? Set(communicationPeersByEndpoint.keys) : []
-        let activeSources = activeObservationSources.union(activeCommunicationSources)
+        // Keep tracked communication peers' 10s spacing timers alive across temporary suspension
+        // (`!communicationAvailable` / `!isCommunicationDeliverable`) until 10s expiry or
+        // affirmative pair loss removes the peer from `communicationPeersByEndpoint`.
+        let activeSources = activeObservationSources.union(communicationPeersByEndpoint.keys)
         for source in Array(lastAcceptedOverseerMessageMonotonicBySource.keys) where !activeSources.contains(source) {
             lastAcceptedOverseerMessageMonotonicBySource.removeValue(forKey: source)
         }

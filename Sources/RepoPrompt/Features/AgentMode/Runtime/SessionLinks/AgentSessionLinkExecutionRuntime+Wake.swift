@@ -730,7 +730,10 @@ extension AgentSessionLinkExecutionRuntime {
                         }
                     } else if let membership = claim.membership {
                         // Closing notices carry no lane data, including when eligibility is suspended.
-                        let closingKind: AgentSessionLinkPromptSupplementKind = context.epoch.allowsAnySupplement ? .revocation : .suspension
+                        let closingKind = AgentSessionLinkPromptSupplementKind.closingKind(
+                            epoch: context.epoch,
+                            inventory: context.inventory
+                        )
                         guard !context.inventory.hasAnyMembership, membership.kind == closingKind,
                               membership.revision == context.inventory.membershipRevision else { return false }
                     }

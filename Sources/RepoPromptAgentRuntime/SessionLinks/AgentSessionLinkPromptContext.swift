@@ -395,6 +395,14 @@ package enum AgentSessionLinkPromptSupplementKind: String, Hashable {
     /// with or without a membership change behind that suppressed window. Deliberately says nothing
     /// about membership: the grants behind the retracted list may or may not still exist.
     case suspension
+
+    /// Shared closing-notice classifier used by both claim construction and wake physical dispatch.
+    package static func closingKind(
+        epoch: AgentSessionLinkPromptEpoch,
+        inventory: AgentSessionLinkPromptInventory
+    ) -> Self {
+        (epoch.allowsAnySupplement && !inventory.isCommunicationSuspended) ? .revocation : .suspension
+    }
 }
 
 /// Pure decision over membership revisions and current eligibility.
@@ -722,10 +730,22 @@ package struct AgentSessionLinkOutboundPromptClaim: Hashable {
     package struct PassiveQueueFingerprint: Hashable {
         package let queueEpoch: UUID
         package let queueRevision: UInt64
+        package let excludedRestoredReferences: Set<DomainAgentSessionLinkReference>
+        package let isObservationDeliverable: Bool
+        package let isCommunicationDeliverable: Bool
 
-        package init(queueEpoch: UUID, queueRevision: UInt64) {
+        package init(
+            queueEpoch: UUID,
+            queueRevision: UInt64,
+            excludedRestoredReferences: Set<DomainAgentSessionLinkReference> = [],
+            isObservationDeliverable: Bool = true,
+            isCommunicationDeliverable: Bool = true
+        ) {
             self.queueEpoch = queueEpoch
             self.queueRevision = queueRevision
+            self.excludedRestoredReferences = excludedRestoredReferences
+            self.isObservationDeliverable = isObservationDeliverable
+            self.isCommunicationDeliverable = isCommunicationDeliverable
         }
     }
 
@@ -1214,11 +1234,14 @@ package final class AgentSessionLinkOutboundPromptClaimStore {
             self.membershipKind = membershipKind
             hasOutboundLinks = membershipKind != nil && !inventory.isEmpty
             hasConnections = membershipKind != nil && inventory.hasConnections
-            excludedRestoredReferences = membershipKind == nil ? [] : inventory.excludedRestoredReferences
+            excludedRestoredReferences = inventory.excludedRestoredReferences
             passiveQueue = passiveNotices.map {
                 AgentSessionLinkOutboundPromptClaim.PassiveQueueFingerprint(
                     queueEpoch: $0.queueEpoch,
-                    queueRevision: $0.queueRevision
+                    queueRevision: $0.queueRevision,
+                    excludedRestoredReferences: inventory.excludedRestoredReferences,
+                    isObservationDeliverable: $0.isDeliverable,
+                    isCommunicationDeliverable: $0.isCommunicationDeliverable
                 )
             }
             self.laneGuidanceMode = laneGuidanceMode
@@ -1239,7 +1262,9 @@ package final class AgentSessionLinkOutboundPromptClaimStore {
             membershipKind = claim.membership?.kind
             hasOutboundLinks = claim.membership?.hasOutboundLinks ?? false
             hasConnections = claim.membership?.hasConnections ?? false
-            excludedRestoredReferences = claim.membership?.excludedRestoredReferences ?? []
+            excludedRestoredReferences = claim.membership?.excludedRestoredReferences
+                ?? claim.passiveQueue?.excludedRestoredReferences
+                ?? []
             passiveQueue = claim.passiveQueue
             laneGuidanceMode = claim.laneGuidanceMode
             inventoryGuidanceRevision = claim.inventoryGuidanceRevision
@@ -1321,7 +1346,10 @@ package final class AgentSessionLinkOutboundPromptClaimStore {
             hasLinks: inventory.hasAnyMembership,
             hasOutboundLinks: !inventory.isEmpty,
             hasConnections: inventory.hasConnections,
-            isEligibilitySuppressed: !epoch.allowsAnySupplement || inventory.isCommunicationSuspended,
+            isEligibilitySuppressed: AgentSessionLinkPromptSupplementKind.closingKind(
+                epoch: epoch,
+                inventory: inventory
+            ) == .suspension,
             lastAcceptedRevision: state.lastAcceptedRevision,
             lastAcceptedHadLinks: state.lastAcceptedHadLinks,
             lastAcceptedHadOutboundLinks: state.lastAcceptedHadOutboundLinks,
@@ -1583,6 +1611,7 @@ package final class AgentSessionLinkOutboundPromptClaimStore {
            || membership.hasLinks != context.inventory.hasAnyMembership
            || membership.hasOutboundLinks != !context.inventory.isEmpty
            || membership.hasConnections != context.inventory.hasConnections
+           || membership.excludedRestoredReferences != context.inventory.excludedRestoredReferences
         { return false }
         guard let queue = claim.passiveQueue else { return true }
         guard let snapshot = Self.deliverablePassiveBatch(
@@ -1592,8 +1621,36 @@ package final class AgentSessionLinkOutboundPromptClaimStore {
             allowsOverseerMessages: allowsOverseerMessages,
             allowsPeerMessages: allowsPeerMessages
         ),
-            snapshot.queueEpoch == queue.queueEpoch else { return false }
-        if snapshot.queueRevision == queue.queueRevision { return true }
+            snapshot.queueEpoch == queue.queueEpoch,
+            queue.excludedRestoredReferences == context.inventory.excludedRestoredReferences,
+            queue.isObservationDeliverable == snapshot.isDeliverable,
+            queue.isCommunicationDeliverable == snapshot.isCommunicationDeliverable
+        else { return false }
+        if snapshot.queueRevision == queue.queueRevision {
+            // Even at an unchanged queue revision, every surviving receipt in the rendered claim
+            // must still be present in the filtered deliverable batch (so excluding or revoking
+            // one lane while another survives can never reuse stale observation bytes).
+            guard let passive = claim.passive else { return true }
+            if passive.includesUnattributedOverflow,
+               !snapshot.isDeliverable || snapshot.unacknowledgedOverflowCount == 0
+            {
+                return false
+            }
+            let statusesSurvive = passive.receipt.deliveredStatuses.allSatisfy { delivered in
+                snapshot.entries.contains {
+                    $0.reference == delivered.reference
+                        && $0.targetEndpoint == delivered.targetEndpoint
+                        && $0.changeSequence == delivered.changeSequence
+                }
+            }
+            let attentionSurvives = passive.receipt.deliveredAttentionOccurrences.allSatisfy { delivered in
+                snapshot.attentionRequests.contains { $0.occurrence == delivered }
+            }
+            let messagesSurvive = passive.receipt.deliveredOverseerMessageOccurrences.allSatisfy { delivered in
+                snapshot.overseerMessages.contains { $0.occurrence == delivered }
+            }
+            return statusesSurvive && attentionSurvives && messagesSurvive
+        }
         // A newer correction can advance an existing status. Keep only the old receipt and
         // only while the same links and target incarnations are still pending.
         guard let passive = claim.passive, !passive.includesUnattributedOverflow,
@@ -1661,6 +1718,15 @@ package final class AgentSessionLinkOutboundPromptClaimStore {
         else {
             return false
         }
+        if let passive = claim.passive, !inventory.excludedRestoredReferences.isEmpty {
+            let excluded = inventory.excludedRestoredReferences
+            if passive.receipt.deliveredStatuses.contains(where: { excluded.contains($0.reference) })
+                || passive.deliveredAttentionLinks.contains(where: { excluded.contains($0.reference) })
+                || passive.deliveredOverseerMessageLinks.contains(where: { excluded.contains($0.reference) })
+            {
+                return false
+            }
+        }
         guard let membership = claim.membership else { return true }
         if membership.kind == .inventory,
            state.lastAcceptedInventoryGuidanceRevision != claim.inventoryGuidanceRevision
@@ -1668,13 +1734,9 @@ package final class AgentSessionLinkOutboundPromptClaimStore {
         {
             return false
         }
-        let expectedKind: AgentSessionLinkPromptSupplementKind = if hasLinks {
-            .inventory
-        } else if epoch.allowsAnySupplement, !inventory.isCommunicationSuspended {
-            .revocation
-        } else {
-            .suspension
-        }
+        let expectedKind: AgentSessionLinkPromptSupplementKind = hasLinks
+            ? .inventory
+            : .closingKind(epoch: epoch, inventory: inventory)
         return membership == AgentSessionLinkOutboundPromptClaim.MembershipComponent(
             linkSetRevision: inventory.linkSetRevision,
             communicationRevision: inventory.communicationRevision,

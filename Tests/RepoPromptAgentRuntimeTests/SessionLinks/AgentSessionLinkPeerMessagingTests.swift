@@ -877,4 +877,307 @@ final class AgentSessionLinkPeerMessagingTests: XCTestCase {
         XCTAssertTrue(rendered.contains("do not call list on a quiet turn"))
         XCTAssertTrue(rendered.contains("omitted=\"2\""))
     }
+
+    // MARK: - R9 Regressions (#1, #2, #6)
+
+    func testReciprocalObservePreservesAcceptedPendingPeerMessageAcrossRetries() async throws {
+        let authority = makeAuthority()
+        let senderA = makeEndpoint(windowID: 1)
+        let busyB = makeEndpoint(windowID: 2)
+        await authority.updateCommunicationEligibility([
+            senderA.sessionID: senderA,
+            busyB.sessionID: busyB
+        ])
+
+        // 1. Establish A observing B; A sends a peer message to busy B (uses A->B reference).
+        let rawInitial = await authority.pairState(between: senderA, and: busyB)
+        let initialState = try XCTUnwrap(rawInitial)
+        let resA = try await authority.reservePairEdit(expected: initialState, edit: .confirm(first: .observe, second: .messages))
+        var seedsA: [UUID: DomainAgentSessionLinkObservationSeed] = [:]
+        for addition in resA.additions where addition.level != .messages {
+            seedsA[addition.linkID] = DomainAgentSessionLinkObservationSeed(
+                endpoint: addition.target,
+                snapshot: makeObservationSnapshot(sessionID: addition.target.sessionID, name: "Busy B"),
+                sourcePublicationSequence: 1
+            )
+        }
+        _ = try await authority.commitPairEdit(resA, seeds: seedsA)
+        let proof1 = try await makePeerProof(authority: authority, sender: senderA, recipient: busyB)
+        XCTAssertEqual(proof1.direction, .sender)
+
+        var notices = AgentSessionLinkPassiveStatusNotices(observerEndpoint: busyB)
+        let t0 = ContinuousClock.now
+        let firstOutcome = notices.enqueuePeerMessageSynchronously(
+            proof: proof1,
+            communicationRevision: proof1.communicationRevision,
+            body: "Original pending message",
+            nowMonotonic: t0
+        )
+        XCTAssertEqual(firstOutcome.result, .accepted)
+        XCTAssertEqual(notices.snapshot.overseerMessages.map(\.body), ["Original pending message"])
+
+        // 2. B adds reciprocal Observe (B->A) while A's message is still pending on busy B!
+        let rawRecip = await authority.pairState(between: senderA, and: busyB)
+        let recipState = try XCTUnwrap(rawRecip)
+        let resRecip = try await authority.reservePairEdit(expected: recipState, edit: .confirm(first: .observe, second: .observe))
+        var seedsRecip: [UUID: DomainAgentSessionLinkObservationSeed] = [:]
+        for addition in resRecip.additions where addition.level != .messages {
+            seedsRecip[addition.linkID] = DomainAgentSessionLinkObservationSeed(
+                endpoint: addition.target,
+                snapshot: makeObservationSnapshot(sessionID: addition.target.sessionID, name: "Sender A"),
+                sourcePublicationSequence: 1
+            )
+        }
+        _ = try await authority.commitPairEdit(resRecip, seeds: seedsRecip)
+
+        // Authority now prefers the inverse B->A reference on subsequent A->B proofs!
+        let proof2 = try await makePeerProof(authority: authority, sender: senderA, recipient: busyB)
+        XCTAssertEqual(proof2.direction, .recipient)
+        XCTAssertNotEqual(proof2.reference, proof1.reference)
+        XCTAssertTrue(proof2.pairReferences.contains(proof1.reference))
+
+        // 3. Retry BEFORE 10s -> must return `.messagePending` (NOT `.rateLimited`) and preserve original text!
+        let before10s = notices.enqueuePeerMessageSynchronously(
+            proof: proof2,
+            communicationRevision: proof2.communicationRevision,
+            body: "Early overwrite attempt",
+            nowMonotonic: t0.advanced(by: .seconds(3))
+        )
+        XCTAssertEqual(before10s.result, .messagePending)
+        XCTAssertEqual(notices.snapshot.overseerMessages.map(\.body), ["Original pending message"])
+
+        // 4. Retry AFTER 10s -> must STILL return `.messagePending` and NEVER overwrite original pending text!
+        let after10s = notices.enqueuePeerMessageSynchronously(
+            proof: proof2,
+            communicationRevision: proof2.communicationRevision,
+            body: "Late overwrite attempt",
+            nowMonotonic: t0.advanced(by: .seconds(15))
+        )
+        XCTAssertEqual(after10s.result, .messagePending)
+        XCTAssertEqual(notices.snapshot.overseerMessages.map(\.body), ["Original pending message"])
+    }
+
+    func testTenSecondSpacingSurvivesTemporaryCommunicationSuspensionThroughFullReconcile() async throws {
+        let authority = makeAuthority()
+        let senderA = makeEndpoint(windowID: 1)
+        let hub = makeEndpoint(windowID: 2)
+        let neighbor = makeEndpoint(windowID: 3)
+        await authority.updateCommunicationEligibility([
+            senderA.sessionID: senderA,
+            hub.sessionID: hub,
+            neighbor.sessionID: neighbor
+        ])
+        for peer in [senderA, neighbor] {
+            let rawState = await authority.pairState(between: hub, and: peer)
+            let state = try XCTUnwrap(rawState)
+            let res = try await authority.reservePairEdit(expected: state, edit: .confirm(first: .messages, second: .messages))
+            _ = try await authority.commitPairEdit(res, seeds: [:])
+        }
+        let proofA = try await makePeerProof(authority: authority, sender: senderA, recipient: hub)
+
+        var notices = AgentSessionLinkPassiveStatusNotices(observerEndpoint: hub)
+        let t0 = ContinuousClock.now
+        let accepted = notices.enqueuePeerMessageSynchronously(
+            proof: proofA,
+            communicationRevision: proofA.communicationRevision,
+            body: "First A->hub message",
+            nowMonotonic: t0
+        )
+        XCTAssertEqual(accepted.result, .accepted)
+        notices.prepareSnapshotOutsideLock(nowMonotonic: t0)
+        let snap1 = notices.snapshot
+        let occ = try XCTUnwrap(snap1.overseerMessages.first?.occurrence)
+        notices.apply(.init(
+            queueEpoch: snap1.queueEpoch,
+            queueRevision: snap1.queueRevision,
+            deliveredStatuses: [],
+            deliveredAttentionOccurrences: [],
+            deliveredOverseerMessageOccurrences: [occ],
+            overflowProducedThrough: snap1.overflowProduced
+        ))
+        XCTAssertEqual(notices.pendingOverseerMessageCount, 0)
+
+        // Unrelated neighbor readiness veto -> full projection sees `communicationAvailable: false` at t+2s!
+        let t2 = t0.advanced(by: .seconds(2))
+        notices.reconcile(
+            samples: [],
+            linkSetRevision: 0,
+            deliverable: false,
+            communicationPeers: [],
+            communicationRevision: proofA.communicationRevision,
+            communicationDeliverable: false,
+            communicationAvailable: false,
+            hasActiveCommunicationPeers: false,
+            queriedCommunicationPeers: nil,
+            nowMonotonic: t2
+        )
+        XCTAssertTrue(notices.isEnabled)
+        XCTAssertFalse(notices.isCommunicationDeliverable)
+
+        // Recover full projection at t+4s (still inside the 10s spacing window!).
+        let t4 = t0.advanced(by: .seconds(4))
+        notices.reconcile(
+            samples: [],
+            linkSetRevision: 0,
+            deliverable: false,
+            communicationPeers: [.init(endpoint: senderA, references: proofA.pairReferences, membershipGeneration: proofA.membershipGeneration)],
+            communicationRevision: proofA.communicationRevision,
+            communicationDeliverable: true,
+            communicationAvailable: true,
+            hasActiveCommunicationPeers: true,
+            queriedCommunicationPeers: [senderA],
+            nowMonotonic: t4
+        )
+        XCTAssertTrue(notices.isCommunicationDeliverable)
+
+        // Early send at t+5s MUST STILL be rate-limited!
+        let earlyRetry = notices.enqueuePeerMessageSynchronously(
+            proof: proofA,
+            communicationRevision: proofA.communicationRevision,
+            body: "Too early after suspension recovery",
+            nowMonotonic: t0.advanced(by: .seconds(5))
+        )
+        XCTAssertEqual(earlyRetry.result, .rateLimited, "10s spacing timer must survive temporary suspension through full reconcile")
+
+        // Send at t+11s MUST succeed!
+        let afterWindow = notices.enqueuePeerMessageSynchronously(
+            proof: proofA,
+            communicationRevision: proofA.communicationRevision,
+            body: "Allowed after 10s",
+            nowMonotonic: t0.advanced(by: .seconds(11))
+        )
+        XCTAssertEqual(afterWindow.result, .accepted)
+    }
+
+    @MainActor
+    func testPassiveOnlyRetryRejectsExcludedObservationLaneWhenOtherPeerSurvives() async throws {
+        let authority = makeAuthority()
+        let observer = makeEndpoint(windowID: 1)
+        let targetE1 = makeEndpoint(windowID: 2)
+        let peerM2 = makeEndpoint(windowID: 3)
+        await authority.updateCommunicationEligibility([
+            observer.sessionID: observer,
+            targetE1.sessionID: targetE1,
+            peerM2.sessionID: peerM2
+        ])
+
+        guard case let .reserved(obsRes, _) = await authority.reserveLink(
+            observer: observer,
+            target: targetE1,
+            capabilities: DomainAgentSessionLinkCapability.version1
+        ),
+            case let .activated(obsAct) = await authority.activateLink(
+                reservation: obsRes,
+                initialSnapshot: makeObservationSnapshot(sessionID: targetE1.sessionID, name: "Plain E1"),
+                sourcePublicationSequence: 1
+            )
+        else { return XCTFail("expected plain observe activation") }
+
+        let rawPeerState = await authority.pairState(between: observer, and: peerM2)
+        let peerState = try XCTUnwrap(rawPeerState)
+        let peerRes = try await authority.reservePairEdit(expected: peerState, edit: .confirm(first: .messages, second: .messages))
+        _ = try await authority.commitPairEdit(peerRes, seeds: [:])
+        let peerProof = try await makePeerProof(authority: authority, sender: peerM2, recipient: observer)
+
+        var notices = AgentSessionLinkPassiveStatusNotices(observerEndpoint: observer)
+        notices.enable(
+            samples: [.init(
+                reference: obsAct.grant.reference,
+                targetEndpoint: targetE1,
+                targetSessionID: targetE1.sessionID,
+                displayName: "Plain E1",
+                status: .running,
+                idleForSend: false
+            )],
+            linkSetRevision: obsAct.observerInventory.linkSetRevision,
+            deliverable: true,
+            communicationPeers: [.init(endpoint: peerM2, references: peerProof.pairReferences, membershipGeneration: peerProof.membershipGeneration)],
+            communicationRevision: peerProof.communicationRevision,
+            communicationDeliverable: true
+        )
+        notices.reconcile(
+            samples: [.init(
+                reference: obsAct.grant.reference,
+                targetEndpoint: targetE1,
+                targetSessionID: targetE1.sessionID,
+                displayName: "Plain E1",
+                status: .idle,
+                idleForSend: true,
+                latestVisibleAssistantPreview: "SECRET-E1-BYTES"
+            )],
+            linkSetRevision: obsAct.observerInventory.linkSetRevision,
+            deliverable: true,
+            communicationPeers: [.init(endpoint: peerM2, references: peerProof.pairReferences, membershipGeneration: peerProof.membershipGeneration)],
+            communicationRevision: peerProof.communicationRevision,
+            communicationDeliverable: true
+        )
+        XCTAssertEqual(
+            notices.enqueuePeerMessage(proof: peerProof, communicationRevision: peerProof.communicationRevision, body: "Keep M2"),
+            .accepted
+        )
+        notices.prepareSnapshotOutsideLock()
+        let stalePassiveSnap = notices.snapshot
+
+        let baseInv = AgentSessionLinkPromptInventory(
+            observerSessionID: observer.sessionID,
+            linkSetRevision: obsAct.observerInventory.linkSetRevision,
+            items: [.init(targetSessionID: targetE1.sessionID, displayName: "Plain E1", capabilityNames: ["poll", "wait", "read"], reference: obsAct.grant.reference)],
+            communicationRevision: peerProof.communicationRevision,
+            eligiblePeerCount: 2,
+            connections: [
+                .init(sessionID: targetE1.sessionID, name: "Plain E1", yourLevel: .observe, peerLevel: .messages),
+                .init(sessionID: peerM2.sessionID, name: "Peer M2", yourLevel: .messages, peerLevel: .messages)
+            ]
+        )
+        let store = AgentSessionLinkOutboundPromptClaimStore()
+        let epoch = AgentSessionLinkPromptEpoch(endpoint: observer, allowsSupplement: true, allowsCommunicationSupplement: true, agentKind: .codexExec)
+
+        // Settle membership first so the next claim is PASSIVE-ONLY (`membership == nil`, carrying E1 + M2).
+        let initClaim = try XCTUnwrap(store.claim(dispatchID: .codexNativeSend(UUID()), epoch: epoch, inventory: baseInv, render: AgentSessionLinkPrompts.rendered))
+        store.accept(initClaim)
+
+        let dispatchID = AgentSessionLinkPromptDispatchID.codexNativeSend(UUID())
+        let passiveClaim = try XCTUnwrap(store.claimOutcome(
+            dispatchID: dispatchID,
+            epoch: epoch,
+            inventory: baseInv,
+            passiveNotices: stalePassiveSnap,
+            render: AgentSessionLinkPrompts.rendered
+        ).claim)
+        XCTAssertNil(passiveClaim.membership, "must be a passive-only claim")
+        XCTAssertTrue(passiveClaim.fragment.contains("SECRET-E1-BYTES"))
+        XCTAssertTrue(passiveClaim.fragment.contains("Keep M2"))
+
+        // Exclude E1 BEFORE passive snapshot catches up (exact same queueEpoch & queueRevision, M2 survives!).
+        let excludedInv = AgentSessionLinkPromptInventory(
+            observerSessionID: observer.sessionID,
+            linkSetRevision: obsAct.observerInventory.linkSetRevision,
+            items: [],
+            communicationRevision: peerProof.communicationRevision,
+            eligiblePeerCount: 1,
+            connections: [
+                .init(sessionID: peerM2.sessionID, name: "Peer M2", yourLevel: .messages, peerLevel: .messages)
+            ],
+            excludedRestoredReferences: [obsAct.grant.reference]
+        )
+        let updatedContext = AgentSessionLinkPromptContext(
+            epoch: epoch,
+            inventory: excludedInv,
+            passiveNotices: stalePassiveSnap
+        )
+        XCTAssertFalse(
+            store.canRetryPendingClaim(passiveClaim, context: updatedContext),
+            "passive-only retry must reject stale E1+M2 claim when E1 is excluded at unchanged queueRevision"
+        )
+        // Fresh claim at the exact same queueRevision must NOT reuse the cached E1+M2 render!
+        let freshClaim = try XCTUnwrap(store.claimOutcome(
+            dispatchID: .codexNativeSend(UUID()),
+            epoch: epoch,
+            inventory: excludedInv,
+            passiveNotices: stalePassiveSnap,
+            render: AgentSessionLinkPrompts.rendered
+        ).claim)
+        XCTAssertFalse(freshClaim.fragment.contains("SECRET-E1-BYTES"), "re-rendered claim must contain zero excluded E1 bytes")
+        XCTAssertTrue(freshClaim.fragment.contains("Keep M2"))
+    }
 }

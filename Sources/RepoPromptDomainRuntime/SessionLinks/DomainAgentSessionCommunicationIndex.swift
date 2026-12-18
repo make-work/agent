@@ -42,6 +42,18 @@ struct DomainAgentSessionCommunicationIndex {
         var earliestExpiry: Date?
         var oldestRevision: UInt64?
 
+        /// O(log N) binary-search index of `id` in sorted `keys`, or `nil` when absent.
+        func keyIndex(for id: UUID) -> Int? {
+            var low = 0
+            var high = keys.count
+            while low < high {
+                let mid = (low + high) / 2
+                if keys[mid].uuidString < id.uuidString { low = mid + 1 } else { high = mid }
+            }
+            guard low < keys.count, keys[low] == id else { return nil }
+            return low
+        }
+
         mutating func update(_ entry: Entry?, for id: UUID) -> Bool {
             let previous = entries[id]
             guard previous != entry else { return false }
@@ -257,14 +269,25 @@ struct DomainAgentSessionCommunicationIndex {
                     }
                 }
             } else {
-                var eligibleSeen = 0
-                for id in inventory.keys {
-                    #if DEBUG
-                        test_peerScanVisits += 1
-                    #endif
-                    guard !excludedPeerIDs.contains(id) else { continue }
-                    guard let entry = inventory.entries[id], entry.peer.endpoint == eligible[id] else { return nil }
-                    if eligibleSeen >= offset {
+                // Seek directly to the physical index for logical `offset` using the sorted
+                // positions of excluded peers (O(|excluded| log N)) instead of replaying every
+                // prefix entry before `offset`.
+                let excludedPositions = excludedPeerIDs.compactMap { inventory.keyIndex(for: $0) }.sorted()
+                var startIndex = offset
+                for position in excludedPositions {
+                    if position <= startIndex {
+                        startIndex += 1
+                    } else {
+                        break
+                    }
+                }
+                if startIndex < inventory.keys.count {
+                    for id in inventory.keys[startIndex...] {
+                        #if DEBUG
+                            test_peerScanVisits += 1
+                        #endif
+                        guard !excludedPeerIDs.contains(id) else { continue }
+                        guard let entry = inventory.entries[id], entry.peer.endpoint == eligible[id] else { return nil }
                         if let liveGrants = partiallyExcludedLiveGrants[id] {
                             let row = Page.Peer(
                                 endpoint: entry.peer.endpoint,
@@ -277,7 +300,6 @@ struct DomainAgentSessionCommunicationIndex {
                         }
                         if items.count == limit { break }
                     }
-                    eligibleSeen += 1
                 }
             }
         }

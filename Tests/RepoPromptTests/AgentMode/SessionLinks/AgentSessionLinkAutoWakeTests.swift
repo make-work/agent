@@ -15181,4 +15181,216 @@ extension AgentSessionLinkAutoWakeTests {
         observer.session.oversight.pendingAutoWake?.task?.cancel()
         observer.viewModel.linkExecutionRuntime.cancelAgentSessionLinkAutoWake(for: reserved.observerEndpoint, reason: .settingDisabled)
     }
+
+    // MARK: - R9 Regressions (#6 Mixed-lane Codex retry, #7 Independent periodic wake .suspension dispatch)
+
+    func testMixedLaneCodexRetryNeverReusesExcludedPlainObserveBytesBeforePassiveSnapshotCatchesUp() async throws {
+        let fixture = try makeFixture(fenceProviderLaunch: true)
+        let session = fixture.session
+        session.selectedAgent = .codexExec
+        let runtime = fixture.viewModel.linkExecutionRuntime
+        let observer = try AgentSessionLinkEndpointTestSupport.endpoint(fixture.viewModel, tabID: fixture.tabID)
+        let refE1 = Self.laneReference(0)
+        let targetE1 = Self.laneTargetEndpoint(0)
+        let refM2 = Self.laneReference(1)
+        let peerM2 = Self.laneTargetEndpoint(1)
+
+        // Plain Observe link E1 (NO `manage` capability -> zero managed metadata proofs!) + Messages peer M2.
+        let baseInventory = AgentSessionLinkPromptInventory(
+            observerSessionID: observer.sessionID,
+            linkSetRevision: 1,
+            items: [
+                .init(
+                    targetSessionID: targetE1.sessionID,
+                    displayName: "Plain E1",
+                    capabilityNames: ["poll", "wait", "read"],
+                    reference: refE1
+                )
+            ],
+            communicationRevision: 1,
+            eligiblePeerCount: 2,
+            connections: [
+                .init(sessionID: targetE1.sessionID, name: "Plain E1", yourLevel: .observe, peerLevel: .messages),
+                .init(sessionID: peerM2.sessionID, name: "Peer M2", yourLevel: .messages, peerLevel: .messages)
+            ]
+        )
+        runtime.agentSessionLinkPublishPromptInventory(baseInventory, to: observer)
+        // Settle membership first so the rejected Codex turn carries a PASSIVE-ONLY claim (`membership == nil`)!
+        let settleID = AgentSessionLinkPromptDispatchID.codexNativeSend(UUID())
+        let settleClaim = try XCTUnwrap(runtime.agentSessionLinkPromptClaim(for: session, dispatchID: settleID))
+        runtime.acceptAgentSessionLinkPromptClaim(settleClaim)
+
+        // Publish passive snapshot containing BOTH E1 plain-Observe status AND M2 peer message.
+        let m2Occurrence = AgentSessionLinkPassiveStatusNotices.OverseerMessageOccurrenceIdentity(
+            queueEpoch: Self.laneQueueEpoch,
+            reference: refM2,
+            messageSequence: 1
+        )
+        let m2Message = AgentSessionLinkPassiveStatusNotices.PendingOverseerMessage(
+            occurrence: m2Occurrence,
+            sourceEndpoint: peerM2,
+            observerEndpoint: observer,
+            queuedAt: .distantPast,
+            body: "Peer M2 body",
+            kind: .peer,
+            proofDirection: .pair,
+            membershipGeneration: 1
+        )
+        let e1Entry = AgentSessionLinkPassiveStatusNotices.PendingEntry(
+            reference: refE1,
+            targetEndpoint: targetE1,
+            targetSessionID: targetE1.sessionID,
+            displayName: "Plain E1",
+            fromStatus: .running,
+            toStatus: .idle,
+            observedAt: .distantPast,
+            idleForSend: true,
+            latestVisibleAssistantPreview: "EXCLUDED-E1-SECRET-BYTES",
+            changeSequence: 1,
+            edgeSequence: 1
+        )
+        let stalePassiveSnapshot = AgentSessionLinkPassiveStatusNotices.Snapshot(
+            observerEndpoint: observer,
+            queueEpoch: Self.laneQueueEpoch,
+            queueRevision: 1,
+            linkSetRevision: 1,
+            communicationRevision: 1,
+            isEnabled: true,
+            isDeliverable: true,
+            isCommunicationDeliverable: true,
+            entries: [e1Entry],
+            attentionRequests: [],
+            overseerMessages: [m2Message],
+            communicationPeers: [.init(endpoint: peerM2, references: [refM2], membershipGeneration: 1)],
+            unacknowledgedOverflowCount: 0,
+            overflowProduced: 0,
+            autoWakeLanes: []
+        )
+        runtime.agentSessionLinkPublishPassiveStatusNotices(stalePassiveSnapshot, to: observer)
+
+        // First Codex RPC attempt claims the passive-only E1 + M2 batch, then the RPC is rejected!
+        let authority = DomainAgentSessionLinkAuthority(
+            identity: DomainRuntimeIdentity(runtimeID: UUID(), lifecycleGeneration: 1, processID: 1, mode: .app, createdAt: .distantPast)
+        )
+        _ = await authority.updateCommunicationEligibility([observer.sessionID: observer, peerM2.sessionID: peerM2])
+        let rawPair = await authority.pairState(between: observer, and: peerM2)
+        let pairState = try XCTUnwrap(rawPair)
+        let pairRes = try await authority.reservePairEdit(expected: pairState, edit: .confirm(first: .messages, second: .messages))
+        _ = try await authority.commitPairEdit(pairRes)
+        let rawCommProof = await authority.communicationProof(sender: peerM2, destinationSessionID: observer.sessionID)
+        let liveCommProof = try XCTUnwrap(rawCommProof)
+
+        let rpcDispatchID = AgentSessionLinkPromptDispatchID.codexNativeSend(UUID())
+        let initialDecorated = runtime.agentSessionLinkDecoratedProviderText("User turn", session: session, dispatchID: rpcDispatchID)
+        let initialClaim = try XCTUnwrap(initialDecorated.claim)
+        XCTAssertNil(initialClaim.membership, "must be a passive-only claim")
+        XCTAssertTrue(initialClaim.managedMetadataRequirements.isEmpty, "plain Observe carries no managed proof")
+        XCTAssertTrue(initialClaim.fragment.contains("EXCLUDED-E1-SECRET-BYTES"))
+        XCTAssertTrue(initialClaim.fragment.contains("Peer M2 body"))
+
+        let proof = await AgentSessionLinkProviderInputRelease.prove(
+            initialClaim,
+            messageProof: { _ in .communication(liveCommProof) },
+            readAuthorizations: { _ in nil }
+        )
+        let firstRelease = runtime.agentSessionLinkHandoffProviderInput(for: session, dispatchID: rpcDispatchID, claim: initialClaim, proof: proof)
+        let firstClaim = try XCTUnwrap(firstRelease.claim)
+
+        // Exclude E1 BEFORE passive snapshot catches up (same queueEpoch & queueRevision, M2 still alive!).
+        let excludedInventory = AgentSessionLinkPromptInventory(
+            observerSessionID: observer.sessionID,
+            linkSetRevision: 1,
+            items: [],
+            communicationRevision: 1,
+            eligiblePeerCount: 1,
+            connections: [
+                .init(sessionID: peerM2.sessionID, name: "Peer M2", yourLevel: .messages, peerLevel: .messages)
+            ],
+            excludedRestoredReferences: [refE1]
+        )
+        runtime.agentSessionLinkPublishPromptInventory(excludedInventory, to: observer)
+
+        // Codex retries the rejected RPC via `agentSessionLinkRetryPendingBaseline`!
+        let retriedBaseline = try runtime.agentSessionLinkRetryPendingBaseline(
+            for: session,
+            dispatchID: rpcDispatchID,
+            claim: firstClaim,
+            proof: proof
+        )
+        XCTAssertNil(retriedBaseline, "stale E1+M2 baseline must be rejected when E1 is excluded before passive snapshot catches up")
+        let retriedPrompt = firstRelease.retryText("User turn", baseline: retriedBaseline, operatorHere: false)
+        XCTAssertFalse(retriedPrompt.contains("EXCLUDED-E1-SECRET-BYTES"), "zero excluded E1 bytes may appear in retried Codex prompt")
+    }
+
+    func testIndependentPeriodicWakePhysicallyDispatchesSuspensionNoticeWhenCommunicationSuspended() async throws {
+        let (fixture, clock, observer) = try periodicFixture()
+        defer { fixture.session.oversight.retirePeriodicScheduling() }
+        let session = fixture.session
+        let runtime = fixture.viewModel.linkExecutionRuntime
+
+        // 1. First settle an active Messages-only inventory so a closing `.suspension` notice is owed next.
+        let peer = Self.laneTargetEndpoint(0)
+        let activeCommInventory = AgentSessionLinkPromptInventory(
+            observerSessionID: observer.sessionID,
+            linkSetRevision: 2,
+            items: [],
+            communicationRevision: 1,
+            eligiblePeerCount: 1,
+            connections: [
+                .init(sessionID: peer.sessionID, name: "Peer", yourLevel: .messages, peerLevel: .messages)
+            ]
+        )
+        runtime.agentSessionLinkPublishPromptInventory(activeCommInventory, to: observer)
+        let settleClaim = try XCTUnwrap(runtime.agentSessionLinkPromptClaim(
+            for: session,
+            dispatchID: .codexNativeSend(UUID())
+        ))
+        runtime.acceptAgentSessionLinkPromptClaim(settleClaim)
+
+        // 2. Suspend communication while keeping `allowsAnySupplement == true` (`isCommunicationSuspended == true`).
+        let suspendedInventory = AgentSessionLinkPromptInventory(
+            observerSessionID: observer.sessionID,
+            linkSetRevision: 2,
+            items: [],
+            communicationRevision: 2,
+            eligiblePeerCount: 0,
+            connections: [],
+            isCommunicationSuspended: true
+        )
+        runtime.agentSessionLinkPublishPromptInventory(suspendedInventory, to: observer)
+        let ctx = try XCTUnwrap(runtime.agentSessionLinkPromptContext(for: session))
+        XCTAssertTrue(ctx.epoch.allowsAnySupplement, "observer must still have allowsAnySupplement == true")
+        XCTAssertTrue(ctx.inventory.isCommunicationSuspended)
+        XCTAssertFalse(ctx.inventory.hasAnyMembership)
+
+        // 3. Reserve an independent periodic wake, claim `.suspension`, acquire physical dispatch, and hand off!
+        let wakeID = try reservePeriodic(fixture, clock: clock, endpoint: observer)
+        session.oversight.pendingAutoWake?.phase = .preparingDispatch
+        let dispatchID = AgentSessionLinkPromptDispatchID.codexNativeSend(UUID())
+        let decorated = runtime.agentSessionLinkDecoratedProviderText(
+            AgentSessionLinkExecutionRuntime.periodicWakeMessage,
+            session: session,
+            dispatchID: dispatchID
+        )
+        XCTAssertFalse(decorated.mustAbortDispatch)
+        let claim = try XCTUnwrap(decorated.claim)
+        XCTAssertEqual(claim.dispatchID.autoWakeID, wakeID)
+        XCTAssertEqual(claim.membership?.kind, .suspension)
+        XCTAssertTrue(claim.fragment.contains("status=\"suspended\""))
+
+        let proof = await runtime.agentSessionLinkProveProviderInput(for: session, claim: claim)
+        XCTAssertTrue(
+            runtime.agentSessionLinkAcquirePhysicalDispatch(for: session, dispatchID: dispatchID),
+            "independent periodic wake must physically admit `.suspension` when isCommunicationSuspended == true && allowsAnySupplement == true"
+        )
+        let released = runtime.agentSessionLinkHandoffProviderInput(
+            for: session,
+            dispatchID: dispatchID,
+            claim: claim,
+            proof: proof
+        )
+        XCTAssertFalse(released.mustAbortDispatch)
+        XCTAssertEqual(released.claim?.membership?.kind, .suspension)
+        XCTAssertTrue(released.fragment?.contains("status=\"suspended\"") == true)
+    }
 }

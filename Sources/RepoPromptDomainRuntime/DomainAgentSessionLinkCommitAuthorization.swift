@@ -306,6 +306,10 @@ package struct DomainAgentSessionCommunicationProof {
     package let recipient: DomainAgentSessionLinkEndpointIdentity
     package let direction: Direction
     package let reference: DomainAgentSessionLinkReference
+    /// All currently live communication references for this exact pair (excluding blocked restored
+    /// references) so pending-slot checks never drop a still-live message when a reciprocal link
+    /// changes which reference is preferred for new sends.
+    package let pairReferences: Set<DomainAgentSessionLinkReference>
     package let sourceScopeID: UUID?
     package let membershipGeneration: UInt64
     package let communicationRevision: UInt64

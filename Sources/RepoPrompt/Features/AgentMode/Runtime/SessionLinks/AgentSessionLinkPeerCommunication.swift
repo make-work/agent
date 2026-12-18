@@ -33,6 +33,7 @@ extension AgentSessionOversightIntentStore {
 struct AgentSessionLinkBookkeepingStore: Sequence {
     private var storage: [DomainAgentSessionLinkReference: AgentSessionLinkRuntimeBridge.ReferenceBookkeeping] = [:]
     private(set) var restoredBySessionID: [UUID: Set<DomainAgentSessionLinkReference>] = [:]
+    private(set) var restoredByPair: [DomainAgentSessionLinkPairKey: Set<DomainAgentSessionLinkReference>] = [:]
 
     var isEmpty: Bool {
         storage.isEmpty
@@ -79,11 +80,15 @@ struct AgentSessionLinkBookkeepingStore: Sequence {
     mutating func removeAll() {
         storage.removeAll()
         restoredBySessionID.removeAll()
+        restoredByPair.removeAll()
     }
 
     private mutating func indexRestored(_ reference: DomainAgentSessionLinkReference, pair: AgentSessionOversightIntent) {
         restoredBySessionID[pair.observerSessionID, default: []].insert(reference)
         restoredBySessionID[pair.targetSessionID, default: []].insert(reference)
+        if let key = DomainAgentSessionLinkPairKey(pair.observerSessionID, pair.targetSessionID) {
+            restoredByPair[key, default: []].insert(reference)
+        }
     }
 
     private mutating func unindexRestored(_ reference: DomainAgentSessionLinkReference, pair: AgentSessionOversightIntent) {
@@ -91,6 +96,12 @@ struct AgentSessionLinkBookkeepingStore: Sequence {
             restoredBySessionID[id]?.remove(reference)
             if restoredBySessionID[id]?.isEmpty == true {
                 restoredBySessionID.removeValue(forKey: id)
+            }
+        }
+        if let key = DomainAgentSessionLinkPairKey(pair.observerSessionID, pair.targetSessionID) {
+            restoredByPair[key]?.remove(reference)
+            if restoredByPair[key]?.isEmpty == true {
+                restoredByPair.removeValue(forKey: key)
             }
         }
     }
@@ -177,6 +188,35 @@ enum AgentSessionLinkPeerCommunication {
         let activeCensus = census ?? .capture(bridge: bridge)
         var blocked: Set<DomainAgentSessionLinkReference> = []
         for reference in restored {
+            #if DEBUG
+                test_restoredBlockedCheckVisits += 1
+            #endif
+            if let record = bridge.bookkeepingByReference[reference], !activeCensus.allows(record) {
+                blocked.insert(reference)
+            }
+        }
+        return blocked
+    }
+
+    /// O(1) pair-scoped blocked restored-reference lookup for single-pair sends (checks at most
+    /// the <= 2 restored grants belonging to this exact pair rather than all hub restored grants).
+    static func blockedRestoredReferences(
+        forPair firstSessionID: UUID,
+        _ secondSessionID: UUID,
+        bridge: AgentSessionLinkRuntimeBridge
+    ) -> Set<DomainAgentSessionLinkReference> {
+        guard let key = DomainAgentSessionLinkPairKey(firstSessionID, secondSessionID),
+              let restored = bridge.bookkeepingByReference.restoredByPair[key],
+              !restored.isEmpty
+        else {
+            return []
+        }
+        let activeCensus = RestorationCensus.capture(bridge: bridge)
+        var blocked: Set<DomainAgentSessionLinkReference> = []
+        for reference in restored {
+            #if DEBUG
+                test_restoredBlockedCheckVisits += 1
+            #endif
             if let record = bridge.bookkeepingByReference[reference], !activeCensus.allows(record) {
                 blocked.insert(reference)
             }
@@ -380,6 +420,11 @@ enum AgentSessionLinkPeerCommunication {
         /// Test hook invoked inside `sendPeerMessage` right after `authority.communicationProof`
         /// returns so tests can hold a live proof issued at revision `r` across concurrent edits.
         static var test_afterSendPeerMessageProof: (@MainActor (DomainAgentSessionCommunicationProof) async -> Void)?
+        /// Test hook invoked inside `activateRestoredMessages` after prompt holds are acquired
+        /// and right before `authority.commitPairEdit(edit)` runs.
+        static var test_beforeRestoredMessagesCommit: (@MainActor () async -> Void)?
+        /// Counts individual restored-reference gate checks across sends/projections for O(1) tests.
+        static var test_restoredBlockedCheckVisits = 0
     #endif
 
     #if DEBUG
@@ -887,8 +932,11 @@ enum AgentSessionLinkPeerCommunication {
         }
 
         guard verifyBothEndpoints(expectedRecipient: nil) != nil else { return .unavailable }
-        let blocked = blockedRestoredReferences(for: senderEndpoint.sessionID, bridge: bridge)
-            .union(blockedRestoredReferences(for: destinationSessionID, bridge: bridge))
+        let blocked = blockedRestoredReferences(
+            forPair: senderEndpoint.sessionID,
+            destinationSessionID,
+            bridge: bridge
+        )
         guard let finalProof = await bridge.authority.communicationProof(
             sender: senderEndpoint,
             destinationSessionID: destinationSessionID,
@@ -995,15 +1043,15 @@ enum AgentSessionLinkPeerCommunication {
             guard let direction = message.proofDirection,
                   let membershipGeneration = message.membershipGeneration
             else { return nil }
-            let blocked = blockedRestoredReferences(for: message.observerEndpoint.sessionID, bridge: bridge)
-                .union(blockedRestoredReferences(for: message.sourceEndpoint.sessionID, bridge: bridge))
+            // `bridge.restorationAllowsDelivery(message.reference)` already verified this exact
+            // reference in O(1) before and after the authority hop.
             proof = await bridge.authority.communicationProof(
                 forReference: message.reference,
                 direction: direction,
                 membershipGeneration: membershipGeneration,
                 sender: message.sourceEndpoint,
                 recipient: message.observerEndpoint,
-                excludingReferences: blocked
+                excludingReferences: []
             ).map { .communication($0) }
         }
         guard !bridge.isFrozenForTermination,
@@ -1076,11 +1124,11 @@ enum AgentSessionLinkPeerCommunication {
         let firstHold = bridge.host?.agentSessionLinkWithholdPromptInventory(for: reservation.observer)
         let secondHold = bridge.host?.agentSessionLinkWithholdPromptInventory(for: reservation.target)
         var holdsReleased = false
-        func releaseHolds(publishing: Bool) async {
+        func releaseHolds(publishingFresh: Bool) async {
             guard !holdsReleased else { return }
             holdsReleased = true
             guard let host = bridge.host else { return }
-            if publishing {
+            if publishingFresh, !bridge.isFrozenForTermination {
                 if firstHold != nil {
                     let firstInv = await buildPromptInventory(bridge: bridge, for: reservation.observer)
                     host.agentSessionLinkReleasePromptInventoryHold(firstHold, for: reservation.observer, publishing: firstInv)
@@ -1094,22 +1142,33 @@ enum AgentSessionLinkPeerCommunication {
                 host.agentSessionLinkReleasePromptInventoryHold(secondHold, for: reservation.target, publishing: nil)
             }
         }
+        func rollbackAndRefresh() async {
+            // Release holds with freshly built inventories (never restoring stale retracted
+            // inventory over concurrent unlinks dropped while held), then refresh both endpoints.
+            await releaseHolds(publishingFresh: true)
+            await refreshCommunicationProjection(bridge: bridge, for: [reservation.observer, reservation.target])
+            await bridge.requestProjectionRefresh(.sessions([pair.observerSessionID, pair.targetSessionID]))
+        }
+        #if DEBUG
+            await test_beforeRestoredMessagesCommit?()
+        #endif
         do {
             _ = try await bridge.authority.commitPairEdit(edit)
         } catch {
-            await releaseHolds(publishing: false)
             bridge.bookkeepingByReference.removeValue(forKey: reference)
+            await rollbackAndRefresh()
             return failure
         }
-        await bridge.refreshCommunicationEligibility(for: [pair.observerSessionID, pair.targetSessionID])
         guard bridge.bookkeepingByReference[reference] != nil else {
-            await releaseHolds(publishing: false)
             await bridge.revoke(reference: reference, settlesDurableIntent: false)
+            await rollbackAndRefresh()
             return failure
         }
-        bridge.knownMessagesEndpoints.formUnion([reservation.observer, reservation.target])
-        await releaseHolds(publishing: true)
-        await refreshCommunicationProjection(bridge: bridge, for: [reservation.observer, reservation.target])
+        // Invalidate both endpoints' tool catalogs and refresh eligibility while prompt holds are
+        // still held, then verify all final pair fences before publishing the restored link.
+        await bridge.invalidateToolAdvertisement(forObserverSession: reservation.observer.sessionID)
+        await bridge.invalidateToolAdvertisement(forObserverSession: reservation.target.sessionID)
+        await bridge.refreshCommunicationEligibility(for: [pair.observerSessionID, pair.targetSessionID])
         guard await bridge.intentStore?.linkPairAssertions(pair) == fence.assertions,
               await bridge.authority.activeGrant(for: reference)?.level == .messages,
               !bridge.isFrozenForTermination,
@@ -1119,8 +1178,12 @@ enum AgentSessionLinkPeerCommunication {
               bridge.bookkeepingByReference[reference] != nil
         else {
             await bridge.revoke(reference: reference, settlesDurableIntent: false)
+            await rollbackAndRefresh()
             return failure
         }
+        bridge.knownMessagesEndpoints.formUnion([reservation.observer, reservation.target])
+        await releaseHolds(publishingFresh: true)
+        await refreshCommunicationProjection(bridge: bridge, for: [reservation.observer, reservation.target])
         return AgentSessionLinkRuntimeBridge.EstablishmentResult(
             outcome: .added(linkID: reference.linkID, targetSessionID: pair.targetSessionID),
             observerEndpoint: reservation.observer,

@@ -308,7 +308,9 @@ extension AgentSessionLinkRuntimeBridge {
             guard !isFrozenForTermination, self.host === host else { return }
             // An obsolete observer pair cannot discard the other observers in this scoped pass.
             guard let projection else { continue }
-            guard host.agentSessionLinkCandidate(for: endpoint, includeLocation: false) != nil else { continue }
+            guard projection.verifiedLive
+                || host.agentSessionLinkCandidate(for: endpoint, includeLocation: false) != nil
+            else { continue }
             host.agentSessionLinkPublishProjection(projection.props, to: endpoint)
             // Membership holds and inventory revisions remain the publication fence.
             host.agentSessionLinkPublishPromptInventory(projection.promptInventory, to: endpoint)
@@ -463,6 +465,7 @@ extension AgentSessionLinkRuntimeBridge {
         /// Present for every observer that currently holds — or has just stopped holding — a
         /// collectable direct outbound link.
         let passiveNotices: AgentSessionLinkPassiveStatusNotices.Snapshot?
+        let verifiedLive: Bool
     }
 
     private func makeProjection(
@@ -508,23 +511,14 @@ extension AgentSessionLinkRuntimeBridge {
             || hasCommunicationPeers
             || projectedEndpoints.contains(candidate.domainEndpoint)
         var lookupIDs = Set(inputs.outbound.items.map(\.targetSessionID))
-        var reusedBySessionID: [UUID: [AgentSessionLinkEndpointCandidate]] = [:]
         if let commPage = effectiveComm?.page, commPage.eligiblePeerCount > 0 {
-            let canReusePresentationPeers = inputs.outbound.items.isEmpty && !needsPassiveCandidate
             for peer in commPage.items {
-                if canReusePresentationPeers, let existing = candidatesByEndpoint[peer.endpoint] {
-                    reusedBySessionID[peer.endpoint.sessionID, default: []].append(existing)
-                } else {
-                    lookupIDs.insert(peer.endpoint.sessionID)
-                }
+                lookupIDs.insert(peer.endpoint.sessionID)
             }
         }
-        var freshBySessionID: [UUID: [AgentSessionLinkEndpointCandidate]] = needsFreshCandidates && !lookupIDs.isEmpty
+        let freshBySessionID: [UUID: [AgentSessionLinkEndpointCandidate]] = needsFreshCandidates && !lookupIDs.isEmpty
             ? host.agentSessionLinkCandidates(forSessionIDs: lookupIDs, includeLocation: false)
             : [:]
-        for (id, reused) in reusedBySessionID where freshBySessionID[id] == nil {
-            freshBySessionID[id] = reused
-        }
         let freshCandidates = freshBySessionID.values.flatMap(\.self)
         let currentCandidate = needsPassiveCandidate
             ? host.agentSessionLinkCandidate(for: candidate.domainEndpoint, includeLocation: false) : nil
@@ -571,7 +565,8 @@ extension AgentSessionLinkRuntimeBridge {
             // candidate's name and status when the grant carries none, and neither substitution may
             // leak into agent-facing prompt text.
             promptInventory: builtInventory,
-            passiveNotices: passiveNotices
+            passiveNotices: passiveNotices,
+            verifiedLive: currentCandidate != nil
         )
     }
 

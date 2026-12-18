@@ -86,6 +86,9 @@ package actor DomainAgentSessionLinkAuthority {
         for observer in outboundScopeCountsByObserver.keys {
             syncOutboundFreshness(for: observer)
         }
+        for target in inboundScopeCountsByTarget.keys {
+            syncInboundFreshness(for: target)
+        }
         return true
     }
 
@@ -312,9 +315,18 @@ package actor DomainAgentSessionLinkAuthority {
     // fails closed until ordinary lifecycle removal resolves it.
     private var authorizationLinks: [AuthorizationKey: Set<UUID>] = [:]
     private var outboundLinksByEndpoint: [DomainAgentSessionLinkEndpointIdentity: Set<UUID>] = [:]
+    private struct ScopeFreshnessCache: Equatable {
+        var consentRevision: UInt64
+        var earliestExpiry: Date?
+        var earliestExpiryScopeID: UUID?
+    }
+
     /// Incremental count of active scoped observation grants per `(observer, scopeID)`.
     /// Unscoped grants (`sourceScopeID == nil`) never touch this map or trigger freshness syncs.
     private var outboundScopeCountsByObserver: [DomainAgentSessionLinkEndpointIdentity: [UUID: Int]] = [:]
+    private var outboundFreshnessByObserver: [DomainAgentSessionLinkEndpointIdentity: ScopeFreshnessCache] = [:]
+    private var inboundScopeCountsByTarget: [DomainAgentSessionLinkEndpointIdentity: [UUID: Int]] = [:]
+    private var inboundFreshnessByTarget: [DomainAgentSessionLinkEndpointIdentity: ScopeFreshnessCache] = [:]
     private var pendingReservations: [UUID: DomainAgentSessionLinkPendingReservation] = [:]
     private var targets: [UUID: TargetRecord] = [:]
     /// Monotonic per-target-session change sequence that survives target record replacement.
@@ -422,6 +434,7 @@ package actor DomainAgentSessionLinkAuthority {
             test_outboundFreshnessSyncCalls += 1
         #endif
         guard let scopeCounts = outboundScopeCountsByObserver[observer], !scopeCounts.isEmpty else {
+            outboundFreshnessByObserver.removeValue(forKey: observer)
             communicationReadiness.recordOutboundFreshness(for: observer, oldestConsentRevision: nil, earliestExpiry: nil)
             return
         }
@@ -429,11 +442,117 @@ package actor DomainAgentSessionLinkAuthority {
             test_outboundFreshnessScopeVisits += scopeCounts.count
         #endif
         let snapshot = scopeConsent?.freshnessSnapshot(scopeIDs: Set(scopeCounts.keys), at: now())
+        let cache = ScopeFreshnessCache(
+            consentRevision: snapshot?.revision ?? 0,
+            earliestExpiry: snapshot?.earliestExpiry,
+            earliestExpiryScopeID: snapshot?.earliestExpiryScopeID
+        )
+        outboundFreshnessByObserver[observer] = cache
         communicationReadiness.recordOutboundFreshness(
             for: observer,
-            oldestConsentRevision: snapshot?.revision ?? 0,
-            earliestExpiry: snapshot?.earliestExpiry
+            oldestConsentRevision: cache.consentRevision,
+            earliestExpiry: cache.earliestExpiry
         )
+    }
+
+    private func insertOutboundScopeFreshness(
+        observer: DomainAgentSessionLinkEndpointIdentity,
+        scopeID: UUID
+    ) {
+        guard let scopeConsent else {
+            syncOutboundFreshness(for: observer)
+            return
+        }
+        let date = now()
+        #if DEBUG
+            test_outboundFreshnessSyncCalls += 1
+            test_outboundFreshnessScopeVisits += 1
+        #endif
+        let snapshot = scopeConsent.freshnessSnapshot(scopeIDs: [scopeID], at: date)
+        if var existing = outboundFreshnessByObserver[observer],
+           existing.consentRevision == snapshot.revision,
+           existing.earliestExpiry.map({ $0 > date }) ?? true
+        {
+            if let candidate = snapshot.earliestExpiry,
+               existing.earliestExpiry == nil || candidate < existing.earliestExpiry!
+            {
+                existing.earliestExpiry = candidate
+                existing.earliestExpiryScopeID = snapshot.earliestExpiryScopeID
+            }
+            outboundFreshnessByObserver[observer] = existing
+            communicationReadiness.recordOutboundFreshness(
+                for: observer,
+                oldestConsentRevision: existing.consentRevision,
+                earliestExpiry: existing.earliestExpiry
+            )
+            return
+        }
+        if outboundFreshnessByObserver[observer] == nil,
+           (outboundScopeCountsByObserver[observer]?.count ?? 0) <= 1
+        {
+            let cache = ScopeFreshnessCache(
+                consentRevision: snapshot.revision,
+                earliestExpiry: snapshot.earliestExpiry,
+                earliestExpiryScopeID: snapshot.earliestExpiryScopeID
+            )
+            outboundFreshnessByObserver[observer] = cache
+            communicationReadiness.recordOutboundFreshness(
+                for: observer,
+                oldestConsentRevision: cache.consentRevision,
+                earliestExpiry: cache.earliestExpiry
+            )
+            return
+        }
+        syncOutboundFreshness(for: observer)
+    }
+
+    private func syncInboundFreshness(for target: DomainAgentSessionLinkEndpointIdentity) {
+        guard let scopeCounts = inboundScopeCountsByTarget[target], !scopeCounts.isEmpty else {
+            inboundFreshnessByTarget.removeValue(forKey: target)
+            return
+        }
+        let snapshot = scopeConsent?.freshnessSnapshot(scopeIDs: Set(scopeCounts.keys), at: now())
+        inboundFreshnessByTarget[target] = ScopeFreshnessCache(
+            consentRevision: snapshot?.revision ?? 0,
+            earliestExpiry: snapshot?.earliestExpiry,
+            earliestExpiryScopeID: snapshot?.earliestExpiryScopeID
+        )
+    }
+
+    private func insertInboundScopeFreshness(
+        target: DomainAgentSessionLinkEndpointIdentity,
+        scopeID: UUID
+    ) {
+        guard let scopeConsent else {
+            syncInboundFreshness(for: target)
+            return
+        }
+        let date = now()
+        let snapshot = scopeConsent.freshnessSnapshot(scopeIDs: [scopeID], at: date)
+        if var existing = inboundFreshnessByTarget[target],
+           existing.consentRevision == snapshot.revision,
+           existing.earliestExpiry.map({ $0 > date }) ?? true
+        {
+            if let candidate = snapshot.earliestExpiry,
+               existing.earliestExpiry == nil || candidate < existing.earliestExpiry!
+            {
+                existing.earliestExpiry = candidate
+                existing.earliestExpiryScopeID = snapshot.earliestExpiryScopeID
+            }
+            inboundFreshnessByTarget[target] = existing
+            return
+        }
+        if inboundFreshnessByTarget[target] == nil,
+           (inboundScopeCountsByTarget[target]?.count ?? 0) <= 1
+        {
+            inboundFreshnessByTarget[target] = ScopeFreshnessCache(
+                consentRevision: snapshot.revision,
+                earliestExpiry: snapshot.earliestExpiry,
+                earliestExpiryScopeID: snapshot.earliestExpiryScopeID
+            )
+            return
+        }
+        syncInboundFreshness(for: target)
     }
 
     @discardableResult
@@ -526,11 +645,36 @@ package actor DomainAgentSessionLinkAuthority {
     /// Until then a stale scoped page is suppressed, never repaired by a read.
     @discardableResult
     package func refreshCommunicationConsent() -> Set<DomainAgentSessionLinkEndpointIdentity> {
+        let date = now()
+        let currentRevision = scopeConsent?.publicationRevision ?? 0
+        var affectedObservers: Set<DomainAgentSessionLinkEndpointIdentity> = []
         for observer in outboundScopeCountsByObserver.keys {
+            let previous = outboundFreshnessByObserver[observer]
+            let wasStale = previous == nil
+                || previous?.consentRevision != currentRevision
+                || (previous?.earliestExpiry.map { $0 <= date } ?? false)
             syncOutboundFreshness(for: observer)
+            if wasStale {
+                advanceObserverLinkSetRevision(observer.sessionID)
+                affectedObservers.insert(observer)
+            }
+        }
+        for target in inboundScopeCountsByTarget.keys {
+            syncInboundFreshness(for: target)
         }
         // Source consent also gates observation grants and their catalog surface.
-        return refreshCommunication(communication.scopedPairs, communicationOnly: false)
+        var touched = refreshCommunication(communication.scopedPairs, communicationOnly: false)
+        let extraObservers = affectedObservers.subtracting(touched)
+        if !extraObservers.isEmpty {
+            publish(.init(
+                kind: .targetStateChanged,
+                authorityRevision: advanceAuthorityRevision(),
+                affectedEndpoints: extraObservers,
+                communicationOnly: false
+            ))
+            touched.formUnion(extraObservers)
+        }
+        return touched
     }
 
     private func refreshCommunication(
@@ -591,6 +735,8 @@ package actor DomainAgentSessionLinkAuthority {
 
         package private(set) var test_outboundFreshnessSyncCalls = 0
         package private(set) var test_outboundFreshnessScopeVisits = 0
+        package private(set) var test_membershipProofScopeVisits = 0
+        package private(set) var test_catalogConsentIngressVisits = 0
     #endif
 
     package typealias CommunicationEndpointSnapshot = DomainAgentSessionCommunicationEndpointSnapshot
@@ -837,6 +983,7 @@ package actor DomainAgentSessionLinkAuthority {
             recipient: recipient,
             direction: inverse != nil ? .recipient : pair != nil ? .pair : .sender,
             reference: selected.grant.reference,
+            pairReferences: liveRefs,
             sourceScopeID: selected.grant.sourceScopeID,
             membershipGeneration: membershipGeneration,
             communicationRevision: recipientPage.communicationRevision,
@@ -886,11 +1033,13 @@ package actor DomainAgentSessionLinkAuthority {
             record.grant.isObservation && record.grant.observer == sender && record.grant.target == recipient
         }
         guard matchesDirection else { return nil }
+        let liveRefs = excludingReferences.isEmpty ? references : references.subtracting(excludingReferences)
         return .init(
             sender: sender,
             recipient: recipient,
             direction: direction,
             reference: reference,
+            pairReferences: liveRefs,
             sourceScopeID: record.grant.sourceScopeID,
             membershipGeneration: currentMembershipGeneration,
             communicationRevision: recipientPage.communicationRevision,
@@ -967,13 +1116,16 @@ package actor DomainAgentSessionLinkAuthority {
                 }
             }
             guard hasAnyConsentedOutbound else { return nil }
-            // Pin mint-time outbound scope consent revision + earliest expiry directly in the
-            // proof so a later `refreshCommunicationConsent()` (before physical cleanup) can never
-            // restamp an expired or revoked off-page scope back to valid.
+            // Pin cached outbound scope consent revision + earliest expiry in O(1) directly in the
+            // proof and reject stale/expired consent immediately without scanning scopes.
             if let scopeCounts = outboundScopeCountsByObserver[endpoint], !scopeCounts.isEmpty {
-                let freshness = scopeConsent?.freshnessSnapshot(scopeIDs: Set(scopeCounts.keys), at: now())
-                pinnedOutboundConsentRevision = freshness?.revision ?? 0
-                pinnedOutboundEarliestExpiry = freshness?.earliestExpiry
+                let currentRevision = scopeConsent?.publicationRevision ?? 0
+                guard let cached = outboundFreshnessByObserver[endpoint],
+                      cached.consentRevision == currentRevision,
+                      cached.earliestExpiry.map({ $0 > now() }) ?? true
+                else { return nil }
+                pinnedOutboundConsentRevision = cached.consentRevision
+                pinnedOutboundEarliestExpiry = cached.earliestExpiry
             }
             for reference in renderedOutboundReferences {
                 guard !excludingReferences.contains(reference),
@@ -1430,7 +1582,14 @@ package actor DomainAgentSessionLinkAuthority {
             counts[scopeID] = nextCount
             outboundScopeCountsByObserver[grant.observer] = counts
             if nextCount == 1 {
-                syncOutboundFreshness(for: grant.observer)
+                insertOutboundScopeFreshness(observer: grant.observer, scopeID: scopeID)
+            }
+            var targetCounts = inboundScopeCountsByTarget[grant.target] ?? [:]
+            let nextTargetCount = (targetCounts[scopeID] ?? 0) + 1
+            targetCounts[scopeID] = nextTargetCount
+            inboundScopeCountsByTarget[grant.target] = targetCounts
+            if nextTargetCount == 1 {
+                insertInboundScopeFreshness(target: grant.target, scopeID: scopeID)
             }
         }
 
@@ -1809,20 +1968,47 @@ package actor DomainAgentSessionLinkAuthority {
     }
 
     /// Captured at actual catalog ingress and rechecked for a retained offer. Consent expiry can
-    /// change advertisement without membership revisions; visit only this endpoint's link indexes.
+    /// change advertisement without membership revisions; reads cached scope freshness in O(1)
+    /// without scanning adjacent Messages or unscoped grants.
     package func catalogConsentExpiresAt(endpoint: DomainAgentSessionLinkEndpointIdentity) -> Date? {
-        let outbound = outboundLinksByEndpoint[endpoint] ?? []
-        let inbound = targets[endpoint.sessionID].flatMap { $0.endpoint == endpoint ? $0.inboundLinkIDs : nil } ?? []
-        var ids = outbound.union(inbound)
-        for pair in communication.pairs[endpoint.sessionID] ?? [] {
-            for id in communication.ids[pair] ?? [] {
-                guard let grant = links[id]?.grant,
-                      grant.observer == endpoint || grant.target == endpoint else { continue }
-                ids.insert(id)
+        let date = now()
+        let currentRevision = scopeConsent?.publicationRevision ?? 0
+        var earliest: Date?
+        func consider(_ expiry: Date?) {
+            guard let expiry, expiry > date else { return }
+            earliest = earliest.map { min($0, expiry) } ?? expiry
+        }
+        if let outCounts = outboundScopeCountsByObserver[endpoint], !outCounts.isEmpty {
+            if let cached = outboundFreshnessByObserver[endpoint],
+               cached.consentRevision == currentRevision,
+               cached.earliestExpiry.map({ $0 > date }) ?? true
+            {
+                consider(cached.earliestExpiry)
+            } else {
+                #if DEBUG
+                    test_catalogConsentIngressVisits += outCounts.count
+                #endif
+                consider(scopeConsent?.earliestExpiry(scopeIDs: Set(outCounts.keys), at: date))
             }
         }
-        let scopes = Set(ids.compactMap { links[$0]?.grant.sourceScopeID })
-        return scopeConsent?.earliestExpiry(scopeIDs: scopes, at: now())
+        if let inCounts = inboundScopeCountsByTarget[endpoint], !inCounts.isEmpty {
+            if let cached = inboundFreshnessByTarget[endpoint],
+               cached.consentRevision == currentRevision,
+               cached.earliestExpiry.map({ $0 > date }) ?? true
+            {
+                consider(cached.earliestExpiry)
+            } else {
+                #if DEBUG
+                    test_catalogConsentIngressVisits += inCounts.count
+                #endif
+                consider(scopeConsent?.earliestExpiry(scopeIDs: Set(inCounts.keys), at: date))
+            }
+        }
+        let commFreshness = communication.freshness(for: endpoint)
+        if commFreshness.oldestRevision == currentRevision {
+            consider(commFreshness.earliestExpiry)
+        }
+        return earliest
     }
 
     /// Exact indexed relationship sample for a caller that must exclude its own unsettled
@@ -3183,7 +3369,8 @@ package actor DomainAgentSessionLinkAuthority {
         _ linkIDs: Set<UUID>, reason: DomainAgentSessionLinkRevocationReason
     ) -> [DomainAgentSessionLinkRevocationNotice] {
         var notices: [DomainAgentSessionLinkRevocationNotice] = []
-        var freshnessChangedObservers: Set<DomainAgentSessionLinkEndpointIdentity> = []
+        var removedOutboundScopesByObserver: [DomainAgentSessionLinkEndpointIdentity: Set<UUID>] = [:]
+        var removedInboundScopesByTarget: [DomainAgentSessionLinkEndpointIdentity: Set<UUID>] = [:]
         let revokedAt = now()
 
         for linkID in linkIDs.sorted(by: { $0.uuidString < $1.uuidString }) {
@@ -3200,21 +3387,34 @@ package actor DomainAgentSessionLinkAuthority {
                 outboundLinksByEndpoint.removeValue(forKey: grant.observer)
                 activeObservers.remove(grant.observer)
             }
-            if grant.isObservation, let scopeID = grant.sourceScopeID,
-               var counts = outboundScopeCountsByObserver[grant.observer],
-               let current = counts[scopeID]
-            {
-                if current <= 1 {
-                    counts.removeValue(forKey: scopeID)
-                    if counts.isEmpty {
-                        outboundScopeCountsByObserver.removeValue(forKey: grant.observer)
+            if grant.isObservation, let scopeID = grant.sourceScopeID {
+                if var counts = outboundScopeCountsByObserver[grant.observer], let current = counts[scopeID] {
+                    if current <= 1 {
+                        counts.removeValue(forKey: scopeID)
+                        if counts.isEmpty {
+                            outboundScopeCountsByObserver.removeValue(forKey: grant.observer)
+                        } else {
+                            outboundScopeCountsByObserver[grant.observer] = counts
+                        }
+                        removedOutboundScopesByObserver[grant.observer, default: []].insert(scopeID)
                     } else {
+                        counts[scopeID] = current - 1
                         outboundScopeCountsByObserver[grant.observer] = counts
                     }
-                    freshnessChangedObservers.insert(grant.observer)
-                } else {
-                    counts[scopeID] = current - 1
-                    outboundScopeCountsByObserver[grant.observer] = counts
+                }
+                if var targetCounts = inboundScopeCountsByTarget[grant.target], let current = targetCounts[scopeID] {
+                    if current <= 1 {
+                        targetCounts.removeValue(forKey: scopeID)
+                        if targetCounts.isEmpty {
+                            inboundScopeCountsByTarget.removeValue(forKey: grant.target)
+                        } else {
+                            inboundScopeCountsByTarget[grant.target] = targetCounts
+                        }
+                        removedInboundScopesByTarget[grant.target, default: []].insert(scopeID)
+                    } else {
+                        targetCounts[scopeID] = current - 1
+                        inboundScopeCountsByTarget[grant.target] = targetCounts
+                    }
                 }
             }
             // Neutral evidence never receives a target name, even if another grant shares it.
@@ -3253,8 +3453,32 @@ package actor DomainAgentSessionLinkAuthority {
                 resumeWaiter(waiterID, outcome: .revoked(notice), includeTargets: false)
             }
         }
-        for observer in freshnessChangedObservers {
-            syncOutboundFreshness(for: observer)
+        let currentRevision = scopeConsent?.publicationRevision ?? 0
+        for (observer, removedScopes) in removedOutboundScopesByObserver {
+            if outboundScopeCountsByObserver[observer] == nil {
+                syncOutboundFreshness(for: observer)
+            } else if let cached = outboundFreshnessByObserver[observer],
+                      cached.consentRevision == currentRevision,
+                      cached.earliestExpiry.map({ $0 > revokedAt }) ?? true,
+                      cached.earliestExpiryScopeID.map({ !removedScopes.contains($0) }) ?? true
+            {
+                continue
+            } else {
+                syncOutboundFreshness(for: observer)
+            }
+        }
+        for (target, removedScopes) in removedInboundScopesByTarget {
+            if inboundScopeCountsByTarget[target] == nil {
+                syncInboundFreshness(for: target)
+            } else if let cached = inboundFreshnessByTarget[target],
+                      cached.consentRevision == currentRevision,
+                      cached.earliestExpiry.map({ $0 > revokedAt }) ?? true,
+                      cached.earliestExpiryScopeID.map({ !removedScopes.contains($0) }) ?? true
+            {
+                continue
+            } else {
+                syncInboundFreshness(for: target)
+            }
         }
 
         return notices
@@ -3352,6 +3576,9 @@ package actor DomainAgentSessionLinkAuthority {
         authorizationLinks.removeAll()
         outboundLinksByEndpoint.removeAll()
         outboundScopeCountsByObserver.removeAll()
+        outboundFreshnessByObserver.removeAll()
+        inboundScopeCountsByTarget.removeAll()
+        inboundFreshnessByTarget.removeAll()
         pendingReservations.removeAll()
         targets.removeAll()
         nextChangeSequenceBySession.removeAll()
