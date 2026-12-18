@@ -292,7 +292,7 @@ package enum AgentSessionLinkDeliveryReadiness {
 
     /// Every non-lifecycle blocker. Completed, cancelled, and failed prior runs are *not* blockers:
     /// a terminal run in a still-live session is idle and remains sendable.
-    private static func isTargetBusy(_ snapshot: Snapshot) -> Bool {
+    static func hasPendingWork(_ snapshot: Snapshot) -> Bool {
         snapshot.runStateIsActive
             || snapshot.terminalCommitInProgress
             || snapshot.mcpFollowUpRunPending
@@ -306,6 +306,10 @@ package enum AgentSessionLinkDeliveryReadiness {
             || snapshot.pendingSelfCompact
             || snapshot.stopInProgress
             || snapshot.backgroundCompactionSettling
+    }
+
+    private static func isTargetBusy(_ snapshot: Snapshot) -> Bool {
+        hasPendingWork(snapshot)
             || snapshot.hasWaitingPrompt
             || snapshot.hasPendingAskUser
             || snapshot.hasPendingUserInputRequest
