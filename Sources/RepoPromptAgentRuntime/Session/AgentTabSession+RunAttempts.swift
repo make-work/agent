@@ -204,21 +204,21 @@ package extension AgentTabSession {
         if kind == .toolActivity || kind == .interaction || stage == .waitingForInteraction
             || stage == .retrying || stage == .cancelling || retryIntent != .none
         {
-            quietLedger.noteOccurrence(owner: snapshot.ownership)
+            quietLedger.noteOccurrence(owner: snapshot.ownership, reason: .progress)
         }
     }
 
     /// Accepted synchronous task boundary only, never called by an unqualified provider callback.
     func noteAcceptedTaskInput() {
         guard let owner = activeRunOwnership, isCurrentRunAttemptForCurrentBinding(owner) else { return }
-        quietLedger.noteOccurrence(owner: owner)
+        quietLedger.noteOccurrence(owner: owner, reason: .taskInput)
     }
 
     /// Correlation owners call before a heuristic join can acquire an apparently exact UUID.
     /// Uses the existing irreversible attempt veto; diagnostic attribution is not authority.
     func noteUncertainToolCorrelation() {
         guard let owner = activeRunOwnership, isCurrentRunAttemptForCurrentBinding(owner) else { return }
-        quietLedger.noteOccurrence(owner: owner)
+        quietLedger.noteOccurrence(owner: owner, reason: .correlation)
     }
 
     var hasOwnPendingQuietInteraction: Bool {
@@ -266,7 +266,7 @@ package extension AgentTabSession {
             test_observeQuietSealEligibility?(normal)
         #endif
         guard isCurrentRunAttemptForCurrentBinding(owner) else { return }
-        if hasOwnPendingQuietInteraction { quietLedger.noteOccurrence(owner: owner) }
+        if hasOwnPendingQuietInteraction { quietLedger.noteOccurrence(owner: owner, reason: .interaction) }
         // Only positively routine candidates need a range. No history materialization or stored
         // array offset: binary-search the already ordered live suffix. Missing retained rows fail open.
         let start = normal && terminalState == .completed && !hasSuccessor ? quietLedger.candidateStartKey(owner: owner) : nil

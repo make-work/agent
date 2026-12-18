@@ -313,7 +313,7 @@ extension ACPAgentSessionController {
         let neutralAntigravityUpdate = provider.providerID == .antigravity
             && !antigravityToolUpdate && isAntigravityNeutralRawUpdate(update, incomingSessionID: params["sessionId"] as? String)
         if provider.providerID == .antigravity, !antigravityToolUpdate, !neutralAntigravityUpdate {
-            emitQuietSemanticUncertaintyIfCurrent(params: params)
+            emitQuietSemanticUncertaintyIfCurrent(params: params, rejectedUpdate: update["sessionUpdate"] as? String)
         }
         if update["sessionUpdate"] as? String == "config_option_update",
            provider.providerID != .antigravity || update["toolCallId"] == nil
@@ -465,6 +465,10 @@ extension ACPAgentSessionController {
                     $0["name"] is String && $0["description"] is String
                 } == true
         case "usage_update":
+            if let metadata = update["_meta"] {
+                return update.count == 4 && isTokenCount(update["used"]) && isTokenCount(update["size"])
+                    && isAntigravityTurnUsage(metadata)
+            }
             return update.keys.allSatisfy { ["sessionUpdate", "used", "size", "cost"].contains($0) }
                 && (update["used"] != nil || update["size"] != nil || update["cost"] != nil)
                 && (update["used"] == nil || update["used"] is Int)
@@ -480,6 +484,22 @@ extension ACPAgentSessionController {
         default:
             return false
         }
+    }
+
+    /// agy 1.5.32 reports final usage separately from its prompt response. Only this
+    /// closed accounting shape may pass without a semantic activity event.
+    private func isAntigravityTurnUsage(_ value: Any) -> Bool {
+        guard let metadata = value as? [String: Any], metadata.count == 1,
+              let antigravity = metadata["antigravity"] as? [String: Any], antigravity.count == 1,
+              let usage = antigravity["turnUsage"] as? [String: Any] else { return false }
+        let counters = ["inputTokens", "outputTokens", "cachedReadTokens", "cachedWriteTokens", "thoughtTokens", "totalTokens"]
+        return usage.count == counters.count && counters.allSatisfy { isTokenCount(usage[$0]) }
+    }
+
+    private func isTokenCount(_ value: Any?) -> Bool {
+        guard let number = value as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID(),
+              let count = number as? Int, count >= 0 else { return false }
+        return ["i", "q", "s", "l"].contains(String(cString: number.objCType))
     }
 
     private func noteAntigravityToolInventory(_ update: [String: Any], incomingSessionID: String?) {
@@ -525,14 +545,25 @@ extension ACPAgentSessionController {
         }
     }
 
-    private func emitQuietSemanticUncertaintyIfCurrent(params: [String: Any]) {
+    private func emitQuietSemanticUncertaintyIfCurrent(params: [String: Any], rejectedUpdate: String? = nil) {
         guard provider.providerID == .devin || provider.providerID == .antigravity,
               activePromptTurnID != nil,
               !suppressSessionLoadReplayUpdates else { return }
         if provider.providerID == .devin, let incomingSession = params["sessionId"] as? String, incomingSession != sessionID {
             return
         }
-        emit(.stream(AIStreamResult(type: "event", text: nil)))
+        var event = AIStreamResult(type: "event", text: nil)
+        event.antigravityQuietEvidence = switch rejectedUpdate {
+        case "usage_update": .rejectedUsage
+        case "agent_message_chunk": .rejectedMessage
+        case "agent_thought_chunk": .rejectedThought
+        case "session_info_update": .rejectedTitle
+        case "available_commands_update": .rejectedCommands
+        case "config_option_update": .rejectedConfig
+        case "current_mode_update": .rejectedMode
+        default: nil
+        }
+        emit(.stream(event))
     }
 
     /// Replaces the advertised command list for the notification's own session. An update without a
