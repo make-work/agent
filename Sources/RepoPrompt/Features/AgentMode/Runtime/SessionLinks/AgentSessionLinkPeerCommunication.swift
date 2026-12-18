@@ -377,13 +377,110 @@ enum AgentSessionLinkPeerCommunication {
         /// requery snapshot returns so tests can deterministically inject concurrent edits or
         /// peer enqueues inside the requery branch.
         static var test_duringProjectionCommunicationRequery: (@MainActor () async -> Void)?
+        /// Test hook invoked inside `sendPeerMessage` right after `authority.communicationProof`
+        /// returns so tests can hold a live proof issued at revision `r` across concurrent edits.
+        static var test_afterSendPeerMessageProof: (@MainActor (DomainAgentSessionCommunicationProof) async -> Void)?
     #endif
 
+    private struct PostAwaitCommunicationCheck {
+        let blockedNow: Set<DomainAgentSessionLinkReference>
+        let trackedNow: Set<DomainAgentSessionLinkEndpointIdentity>
+        let isStale: Bool
+    }
+
+    private final class CoalescedRefreshState {
+        var pendingEndpoints: Set<DomainAgentSessionLinkEndpointIdentity> = []
+        var pendingInvalidateCatalog = false
+        var task: Task<Void, Never>?
+    }
+
+    private static var coalescedRefreshByBridge: [ObjectIdentifier: CoalescedRefreshState] = [:]
+
+    /// Single authoritative post-await staleness predicate shared by both
+    /// `resolveCommunicationAfterProjectionAwait` and `refreshCommunicationProjection`.
+    /// Flags staleness whenever:
+    /// 1. The restoration exclusion set drifted,
+    /// 2. The live reducer's communication revision advanced past the snapshot, OR
+    /// 3. Unqueried tracked senders exist while the snapshot would advance the reducer's revision
+    ///    or carries a stale zero-peer page.
+    private static func evaluatePostAwaitCommunication(
+        bridge: AgentSessionLinkRuntimeBridge,
+        endpoint: DomainAgentSessionLinkEndpointIdentity,
+        snapshot: DomainAgentSessionLinkAuthority.CommunicationEndpointSnapshot?,
+        queriedPeers: Set<DomainAgentSessionLinkEndpointIdentity>,
+        blockedBefore: Set<DomainAgentSessionLinkReference>
+    ) -> PostAwaitCommunicationCheck {
+        let blockedNow = blockedRestoredReferences(for: endpoint.sessionID, bridge: bridge)
+        let liveReducer = bridge.passiveNoticesByObserver[endpoint]
+        let trackedNow = liveReducer?.trackedCommunicationPeerEndpoints(nowMonotonic: bridge.monotonicNow()) ?? []
+        let blockedDrifted = blockedNow != blockedBefore
+        let revisionBehindReducer = if let liveReducer, let snapshot {
+            snapshot.revision < liveReducer.communicationRevision
+        } else {
+            false
+        }
+        let unqueriedTrackedNeedsRequery = if let liveReducer, let snapshot {
+            !trackedNow.subtracting(queriedPeers).isEmpty
+                && (
+                    snapshot.revision > liveReducer.communicationRevision
+                        || (snapshot.page?.eligiblePeerCount ?? 0) == 0
+                )
+        } else {
+            false
+        }
+        return PostAwaitCommunicationCheck(
+            blockedNow: blockedNow,
+            trackedNow: trackedNow,
+            isStale: blockedDrifted || revisionBehindReducer || unqueriedTrackedNeedsRequery
+        )
+    }
+
+    /// Schedules one bounded, coalesced communication follow-up refresh when a pass discards due
+    /// to secondary drift, so endpoints converge without spinning indefinitely.
+    private static func scheduleCoalescedCommunicationRefresh(
+        bridge: AgentSessionLinkRuntimeBridge,
+        for endpoints: Set<DomainAgentSessionLinkEndpointIdentity>,
+        invalidateCatalog: Bool
+    ) {
+        guard !endpoints.isEmpty, !bridge.isFrozenForTermination, bridge.host != nil else { return }
+        let key = ObjectIdentifier(bridge)
+        let state = coalescedRefreshByBridge[key] ?? {
+            let created = CoalescedRefreshState()
+            coalescedRefreshByBridge[key] = created
+            return created
+        }()
+        state.pendingEndpoints.formUnion(endpoints)
+        state.pendingInvalidateCatalog = state.pendingInvalidateCatalog || invalidateCatalog
+        guard state.task == nil else { return }
+        state.task = Task { @MainActor [weak bridge] in
+            var remainingPasses = 2
+            while remainingPasses > 0 {
+                remainingPasses -= 1
+                guard let bridge, !bridge.isFrozenForTermination, bridge.host != nil else { break }
+                let batch = state.pendingEndpoints
+                let shouldInvalidate = state.pendingInvalidateCatalog
+                state.pendingEndpoints.removeAll()
+                state.pendingInvalidateCatalog = false
+                guard !batch.isEmpty else { break }
+                await refreshCommunicationProjection(
+                    bridge: bridge,
+                    for: batch,
+                    invalidateCatalog: shouldInvalidate,
+                    allowFollowUpSchedule: false
+                )
+                if state.pendingEndpoints.isEmpty { break }
+            }
+            state.task = nil
+            if state.pendingEndpoints.isEmpty {
+                coalescedRefreshByBridge.removeValue(forKey: key)
+            }
+        }
+    }
+
     /// Re-acquires ONE coherent communication snapshot (`page` + `peers` + `revision`) if the
-    /// blocked restoration set drifted, the reducer's communication revision advanced past the
-    /// pre-await snapshot, or newly tracked senders appeared across an await with a newer revision
-    /// or stale zero-peer page. NEVER relabels an older page with a newer revision, and returns
-    /// `nil` to discard the stale pass if a second drift occurs during re-query.
+    /// shared post-await staleness predicate flags drift. NEVER relabels an older page with a
+    /// newer revision; returns `nil` and schedules a bounded coalesced follow-up refresh if a
+    /// second drift occurs during re-query.
     static func resolveCommunicationAfterProjectionAwait(
         bridge: AgentSessionLinkRuntimeBridge,
         endpoint: DomainAgentSessionLinkEndpointIdentity,
@@ -395,158 +492,103 @@ enum AgentSessionLinkPeerCommunication {
         queriedPeers: Set<DomainAgentSessionLinkEndpointIdentity>,
         blocked: Set<DomainAgentSessionLinkReference>
     )? {
-        let blockedNow = blockedRestoredReferences(for: endpoint.sessionID, bridge: bridge)
-        let existing = bridge.passiveNoticesByObserver[endpoint]
-        let trackedAfter = existing?.trackedCommunicationPeerEndpoints(nowMonotonic: bridge.monotonicNow()) ?? []
-        let blockedDrifted = blockedNow != blockedBefore
-        let hasNewTracked = !trackedAfter.subtracting(queriedBefore).isEmpty
-        let revisionBehindReducer = if let existing, let current = snapshot {
-            current.revision < existing.communicationRevision
-        } else {
-            false
-        }
-        let needsTrackedRequery = if let existing, let current = snapshot {
-            hasNewTracked && (current.revision > existing.communicationRevision || (current.page?.eligiblePeerCount ?? 0) == 0)
-        } else {
-            false
-        }
-        guard blockedDrifted || revisionBehindReducer || needsTrackedRequery else {
+        let initial = evaluatePostAwaitCommunication(
+            bridge: bridge,
+            endpoint: endpoint,
+            snapshot: snapshot,
+            queriedPeers: queriedBefore,
+            blockedBefore: blockedBefore
+        )
+        guard initial.isStale else {
             return (snapshot, queriedBefore, blockedBefore)
         }
         let refreshed = await bridge.authority.communicationSnapshot(
             for: endpoint,
             limit: AgentSessionLinkPrompts.maximumPromptConnectionRows,
-            trackedPeerEndpoints: trackedAfter,
-            excludingReferences: blockedNow
+            trackedPeerEndpoints: initial.trackedNow,
+            excludingReferences: initial.blockedNow
         )
         #if DEBUG
             if let hook = test_duringProjectionCommunicationRequery {
                 await hook()
             }
         #endif
-        guard !bridge.isFrozenForTermination,
-              blockedRestoredReferences(for: endpoint.sessionID, bridge: bridge) == blockedNow
-        else {
+        guard !bridge.isFrozenForTermination else { return nil }
+        let postRequery = evaluatePostAwaitCommunication(
+            bridge: bridge,
+            endpoint: endpoint,
+            snapshot: refreshed,
+            queriedPeers: initial.trackedNow,
+            blockedBefore: initial.blockedNow
+        )
+        guard !postRequery.isStale else {
+            scheduleCoalescedCommunicationRefresh(bridge: bridge, for: [endpoint], invalidateCatalog: true)
             return nil
         }
-        // If another edit advanced the reducer's communication revision past our re-query, or
-        // enqueued an unqueried sender while our re-query would advance the reducer's revision,
-        // discard this stale pass rather than publishing or reconciling stale state.
-        if let liveReducer = bridge.passiveNoticesByObserver[endpoint] {
-            if refreshed.revision < liveReducer.communicationRevision {
-                return nil
-            }
-            if refreshed.revision > liveReducer.communicationRevision {
-                let trackedPostRequery = liveReducer.trackedCommunicationPeerEndpoints(
-                    nowMonotonic: bridge.monotonicNow()
-                )
-                if !trackedPostRequery.subtracting(trackedAfter).isEmpty {
-                    return nil
-                }
-            }
-        }
-        return (refreshed, trackedAfter, blockedNow)
+        return (refreshed, initial.trackedNow, initial.blockedNow)
     }
 
     /// Refreshes tool advertisement, prompt connection inventories, and any existing passive
     /// reducer for endpoints whose communication membership or eligibility changed — strictly
     /// O(endpoints.count), never entering the observation `presentationSnapshot` or menu lane.
-    /// Rechecks restoration exclusions and tracked senders after every await before publishing or
-    /// reconciling, reacquiring ONE coherent snapshot on drift and discarding stale passes.
+    /// Evaluates the shared post-await staleness predicate AFTER ALL awaits before publishing or
+    /// reconciling, reacquiring coherent snapshots within a bounded retry loop and scheduling a
+    /// bounded coalesced follow-up if drift persists.
     static func refreshCommunicationProjection(
         bridge: AgentSessionLinkRuntimeBridge,
         for endpoints: Set<DomainAgentSessionLinkEndpointIdentity>,
-        invalidateCatalog: Bool = true
+        invalidateCatalog: Bool = true,
+        allowFollowUpSchedule: Bool = true
     ) async {
         guard !endpoints.isEmpty, !bridge.isFrozenForTermination, let host = bridge.host else { return }
+        var needsFollowUp: Set<DomainAgentSessionLinkEndpointIdentity> = []
         for endpoint in endpoints {
             guard !bridge.isFrozenForTermination, bridge.host === host else { return }
             var blocked = blockedRestoredReferences(for: endpoint.sessionID, bridge: bridge)
             var queriedPeers = bridge.passiveNoticesByObserver[endpoint]?.trackedCommunicationPeerEndpoints(
                 nowMonotonic: bridge.monotonicNow()
             ) ?? []
-            var inputs = await bridge.authority.promptInventoryInputs(
-                for: endpoint,
-                communicationPageLimit: AgentSessionLinkPrompts.maximumPromptConnectionRows,
-                trackedPeerEndpoints: queriedPeers,
-                excludingReferences: blocked
-            )
-            guard !bridge.isFrozenForTermination, bridge.host === host else { return }
-            var effectiveComm = inputs.communication
-            let stamp = SurfaceStamp(
-                revision: effectiveComm.revision,
-                isAvailable: effectiveComm.isAvailable,
-                hasActivePeers: (effectiveComm.page?.eligiblePeerCount ?? 0) > 0,
-                blockedCount: blocked.count
-            )
-            if invalidateCatalog, bridge.lastPublishedCommunicationSurfaceByEndpoint[endpoint] != stamp {
-                bridge.lastPublishedCommunicationSurfaceByEndpoint[endpoint] = stamp
-                await bridge.toolAdvertisementInvalidator(endpoint.sessionID)
-                guard !bridge.isFrozenForTermination, bridge.host === host else { return }
-            }
-
-            // Recheck blocked set and tracked senders AFTER all awaits BEFORE publishing or reconciling!
-            let blockedAfter = blockedRestoredReferences(for: endpoint.sessionID, bridge: bridge)
-            let trackedAfter = bridge.passiveNoticesByObserver[endpoint]?.trackedCommunicationPeerEndpoints(
-                nowMonotonic: bridge.monotonicNow()
-            ) ?? []
-            let blockedDrifted = blockedAfter != blocked
-            let needsTrackedRequery: Bool = if let existing = bridge.passiveNoticesByObserver[endpoint] {
-                !trackedAfter.subtracting(queriedPeers).isEmpty
-                    && (
-                        effectiveComm.revision > existing.communicationRevision
-                            || (effectiveComm.page?.eligiblePeerCount ?? 0) == 0
-                    )
-            } else {
-                false
-            }
-            if blockedDrifted || needsTrackedRequery {
-                blocked = blockedAfter
-                queriedPeers = trackedAfter
-                inputs = await bridge.authority.promptInventoryInputs(
+            var resolvedInputs: DomainAgentSessionLinkAuthority.PromptInventoryInputs?
+            for attempt in 0 ..< 3 {
+                let fetched = await bridge.authority.promptInventoryInputs(
                     for: endpoint,
                     communicationPageLimit: AgentSessionLinkPrompts.maximumPromptConnectionRows,
                     trackedPeerEndpoints: queriedPeers,
                     excludingReferences: blocked
                 )
                 guard !bridge.isFrozenForTermination, bridge.host === host else { return }
-                effectiveComm = inputs.communication
-                // Discard stale pass if blocked set drifted again or reducer moved past our revision.
-                guard blockedRestoredReferences(for: endpoint.sessionID, bridge: bridge) == blocked else {
-                    continue
-                }
-                if let liveReducer = bridge.passiveNoticesByObserver[endpoint],
-                   effectiveComm.revision < liveReducer.communicationRevision
-                {
-                    continue
-                }
-                let refreshedStamp = SurfaceStamp(
+                let effectiveComm = fetched.communication
+                let stamp = SurfaceStamp(
                     revision: effectiveComm.revision,
                     isAvailable: effectiveComm.isAvailable,
                     hasActivePeers: (effectiveComm.page?.eligiblePeerCount ?? 0) > 0,
                     blockedCount: blocked.count
                 )
-                if invalidateCatalog, bridge.lastPublishedCommunicationSurfaceByEndpoint[endpoint] != refreshedStamp {
-                    bridge.lastPublishedCommunicationSurfaceByEndpoint[endpoint] = refreshedStamp
+                if invalidateCatalog, bridge.lastPublishedCommunicationSurfaceByEndpoint[endpoint] != stamp {
+                    bridge.lastPublishedCommunicationSurfaceByEndpoint[endpoint] = stamp
                     await bridge.toolAdvertisementInvalidator(endpoint.sessionID)
                     guard !bridge.isFrozenForTermination, bridge.host === host else { return }
-                    guard blockedRestoredReferences(for: endpoint.sessionID, bridge: bridge) == blocked else {
-                        continue
-                    }
-                    if let liveReducer = bridge.passiveNoticesByObserver[endpoint],
-                       effectiveComm.revision < liveReducer.communicationRevision
-                    {
-                        continue
-                    }
+                }
+                let check = evaluatePostAwaitCommunication(
+                    bridge: bridge,
+                    endpoint: endpoint,
+                    snapshot: effectiveComm,
+                    queriedPeers: queriedPeers,
+                    blockedBefore: blocked
+                )
+                if !check.isStale {
+                    resolvedInputs = fetched
+                    break
+                }
+                blocked = check.blockedNow
+                queriedPeers = check.trackedNow
+                if attempt == 2 {
+                    needsFollowUp.insert(endpoint)
                 }
             }
-
+            guard let inputs = resolvedInputs else { continue }
+            let effectiveComm = inputs.communication
             guard let currentCandidate = host.agentSessionLinkCandidate(for: endpoint, includeLocation: false) else {
-                continue
-            }
-            if let liveReducer = bridge.passiveNoticesByObserver[endpoint],
-               effectiveComm.revision < liveReducer.communicationRevision
-            {
                 continue
             }
             var lookupIDs = Set(inputs.outbound.items.map(\.targetSessionID))
@@ -571,15 +613,8 @@ enum AgentSessionLinkPeerCommunication {
             // message) using the exact same verified coherent snapshot, without allocating reducers
             // for idle Messages-only pairs.
             if var notices = bridge.passiveNoticesByObserver[endpoint] {
-                let postCensus = effectiveComm.peers.isEmpty
-                    || (bridge.bookkeepingByReference.restoredBySessionID[endpoint.sessionID]?.isEmpty ?? true)
-                    ? nil
-                    : RestorationCensus.capture(bridge: bridge)
                 let commPeers = effectiveComm.peers.compactMap { peer -> AgentSessionLinkPassiveStatusNotices.CommunicationPeer? in
-                    let allowed = peer.references.filter { ref in
-                        guard let postCensus, let record = bridge.bookkeepingByReference[ref] else { return true }
-                        return postCensus.allows(record)
-                    }
+                    let allowed = peer.references.filter { !blocked.contains($0) }
                     guard !allowed.isEmpty else { return nil }
                     return AgentSessionLinkPassiveStatusNotices.CommunicationPeer(
                         endpoint: peer.endpoint,
@@ -615,6 +650,13 @@ enum AgentSessionLinkPeerCommunication {
                     host.agentSessionLinkPublishPassiveStatusNotices(nextSnapshot, to: endpoint)
                 }
             }
+        }
+        if allowFollowUpSchedule, !needsFollowUp.isEmpty {
+            scheduleCoalescedCommunicationRefresh(
+                bridge: bridge,
+                for: needsFollowUp,
+                invalidateCatalog: invalidateCatalog
+            )
         }
     }
 
@@ -745,6 +787,11 @@ enum AgentSessionLinkPeerCommunication {
         ) else {
             return bridge.isFrozenForTermination ? .shuttingDown : .unavailable
         }
+        #if DEBUG
+            if let hook = test_afterSendPeerMessageProof {
+                await hook(finalProof)
+            }
+        #endif
 
         // No `await` below this line: verify origin, endpoints, restoration gate, Computer Use wall,
         // live proof, capacity/spacing, and enqueue synchronously in O(1), then snapshot & publish
@@ -802,10 +849,8 @@ enum AgentSessionLinkPeerCommunication {
 
         if didMutate || didPrune, bridge.passiveNoticesByObserver[finalProof.recipient] != nil {
             bridge.passiveNoticesByObserver[finalProof.recipient]!.prepareSnapshotOutsideLock(nowMonotonic: monotonic)
-            if didMutate {
-                let updatedSnapshot = bridge.passiveNoticesByObserver[finalProof.recipient]!.snapshot
-                bridge.publishPassiveNotices(updatedSnapshot, to: finalProof.recipient)
-            }
+            let updatedSnapshot = bridge.passiveNoticesByObserver[finalProof.recipient]!.snapshot
+            bridge.publishPassiveNotices(updatedSnapshot, to: finalProof.recipient)
         }
         switch enqueueResult {
         case .accepted:
