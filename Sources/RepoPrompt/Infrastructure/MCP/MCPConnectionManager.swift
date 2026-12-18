@@ -933,6 +933,7 @@ actor ServerNetworkManager: MCPServerConnectionHost {
         var debugAfterLegacyCleanupWaiterCapture: (@Sendable (UUID) async -> Void)?
         var debugAnyActiveSessionLinkEndpointsForTesting: Set<DomainAgentSessionLinkEndpointIdentity>?
         var debugOutboundSessionLinkEndpointsForTesting: Set<DomainAgentSessionLinkEndpointIdentity>?
+        var debugBeforeSessionLinkCatalogRevalidationForTesting: (@Sendable () async -> Void)?
     #endif
 
     /// Invalidates queued internal-management admission only for this connection.

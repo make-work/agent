@@ -35,6 +35,12 @@ package struct AgentSessionLinkToolSurface: Hashable {
         self.routes = routes.isEmpty || routes.contains(.full) ? .full : routes
     }
 
+    /// Returns `nil` (fail-closed) when `routes` is empty instead of expanding to `.full`.
+    package init?(activeRoutes routes: Routes) {
+        guard !routes.isEmpty else { return nil }
+        self.routes = routes.contains(.full) ? .full : routes
+    }
+
     /// No exact Agent route (including external/headless callers) retains the legacy definition.
     /// A later session-local activation may select `.full` without changing link authority.
     package init(hasAnyActiveLink: Bool, hasActiveOutboundLink: Bool) {
@@ -217,7 +223,7 @@ package struct AgentSessionLinkToolSurface: Hashable {
         if routes.contains(.inboundObservation) {
             parts.append("contact a linked overseer (`request_attention`, `message_overseer`)")
         }
-        if routes.contains(.laneCreation) && !routes.contains(.outboundRestricted) {
+        if routes.contains(.laneCreation), !routes.contains(.outboundRestricted) {
             parts.append("create a managed lane (`create_lane`)")
         }
         let joined = parts.joined(separator: "; ")

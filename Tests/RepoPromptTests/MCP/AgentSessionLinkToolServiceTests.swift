@@ -6113,7 +6113,8 @@ final class AgentSessionLinkPeerMessagingIntegrationTests: XCTestCase {
 
         // 1. Peer-only Messages/Messages: peerOnly surface, ZERO outbound observation.
         try await h.pairEdit(a, b, first: .messages, second: .messages)
-        let peerSurface = await h.authority.agentSessionLinkToolSurface(for: a.domainEndpoint)
+        let rawPeerSurface = await h.authority.agentSessionLinkToolSurface(for: a.domainEndpoint)
+        let peerSurface = try XCTUnwrap(rawPeerSurface)
         XCTAssertEqual(peerSurface, .peerOnly)
         XCTAssertFalse(peerSurface.routes.isEmpty)
         XCTAssertFalse(peerSurface.routes.contains(.outboundObserve))
@@ -6122,7 +6123,8 @@ final class AgentSessionLinkPeerMessagingIntegrationTests: XCTestCase {
 
         // 2. Inbound-only Observe (C observes B, B has messages): B gets peerCommunication + inboundObservation, NO laneCreation.
         try await h.pairEdit(c, b, first: .observe, second: .messages)
-        let inboundObserveSurface = await h.authority.agentSessionLinkToolSurface(for: b.domainEndpoint)
+        let rawInboundObserveSurface = await h.authority.agentSessionLinkToolSurface(for: b.domainEndpoint)
+        let inboundObserveSurface = try XCTUnwrap(rawInboundObserveSurface)
         XCTAssertTrue(inboundObserveSurface.routes.contains(.peerCommunication))
         XCTAssertTrue(inboundObserveSurface.routes.contains(.inboundObservation))
         XCTAssertFalse(inboundObserveSurface.routes.contains(.laneCreation))
@@ -6130,7 +6132,8 @@ final class AgentSessionLinkPeerMessagingIntegrationTests: XCTestCase {
 
         // 3. Inbound-only Manage (D manages A, A has messages): A gains laneCreation, still NO outboundObserve.
         try await h.pairEdit(d, a, first: .manage, second: .messages)
-        let inboundManageSurface = await h.authority.agentSessionLinkToolSurface(for: a.domainEndpoint)
+        let rawInboundManageSurface = await h.authority.agentSessionLinkToolSurface(for: a.domainEndpoint)
+        let inboundManageSurface = try XCTUnwrap(rawInboundManageSurface)
         XCTAssertTrue(inboundManageSurface.routes.contains(.peerCommunication))
         XCTAssertTrue(inboundManageSurface.routes.contains(.inboundObservation))
         XCTAssertTrue(inboundManageSurface.routes.contains(.laneCreation))

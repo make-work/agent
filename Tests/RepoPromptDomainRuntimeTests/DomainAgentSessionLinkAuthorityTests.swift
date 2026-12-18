@@ -3887,8 +3887,10 @@ extension DomainAgentSessionLinkAuthorityTests {
         let obsRes = try await authority.reservePairEdit(expected: state2, edit: .confirm(first: .observe, second: .messages))
         let obsSeed = DomainAgentSessionLinkObservationSeed(endpoint: b, snapshot: makeSnapshot(sessionID: b.sessionID), sourcePublicationSequence: 1)
         _ = try await authority.commitPairEdit(obsRes, seeds: [obsRes.additions[0].linkID: obsSeed])
-        let surfaceAObs = await authority.agentSessionLinkToolSurface(for: a)
-        let surfaceBObs = await authority.agentSessionLinkToolSurface(for: b)
+        let rawSurfaceAObs = await authority.agentSessionLinkToolSurface(for: a)
+        let rawSurfaceBObs = await authority.agentSessionLinkToolSurface(for: b)
+        let surfaceAObs = try XCTUnwrap(rawSurfaceAObs)
+        let surfaceBObs = try XCTUnwrap(rawSurfaceBObs)
         XCTAssertEqual(surfaceAObs, .init(routes: [.outboundObserve, .peerCommunication]))
         XCTAssertEqual(surfaceBObs, .init(routes: [.inboundObservation, .peerCommunication]))
         XCTAssertFalse(surfaceAObs.offeredOperations.contains("create_lane"))
@@ -3913,7 +3915,8 @@ extension DomainAgentSessionLinkAuthorityTests {
             target: restrictedTarget,
             capabilities: DomainAgentSessionLinkCapability.version1
         )
-        let restrictedSurface = await authority.agentSessionLinkToolSurface(for: observer)
+        let rawRestrictedSurface = await authority.agentSessionLinkToolSurface(for: observer)
+        let restrictedSurface = try XCTUnwrap(rawRestrictedSurface)
         XCTAssertEqual(restrictedSurface, .init(routes: [.outboundRestricted]))
         XCTAssertFalse(restrictedSurface.offeredOperations.contains("message"))
 
@@ -3922,7 +3925,8 @@ extension DomainAgentSessionLinkAuthorityTests {
         let state = try XCTUnwrap(rawState)
         let res = try await authority.reservePairEdit(expected: state, edit: .confirm(first: .messages, second: .messages))
         _ = try await authority.commitPairEdit(res)
-        let combinedSurface = await authority.agentSessionLinkToolSurface(for: observer)
+        let rawCombinedSurface = await authority.agentSessionLinkToolSurface(for: observer)
+        let combinedSurface = try XCTUnwrap(rawCombinedSurface)
         XCTAssertEqual(combinedSurface, .init(routes: [.outboundRestricted, .peerCommunication]))
         XCTAssertTrue(combinedSurface.offeredOperations.contains("message"))
     }
@@ -3988,9 +3992,14 @@ extension DomainAgentSessionLinkAuthorityTests {
     func testPeerPageProofAndDualRevisionMembershipProofCatchOffPrefixRevocationScopeExpiryAndZeroRow() async throws {
         final class TestClock: @unchecked Sendable {
             private let lock = NSLock()
-            private var value = Date(timeIntervalSince1970: 1_000)
-            func now() -> Date { lock.withLock { value } }
-            func set(_ next: Date) { lock.withLock { value = next } }
+            private var value = Date(timeIntervalSince1970: 1000)
+            func now() -> Date {
+                lock.withLock { value }
+            }
+
+            func set(_ next: Date) {
+                lock.withLock { value = next }
+            }
         }
         let clock = TestClock()
         let authority = makeAuthority(now: { clock.now() })
@@ -4099,8 +4108,8 @@ extension DomainAgentSessionLinkAuthorityTests {
         // Add 10,000 unrelated Messages pairs.
         var unrelatedEligibility: [UUID: DomainAgentSessionLinkEndpointIdentity?] = [:]
         var unrelatedPairs: [(DomainAgentSessionLinkEndpointIdentity, DomainAgentSessionLinkEndpointIdentity)] = []
-        unrelatedPairs.reserveCapacity(10_000)
-        for index in 0 ..< 10_000 {
+        unrelatedPairs.reserveCapacity(10000)
+        for index in 0 ..< 10000 {
             let left = makeEndpoint(windowID: 10 + (index % 5))
             let right = makeEndpoint(windowID: 20 + (index % 5))
             unrelatedPairs.append((left, right))
@@ -4138,6 +4147,82 @@ extension DomainAgentSessionLinkAuthorityTests {
         XCTAssertEqual(promptSnap.peers.count, 1)
         XCTAssertLessThanOrEqual(afterPrompt - beforePrompt, 13, "bounded prompt snapshot must not enumerate all 73 peers")
 
+        // 3b. Non-empty `excludingReferences` (one off-page excluded grant on the 73-neighbor hub!)
+        //     must STILL keep zero-limit snapshots & proofs at 0 hub scans and 12-row discovery
+        //     strictly bounded to <= offset + limit + |excluded| (NEVER scanning all 73 peers!).
+        let sortedHubPeers = hubPeers.sorted { $0.sessionID.uuidString < $1.sessionID.uuidString }
+        let offPagePeer = try XCTUnwrap(sortedHubPeers.last)
+        let onPagePeer = try XCTUnwrap(sortedHubPeers.first)
+        let rawOffPageProof = await authority.communicationProof(sender: hub, destinationSessionID: offPagePeer.sessionID)
+        let offPageProof = try XCTUnwrap(rawOffPageProof)
+        let rawOnPageProof = await authority.communicationProof(sender: hub, destinationSessionID: onPagePeer.sessionID)
+        let onPageProof = try XCTUnwrap(rawOnPageProof)
+        let offPageExcluded: Set<DomainAgentSessionLinkReference> = [offPageProof.reference]
+        let onPageExcluded: Set<DomainAgentSessionLinkReference> = [onPageProof.reference]
+
+        let beforeZeroExcl = await authority.test_communicationPeerScanVisits
+        let zeroSnapExcl = await authority.communicationSnapshot(
+            for: hub,
+            limit: 0,
+            trackedPeerEndpoints: [],
+            excludingReferences: offPageExcluded
+        )
+        let afterZeroExcl = await authority.test_communicationPeerScanVisits
+        XCTAssertEqual(zeroSnapExcl.page?.eligiblePeerCount, 72)
+        XCTAssertEqual(afterZeroExcl - beforeZeroExcl, 0, "limit == 0 with non-empty excludingReferences must do 0 hub scans")
+
+        let beforeProofExcl = await authority.test_communicationPeerScanVisits
+        let validProofWithExcl = await authority.communicationProof(
+            sender: targetPeer,
+            destinationSessionID: hub.sessionID,
+            excludingReferences: offPageExcluded
+        )
+        let unwrappedValidProof = try XCTUnwrap(validProofWithExcl)
+        let reproofWithExcl = await authority.communicationProof(
+            forReference: unwrappedValidProof.reference,
+            direction: unwrappedValidProof.direction,
+            membershipGeneration: unwrappedValidProof.membershipGeneration,
+            sender: targetPeer,
+            recipient: hub,
+            excludingReferences: offPageExcluded
+        )
+        let afterProofExcl = await authority.test_communicationPeerScanVisits
+        XCTAssertNotNil(reproofWithExcl)
+        XCTAssertEqual(afterProofExcl - beforeProofExcl, 0, "communicationProof and reproof with unrelated excluded refs must do 0 hub scans")
+
+        let beforePageOffExcl = await authority.test_communicationPeerScanVisits
+        let pageOffExcl = await authority.communicationPage(
+            for: hub,
+            offset: 0,
+            limit: 12,
+            excludingReferences: offPageExcluded
+        )
+        let afterPageOffExcl = await authority.test_communicationPeerScanVisits
+        XCTAssertEqual(pageOffExcl?.eligiblePeerCount, 72)
+        XCTAssertEqual(pageOffExcl?.items.count, 12)
+        XCTAssertLessThanOrEqual(
+            afterPageOffExcl - beforePageOffExcl,
+            13,
+            "12-row page with 1 off-page excluded ref must stay <= offset + limit + |excluded|, never 73"
+        )
+
+        let beforePageOnExcl = await authority.test_communicationPeerScanVisits
+        let pageOnExcl = await authority.communicationPage(
+            for: hub,
+            offset: 0,
+            limit: 12,
+            excludingReferences: onPageExcluded
+        )
+        let afterPageOnExcl = await authority.test_communicationPeerScanVisits
+        XCTAssertEqual(pageOnExcl?.eligiblePeerCount, 72)
+        XCTAssertEqual(pageOnExcl?.items.count, 12)
+        XCTAssertFalse(pageOnExcl?.items.contains { $0.endpoint == onPagePeer } ?? true)
+        XCTAssertLessThanOrEqual(
+            afterPageOnExcl - beforePageOnExcl,
+            13,
+            "12-row page with 1 on-page excluded ref must stay <= offset + limit + |excluded|, never 73"
+        )
+
         // 4. Sparse presentationSnapshot on one unrelated endpoint must not scan the 10,000 Messages pairs!
         let sparse = makeEndpoint(windowID: 99)
         let beforePres = await authority.test_communicationPeerScanVisits
@@ -4145,5 +4230,320 @@ extension DomainAgentSessionLinkAuthorityTests {
         let afterPres = await authority.test_communicationPeerScanVisits
         XCTAssertTrue(pres.endpoints.isEmpty)
         XCTAssertEqual(afterPres - beforePres, 0, "unrelated presentationSnapshot must stay O(1) across 10,000 Messages pairs")
+
+        // 5. Partial exclusion on an on-page pair (two directional grants, exclude only one)
+        //    preserves the surviving direction's exact yourLevel/peerLevel semantics!
+        let partialPeer = sortedHubPeers[1]
+        let rawPartialPairState = await authority.pairState(between: hub, and: partialPeer)
+        let partialPairState = try XCTUnwrap(rawPartialPairState)
+        let partialRes = try await authority.reservePairEdit(
+            expected: partialPairState,
+            edit: .confirm(first: .observe, second: .manage)
+        )
+        var partialSeeds: [UUID: DomainAgentSessionLinkObservationSeed] = [:]
+        for addition in partialRes.additions where addition.level != .messages {
+            partialSeeds[addition.linkID] = DomainAgentSessionLinkObservationSeed(
+                endpoint: addition.target,
+                snapshot: makeSnapshot(sessionID: addition.target.sessionID),
+                sourcePublicationSequence: 1
+            )
+        }
+        let partialCommitted = try await authority.commitPairEdit(partialRes, seeds: partialSeeds)
+        let hubToPartialGrant = try XCTUnwrap(
+            partialCommitted.activations.map(\.grant).first { $0.observer == hub && $0.target == partialPeer }
+        )
+        let partialPage = await authority.communicationPage(
+            for: hub,
+            offset: 0,
+            limit: 12,
+            excludingReferences: [hubToPartialGrant.reference]
+        )
+        let partialRow = try XCTUnwrap(partialPage?.items.first { $0.endpoint == partialPeer })
+        XCTAssertEqual(partialPage?.eligiblePeerCount, 73, "partially excluded peer remains eligible via surviving direction")
+        XCTAssertEqual(partialRow.yourLevel, .messages, "excluding hub->peer observe grant must downgrade yourLevel to .messages")
+        XCTAssertEqual(partialRow.peerLevel, .manage, "surviving peer->hub manage grant must keep peerLevel == .manage")
+    }
+
+    func testHubObserveTeardownAndConsentRefreshAvoidQuadraticAndUnscopedScans() async throws {
+        let baseDate = Date(timeIntervalSince1970: 1000)
+        let authority = makeAuthority(now: { baseDate })
+        let consent = DomainDelegationScopeLinkConsent()
+        let installed = await authority.installScopeConsent(consent)
+        XCTAssertTrue(installed)
+
+        // 1. Unscoped 73-link Observe hub: ZERO outbound freshness syncs on insert AND bulk teardown!
+        let unscopedHub = makeEndpoint(windowID: 1)
+        let unscopedTargets = (0 ..< 73).map { makeEndpoint(windowID: ($0 % 4) + 2) }
+        let syncBeforeUnscoped = await authority.test_outboundFreshnessSyncCalls
+        let visitsBeforeUnscoped = await authority.test_outboundFreshnessScopeVisits
+        for target in unscopedTargets {
+            _ = try await activateLink(authority, observer: unscopedHub, target: target)
+        }
+        _ = await authority.invalidateSession(sessionID: unscopedHub.sessionID, reason: .sessionDeleted)
+        let syncAfterUnscoped = await authority.test_outboundFreshnessSyncCalls
+        let visitsAfterUnscoped = await authority.test_outboundFreshnessScopeVisits
+        XCTAssertEqual(syncAfterUnscoped - syncBeforeUnscoped, 0, "unscoped 73-link Observe hub must never invoke syncOutboundFreshness")
+        XCTAssertEqual(visitsAfterUnscoped - visitsBeforeUnscoped, 0, "unscoped 73-link Observe hub must do zero scope scans")
+
+        // 2. Scoped 73-link Observe hub (1 shared scope): 1 sync on insert + 1 batched sync on bulk teardown!
+        let scopedHubShared = makeEndpoint(windowID: 10)
+        let sharedTargets = (0 ..< 73).map { makeEndpoint(windowID: 11 + ($0 % 4)) }
+        let sharedScopeID = UUID()
+        consent.replace([
+            DomainDelegationScopeGrant(
+                id: sharedScopeID,
+                granteeSessionID: scopedHubShared.sessionID,
+                kind: .allSessions,
+                capabilities: [.observe, .control, .restructure],
+                guardrails: DomainDelegationScopeGuardrails(expiresAt: baseDate.addingTimeInterval(300)),
+                origin: .user,
+                grantedAt: baseDate,
+                unrestricted: true
+            )
+        ])
+        let syncBeforeSharedInsert = await authority.test_outboundFreshnessSyncCalls
+        let visitsBeforeSharedInsert = await authority.test_outboundFreshnessScopeVisits
+        for target in sharedTargets {
+            _ = try await activateLink(
+                authority,
+                observer: scopedHubShared,
+                target: target,
+                capabilities: DomainAgentSessionLinkCapability.version1,
+                sourceScopeID: sharedScopeID
+            )
+        }
+        let syncAfterSharedInsert = await authority.test_outboundFreshnessSyncCalls
+        let visitsAfterSharedInsert = await authority.test_outboundFreshnessScopeVisits
+        XCTAssertEqual(syncAfterSharedInsert - syncBeforeSharedInsert, 1, "73 links sharing one scope must sync freshness once on insert")
+        XCTAssertEqual(visitsAfterSharedInsert - visitsBeforeSharedInsert, 1)
+
+        let syncBeforeSharedTeardown = await authority.test_outboundFreshnessSyncCalls
+        let visitsBeforeSharedTeardown = await authority.test_outboundFreshnessScopeVisits
+        _ = await authority.invalidateSession(sessionID: scopedHubShared.sessionID, reason: .sessionDeleted)
+        let syncAfterSharedTeardown = await authority.test_outboundFreshnessSyncCalls
+        let visitsAfterSharedTeardown = await authority.test_outboundFreshnessScopeVisits
+        XCTAssertEqual(syncAfterSharedTeardown - syncBeforeSharedTeardown, 1, "bulk teardown must batch freshness sync once per observer")
+        XCTAssertEqual(visitsAfterSharedTeardown - visitsBeforeSharedTeardown, 0)
+
+        // 3. Scoped 73-link Observe hub (73 distinct scopes): bulk teardown batches 1 sync with 0 scope visits (never N(N-1)/2 = 2628)!
+        let scopedHubDistinct = makeEndpoint(windowID: 20)
+        let distinctTargets = (0 ..< 73).map { makeEndpoint(windowID: 21 + ($0 % 4)) }
+        let distinctScopeIDs = distinctTargets.map { _ in UUID() }
+        consent.replace(zip(distinctTargets, distinctScopeIDs).map { target, scopeID in
+            DomainDelegationScopeGrant(
+                id: scopeID,
+                granteeSessionID: scopedHubDistinct.sessionID,
+                kind: .session(targetSessionID: target.sessionID),
+                capabilities: [.observe, .control, .restructure],
+                guardrails: DomainDelegationScopeGuardrails(expiresAt: baseDate.addingTimeInterval(300)),
+                origin: .user,
+                grantedAt: baseDate,
+                unrestricted: true
+            )
+        })
+        for (target, scopeID) in zip(distinctTargets, distinctScopeIDs) {
+            _ = try await activateLink(
+                authority,
+                observer: scopedHubDistinct,
+                target: target,
+                capabilities: DomainAgentSessionLinkCapability.version1,
+                sourceScopeID: scopeID
+            )
+        }
+        let syncBeforeDistinctTeardown = await authority.test_outboundFreshnessSyncCalls
+        let visitsBeforeDistinctTeardown = await authority.test_outboundFreshnessScopeVisits
+        _ = await authority.invalidateSession(sessionID: scopedHubDistinct.sessionID, reason: .sessionDeleted)
+        let syncAfterDistinctTeardown = await authority.test_outboundFreshnessSyncCalls
+        let visitsAfterDistinctTeardown = await authority.test_outboundFreshnessScopeVisits
+        XCTAssertEqual(syncAfterDistinctTeardown - syncBeforeDistinctTeardown, 1, "bulk teardown of 73 distinct scopes must sync once, not 73 times")
+        XCTAssertEqual(visitsAfterDistinctTeardown - visitsBeforeDistinctTeardown, 0, "bulk teardown must avoid O(N^2) scope rebuilding")
+
+        // 4. Consent refresh visits ONLY observers with active scoped observation links (zero visits for 50 unscoped observers!).
+        for index in 0 ..< 50 {
+            let obs = makeEndpoint(windowID: 30 + (index % 5))
+            let tgt = makeEndpoint(windowID: 40 + (index % 5))
+            _ = try await activateLink(authority, observer: obs, target: tgt)
+        }
+        let scopedObsA = makeEndpoint(windowID: 50)
+        let scopedTgtA = makeEndpoint(windowID: 51)
+        let scopedObsB = makeEndpoint(windowID: 52)
+        let scopedTgtB = makeEndpoint(windowID: 53)
+        let scopeA = UUID()
+        let scopeB = UUID()
+        consent.replace([
+            DomainDelegationScopeGrant(
+                id: scopeA,
+                granteeSessionID: scopedObsA.sessionID,
+                kind: .session(targetSessionID: scopedTgtA.sessionID),
+                capabilities: [.observe, .control, .restructure],
+                guardrails: DomainDelegationScopeGuardrails(expiresAt: baseDate.addingTimeInterval(300)),
+                origin: .user,
+                grantedAt: baseDate,
+                unrestricted: true
+            ),
+            DomainDelegationScopeGrant(
+                id: scopeB,
+                granteeSessionID: scopedObsB.sessionID,
+                kind: .session(targetSessionID: scopedTgtB.sessionID),
+                capabilities: [.observe, .control, .restructure],
+                guardrails: DomainDelegationScopeGuardrails(expiresAt: baseDate.addingTimeInterval(300)),
+                origin: .user,
+                grantedAt: baseDate,
+                unrestricted: true
+            )
+        ])
+        _ = try await activateLink(
+            authority,
+            observer: scopedObsA,
+            target: scopedTgtA,
+            capabilities: DomainAgentSessionLinkCapability.version1,
+            sourceScopeID: scopeA
+        )
+        _ = try await activateLink(
+            authority,
+            observer: scopedObsB,
+            target: scopedTgtB,
+            capabilities: DomainAgentSessionLinkCapability.version1,
+            sourceScopeID: scopeB
+        )
+
+        let syncBeforeConsentRefresh = await authority.test_outboundFreshnessSyncCalls
+        let visitsBeforeConsentRefresh = await authority.test_outboundFreshnessScopeVisits
+        _ = await authority.refreshCommunicationConsent()
+        let syncAfterConsentRefresh = await authority.test_outboundFreshnessSyncCalls
+        let visitsAfterConsentRefresh = await authority.test_outboundFreshnessScopeVisits
+        XCTAssertEqual(
+            syncAfterConsentRefresh - syncBeforeConsentRefresh,
+            2,
+            "refreshCommunicationConsent must visit only the 2 scoped observers, never the 50 unscoped observers"
+        )
+        XCTAssertEqual(visitsAfterConsentRefresh - visitsBeforeConsentRefresh, 2)
+    }
+
+    func testAtomicCatalogSurfaceFailsClosedOnSynchronousReadinessWithdrawalWithoutExpandingToFull() async throws {
+        let authority = makeAuthority()
+        let caller = makeEndpoint(windowID: 1)
+        let peer = makeEndpoint(windowID: 2)
+        _ = await authority.updateCommunicationEligibility([caller.sessionID: caller, peer.sessionID: peer])
+        let rawState = await authority.pairState(between: caller, and: peer)
+        let state = try XCTUnwrap(rawState)
+        let res = try await authority.reservePairEdit(expected: state, edit: .confirm(first: .messages, second: .messages))
+        _ = try await authority.commitPairEdit(res)
+
+        // While live: atomic snapshot reports peer-only surface, never `.full`.
+        let liveSnap = await authority.catalogSurfaceSnapshot(for: caller)
+        XCTAssertTrue(liveSnap.hasActiveCommunication)
+        XCTAssertTrue(liveSnap.hasAnyActiveLink)
+        XCTAssertFalse(liveSnap.hasActiveOutboundLink)
+        XCTAssertEqual(liveSnap.derivedSurface, .peerOnly)
+        XCTAssertNil(AgentSessionLinkToolSurface(activeRoutes: []), "empty active routes must never expand to .full")
+
+        // Synchronous readiness withdrawal BEFORE authority audit (`communicationRevision` unchanged!):
+        // atomic catalog surface MUST fail closed with `derivedSurface == nil`, NEVER promoting to `.full`!
+        let revBefore = liveSnap.communicationRevision
+        _ = authority.communicationReadiness.sample([peer.sessionID: nil])
+        let withdrawnSnap = await authority.catalogSurfaceSnapshot(for: caller)
+        XCTAssertEqual(withdrawnSnap.communicationRevision, revBefore, "synchronous readiness loss precedes actor revision bump")
+        XCTAssertFalse(withdrawnSnap.hasActiveCommunication)
+        XCTAssertFalse(withdrawnSnap.hasAnyActiveLink)
+        XCTAssertNil(withdrawnSnap.derivedSurface, "empty routes after readiness loss must return nil, never .full")
+        XCTAssertNotEqual(withdrawnSnap, liveSnap, "revalidation must detect synchronous readiness withdrawal")
+        let surfaceAfterLoss = await authority.agentSessionLinkToolSurface(for: caller)
+        XCTAssertNil(surfaceAfterLoss, "agentSessionLinkToolSurface must return nil on empty active routes, never .full")
+    }
+
+    func testOffPageScopedOutboundZeroRowProofFailsClosedAfterExpiryAndConsentRefreshBeforeRemoval() async throws {
+        final class ClockBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var value = Date(timeIntervalSince1970: 1000)
+            func now() -> Date {
+                lock.withLock { value }
+            }
+
+            func set(_ next: Date) {
+                lock.withLock { value = next }
+            }
+        }
+        let clock = ClockBox()
+        let authority = makeAuthority(now: { clock.now() })
+        let consent = DomainDelegationScopeLinkConsent()
+        let installed = await authority.installScopeConsent(consent)
+        XCTAssertTrue(installed)
+
+        let observer = makeEndpoint(windowID: 1)
+        // Deliberately leave `ineligibleTarget` communication-ineligible so `observer-ineligibleTarget`
+        // is NOT in `communication.scopedPairs` and `refreshCommunicationConsent` does not bump revisions!
+        let ineligibleTarget = makeEndpoint(windowID: 2)
+        let scopeID = UUID()
+        let baseDate = clock.now()
+        let expiry = baseDate.addingTimeInterval(60)
+        consent.replace([
+            DomainDelegationScopeGrant(
+                id: scopeID,
+                granteeSessionID: observer.sessionID,
+                kind: .session(targetSessionID: ineligibleTarget.sessionID),
+                capabilities: DomainDelegationScopeCapability.allSessionsPermitted.union([.control]),
+                guardrails: DomainDelegationScopeGuardrails(expiresAt: expiry),
+                origin: .user,
+                grantedAt: baseDate
+            )
+        ])
+        _ = try await activateLink(authority, observer: observer, target: ineligibleTarget, sourceScopeID: scopeID)
+
+        let outboundRev = await authority.observerLinkSetRevision(observer.sessionID)
+        let commRev = await authority.communicationRevision(for: observer)
+
+        // Mint a zero-row outbound membership proof (`renderedOutboundReferences: []`) while live.
+        let rawZeroRowProof = await authority.membershipProof(
+            for: observer,
+            outboundLinkSetRevision: outboundRev,
+            communicationRevision: commRev,
+            requiresOutbound: true,
+            requiresConnections: false,
+            renderedPeerSessionIDs: [],
+            renderedOutboundReferences: []
+        )
+        let zeroRowProof = try XCTUnwrap(rawZeroRowProof)
+        XCTAssertEqual(
+            try DomainAgentSessionLinkHandoffProof.withValidatedProofs(membership: zeroRowProof) { "live" },
+            "live"
+        )
+
+        // Advance past expiry AND run `refreshCommunicationConsent()` BEFORE physical grant removal:
+        // neither outboundLinkSetRevision nor communicationRevision moved, yet the expired zero-row
+        // proof MUST still fail closed (never restamped back to valid)!
+        clock.set(expiry.addingTimeInterval(1))
+        _ = await authority.refreshCommunicationConsent()
+        let outboundRevAfter = await authority.observerLinkSetRevision(observer.sessionID)
+        let commRevAfter = await authority.communicationRevision(for: observer)
+        XCTAssertEqual(outboundRevAfter, outboundRev)
+        XCTAssertEqual(commRevAfter, commRev)
+        XCTAssertThrowsError(
+            try DomainAgentSessionLinkHandoffProof.withValidatedProofs(membership: zeroRowProof) { "stale-expired" },
+            "expired off-page scoped zero-row proof must fail closed even after refreshCommunicationConsent before physical removal"
+        )
+
+        // Also verify consent revocation before expiry + `refreshCommunicationConsent()` fails closed!
+        clock.set(baseDate.addingTimeInterval(10))
+        let rawProofBeforeRevoke = await authority.membershipProof(
+            for: observer,
+            outboundLinkSetRevision: outboundRev,
+            communicationRevision: commRev,
+            requiresOutbound: true,
+            requiresConnections: false,
+            renderedPeerSessionIDs: [],
+            renderedOutboundReferences: []
+        )
+        let proofBeforeRevoke = try XCTUnwrap(rawProofBeforeRevoke)
+        XCTAssertEqual(
+            try DomainAgentSessionLinkHandoffProof.withValidatedProofs(membership: proofBeforeRevoke) { "live-before-revoke" },
+            "live-before-revoke"
+        )
+        consent.replace([])
+        _ = await authority.refreshCommunicationConsent()
+        XCTAssertThrowsError(
+            try DomainAgentSessionLinkHandoffProof.withValidatedProofs(membership: proofBeforeRevoke) { "stale-revoked" },
+            "revoked off-page scoped zero-row proof must fail closed even after refreshCommunicationConsent restamps freshness"
+        )
     }
 }

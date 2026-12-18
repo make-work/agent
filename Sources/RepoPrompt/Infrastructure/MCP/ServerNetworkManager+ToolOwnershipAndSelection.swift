@@ -1132,52 +1132,44 @@ extension ServerNetworkManager {
         else {
             return nil
         }
-        // The bridge's two predicates only forward to this exact canonical authority.
-        // Read it directly: no presentation/MainActor state participates in membership.
+        // The bridge's predicates only forward to this exact canonical authority.
+        // Read revisions, live route flags, and derived surface in ONE atomic actor turn so
+        // synchronous readiness loss can never split `hasActiveCommunication` from `derivedSurface`.
         let linkAuthority = AgentSessionLinkRuntimeBridge.sharedLinkAuthority
-        let outboundRevision = await linkAuthority.observerLinkSetRevision(routeToken.observerEndpoint.sessionID)
-        let inboundRevision = await linkAuthority.targetLinkSetRevision(routeToken.observerEndpoint.sessionID)
-        let communicationRevision = await linkAuthority.communicationRevision(for: routeToken.observerEndpoint)
+        let authoritySnapshot = await linkAuthority.catalogSurfaceSnapshot(for: routeToken.observerEndpoint)
         let hasAnyActiveLink: Bool
         let hasActiveOutboundLink: Bool
         let hasActiveCommunication: Bool
         let derivedSurface: AgentSessionLinkToolSurface?
+        let usesDebugEndpointOverrides: Bool
         #if DEBUG
             if debugAnyActiveSessionLinkEndpointsForTesting != nil || debugOutboundSessionLinkEndpointsForTesting != nil {
-                hasActiveCommunication = await linkAuthority.hasActiveCommunication(endpoint: routeToken.observerEndpoint)
+                usesDebugEndpointOverrides = true
+                hasActiveCommunication = authoritySnapshot.hasActiveCommunication
                 if let debugAnyActiveSessionLinkEndpointsForTesting {
                     hasAnyActiveLink = debugAnyActiveSessionLinkEndpointsForTesting.contains(routeToken.observerEndpoint)
                 } else {
-                    let hasObservation = await linkAuthority.hasActiveLink(endpoint: routeToken.observerEndpoint)
-                    hasAnyActiveLink = hasObservation || hasActiveCommunication
+                    hasAnyActiveLink = authoritySnapshot.hasAnyActiveLink
                 }
                 if let debugOutboundSessionLinkEndpointsForTesting {
                     hasActiveOutboundLink = debugOutboundSessionLinkEndpointsForTesting.contains(routeToken.observerEndpoint)
                 } else {
-                    hasActiveOutboundLink = await linkAuthority.hasActiveOutboundLink(observerEndpoint: routeToken.observerEndpoint)
+                    hasActiveOutboundLink = authoritySnapshot.hasActiveOutboundLink
                 }
                 derivedSurface = nil
             } else {
-                let hasObservation = await linkAuthority.hasActiveLink(endpoint: routeToken.observerEndpoint)
-                hasActiveCommunication = await linkAuthority.hasActiveCommunication(endpoint: routeToken.observerEndpoint)
-                hasAnyActiveLink = hasObservation || hasActiveCommunication
-                hasActiveOutboundLink = await linkAuthority.hasActiveOutboundLink(
-                    observerEndpoint: routeToken.observerEndpoint
-                )
-                derivedSurface = hasAnyActiveLink
-                    ? await linkAuthority.agentSessionLinkToolSurface(for: routeToken.observerEndpoint)
-                    : nil
+                usesDebugEndpointOverrides = false
+                hasActiveCommunication = authoritySnapshot.hasActiveCommunication
+                hasAnyActiveLink = authoritySnapshot.hasAnyActiveLink
+                hasActiveOutboundLink = authoritySnapshot.hasActiveOutboundLink
+                derivedSurface = authoritySnapshot.derivedSurface
             }
         #else
-            let hasObservation = await linkAuthority.hasActiveLink(endpoint: routeToken.observerEndpoint)
-            hasActiveCommunication = await linkAuthority.hasActiveCommunication(endpoint: routeToken.observerEndpoint)
-            hasAnyActiveLink = hasObservation || hasActiveCommunication
-            hasActiveOutboundLink = await linkAuthority.hasActiveOutboundLink(
-                observerEndpoint: routeToken.observerEndpoint
-            )
-            derivedSurface = hasAnyActiveLink
-                ? await linkAuthority.agentSessionLinkToolSurface(for: routeToken.observerEndpoint)
-                : nil
+            usesDebugEndpointOverrides = false
+            hasActiveCommunication = authoritySnapshot.hasActiveCommunication
+            hasAnyActiveLink = authoritySnapshot.hasAnyActiveLink
+            hasActiveOutboundLink = authoritySnapshot.hasActiveOutboundLink
+            derivedSurface = authoritySnapshot.derivedSurface
         #endif
         // One immutable, request-local sample from the owning actor; never a capability cache.
         // Scope discovery is read-only. Collecting it alongside the other role facts removes
@@ -1194,17 +1186,30 @@ extension ServerNetworkManager {
                 canConfigureOwnWake
             )
         }
-        // Still qualify the complete sample against the exact current run/endpoint and bootstrap
-        // incarnation after suspension. A tab rebind or activation change must fail closed.
+        // Still qualify the complete sample against the exact current run/endpoint, bootstrap
+        // incarnation, and live atomic authority surface after suspension. A synchronous readiness
+        // withdrawal, tab rebind, or activation change must fail closed.
+        #if DEBUG
+            if let hook = debugBeforeSessionLinkCatalogRevalidationForTesting {
+                await hook()
+            }
+        #endif
+        let revalidatedAuthority = await linkAuthority.catalogSurfaceSnapshot(for: routeToken.observerEndpoint)
+        let authoritySnapshotMatches: Bool = if usesDebugEndpointOverrides {
+            revalidatedAuthority.outboundLinkSetRevision == authoritySnapshot.outboundLinkSetRevision
+                && revalidatedAuthority.inboundLinkSetRevision == authoritySnapshot.inboundLinkSetRevision
+                && revalidatedAuthority.communicationRevision == authoritySnapshot.communicationRevision
+                && revalidatedAuthority.hasActiveCommunication == authoritySnapshot.hasActiveCommunication
+        } else {
+            revalidatedAuthority == authoritySnapshot
+        }
         guard let revalidatedRouteToken = await (
             modelOnly
                 ? cachedModelCatalogRouteToken(connectionID: connectionID)
                 : authoritativeRunCatalogRouteToken(runID: routeToken.runID, windowID: runState.windowID, tabID: tabID)
         ), revalidatedRouteToken == routeToken,
         await AgentSessionLinkRuntimeBridge.shared.overseerBootstrapState(for: routeToken.observerEndpoint) == bootstrapState,
-        await linkAuthority.observerLinkSetRevision(routeToken.observerEndpoint.sessionID) == outboundRevision,
-        await linkAuthority.targetLinkSetRevision(routeToken.observerEndpoint.sessionID) == inboundRevision,
-        await linkAuthority.communicationRevision(for: routeToken.observerEndpoint) == communicationRevision,
+        authoritySnapshotMatches,
         Self.catalogAdvertisementRevision == advertisementRevision,
         runCatalogSocketIsCurrent(incarnation), runIDByConnectionID[connectionID] == runID,
         runPolicyStateByRunID[runID]?.admissionRevision == runState.admissionRevision,

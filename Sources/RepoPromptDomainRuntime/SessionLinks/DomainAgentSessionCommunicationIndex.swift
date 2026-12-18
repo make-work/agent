@@ -35,13 +35,22 @@ struct DomainAgentSessionCommunicationIndex {
         var revision: UInt64 = 0
         var keys: [UUID] = []
         var entries: [UUID: Entry] = [:]
+        /// Reverse index from each live grant reference to its exact peer session ID in `entries`,
+        /// enabling O(|excludingReferences|) exclusion accounting without walking `keys`.
+        var peerIDByReference: [DomainAgentSessionLinkReference: UUID] = [:]
         var scoped: [Pair: Freshness] = [:]
         var earliestExpiry: Date?
         var oldestRevision: UInt64?
 
         mutating func update(_ entry: Entry?, for id: UUID) -> Bool {
-            guard entries[id] != entry else { return false }
-            if (entries[id] == nil) != (entry == nil) {
+            let previous = entries[id]
+            guard previous != entry else { return false }
+            if let previous {
+                for ref in previous.references {
+                    peerIDByReference.removeValue(forKey: ref)
+                }
+            }
+            if (previous == nil) != (entry == nil) {
                 var low = 0
                 var high = keys.count
                 while low < high {
@@ -51,6 +60,11 @@ struct DomainAgentSessionCommunicationIndex {
                 if entry == nil { keys.remove(at: low) } else { keys.insert(id, at: low) }
             }
             entries[id] = entry
+            if let entry {
+                for ref in entry.references {
+                    peerIDByReference[ref] = id
+                }
+            }
             return true
         }
     }
@@ -197,48 +211,79 @@ struct DomainAgentSessionCommunicationIndex {
         let inventory = inventories[endpoint] ?? Inventory()
         if let stamp = inventory.oldestRevision, stamp != consent?.publicationRevision { return nil }
         if let deadline = inventory.earliestExpiry, deadline <= date { return nil }
-        if excludingReferences.isEmpty {
-            var items: [Page.Peer] = []
-            if limit > 0 {
+        var excludedPeerIDs: Set<UUID> = []
+        var partiallyExcludedLiveGrants: [UUID: [Grant]] = [:]
+        if !excludingReferences.isEmpty {
+            var touchedPeerIDs: Set<UUID> = []
+            for ref in excludingReferences {
+                if let peerID = inventory.peerIDByReference[ref] {
+                    touchedPeerIDs.insert(peerID)
+                }
+            }
+            for peerID in touchedPeerIDs {
+                guard let entry = inventory.entries[peerID] else { continue }
+                let remaining = entry.references.subtracting(excludingReferences)
+                if remaining.isEmpty {
+                    excludedPeerIDs.insert(peerID)
+                } else if let grantLookup {
+                    let liveGrants = remaining.compactMap(grantLookup)
+                    if liveGrants.isEmpty {
+                        excludedPeerIDs.insert(peerID)
+                    } else {
+                        partiallyExcludedLiveGrants[peerID] = liveGrants
+                    }
+                }
+            }
+        }
+        let eligiblePeerCount = inventory.keys.count - excludedPeerIDs.count
+        var items: [Page.Peer] = []
+        if limit > 0 {
+            items.reserveCapacity(min(limit, max(0, eligiblePeerCount - offset)))
+            if excludedPeerIDs.isEmpty {
                 for id in inventory.keys.dropFirst(offset).prefix(limit) {
                     #if DEBUG
                         test_peerScanVisits += 1
                     #endif
-                    guard let row = inventory.entries[id]?.peer, row.endpoint == eligible[id] else { return nil }
-                    items.append(row)
+                    guard let entry = inventory.entries[id], entry.peer.endpoint == eligible[id] else { return nil }
+                    if let liveGrants = partiallyExcludedLiveGrants[id] {
+                        let row = Page.Peer(
+                            endpoint: entry.peer.endpoint,
+                            yourLevel: liveGrants.first { $0.isObservation && $0.observer == endpoint }?.level ?? .messages,
+                            peerLevel: liveGrants.first { $0.isObservation && $0.observer == entry.peer.endpoint }?.level ?? .messages
+                        )
+                        items.append(row)
+                    } else {
+                        items.append(entry.peer)
+                    }
+                }
+            } else {
+                var eligibleSeen = 0
+                for id in inventory.keys {
+                    #if DEBUG
+                        test_peerScanVisits += 1
+                    #endif
+                    guard !excludedPeerIDs.contains(id) else { continue }
+                    guard let entry = inventory.entries[id], entry.peer.endpoint == eligible[id] else { return nil }
+                    if eligibleSeen >= offset {
+                        if let liveGrants = partiallyExcludedLiveGrants[id] {
+                            let row = Page.Peer(
+                                endpoint: entry.peer.endpoint,
+                                yourLevel: liveGrants.first { $0.isObservation && $0.observer == endpoint }?.level ?? .messages,
+                                peerLevel: liveGrants.first { $0.isObservation && $0.observer == entry.peer.endpoint }?.level ?? .messages
+                            )
+                            items.append(row)
+                        } else {
+                            items.append(entry.peer)
+                        }
+                        if items.count == limit { break }
+                    }
+                    eligibleSeen += 1
                 }
             }
-            // A withdrawn peer beyond this page still invalidates the count and cursor.
-            guard readiness.permitsPage(endpoint.sessionID) else { return nil }
-            return Page(communicationRevision: inventory.revision, eligiblePeerCount: inventory.keys.count, items: items)
         }
-        var eligibleCount = 0
-        var items: [Page.Peer] = []
-        for id in inventory.keys {
-            #if DEBUG
-                test_peerScanVisits += 1
-            #endif
-            guard let entry = inventory.entries[id], entry.peer.endpoint == eligible[id] else { return nil }
-            let remaining = entry.references.subtracting(excludingReferences)
-            guard !remaining.isEmpty else { continue }
-            if eligibleCount >= offset, items.count < limit {
-                if remaining.count == entry.references.count || grantLookup == nil {
-                    items.append(entry.peer)
-                } else if let grantLookup {
-                    let liveGrants = remaining.compactMap(grantLookup)
-                    guard !liveGrants.isEmpty else { continue }
-                    let row = Page.Peer(
-                        endpoint: entry.peer.endpoint,
-                        yourLevel: liveGrants.first { $0.isObservation && $0.observer == endpoint }?.level ?? .messages,
-                        peerLevel: liveGrants.first { $0.isObservation && $0.observer == entry.peer.endpoint }?.level ?? .messages
-                    )
-                    items.append(row)
-                }
-            }
-            eligibleCount += 1
-        }
+        // A withdrawn peer beyond this page still invalidates the count and cursor.
         guard readiness.permitsPage(endpoint.sessionID) else { return nil }
-        return Page(communicationRevision: inventory.revision, eligiblePeerCount: eligibleCount, items: items)
+        return Page(communicationRevision: inventory.revision, eligiblePeerCount: eligiblePeerCount, items: items)
     }
 
     func evidence(

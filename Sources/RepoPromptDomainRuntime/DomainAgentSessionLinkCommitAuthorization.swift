@@ -440,6 +440,10 @@ package struct DomainAgentSessionLinkMembershipProof {
     fileprivate let membershipFences: [(pair: DomainAgentSessionLinkPairKey, fence: DomainAgentSessionLinkRevocationFence)]
     fileprivate let grantFences: [(linkID: UUID, fence: DomainAgentSessionLinkRevocationFence)]
     fileprivate let consentChecks: [(scopeID: UUID, observer: UUID, target: UUID)]
+    fileprivate let pinnedOutboundConsentRevision: UInt64?
+    fileprivate let pinnedOutboundEarliestExpiry: Date?
+    fileprivate let pinnedCommunicationConsentRevision: UInt64?
+    fileprivate let pinnedCommunicationEarliestExpiry: Date?
     fileprivate let consent: DomainDelegationScopeLinkConsent?
     fileprivate let now: @Sendable () -> Date
 
@@ -456,6 +460,10 @@ package struct DomainAgentSessionLinkMembershipProof {
         membershipFences: [(pair: DomainAgentSessionLinkPairKey, fence: DomainAgentSessionLinkRevocationFence)],
         grantFences: [(linkID: UUID, fence: DomainAgentSessionLinkRevocationFence)],
         consentChecks: [(scopeID: UUID, observer: UUID, target: UUID)],
+        pinnedOutboundConsentRevision: UInt64? = nil,
+        pinnedOutboundEarliestExpiry: Date? = nil,
+        pinnedCommunicationConsentRevision: UInt64? = nil,
+        pinnedCommunicationEarliestExpiry: Date? = nil,
         consent: DomainDelegationScopeLinkConsent?,
         now: @escaping @Sendable () -> Date
     ) {
@@ -471,6 +479,10 @@ package struct DomainAgentSessionLinkMembershipProof {
         self.membershipFences = membershipFences
         self.grantFences = grantFences
         self.consentChecks = consentChecks
+        self.pinnedOutboundConsentRevision = pinnedOutboundConsentRevision
+        self.pinnedOutboundEarliestExpiry = pinnedOutboundEarliestExpiry
+        self.pinnedCommunicationConsentRevision = pinnedCommunicationConsentRevision
+        self.pinnedCommunicationEarliestExpiry = pinnedCommunicationEarliestExpiry
         self.consent = consent
         self.now = now
     }
@@ -490,6 +502,8 @@ package struct DomainAgentSessionLinkPeerPageProof {
         membershipFences: [(pair: DomainAgentSessionLinkPairKey, fence: DomainAgentSessionLinkRevocationFence)],
         grantFences: [(linkID: UUID, fence: DomainAgentSessionLinkRevocationFence)],
         consentChecks: [(scopeID: UUID, observer: UUID, target: UUID)],
+        pinnedCommunicationConsentRevision: UInt64? = nil,
+        pinnedCommunicationEarliestExpiry: Date? = nil,
         consent: DomainDelegationScopeLinkConsent?,
         now: @escaping @Sendable () -> Date
     ) {
@@ -506,6 +520,8 @@ package struct DomainAgentSessionLinkPeerPageProof {
             membershipFences: membershipFences,
             grantFences: grantFences,
             consentChecks: consentChecks,
+            pinnedCommunicationConsentRevision: pinnedCommunicationConsentRevision,
+            pinnedCommunicationEarliestExpiry: pinnedCommunicationEarliestExpiry,
             consent: consent,
             now: now
         )
@@ -570,12 +586,28 @@ package enum DomainAgentSessionLinkHandoffProof {
 
         var consentOwner: DomainDelegationScopeLinkConsent?
         var consentChecks: [(scopeID: UUID, observer: UUID, target: UUID)] = []
+        var pinnedConsentRevisions: [UInt64] = []
         var clock: (@Sendable () -> Date)?
 
         var elevationOwner: DomainAgentSessionLinkCapabilityElevation?
         var elevationChecks: [(observer: UUID, elevationID: UUID)] = []
 
         if let membership {
+            let validationNow = membership.now()
+            if let deadline = membership.pinnedOutboundEarliestExpiry, deadline <= validationNow {
+                throw DomainAgentSessionLinkError.linkRevoked
+            }
+            if let deadline = membership.pinnedCommunicationEarliestExpiry, deadline <= validationNow {
+                throw DomainAgentSessionLinkError.linkRevoked
+            }
+            if let rev = membership.pinnedOutboundConsentRevision {
+                guard membership.consent != nil else { throw DomainAgentSessionLinkError.linkRevoked }
+                pinnedConsentRevisions.append(rev)
+            }
+            if let rev = membership.pinnedCommunicationConsentRevision {
+                guard membership.consent != nil else { throw DomainAgentSessionLinkError.linkRevoked }
+                pinnedConsentRevisions.append(rev)
+            }
             readinessOwner = membership.readiness
             if membership.requiresConnections {
                 readinessPages.append(membership.endpoint.sessionID)
@@ -693,11 +725,12 @@ package enum DomainAgentSessionLinkHandoffProof {
                 }
                 return value
             }
-            guard !consentChecks.isEmpty || !requiredConsentRevisions.isEmpty else { return try runUnderElevation() }
+            let allRequiredConsentRevisions = pinnedConsentRevisions + requiredConsentRevisions
+            guard !consentChecks.isEmpty || !allRequiredConsentRevisions.isEmpty else { return try runUnderElevation() }
             guard let consentOwner, let clock else { throw DomainAgentSessionLinkError.linkRevoked }
             guard let value = try consentOwner.withPermittedLinks(
                 consentChecks,
-                requiredPublicationRevisions: requiredConsentRevisions,
+                requiredPublicationRevisions: allRequiredConsentRevisions,
                 at: clock(),
                 runUnderElevation
             ) else {

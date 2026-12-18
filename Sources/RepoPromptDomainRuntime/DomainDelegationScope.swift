@@ -103,6 +103,15 @@ package final class DomainDelegationScopeLinkConsent: @unchecked Sendable {
         }
     }
 
+    /// Atomically captures the current consent publication revision and earliest future expiry
+    /// for `scopeIDs` under one lock so proofs and freshness tables cannot observe a torn pair.
+    func freshnessSnapshot(scopeIDs: Set<UUID>, at date: Date) -> (revision: UInt64, earliestExpiry: Date?) {
+        lock.withLock {
+            let expiry = scopeIDs.compactMap { grants[$0]?.guardrails.expiresAt }.filter { $0 > date }.min()
+            return (revision, expiry)
+        }
+    }
+
     package func permits(scopeID: UUID, observer: UUID, target: UUID, at date: Date) -> Bool {
         withPermittedLink(scopeID: scopeID, observer: observer, target: target, at: date) { true } == true
     }
