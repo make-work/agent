@@ -1118,13 +1118,13 @@ final class SpotlightWindowIndexerTests: XCTestCase {
         }
     }
 
-    func testLabelValidationPrivacySentinelsAndUnsafeWorkspaceChildWithdrawal() async {
+    func testLabelValidationPrivacyCanariesAndUnsafeWorkspaceChildWithdrawal() async {
         let fakeHome = "/Users/spotlighttester"
         XCTAssertEqual(SpotlightLabelValidator.validate("make-work/agent", homeDirectory: fakeHome), "make-work/agent")
         XCTAssertEqual(SpotlightLabelValidator.validate("org/repo (2)", homeDirectory: fakeHome), "org/repo (2)")
         XCTAssertEqual(SpotlightLabelValidator.validate("feat/makework-spotlight", homeDirectory: fakeHome), "feat/makework-spotlight")
         XCTAssertEqual(SpotlightLabelValidator.validate("Frontend / Backend", homeDirectory: fakeHome), "Frontend / Backend")
-        XCTAssertEqual(SpotlightLabelValidator.validate("  Helm  ", homeDirectory: fakeHome), "Helm")
+        XCTAssertEqual(SpotlightLabelValidator.validate("  Planner  ", homeDirectory: fakeHome), "Planner")
 
         let rejectedLabels = [
             "",
@@ -1192,13 +1192,13 @@ final class SpotlightWindowIndexerTests: XCTestCase {
 
         let sessionA = UUID()
         let sessionB = UUID()
-        let promotedName = ComposeTabState.taskTitle(from: "<taskname=Helm/> SENTINEL_PROMPT_BODY sk-1234567890abcdef123456") ?? "Helm"
+        let promotedName = ComposeTabState.taskTitle(from: "<taskname=Planner/> CANARY_PROMPT_BODY sk-1234567890abcdef123456") ?? "Planner"
         let tabA = ComposeTabState(
             name: promotedName,
             activeAgentSessionID: sessionA,
-            promptText: "SENTINEL_PROMPT_BODY /Users/secret/file.swift sk-1234567890abcdef123456"
+            promptText: "CANARY_PROMPT_BODY /Users/secret/file.swift sk-1234567890abcdef123456"
         )
-        let tabB = ComposeTabState(name: "Atlas", activeAgentSessionID: sessionB)
+        let tabB = ComposeTabState(name: "Reviewer", activeAgentSessionID: sessionB)
         var workspace = WorkspaceModel(name: "make-work/agent", repoPaths: ["/Users/secret/private-repo"])
         workspace.composeTabs = [tabA, tabB]
         workspace.activeComposeTabID = tabA.id
@@ -1218,14 +1218,14 @@ final class SpotlightWindowIndexerTests: XCTestCase {
         XCTAssertEqual(Set(adapter.liveItems.keys), [expectedWindowID, expectedAgentAID, expectedAgentBID])
 
         let agentPayload = try? XCTUnwrap(adapter.liveItems[expectedAgentAID])
-        XCTAssertEqual(agentPayload?.record.title, "Helm")
+        XCTAssertEqual(agentPayload?.record.title, "Planner")
         XCTAssertEqual(agentPayload?.record.contentDescription, "make-work/agent")
         XCTAssertEqual(agentPayload?.record.keywords, ["make-work/agent"])
         for payload in adapter.liveItems.values {
             let joined = [payload.record.title, payload.record.displayName, payload.record.contentDescription ?? ""]
                 + (payload.record.keywords ?? [])
             for field in joined {
-                XCTAssertFalse(field.contains("SENTINEL_PROMPT_BODY"))
+                XCTAssertFalse(field.contains("CANARY_PROMPT_BODY"))
                 XCTAssertFalse(field.contains("private-repo"))
                 XCTAssertFalse(field.contains("sk-1234567890"))
             }
@@ -1368,7 +1368,7 @@ final class SpotlightWindowIndexerTests: XCTestCase {
                 workspaceID: targetWorkspaceID,
                 tabIDs: [targetInactiveTabID]
             ) { _, presentation in
-                presentation.name = "Meridian"
+                presentation.name = "Builder"
             }
             await SpotlightTestHelpers.advanceAndDrain(indexer: indexer, scheduler: scheduler)
 
@@ -1379,7 +1379,7 @@ final class SpotlightWindowIndexerTests: XCTestCase {
             XCTAssertEqual(adapter.operations.count, 1)
             if case let .upsert(payloads) = adapter.operations.first {
                 XCTAssertEqual(payloads.count, 1)
-                XCTAssertEqual(payloads[0].record.title, "Meridian")
+                XCTAssertEqual(payloads[0].record.title, "Builder")
                 XCTAssertEqual(
                     payloads[0].record.id,
                     .agent(
@@ -1417,7 +1417,7 @@ final class SpotlightWindowIndexerTests: XCTestCase {
         )
 
         let sessionID = UUID()
-        let tab = ComposeTabState(name: "Helm", activeAgentSessionID: sessionID)
+        let tab = ComposeTabState(name: "Coordinator", activeAgentSessionID: sessionID)
         var workspace = WorkspaceModel(name: "Core", repoPaths: [])
         workspace.composeTabs = [tab]
         workspace.activeComposeTabID = tab.id
@@ -1475,7 +1475,7 @@ final class SpotlightWindowIndexerTests: XCTestCase {
         _ = first.state.workspaceManager.replaceComposeTabCarriers(
             workspaceID: workspace.id,
             composeTabs: [tab],
-            stashedTabs: [StashedTab(tab: ComposeTabState(name: "Helm", activeAgentSessionID: sessionID))]
+            stashedTabs: [StashedTab(tab: ComposeTabState(name: "Coordinator", activeAgentSessionID: sessionID))]
         )
         await SpotlightTestHelpers.advanceAndDrain(indexer: indexer, scheduler: scheduler)
         XCTAssertNil(adapter.liveItems[firstAgentKey])
@@ -1682,7 +1682,7 @@ final class SpotlightWindowIndexerTests: XCTestCase {
             )
 
             let sessionID = UUID()
-            let tab = ComposeTabState(name: "Alpha", activeAgentSessionID: sessionID)
+            let tab = ComposeTabState(name: "Primary", activeAgentSessionID: sessionID)
             var ws = WorkspaceModel(name: "RaceWS", repoPaths: [])
             ws.composeTabs = [tab]
             ws.activeComposeTabID = tab.id
@@ -1699,19 +1699,19 @@ final class SpotlightWindowIndexerTests: XCTestCase {
 
             // Rename while initial upsert is in flight.
             _ = entry.state.workspaceManager.updateComposeTabPresentation(workspaceID: ws.id, tabIDs: [tab.id]) { _, p in
-                p.name = "Beta"
+                p.name = "Secondary"
             }
             scheduler.advance(by: 0.25)
             await SpotlightTestHelpers.drainMainQueue()
             await SpotlightTestHelpers.settleAsync()
             XCTAssertEqual(adapter.inFlightCount, 1, "Must keep strictly one operation in flight")
 
-            // Release initial upsert -> follow-up upsert for "Beta" starts immediately.
+            // Release initial upsert -> follow-up upsert for "Secondary" starts immediately.
             heldInitial.resume()
             let heldRename = await adapter.waitForHeldOperation()
             XCTAssertEqual(adapter.maxConcurrentInFlight, 1)
             if case let .upsert(payloads) = heldRename.operation {
-                XCTAssertEqual(payloads.map(\.record.title), ["Beta"])
+                XCTAssertEqual(payloads.map(\.record.title), ["Secondary"])
             } else {
                 XCTFail("Expected follow-up upsert for renamed title")
             }
@@ -2104,7 +2104,7 @@ final class SpotlightWindowIndexerTests: XCTestCase {
         )
 
         let sessionID = UUID()
-        let tab = ComposeTabState(name: "Nova", activeAgentSessionID: sessionID)
+        let tab = ComposeTabState(name: "Inspector", activeAgentSessionID: sessionID)
         var ws = WorkspaceModel(name: "MetaWS", repoPaths: [])
         ws.composeTabs = [tab]
         ws.activeComposeTabID = tab.id
@@ -2181,7 +2181,7 @@ final class SpotlightWindowIndexerTests: XCTestCase {
                 workspaceNotificationCenter: NotificationCenter(),
                 domainIdentifier: "dev.minibrain.agent.open-windows"
             )
-            var ws = WorkspaceModel(name: "Alpha", repoPaths: [])
+            var ws = WorkspaceModel(name: "Primary", repoPaths: [])
             let wsDrop = WorkspaceModel(name: "PendingDeleteBarrier", repoPaths: [])
             let entry = SpotlightTestHelpers.registerEligibleWindow(manager: manager, workspace: ws)
             let dropEntry = SpotlightTestHelpers.registerEligibleWindow(manager: manager, workspace: wsDrop)
@@ -2191,10 +2191,10 @@ final class SpotlightWindowIndexerTests: XCTestCase {
 
             indexer.start()
             await SpotlightTestHelpers.advanceAndDrain(indexer: indexer, scheduler: scheduler)
-            XCTAssertEqual(adapter.liveItems[windowKey]?.record.title, "Alpha")
+            XCTAssertEqual(adapter.liveItems[windowKey]?.record.title, "Primary")
             XCTAssertNotNil(adapter.liveItems[dropKey])
 
-            // Go offline, queue a pending delete ahead of upserts so Beta is never drained into uncertainIDs, and receive reindexAll.
+            // Go offline, queue a pending delete ahead of upserts so Secondary is never drained into uncertainIDs, and receive reindexAll.
             adapter.resetLog()
             adapter.available = false
             dropEntry.state.beginClose()
@@ -2205,13 +2205,13 @@ final class SpotlightWindowIndexerTests: XCTestCase {
             await indexer.test_drainWorker()
             XCTAssertEqual(ack.value, 1)
 
-            // Rename Alpha -> Beta -> Alpha while still offline; verify windowItemID is NOT in uncertainIDs (isolating needsFullReindex).
-            ws.name = "Beta"
+            // Rename Primary -> Secondary -> Primary while still offline; verify windowItemID is NOT in uncertainIDs (isolating needsFullReindex).
+            ws.name = "Secondary"
             entry.state.workspaceManager.workspaces = [ws]
             entry.state.applyCoherentWindowTitle()
             await SpotlightTestHelpers.advanceAndDrain(indexer: indexer, scheduler: scheduler)
 
-            ws.name = "Alpha"
+            ws.name = "Primary"
             entry.state.workspaceManager.workspaces = [ws]
             entry.state.applyCoherentWindowTitle()
             await SpotlightTestHelpers.advanceAndDrain(indexer: indexer, scheduler: scheduler)
@@ -2219,10 +2219,10 @@ final class SpotlightWindowIndexerTests: XCTestCase {
             let snapBeforeRecovery = await indexer.test_workerSnapshot()
             XCTAssertFalse(
                 snapBeforeRecovery.uncertain.contains(windowItemID),
-                "Pending delete must prevent Beta from entering uncertainIDs so needsFullReindex is directly tested"
+                "Pending delete must prevent Secondary from entering uncertainIDs so needsFullReindex is directly tested"
             )
 
-            // Recovery MUST delete PendingDeleteBarrier AND still replay Alpha even though journal matches Alpha.
+            // Recovery MUST delete PendingDeleteBarrier AND still replay Primary even though journal matches Primary.
             adapter.resetLog()
             adapter.available = true
             appNC.post(name: NSApplication.didBecomeActiveNotification, object: nil)
@@ -2233,7 +2233,7 @@ final class SpotlightWindowIndexerTests: XCTestCase {
                 if case let .upsert(payloads) = op { return payloads.map(\.record.title) }
                 return []
             }
-            XCTAssertEqual(upsertedTitles, ["Alpha"], "Offline reindexAll repair must survive A->B->A edits")
+            XCTAssertEqual(upsertedTitles, ["Primary"], "Offline reindexAll repair must survive A->B->A edits")
 
             indexer.freezeForTermination()
             await indexer.test_drainWorker()
@@ -2495,8 +2495,8 @@ final class SpotlightWindowRoutingTests: XCTestCase {
 
         let session1 = UUID()
         let session2 = UUID()
-        let tab1 = ComposeTabState(name: "Helm", activeAgentSessionID: session1)
-        let tab2 = ComposeTabState(name: "Helm", activeAgentSessionID: session2)
+        let tab1 = ComposeTabState(name: "Reviewer", activeAgentSessionID: session1)
+        let tab2 = ComposeTabState(name: "Reviewer", activeAgentSessionID: session2)
         var ws = WorkspaceModel(name: "Agents", repoPaths: [])
         ws.composeTabs = [tab1, tab2]
         ws.activeComposeTabID = tab1.id
@@ -2559,7 +2559,7 @@ final class SpotlightWindowRoutingTests: XCTestCase {
         let coldSessionID = UUID()
         let stashedSessionID = UUID()
         let activeTab = ComposeTabState(name: "Active")
-        let coldTab = ComposeTabState(name: "Meridian", activeAgentSessionID: coldSessionID)
+        let coldTab = ComposeTabState(name: "Builder", activeAgentSessionID: coldSessionID)
         let stashedTab = ComposeTabState(name: "Archived", activeAgentSessionID: stashedSessionID)
         var ws = WorkspaceModel(name: "ColdWS", repoPaths: [])
         ws.customStoragePath = tempDir
