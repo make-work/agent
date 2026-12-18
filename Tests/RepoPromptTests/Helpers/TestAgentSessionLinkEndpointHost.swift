@@ -44,6 +44,7 @@ final class TestAgentSessionLinkEndpointHost: AgentSessionLinkEndpointHost {
     private(set) var observationSnapshotCount = 0
     var messageSessions: [DomainAgentSessionLinkEndpointIdentity: AgentTabSession] = [:]
     var excludedFromOverseerMessages: Set<DomainAgentSessionLinkEndpointIdentity> = []
+    var statusByEndpoint: [DomainAgentSessionLinkEndpointIdentity: DomainAgentSessionLinkStatus] = [:]
     var dormantCoverageOverride: AgentSessionDormantCoverage?
     private(set) var dormantCoverageCallCount = 0
     private(set) var discoveryStatesCallCount = 0
@@ -149,13 +150,14 @@ final class TestAgentSessionLinkEndpointHost: AgentSessionLinkEndpointHost {
         for candidate: AgentSessionLinkEndpointCandidate
     ) -> DomainAgentSessionObservationSnapshot {
         observationSnapshotCount += 1
+        let status = statusByEndpoint[candidate.domainEndpoint] ?? .idle
         return DomainAgentSessionObservationSnapshot(
             sessionID: candidate.sessionID,
             displayName: candidate.displayName,
             providerDisplayName: candidate.providerDisplayName,
-            status: .idle,
+            status: status,
             board: .empty,
-            idleForSend: true,
+            idleForSend: status == .idle,
             pendingInteractionKind: nil,
             latestVisibleAssistantPreview: defaultAssistantPreview,
             visibleRowCount: defaultVisibleRowCount,
@@ -164,9 +166,12 @@ final class TestAgentSessionLinkEndpointHost: AgentSessionLinkEndpointHost {
     }
 
     func agentSessionLinkStatusProjection(
-        for _: AgentSessionLinkEndpointCandidate
+        for candidate: AgentSessionLinkEndpointCandidate
     ) -> AgentSessionLinkStatusProjection? {
-        AgentSessionLinkStatusProjection(status: .idle, pendingInteractionKind: nil)
+        AgentSessionLinkStatusProjection(
+            status: statusByEndpoint[candidate.domainEndpoint] ?? .idle,
+            pendingInteractionKind: nil
+        )
     }
 
     func agentSessionLinkInstallObservation(

@@ -1008,26 +1008,31 @@ package struct AgentSessionLinkPassiveStatusNotices {
 
     /// Prunes expired spacing timers AND their idle peer-cache keys outside proof locks before
     /// the next locked enqueue so send/ack cycles without projection refreshes stay O(pending+spacing).
-    package mutating func pruneExpiredMessageSpacingOutsideLock(nowMonotonic: ContinuousClock.Instant) {
+    @discardableResult
+    package mutating func pruneExpiredMessageSpacingOutsideLock(nowMonotonic: ContinuousClock.Instant) -> Bool {
         pruneExpiredMessageSpacing(nowMonotonic: nowMonotonic)
     }
 
     /// Rebuilds the cached peer order and prunes expired spacing timers strictly outside proof locks.
     package mutating func prepareSnapshotOutsideLock(nowMonotonic: ContinuousClock.Instant? = nil) {
         if let nowMonotonic {
-            pruneExpiredMessageSpacing(nowMonotonic: nowMonotonic)
+            _ = pruneExpiredMessageSpacing(nowMonotonic: nowMonotonic)
         }
         if communicationPeersOrderDirty {
-            cachedOrderedCommunicationPeers = communicationPeersByEndpoint.values.sorted {
-                $0.sessionID.uuidString < $1.sessionID.uuidString
+            if communicationPeersByEndpoint.isEmpty {
+                cachedOrderedCommunicationPeers = []
+            } else {
+                cachedOrderedCommunicationPeers = communicationPeersByEndpoint.values.sorted {
+                    $0.sessionID.uuidString < $1.sessionID.uuidString
+                }
+                #if DEBUG
+                    test_peerSortCount += 1
+                    if Self.testProofLockCounter.recordSortIfLocked() {
+                        test_peerSortUnderLockCount += 1
+                    }
+                #endif
             }
             communicationPeersOrderDirty = false
-            #if DEBUG
-                test_peerSortCount += 1
-                if Self.testProofLockCounter.recordSortIfLocked() {
-                    test_peerSortUnderLockCount += 1
-                }
-            #endif
         }
     }
 
@@ -1038,7 +1043,8 @@ package struct AgentSessionLinkPassiveStatusNotices {
         return communicationPeersByEndpoint.values.sorted { $0.sessionID.uuidString < $1.sessionID.uuidString }
     }
 
-    private mutating func pruneExpiredMessageSpacing(nowMonotonic: ContinuousClock.Instant) {
+    @discardableResult
+    private mutating func pruneExpiredMessageSpacing(nowMonotonic: ContinuousClock.Instant) -> Bool {
         var prunedAnyPeer = false
         for (source, acceptedAt) in Array(lastAcceptedOverseerMessageMonotonicBySource)
             where nowMonotonic >= acceptedAt.advanced(by: Self.overseerMessageSpacingDuration)
@@ -1053,6 +1059,7 @@ package struct AgentSessionLinkPassiveStatusNotices {
         if prunedAnyPeer {
             communicationPeersOrderDirty = true
         }
+        return prunedAnyPeer
     }
 
     private func isCommunicationPeerTracked(
@@ -1218,6 +1225,7 @@ package struct AgentSessionLinkPassiveStatusNotices {
         communicationAvailable: Bool = true,
         hasActiveCommunicationPeers: Bool? = nil,
         queriedCommunicationPeers: Set<DomainAgentSessionLinkEndpointIdentity>? = nil,
+        excludedReferences: Set<DomainAgentSessionLinkReference> = [],
         nowMonotonic: ContinuousClock.Instant? = nil
     ) {
         guard communicationRevision >= self.communicationRevision else { return }
@@ -1231,12 +1239,19 @@ package struct AgentSessionLinkPassiveStatusNotices {
             }
             return
         }
+        let retiredExcluded = retireExcludedReferences(excludedReferences)
         if !communicationAvailable {
             // Temporary unavailability (e.g. readiness veto on an unrelated peer or stale consent)
             // pauses peer delivery without wiping existing tracked peers or unrelated queued text.
-            let changed = self.communicationRevision != communicationRevision || isCommunicationDeliverable
+            let changed = retiredExcluded
+                || self.communicationRevision != communicationRevision
+                || isCommunicationDeliverable
+                || communicationPeersOrderDirty
             self.communicationRevision = communicationRevision
             isCommunicationDeliverable = false
+            if communicationPeersOrderDirty {
+                prepareSnapshotOutsideLock()
+            }
             if changed {
                 advanceQueueRevision()
             }
@@ -1255,7 +1270,8 @@ package struct AgentSessionLinkPassiveStatusNotices {
             invalidateLastLink(linkSetRevision: linkSetRevision, communicationRevision: communicationRevision)
             return
         }
-        var changed = self.communicationRevision != communicationRevision
+        var changed = retiredExcluded
+            || self.communicationRevision != communicationRevision
             || isCommunicationDeliverable != nextCommunicationDeliverable
             || communicationPeersByEndpoint != nextPeers
         self.communicationRevision = communicationRevision
@@ -1274,6 +1290,10 @@ package struct AgentSessionLinkPassiveStatusNotices {
         }
         let activeObservationSources = Set(autoWakeLanes.map(\.targetEndpoint))
         pruneOrphanMessageSpacing(activeObservationSources: activeObservationSources)
+        if communicationPeersOrderDirty {
+            prepareSnapshotOutsideLock()
+            changed = true
+        }
         if changed {
             advanceQueueRevision()
         }
@@ -1638,6 +1658,10 @@ package struct AgentSessionLinkPassiveStatusNotices {
             changed = true
         }
         pruneOrphanMessageSpacing(activeObservationSources: activeObservationSources)
+        if communicationPeersOrderDirty {
+            prepareSnapshotOutsideLock()
+            changed = true
+        }
 
         if changed {
             advanceQueueRevision()
@@ -1933,9 +1957,49 @@ package struct AgentSessionLinkPassiveStatusNotices {
         return .accepted
     }
 
+    private mutating func retireExcludedReferences(
+        _ excludedReferences: Set<DomainAgentSessionLinkReference>
+    ) -> Bool {
+        guard !excludedReferences.isEmpty else { return false }
+        var removedAny = false
+        for reference in excludedReferences {
+            if pendingByReference.removeValue(forKey: reference) != nil {
+                removedAny = true
+            }
+            if pendingAttentionByReference.removeValue(forKey: reference) != nil {
+                removedAny = true
+            }
+            if lastObservedStatus.removeValue(forKey: reference) != nil {
+                removedAny = true
+            }
+            if deliveredRunThrough.removeValue(forKey: reference) != nil {
+                removedAny = true
+            }
+        }
+        let lanesBefore = autoWakeLanes.count
+        autoWakeLanes.removeAll { excludedReferences.contains($0.reference) }
+        if autoWakeLanes.count != lanesBefore {
+            removedAny = true
+        }
+        for (source, message) in Array(pendingOverseerMessagesBySource)
+            where excludedReferences.contains(message.reference)
+        {
+            removePendingOverseerMessage(for: source)
+            removedAny = true
+        }
+        return removedAny
+    }
+
     private mutating func removePendingOverseerMessage(for sourceEndpoint: DomainAgentSessionLinkEndpointIdentity) {
         if let removed = pendingOverseerMessagesBySource.removeValue(forKey: sourceEndpoint) {
             pendingOverseerMessageRawBytes = max(0, pendingOverseerMessageRawBytes - removed.rawByteCount)
+        }
+        // Evict the idle peer entry immediately when its spacing timer already expired while the
+        // message was pending, so delayed receipts cannot leave historical peers retained.
+        if lastAcceptedOverseerMessageMonotonicBySource[sourceEndpoint] == nil,
+           communicationPeersByEndpoint.removeValue(forKey: sourceEndpoint) != nil
+        {
+            communicationPeersOrderDirty = true
         }
     }
 
@@ -2106,6 +2170,9 @@ package struct AgentSessionLinkPassiveStatusNotices {
         }
 
         if changed {
+            if communicationPeersOrderDirty {
+                prepareSnapshotOutsideLock()
+            }
             advanceQueueRevision()
         }
     }

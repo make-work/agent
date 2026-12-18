@@ -945,10 +945,20 @@ extension AgentSessionLinkExecutionRuntime {
                 admittingOverseerMessageOccurrences: [], routineDeferredUntil: nil, isManual: false
             )
         }
+        let excludedReferences: Set<DomainAgentSessionLinkReference> =
+            if let published = agentSessionLinkPromptInventoryBySessionID[endpoint.sessionID],
+            published.endpoint == endpoint {
+                published.inventory.excludedRestoredReferences
+            } else {
+                []
+            }
         let lanesByReference = agentSessionLinkAutoWakeLanesByReference(snapshot)
-        let selectedLanes = isManual
-            ? lanesByReference
-            : agentSessionLinkLiveSelectedAutoWakeLanes(snapshot, session: session)
+            .filter { !excludedReferences.contains($0.key) }
+        let selectedLanes = (
+            isManual
+                ? lanesByReference
+                : agentSessionLinkLiveSelectedAutoWakeLanes(snapshot, session: session)
+        ).filter { !excludedReferences.contains($0.key) }
         let snoozedReferences = isManual
             ? []
             : session.oversight.activeSnoozedReferences(observerEndpoint: endpoint)
@@ -972,7 +982,8 @@ extension AgentSessionLinkExecutionRuntime {
             session.isExcludedFromOverseerMessages
                 ? []
                 : snapshot.overseerMessages.compactMap { message in
-                    guard isManual || !session.oversight.suppressedOverseerMessageOccurrences.contains(message.occurrence),
+                    guard !excludedReferences.contains(message.reference),
+                          isManual || !session.oversight.suppressedOverseerMessageOccurrences.contains(message.occurrence),
                           !(isWaitingContinuation && message.kind == .peer),
                           agentSessionLinkOverseerMessageMatchesExactCurrentLane(
                               message,
@@ -987,7 +998,9 @@ extension AgentSessionLinkExecutionRuntime {
         return AgentSessionLinkAutoWakeAdmission(
             routineLanesBeforeInterval: snapshot.isDeliverable ? routineLanes : [:],
             hasConcreteEntryBeforeInterval: snapshot.isDeliverable && snapshot.entries.contains {
-                routineLanes[$0.reference] != nil && (isManual || $0.isRoutineWakeEligible)
+                !excludedReferences.contains($0.reference)
+                    && routineLanes[$0.reference] != nil
+                    && (isManual || $0.isRoutineWakeEligible)
             },
             overflowAloneMayWakeBeforeInterval: snapshot.isDeliverable && agentSessionLinkOverflowAloneMayWake(
                 snapshot,
@@ -995,11 +1008,13 @@ extension AgentSessionLinkExecutionRuntime {
                 snoozedReferences: snoozedReferences
             ),
             admittingAttentionOccurrences: snapshot.isDeliverable ? snapshot.attentionRequests.compactMap { request in
-                guard agentSessionLinkAttentionRequestMatchesExactCurrentLane(
-                    request,
-                    snapshot: snapshot,
-                    lanesByReference: lanesByReference
-                ) else {
+                guard !excludedReferences.contains(request.reference),
+                      agentSessionLinkAttentionRequestMatchesExactCurrentLane(
+                          request,
+                          snapshot: snapshot,
+                          lanesByReference: lanesByReference
+                      )
+                else {
                     return nil
                 }
                 return request.occurrence

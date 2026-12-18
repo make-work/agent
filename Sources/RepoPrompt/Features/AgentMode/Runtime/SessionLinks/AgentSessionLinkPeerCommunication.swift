@@ -372,12 +372,18 @@ enum AgentSessionLinkPeerCommunication {
         )
     }
 
-    /// Re-acquires bounded proofs for newly tracked senders if the communication revision advanced
-    /// while a projection awaited authority/monitor work; equal-revision unqueried senders remain
+    #if DEBUG
+        /// Test hook invoked inside `resolveCommunicationAfterProjectionAwait` right after the
+        /// requery snapshot returns so tests can deterministically inject concurrent edits or
+        /// peer enqueues inside the requery branch.
+        static var test_duringProjectionCommunicationRequery: (@MainActor () async -> Void)?
+    #endif
+
     /// Re-acquires ONE coherent communication snapshot (`page` + `peers` + `revision`) if the
-    /// blocked restoration set drifted or newly tracked senders appeared across an await with a
-    /// newer revision or stale zero-peer page. NEVER relabels an older page with a newer revision,
-    /// and returns `nil` to discard the stale pass if a second drift occurs during re-query.
+    /// blocked restoration set drifted, the reducer's communication revision advanced past the
+    /// pre-await snapshot, or newly tracked senders appeared across an await with a newer revision
+    /// or stale zero-peer page. NEVER relabels an older page with a newer revision, and returns
+    /// `nil` to discard the stale pass if a second drift occurs during re-query.
     static func resolveCommunicationAfterProjectionAwait(
         bridge: AgentSessionLinkRuntimeBridge,
         endpoint: DomainAgentSessionLinkEndpointIdentity,
@@ -394,12 +400,17 @@ enum AgentSessionLinkPeerCommunication {
         let trackedAfter = existing?.trackedCommunicationPeerEndpoints(nowMonotonic: bridge.monotonicNow()) ?? []
         let blockedDrifted = blockedNow != blockedBefore
         let hasNewTracked = !trackedAfter.subtracting(queriedBefore).isEmpty
+        let revisionBehindReducer = if let existing, let current = snapshot {
+            current.revision < existing.communicationRevision
+        } else {
+            false
+        }
         let needsTrackedRequery = if let existing, let current = snapshot {
             hasNewTracked && (current.revision > existing.communicationRevision || (current.page?.eligiblePeerCount ?? 0) == 0)
         } else {
             false
         }
-        guard blockedDrifted || needsTrackedRequery else {
+        guard blockedDrifted || revisionBehindReducer || needsTrackedRequery else {
             return (snapshot, queriedBefore, blockedBefore)
         }
         let refreshed = await bridge.authority.communicationSnapshot(
@@ -408,17 +419,31 @@ enum AgentSessionLinkPeerCommunication {
             trackedPeerEndpoints: trackedAfter,
             excludingReferences: blockedNow
         )
+        #if DEBUG
+            if let hook = test_duringProjectionCommunicationRequery {
+                await hook()
+            }
+        #endif
         guard !bridge.isFrozenForTermination,
               blockedRestoredReferences(for: endpoint.sessionID, bridge: bridge) == blockedNow
         else {
             return nil
         }
-        // If another edit advanced the reducer's communication revision past our re-query, discard
-        // this stale pass rather than publishing or reconciling stale state.
-        if let liveReducer = bridge.passiveNoticesByObserver[endpoint],
-           refreshed.revision < liveReducer.communicationRevision
-        {
-            return nil
+        // If another edit advanced the reducer's communication revision past our re-query, or
+        // enqueued an unqueried sender while our re-query would advance the reducer's revision,
+        // discard this stale pass rather than publishing or reconciling stale state.
+        if let liveReducer = bridge.passiveNoticesByObserver[endpoint] {
+            if refreshed.revision < liveReducer.communicationRevision {
+                return nil
+            }
+            if refreshed.revision > liveReducer.communicationRevision {
+                let trackedPostRequery = liveReducer.trackedCommunicationPeerEndpoints(
+                    nowMonotonic: bridge.monotonicNow()
+                )
+                if !trackedPostRequery.subtracting(trackedAfter).isEmpty {
+                    return nil
+                }
+            }
         }
         return (refreshed, trackedAfter, blockedNow)
     }
@@ -577,6 +602,7 @@ enum AgentSessionLinkPeerCommunication {
                     communicationAvailable: effectiveComm.isAvailable,
                     hasActiveCommunicationPeers: hasActivePeers,
                     queriedCommunicationPeers: queriedPeers,
+                    excludedReferences: blocked,
                     nowMonotonic: bridge.monotonicNow()
                 )
                 let nextSnapshot = notices.snapshot
@@ -736,7 +762,9 @@ enum AgentSessionLinkPeerCommunication {
         let monotonic = bridge.monotonicNow()
         // Prune expired spacing + idle peer keys strictly OUTSIDE locks before the next insertion
         // so send/ack cycles without projection refreshes never grow the peer dictionary.
-        bridge.passiveNoticesByObserver[finalProof.recipient]?.pruneExpiredMessageSpacingOutsideLock(nowMonotonic: monotonic)
+        let didPrune = bridge.passiveNoticesByObserver[finalProof.recipient]?.pruneExpiredMessageSpacingOutsideLock(
+            nowMonotonic: monotonic
+        ) ?? false
         var didMutate = false
         let enqueueResult: AgentSessionLinkPassiveStatusNotices.OverseerMessageEnqueueResult? = try? finalProof.withLiveProof {
             let body: () -> AgentSessionLinkPassiveStatusNotices.OverseerMessageEnqueueResult = {
@@ -772,10 +800,12 @@ enum AgentSessionLinkPeerCommunication {
             #endif
         }
 
-        if didMutate, bridge.passiveNoticesByObserver[finalProof.recipient] != nil {
+        if didMutate || didPrune, bridge.passiveNoticesByObserver[finalProof.recipient] != nil {
             bridge.passiveNoticesByObserver[finalProof.recipient]!.prepareSnapshotOutsideLock(nowMonotonic: monotonic)
-            let updatedSnapshot = bridge.passiveNoticesByObserver[finalProof.recipient]!.snapshot
-            bridge.publishPassiveNotices(updatedSnapshot, to: finalProof.recipient)
+            if didMutate {
+                let updatedSnapshot = bridge.passiveNoticesByObserver[finalProof.recipient]!.snapshot
+                bridge.publishPassiveNotices(updatedSnapshot, to: finalProof.recipient)
+            }
         }
         switch enqueueResult {
         case .accepted:

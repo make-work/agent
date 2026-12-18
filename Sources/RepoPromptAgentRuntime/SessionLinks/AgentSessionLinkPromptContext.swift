@@ -1712,16 +1712,22 @@ package final class AgentSessionLinkOutboundPromptClaimStore {
 
         guard observationDeliverable || communicationDeliverable else { return nil }
 
-        let entries = observationDeliverable ? snapshot.entries : []
-        let attentionRequests = observationDeliverable ? snapshot.attentionRequests : []
+        let excluded = inventory.excludedRestoredReferences
+        let entries = observationDeliverable
+            ? snapshot.entries.filter { !excluded.contains($0.reference) }
+            : []
+        let attentionRequests = observationDeliverable
+            ? snapshot.attentionRequests.filter { !excluded.contains($0.reference) }
+            : []
         let unacknowledgedOverflowCount = observationDeliverable ? snapshot.unacknowledgedOverflowCount : 0
         let filteredMessages: [AgentSessionLinkPassiveStatusNotices.PendingOverseerMessage] = if allowsOverseerMessages {
             snapshot.overseerMessages.filter { message in
+                guard !excluded.contains(message.reference) else { return false }
                 switch message.kind {
                 case .overseer:
-                    observationDeliverable
+                    return observationDeliverable
                 case .peer:
-                    allowsPeerMessages && communicationDeliverable
+                    return allowsPeerMessages && communicationDeliverable
                 }
             }
         } else {
@@ -1743,7 +1749,9 @@ package final class AgentSessionLinkOutboundPromptClaimStore {
             communicationPeers: communicationDeliverable ? snapshot.communicationPeers : [],
             unacknowledgedOverflowCount: unacknowledgedOverflowCount,
             overflowProduced: snapshot.overflowProduced,
-            autoWakeLanes: observationDeliverable ? snapshot.autoWakeLanes : []
+            autoWakeLanes: observationDeliverable
+                ? snapshot.autoWakeLanes.filter { !excluded.contains($0.reference) }
+                : []
         )
         guard effectiveSnapshot.hasDeliverableContent else { return nil }
 

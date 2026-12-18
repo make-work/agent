@@ -493,9 +493,14 @@ extension AgentSessionLinkRuntimeBridge {
         #endif
         // Reconciled here rather than inside the row builder, because this is the only pass that is
         // authoritative about membership *and* status at once.
-        // One post-await snapshot serves both eligibility and app-wide UUID uniqueness. Empty,
-        // unrelated chats need neither. Do not share this freshness-sensitive snapshot across hops.
-        let hasCommunicationPeers = (communication?.page?.eligiblePeerCount ?? 0) > 0
+        // Resolve communication drift BEFORE sampling freshness-sensitive host candidates so no
+        // hop occurs between reading `currentCandidate`/`freshBySessionID` and reconciling.
+        guard let resolvedComm = await AgentSessionLinkPeerCommunication.resolveCommunicationAfterProjectionAwait(
+            bridge: self, endpoint: candidate.domainEndpoint, snapshot: communication,
+            queriedBefore: queriedCommunicationPeers, blockedBefore: excludedRestoredReferences
+        ), !isFrozenForTermination, self.host === host else { return nil }
+        let effectiveComm = resolvedComm.snapshot
+        let hasCommunicationPeers = (effectiveComm?.page?.eligiblePeerCount ?? 0) > 0
         let needsPassiveCandidate = passiveNoticesByObserver[candidate.domainEndpoint] != nil
             || !monitor.statusSamples.isEmpty
         let needsFreshCandidates = needsPassiveCandidate
@@ -504,7 +509,7 @@ extension AgentSessionLinkRuntimeBridge {
             || projectedEndpoints.contains(candidate.domainEndpoint)
         var lookupIDs = Set(inputs.outbound.items.map(\.targetSessionID))
         var reusedBySessionID: [UUID: [AgentSessionLinkEndpointCandidate]] = [:]
-        if let commPage = communication?.page, commPage.eligiblePeerCount > 0 {
+        if let commPage = effectiveComm?.page, commPage.eligiblePeerCount > 0 {
             let canReusePresentationPeers = inputs.outbound.items.isEmpty && !needsPassiveCandidate
             for peer in commPage.items {
                 if canReusePresentationPeers, let existing = candidatesByEndpoint[peer.endpoint] {
@@ -524,11 +529,6 @@ extension AgentSessionLinkRuntimeBridge {
         let currentCandidate = needsPassiveCandidate
             ? host.agentSessionLinkCandidate(for: candidate.domainEndpoint, includeLocation: false) : nil
         scheduleReadOnlyApprovals(observer: candidate.domainEndpoint, targetIDs: inputs.outbound.items.map(\.targetSessionID))
-        guard let resolvedComm = await AgentSessionLinkPeerCommunication.resolveCommunicationAfterProjectionAwait(
-            bridge: self, endpoint: candidate.domainEndpoint, snapshot: communication,
-            queriedBefore: queriedCommunicationPeers, blockedBefore: excludedRestoredReferences
-        ) else { return nil }
-        let effectiveComm = resolvedComm.snapshot
         let communicationPeers: [AgentSessionLinkPassiveStatusNotices.CommunicationPeer] =
             (effectiveComm?.peers ?? []).map { peer in
                 AgentSessionLinkPassiveStatusNotices.CommunicationPeer(
