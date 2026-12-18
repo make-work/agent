@@ -205,6 +205,16 @@ class WindowStatesManager: ObservableObject {
                     .sink { [weak self] _ in self?.scheduleMCPApprovalHostUpdate() }
                     .store(in: &focusCancellables)
             }
+            NotificationCenter.default.publisher(for: UserDefaults.didChangeNotification, object: UserDefaults.standard)
+                .receive(on: RunLoop.main)
+                .map { _ in WindowOperatorPresence.enabled }
+                .prepend(WindowOperatorPresence.enabled).removeDuplicates().dropFirst()
+                .sink { [weak self] enabled in
+                    for window in self?.allWindows ?? [] {
+                        if enabled { window.refreshOperatorPresence() } else { window.operatorPresence.clear() }
+                    }
+                }
+                .store(in: &focusCancellables)
             updateKeyboardShortcutsState()
         }
     }
@@ -332,6 +342,7 @@ class WindowStatesManager: ObservableObject {
         var test_savedHostRootProbeCheckpoint: WorkspaceRootDirectoryProbe.Checkpoint?
     #endif
 
+    let operatorPresenceIndex = WindowOperatorPresence.Index()
     private var modelRoutingWindowIndexes: [Int: Int] = [:]
 
     /// Read-only exact lookup for configuration-only routing. Never falls back to discovery.
@@ -350,7 +361,7 @@ class WindowStatesManager: ObservableObject {
         return session.parentSessionID == nil
     }
 
-    private func indexedRegisteredWindow(withID id: Int) -> WindowState? {
+    func indexedRegisteredWindow(withID id: Int) -> WindowState? {
         guard !isTerminating, let index = modelRoutingWindowIndexes[id],
               allWindows.indices.contains(index), allWindows[index].windowID == id,
               !allWindows[index].isClosing else { return nil }

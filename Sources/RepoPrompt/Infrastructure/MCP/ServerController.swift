@@ -205,7 +205,7 @@ final actor ServerController: ObservableObject {
             return false
         }
 
-        if clientName == AgentsMapDirectSend.clientName || clientName == ExternalClientSend.clientName {
+        if DirectSocketClient.names.contains(clientName) {
             guard let verifiedPeer = await bundledRepoPromptHelperIdentity(connectionID: connectionID),
                   await networkManager.recordAgentsMapApprovedPeer(
                       verifiedPeer, connectionID: connectionID, clientName: clientName

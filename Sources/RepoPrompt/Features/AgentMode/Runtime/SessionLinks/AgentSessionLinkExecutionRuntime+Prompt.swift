@@ -1193,7 +1193,8 @@ extension AgentSessionLinkExecutionRuntime {
 
     func agentSessionLinkHandoffProviderInput(
         for session: TabSession, dispatchID: AgentSessionLinkPromptDispatchID,
-        claim: AgentSessionLinkOutboundPromptClaim?, proof: AgentSessionLinkProviderInputRelease.Proof
+        claim: AgentSessionLinkOutboundPromptClaim?, proof: AgentSessionLinkProviderInputRelease.Proof,
+        isInstructionResult: Bool = false
     ) -> AgentSessionLinkProviderInputRelease.ReleasedDispatchContext {
         guard commands.isAvailable() else {
             return AgentSessionLinkProviderInputRelease.handoff(original: claim, proof: proof, current: { .nothingOwed }, isPending: { _ in false }, consume: { _ in false })
@@ -1207,7 +1208,7 @@ extension AgentSessionLinkExecutionRuntime {
         }
         let finalized = preparedClaim ?? claim
         let provenMode = preparedClaim?.routineQuietMode
-        let released = AgentSessionLinkProviderInputRelease.handoff(
+        var released = AgentSessionLinkProviderInputRelease.handoff(
             original: finalized, proof: proof,
             allowsOverseerMessages: sessions[session.tabID] === session && !session.isExcludedFromOverseerMessages,
             isOverseerMessageStillAuthorized: { message in
@@ -1248,11 +1249,14 @@ extension AgentSessionLinkExecutionRuntime {
                 )
                 // Periodic acceptance never emits the lane-update provenance marker.
                 session.quietLedger.retireUnmaterializedWake(attempt.wakeID)
-                return decorated
+                released = decorated
+            } else {
+                session.noteAcceptedTaskInput()
             }
-            session.noteAcceptedTaskInput()
         }
-        return released
+        // An auto-wake can own the claim even when the delivery is an MCP tool result.
+        guard !isInstructionResult, !released.mustAbortDispatch, operatorIsHere(for: session, dispatchID: dispatchID) else { return released }
+        return released.withOperatorHere()
     }
 
     /// Shared physical boundary used by native Codex (including fallback/auth replay), Claude,

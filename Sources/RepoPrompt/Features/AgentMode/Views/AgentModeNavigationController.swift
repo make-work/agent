@@ -13,11 +13,13 @@ final class AgentModeNavigationController: ObservableObject {
         agentModeVM: AgentModeViewModel
     ) {
         agentModeVM.setAgentModeActive(true)
+        windowState.refreshOperatorPresence()
         applyWorkspaceMode(isEmptyWorkspace: isEmptyWorkspace, windowState: windowState, agentModeVM: agentModeVM)
     }
 
     func onDisappear(windowState: WindowState, agentModeVM: AgentModeViewModel) {
         agentModeVM.setAgentModeActive(false)
+        windowState.operatorPresence.clear()
         windowState.setAgentTitlebarAccessoryVisible(false)
     }
 

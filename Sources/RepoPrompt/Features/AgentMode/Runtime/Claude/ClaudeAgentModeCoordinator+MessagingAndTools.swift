@@ -94,7 +94,8 @@ extension ClaudeAgentModeCoordinator {
         let isCooperativeSteering = cooperativeSteering != nil
         let usesExistingControllerOnly = isSelfNote || proactiveCompact != nil || isCooperativeSteering
         let isMaintenance = providerControlCommand != nil || isSelfNote
-        let auditTurnID = session.pendingTurnRuntimeAnchors.first?.userItemID
+        let announcing = providerLaunchInput?.dispatchFence?.isOperatorAnnouncement == true
+        let auditTurnID = announcing ? nil : session.pendingTurnRuntimeAnchors.first?.userItemID
         var handler = toolHandler(for: session)
         if !isCooperativeSteering {
             handler.resetTurnState(for: session)
@@ -173,7 +174,9 @@ extension ClaudeAgentModeCoordinator {
                 return refusal
             }
             // A control command or cooperative mid-turn steering never interrupts the active turn.
-            let turnIsClear = if isMaintenance || isCooperativeSteering {
+            let turnIsClear = if announcing {
+                await !(controller.hasTurnInFlight)
+            } else if isMaintenance || isCooperativeSteering {
                 true
             } else {
                 await interruptClaudeTurnIfNeeded(
@@ -204,6 +207,7 @@ extension ClaudeAgentModeCoordinator {
         }
 
         @MainActor func recycleAndRefreshTracking(_ controller: any NativeAgentRuntimeControlling) async -> Bool {
+            guard !announcing else { return false }
             await recycleClaudeControllerForLaunchSettingsChange(
                 session: session, existingController: controller,
                 runtimeVariantChanged: effectiveClaudeRuntimeVariantChanged(for: session)
@@ -251,7 +255,7 @@ extension ClaudeAgentModeCoordinator {
         var routeWaitSecondsSpent: TimeInterval = 0
         var hasRecycledAfterRouteWait = false
 
-        for attempt in 0 ..< 3 {
+        for attempt in 0 ..< (announcing ? 1 : 3) {
             let controllerBeforeEnsure = session.claudeController.map { ObjectIdentifier($0 as AnyObject) }
             if isSelfNote {
                 guard let selfCompactDispatchID,
@@ -381,7 +385,7 @@ extension ClaudeAgentModeCoordinator {
                 // spent the total budget) recycles at most once per send; a reused controller's
                 // missing route keeps the immediate recycle. Both stay inside the attempt bound.
                 let routeWaitTimedOut = mayWaitForRoute
-                if allowsCatalogRouteControllerRecovery,
+                if !announcing, allowsCatalogRouteControllerRecovery,
                    attempt < 2,
                    !(routeWaitTimedOut && hasRecycledAfterRouteWait),
                    await recycleClaudeControllerForCatalogRouteRecovery(
@@ -418,7 +422,7 @@ extension ClaudeAgentModeCoordinator {
             if requiresFinalRouteFence,
                !hostCapabilities.hasCurrentAgentSessionLinkProviderInputRoute(session, routeReadiness)
             {
-                if allowsCatalogRouteControllerRecovery,
+                if !announcing, allowsCatalogRouteControllerRecovery,
                    attempt < 2,
                    await recycleClaudeControllerForCatalogRouteRecovery(
                        session: session,
@@ -498,6 +502,7 @@ extension ClaudeAgentModeCoordinator {
                     guard configurationIsCurrent() else { return .superseded }
                     let applicationError = (error as? NativeAgentRuntimeConfigurationFailure)?.underlyingError ?? error
                     if case NativeAgentRuntimeControllerError.liveModelSwitchRequiresRestart = applicationError {
+                        guard !announcing else { return .superseded }
                         if isCooperativeSteering {
                             return recordSendFailure(ClaudeCoordinatorPolicy.inputNotSentMessage, session: session, intent: intent)
                         }
@@ -708,20 +713,21 @@ extension ClaudeAgentModeCoordinator {
                 hostCapabilities.scheduleSave(session)
             }
             do {
-                let outboundText = hostCapabilities.prependPendingHandoff(text, session)
+                let outboundText = announcing ? text : hostCapabilities.prependPendingHandoff(text, session)
                 var selfCompactState = session.selfCompactState
-                if selfCompactState.cancelStaleParkedNote(for: session) {
+                if !announcing, selfCompactState.cancelStaleParkedNote(for: session) {
                     session.selfCompactState = selfCompactState
                     hostCapabilities.scheduleSave(session)
                 }
-                let parked = session.selfCompactState.parkedNote.flatMap { candidate in
+                // Announce replaces the entire payload, so it cannot claim a parked prefix.
+                let parked = announcing ? nil : session.selfCompactState.parkedNote.flatMap { candidate in
                     session.selfCompactNoteDispatchIsCurrent(candidate.dispatchID) ? candidate : nil
                 }
                 let textWithNote = parked.map { $0.frame + "\n\n" + outboundText } ?? outboundText
                 // Applied after handoff composition and before delivery-mode packaging, so the
                 // oversight supplement remains the final RepoPrompt envelope in the user-message
                 // channel regardless of native-system or XML instruction delivery.
-                let monitoring = hostCapabilities.decorateAgentSessionLinkPrompt(
+                let monitoring = announcing ? AgentSessionLinkDecoratedProviderText(text: text, claim: nil, mustAbortDispatch: false) : hostCapabilities.decorateAgentSessionLinkPrompt(
                     textWithNote,
                     session,
                     promptDispatchID
@@ -780,12 +786,13 @@ extension ClaudeAgentModeCoordinator {
                     session.selfCompactState = state
                     hostCapabilities.scheduleSave(session)
                 }
-                let released = hostCapabilities.handoffLocalInput(session, promptDispatchID, monitoring.claim, inputProof)
+                let released = announcing ? AgentSessionLinkProviderInputRelease.ReleasedDispatchContext.operatorAnnouncement
+                    : hostCapabilities.handoffLocalInput(session, promptDispatchID, monitoring.claim, inputProof)
                 guard !released.mustAbortDispatch else { return .superseded }
-                let oracle = session.oracleBackgroundAwareness.reserve(session: session, providerID: ObjectIdentifier(controller))
+                let oracle = announcing ? nil : session.oracleBackgroundAwareness.reserve(session: session, providerID: ObjectIdentifier(controller))
                 defer { session.oracleBackgroundAwareness.release(oracle) }
                 let ordinaryText = released.text(textWithNote)
-                let providerBoundText = providerBoundUserMessage(oracle?.decorating(ordinaryText) ?? ordinaryText, instructions: instructions)
+                let providerBoundText = announcing ? ordinaryText : providerBoundUserMessage(oracle?.decorating(ordinaryText) ?? ordinaryText, instructions: instructions)
                 let inputInbox = controllerListeners[session.tabID]?.subscription
                 inputInbox?.beginInputHandoff()
                 defer { inputInbox?.endInputHandoff() }

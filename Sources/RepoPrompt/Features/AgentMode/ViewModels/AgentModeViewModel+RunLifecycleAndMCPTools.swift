@@ -756,7 +756,9 @@ extension AgentModeViewModel {
                 }
             }
             // This immediate return genuinely bypasses the installed continuation's handoff.
-            let released = linkExecutionRuntime.agentSessionLinkHandoffProviderInput(for: session, dispatchID: dispatchID, claim: monitoring.claim, proof: proof)
+            let released = linkExecutionRuntime.agentSessionLinkHandoffProviderInput(
+                for: session, dispatchID: dispatchID, claim: monitoring.claim, proof: proof, isInstructionResult: true
+            )
             guard !released.mustAbortDispatch else { throw CancellationError() }
             let response = UserInstructionResponse(text: released.text(text), timedOut: false, elapsedSeconds: 0)
             linkExecutionRuntime.acceptAgentSessionLinkPromptClaim(released.claim)

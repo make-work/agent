@@ -44,6 +44,8 @@ enum SettingKeys {
     /// Whether Agent Chats includes open Compose tabs without Agent sessions.
     /// Referenced by Agent Mode Overview and the Agent Chats list.
     static let agentModeShowComposeTabsWithoutAgentSessions = "agentModeShowComposeTabsWithoutAgentSessions"
+    static let agentModeOperatorPresenceEnabled = "agentModeOperatorPresenceEnabled"
+    static let agentModeOperatorPresenceAutoHereOnFocus = "agentModeOperatorPresenceAutoHereOnFocus"
 }
 
 extension Notification.Name {

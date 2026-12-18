@@ -119,6 +119,55 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
         return fixture
     }
 
+    func testCompatibilityRetryResamplesPresenceForStartAndFallback() async throws {
+        enum Change { case away, expire, stayHere }
+        for (fallback, change) in [(false, Change.away), (true, .expire), (false, .stayHere)] {
+            let fixture = makeFixture(restored: true, [[.success(Self.oldThreadID)]], shouldManageCodexTooling: false)
+            let session = fixture.session
+            await fixture.coordinator.ensureCodexNativeSession(session: session)
+            addTeardownBlock { @MainActor in await fixture.coordinator.shutdownCodexSession(session) }
+            let controller = try XCTUnwrap(fixture.factory.controllers.first)
+            let binding = try XCTUnwrap(session.persistentSessionBindingIdentity)
+            let owner = try AgentWorkspaceSessionIndexStore.SessionIndexOwner(workspaceID: XCTUnwrap(binding.workspaceID), activationEpoch: 1)
+            var now = ContinuousClock.now
+            let presence = WindowOperatorPresence(index: .init(), now: { now })
+            defer { presence.clear() }
+            presence.install(windowID: 1, pane: .init(owner: .owner(owner), tabID: session.tabID, sessionActivationGeneration: 1, scope: .init(
+                owner: owner, tabID: session.tabID, sessionIdentity: ObjectIdentifier(session), binding: binding,
+                bindingTransitionGeneration: session.bindingTransitionGeneration
+            )))
+            presence.setHere(true)
+            fixture.viewModel.linkExecutionRuntime.operatorPresenceLookup = { $0 == binding.sessionID ? presence : nil }
+
+            let tag = #"<operator_presence state="here" />"# + "\n"
+            let input = tag + "literal user text" // Only the provider-owned prefix may change.
+            var firstAttempt: String?
+            controller.beforeCompatibilityRetry = { text in
+                firstAttempt = text
+                switch change {
+                case .away: presence.setHere(false)
+                case .expire: now += .seconds(1500)
+                case .stayHere: break
+                }
+            }
+            if !fallback { session.runState = .idle }
+            let result = try await fixture.coordinator.test_sendCodexNativeMessage(
+                session: session, ownership: XCTUnwrap(session.activeRunOwnership), text: input, attachments: []
+            )
+            if fallback {
+                guard case let .queuedFallback(queueID, _) = result else { return XCTFail("Expected queued fallback") }
+                let dispatched = await fixture.coordinator.test_dispatchCodexFallbackHead(
+                    session: session, expectedQueueID: queueID, beginsSuccessorAttempt: false
+                )
+                XCTAssertTrue(dispatched)
+            } else {
+                XCTAssertTrue(result.didSend)
+            }
+            XCTAssertEqual(firstAttempt, tag + input)
+            XCTAssertEqual(controller.startedTexts, [change == .stayHere ? tag + input : input])
+        }
+    }
+
     func testRunStartupPreservesContextOnlyFenceThroughCodexFallbackDrain() async throws {
         let fixture = makeFixture(restored: true, [[.success(Self.oldThreadID)]], shouldManageCodexTooling: false)
         let session = fixture.session
@@ -3688,6 +3737,22 @@ final class WedgeFakeCodexController: CodexSessionControllerPassiveStubDefaults,
         case nil:
             throw CodexAppServerClient.ClientError.invalidResponse
         }
+    }
+
+    @MainActor var beforeCompatibilityRetry: (@MainActor (String) -> Void)?
+
+    @MainActor func startUserTurnWithPreparedPermissions(
+        text: String, attachments: [AgentFileAttachment], model: String?, reasoningEffort: String?, serviceTier: String?,
+        retryText: () throws -> String?
+    ) async throws -> CodexTurnStartReceipt {
+        var accepted = text
+        if let beforeCompatibilityRetry {
+            beforeCompatibilityRetry(text)
+            accepted = try retryText() ?? text
+        }
+        return try await startUserTurn(
+            text: accepted, attachments: attachments, model: model, reasoningEffort: reasoningEffort, serviceTier: serviceTier
+        )
     }
 
     func startUserTurn(

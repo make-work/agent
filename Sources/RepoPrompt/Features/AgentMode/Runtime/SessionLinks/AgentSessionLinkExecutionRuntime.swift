@@ -83,6 +83,7 @@ final class AgentSessionLinkExecutionRuntime {
     var agentSessionLinkNextPromptInventoryHoldToken: UInt64 = 0
     var agentSessionLinkPassiveNoticesBySessionID: [UUID: AgentSessionLinkPassiveStatusNotices.Snapshot] = [:]
     let agentSessionLinkPromptClaimStore = AgentSessionLinkOutboundPromptClaimStore()
+    var operatorPresenceLookup: @MainActor (UUID) -> WindowOperatorPresence? = { WindowOperatorPresence.lookup(sessionID: $0) }
     var agentSessionLinkPeriodicObserverIsLive: (DomainAgentSessionLinkEndpointIdentity) -> Bool = {
         AgentSessionLinkRuntimeBridge.shared.isPeriodicWakeObserverLive(for: $0)
     }

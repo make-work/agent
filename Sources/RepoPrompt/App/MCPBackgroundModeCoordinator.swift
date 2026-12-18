@@ -76,7 +76,10 @@ final class MCPBackgroundModeCoordinator: NSObject {
     }
 
     @objc private func restoreAction(_ sender: Any?) {
+        // Only “Show RepoPrompt” is explicit user intent. Deep links also call restore().
+        let id = backgroundedWindowID
         restore()
+        if let id { WindowStatesManager.shared.indexedRegisteredWindow(withID: id)?.operatorPresenceFocusGained(userInitiated: true) }
     }
 
     @objc private func quitAction(_ sender: Any?) {

@@ -610,10 +610,12 @@ extension AgentModeViewModel {
                 },
                 afterAttachmentRestartStop: afterRestartStop, attachmentRestartFinished: attachmentRestartFinished
             )
-            switch result {
-            case .queued: return .submitted
-            case let .refused(message): return .blocked(message: message)
+            let admission: UserTurnSubmissionResult = switch result {
+            case .queued: .submitted
+            case let .refused(message): .blocked(message: message)
             }
+            recordManualComposerResult(admission, claim: claim)
+            return admission
         }
 
         let originalScope = runtimeSessionStore
@@ -772,6 +774,11 @@ extension AgentModeViewModel {
         }
 
         let route = linkExecutionRuntime.inputRouting(for: session, hasImages: !attachmentsToSend.isEmpty).composer
+        let localClaim = isLocalComposerInput && managedTurn == nil && codexAttemptID == nil ? providerSwitchClaim : nil
+        switch route {
+        case .steer: break // The steering queue can still refuse the transfer below.
+        default: recordManualComposerResult(.submitted, claim: localClaim)
+        }
         if route == .waitingInstruction, session.selectedAgent == .codexExec {
             dispatchWaitingInstruction()
             return .submitted
@@ -1070,6 +1077,7 @@ extension AgentModeViewModel {
                 providerTaggedFiles: providerTaggedFiles
             )
             if accepted {
+                recordManualComposerResult(.submitted, claim: localClaim)
                 usageRuntime.enqueueUserTurnEstimate(message: wrappedText, attachments: attachmentsToSend, for: session)
             } else {
                 session.settleLocalComposerOrigin(localComposerCandidate, disposition: .retained)

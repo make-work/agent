@@ -3156,6 +3156,38 @@ final class AgentSessionLinkPromptEligibilityTests: XCTestCase {
 }
 
 extension AgentSessionLinkPromptClaimStoreTests {
+    func testOperatorPresenceIsReleaseOnlyAndNeverBecomesAWakeClaim() async throws {
+        typealias Release = AgentSessionLinkProviderInputRelease
+        let store = AgentSessionLinkOutboundPromptClaimStore()
+        let epoch = AgentSessionLinkPromptEpoch(endpoint: endpoint, allowsSupplement: true, providerContext: .codexExec)
+        let claim = try XCTUnwrap(store.claim(
+            dispatchID: .autoWake(wakeID: UUID()), epoch: epoch, inventory: inventory(revision: 1, targetCount: 1),
+            passiveNotices: passiveSnapshot(linkSetRevision: 1, targetIDs: [grantedTargetID(0)]), render: render
+        ))
+        let prefix = #"<operator_presence state="here" />"# + "\n"
+        for original: AgentSessionLinkOutboundPromptClaim? in [nil, claim] {
+            let proof = await Release.prove(original) { _ in false }
+            let baseline = Release.handoff(
+                original: original, proof: proof, current: { .nothingOwed },
+                isPending: { store.isPending($0) }, consume: { _ in false }
+            )
+            let input = AgentMessage(systemPrompt: "system", userMessage: original == nil ? "user" : "", resumeSessionID: "resume")
+            let ordinary = baseline.text(input.userMessage)
+            XCTAssertEqual(ordinary, original == nil ? "user" : claim.fragment.trimmingCharacters(in: .whitespacesAndNewlines))
+            let here = baseline.withOperatorHere().withOperatorHere()
+            XCTAssertEqual(here.text(input.userMessage), prefix + ordinary)
+            XCTAssertEqual(here.message(input), AgentMessage(systemPrompt: "system", userMessage: prefix + ordinary, resumeSessionID: "resume"))
+            XCTAssertEqual(here.claim, original)
+            XCTAssertEqual(baseline.text(input.userMessage), ordinary)
+        }
+        let announced = Release.ReleasedDispatchContext.operatorAnnouncement
+        let expected = #"<operator_presence state="here" announced="true" />"#
+        XCTAssertEqual(announced.text(""), expected)
+        XCTAssertEqual(announced.message(.init(userMessage: "must not leak")).userMessage, expected)
+        XCTAssertNil(announced.claim)
+        XCTAssertTrue(store.isPending(claim))
+    }
+
     func testAcquiredOrdinaryWakeReleasesThePendingReservationWithoutRerendering() async throws {
         let store = AgentSessionLinkOutboundPromptClaimStore()
         let live = inventory(revision: 1, targetCount: 1)

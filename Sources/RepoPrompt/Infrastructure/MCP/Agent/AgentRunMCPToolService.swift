@@ -263,9 +263,9 @@ struct AgentRunMCPToolService {
         case .start:
             return try await executeStart(args: args)
         case .poll:
-            return try await executeWait(args: args, forcePoll: true)
+            return try await AgentInspectionPresence.project(executeWait(args: args, forcePoll: true))
         case .wait:
-            return try await executeWait(args: args)
+            return try await AgentInspectionPresence.project(executeWait(args: args))
         case .cancel:
             return try await executeCancel(args: args)
         case .steer:

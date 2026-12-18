@@ -38,7 +38,7 @@ extension ServerNetworkManager {
     nonisolated static func directSendIdentityMatches(
         bootstrap: String?, initialized: String, hasRunBindingTicket: Bool = false
     ) -> Bool {
-        let channels = [AgentsMapDirectSend.clientName, ExternalClientSend.clientName]
+        let channels = DirectSocketClient.names
         guard channels.contains(initialized) || bootstrap.map({ channels.contains($0) }) == true else { return true }
         // A provider attempt and an independent direct client are disjoint roles.
         return !hasRunBindingTicket && bootstrap == initialized
@@ -154,7 +154,24 @@ extension ServerNetworkManager {
         return created
     }
 
+    private enum OperatorPresenceMethod: MCP.Method {
+        static let name = OperatorPresence.method
+        typealias Parameters = OperatorPresence.SocketParameters
+        typealias Result = OperatorPresence.Response
+    }
+
+    func admitOperatorPresence(connectionID: UUID) async -> Bool {
+        guard await agentsMapConnectionIsAdmitted(connectionID, clientName: OperatorPresence.clientName) else { return false }
+        return agentsMapApprovedPeers.removeValue(forKey: connectionID) != nil
+    }
+
     func registerHandlers(for server: MCP.Server, connectionID: UUID) async {
+        await server.withMethodHandler(OperatorPresenceMethod.self) { [weak self] params in
+            guard await self?.admitOperatorPresence(connectionID: connectionID) == true else {
+                return OperatorPresence.Response(requestID: nil, error: "unavailable")
+            }
+            return await OperatorPresenceRouting.handleAdmitted(params)
+        }
         await server.withMethodHandler(AgentsMapSendMethod.self) { [weak self] request in
             guard let service = await self?.admittedDirectSendService(connectionID: connectionID, clientName: AgentsMapDirectSend.clientName) else {
                 let unknown = if case .receipt = request {

@@ -173,6 +173,7 @@ public struct MCPBindContextWindowSummary: Codable, Hashable, Sendable {
     public let activeContextID: UUID?
     public let dormant: Bool?
     public let tabs: [MCPBindContextTabSummary]
+    public let operatorPresence: [String: String]?
 
     package init(
         windowID: Int,
@@ -180,7 +181,8 @@ public struct MCPBindContextWindowSummary: Codable, Hashable, Sendable {
         workspace: MCPBindContextWorkspaceSummary?,
         activeContextID: UUID?,
         tabs: [MCPBindContextTabSummary],
-        dormant: Bool? = nil
+        dormant: Bool? = nil,
+        operatorPresence: [String: String]? = nil
     ) {
         self.windowID = windowID
         self.isCurrentWindow = isCurrentWindow
@@ -188,6 +190,7 @@ public struct MCPBindContextWindowSummary: Codable, Hashable, Sendable {
         self.activeContextID = activeContextID
         self.dormant = dormant
         self.tabs = tabs
+        self.operatorPresence = operatorPresence
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -196,6 +199,7 @@ public struct MCPBindContextWindowSummary: Codable, Hashable, Sendable {
         case workspace
         case activeContextID = "active_context_id"
         case tabs, dormant
+        case operatorPresence = "operator_presence"
     }
 }
 

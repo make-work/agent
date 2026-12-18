@@ -67,6 +67,7 @@ extension WindowState {
         defer { windowStatesManager?.scheduleMCPApprovalHostUpdate() }
         // Detach path (always do the cleanup even if both are nil)
         if window == nil {
+            operatorPresence.clear()
             windowDelegateProxy?.install(on: nil)
             let oldWindow = nsWindow
             detachTitlebarAccessoryControllers(from: oldWindow)
@@ -96,7 +97,9 @@ extension WindowState {
         if let oldWindow = nsWindow, oldWindow !== window {
             detachTitlebarAccessoryControllers(from: oldWindow)
         }
+        operatorPresence.clear()
         nsWindow = window
+        refreshOperatorPresence()
         if AppLaunchConfiguration.current.isUITestSession {
             DispatchQueue.main.async {
                 NSApp.activate(ignoringOtherApps: true)
@@ -134,6 +137,22 @@ extension WindowState {
         focusObservedWindow = window
 
         let nc = NotificationCenter.default
+
+        // Inspect the current event synchronously, before the deferred focus publisher loses it.
+        Publishers.Merge3(
+            nc.publisher(for: NSWindow.didBecomeKeyNotification, object: window),
+            nc.publisher(for: NSWindow.didMiniaturizeNotification, object: window),
+            nc.publisher(for: NSWindow.didDeminiaturizeNotification, object: window)
+        )
+        .sink { [weak self, weak window] notification in
+            guard let self, let window, nsWindow === window else { return }
+            if notification.name == NSWindow.didBecomeKeyNotification {
+                operatorPresenceFocusGained(userInitiated: WindowOperatorPresence.isUserFocus(NSApp.currentEvent, windowNumber: window.windowNumber))
+            } else {
+                operatorPresence.miniaturizationChanged(notification.name) { self.refreshOperatorPresence() }
+            }
+        }
+        .store(in: &focusCancellables)
 
         let changes = [
             NSWindow.didMoveNotification,

@@ -174,7 +174,7 @@ final class CodexIntegratedAgentModeRunner {
             }
             guard receipt.disposition(for: session) != .claimLost,
                   Self.ownsActiveOrTerminalAttempt(session, ownership: ownership) else { return outcome }
-            if !isPeriodic, selfCompactDispatchID == nil {
+            if !isPeriodic, selfCompactDispatchID == nil, providerLaunchInput?.dispatchFence?.isOperatorAnnouncement != true {
                 hooks.providerInput.recordPendingHandoffSendOutcome(session, outcome.didSend)
             }
             guard receipt.disposition(for: session) != .claimLost,

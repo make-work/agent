@@ -178,6 +178,7 @@ package struct AgentDirectRunStartOptions: Equatable {
 
     package var skipsUserAugmentation: Bool {
         isLaneUpdate || periodicWakeID != nil || providerControlCommand != nil || selfCompactDispatchID != nil
+            || externalInputFence?.isOperatorAnnouncement == true
     }
 
     package var isLaneUpdate: Bool {
@@ -236,7 +237,10 @@ package struct AgentDirectRunStartOptions: Equatable {
 package final class AgentDispatchFence: Equatable {
     package let isCurrent: AgentDispatchCondition
 
-    package init(_ isCurrent: @escaping AgentDispatchCondition) {
+    package nonisolated let isOperatorAnnouncement: Bool
+
+    package init(isOperatorAnnouncement: Bool = false, _ isCurrent: @escaping AgentDispatchCondition) {
+        self.isOperatorAnnouncement = isOperatorAnnouncement
         self.isCurrent = isCurrent
     }
 

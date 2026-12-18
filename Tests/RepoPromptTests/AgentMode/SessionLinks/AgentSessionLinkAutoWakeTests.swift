@@ -4713,6 +4713,7 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
         onEndpointRead: @escaping @MainActor () -> Void = {},
         workspace: WorkspaceModel? = nil,
         suppliedScope: AgentSessionRuntimeStore.Scope? = nil, tabID: UUID = UUID(), routeID: Int = 401, sessionID: UUID = UUID(),
+        inspectStart: @escaping @MainActor (AgentDirectRunStartOptions) -> Void = { _ in },
         start: (@MainActor (AgentTabSession, String, AgentRunStartOutcomeRecorder?) async -> Void)? = nil
     ) throws -> Fixture {
         let scope = suppliedScope ?? AgentSessionRuntimeStore().makeScope()
@@ -4739,8 +4740,9 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
             workspacePaths: { [] }, inputWorkspace: { _, _ in nil },
             initialThreadInput: { session, _ in try await initialThreadInput(session) },
             modelDisplayName: { $0.selectedModelRaw },
-            start: { command, text, _, _, outcome, _ in
+            start: { command, text, _, options, outcome, _ in
                 XCTAssertTrue(command.isCurrent)
+                inspectStart(options)
                 if let start { await start(command.writer.session, text, outcome) }
                 else { XCTFail("This fixture must never launch a provider") }
                 return nil
@@ -4757,6 +4759,121 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
             )
         }
         return Fixture(scope: scope, session: session, runtime: runtime, endpoint: endpoint)
+    }
+
+    func testOperatorPresenceIsSampledAtHandoffOnlyForTheDisplayedBinding() async throws {
+        let f = try fixture()
+        let binding = try XCTUnwrap(f.session.persistentSessionBindingIdentity)
+        let owner = AgentWorkspaceSessionIndexStore.SessionIndexOwner(workspaceID: f.endpoint.workspaceID, activationEpoch: 1)
+        let presence = WindowOperatorPresence(index: .init())
+        defer { presence.clear() }
+        func display(_ binding: AgentPersistentSessionBindingIdentity) {
+            presence.install(windowID: f.endpoint.windowID, pane: .init(
+                owner: .owner(owner), tabID: binding.tabID, sessionActivationGeneration: 1,
+                scope: .init(
+                    owner: owner,
+                    tabID: binding.tabID,
+                    sessionIdentity: ObjectIdentifier(f.session),
+                    binding: binding,
+                    bindingTransitionGeneration: f.session.bindingTransitionGeneration
+                )
+            ))
+        }
+        display(binding)
+        f.runtime.operatorPresenceLookup = { $0 == binding.sessionID ? presence : nil }
+        let proof = await f.runtime.agentSessionLinkProveProviderInput(for: f.session, claim: nil)
+        func release(_ dispatch: AgentSessionLinkPromptDispatchID) -> String {
+            f.runtime.agentSessionLinkHandoffProviderInput(for: f.session, dispatchID: dispatch, claim: nil, proof: proof).text("input")
+        }
+        let turn = AgentSessionLinkPromptDispatchID.acpPromptTurn(runAttemptID: UUID())
+        XCTAssertEqual(release(turn), "input")
+        presence.setHere(true)
+        for dispatch in [turn, .claudeNativeSend(UUID()), .codexNativeSend(UUID())] {
+            XCTAssertEqual(release(dispatch), #"<operator_presence state="here" />"# + "\ninput")
+        }
+        XCTAssertEqual(release(.headlessRun(runID: UUID())), "input")
+        display(.init(tabID: binding.tabID, sessionID: binding.sessionID, generation: UUID(), workspaceID: binding.workspaceID))
+        presence.setHere(true)
+        XCTAssertEqual(release(turn), "input")
+        display(binding)
+        presence.setHere(true)
+        f.runtime.operatorPresenceLookup = { _ in nil }
+        XCTAssertEqual(release(turn), "input")
+    }
+
+    func testOperatorAnnouncementRefusesDraftWaitingAndQueuedWakeWithoutStarting() async throws {
+        let f = try fixture()
+        f.session.draftText = " "
+        let drafting = await f.runtime.announceOperatorPresence(endpoint: f.endpoint) { true }
+        XCTAssertEqual(drafting, "busy")
+        XCTAssertEqual(f.session.draftText, " ")
+        f.session.draftText = ""
+        f.session.runState = .waitingForUser
+        let waiting = await f.runtime.announceOperatorPresence(endpoint: f.endpoint) { true }
+        XCTAssertEqual(waiting, "busy")
+        f.session.runState = .idle
+        f.session.oversight.autoWakeReevaluationOwed = true
+        let queued = await f.runtime.announceOperatorPresence(endpoint: f.endpoint) { true }
+        XCTAssertEqual(queued, "busy")
+        XCTAssertTrue(f.session.oversight.autoWakeReevaluationOwed)
+    }
+
+    func testOperatorAnnouncementReservesOnceAndOnlyReportsConfirmedDispatch() async throws {
+        var repeatAnnouncement: (() async -> String)?
+        var starts = 0
+        let f = try fixture(inspectStart: { options in
+            XCTAssertTrue(options.skipsUserAugmentation && options.skipsSlashExpansion && options.ignoresPendingHandoff)
+            XCTAssertEqual(options.externalInputFence?.isOperatorAnnouncement, true)
+            XCTAssertNil(options.initialUserItemID)
+        }, start: { session, text, recorder in
+            starts += 1
+            XCTAssertEqual(text, "")
+            guard starts == 1 else { return XCTFail("duplicate provider start") }
+            let duplicate = await repeatAnnouncement?()
+            XCTAssertEqual(duplicate, "busy")
+            recorder?.recordNewAttempt(session.beginRunAttempt(source: "acp"))
+            XCTAssertEqual(recorder?.allowsStartup(), true)
+            recorder?.recordAccepted()
+            recorder?.dispatchObservation?.confirmDispatch()
+        })
+        repeatAnnouncement = { [weak runtime = f.runtime, endpoint = f.endpoint] in
+            await runtime?.announceOperatorPresence(endpoint: endpoint) { true } ?? "missing"
+        }
+        let result = await f.runtime.announceOperatorPresence(endpoint: f.endpoint) { true }
+        XCTAssertEqual(result, "started")
+        XCTAssertEqual(starts, 1)
+        XCTAssertTrue(f.session.items.isEmpty)
+        XCTAssertTrue(f.session.draftText.isEmpty)
+        XCTAssertNil(f.session.oversight.pendingAutoWake)
+    }
+
+    func testOperatorAnnouncementRechecksPresenceAndDraftAtDispatch() async throws {
+        var here = true
+        var launches = 0
+        var fence: AgentDispatchFence?
+        let f = try fixture(inspectStart: { fence = $0.externalInputFence }, start: { session, _, recorder in
+            launches += 1
+            XCTAssertEqual(fence?.isCurrent(), true)
+            session.draftText = "new draft"
+            XCTAssertEqual(fence?.isCurrent(), false)
+            session.draftText = ""
+            if launches == 1 {
+                here = false
+                XCTAssertEqual(fence?.isCurrent(), false)
+                XCTAssertEqual(recorder?.allowsStartup(), false)
+            } else {
+                recorder?.recordNewAttempt(session.beginRunAttempt(source: "acp"))
+                recorder?.recordAccepted()
+                recorder?.dispatchObservation?.confirmNotAttempted()
+            }
+            fence = nil
+        })
+        let stale = await f.runtime.announceOperatorPresence(endpoint: f.endpoint) { here }
+        XCTAssertEqual(stale, "stale")
+        here = true
+        let unsent = await f.runtime.announceOperatorPresence(endpoint: f.endpoint) { here }
+        XCTAssertEqual(unsent, "unavailable")
+        XCTAssertEqual(launches, 2)
     }
 
     func testPausedPeriodicPreparationCannotCancelSuccessorOnLateRefusal() async throws {
@@ -10084,11 +10201,49 @@ final class AgentSessionLinkAutoWakeTests: XCTestCase {
         XCTAssertFalse(session.items.contains { $0.recoveryDiagnostic?.reason == "providerSwitch" && $0.recoveryDiagnostic?.outcome == "sent" })
     }
 
+    private func installOperatorHere(_ fixture: Fixture) throws -> WindowOperatorPresence {
+        let endpoint = try AgentSessionLinkEndpointTestSupport.endpoint(fixture.viewModel, tabID: fixture.tabID)
+        let binding = try XCTUnwrap(fixture.session.persistentSessionBindingIdentity)
+        let owner = AgentWorkspaceSessionIndexStore.SessionIndexOwner(workspaceID: endpoint.workspaceID, activationEpoch: 1)
+        let presence = WindowOperatorPresence(index: .init())
+        presence.install(windowID: endpoint.windowID, pane: .init(
+            owner: .owner(owner), tabID: binding.tabID, sessionActivationGeneration: 1,
+            scope: .init(
+                owner: owner, tabID: binding.tabID, sessionIdentity: ObjectIdentifier(fixture.session),
+                binding: binding, bindingTransitionGeneration: fixture.session.bindingTransitionGeneration
+            )
+        ))
+        presence.setHere(true)
+        let runtime = fixture.viewModel.linkExecutionRuntime
+        runtime.operatorPresenceLookup = { $0 == binding.sessionID ? presence : nil }
+        XCTAssertTrue(runtime.operatorIsHere(for: fixture.session, dispatchID: .acpPromptTurn(runAttemptID: UUID())))
+        return presence
+    }
+
+    func testQueuedInstructionOmitsOperatorPresenceAndAcceptsOversightClaim() async throws {
+        let fixture = try makeFixture()
+        let presence = try installOperatorHere(fixture)
+        defer { presence.clear() }
+        try publishInventory(fixture, revision: 1)
+        fixture.session.pendingInstructions = [.providerOnly("queued instruction")]
+
+        let response = try await fixture.viewModel.waitForNextUserInstruction(tabID: fixture.tabID, timeoutSeconds: 5)
+        let text = try XCTUnwrap(response.text)
+        XCTAssertTrue(text.contains("queued instruction"))
+        XCTAssertTrue(text.contains(AgentSessionLinkPrompts.envelopeTag))
+        XCTAssertFalse(text.contains("<operator_presence"))
+        XCTAssertNil(fixture.viewModel.linkExecutionRuntime.agentSessionLinkPromptClaim(
+            for: fixture.session, dispatchID: .waitingContinuation(waitID: UUID())
+        ))
+    }
+
     func testWaitingContinuationPreservesSystemOriginWithoutUserAttribution() async throws {
         let fixture = try makeFixture()
         // This assertion also covers Claude's non-Codex token accounting; the generic fixture uses
         // OpenCode only to keep unrelated exact-catalog readiness out of admission tests.
         fixture.session.selectedAgent = .claudeCode
+        let presence = try installOperatorHere(fixture)
+        defer { presence.clear() }
         #if DEBUG
             let projection = try publishCatalogProjection(
                 fixture,
@@ -10133,6 +10288,10 @@ final class AgentSessionLinkAutoWakeTests: XCTestCase {
         guard case let .laneUpdateAutoWake(wakeID) = response.origin else {
             return XCTFail("expected the waiting continuation to preserve lane-update origin")
         }
+        let text = try XCTUnwrap(response.text)
+        XCTAssertTrue(text.contains(AgentSessionLinkPrompts.statusChangeEnvelopeTag))
+        XCTAssertFalse(text.contains("<operator_presence"))
+        XCTAssertFalse(fixture.viewModel.linkExecutionRuntime.agentSessionLinkPromptClaimStore.isPending(waitingClaim))
 
         XCTAssertEqual(fixture.session.lastUserMessageAt, priorUserActivity)
         XCTAssertEqual(fixture.session.items.count(where: { $0.kind == .user }), userRowsBefore)

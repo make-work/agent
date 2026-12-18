@@ -117,9 +117,35 @@ package enum AgentSessionLinkProviderInputRelease {
             )
         }
 
+        private var operatorHere = false
+        private var announced = false
+
+        package func withOperatorHere() -> Self {
+            var copy = self
+            copy.operatorHere = true
+            return copy
+        }
+
+        package static var operatorAnnouncement: Self {
+            var result = Self(claim: nil, fragment: nil, mustAbortDispatch: false, disclosedLocalInputs: false)
+            result.announced = true
+            return result
+        }
+
         package func text(_ undecorated: String) -> String {
+            if announced { return #"<operator_presence state="here" announced="true" />"# }
+            return text(undecorated, fragment: fragment, operatorHere: operatorHere)
+        }
+
+        /// Keep the released quiet instruction, but never replay optional Read input or the first presence sample.
+        package func retryText(_ undecorated: String, baseline: AgentSessionLinkOutboundPromptClaim?, operatorHere: Bool) -> String {
+            text(undecorated, fragment: baseline?.fragment, operatorHere: operatorHere)
+        }
+
+        private func text(_ undecorated: String, fragment: String?, operatorHere: Bool) -> String {
+            let prefix = operatorHere ? #"<operator_presence state="here" />"# + "\n" : ""
             let composed = fragment.map { AgentSessionLinkPromptComposer.decorated(undecorated, fragment: $0) } ?? undecorated
-            return composed + (periodicQuietInstruction ?? "")
+            return prefix + composed + (periodicQuietInstruction ?? "")
         }
 
         package func message(_ undecorated: AgentMessage) -> AgentMessage {

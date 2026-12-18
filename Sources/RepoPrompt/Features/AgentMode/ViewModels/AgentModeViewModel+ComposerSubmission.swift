@@ -49,6 +49,15 @@ extension AgentModeViewModel {
         return result
     }
 
+    /// Run synchronously at writer admission, before a queued provider can release its input.
+    func recordManualComposerResult(_ result: UserTurnSubmissionResult, claim: AgentComposerSubmitClaim?) {
+        guard let claim, let pending = ui.composer.pendingSubmissions[claim.attempt.id],
+              let generation = pending.manualPresenceGeneration, pending.destinationTabID == pending.sourceTabID,
+              let presence = WindowOperatorPresence.lookup(windowID: windowID), presence.viewModel === self,
+              presence.target?.tabID == pending.sourceTabID else { return }
+        presence.composerFinished(result, manualGeneration: generation)
+    }
+
     func movePendingComposerSubmission(_ claim: AgentComposerSubmitClaim, to tabID: UUID) {
         guard var pending = ui.composer.pendingSubmissions[claim.attempt.id], pending.destinationTabID != tabID else { return }
         pending.destinationTabID = tabID

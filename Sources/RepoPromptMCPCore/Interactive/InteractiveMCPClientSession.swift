@@ -656,7 +656,7 @@ actor InteractiveMCPClientSession {
         } catch let error as POSIXDescriptorConfigurationError {
             throw InteractiveSessionError.descriptorConfigurationFailed(errno: error.errnoValue)
         }
-        if let deadline, clientName == AgentsMapDirectSend.clientName || clientName == ExternalClientSend.clientName {
+        if let deadline, DirectSocketClient.names.contains(clientName) {
             await socketTransport.setWriteDeadline(deadline)
             agentsMapTransport = socketTransport
         }
@@ -861,18 +861,27 @@ actor InteractiveMCPClientSession {
         try await sendDirectClientRequest { try await $0.send(ExternalClientSendMethod.request(params)) }
     }
 
-    private func sendDirectClientRequest(
-        _ send: (MCP.Client) async throws -> RequestContext<AgentsMapDirectSend.Response>
-    ) async throws -> AgentsMapDirectSend.Response {
+    func sendOperatorPresence(_ params: OperatorPresence.SocketParameters, request: OperatorPresence.Request) async throws -> OperatorPresence.Response {
+        // Only Announce waits for serial provider starts (1...64 validated targets).
+        let starts = request.action == .announce ? request.targets.count : 1
+        return try await sendDirectClientRequest(responseUnits: starts) { try await $0.send(OperatorPresenceMethod.request(params)) }
+    }
+
+    private func sendDirectClientRequest<Reply: Codable & Hashable & Sendable>(
+        responseUnits: Int = 1,
+        _ send: (MCP.Client) async throws -> RequestContext<Reply>
+    ) async throws -> Reply {
         guard let client, let agentsMapTransport, !Task.isCancelled else {
             throw AgentsMapDirectSendCLI.CallFailure.notSent
         }
-        let deadline = ContinuousClock.now.advanced(by: .seconds(35))
-        await agentsMapTransport.setWriteDeadline(deadline)
-        guard !Task.isCancelled, ContinuousClock.now < deadline else {
+        let start = ContinuousClock.now
+        let writeDeadline = start.advanced(by: .seconds(35))
+        let deadline = start.advanced(by: .seconds(35 * responseUnits))
+        await agentsMapTransport.setWriteDeadline(writeDeadline)
+        guard !Task.isCancelled, ContinuousClock.now < writeDeadline else {
             throw AgentsMapDirectSendCLI.CallFailure.notSent
         }
-        let context: RequestContext<AgentsMapDirectSend.Response>
+        let context: RequestContext<Reply>
         do {
             context = try await send(client)
         } catch {
@@ -880,7 +889,7 @@ actor InteractiveMCPClientSession {
         }
         let response = ToolCatalogSharedTask { try await context.value }
         defer { response.cancel() }
-        return try await withThrowingTaskGroup(of: AgentsMapDirectSend.Response.self) { group in
+        return try await withThrowingTaskGroup(of: Reply.self) { group in
             group.addTask { try await response.value() }
             group.addTask {
                 try await ContinuousClock().sleep(until: deadline)
@@ -2424,6 +2433,7 @@ actor InteractiveMCPClientSession {
         case "accepted":
             if (clientName == AgentsMapDirectSend.clientName && response.agentsMapDirectSendVersion != 1)
                 || (clientName == ExternalClientSend.clientName && response.externalClientSendVersion != 1)
+                || (clientName == OperatorPresence.clientName && response.operatorPresenceVersion != 1)
             {
                 // Older apps can otherwise display their generic client approval before the
                 // private method has a chance to return method-not-found.
@@ -2448,7 +2458,7 @@ actor InteractiveMCPClientSession {
         sessionToken: String, clientName: String, environment: [String: String]
     ) throws -> MCPBootstrapRequest {
         // A provider child must not drop its ticket and present as an independent direct sender.
-        if clientName == AgentsMapDirectSend.clientName || clientName == ExternalClientSend.clientName {
+        if DirectSocketClient.names.contains(clientName) {
             guard environment[MCPBootstrapProtocol.runBindingTicketEnvironmentKey] == nil else {
                 throw InteractiveSessionError.approvalDenied
             }

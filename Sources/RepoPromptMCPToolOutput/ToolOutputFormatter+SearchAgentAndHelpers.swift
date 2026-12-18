@@ -142,6 +142,18 @@ package extension ToolOutputFormatter {
         return [.text(text: "```json\n\(json)\n```", annotations: nil, _meta: nil)]
     }
 
+    static func operatorPresenceSuffix(_ state: String?) -> String {
+        switch state {
+        case "here": " · Here"
+        case "away": " · Away"
+        default: ""
+        }
+    }
+
+    private static func operatorPresenceSuffix(_ object: [String: Value]) -> String {
+        operatorPresenceSuffix(object["operator_presence"]?.objectValue?["state"]?.stringValue)
+    }
+
     static func formatAgentRun(args: [String: Value], value: Value) -> [MCP.Tool.Content] {
         formatAgentControlRun(
             args: args,
@@ -216,7 +228,7 @@ package extension ToolOutputFormatter {
 
         var lines = ["**\(title) · \(op)**"]
         if let status {
-            lines.append("- Status: **\(status)**")
+            lines.append("- Status: **\(status)**" + operatorPresenceSuffix(object))
         }
         if let failureReason, !failureReason.isEmpty {
             lines.append("- Failure reason: `\(failureReason)`")
@@ -502,7 +514,7 @@ package extension ToolOutputFormatter {
             if let name, !name.isEmpty {
                 line += " (\(name))"
             }
-            lines.append(line)
+            lines.append(line + operatorPresenceSuffix(snapObj))
         }
         return [.text(text: lines.joined(separator: "\n"), annotations: nil, _meta: nil)]
     }
@@ -853,7 +865,7 @@ package extension ToolOutputFormatter {
                     }
                     if !selected.isEmpty { parts.append(selected.joined(separator: ",")) }
                 }
-                lines.append("  - \(parts.joined(separator: " · "))")
+                lines.append("  - \(parts.joined(separator: " · "))" + operatorPresenceSuffix(session))
             }
         }
         if let workflows = object["workflows"]?.arrayValue {

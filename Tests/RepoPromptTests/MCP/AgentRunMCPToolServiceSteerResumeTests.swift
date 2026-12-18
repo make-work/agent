@@ -3559,3 +3559,43 @@ final class AgentsMapDirectSendTests: XCTestCase {
         return reason
     }
 }
+
+@MainActor
+final class OperatorPresenceAdmissionTests: XCTestCase {
+    func testAdmittedSocketRejectsDuplicateMembersAndOversizedDocuments() async throws {
+        typealias Params = OperatorPresence.SocketParameters
+        let id = UUID()
+        let valid = #"{"version":1,"request_id":"\#(id)","action":"here","targets":[{"session_id":"\#(UUID())"}]}"#
+        let padded = valid + String(repeating: " ", count: 16384 - valid.utf8.count)
+        let duplicate = #"{"\u0061ction":"away","# + String(valid.dropFirst())
+
+        func send(_ document: String) async throws -> OperatorPresence.Response {
+            let data = try JSONEncoder().encode(Params(document: document))
+            let params = try JSONDecoder().decode(Params.self, from: data)
+            return await OperatorPresenceRouting.handleAdmitted(params)
+        }
+
+        let boundary = try await send(padded)
+        XCTAssertEqual(boundary.requestID, id)
+        XCTAssertEqual(boundary.results.map(\.index), [0])
+        for invalid in [duplicate, padded + " "] {
+            let response = try await send(invalid)
+            XCTAssertEqual(response.error, "invalid_request")
+            XCTAssertTrue(response.results.isEmpty)
+        }
+        XCTAssertThrowsError(try JSONDecoder().decode(Params.self, from: Data(valid.utf8)))
+    }
+
+    func testPresenceRequiresExactIndependentRole() async {
+        let role = OperatorPresence.clientName
+        XCTAssertTrue(ServerNetworkManager.directSendIdentityMatches(bootstrap: role, initialized: role))
+        XCTAssertFalse(ServerNetworkManager.directSendIdentityMatches(bootstrap: role, initialized: role, hasRunBindingTicket: true))
+        XCTAssertFalse(ServerNetworkManager.directSendIdentityMatches(bootstrap: nil, initialized: role))
+        for other in ["codex", AgentsMapDirectSend.clientName, ExternalClientSend.clientName] {
+            XCTAssertFalse(ServerNetworkManager.directSendIdentityMatches(bootstrap: role, initialized: other))
+            XCTAssertFalse(ServerNetworkManager.directSendIdentityMatches(bootstrap: other, initialized: role))
+        }
+        let admitted = await ServerNetworkManager.shared.admitOperatorPresence(connectionID: UUID())
+        XCTAssertFalse(admitted)
+    }
+}

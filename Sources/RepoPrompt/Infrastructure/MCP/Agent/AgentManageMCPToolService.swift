@@ -903,7 +903,7 @@ struct AgentManageMCPToolService {
             result["scope"] = .string("unresolved_caller")
             result["note"] = .string("Caller routing is unresolved; no sessions can be listed. This does not mean the workspace is empty.")
         }
-        return .object(result)
+        return AgentInspectionPresence.project(.object(result))
     }
 
     /// Sidebar pin state is workspace-wide UI state, not a child-session control capability.

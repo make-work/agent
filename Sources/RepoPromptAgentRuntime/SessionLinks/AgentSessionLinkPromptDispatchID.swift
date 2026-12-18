@@ -41,8 +41,14 @@ package struct AgentSessionLinkPromptDispatchID: Hashable, CustomStringConvertib
 
     // MARK: Headless (Claude headless and generic providers)
 
+    private static let headlessFamily = "headless.run"
+
     package static func headlessRun(runID: UUID) -> Self {
-        .init("headless.run", runID.uuidString)
+        .init(headlessFamily, runID.uuidString)
+    }
+
+    package var isHeadlessRun: Bool {
+        rawValue.hasPrefix("\(Self.headlessFamily):")
     }
 
     // MARK: ACP

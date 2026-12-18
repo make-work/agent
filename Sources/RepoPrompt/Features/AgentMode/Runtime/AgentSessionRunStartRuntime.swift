@@ -384,6 +384,7 @@ final class AgentSessionRunStartRuntime {
             // A provider control command is exactly its fixed native text: prepending initial-thread
             // context would make it ordinary prose the provider no longer recognizes as a command.
             initialMessageForRun = if let switchMessages { switchMessages.initial } else { directStartOptions.providerControlCommand != nil
+                || directStartOptions.externalInputFence?.isOperatorAnnouncement == true
                 || directStartOptions.selfCompactDispatchID?.stage == .note
                 ? augmentedInitialMessage
                 : try await environment.input.buildInitialThreadMessageIfNeeded(

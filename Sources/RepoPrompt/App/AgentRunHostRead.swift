@@ -219,7 +219,7 @@ extension AgentRunHostAdmission {
                 try authorizeExpiredRead(target, operation: operation)
             }
         }
-        return value
+        return AgentInspectionPresence.project(value)
     }
 
     func executeControlCancellation(_ args: [String: Value]) async throws -> Value {

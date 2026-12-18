@@ -97,7 +97,16 @@ final class ACPIntegratedAgentModeRunner {
         initialUserItemID: UUID? = nil
     ) async -> AgentRunResourceRequest? {
         var candidateTransferred = false
-        defer { if !candidateTransferred, origin.writer.session === session, origin.writer.ownsPersistentClaim { session.settleLocalComposerOrigin(localComposerCandidate, disposition: .retained) } }
+        defer {
+            // Without a task or resource handoff nobody can finish this observation. Don't
+            // let the service infer acceptance from a successor's active run after validation.
+            if !candidateTransferred, let startOutcome, startOutcome.dispatchObservation != nil, !startOutcome.hasRecordedOutcome {
+                startOutcome.recordStartFailure(message: nil)
+            }
+            if !candidateTransferred, origin.writer.session === session, origin.writer.ownsPersistentClaim {
+                session.settleLocalComposerOrigin(localComposerCandidate, disposition: .retained)
+            }
+        }
         guard let receipt = AgentSessionRuntimeStore.WriterReceipt(origin),
               origin.writer.session === session, origin.isCurrent
         else { return nil }
@@ -1154,7 +1163,7 @@ final class ACPIntegratedAgentModeRunner {
                 if bootstrap.didFallbackToNewSessionAfterLoadFailure {
                     // Periodic turns preserve handoffs, so they cannot adopt a contextless replacement.
                     // Existing cancellation cleanup retires this unprompted controller.
-                    guard !isPeriodic else { throw CancellationError() }
+                    guard !isPeriodic, providerLaunchInput?.dispatchFence?.isOperatorAnnouncement != true else { throw CancellationError() }
 
                     let stagedRecovery = await hooks.providerInput.stageResumeRecoveryHandoffIfNeeded(session)
                     guard await admitFresh(.resumeRecoveryStaged) else { return .superseded }

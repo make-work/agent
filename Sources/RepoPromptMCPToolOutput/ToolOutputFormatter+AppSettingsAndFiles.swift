@@ -613,6 +613,7 @@ package extension ToolOutputFormatter {
         package let activeContextID: String?
         package let dormant: Bool?
         package let tabs: [BindContextTabDTO]
+        package let operatorPresence: [String: String]?
 
         package struct WorkspaceDTO: Decodable {
             package let id: String?
@@ -625,6 +626,7 @@ package extension ToolOutputFormatter {
             case workspace
             case activeContextID = "active_context_id"
             case tabs, dormant
+            case operatorPresence = "operator_presence"
         }
     }
 
@@ -725,7 +727,7 @@ package extension ToolOutputFormatter {
                 if useCompactFormat {
                     title += " • \(tabCount) tab\(tabCount == 1 ? "" : "s")"
                 }
-                out.append(title)
+                out.append(title + operatorPresenceSuffix(window.operatorPresence?["state"]))
 
                 if useCompactFormat {
                     // Compact: show repo paths, active tab, and bound tabs

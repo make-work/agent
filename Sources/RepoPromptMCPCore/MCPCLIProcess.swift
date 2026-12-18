@@ -2645,6 +2645,7 @@ package enum CLIMode {
     case policyAdministration([String])
     case agentsMapSend(validArguments: Bool)
     case externalClientSend(validArguments: Bool)
+    case operatorPresence(validArguments: Bool)
 }
 
 private func parseToolTimeoutSeconds(_ raw: String) -> Double? {
@@ -2657,6 +2658,13 @@ private func parseToolTimeoutSeconds(_ raw: String) -> Double? {
 /// Parses command line arguments to determine CLI mode
 package func parseCLIMode(arguments: [String] = CommandLine.arguments) -> CLIMode {
     let args = arguments.dropFirst() // Skip executable name
+    if args.contains("--operator-presence") {
+        let flags = Array(args)
+        let valid = flags == ["--operator-presence"]
+            || flags == ["--backend", "app", "--operator-presence"]
+            || flags == ["--operator-presence", "--backend", "app"]
+        return .operatorPresence(validArguments: valid)
+    }
     if args.contains("--external-client-send") {
         let flags = Array(args)
         let valid = flags == ["--external-client-send"]
