@@ -102,7 +102,7 @@ enum SpotlightLabelValidator {
     private static let inlineSchemeRegex = try? NSRegularExpression(pattern: #"(?i)\b(?:mailto|data|javascript|tel|urn):"#)
     private static let wwwURLRegex = try? NSRegularExpression(pattern: #"(?i)\bwww\.[a-z0-9-]+(?:\.[a-z0-9-]+)+"#)
     private static let rejectedPathRegex = try? NSRegularExpression(
-        pattern: #"(?:^|[\s(\[{"'`“”‘’<|=:;,])(?:/+[^\s/]|~/|\.\.?/|\\|[A-Za-z]:[\\/])"#
+        pattern: #"(?:^|[\s(\[{"'`“”‘’<>|&=;:,])(?:/+[^\s/]|~/|\.\.?/|\\|[A-Za-z]:[\\/])"#
     )
 
     static func validate(_ raw: String, homeDirectory: String = NSHomeDirectory()) -> String? {

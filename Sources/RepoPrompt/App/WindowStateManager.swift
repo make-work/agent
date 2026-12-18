@@ -488,6 +488,7 @@ class WindowStatesManager: ObservableObject {
     private var lastUserFocusedAtByWindowID: [Int: Date] = [:]
     #if DEBUG
         private var legacyTestUnclaimedRestoreEntries: [WindowSessionEntry]?
+        var test_onWorkspaceLinkRestoreWaiterInstalled: (@MainActor (UUID) -> Void)?
     #endif
     private var explicitlyClosingWindowIDs: Set<Int> = []
     /// A closing window may leave `allWindows` before app termination starts. Weak retention
@@ -577,6 +578,9 @@ class WindowStatesManager: ObservableObject {
                     workspaceLinkRestoreWaiters[id] = WorkspaceLinkRestoreWaiter(
                         workspaceID: workspaceID, openedWindowID: openedWindowID, continuation: continuation
                     )
+                    #if DEBUG
+                        test_onWorkspaceLinkRestoreWaiterInstalled?(workspaceID)
+                    #endif
                 }
             }
         } onCancel: { [weak self] in

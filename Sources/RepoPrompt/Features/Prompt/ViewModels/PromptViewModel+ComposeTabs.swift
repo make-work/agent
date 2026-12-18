@@ -478,6 +478,7 @@ extension PromptViewModel {
         name: String? = nil,
         freshAgentSessionID: UUID? = nil,
         schedulesWorkspaceSave: Bool = true,
+        userInitiated: Bool = true,
         onCreated: (@MainActor (ComposeTabState) -> Bool)? = nil
     ) async -> ForegroundComposeTabCreationResult {
         guard
@@ -507,7 +508,7 @@ extension PromptViewModel {
         }
         await withComposeTabActivationSnapshotSuspended(targetTabID: newTab.id, manager: manager) {
             manager.workspaces[index].activeComposeTabID = newTab.id
-            setActiveComposeTabID(newTab.id)
+            setActiveComposeTabID(newTab.id, userInitiated: userInitiated)
             removeDirtyTabID(newTab.id)
             loadComposeTabsFromWorkspace(manager.workspaces[index])
             await withComposeTabSwitching(targetTabID: newTab.id) {
@@ -535,6 +536,7 @@ extension PromptViewModel {
     func createBlankComposeTab(
         createAgentSession: Bool = false,
         schedulesWorkspaceSave: Bool = true,
+        userInitiated: Bool = true,
         onAgentDraftCreated: (@MainActor (ComposeTabState) -> Bool)? = nil,
         onAgentSessionCreated: (@MainActor (ComposeTabState, AgentSessionCreationClaim) -> Bool)? = nil
     ) async -> ForegroundComposeTabCreationResult {
@@ -547,7 +549,8 @@ extension PromptViewModel {
         }
         return await createComposeTab(
             strategy: creation == nil && onAgentDraftCreated != nil ? .foregroundAgentDraft : .blank,
-            freshAgentSessionID: creation?.sessionID, schedulesWorkspaceSave: schedulesWorkspaceSave
+            freshAgentSessionID: creation?.sessionID, schedulesWorkspaceSave: schedulesWorkspaceSave,
+            userInitiated: userInitiated
         ) { tab in
             if let creation { return onAgentSessionCreated?(tab, creation) ?? false }
             return onAgentDraftCreated?(tab) ?? true
