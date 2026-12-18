@@ -8,25 +8,37 @@ import SwiftUI
 
 /// Descriptive transcript data only. Never resolve opaque cursors through the execution runtime.
 struct AgentSessionLinkCardPresentation: Equatable {
+    /// Display-only outcome classification for link operations; never claims delivery for queued text
+    /// or live permissions for a cached historical card.
+    enum OutcomeKind: String, Equatable {
+        case messageQueued = "message_queued"
+        case attentionRequested = "attention_requested"
+        case taskAssigned = "task_assigned"
+        case refused
+    }
+
     let operation: String
     let firstSessionID: UUID?
     let targetCount: Int
     let laneName: String?
-    /// Display-only outcome tag for queued/refused peer messages; never claims delivery or live rights.
+    /// Display-only outcome tag for queued/attention/task/refused operations; never claims delivery or live rights.
     let outcomeLabel: String?
+    let outcomeKind: OutcomeKind?
 
     init(
         operation: String,
         firstSessionID: UUID?,
         targetCount: Int,
         laneName: String?,
-        outcomeLabel: String? = nil
+        outcomeLabel: String? = nil,
+        outcomeKind: OutcomeKind? = nil
     ) {
         self.operation = operation
         self.firstSessionID = firstSessionID
         self.targetCount = targetCount
         self.laneName = laneName
         self.outcomeLabel = outcomeLabel
+        self.outcomeKind = outcomeKind
     }
 
     struct SubtitleSegments: Equatable {
@@ -42,7 +54,7 @@ struct AgentSessionLinkCardPresentation: Equatable {
             }
 
             var accessibilityLabel: String {
-                "Open linked agent session \(label)"
+                "Open agent session \(label)"
             }
 
             var accessibilityValue: String {
@@ -108,7 +120,8 @@ struct AgentSessionLinkCardPresentation: Equatable {
         var firstID: UUID?
         var count = 0
         var laneName: String?
-        if operation == "request_attention" || operation == "message_overseer" {
+        let isInverseOp = operation == "request_attention" || operation == "message_overseer"
+        if isInverseOp {
             firstID = uuid(args["observer_session_id"])
             count = firstID == nil ? 0 : 1
         } else if isCreate {
@@ -119,7 +132,7 @@ struct AgentSessionLinkCardPresentation: Equatable {
             laneName = "peers"
         }
 
-        var allowsReceiptTarget = isCreate
+        var allowsReceiptTarget = isCreate || (isInverseOp && count == 0)
         if isTargetOp {
             let targets = targetReferences(in: args, isWait: operation == "wait")
             firstID = targets.first ?? nil
@@ -145,27 +158,84 @@ struct AgentSessionLinkCardPresentation: Equatable {
             }
         }
 
-        var outcomeLabel: String?
-        if operation == "message", resultJSON != nil || toolIsError == true {
-            if toolIsError == true {
-                outcomeLabel = "refused"
-            } else if let result = ToolJSON.structuredResultObject(from: resultJSON) {
-                let code = (result["result"] as? String)?.lowercased()
-                if code == "accepted" {
-                    outcomeLabel = "queued"
-                } else if result["accepted"] as? Bool == false || code == "message_pending" || code == "message_rate_limited" || code == "message_queue_full" {
-                    outcomeLabel = "refused"
-                }
-            }
-        }
+        let (outcomeKind, outcomeLabel) = resolveOutcome(
+            operation: operation,
+            resultJSON: resultJSON,
+            toolIsError: toolIsError
+        )
 
         return Self(
             operation: operation,
             firstSessionID: firstID,
             targetCount: count,
             laneName: laneName,
-            outcomeLabel: outcomeLabel
+            outcomeLabel: outcomeLabel,
+            outcomeKind: outcomeKind
         )
+    }
+
+    private static func resolveOutcome(
+        operation: String,
+        resultJSON: String?,
+        toolIsError: Bool?
+    ) -> (OutcomeKind?, String?) {
+        guard resultJSON != nil || toolIsError == true else { return (nil, nil) }
+        let refusalCodes: Set = [
+            "message_pending", "message_rate_limited", "message_queue_full",
+            "refused", "rejected", "blocked", "denied", "unavailable", "not_applied", "failed",
+            "ambiguous_observer", "no_observer"
+        ]
+        if toolIsError == true {
+            return (.refused, "refused")
+        }
+        guard let result = ToolJSON.structuredResultObject(from: resultJSON) else {
+            return (nil, nil)
+        }
+        let code = (result["result"] as? String)?.lowercased()
+        let statusText = (result["status"] as? String)?.lowercased()
+        let acceptedFlag = result["accepted"] as? Bool
+        let deliveryState = (result["delivery_state"] as? String)?.lowercased()
+        let isExplicitRefusal = acceptedFlag == false
+            || code.map(refusalCodes.contains) == true
+            || statusText == "failed"
+            || result["error"] != nil
+
+        switch operation {
+        case "message", "message_overseer":
+            if isExplicitRefusal { return (.refused, "refused") }
+            if code == "accepted" || code == "queued" || acceptedFlag == true {
+                return (.messageQueued, "queued")
+            }
+            return (nil, nil)
+        case "request_attention":
+            if isExplicitRefusal { return (.refused, "refused") }
+            if code == "accepted" || code == "recorded" || code == "attention_requested" || code == "queued" || acceptedFlag == true {
+                return (.attentionRequested, "attention requested")
+            }
+            return (nil, nil)
+        case "steer":
+            if isExplicitRefusal { return (.refused, "refused") }
+            if deliveryState != nil
+                || code == "accepted" || code == "steered" || code == "injected" || code == "sent"
+                || code == "applied" || code == "task_assigned" || code == "queued"
+            {
+                return (.taskAssigned, "task assigned")
+            }
+            return (nil, nil)
+        case "send":
+            if isExplicitRefusal { return (.refused, "refused") }
+            let framing = (result["framing"] as? String)?.lowercased()
+            if framing == "user_delegated_management" || code == "task_assigned" {
+                return (.taskAssigned, "task assigned")
+            }
+            if deliveryState == "queued" || code == "queued" {
+                return (.messageQueued, "queued")
+            }
+            return (nil, nil)
+        default:
+            if isExplicitRefusal { return (.refused, "refused") }
+            return (nil, nil)
+        }
     }
 
     private static func targetReferences(in args: [String: Any], isWait: Bool) -> [UUID?] {
@@ -220,6 +290,10 @@ struct AgentSessionLinkCardPresentation: Equatable {
                   !isFailure || result["result"] as? String == "timeout"
             else { return nil }
             return uuid(rows[0]["session_id"])
+        }
+        if operation == "request_attention" || operation == "message_overseer" {
+            guard !isFailure, result["candidates"] == nil else { return nil }
+            return uuid(result["observer_session_id"])
         }
         guard result["targets"] == nil, !isFailure else { return nil }
         return uuid(result["session_id"])

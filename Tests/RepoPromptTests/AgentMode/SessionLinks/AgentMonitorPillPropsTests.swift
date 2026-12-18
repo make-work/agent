@@ -1652,4 +1652,258 @@ final class AgentMonitorPillPropsTests: XCTestCase {
         XCTAssertEqual(withPersistence.periodicIdleWakeIntervalSeconds, 7200)
         XCTAssertEqual(withPersistence.pendingUpdates, AgentMonitorPendingUpdates.empty)
     }
+
+    // MARK: - PR 3: Directional counterparts, all 9 combinations, editor copy, and suppression scope
+
+    func testCounterpartsDeriveOneRowPerPairAcrossAllNineCombinationsAndFourObservationPatterns() throws {
+        let sessionA = try XCTUnwrap(UUID(uuidString: "00000000-0000-0000-0000-00000000AA01"))
+        let sessionB = try XCTUnwrap(UUID(uuidString: "00000000-0000-0000-0000-00000000BB02"))
+        let endpointA = AgentSessionLinkIdentityTestSupport.endpoint(sessionID: sessionA, windowID: 1)
+        let endpointB = AgentSessionLinkIdentityTestSupport.endpoint(sessionID: sessionB, windowID: 2)
+
+        func makeProps(
+            selfID: UUID,
+            selfEndpoint: DomainAgentSessionLinkEndpointIdentity,
+            selfName: String,
+            peerID: UUID,
+            peerEndpoint: DomainAgentSessionLinkEndpointIdentity,
+            peerName: String,
+            yourLevel: DomainAgentSessionLinkLevel,
+            peerLevel: DomainAgentSessionLinkLevel
+        ) -> AgentMonitorPillProps {
+            let outboundRows: [AgentMonitorPillProps.Outbound] = yourLevel == .messages ? [] : [
+                AgentMonitorPillProps.Outbound(
+                    linkID: UUID(),
+                    generation: 1,
+                    targetSessionID: peerID,
+                    targetEndpoint: peerEndpoint,
+                    displayName: peerName,
+                    providerDisplayName: "Codex CLI",
+                    locationLabel: "repo/main",
+                    status: .idle,
+                    hasUnreadActivity: true,
+                    targetRoute: AgentSessionDeepLinkRoute(
+                        windowID: peerEndpoint.windowID,
+                        workspaceID: peerEndpoint.workspaceID,
+                        tabID: peerEndpoint.tabID,
+                        sessionID: peerEndpoint.sessionID
+                    ),
+                    level: yourLevel
+                )
+            ]
+            let inboundRows: [AgentMonitorPillProps.Inbound] = peerLevel == .messages ? [] : [
+                AgentMonitorPillProps.Inbound(
+                    linkID: UUID(),
+                    generation: 1,
+                    observerSessionID: peerID,
+                    observerEndpoint: peerEndpoint,
+                    displayName: peerName,
+                    providerDisplayName: "Claude Code",
+                    level: peerLevel
+                )
+            ]
+            let messagesRows: [AgentMonitorPillProps.MessagesPeer] = (yourLevel == .messages && peerLevel == .messages) ? [
+                AgentMonitorPillProps.MessagesPeer(
+                    linkID: UUID(),
+                    generation: 1,
+                    peerSessionID: peerID,
+                    peerEndpoint: peerEndpoint,
+                    displayName: peerName,
+                    providerDisplayName: "Claude Code"
+                )
+            ] : []
+            var props = AgentMonitorPillProps(
+                sessionID: selfID,
+                endpoint: selfEndpoint,
+                outbound: outboundRows,
+                inbound: inboundRows,
+                recentNotices: [],
+                canAddReason: nil
+            )
+            props.selfDisplayName = selfName
+            props.messagesPeers = messagesRows
+            return props
+        }
+
+        let levels = DomainAgentSessionLinkLevel.allCases
+        var checkedCombinations = 0
+        for levelAB in levels {
+            for levelBA in levels {
+                checkedCombinations += 1
+                let propsA = makeProps(
+                    selfID: sessionA, selfEndpoint: endpointA, selfName: "Primary",
+                    peerID: sessionB, peerEndpoint: endpointB, peerName: "Secondary",
+                    yourLevel: levelAB, peerLevel: levelBA
+                )
+                let propsB = makeProps(
+                    selfID: sessionB, selfEndpoint: endpointB, selfName: "Secondary",
+                    peerID: sessionA, peerEndpoint: endpointA, peerName: "Primary",
+                    yourLevel: levelBA, peerLevel: levelAB
+                )
+
+                // Exactly one counterpart row per pair from both ends.
+                XCTAssertEqual(propsA.counterparts.count, 1)
+                XCTAssertEqual(propsB.counterparts.count, 1)
+                let rowA = try XCTUnwrap(propsA.counterparts.first)
+                let rowB = try XCTUnwrap(propsB.counterparts.first)
+
+                XCTAssertEqual(rowA.yourLevel, levelAB)
+                XCTAssertEqual(rowA.peerLevel, levelBA)
+                XCTAssertEqual(rowB.yourLevel, levelBA)
+                XCTAssertEqual(rowB.peerLevel, levelAB)
+
+                // All 4 observation patterns: observation controls ONLY where the current side observes.
+                let aObserves = levelAB != .messages
+                let bObserves = levelBA != .messages
+                XCTAssertEqual(rowA.showsObservationControls, aObserves)
+                XCTAssertEqual(rowB.showsObservationControls, bObserves)
+                XCTAssertEqual(propsA.isOverseer, aObserves)
+                XCTAssertEqual(propsB.isOverseer, bObserves)
+
+                // Exact navigation routes preserved on both ends.
+                XCTAssertEqual(rowA.peerRoute?.sessionID, sessionB)
+                XCTAssertEqual(rowB.peerRoute?.sessionID, sessionA)
+
+                // Directional summaries always name both sessions and both directions for asymmetric pairs.
+                let summaryA = rowA.compactDirectionSummary(selfName: "Primary")
+                let fullA = rowA.fullDirectionSummary(selfName: "Primary")
+                let fullB = rowB.fullDirectionSummary(selfName: "Secondary")
+                XCTAssertTrue(fullA.contains("Primary") && fullA.contains("Secondary"), fullA)
+                XCTAssertTrue(fullB.contains("Primary") && fullB.contains("Secondary"), fullB)
+                if levelAB != levelBA {
+                    XCTAssertTrue(summaryA.contains("Primary") && summaryA.contains("Secondary"), summaryA)
+                }
+
+                // Accessibility carries exact peer UUID and directional summary.
+                let a11yA = rowA.accessibilityDescription(selfName: "Primary")
+                XCTAssertTrue(a11yA.contains(sessionB.uuidString))
+                XCTAssertEqual(a11yA.contains("New activity"), aObserves)
+            }
+        }
+        XCTAssertEqual(checkedCombinations, 9)
+    }
+
+    func testCounterpartWarningsForUnavailableUnsavedAndScopeLockedPairs() throws {
+        let peerID = try XCTUnwrap(UUID(uuidString: "00000000-0000-0000-0000-00000000CC03"))
+        let peerEndpoint = AgentSessionLinkIdentityTestSupport.endpoint(sessionID: peerID)
+        let scopeID = UUID()
+
+        var lockedProps = AgentMonitorPillProps(
+            sessionID: observerID,
+            endpoint: AgentSessionLinkIdentityTestSupport.endpoint(sessionID: observerID),
+            outbound: [
+                AgentMonitorPillProps.Outbound(
+                    linkID: UUID(),
+                    generation: 1,
+                    targetSessionID: peerID,
+                    targetEndpoint: peerEndpoint,
+                    displayName: "Worker",
+                    providerDisplayName: "Codex CLI",
+                    locationLabel: nil,
+                    status: .unavailable,
+                    level: .manage,
+                    sourceScopeID: scopeID
+                )
+            ],
+            inbound: [],
+            recentNotices: [],
+            canAddReason: nil,
+            persistence: AgentSessionOversightPersistencePresentation(availability: .saving)
+        )
+        lockedProps.selfDisplayName = "Coordinator"
+
+        let row = try XCTUnwrap(lockedProps.counterparts.first)
+        XCTAssertTrue(row.isScopeLocked)
+        XCTAssertEqual(row.yourSourceScopeID, scopeID)
+        XCTAssertTrue(row.isUnavailable)
+        XCTAssertTrue(lockedProps.hasUnsavedPersistenceWarning)
+        let a11y = row.accessibilityDescription(selfName: "Coordinator")
+        XCTAssertTrue(a11y.contains(AgentSessionLinkPairEditorCopy.scopeLockedBadge))
+        XCTAssertTrue(a11y.contains(AgentSessionLinkPairEditorCopy.unavailablePeerWarning))
+
+        // Unavailable Messages-only peer surfaces unavailable warning without observation controls.
+        var peerOnly = AgentMonitorPillProps(
+            sessionID: observerID,
+            outbound: [],
+            inbound: [],
+            recentNotices: [],
+            canAddReason: nil
+        )
+        peerOnly.messagesPeers = [
+            AgentMonitorPillProps.MessagesPeer(
+                linkID: UUID(),
+                generation: 1,
+                peerSessionID: peerID,
+                peerEndpoint: peerEndpoint,
+                displayName: "Research",
+                providerDisplayName: nil,
+                isPeerAvailable: false
+            )
+        ]
+        let peerRow = try XCTUnwrap(peerOnly.counterparts.first)
+        XCTAssertFalse(peerRow.showsObservationControls)
+        XCTAssertTrue(peerRow.isUnavailable)
+        XCTAssertFalse(peerOnly.isOverseer)
+        XCTAssertTrue(peerOnly.hasLinkedCounterparts)
+        XCTAssertTrue(peerOnly.accessibilityValue.contains("linked for messages with 1 session"))
+    }
+
+    @MainActor
+    func testLinkEditorCopyConfirmationSummaryAndSuppressionPolicyScope() throws {
+        XCTAssertEqual(
+            AgentSessionLinkPairEditorCopy.wakeCostNotice,
+            "Both sessions can message each other. Messages can start a turn even when routine status Auto-wake is off. Pausing all automatic wakes stops these starts."
+        )
+        XCTAssertEqual(
+            AgentSessionLinkPairEditorCopy.directionRowLabel(holder: "Research", subject: "Coding"),
+            "What Research can do in Coding"
+        )
+        XCTAssertEqual(
+            AgentSessionLinkPairEditorCopy.directionRowLabel(holder: "Coding", subject: "Research"),
+            "What Coding can do in Research"
+        )
+        XCTAssertTrue(AgentSessionLinkPairEditorCopy.levelExplanation(.observe).contains("Read the chat"))
+        XCTAssertTrue(AgentSessionLinkPairEditorCopy.levelExplanation(.observe).contains("receive updates"))
+        XCTAssertTrue(AgentSessionLinkPairEditorCopy.levelExplanation(.manage).contains("assign work"))
+        XCTAssertTrue(AgentSessionLinkPairEditorCopy.levelExplanation(.manage).contains("control eligible actions"))
+
+        let summary = AgentSessionLinkPairConfirmationSummary(
+            firstName: "Research",
+            secondName: "Coding",
+            firstShortID: "0000…0001",
+            secondShortID: "0000…0002",
+            wasLinked: false,
+            beforeFirstToSecond: nil,
+            beforeSecondToFirst: nil,
+            afterFirstToSecond: .messages,
+            afterSecondToFirst: .messages,
+            fullAccessEnabled: true,
+            independentScopeSummaries: ["Research: only session Coding · observe, control"]
+        )
+        XCTAssertTrue(summary.hasChanges)
+        XCTAssertEqual(summary.confirmButtonTitle, "Link")
+        XCTAssertTrue(summary.sessionsLine.contains("Research") && summary.sessionsLine.contains("Coding"))
+        XCTAssertTrue(summary.beforeAfterLines[0].contains("Not linked → Messages"))
+        XCTAssertTrue(summary.fullAccessLine.contains("ON"))
+        XCTAssertTrue(summary.independentScopesLine.contains("only session Coding"))
+        XCTAssertTrue(summary.turnCostLine.contains("model turns"))
+
+        // Legacy suppressOversightLinkConfirmation is strictly scoped to established Oversee shortcuts.
+        let suiteName = "pr3.oversight.confirm.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(suiteName, isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer {
+            defaults.removePersistentDomain(forName: suiteName)
+            try? FileManager.default.removeItem(at: dir)
+        }
+        let settings = GlobalSettingsStore(
+            defaults: defaults,
+            fileStore: GlobalSettingsFileStore(fileURL: dir.appendingPathComponent("settings.json"))
+        )
+        settings.setSuppressOversightLinkConfirmation(true)
+        XCTAssertTrue(AgentOversightLinkConfirmation.shouldSkipConfirmation(for: .legacyOverseeShortcut, settings: settings))
+        XCTAssertFalse(AgentOversightLinkConfirmation.shouldSkipConfirmation(for: .linkOrEditEditor, settings: settings))
+        XCTAssertFalse(AgentOversightLinkConfirmation.shouldSkipConfirmation(for: .escalation, settings: settings))
+    }
 }

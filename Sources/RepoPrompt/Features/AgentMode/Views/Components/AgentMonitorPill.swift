@@ -159,6 +159,16 @@ struct AgentMonitorPill: View {
                     }
                     .foregroundStyle(.orange)
                 }
+                if !props.messagesPeers.isEmpty {
+                    HStack(spacing: 1) {
+                        Image(systemName: "bubble.left.and.bubble.right")
+                            .font(fontPreset.swiftUIFont(sizeAtNormal: 9, weight: .semibold))
+                        Text("\(props.messagesPeers.count)")
+                            .font(fontPreset.swiftUIFont(sizeAtNormal: 10, weight: .semibold))
+                            .monospacedDigit()
+                    }
+                    .foregroundStyle(.secondary)
+                }
                 Image(systemName: "chevron.down")
                     .font(fontPreset.swiftUIFont(sizeAtNormal: 9, weight: .semibold))
             }
@@ -172,10 +182,10 @@ struct AgentMonitorPill: View {
             .overlay(
                 capsule
                     .stroke(
-                        props.isOverseer || props.hasInbound
+                        props.hasLinkedCounterparts
                             ? Color.accentColor.opacity(0.4)
                             : Color.secondary.opacity(0.15),
-                        lineWidth: props.isOverseer || props.hasInbound ? 1 : 0.5
+                        lineWidth: props.hasLinkedCounterparts ? 1 : 0.5
                     )
                     .allowsHitTesting(false)
             )
@@ -245,6 +255,8 @@ struct AgentMonitorPopoverView: View {
     /// Anchored once per open popover rather than recomputed in `body`, so an unrelated repaint
     /// cannot keep restarting the minute schedule and starve the tick it exists to deliver.
     @State private var freshnessTickAnchor = Date()
+    @State private var showLinkPeerSheet = false
+    @State private var pairEditorRequest: AgentSessionLinkPairEditorRequest?
 
     private enum Layout {
         /// Wide enough for identity plus the inline action strip; the plan's starting value for live
@@ -271,14 +283,10 @@ struct AgentMonitorPopoverView: View {
         Set(props.outbound.map(\.targetSessionID))
     }
 
-    private var sortedOutbound: [AgentMonitorPillProps.Outbound] {
-        AgentMonitorDashboardSortPolicy.sorted(props.outbound)
-    }
-
     /// Generation-qualified identity of every visible row, watched so retired rows can drop their
     /// local presentation state.
     private var visibleRowKeys: [String] {
-        props.outbound.map(\.rowKey) + props.inbound.map(\.rowKey)
+        props.counterparts.map(\.rowKey) + props.outbound.map(\.rowKey) + props.inbound.map(\.rowKey)
     }
 
     var body: some View {
@@ -287,19 +295,8 @@ struct AgentMonitorPopoverView: View {
                 VStack(alignment: .leading, spacing: 10) {
                     overseerModeSection
                     Divider()
-                    ForEach(
-                        AgentMonitorPopoverLinkedSection.displayOrder(
-                            hasInbound: !props.inbound.isEmpty,
-                            hasOutbound: !props.outbound.isEmpty
-                        ),
-                        id: \.self
-                    ) { section in
-                        switch section {
-                        case .inbound:
-                            inboundSection
-                        case .outbound:
-                            outboundSection
-                        }
+                    if !props.counterparts.isEmpty {
+                        counterpartsSection
                         Divider()
                     }
                     addSection
@@ -373,6 +370,37 @@ struct AgentMonitorPopoverView: View {
             undoExpiryTask = nil
             overseerEnableState.rebind(to: nil)
         }
+        .sheet(isPresented: $showLinkPeerSheet) {
+            if let endpoint = props.endpoint {
+                AgentOversightSessionIDSheet(
+                    title: AgentSessionLinkPairEditorCopy.linkPairSessionIDSheetTitle(
+                        session: props.resolvedSelfDisplayName
+                    ),
+                    fieldAccessibilityLabel: AgentSessionLinkPairEditorCopy.linkPairSessionIDFieldAccessibilityLabel,
+                    submitLabel: AgentSessionLinkPairEditorCopy.linkPairSessionIDSubmitButton,
+                    resolve: { raw in
+                        await AgentSessionLinkPairTransaction.resolveLinkPeerCandidate(
+                            rawSessionID: raw,
+                            selfEndpoint: endpoint
+                        )
+                    },
+                    submit: { peer in
+                        showLinkPeerSheet = false
+                        pairEditorRequest = AgentSessionLinkPairEditorRequest(
+                            firstEndpoint: endpoint,
+                            secondEndpoint: peer.endpoint
+                        )
+                        return .succeeded
+                    },
+                    onDismiss: { showLinkPeerSheet = false }
+                )
+            }
+        }
+        .sheet(item: $pairEditorRequest) { request in
+            AgentSessionLinkPairEditorSheet(request: request) {
+                pairEditorRequest = nil
+            }
+        }
     }
 
     // MARK: Explicit session-local opt-in
@@ -419,7 +447,16 @@ struct AgentMonitorPopoverView: View {
 
     private var addSection: some View {
         VStack(alignment: .leading, spacing: 6) {
-            sectionHeader("Oversee a session")
+            HStack(spacing: 8) {
+                sectionHeader("Oversee a session")
+                Spacer(minLength: 0)
+                Button(AgentSessionLinkPairEditorCopy.linkSessionsButtonTitle) {
+                    showLinkPeerSheet = true
+                }
+                .font(fontPreset.swiftUIFont(sizeAtNormal: 11, weight: .medium))
+                .disabled(!props.canAdd || props.endpoint == nil || isWorking)
+                .hoverTooltip("Link two sessions and choose directional Messages, Observe, or Manage permissions.", .top)
+            }
 
             TextField("Session ID", text: Binding(
                 get: { sessionIDEditor.identifierText },
@@ -483,29 +520,52 @@ struct AgentMonitorPopoverView: View {
         .accessibilityLabel(preview.accessibilityLabel)
     }
 
-    // MARK: Lists
+    // MARK: Unified Counterparts List
 
-    private var outboundSection: some View {
+    private var counterpartsSection: some View {
         VStack(alignment: .leading, spacing: 4) {
-            sectionHeader("Overseeing")
-            // One popover-scoped minute tick drives every row's relative timestamp from the same
-            // instant. It exists only while the popover is open and performs no authority work.
+            sectionHeader(AgentSessionLinkPairEditorCopy.linkedSessionsSectionHeader)
             TimelineView(.periodic(from: freshnessTickAnchor, by: 60)) { timeline in
-                outboundList(now: timeline.date)
+                counterpartsList(now: timeline.date)
             }
         }
     }
 
-    /// The lane blocks, with a rule wherever one complete block ends and the next begins.
-    ///
-    /// The rule is a sibling of the blocks rather than a trailing decoration carried by each one, so
-    /// the stack's own spacing falls on both sides of it and every block is bounded the same way
-    /// above and below.
-    private func outboundList(now: Date) -> some View {
-        let rows = sortedOutbound
+    private func counterpartsList(now: Date) -> some View {
+        let rows = props.counterparts
         return VStack(alignment: .leading, spacing: Layout.laneBlockSpacing) {
-            ForEach(Array(rows.enumerated()), id: \.element.id) { index, row in
-                outboundRow(row, now: now)
+            ForEach(Array(rows.enumerated()), id: \.element.id) { index, counterpart in
+                AgentMonitorCounterpartRow(
+                    counterpart: counterpart,
+                    selfDisplayName: props.resolvedSelfDisplayName,
+                    masterAutoWakeEnabled: props.autoWakeOnUpdatesEnabled,
+                    isLaneAutoWakeSelected: props.autoWakeTargetSessionIDs.contains(counterpart.peerSessionID),
+                    isChangingAutoWake: isChangingAutoWake,
+                    autoWakeUnavailableReason: props.autoWakeUnavailableReason,
+                    hasUnsavedPersistenceWarning: props.hasUnsavedPersistenceWarning,
+                    isBusy: busyRowKeys.contains(counterpart.rowKey)
+                        || (counterpart.outbound.map { busyRowKeys.contains($0.rowKey) } ?? false),
+                    feedback: rowFeedbackByRowKey[counterpart.rowKey]
+                        ?? counterpart.outbound.flatMap { rowFeedbackByRowKey[$0.rowKey] },
+                    now: now,
+                    fontPreset: fontPreset,
+                    onOpen: {
+                        routeToAgent(rowKey: counterpart.rowKey, route: counterpart.peerRoute)
+                    },
+                    onEdit: {
+                        guard let endpoint = props.endpoint else { return }
+                        pairEditorRequest = AgentSessionLinkPairEditorRequest(
+                            firstEndpoint: endpoint,
+                            secondEndpoint: counterpart.peerEndpoint
+                        )
+                    },
+                    onUnlink: {
+                        unlinkCounterpart(counterpart)
+                    },
+                    onMarkSeen: { outbound in markSeen(outbound) },
+                    onSetLaneAutoWake: { outbound, enabled in setLaneAutoWake(outbound, enabled: enabled) },
+                    onMutateSnooze: { outbound, command in mutateAutoWakeSnooze(outbound, command: command) }
+                )
                 if AgentMonitorLaneGrouping.drawsSeparator(afterLaneAt: index, of: rows.count) {
                     laneBlockSeparator
                 }
@@ -513,202 +573,72 @@ struct AgentMonitorPopoverView: View {
         }
     }
 
-    /// Deliberately lighter than the `Divider()` this popover draws between sections: Overseeing is
-    /// one section, and a full-weight rule inside it would read as several.
+    private func unlinkCounterpart(_ counterpart: AgentMonitorPillProps.Counterpart) {
+        let rowKey = counterpart.rowKey
+        guard !busyRowKeys.contains(rowKey) else { return }
+        guard let endpoint = props.endpoint else {
+            setRowFeedback(rowKey, .failure(AgentMonitorAutoWakeCopy.unavailableMessage))
+            return
+        }
+        // Single unilateral legacy Manage direction keeps the bounded Undo banner;
+        // full pair unlink removes all supporting records atomically without revoking scopes.
+        let isSingleManagedOutbound = counterpart.outbound != nil
+            && counterpart.outbound?.level == .manage
+            && counterpart.inbound == nil
+            && counterpart.messagesPeer == nil
+        let isSingleManagedInbound = counterpart.inbound != nil
+            && counterpart.inbound?.level == .manage
+            && counterpart.outbound == nil
+            && counterpart.messagesPeer == nil
+        if isSingleManagedOutbound, let outbound = counterpart.outbound {
+            unlinkOutbound(outbound)
+            return
+        }
+        if isSingleManagedInbound, let inbound = counterpart.inbound {
+            performUnlink(
+                rowKey: rowKey,
+                undo: props.sessionID.map { targetSessionID in
+                    UndoSlot(
+                        direction: .inbound,
+                        observerSessionID: inbound.observerSessionID,
+                        targetSessionID: targetSessionID,
+                        displayName: inbound.displayName,
+                        restoreAutoWakeSelection: AgentSessionLinkRuntimeBridge.shared
+                            .autoWakeTargetSelection(observerSessionID: inbound.observerSessionID)
+                            .contains(targetSessionID)
+                    )
+                }
+            ) {
+                await AgentSessionLinkRuntimeBridge.shared.stopMonitorLink(
+                    observerEndpoint: inbound.observerEndpoint,
+                    targetEndpoint: endpoint,
+                    expectedReference: DomainAgentSessionLinkReference(
+                        linkID: inbound.linkID,
+                        generation: inbound.generation
+                    )
+                )
+            }
+            return
+        }
+        beginRowAction(rowKey)
+        Task {
+            let outcome = await AgentSessionLinkPairTransaction.unlink(
+                first: endpoint,
+                second: counterpart.peerEndpoint
+            )
+            busyRowKeys.remove(rowKey)
+            setRowFeedback(rowKey, outcome.failureMessage.map(AgentMonitorRowFeedback.failure))
+        }
+    }
+
+    /// Deliberately lighter than the `Divider()` this popover draws between sections: Linked sessions
+    /// is one section, and a full-weight rule inside it would read as several.
     private var laneBlockSeparator: some View {
         Rectangle()
             .fill(Color(nsColor: .separatorColor).opacity(0.5))
             .frame(height: 1)
             .frame(maxWidth: .infinity)
             .accessibilityHidden(true)
-    }
-
-    private func outboundRow(_ row: AgentMonitorPillProps.Outbound, now: Date) -> some View {
-        let isBusy = busyRowKeys.contains(row.rowKey)
-        return VStack(alignment: .leading, spacing: Layout.laneLineSpacing) {
-            HStack(spacing: 6) {
-                AgentMonitorStatusIndicator(status: row.status, fontPreset: fontPreset)
-                    .hoverTooltip(row.status.tooltip, .top)
-                Button {
-                    viewAgent(row)
-                } label: {
-                    Text(row.locationDisplayLabel)
-                        .font(fontPreset.swiftUIFont(sizeAtNormal: 12))
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                }
-                .buttonStyle(.plain)
-                .foregroundStyle(Color.accentColor)
-                .contentShape(Rectangle())
-                .disabled(isBusy || row.targetRoute == nil)
-                .hoverTooltip(
-                    row.targetRoute == nil
-                        ? AgentMonitorRowActionCopy.viewDisabledTooltip
-                        : AgentMonitorRowActionCopy.viewTooltip,
-                    .top
-                )
-                .accessibilityLabel(row.viewActionLabel)
-                if row.hasUnreadActivity {
-                    unreadBadge(row, isBusy: isBusy)
-                }
-                Spacer(minLength: 6)
-                if !props.autoWakeOnUpdatesEnabled {
-                    laneAutoWakeToggle(row, isBusy: isBusy)
-                }
-                unlinkActionButton(row, isBusy: isBusy)
-            }
-            // Task metadata and Auto-wake are one secondary line: this keeps the control visibly
-            // attached to its lane and balances it beneath the primary actions.
-            HStack(spacing: 6) {
-                Text(row.taskMetadataLine(now: now))
-                    .font(fontPreset.swiftUIFont(sizeAtNormal: 10))
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-                    .hoverTooltip("\(row.identityTooltip)\n\(row.activityTooltip)", .top)
-                Spacer(minLength: 6)
-                snoozeRow(row, now: now, isBusy: isBusy)
-                    .layoutPriority(1)
-            }
-            if let feedback = rowFeedbackByRowKey[row.rowKey] {
-                messageText(feedback.message)
-            }
-        }
-        .accessibilityElement(children: .contain)
-        .accessibilityValue(row.accessibilityDescription)
-    }
-
-    /// The subordinate Auto-wake controls: current snooze state with its Clear, plus the compact
-    /// snooze/extend menu rendered on the lane's secondary line.
-    ///
-    /// Rendered only when there is something to say — an active snooze, or a lane that could be
-    /// snoozed — so an unselected, unsnoozed row keeps the two-line shape it has today.
-    @ViewBuilder
-    private func snoozeRow(
-        _ row: AgentMonitorPillProps.Outbound,
-        now: Date,
-        isBusy: Bool
-    ) -> some View {
-        let durations = row.availableSnoozeDurationSeconds(now: now)
-        let offersMenu = row.isAutoWakeEffectivelySelected && !durations.isEmpty
-        if row.autoWakeSnooze != nil || offersMenu {
-            HStack(spacing: 6) {
-                if let snooze = row.autoWakeSnooze {
-                    Text(AgentMonitorAutoWakeSnoozeCopy.subrow(snooze, now: now))
-                        .font(fontPreset.swiftUIFont(sizeAtNormal: 10))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                        .accessibilityLabel("Status Auto-wake snooze")
-                        // Spoken from the same instant the text is drawn from, and deliberately not a
-                        // live region: a minute tick is not news, and announcing every countdown step
-                        // would make the row unusable with VoiceOver.
-                        .accessibilityValue(
-                            AgentMonitorAutoWakeSnoozeCopy.accessibilityValue(snooze, now: now)
-                        )
-                        .accessibilityHint(AgentMonitorAutoWakeSnoozeCopy.accessibilityHint)
-                    Button(AgentMonitorAutoWakeSnoozeCopy.clearLabel) {
-                        mutateAutoWakeSnooze(row, command: .clear)
-                    }
-                    .buttonStyle(.plain)
-                    .font(fontPreset.swiftUIFont(sizeAtNormal: 10))
-                    .foregroundStyle(Color.accentColor)
-                    .disabled(isBusy)
-                    .accessibilityLabel(row.clearSnoozeActionLabel)
-                }
-                if offersMenu {
-                    snoozeMenu(row, now: now, durations: durations, isBusy: isBusy)
-                }
-            }
-        }
-    }
-
-    /// One compact menu for both the first snooze and every extension.
-    ///
-    /// While a snooze is active it offers only horizons that would actually move the deadline. That
-    /// filtering is presentation: the authority is always the server-side
-    /// `max(current deadline, now + duration)`, which never shortens an active snooze.
-    private func snoozeMenu(
-        _ row: AgentMonitorPillProps.Outbound,
-        now: Date,
-        durations: [Int],
-        isBusy: Bool
-    ) -> some View {
-        Menu {
-            ForEach(durations, id: \.self) { seconds in
-                Button(row.snoozeOptionLabel(seconds: seconds, now: now)) {
-                    mutateAutoWakeSnooze(row, command: .set(durationSeconds: seconds))
-                }
-                .accessibilityLabel(row.snoozeActionLabel(seconds: seconds, now: now))
-            }
-        } label: {
-            Label(AgentMonitorAutoWakeSnoozeCopy.menuLabel, systemImage: "moon.zzz")
-                .font(fontPreset.swiftUIFont(sizeAtNormal: 10))
-        }
-        .menuStyle(.borderlessButton)
-        .controlSize(.mini)
-        .fixedSize()
-        .disabled(isBusy)
-        .hoverTooltip(AgentMonitorAutoWakeSnoozeCopy.menuTooltip, .top)
-        .accessibilityLabel(row.snoozeMenuAccessibilityLabel)
-        .accessibilityHint(AgentMonitorAutoWakeSnoozeCopy.accessibilityHint)
-    }
-
-    /// Unlink remains independent from the location-only View affordance and the New control.
-    /// All three share `busyRowKeys`, so they cannot act concurrently against one stale row.
-    private func unlinkActionButton(_ row: AgentMonitorPillProps.Outbound, isBusy: Bool) -> some View {
-        inlineActionButton(
-            title: "Unlink",
-            systemImage: "link.badge.minus",
-            accessibilityLabel: row.unlinkActionLabel,
-            tooltip: AgentMonitorRowActionCopy.unlinkTooltip,
-            isDisabled: isBusy
-        ) {
-            unlinkOutbound(row)
-        }
-        .fixedSize()
-    }
-
-    /// Explicit acknowledgement of new activity.
-    ///
-    /// Deliberately the only way unread clears: opening, hovering, or scrolling this dashboard proves
-    /// nothing was reviewed, and View Agent proves only that the target opened.
-    private func unreadBadge(_ row: AgentMonitorPillProps.Outbound, isBusy: Bool) -> some View {
-        Button {
-            markSeen(row)
-        } label: {
-            Text(AgentMonitorRowActionCopy.unreadBadge)
-                .font(fontPreset.swiftUIFont(sizeAtNormal: 9, weight: .semibold))
-                .padding(.horizontal, 5)
-                .padding(.vertical, 1)
-                .background(Color.accentColor.opacity(0.18))
-                .clipShape(Capsule())
-                .contentShape(Capsule())
-        }
-        .buttonStyle(.plain)
-        .disabled(isBusy)
-        .hoverTooltip(AgentMonitorRowActionCopy.unreadTooltip, .top)
-        .accessibilityLabel(row.markSeenActionLabel)
-    }
-
-    private func inlineActionButton(
-        title: String,
-        systemImage: String,
-        accessibilityLabel: String,
-        tooltip: String,
-        isDisabled: Bool,
-        action: @escaping () -> Void
-    ) -> some View {
-        Button(action: action) {
-            Label(title, systemImage: systemImage)
-                .font(fontPreset.swiftUIFont(sizeAtNormal: 11))
-                .labelStyle(.titleAndIcon)
-                .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .foregroundStyle(.secondary)
-        .disabled(isDisabled)
-        .hoverTooltip(tooltip, .top)
-        .accessibilityLabel(accessibilityLabel)
     }
 
     /// Session-level wake controls, visible only while this session oversees another.
@@ -745,21 +675,6 @@ struct AgentMonitorPopoverView: View {
     /// value the session had refused to take.
     private var currentOutboundTargetsAreAllSelected: Bool {
         props.outbound.allSatisfy { props.autoWakeTargetSessionIDs.contains($0.targetSessionID) }
-    }
-
-    private func laneAutoWakeToggle(
-        _ row: AgentMonitorPillProps.Outbound,
-        isBusy: Bool
-    ) -> some View {
-        Toggle(AgentMonitorAutoWakeCopy.laneLabel, isOn: Binding(
-            get: { props.autoWakeTargetSessionIDs.contains(row.targetSessionID) },
-            set: { setLaneAutoWake(row, enabled: $0) }
-        ))
-        .toggleStyle(.checkbox)
-        .font(fontPreset.swiftUIFont(sizeAtNormal: 10))
-        .fixedSize()
-        .disabled(isBusy || isChangingAutoWake || props.autoWakeUnavailableReason != nil)
-        .accessibilityLabel("Auto-wake for \(row.displayName)")
     }
 
     /// Routine interval picker and countdown; zero represents no delay.
@@ -902,80 +817,6 @@ struct AgentMonitorPopoverView: View {
         )
     }
 
-    private var inboundSection: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            sectionHeader("Overseen by")
-            ForEach(props.inbound) { row in
-                HStack(spacing: 6) {
-                    Image(systemName: "arrow.down.left")
-                        .font(fontPreset.swiftUIFont(sizeAtNormal: 11))
-                        .foregroundStyle(.orange)
-                    VStack(alignment: .leading, spacing: 1) {
-                        Button {
-                            viewObserver(row)
-                        } label: {
-                            Text(row.rowLabel)
-                                .font(fontPreset.swiftUIFont(sizeAtNormal: 12))
-                                .lineLimit(1)
-                        }
-                        .buttonStyle(.plain)
-                        .foregroundStyle(Color.accentColor)
-                        .contentShape(Rectangle())
-                        .disabled(busyRowKeys.contains(row.rowKey))
-                        .hoverTooltip(AgentMonitorRowActionCopy.viewTooltip, .top)
-                        .accessibilityLabel(row.viewActionLabel)
-
-                        Text(row.detailLine)
-                            .font(fontPreset.swiftUIFont(sizeAtNormal: 10))
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                    }
-                    Spacer(minLength: 0)
-                    // Either endpoint may revoke; both windows update from one authority transition.
-                    // On an inbound row this projection's session is the *target*, so the pair is
-                    // built the other way around.
-                    unlinkButton(
-                        label: row.unlinkActionLabel,
-                        rowKey: row.rowKey,
-                        // Inbound recovery re-establishes the direct grant on behalf of the other
-                        // session through the same user-level authority that just removed it. It
-                        // grants nothing beyond the relationship the user themselves ended.
-                        undo: props.sessionID.map { targetSessionID in
-                            UndoSlot(
-                                direction: .inbound,
-                                observerSessionID: row.observerSessionID,
-                                targetSessionID: targetSessionID,
-                                displayName: row.displayName,
-                                // Captured before Stop runs, and read from the observer above this
-                                // row rather than from `props`: these are the overseen session's
-                                // own selections, which never include its observer's.
-                                restoreAutoWakeSelection: AgentSessionLinkRuntimeBridge.shared
-                                    .autoWakeTargetSelection(observerSessionID: row.observerSessionID)
-                                    .contains(targetSessionID)
-                            )
-                        }
-                    ) {
-                        guard let targetEndpoint = props.endpoint else { return .alreadyStopped }
-                        return await AgentSessionLinkRuntimeBridge.shared.stopMonitorLink(
-                            observerEndpoint: row.observerEndpoint,
-                            targetEndpoint: targetEndpoint,
-                            expectedReference: DomainAgentSessionLinkReference(
-                                linkID: row.linkID,
-                                generation: row.generation
-                            )
-                        )
-                    }
-                }
-                .hoverTooltip(row.fullID, .top)
-                .accessibilityElement(children: .contain)
-                .accessibilityValue(row.accessibilityDescription)
-                if let feedback = rowFeedbackByRowKey[row.rowKey] {
-                    messageText(feedback.message)
-                }
-            }
-        }
-    }
-
     private var noticesSection: some View {
         VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 6) {
@@ -1008,25 +849,6 @@ struct AgentMonitorPopoverView: View {
             .foregroundStyle(.secondary)
             .fixedSize(horizontal: false, vertical: true)
             .accessibilityAddTraits(.isStaticText)
-    }
-
-    private func unlinkButton(
-        label: String,
-        rowKey: String,
-        undo: UndoSlot?,
-        action: @escaping () async -> AgentMonitorStopOutcome
-    ) -> some View {
-        Button("Unlink") {
-            performUnlink(rowKey: rowKey, undo: undo, action: action)
-        }
-        .buttonStyle(.plain)
-        .font(fontPreset.swiftUIFont(sizeAtNormal: 11, weight: .medium))
-        .foregroundStyle(.secondary)
-        .padding(.horizontal, 6)
-        .padding(.vertical, 2)
-        .contentShape(Rectangle())
-        .disabled(busyRowKeys.contains(rowKey))
-        .accessibilityLabel(label)
     }
 
     // MARK: Persistence
@@ -1298,14 +1120,6 @@ struct AgentMonitorPopoverView: View {
         rowFeedbackByRowKey = rowFeedbackByRowKey.filter { live.contains($0.key) }
     }
 
-    private func viewAgent(_ row: AgentMonitorPillProps.Outbound) {
-        routeToAgent(rowKey: row.rowKey, route: row.targetRoute)
-    }
-
-    private func viewObserver(_ row: AgentMonitorPillProps.Inbound) {
-        routeToAgent(rowKey: row.rowKey, route: row.observerRoute)
-    }
-
     /// Routes one exact generation-qualified row and keeps navigation mutually exclusive with every
     /// other action on that row. Outbound and inbound navigation therefore share identical failure
     /// feedback without making either complete row a hit target.
@@ -1573,10 +1387,13 @@ struct AgentMonitorPopoverView: View {
             // Re-resolve at submit so the confirmation dialog and the Add both name the same
             // exact endpoint — the preview captured earlier may have been superseded by a
             // rebind while the user was deciding.
+            let managedOutboundIDs = Set(
+                props.outbound.filter { $0.level == .manage }.map(\.targetSessionID)
+            )
             let resolved = AgentSessionLinkRuntimeBridge.shared.resolveTargetCandidate(
                 observerSessionID: observerSessionID,
                 rawTargetSessionID: raw,
-                existingOutboundTargetIDs: Set(props.outbound.map(\.targetSessionID))
+                existingOutboundTargetIDs: managedOutboundIDs
             )
             guard case let .success(candidate) = resolved else {
                 isWorking = false
@@ -1597,6 +1414,20 @@ struct AgentMonitorPopoverView: View {
                 isWorking = false
                 sessionIDEditor.preview = nil
                 sessionIDEditor.validationMessage = AgentMonitorAutoWakeCopy.unavailableMessage
+                return
+            }
+            if await AgentSessionLinkPairTransaction.hasExistingNonManagedOrPairLink(
+                observer: observerEndpoint,
+                target: candidate.domainEndpoint
+            ) {
+                isWorking = false
+                sessionIDEditor.identifierText = ""
+                sessionIDEditor.preview = nil
+                sessionIDEditor.validationMessage = nil
+                pairEditorRequest = AgentSessionLinkPairEditorRequest(
+                    firstEndpoint: observerEndpoint,
+                    secondEndpoint: candidate.domainEndpoint
+                )
                 return
             }
             // Shared UI confirmation gate — the same dialog the sidebar Session-ID and menu
@@ -1676,7 +1507,7 @@ enum AgentMonitorPopoverLinkedSection: Hashable {
 /// Composition is the descriptor's (`marks(reduceMotion:)`); only geometry and colour are the view's.
 /// Reduce Motion therefore drops one element — the pulse — and cannot flatten Running into the same
 /// bare dot as Waiting.
-private struct AgentMonitorStatusIndicator: View {
+struct AgentMonitorStatusIndicator: View {
     let status: AgentMonitorLinkStatus
     let fontPreset: FontScalePreset
 

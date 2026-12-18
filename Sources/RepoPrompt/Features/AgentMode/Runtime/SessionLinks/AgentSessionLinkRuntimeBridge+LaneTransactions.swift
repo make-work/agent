@@ -899,7 +899,7 @@ extension AgentSessionLinkRuntimeBridge {
         // An already-linked pair resolves as done before eligibility is even consulted: the sheet
         // closes silently rather than showing confirm-then-no-op or a transient eligibility error.
         let inventory = await authority.links(forObserverEndpoint: candidate.domainEndpoint)
-        if inventory.items.contains(where: { $0.targetSessionID == excludingTargetSessionID }) {
+        if inventory.items.contains(where: { $0.targetSessionID == excludingTargetSessionID && $0.level == .manage }) {
             return .success(.alreadyLinked)
         }
         if let reason = AgentSessionLinkEndpointEligibility.addDisabledReason(

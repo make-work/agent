@@ -1281,6 +1281,37 @@ enum AgentSessionLinkPeerCommunication {
         return changes
     }
 
+    static func messagesPeerProps(
+        inputs: DomainAgentSessionLinkEndpointProjectionInputs,
+        candidatesByEndpoint: [DomainAgentSessionLinkEndpointIdentity: AgentSessionLinkEndpointCandidate],
+        host: (any AgentSessionLinkEndpointHost)?
+    ) -> [AgentMonitorPillProps.MessagesPeer] {
+        guard !inputs.messagesPeers.isEmpty else { return [] }
+        let missingIDs = Set(inputs.messagesPeers.compactMap {
+            candidatesByEndpoint[$0.peerEndpoint] == nil ? $0.peerEndpoint.sessionID : nil
+        })
+        let bySession = missingIDs.isEmpty ? [:] : (host?.agentSessionLinkCandidates(
+            forSessionIDs: missingIDs, includeLocation: false
+        ).compactMapValues { $0.first } ?? [:])
+        return inputs.messagesPeers.map { item in
+            let exact = candidatesByEndpoint[item.peerEndpoint]
+            let fallback = bySession[item.peerEndpoint.sessionID]
+            return AgentMonitorPillProps.MessagesPeer(
+                linkID: item.linkID,
+                generation: item.generation,
+                peerSessionID: item.peerEndpoint.sessionID,
+                peerEndpoint: item.peerEndpoint,
+                linkCreatedAt: item.createdAt,
+                displayName: exact?.resolvedDisplayName
+                    ?? fallback?.resolvedDisplayName
+                    ?? AgentMonitorSessionIDFormatter.short(item.peerEndpoint.sessionID),
+                providerDisplayName: exact?.providerDisplayName ?? fallback?.providerDisplayName,
+                locationLabel: exact?.locationLabel,
+                isPeerAvailable: exact != nil
+            )
+        }
+    }
+
     static func communicationAuditIDs(
         bridge: AgentSessionLinkRuntimeBridge,
         sessionID: UUID?

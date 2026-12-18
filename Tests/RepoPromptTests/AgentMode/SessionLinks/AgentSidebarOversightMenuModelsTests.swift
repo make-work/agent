@@ -1655,22 +1655,22 @@ final class AgentSidebarOversightStableMenuTests: XCTestCase {
 
         let titles = menu.items.map(\.title)
         XCTAssertEqual(titles, [
-            "Overseen by", "Observer",
-            "Overseeing", "Target",
+            "Linked sessions",
+            "Observer — Observer manages Row · Row messages Observer",
+            "Target — Manages Target · Target messages Row",
             "Created by", "Creator",
             "",
-            "Link overseer", "Oversee", "Unlink"
+            "Link sessions…", "Link overseer", "Oversee", "Unlink"
         ])
-        XCTAssertTrue(menu.items[6].isSeparatorItem)
+        XCTAssertTrue(menu.items[5].isSeparatorItem)
         XCTAssertFalse(menu.items[9].isSeparatorItem)
         XCTAssertFalse(menu.items[0].isEnabled)
         XCTAssertEqual(menu.items[0].accessibilityHelp(), nil)
     }
 
-    /// Order contract: "Overseen by" — including its "Created and overseen by" collapse —
-    /// leads "Overseeing" wherever both sections render: the menu's top sections, the Unlink
-    /// submenu (where the groups are headed "Unlink overseer" / "Unlink overseen"), and the
-    /// monitor pill popover. The hierarchy reads top-down.
+    /// Order contract: linked counterparts appear in one unified top section with per-counterpart
+    /// Open / Edit / Unlink actions, while legacy Unlink groups keep "Unlink overseer" ahead of
+    /// "Unlink overseen" and the popover section order helper stays stable.
     func testOverseenBySectionLeadsOverseeingWhereBothSectionsExist() throws {
         let target = peer("Target", seed: 1, relationship: .linked(reference: link(11), peerCurrentlyEligible: true))
         let observer = peer("Observer", seed: 2, relationship: .linked(reference: link(12), peerCurrentlyEligible: true))
@@ -1682,7 +1682,13 @@ final class AgentSidebarOversightStableMenuTests: XCTestCase {
 
         XCTAssertEqual(
             menu.items.map(\.title),
-            ["Overseen by", "Observer", "Overseeing", "Target", "", "Link overseer", "Oversee", "Unlink"]
+            [
+                "Linked sessions",
+                "Observer — Observer manages Row · Row messages Observer",
+                "Target — Manages Target · Target messages Row",
+                "",
+                "Link sessions…", "Link overseer", "Oversee", "Unlink"
+            ]
         )
         XCTAssertEqual(
             try submenu("Unlink", in: menu).items.map(\.title),
@@ -1693,7 +1699,7 @@ final class AgentSidebarOversightStableMenuTests: XCTestCase {
             [.inbound, .outbound]
         )
 
-        // The sole-overseer collapse keeps the same lead position.
+        // The sole-overseer collapse keeps the same lead header when creator is the sole linked counterpart.
         let creatorSessionID = UUID()
         let creator = AgentSidebarOversightMenuProps.PeerOption(
             peerEndpoint: endpoint(3),
@@ -1707,7 +1713,6 @@ final class AgentSidebarOversightStableMenuTests: XCTestCase {
         let collapsed = NSMenu.stableMenu(from: AgentSessionRow.sidebarOversightMenuItems(
             props(
                 observerOptions: [creator],
-                targetOptions: [target],
                 createdByLabel: "Creator",
                 creatorSessionID: creatorSessionID
             ),
@@ -1717,9 +1722,10 @@ final class AgentSidebarOversightStableMenuTests: XCTestCase {
         XCTAssertEqual(
             collapsed.items.map(\.title),
             [
-                "Created and overseen by", "Creator",
-                "Overseeing", "Target",
-                "", "Link overseer", "Oversee", "Unlink"
+                "Created and overseen by",
+                "Creator — Creator manages Row · Row messages Creator",
+                "",
+                "Link sessions…", "Link overseer", "Oversee", "Unlink"
             ]
         )
     }
@@ -1815,7 +1821,7 @@ final class AgentSidebarOversightStableMenuTests: XCTestCase {
             actions: .init()
         ))
         let titles = menu.items.map(\.title)
-        XCTAssertEqual(titles, ["Manage session oversight", "Link overseer", "Oversee"])
+        XCTAssertEqual(titles, ["Manage session oversight", "Link sessions…", "Link overseer", "Oversee"])
 
         let overseeNew = try submenu("Oversee", in: menu)
         XCTAssertEqual(overseeNew.items.map(\.title), ["No sessions to oversee", "", "Session ID…"])
@@ -1881,7 +1887,7 @@ final class AgentSidebarOversightStableMenuTests: XCTestCase {
         XCTAssertTrue(titles.contains("Created and overseen by"))
         XCTAssertFalse(titles.contains("Overseen by"))
         XCTAssertFalse(titles.contains("Created by"))
-        XCTAssertEqual(titles.count(where: { $0 == "Creator" }), 1)
+        XCTAssertEqual(titles.count(where: { $0.hasPrefix("Creator") }), 1)
     }
 
     /// The outbound direction unlink passes the row as observer and the peer as target —
@@ -1932,20 +1938,112 @@ final class AgentSidebarOversightStableMenuTests: XCTestCase {
         XCTAssertEqual(item.accessibilityValue() as? String, "In progress")
     }
 
-    func testJumpItemRoutesPeerEndpoint() {
+    func testJumpItemRoutesPeerEndpoint() throws {
         let target = peer("Target", seed: 1, relationship: .linked(reference: link(1), peerCurrentlyEligible: true))
         var opened: [DomainAgentSessionLinkEndpointIdentity] = []
+        var edited: [AgentSidebarOversightMenuProps.Counterpart] = []
+        var unlinkedPairs: [AgentSidebarOversightMenuProps.Counterpart] = []
         let menu = NSMenu.stableMenu(from: AgentSessionRow.sidebarOversightMenuItems(
             props(targetOptions: [target]),
             busyKeys: [],
-            actions: .init(openLinkedSession: { opened.append($0) })
+            actions: .init(
+                openLinkedSession: { opened.append($0) },
+                editLinkedPair: { edited.append($0) },
+                unlinkLinkedPair: { unlinkedPairs.append($0) }
+            )
         ))
 
-        let jumpItem = menu.items[1]
-        XCTAssertEqual(jumpItem.title, "Target")
-        XCTAssertEqual(jumpItem.accessibilityHelp(), "Opens \"Target\"")
-        fire(jumpItem)
+        let counterpartMenu = try submenu("Target — Manages Target · Target messages Row", in: menu)
+        let openItem = try XCTUnwrap(counterpartMenu.items.first { $0.title == "Open" })
+        XCTAssertEqual(openItem.accessibilityHelp(), "Opens \"Target\"")
+        fire(openItem)
         XCTAssertEqual(opened, [target.peerEndpoint])
+
+        let editItem = try XCTUnwrap(counterpartMenu.items.first { $0.title == "Edit permissions…" })
+        fire(editItem)
+        XCTAssertEqual(edited.map(\.peerEndpoint), [target.peerEndpoint])
+
+        let unlinkItem = try XCTUnwrap(counterpartMenu.items.first { $0.title == "Unlink sessions" })
+        fire(unlinkItem)
+        XCTAssertEqual(unlinkedPairs.map(\.peerEndpoint), [target.peerEndpoint])
+    }
+
+    func testLinkSessionsSubmenuDispatchesPeerPickerAndSessionIDSheetAndShowsWarnings() throws {
+        let peerEndpoint = endpoint(7)
+        let candidate = peer("Research", seed: 8)
+        let lockedCounterpart = AgentSidebarOversightMenuProps.Counterpart(
+            peerEndpoint: peerEndpoint,
+            peerSessionID: peerEndpoint.sessionID,
+            displayName: "Coding",
+            providerDisplayName: nil,
+            menuLabel: "Coding",
+            fullIdentityDescription: "identity Coding",
+            yourLevel: .observe,
+            peerLevel: .manage,
+            yourSourceScopeID: nil,
+            peerSourceScopeID: UUID(),
+            outboundReference: link(21),
+            inboundReference: link(22),
+            peerCurrentlyEligible: false
+        )
+        let messagesCounterpartEndpoint = endpoint(9)
+        let messagesCounterpart = AgentSidebarOversightMenuProps.Counterpart(
+            peerEndpoint: messagesCounterpartEndpoint,
+            peerSessionID: messagesCounterpartEndpoint.sessionID,
+            displayName: "Planner",
+            providerDisplayName: nil,
+            menuLabel: "Planner",
+            fullIdentityDescription: "identity Planner",
+            yourLevel: .messages,
+            peerLevel: .messages,
+            messagesReference: link(23),
+            peerCurrentlyEligible: true
+        )
+        let rowEndpoint = endpoint(0)
+        let menuProps = AgentSidebarOversightMenuProps(
+            targetEndpoint: rowEndpoint,
+            targetSessionID: rowEndpoint.sessionID,
+            targetDisplayName: "Primary",
+            observerOptions: [],
+            targetOptions: [candidate],
+            linkedCounterparts: [lockedCounterpart, messagesCounterpart],
+            availableLinkPeers: [candidate]
+        )
+
+        var linkedPeers: [AgentSidebarOversightMenuProps.PeerOption] = []
+        var sessionIDOpened = 0
+        var unlinkedPairs: [AgentSidebarOversightMenuProps.Counterpart] = []
+        let menu = NSMenu.stableMenu(from: AgentSessionRow.sidebarOversightMenuItems(
+            menuProps,
+            busyKeys: [],
+            actions: .init(
+                linkWithPeer: { linkedPeers.append($0) },
+                presentLinkPairSessionIDSheet: { sessionIDOpened += 1 },
+                unlinkLinkedPair: { unlinkedPairs.append($0) }
+            )
+        ))
+
+        let linkMenu = try submenu("Link sessions…", in: menu)
+        XCTAssertEqual(linkMenu.items.map(\.title), ["Research", "", "Session ID…"])
+        fire(linkMenu.items[0])
+        XCTAssertEqual(linkedPeers.map(\.peerEndpoint), [candidate.peerEndpoint])
+        fire(linkMenu.items[2])
+        XCTAssertEqual(sessionIDOpened, 1)
+
+        // Asymmetric counterpart names both directions and includes unavailable + scope-locked notes.
+        let codingSub = try submenu("Coding — Primary observes Coding · Coding manages Primary", in: menu)
+        let codingTitles = codingSub.items.map(\.title)
+        XCTAssertTrue(codingTitles.contains(AgentSessionLinkPairEditorCopy.unavailablePeerWarning))
+        XCTAssertTrue(codingTitles.contains(AgentSessionLinkPairEditorCopy.scopeLockedBadge))
+        XCTAssertTrue(codingTitles.contains("Open"))
+        XCTAssertTrue(codingTitles.contains("Edit permissions…"))
+        XCTAssertTrue(codingTitles.contains("Unlink sessions"))
+
+        // Messages-only counterpart appears in Unlink under "Unlink messages".
+        let unlinkMenu = try submenu("Unlink", in: menu)
+        XCTAssertEqual(unlinkMenu.items.map(\.title), ["Unlink messages", "Planner"])
+        fire(unlinkMenu.items[1])
+        XCTAssertEqual(unlinkedPairs.map(\.peerEndpoint), [messagesCounterpartEndpoint])
     }
 
     func testSubmenuAccessibilityValuesCarryCounts() throws {

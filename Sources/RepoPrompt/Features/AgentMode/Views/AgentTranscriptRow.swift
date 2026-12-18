@@ -489,6 +489,26 @@ private struct AgentDelegationDecisionDisclosure: View {
     }
 }
 
+/// Pure presentation for a cached cross-session transcript badge.
+/// Never describes a peer as a manager or claims live link permission from historical rows.
+struct AgentCrossSessionAttributionBadgePresentation: Equatable {
+    let label: String
+    let detail: String
+    let iconSystemName: String
+
+    static func make(attribution: AgentCrossSessionAttribution) -> Self {
+        let name = attribution.sourceName?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let displayName = (name?.isEmpty == false)
+            ? name!
+            : AgentMonitorSessionIDFormatter.short(attribution.sourceSessionID)
+        return Self(
+            label: "From \(displayName)",
+            detail: "Received from session \(attribution.sourceSessionID.uuidString) via a session link (recorded at delivery; does not indicate current permissions).",
+            iconSystemName: "link"
+        )
+    }
+}
+
 /// Reads the navigation callback only for attributed rows. Keeping this dynamic environment
 /// dependency at its consumer lets unchanged transcript bubbles remain behind row equality.
 @MainActor
@@ -498,18 +518,13 @@ struct AgentCrossSessionAttributionBadge: View {
     @Environment(\.navigateToLoadedAgentSession) private var navigateToLoadedAgentSession
     @State private var isOpeningAttributionSource = false
 
-    /// Marks a user row that another Agent session delivered through a user-granted oversight link.
+    /// Marks a user row delivered from another Agent session through a session link.
     ///
     /// The name is the sender's name captured at delivery time, never re-resolved, so the badge stays
     /// truthful after that session is renamed or closed. The full source UUID lives in the tooltip and
     /// accessibility text rather than the label, which would otherwise dominate the bubble.
     var body: some View {
-        let name = attribution.sourceName?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let displayName = (name?.isEmpty == false)
-            ? name!
-            : AgentMonitorSessionIDFormatter.short(attribution.sourceSessionID)
-        let label = "From \(displayName)"
-        let detail = "Sent by overseeing session \(attribution.sourceSessionID.uuidString) through an oversight link."
+        let presentation = AgentCrossSessionAttributionBadgePresentation.make(attribution: attribution)
 
         Button {
             guard !isOpeningAttributionSource else { return }
@@ -520,9 +535,9 @@ struct AgentCrossSessionAttributionBadge: View {
             }
         } label: {
             HStack(spacing: 4) {
-                Image(systemName: "eye.fill")
+                Image(systemName: presentation.iconSystemName)
                     .font(fontPreset.swiftUIFont(sizeAtNormal: 10))
-                Text(label)
+                Text(presentation.label)
                     .font(fontPreset.swiftUIFont(sizeAtNormal: 11, weight: .semibold))
                     .lineLimit(1)
             }
@@ -537,9 +552,9 @@ struct AgentCrossSessionAttributionBadge: View {
             (hovering ? NSCursor.pointingHand : NSCursor.arrow).set()
         }
         .onDisappear { NSCursor.arrow.set() }
-        .hoverTooltip(detail)
-        .accessibilityLabel(Text(label))
-        .accessibilityHint(Text(detail))
+        .hoverTooltip(presentation.detail)
+        .accessibilityLabel(Text(presentation.label))
+        .accessibilityHint(Text(presentation.detail))
     }
 }
 

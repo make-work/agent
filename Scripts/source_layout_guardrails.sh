@@ -950,6 +950,7 @@ allowed_tracked_docs=(
   "docs/releasing.md"
   "docs/reviews/model-router-auto-effort-openai-decisions-verification.md"
   "docs/testing.md"
+  "docs/spec/agents-map-saved-link-reader-fixture.v1.json"
   "docs/spec/headless-mcp-domain-runtime-m0-contracts.md"
   "docs/spec/headless-mcp-domain-runtime-m0-editflowperf-baseline.json"
   "docs/spec/headless-mcp-domain-runtime-m2-context-authority.md"

@@ -590,13 +590,13 @@ package actor AgentSessionOversightIntentStore {
         return result
     }
 
-    /// Internal for isolated fixtures only in PR1. No production entry point creates v2 evidence.
-    enum PairDecision {
+    /// Confirmed whole-pair decision submitted from the Link & Edit UI or Unlink sessions flow.
+    package enum PairDecision {
         case link(forward: DomainAgentSessionLinkLevel, reverse: DomainAgentSessionLinkLevel)
         case unlink
     }
 
-    func confirmPair(_ reviewed: AgentSessionLinkPairReview, decision: PairDecision) -> AgentSessionOversightIntentMutationReceipt {
+    package func confirmPair(_ reviewed: AgentSessionLinkPairReview, decision: PairDecision) -> AgentSessionOversightIntentMutationReceipt {
         guard reviewed == pairReview(for: reviewed.messages.key) else { return receipt(.tokenMismatch, before: storeRevision, transitions: []) }
         var desired: [Intent: Intent] = [:]
         if case let .link(forward, reverse) = decision {

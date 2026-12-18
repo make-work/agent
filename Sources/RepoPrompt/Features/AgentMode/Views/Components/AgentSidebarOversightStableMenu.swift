@@ -19,30 +19,74 @@ extension AgentSessionRow {
         ) -> Void = { _, _, _ in }
         var presentChooseTargetSheet: () -> Void = {}
         var presentChooseOverseerSheet: () -> Void = {}
+        var linkWithPeer: (AgentSidebarOversightMenuProps.PeerOption) -> Void = { _ in }
+        var presentLinkPairSessionIDSheet: () -> Void = {}
+        var editLinkedPair: (AgentSidebarOversightMenuProps.Counterpart) -> Void = { _ in }
+        var unlinkLinkedPair: (AgentSidebarOversightMenuProps.Counterpart) -> Void = { _ in }
     }
 
     /// The immutable item tree the native (`StableMenuButton`) oversight presentations —
     /// mark click and hover affordance — build once per activation. The retained NSMenu then
     /// owns it for the presentation's lifetime, so sidebar invalidations cannot repopulate
     /// the open menu the way a re-rendered SwiftUI `Menu`'s content can (and did: cross-window
-    /// projection publishes collapsed the menu mid-browse). Mirrors
-    /// `sidebarOversightMenuContent` item-for-item; keep the two in sync.
+    /// projection publishes collapsed the menu mid-browse).
     static func sidebarOversightMenuItems(
         _ menu: AgentSidebarOversightMenuProps,
         busyKeys: Set<AgentSidebarOversightActionKey>,
         actions: AgentSidebarOversightMenuActions
     ) -> [StableMenuItem] {
-        let hasLinkedSections = !menu.linkedTargets.isEmpty || !menu.linkedObservers.isEmpty
-        let hasTopSections = hasLinkedSections || menu.showsCreatedBySection
+        let hasLinkedCounterparts = !menu.linkedCounterparts.isEmpty
+        let hasDirectionalUnlink = !menu.linkedTargets.isEmpty || !menu.linkedObservers.isEmpty
+        let hasTopSections = hasLinkedCounterparts || menu.showsCreatedBySection
 
-        func jumpItem(_ option: AgentSidebarOversightMenuProps.PeerOption) -> StableMenuItem {
-            .action(
-                option.menuLabel,
-                imageSystemName: AgentOversightUICopy.jumpItemIcon,
-                accessibilityHint: AgentOversightUICopy.openHint(option.menuLabel)
-            ) {
-                actions.openLinkedSession(option.peerEndpoint)
+        func counterpartSubmenu(_ counterpart: AgentSidebarOversightMenuProps.Counterpart) -> StableMenuItem {
+            let summary = counterpart.compactSummary(selfName: menu.targetDisplayName)
+            let fullSummary = counterpart.fullSummary(selfName: menu.targetDisplayName)
+            let busyUnlink = busyKeys.contains(.unlinkPair(
+                firstEndpoint: menu.targetEndpoint,
+                secondEndpoint: counterpart.peerEndpoint
+            ))
+            var subItems: [StableMenuItem] = [.header(fullSummary)]
+            if !counterpart.peerCurrentlyEligible {
+                subItems.append(.message(AgentSessionLinkPairEditorCopy.unavailablePeerWarning))
             }
+            if counterpart.isScopeLocked {
+                subItems.append(.message(AgentSessionLinkPairEditorCopy.scopeLockedBadge))
+            }
+            subItems.append(.separator)
+            subItems.append(.action(
+                AgentSessionLinkPairEditorCopy.openSessionActionTitle,
+                imageSystemName: AgentOversightUICopy.jumpItemIcon,
+                accessibilityLabel: "Open \(counterpart.menuLabel)",
+                accessibilityHint: AgentOversightUICopy.openHint(counterpart.menuLabel)
+            ) {
+                actions.openLinkedSession(counterpart.peerEndpoint)
+            })
+            subItems.append(.action(
+                AgentSessionLinkPairEditorCopy.editPermissionsMenuTitle,
+                isEnabled: !busyUnlink,
+                accessibilityLabel: "Edit permissions with \(counterpart.menuLabel)",
+                accessibilityHint: counterpart.fullIdentityDescription
+            ) {
+                actions.editLinkedPair(counterpart)
+            })
+            subItems.append(.action(
+                AgentSessionLinkPairEditorCopy.unlinkSessionsActionTitle,
+                isEnabled: !busyUnlink,
+                imageSystemName: busyUnlink ? "hourglass" : nil,
+                accessibilityLabel: AgentOversightUICopy.unlinkAccessibilityLabel(counterpart.menuLabel),
+                accessibilityValue: busyUnlink ? "In progress" : nil,
+                accessibilityHint: counterpart.fullIdentityDescription
+            ) {
+                actions.unlinkLinkedPair(counterpart)
+            })
+            let title = "\(counterpart.menuLabel) — \(summary)"
+            return .submenu(
+                title,
+                accessibilityLabel: counterpart.menuLabel,
+                accessibilityValue: fullSummary,
+                items: subItems
+            )
         }
 
         func unlinkItem(
@@ -74,19 +118,13 @@ extension AgentSessionRow {
             items.append(.header(AgentOversightUICopy.oversightMenuHeader))
         }
 
-        // "Overseen by" leads "Overseeing": the hierarchy reads top-down — this session's own
-        // overseers first, then the sessions it oversees.
-        if !menu.linkedObservers.isEmpty {
+        if hasLinkedCounterparts {
             items.append(.header(
-                menu.creatorIsSoleOverseer
+                menu.creatorIsSoleOverseer && menu.linkedCounterparts.count == 1
                     ? AgentOversightUICopy.createdAndOverseenBySectionLabel
-                    : AgentOversightUICopy.overseenBySectionLabel
+                    : AgentSessionLinkPairEditorCopy.linkedSessionsSectionHeader
             ))
-            items += menu.linkedObservers.map(jumpItem)
-        }
-        if !menu.linkedTargets.isEmpty {
-            items.append(.header(AgentOversightUICopy.overseeingSectionLabel))
-            items += menu.linkedTargets.map(jumpItem)
+            items += menu.linkedCounterparts.map(counterpartSubmenu)
         }
         if menu.showsCreatedBySection, let creatorLabel = menu.createdByLabel {
             items.append(.header(AgentOversightUICopy.createdBySectionLabel))
@@ -102,6 +140,45 @@ extension AgentSessionRow {
         if hasTopSections {
             items.append(.separator)
         }
+
+        // Intentional directional linking beside the established Oversee shortcuts.
+        var linkPairItems: [StableMenuItem] = []
+        if let reason = menu.linkIneligibleReason {
+            linkPairItems.append(.message(reason))
+        }
+        if menu.availableLinkPeers.isEmpty, menu.linkIneligibleReason == nil {
+            linkPairItems.append(.message(AgentSessionLinkPairEditorCopy.noEligibleLinkPeers))
+        } else {
+            linkPairItems += menu.availableLinkPeers.map { option in
+                let busy = busyKeys.contains(.editPair(
+                    firstEndpoint: menu.targetEndpoint,
+                    secondEndpoint: option.peerEndpoint
+                ))
+                return .action(
+                    option.menuLabel,
+                    isEnabled: !busy && menu.linkIneligibleReason == nil,
+                    imageSystemName: busy ? "hourglass" : nil,
+                    accessibilityLabel: option.menuLabel,
+                    accessibilityValue: busy ? "In progress" : nil,
+                    accessibilityHint: option.fullIdentityDescription
+                ) {
+                    actions.linkWithPeer(option)
+                }
+            }
+        }
+        linkPairItems.append(.separator)
+        linkPairItems.append(.action(
+            AgentOversightUICopy.sessionIDMenuItem,
+            isEnabled: menu.linkIneligibleReason == nil
+        ) {
+            actions.presentLinkPairSessionIDSheet()
+        })
+        items.append(.submenu(
+            AgentSessionLinkPairEditorCopy.linkSessionsMenuTitle,
+            accessibilityLabel: AgentSessionLinkPairEditorCopy.linkSessionsMenuTitle,
+            accessibilityValue: "\(menu.linkedCounterparts.count) linked; \(menu.availableLinkPeers.count) available",
+            items: linkPairItems
+        ))
 
         // "Link overseer" leads "Oversee" — the same top-down hierarchy as the linked sections.
         var overseeByItems: [StableMenuItem] = []
@@ -186,7 +263,7 @@ extension AgentSessionRow {
             items: overseeNewItems
         ))
 
-        if hasLinkedSections {
+        if hasDirectionalUnlink || hasLinkedCounterparts {
             var unlinkItems: [StableMenuItem] = []
             if !menu.linkedObservers.isEmpty {
                 unlinkItems.append(.header(AgentOversightUICopy.unlinkOverseerSectionLabel))
@@ -200,11 +277,33 @@ extension AgentSessionRow {
                     unlinkItem(option, observerEndpoint: menu.targetEndpoint, targetEndpoint: option.peerEndpoint)
                 }
             }
+            let messagesOnly = menu.linkedCounterparts.filter {
+                $0.outboundReference == nil && $0.inboundReference == nil && $0.messagesReference != nil
+            }
+            if !messagesOnly.isEmpty {
+                unlinkItems.append(.header("Unlink messages"))
+                unlinkItems += messagesOnly.map { counterpart in
+                    let busy = busyKeys.contains(.unlinkPair(
+                        firstEndpoint: menu.targetEndpoint,
+                        secondEndpoint: counterpart.peerEndpoint
+                    ))
+                    return .action(
+                        counterpart.menuLabel,
+                        isEnabled: !busy,
+                        imageSystemName: busy ? "hourglass" : nil,
+                        accessibilityLabel: AgentOversightUICopy.unlinkAccessibilityLabel(counterpart.menuLabel),
+                        accessibilityValue: busy ? "In progress" : nil,
+                        accessibilityHint: counterpart.fullIdentityDescription
+                    ) {
+                        actions.unlinkLinkedPair(counterpart)
+                    }
+                }
+            }
             items.append(.submenu(
                 AgentOversightUICopy.unlinkTitle,
                 accessibilityLabel: AgentOversightUICopy.unlinkTitle,
                 accessibilityValue: AgentOversightUICopy.unlinkMenuAccessibilityValue(
-                    linkCount: menu.linkedTargets.count + menu.linkedObservers.count
+                    linkCount: menu.linkedCounterparts.count
                 ),
                 items: unlinkItems
             ))

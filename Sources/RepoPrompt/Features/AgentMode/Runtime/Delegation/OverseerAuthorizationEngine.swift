@@ -182,6 +182,11 @@ final class OverseerAuthorizationEngine {
 
     // MARK: - Presentation
 
+    /// Read-only effective Full Access state for user-facing confirmation disclosures.
+    var isFullAccessEffectiveForDisplay: Bool {
+        isFullAccess
+    }
+
     /// The `become_overseer` next-turn guidance for the current mode.
     var bootstrapGuidance: String {
         if isFullAccess {

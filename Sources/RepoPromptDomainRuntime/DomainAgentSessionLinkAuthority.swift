@@ -2080,8 +2080,43 @@ package actor DomainAgentSessionLinkAuthority {
             inboundObserverEndpoints: inboundObserverEndpoints,
             activeOutboundObserverEndpoints: activeObservers,
             notices: recentRevocationNotices[endpoint] ?? [],
-            communication: communicationPage(for: endpoint)
+            communication: communicationPage(for: endpoint),
+            messagesPeers: messagesPeers(for: endpoint)
         )
+    }
+
+    /// O(|endpoint's own pairs|) lookup of active Messages-only grants for one exact incarnation.
+    /// Never scans unrelated pairs across the graph.
+    private func messagesPeers(
+        for endpoint: DomainAgentSessionLinkEndpointIdentity
+    ) -> [DomainAgentSessionLinkMessagesPeer] {
+        guard let pairs = communication.pairs[endpoint.sessionID], !pairs.isEmpty else { return [] }
+        var peers: [DomainAgentSessionLinkMessagesPeer] = []
+        for pair in pairs {
+            for id in communication.ids[pair] ?? [] {
+                guard let grant = links[id]?.grant, grant.level == .messages else { continue }
+                let peer: DomainAgentSessionLinkEndpointIdentity
+                if grant.observer == endpoint {
+                    peer = grant.target
+                } else if grant.target == endpoint {
+                    peer = grant.observer
+                } else {
+                    continue
+                }
+                peers.append(DomainAgentSessionLinkMessagesPeer(
+                    linkID: grant.id,
+                    generation: grant.generation,
+                    peerEndpoint: peer,
+                    createdAt: grant.createdAt
+                ))
+            }
+        }
+        return peers.sorted { lhs, rhs in
+            if lhs.peerEndpoint.sessionID != rhs.peerEndpoint.sessionID {
+                return lhs.peerEndpoint.sessionID.uuidString < rhs.peerEndpoint.sessionID.uuidString
+            }
+            return lhs.linkID.uuidString < rhs.linkID.uuidString
+        }
     }
 
     package func observerLinkSetRevision(_ observerSessionID: UUID) -> UInt64 {
@@ -2151,7 +2186,8 @@ package actor DomainAgentSessionLinkAuthority {
                 outboundTargetEndpoints: targetEndpoints[endpoint] ?? [:],
                 inboundObserverEndpoints: observerEndpoints[endpoint] ?? [:],
                 activeOutboundObserverEndpoints: activeObservers,
-                notices: recentRevocationNotices[endpoint] ?? []
+                notices: recentRevocationNotices[endpoint] ?? [],
+                messagesPeers: messagesPeers(for: endpoint)
             )
             communicationSnapshots[endpoint] = communicationSnapshot(
                 for: endpoint,

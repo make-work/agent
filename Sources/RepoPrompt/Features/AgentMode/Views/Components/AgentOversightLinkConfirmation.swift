@@ -21,6 +21,16 @@ enum AgentOversightLinkConfirmation {
         (settings ?? .shared).suppressOversightLinkConfirmation()
     }
 
+    /// Strictly scopes `suppressOversightLinkConfirmation` to established Oversee shortcuts.
+    /// It can never skip the Link/Edit editor or authorize a later escalation of an existing link.
+    static func shouldSkipConfirmation(
+        for entryPoint: AgentSessionLinkPairConfirmationPolicy.EntryPoint,
+        settings: GlobalSettingsStore? = nil
+    ) -> Bool {
+        AgentSessionLinkPairConfirmationPolicy.allowsLegacySuppression(for: entryPoint)
+            && isSuppressed(settings: settings)
+    }
+
     /// Applies the dialog outcome to persisted state. Only an *accepted* confirmation with the
     /// suppression box checked writes the flag; every other path leaves settings untouched.
     static func recordOutcome(

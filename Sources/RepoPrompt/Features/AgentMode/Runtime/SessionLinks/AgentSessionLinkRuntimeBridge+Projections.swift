@@ -221,7 +221,7 @@ extension AgentSessionLinkRuntimeBridge {
         case .full: Set(passiveNoticesByObserver.keys)
         case let .sessions(sessionIDs): Set(passiveNoticesByObserver.keys.filter { sessionIDs.contains($0.sessionID) })
         }
-        let retained = previousKeys.union(projectedEndpoints).union(scopedReducers)
+        let retained = previousKeys.union(projectedEndpoints).union(scopedReducers).union(knownMessagesEndpoints)
         var trackedByEndpoint: [DomainAgentSessionLinkEndpointIdentity: Set<DomainAgentSessionLinkEndpointIdentity>] = [:]
         let monoNow = monotonicNow()
         for endpoint in scopedReducers {
@@ -276,6 +276,7 @@ extension AgentSessionLinkRuntimeBridge {
             for inputs in snapshot.inputs.values {
                 peers.formUnion(inputs.outboundTargetEndpoints.values)
                 peers.formUnion(inputs.inboundObserverEndpoints.values)
+                peers.formUnion(inputs.messagesPeers.map(\.peerEndpoint))
                 for notice in inputs.notices {
                     if let observer = notice.observerEndpoint { peers.insert(observer) }
                     if let target = notice.targetEndpoint { peers.insert(target) }
@@ -317,7 +318,7 @@ extension AgentSessionLinkRuntimeBridge {
             if let passiveNotices = projection.passiveNotices {
                 host.agentSessionLinkPublishPassiveStatusNotices(passiveNotices, to: endpoint)
             }
-            if snapshot.endpoints.contains(endpoint) {
+            if snapshot.endpoints.contains(endpoint) || knownMessagesEndpoints.contains(endpoint) {
                 projectedEndpoints.insert(endpoint)
             } else {
                 projectedEndpoints.remove(endpoint)
@@ -369,7 +370,7 @@ extension AgentSessionLinkRuntimeBridge {
         guard !isFrozenForTermination, let catalog = menuCatalog,
               host?.agentSessionLinkCandidate(for: endpoint, includeLocation: false) != nil
         else { return nil }
-        if catalog.endpoints.contains(endpoint) { return catalog.inputs[endpoint] }
+        if let existing = catalog.inputs[endpoint] { return existing }
         return DomainAgentSessionLinkEndpointProjectionInputs(
             outbound: DomainAgentSessionLinkInventory(sessionID: endpoint.sessionID, linkSetRevision: 0, authorityRevision: catalog.authorityRevision, items: []),
             inbound: DomainAgentSessionLinkInventory(sessionID: endpoint.sessionID, linkSetRevision: 0, authorityRevision: catalog.authorityRevision, items: []),
@@ -590,6 +591,7 @@ extension AgentSessionLinkRuntimeBridge {
     ) -> [DomainAgentSessionLinkEndpointIdentity: AgentSessionLinkEndpointCandidate] {
         var endpoints = Set(inputs.outboundTargetEndpoints.values)
         endpoints.formUnion(inputs.inboundObserverEndpoints.values)
+        endpoints.formUnion(inputs.messagesPeers.map(\.peerEndpoint))
         for notice in inputs.notices {
             if let observer = notice.observerEndpoint {
                 endpoints.insert(observer)
@@ -755,7 +757,9 @@ extension AgentSessionLinkRuntimeBridge {
                 status: presentation.status,
                 lastActivityAt: presentation.lastActivityAt,
                 hasUnreadActivity: hasUnreadActivity,
-                targetRoute: targetRoute
+                targetRoute: targetRoute,
+                level: item.level,
+                sourceScopeID: item.sourceScopeID
             ))
         }
 
@@ -782,7 +786,10 @@ extension AgentSessionLinkRuntimeBridge {
                 // change neither drifts the endpoint identity nor feeds the oversight change channel.
                 // A location rendered here would freeze. Provider survives that because it is locked
                 // at first send, not because anything refreshes it.
-                providerDisplayName: observer?.providerDisplayName
+                providerDisplayName: observer?.providerDisplayName,
+                level: item.level,
+                sourceScopeID: item.sourceScopeID,
+                isPeerAvailable: observer != nil
             )
         }
 
@@ -825,6 +832,8 @@ extension AgentSessionLinkRuntimeBridge {
             )
         )
         props.readOnlyAutoApprovalEnabled = isReadOnlyAutoApprovalEnabled(for: endpoint)
+        props.selfDisplayName = candidate.resolvedDisplayName
+        props.messagesPeers = AgentSessionLinkPeerCommunication.messagesPeerProps(inputs: inputs, candidatesByEndpoint: candidatesByEndpoint, host: host)
         return MonitorProjection(props: props, statusSamples: statusSamples, sampleOwners: sampleOwners)
     }
 
@@ -1100,7 +1109,7 @@ extension AgentSessionLinkRuntimeBridge {
         for observer in endpoints {
             guard !isFrozenForTermination else { continue }
             guard let inputs = menuCatalog?.inputs[observer],
-                  menuCatalog?.endpoints.contains(observer) == true,
+                  menuCatalog?.endpoints.contains(observer) == true || knownMessagesEndpoints.contains(observer),
                   let host,
                   let candidate = host.agentSessionLinkCandidate(for: observer, includeLocation: true)
             else { continue }
