@@ -765,7 +765,7 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
             else {
                 return
             }
-            AgentSessionLinkCandidateReadinessSignal.didChange()
+            AgentSessionLinkCandidateReadinessSignal.didChange(sessionID: activeAgentSessionID)
         }
     }
 
@@ -812,7 +812,7 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
     package var isMCPOriginated: Bool = false {
         didSet {
             if isMCPOriginated { oversight.overseerActivation = nil }
-            if oldValue != isMCPOriginated { AgentSessionLinkCandidateReadinessSignal.didChange() }
+            if oldValue != isMCPOriginated { AgentSessionLinkCandidateReadinessSignal.didChange(sessionID: activeAgentSessionID) }
         }
     }
 
@@ -1719,11 +1719,34 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
         }
     }
 
-    // In-memory authority for this chat, never written to AgentSession persistence. Runtime
-    // reconnects and ownership transitions may reuse it; session shutdown and explicit off revoke it.
-    package var codexComputerUseArmingRequestID: UUID?
-    package var pendingCodexComputerUseActivation: CodexComputerUseActivation?
-    package var codexControllerFeatureState: CodexControllerFeatureState?
+    /// In-memory authority for this chat, never written to AgentSession persistence. Runtime
+    /// reconnects and ownership transitions may reuse it; session shutdown and explicit off revoke it.
+    /// Each input can independently exclude the exact endpoint from messages. Signal
+    /// presence edges, not request replacement or unrelated controller negotiation.
+    package var codexComputerUseArmingRequestID: UUID? {
+        didSet {
+            if (oldValue == nil) != (codexComputerUseArmingRequestID == nil) {
+                AgentSessionLinkCandidateReadinessSignal.didChange(sessionID: activeAgentSessionID)
+            }
+        }
+    }
+
+    package var pendingCodexComputerUseActivation: CodexComputerUseActivation? {
+        didSet {
+            if (oldValue == nil) != (pendingCodexComputerUseActivation == nil) {
+                AgentSessionLinkCandidateReadinessSignal.didChange(sessionID: activeAgentSessionID)
+            }
+        }
+    }
+
+    package var codexControllerFeatureState: CodexControllerFeatureState? {
+        didSet {
+            if (oldValue?.computerUseEnabled == true) != (codexControllerFeatureState?.computerUseEnabled == true) {
+                AgentSessionLinkCandidateReadinessSignal.didChange(sessionID: activeAgentSessionID)
+            }
+        }
+    }
+
     package var isCodexComputerUseArmed: Bool {
         pendingCodexComputerUseActivation != nil
     }
@@ -1896,7 +1919,7 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
     @Published package var parentSessionID: UUID? {
         didSet {
             if parentSessionID != nil { oversight.overseerActivation = nil }
-            if (oldValue == nil) != (parentSessionID == nil) { AgentSessionLinkCandidateReadinessSignal.didChange() }
+            if (oldValue == nil) != (parentSessionID == nil) { AgentSessionLinkCandidateReadinessSignal.didChange(sessionID: activeAgentSessionID) }
         }
     }
 
@@ -1926,7 +1949,7 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
         didSet {
             if oldValue != hasLoadedPersistedState {
                 noteMonitorObservationInputsChanged()
-                AgentSessionLinkCandidateReadinessSignal.didChange()
+                AgentSessionLinkCandidateReadinessSignal.didChange(sessionID: activeAgentSessionID)
             }
         }
     }

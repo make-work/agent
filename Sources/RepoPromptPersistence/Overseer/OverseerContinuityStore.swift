@@ -203,7 +203,14 @@ package final class OverseerContinuityStore: @unchecked Sendable {
             func optional(_ index: Int32) -> String? {
                 try? SessionCatalogDatabase.string(statement, column: index)
             }
-            let capabilities = try JSONDecoder().decode([String].self, from: Data(SessionCatalogDatabase.string(statement, column: 5).utf8))
+            let rawCapabilities = try SessionCatalogDatabase.string(statement, column: 5)
+            let capabilities: [String]
+            do { capabilities = try JSONDecoder().decode([String].self, from: Data(rawCapabilities.utf8)) }
+            catch where kind == .link {
+                // Link rows must have an empty list. Keep malformed evidence nonempty so the
+                // typed loader protects this identity without preventing unrelated restoration.
+                capabilities = [rawCapabilities]
+            }
             let expiry = sqlite3_column_type(statement, 6) == SQLITE_NULL ? nil : Date(timeIntervalSince1970: sqlite3_column_double(statement, 6))
             return try OverseerContinuityRow(
                 kind: kind,
@@ -230,14 +237,27 @@ package final class OverseerContinuityStore: @unchecked Sendable {
         }.first
     }
 
-    package func commit(operationID: UUID, origin: String, mutations: [OverseerContinuityMutation]) throws -> OverseerContinuityReceipt {
+    private struct PairDigest: Encodable {
+        let expectation: OverseerLinkPairExpectation
+        let mutations: [OverseerContinuityMutation]
+    }
+
+    package func commit(
+        operationID: UUID,
+        origin: String,
+        mutations: [OverseerContinuityMutation],
+        linkPair: OverseerLinkPairExpectation? = nil
+    ) throws -> OverseerContinuityReceipt {
         try acquireAccess()
         defer { Self.accessLock.unlock() }
         guard !mutations.isEmpty else { throw OverseerContinuityError.invalidTransition }
         let db = try connection()
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
-        let digest = try Self.digest(encoder.encode(mutations))
+        // Do not wrap legacy operations: an unacknowledged v1 write must still replay.
+        let bytes = try linkPair.map { try encoder.encode(PairDigest(expectation: $0, mutations: mutations)) }
+            ?? encoder.encode(mutations)
+        let digest = Self.digest(bytes)
         return try transaction(db) {
             if let previous = try db.rows("SELECT origin,digest,receipt FROM operations WHERE id=?", [.text(operationID.uuidString)], map: {
                 try (SessionCatalogDatabase.string($0), SessionCatalogDatabase.string($0, column: 1), SessionCatalogDatabase.data($0, column: 2))
@@ -247,6 +267,7 @@ package final class OverseerContinuityStore: @unchecked Sendable {
                 receipt.replayed = true
                 return receipt
             }
+            if let linkPair { try checkPair(db, linkPair, mutations: mutations) }
             let revision = try nextRevision(db)
             var affected: [String] = []
             for mutation in mutations {
@@ -255,6 +276,34 @@ package final class OverseerContinuityStore: @unchecked Sendable {
             let receipt = OverseerContinuityReceipt(operationID: operationID, revision: revision, affectedIDs: affected, replayed: false)
             try db.execute("INSERT INTO operations VALUES (?,?,?,?,?)", [.text(operationID.uuidString), .text(origin), .text(digest), .integer(revision), .bytes(encoder.encode(receipt))])
             return receipt
+        }
+    }
+
+    /// Check even the unchanged opposite direction, and do not let the legacy already-terminal
+    /// remove exception bypass the pair fence. Called only after checking for an exact replay.
+    private func checkPair(
+        _ db: SessionCatalogDatabase,
+        _ pair: OverseerLinkPairExpectation,
+        mutations: [OverseerContinuityMutation]
+    ) throws {
+        guard pair.lowID.uuidString < pair.highID.uuidString else { throw OverseerContinuityError.invalidTransition }
+        let slots = pair.slots
+        var seen = Set<String>()
+        for mutation in mutations {
+            switch mutation {
+            case let .put(row, expected):
+                guard row.kind == .link, seen.insert(row.id).inserted,
+                      slots.contains(where: { $0.id == row.id && $0.owner == row.ownerID && $0.anchor == row.anchorID && $0.revision == expected })
+                else { throw OverseerContinuityError.invalidTransition }
+            case let .remove(.link, id, expected):
+                guard seen.insert(id).inserted, slots.contains(where: { $0.id == id && $0.revision == expected }) else {
+                    throw OverseerContinuityError.invalidTransition
+                }
+            default: throw OverseerContinuityError.invalidTransition
+            }
+        }
+        for slot in slots {
+            try checkRevision(db, kind: .link, id: slot.id, expected: slot.revision)
         }
     }
 
@@ -327,9 +376,10 @@ package final class OverseerContinuityStore: @unchecked Sendable {
             // Session deletion may already have terminalized this link in its own transaction.
             // A stale remove can acknowledge that terminal state, never erase a newer live link.
             let terminal = try db.integer("SELECT terminal FROM continuity_rows WHERE kind=? AND id=?", [.text(kind.rawValue), .text(id)])
-            if kind != .link || terminal != 1 {
-                try checkRevision(db, kind: kind, id: id, expected: expected)
-            }
+            // Do not stamp an unseen terminal payload with this writer's revision. Otherwise a
+            // later Add could mistake an unknown row for its own acknowledged tombstone.
+            if kind == .link, terminal == 1 { return [] }
+            try checkRevision(db, kind: kind, id: id, expected: expected)
             try db.execute("UPDATE continuity_rows SET terminal=1, revision=? WHERE kind=? AND id=?", [.integer(revision), .text(kind.rawValue), .text(id)])
             return [id]
         }
@@ -352,12 +402,16 @@ package final class OverseerContinuityStore: @unchecked Sendable {
 
     /// Preserve exact source bytes and every parsed/rejected row, without ever changing the source.
     /// Archiving confers no authority. A source digest is imported at most once, even after a crash.
-    package func archive(_ source: OverseerLegacySource, rows: [OverseerLegacyRow]) throws {
+    /// Returns whether candidates still await activation, including after interrupted import.
+    @discardableResult
+    package func archive(_ source: OverseerLegacySource, rows: [OverseerLegacyRow]) throws -> Bool {
         try acquireAccess()
         defer { Self.accessLock.unlock() }
         let db = try connection()
-        try transaction(db) {
-            if try db.integer("SELECT 1 FROM migration_imports WHERE id=?", [.text(source.id)]) != nil { return }
+        return try transaction(db) {
+            if try db.integer("SELECT 1 FROM migration_imports WHERE id=?", [.text(source.id)]) != nil {
+                return try db.integer("SELECT 1 FROM migration_rows WHERE source_id=? AND candidate IS NOT NULL AND outcome='review' LIMIT 1", [.text(source.id)]) != nil
+            }
             let revision = try nextRevision(db)
             let operation = UUID()
             let receipt = OverseerContinuityReceipt(operationID: operation, revision: revision, affectedIDs: [source.id], replayed: false)
@@ -366,6 +420,7 @@ package final class OverseerContinuityStore: @unchecked Sendable {
             for row in rows {
                 try db.execute("INSERT INTO migration_rows VALUES (?,?,?,?,?)", [.text(source.id), .integer(Int64(row.ordinal)), row.mutation.map { try .bytes(JSONEncoder().encode($0)) } ?? .null, .bytes(row.raw), .text(row.outcome)])
             }
+            return rows.contains { $0.outcome == "review" && $0.mutation != nil }
         }
     }
 

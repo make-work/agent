@@ -79,8 +79,19 @@ package final class DomainDelegationScopeLinkConsent: @unchecked Sendable {
 
     package init() {}
 
+    private var revision: UInt64 = 0
+
+    /// A scoped peer page must fail closed between synchronous consent publication and
+    /// the link owner's indexed refresh, even when the withdrawn peer is off the page.
+    var publicationRevision: UInt64 { lock.withLock { revision } }
+
     package func replace(_ grants: [DomainDelegationScopeGrant]) {
-        lock.withLock { self.grants = Dictionary(uniqueKeysWithValues: grants.map { ($0.id, $0) }) }
+        let next = Dictionary(uniqueKeysWithValues: grants.map { ($0.id, $0) })
+        lock.withLock {
+            guard self.grants != next else { return }
+            self.grants = next
+            revision &+= 1
+        }
     }
 
     /// Read-only bound for actual catalog ingress, limited to its exact indexed link consents.

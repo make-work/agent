@@ -143,7 +143,7 @@ extension AgentSessionLinkRuntimeBridge {
             default: return
             }
             // Private run facts and census availability lack an authority event. Reuse the existing directional
-            // inbound query and coalescer. Its inherited O(links) scans are measured, not optimized.
+            // inbound query and coalescer. The shared catalog visits only observation grants.
             #if DEBUG
                 let fanoutStart = test_onFactsFanout.map { _ in ContinuousClock.now }
                 defer {
@@ -167,6 +167,15 @@ extension AgentSessionLinkRuntimeBridge {
     }
 
     // MARK: - Projections
+
+    /// Peer membership is already committed in the authority's exact endpoint index. Only
+    /// tool availability consumes this delta here; Messages has no monitor, prompt or status
+    /// rows. Run inline as well as on the lossy feed, without joining the oversight coalescer.
+    func refreshCommunicationProjection(for endpoints: Set<DomainAgentSessionLinkEndpointIdentity>) async {
+        for id in Set(endpoints.map(\.sessionID)) {
+            await toolAdvertisementInvalidator(id)
+        }
+    }
 
     /// Coalesces refreshes so a burst of authority events produces one projection pass.
     ///
@@ -199,6 +208,7 @@ extension AgentSessionLinkRuntimeBridge {
         guard !isFrozenForTermination, let host else { return }
         var fullCandidates: [AgentSessionLinkEndpointCandidate] = []
         if scope.isFull {
+            await refreshCommunicationEligibility(for: Set(knownRelationshipEndpoints.map(\.sessionID)))
             await sweepStaleEndpoints(liveCandidates: host.agentSessionLinkCandidates(includeLocation: false))
             guard !isFrozenForTermination, self.host === host else { return }
             fullCandidates = host.agentSessionLinkCandidates(includeLocation: false)
@@ -265,7 +275,7 @@ extension AgentSessionLinkRuntimeBridge {
             let projection = await makeProjection(
                 for: candidate,
                 inputs: inputs,
-                candidatesByEndpoint: scope.isFull ? fullMap : presentationCandidates(for: endpoint, inputs: inputs)
+                candidatesByEndpoint: scope.isFull ? fullMap : presentationCandidates(inputs: inputs)
             )
             guard !isFrozenForTermination, self.host === host else { return }
             // An obsolete observer pair cannot discard the other observers in this scoped pass.
@@ -486,13 +496,11 @@ extension AgentSessionLinkRuntimeBridge {
         )
     }
 
-    /// Only authority-recorded exact peers can contribute to these linked rows/inbound choices.
+    /// Callers already resolved the exact owner. Only linked rows and notices need candidates here.
     private func presentationCandidates(
-        for endpoint: DomainAgentSessionLinkEndpointIdentity,
         inputs: DomainAgentSessionLinkEndpointProjectionInputs
     ) -> [DomainAgentSessionLinkEndpointIdentity: AgentSessionLinkEndpointCandidate] {
-        var endpoints: Set<DomainAgentSessionLinkEndpointIdentity> = [endpoint]
-        endpoints.formUnion(inputs.outboundTargetEndpoints.values)
+        var endpoints = Set(inputs.outboundTargetEndpoints.values)
         endpoints.formUnion(inputs.inboundObserverEndpoints.values)
         for notice in inputs.notices {
             if let observer = notice.observerEndpoint {
@@ -502,10 +510,8 @@ extension AgentSessionLinkRuntimeBridge {
                 endpoints.insert(target)
             }
         }
-        // Fork linked summaries retain app-wide UUID name fallback, including a moved incarnation.
-        // This bounded census does not build the complete outbound menu choices.
-        var sessionIDs = Set(endpoints.map(\.sessionID))
-        if let creator = host?.agentSessionLinkLaneProvenance(for: endpoint) { sessionIDs.insert(creator) }
+        guard !endpoints.isEmpty else { return [:] }
+        let sessionIDs = Set(endpoints.map(\.sessionID))
         let candidates = host?.agentSessionLinkCandidates(forSessionIDs: sessionIDs, includeLocation: true).values.flatMap(\.self) ?? []
         return Dictionary(candidates.map { ($0.domainEndpoint, $0) }, uniquingKeysWith: { first, _ in first })
     }
@@ -559,11 +565,20 @@ extension AgentSessionLinkRuntimeBridge {
     ) async -> MonitorProjection? {
         let sessionID = candidate.sessionID
         let endpoint = candidate.domainEndpoint
-        // Display names resolve app-wide by session ID: a linked peer whose exact endpoint
-        // incarnation moved (rebind or another window) still names itself, and the compact ID
-        // only shows for a truly unknown session.
-        let peerIDs = Set(inputs.outbound.items.map(\.targetSessionID)).union(inputs.inbound.items.map(\.observerSessionID))
-        let candidatesBySessionID = host?.agentSessionLinkCandidates(forSessionIDs: peerIDs, includeLocation: true).compactMapValues { $0.first } ?? [:]
+        // Only look up a fallback name by UUID when the row cannot use its grant or exact
+        // endpoint. A moved incarnation may supply a label, never status or location.
+        var fallbackIDs = Set<UUID>()
+        for item in inputs.outbound.items where item.displayName == nil {
+            if let target = inputs.outboundTargetEndpoints[item.linkID], candidatesByEndpoint[target] == nil {
+                fallbackIDs.insert(item.targetSessionID)
+            }
+        }
+        for observer in inputs.inboundObserverEndpoints.values where candidatesByEndpoint[observer] == nil {
+            fallbackIDs.insert(observer.sessionID)
+        }
+        let candidatesBySessionID = fallbackIDs.isEmpty ? [:] : host?.agentSessionLinkCandidates(
+            forSessionIDs: fallbackIDs, includeLocation: false
+        ).compactMapValues { $0.first } ?? [:]
 
         var outbound: [AgentMonitorPillProps.Outbound] = []
         var statusSamples: [AgentSessionLinkPassiveStatusNotices.Sample] = []
@@ -1001,7 +1016,7 @@ extension AgentSessionLinkRuntimeBridge {
                   let host,
                   let candidate = host.agentSessionLinkCandidate(for: observer, includeLocation: true)
             else { continue }
-            let candidates = presentationCandidates(for: observer, inputs: inputs)
+            let candidates = presentationCandidates(inputs: inputs)
             // Rows only: `statusSamples` are deliberately dropped here. Location, Seen, settings,
             // sidebar-menu, and observer-role repaints are not authoritative status observations;
             // presentation work cannot queue a notice or trigger Auto-wake.

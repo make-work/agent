@@ -6,12 +6,14 @@ import Foundation
 /// capabilities are never changed. Process-local and never persisted.
 package final class DomainAgentSessionLinkCapabilityElevation: @unchecked Sendable {
     private let lock = NSLock()
-    private var observers: Set<UUID> = []
+    private var observers: [UUID: UUID] = [:]
 
     package init() {}
 
     package func elevate(observer: UUID) {
-        lock.withLock { _ = observers.insert(observer) }
+        lock.withLock {
+            if observers[observer] == nil { observers[observer] = UUID() }
+        }
     }
 
     package func revokeAll() {
@@ -19,7 +21,11 @@ package final class DomainAgentSessionLinkCapabilityElevation: @unchecked Sendab
     }
 
     package func isElevated(observer: UUID) -> Bool {
-        lock.withLock { observers.contains(observer) }
+        token(for: observer) != nil
+    }
+
+    func token(for observer: UUID) -> UUID? {
+        lock.withLock { observers[observer] }
     }
 }
 
@@ -80,6 +86,7 @@ package actor DomainAgentSessionLinkAuthority {
     /// app's authorization owner has elevated this observer (`DomainAgentSessionLinkCapabilityElevation`).
     /// The stored grant is never upgraded; revoking the elevation removes it from every fence at once.
     private func effectiveCapabilities(of grant: DomainAgentSessionLinkGrant) -> Set<DomainAgentSessionLinkCapability> {
+        guard grant.isObservation else { return [] }
         guard capabilityElevation?.isElevated(observer: grant.observer.sessionID) == true else {
             return grant.capabilities
         }
@@ -91,10 +98,16 @@ package actor DomainAgentSessionLinkAuthority {
     }
 
     package func revokeLinks(sourceScopeIDs: Set<UUID>) -> [DomainAgentSessionLinkRevocationNotice] {
-        let ids = Set(links.values.compactMap { record -> UUID? in
-            guard let id = record.grant.sourceScopeID, sourceScopeIDs.contains(id) else { return nil }
-            return record.grant.id
-        })
+        var ids: Set<UUID> = []
+        for pair in communication.scopedPairs {
+            for id in communication.ids[pair] ?? [] {
+                if let scope = links[id]?.grant.sourceScopeID, sourceScopeIDs.contains(scope) { ids.insert(id) }
+            }
+        }
+        pendingReservations = pendingReservations.filter { _, pending in
+            guard let scope = pending.sourceScopeID else { return true }
+            return !sourceScopeIDs.contains(scope)
+        }
         return revokeLinks(withIDs: ids, reason: .userRequested)
     }
 
@@ -242,6 +255,8 @@ package actor DomainAgentSessionLinkAuthority {
     }
 
     private struct SendLedgerEntry {
+        let lease: DomainAgentSessionLinkLease
+        let managementElevationID: UUID?
         let reservation: DomainAgentSessionLinkSendReservation
         var isCommitted: Bool
         var receipt: RetainedReceipt?
@@ -267,6 +282,11 @@ package actor DomainAgentSessionLinkAuthority {
     private var isShutDown = false
 
     private var links: [UUID: LinkRecord] = [:]
+    private var communication = DomainAgentSessionCommunicationIndex()
+    package nonisolated let communicationReadiness = DomainAgentSessionCommunicationReadiness()
+    private var lastReadinessSample: [UUID: UInt64] = [:]
+    private var pairReservations: [DomainAgentSessionLinkPairKey: DomainAgentSessionLinkPairReservation] = [:]
+    private var activeObservers: Set<DomainAgentSessionLinkEndpointIdentity> = []
     private struct AuthorizationKey: Hashable {
         let observer: DomainAgentSessionLinkEndpointIdentity
         let targetSessionID: UUID
@@ -329,8 +349,8 @@ package actor DomainAgentSessionLinkAuthority {
         )
     }
 
-    /// One actor turn for retirement's both-direction relationship cutoff. UUID-scoped rather
-    /// than exact-endpoint-scoped so a stale grant on another incarnation also blocks stash.
+    /// Directional bookkeeping only. Retirement must also use hasOtherRelationship
+    /// to see independent neutral evidence and stale incarnations.
     package func relationshipInventories(
         forSessionID sessionID: UUID
     ) -> (inbound: DomainAgentSessionLinkInventory, outbound: DomainAgentSessionLinkInventory) {
@@ -384,6 +404,301 @@ package actor DomainAgentSessionLinkAuthority {
         return next
     }
 
+    // MARK: - Exact communication membership
+
+    private func relationshipIDs(for id: UUID) -> Set<UUID> {
+        var result: Set<UUID> = []
+        for pair in communication.pairs[id] ?? [] { result.formUnion(communication.ids[pair] ?? []) }
+        return result
+    }
+
+    /// UUID-wide safety cutoff, deliberately independent of visibility, consent,
+    /// and orphan status. Exclude only the exact retiring generation.
+    package func hasOtherRelationship(
+        forSessionID id: UUID, excluding reference: DomainAgentSessionLinkReference? = nil
+    ) -> Bool {
+        relationshipIDs(for: id).contains { links[$0]?.grant.reference != reference }
+    }
+
+    package func hasLaneQualifyingLink(endpoint: DomainAgentSessionLinkEndpointIdentity) -> Bool {
+        !isDraining && !isShutDown && activeDirectGrant(endpoint: endpoint, excludingOutboundTargets: []) != nil
+    }
+
+    /// Stored authority only; effective Full Access still requires the ordinary
+    /// per-operation lease and commit authorization.
+    package func hasManagementLink(
+        observer: DomainAgentSessionLinkEndpointIdentity, target: DomainAgentSessionLinkEndpointIdentity
+    ) -> Bool {
+        !isDraining && !isShutDown && activeLink(observer: observer, target: target)?.grant.capabilities.contains(.manage) == true
+    }
+
+    /// The bridge supplies deltas from unique, freshly resolved, location-free
+    /// candidates. Missing proof (including duplicate UUIDs) is an explicit nil.
+    @discardableResult
+    package func updateCommunicationEligibility(
+        _ changes: [UUID: DomainAgentSessionLinkEndpointIdentity?]
+    ) -> Set<DomainAgentSessionLinkEndpointIdentity> {
+        applyCommunicationReadiness(communicationReadiness.sample(changes))
+    }
+
+    @discardableResult
+    package func applyCommunicationReadiness(
+        _ sample: DomainAgentSessionCommunicationReadiness.Sample
+    ) -> Set<DomainAgentSessionLinkEndpointIdentity> {
+        guard !isDraining, !isShutDown, sample.owner === communicationReadiness else { return [] }
+        let losses = communicationReadiness.withdrawals(for: sample)
+        var changes: [UUID: DomainAgentSessionLinkEndpointIdentity?] = [:]
+        var withdrawals: [UUID: DomainAgentSessionLinkEndpointIdentity?] = [:]
+        for (id, endpoint) in sample.changes where sample.sequence > lastReadinessSample[id, default: 0] {
+            lastReadinessSample[id] = sample.sequence
+            if endpoint != nil, losses.contains(id) { withdrawals.updateValue(nil, forKey: id) }
+            changes.updateValue(endpoint, forKey: id)
+        }
+        // Retire the old membership even when eligibility already recovered. Acknowledge
+        // only after reconciliation revoked its fence and installed the latest sample.
+        var touched = installCommunicationEligibility(withdrawals)
+        touched.formUnion(installCommunicationEligibility(changes))
+        if !losses.isEmpty { communicationReadiness.acknowledge(losses, through: sample) }
+        return touched
+    }
+
+    private func installCommunicationEligibility(
+        _ changes: [UUID: DomainAgentSessionLinkEndpointIdentity?]
+    ) -> Set<DomainAgentSessionLinkEndpointIdentity> {
+        var affected: Set<DomainAgentSessionLinkPairKey> = []
+        var changed: Set<UUID> = []
+        for (id, candidate) in changes {
+            let next = candidate?.sessionID == id && candidate?.hasResolvedPersistentBinding == true ? candidate : nil
+            guard communication.eligible[id] != next else { continue }
+            communication.setEligible(next, for: id)
+            changed.insert(id)
+            affected.formUnion(communication.pairs[id] ?? [])
+        }
+        guard !changed.isEmpty else { return [] }
+        for edit in pairReservations.values where changed.contains(edit.expected.key.lowID) || changed.contains(edit.expected.key.highID) {
+            abandonPairEdit(edit)
+        }
+        return refreshCommunication(affected, communicationOnly: true)
+    }
+
+    /// Invoke after replacing the consent input and at the existing expiry boundary.
+    /// Until then a stale scoped page is suppressed, never repaired by a read.
+    @discardableResult
+    package func refreshCommunicationConsent() -> Set<DomainAgentSessionLinkEndpointIdentity> {
+        // Source consent also gates observation grants and their catalog surface.
+        refreshCommunication(communication.scopedPairs, communicationOnly: false)
+    }
+
+    private func refreshCommunication(
+        _ pairs: Set<DomainAgentSessionLinkPairKey>, communicationOnly: Bool
+    ) -> Set<DomainAgentSessionLinkEndpointIdentity> {
+        let touched = reconcile(pairs, committed: false)
+        if !touched.isEmpty {
+            publish(.init(
+                kind: .targetStateChanged, authorityRevision: advanceAuthorityRevision(),
+                affectedEndpoints: touched, communicationOnly: communicationOnly
+            ))
+        }
+        return touched
+    }
+
+    private func reconcile(
+        _ pairs: Set<DomainAgentSessionLinkPairKey>, committed: Bool
+    ) -> Set<DomainAgentSessionLinkEndpointIdentity> {
+        let date = now()
+        var touched: Set<DomainAgentSessionLinkEndpointIdentity> = []
+        var freshnessChanges: Set<DomainAgentSessionLinkEndpointIdentity> = []
+        var membershipChanges: [(DomainAgentSessionLinkPairKey, Int)] = []
+        for pair in pairs {
+            if committed, let edit = pairReservations[pair] { abandonPairEdit(edit) }
+            let grants = (communication.ids[pair] ?? []).compactMap { links[$0]?.grant }
+            communication.reconcile(
+                pair, grants: grants, consent: scopeConsent, at: date,
+                touched: &touched, freshnessChanges: &freshnessChanges, membershipChanges: &membershipChanges
+            )
+        }
+        communication.finish(committed ? pairs : [], touched: touched, freshnessChanges: freshnessChanges)
+        communicationReadiness.updatePeers(membershipChanges, keys: communication.peerIDs(for:))
+        return touched
+    }
+
+    package func communicationPage(
+        for endpoint: DomainAgentSessionLinkEndpointIdentity, offset: Int = 0, limit: Int = 12
+    ) -> DomainAgentSessionCommunicationPage? {
+        guard !isDraining, !isShutDown, limit <= 100 else { return nil }
+        return communication.page(endpoint, offset: offset, limit: limit, consent: scopeConsent, at: now(), readiness: communicationReadiness)
+    }
+
+    package func hasActiveCommunication(endpoint: DomainAgentSessionLinkEndpointIdentity) -> Bool {
+        (communicationPage(for: endpoint, limit: 0)?.eligiblePeerCount ?? 0) > 0
+    }
+
+    package func communicationProof(
+        sender: DomainAgentSessionLinkEndpointIdentity, destinationSessionID: UUID
+    ) -> DomainAgentSessionCommunicationProof? {
+        guard let key = DomainAgentSessionLinkPairKey(sender.sessionID, destinationSessionID),
+              let (recipient, references, membership) = communication.evidence(sender: sender, pair: key, destination: destinationSessionID),
+              communicationPage(for: sender, limit: 0) != nil, communicationPage(for: recipient, limit: 0) != nil else { return nil }
+        var records: [LinkRecord] = []
+        for reference in references {
+            guard let record = activeRecord(for: reference), record.grant.level != nil else { return nil }
+            records.append(record)
+        }
+        let inverse = records.first { $0.grant.isObservation && $0.grant.observer == recipient }
+        let pair = records.first { !$0.grant.isObservation }
+        guard let selected = inverse ?? pair ?? records.first(where: { $0.grant.observer == sender }) else { return nil }
+        return .init(
+            sender: sender, recipient: recipient, direction: inverse != nil ? .recipient : pair != nil ? .pair : .sender,
+            reference: selected.grant.reference, sourceScopeID: selected.grant.sourceScopeID,
+            readiness: communicationReadiness, membership: membership, fence: selected.revocationFence, consent: scopeConsent, now: now
+        )
+    }
+
+    // MARK: - Three-slot live edits
+
+    /// Snapshot all three exact slots, including absence. A duplicate incarnation
+    /// blocks editing rather than being mistaken for an absent direction.
+    package func pairState(
+        between first: DomainAgentSessionLinkEndpointIdentity, and second: DomainAgentSessionLinkEndpointIdentity
+    ) -> DomainAgentSessionLinkPairState? {
+        guard !isDraining, !isShutDown, first.hasResolvedPersistentBinding, second.hasResolvedPersistentBinding,
+              let key = DomainAgentSessionLinkPairKey(first.sessionID, second.sessionID) else { return nil }
+        var grants: [DomainAgentSessionLinkKey: DomainAgentSessionLinkGrant] = [:]
+        for id in communication.ids[key] ?? [] {
+            guard let grant = links[id]?.grant,
+                  (grant.observer == first && grant.target == second) || (grant.observer == second && grant.target == first),
+                  grants.updateValue(grant, forKey: grant.key) == nil else { return nil }
+        }
+        return .init(
+            key: key, first: first, second: second, epoch: communication.epochs[key] ?? 0, runtimeID: runtimeID,
+            firstEligibilityEpoch: communication.eligibilityEpochs[first.sessionID] ?? 0,
+            secondEligibilityEpoch: communication.eligibilityEpochs[second.sessionID] ?? 0, grants: grants
+        )
+    }
+
+    private func canEdit(_ state: DomainAgentSessionLinkPairState) -> Bool {
+        communicationReadiness.permitsPair(state.first.sessionID, state.second.sessionID)
+            && communication.eligible[state.first.sessionID] == state.first && communication.eligible[state.second.sessionID] == state.second
+            && state.grants.values.allSatisfy { hasSourceConsent($0) }
+    }
+
+    /// The host separately captures the durable three-slot assertion before
+    /// suspension and rechecks it before commit. No reservation grants access.
+    package func reservePairEdit(
+        expected: DomainAgentSessionLinkPairState, edit: DomainAgentSessionLinkPairEdit
+    ) throws -> DomainAgentSessionLinkPairReservation {
+        guard pairState(between: expected.first, and: expected.second) == expected else { throw DomainAgentSessionLinkPairError.stale }
+        let key = expected.key
+        let (changes, removals) = try expected.changes(for: edit)
+        if case .unlink = edit {
+            cancelPendingEdits(for: [key])
+        } else {
+            guard canEdit(expected) else { throw DomainAgentSessionLinkPairError.unavailable }
+            // A reduction can preempt unfinished additions; the interrupted edit's
+            // later commit/abandon cannot consume this reservation.
+            let reduces = expected.grants.values.contains { grant in
+                guard grant.isObservation, removals.contains(grant.reference) else { return false }
+                return !changes.contains { $0.holder == grant.observer && $0.level == .manage }
+            }
+            if reduces { cancelPendingEdits(for: [key]) }
+            guard pairReservations[key] == nil, !pendingReservations.values.contains(where: {
+                DomainAgentSessionLinkPairKey($0.observer.sessionID, $0.target.sessionID) == key
+            }) else { throw DomainAgentSessionLinkPairError.pending }
+        }
+        let editID = UUID()
+        let revision = advanceAuthorityRevision()
+        var additions: [DomainAgentSessionLinkPendingReservation] = []
+        for (holder, subject, level) in changes {
+            let pending = DomainAgentSessionLinkPendingReservation(
+                linkID: UUID(), generation: nextLinkGeneration, observer: holder, target: subject,
+                capabilities: level.capabilities, requiresExistingOutboundLink: false,
+                provisionallyInstallsTargetObservation: level != .messages && targets[subject.sessionID] == nil,
+                reservedAtAuthorityRevision: revision, level: level, pairEditID: editID
+            )
+            nextLinkGeneration &+= 1
+            pendingReservations[pending.linkID] = pending
+            additions.append(pending)
+        }
+        let reservation = DomainAgentSessionLinkPairReservation(
+            id: editID, revision: revision, expected: expected, additions: additions, removals: removals
+        )
+        pairReservations[key] = reservation
+        return reservation
+    }
+
+    /// Single-hop path for withdrawal and pre-seeded reductions, before any
+    /// asynchronous cleanup. Seeds are keyed by exact subject, not just UUID.
+    package func applyPairEdit(
+        expected: DomainAgentSessionLinkPairState, edit: DomainAgentSessionLinkPairEdit,
+        seedsByTarget: [DomainAgentSessionLinkEndpointIdentity: DomainAgentSessionLinkObservationSeed] = [:]
+    ) throws -> DomainAgentSessionLinkPairCommit {
+        let reservation = try reservePairEdit(expected: expected, edit: edit)
+        var seeds: [UUID: DomainAgentSessionLinkObservationSeed] = [:]
+        for addition in reservation.additions where addition.level != .messages {
+            seeds[addition.linkID] = seedsByTarget[addition.target]
+        }
+        return try commitPairEdit(reservation, seeds: seeds)
+    }
+
+    package func abandonPairEdit(_ edit: DomainAgentSessionLinkPairReservation) {
+        guard pairReservations[edit.expected.key]?.id == edit.id else { return }
+        pairReservations[edit.expected.key] = nil
+        for pending in edit.additions { pendingReservations[pending.linkID] = nil }
+    }
+
+    private func cancelPendingEdits(for keys: Set<DomainAgentSessionLinkPairKey>) {
+        for key in keys {
+            if let pending = pairReservations[key] { abandonPairEdit(pending) }
+        }
+        pendingReservations = pendingReservations.filter { _, pending in
+            guard let key = DomainAgentSessionLinkPairKey(pending.observer.sessionID, pending.target.sessionID) else { return false }
+            return !keys.contains(key)
+        }
+    }
+
+    /// Pass precisely one seed per new observation, keyed by reserved link ID.
+    /// Replacements revoke the old fence before exposing any successor. No await,
+    /// disk access, intermediate publication or fallible step after validation.
+    package func commitPairEdit(
+        _ edit: DomainAgentSessionLinkPairReservation, seeds: [UUID: DomainAgentSessionLinkObservationSeed] = [:]
+    ) throws -> DomainAgentSessionLinkPairCommit {
+        let state = edit.expected
+        guard pairReservations[state.key] == edit else { throw DomainAgentSessionLinkPairError.stale }
+        defer { abandonPairEdit(edit) }
+        guard pairState(between: state.first, and: state.second) == state,
+              edit.additions.allSatisfy({ pendingReservations[$0.linkID] == $0 }) else { throw DomainAgentSessionLinkPairError.stale }
+        let unlink = edit.additions.isEmpty && edit.removals.count == state.grants.count
+        guard unlink || canEdit(state) else { throw DomainAgentSessionLinkPairError.unavailable }
+        let observations = edit.additions.filter { $0.level != .messages }
+        guard seeds.count == observations.count else { throw DomainAgentSessionLinkPairError.invalidSeed }
+        for pending in observations {
+            guard let seed = seeds[pending.linkID], seed.endpoint == pending.target, seed.snapshot.sessionID == pending.target.sessionID,
+                  targets[pending.target.sessionID].map({ $0.endpoint == pending.target }) ?? true else { throw DomainAgentSessionLinkPairError.invalidSeed }
+        }
+        if edit.additions.isEmpty && edit.removals.isEmpty {
+            return .init(state: state, activations: [], revocations: [])
+        }
+        let revision = advanceAuthorityRevision()
+        let removed = state.grants.values.filter { edit.removals.contains($0.reference) }
+        let notices = detach(Set(removed.map(\.id)), reason: .userRequested)
+        let inserted = edit.additions.map { insert($0, seed: seeds[$0.linkID], revision: revision) }
+        let changed = (removed + inserted.map { $0.0 }).filter(\.isObservation)
+        for id in Set(changed.map(\.observer.sessionID)) { advanceObserverLinkSetRevision(id) }
+        for id in Set(changed.map(\.target.sessionID)) { advanceTargetLinkSetRevision(id) }
+        let affected = reconcile([state.key], committed: true).union([state.first, state.second])
+        let activations = inserted.compactMap { grant, installs -> DomainAgentSessionLinkActivation? in
+            guard grant.isObservation else { return nil }
+            return .init(grant: grant, installsTargetObservation: installs, observerInventory: links(forObserverEndpoint: grant.observer))
+        }
+        publish(.init(
+            kind: inserted.isEmpty ? .revoked : .activated, authorityRevision: revision,
+            affectedEndpoints: affected, communicationOnly: changed.isEmpty
+        ))
+        // The validated exact slots were the only records changed in this actor turn.
+        let result = pairState(between: state.first, and: state.second)!
+        return .init(state: result, activations: activations, revocations: notices)
+    }
+
     // MARK: - Reservation and activation
 
     /// Reserves a pending directed link, or returns the existing active link for the same endpoint
@@ -406,16 +721,26 @@ package actor DomainAgentSessionLinkAuthority {
         guard hasSourceConsent(scopeID: sourceScopeID, observer: observer.sessionID, target: target.sessionID) else {
             return .rejected(.sourceScopeUnavailable)
         }
+        guard !requiresExistingDirectLink || hasLaneQualifyingLink(endpoint: observer) else {
+            return .rejected(.observerHasNoActiveLink)
+        }
         if let existing = activeLink(observer: observer, target: target) {
             return .existing(existing.grant)
+        }
+        guard let key = DomainAgentSessionLinkPairKey(observer.sessionID, target.sessionID),
+              pairReservations[key] == nil else { return .rejected(.reservationAlreadyPending) }
+        // A scoped or legacy Add may reuse an existing direction but may never
+        // overwrite expired evidence pending cleanup or create a mixed pair.
+        let standard = capabilities == DomainAgentSessionLinkCapability.managed
+        for id in communication.ids[key] ?? [] {
+            guard let grant = links[id]?.grant else { continue }
+            if grant.isObservation, grant.observer == observer, grant.target == target { return .rejected(.sourceScopeUnavailable) }
+            if (grant.level != nil) != standard { return .rejected(.reservationAlreadyPending) }
         }
         guard !requiresExistingOutboundLink || hasActiveOutboundLink(observerEndpoint: observer) else {
             return .rejected(.observerHasNoActiveOutboundLink)
         }
-        guard !requiresExistingDirectLink || hasActiveLink(endpoint: observer) else {
-            return .rejected(.observerHasNoActiveLink)
-        }
-        if pendingReservations.values.contains(where: { $0.observer == observer && $0.target == target }) {
+        if pendingReservations.values.contains(where: { $0.level != .messages && $0.observer == observer && $0.target == target }) {
             return .rejected(.reservationAlreadyPending)
         }
 
@@ -437,7 +762,7 @@ package actor DomainAgentSessionLinkAuthority {
         // A pending reservation already claims the first-inbound role for this target, so a second
         // concurrent observer must not also be told to install an observation/publication chain.
         let hasPendingInboundReservation = pendingReservations.values.contains {
-            $0.target.sessionID == target.sessionID
+            $0.level != .messages && $0.target.sessionID == target.sessionID
         }
         let reservation = DomainAgentSessionLinkPendingReservation(
             linkID: UUID(),
@@ -469,7 +794,7 @@ package actor DomainAgentSessionLinkAuthority {
             pendingReservations.removeValue(forKey: reservation.linkID)
             return .rejected(.shuttingDown)
         }
-        guard let pending = pendingReservations[reservation.linkID], pending == reservation else {
+        guard reservation.pairEditID == nil, let pending = pendingReservations[reservation.linkID], pending == reservation else {
             return .rejected(.unknownReservation)
         }
         guard hasSourceConsent(scopeID: reservation.sourceScopeID, observer: reservation.observer.sessionID, target: reservation.target.sessionID) else {
@@ -486,7 +811,12 @@ package actor DomainAgentSessionLinkAuthority {
             pendingReservations.removeValue(forKey: reservation.linkID)
             return .rejected(.endpointDrift)
         }
-        if activeLink(observer: reservation.observer, target: reservation.target) != nil {
+        let pair = DomainAgentSessionLinkPairKey(reservation.observer.sessionID, reservation.target.sessionID)
+        let mixed = pair.flatMap { communication.ids[$0] }?.contains { id in
+            guard let grant = links[id]?.grant else { return false }
+            return (grant.level == nil) != (reservation.level == nil)
+        } ?? false
+        if mixed || activeLink(observer: reservation.observer, target: reservation.target) != nil {
             pendingReservations.removeValue(forKey: reservation.linkID)
             return .rejected(.endpointDrift)
         }
@@ -497,7 +827,7 @@ package actor DomainAgentSessionLinkAuthority {
             return .rejected(.observerHasNoActiveOutboundLink)
         }
         if reservation.requiresExistingDirectLink,
-           !hasActiveLink(endpoint: reservation.observer)
+           !hasLaneQualifyingLink(endpoint: reservation.observer)
         {
             pendingReservations.removeValue(forKey: reservation.linkID)
             return .rejected(.observerHasNoActiveLink)
@@ -505,6 +835,27 @@ package actor DomainAgentSessionLinkAuthority {
 
         pendingReservations.removeValue(forKey: reservation.linkID)
         let revision = advanceAuthorityRevision()
+        let (grant, installs) = insert(reservation, seed: .init(
+            endpoint: reservation.target, snapshot: initialSnapshot,
+            sourcePublicationSequence: sourcePublicationSequence, runFacts: runFacts
+        ), revision: revision)
+        let linkSetRevision = advanceObserverLinkSetRevision(grant.observer.sessionID)
+        advanceTargetLinkSetRevision(grant.target.sessionID)
+        let affected = reconcile([grant.pair], committed: true).union([grant.observer, grant.target])
+        publish(DomainAgentSessionLinkChangeEvent(
+            kind: .activated, authorityRevision: revision, linkID: grant.id, linkGeneration: grant.generation,
+            observerSessionID: grant.observer.sessionID, targetSessionID: grant.target.sessionID,
+            observerLinkSetRevision: linkSetRevision, affectedEndpoints: affected
+        ))
+        return .activated(.init(grant: grant, installsTargetObservation: installs, observerInventory: links(forObserverEndpoint: grant.observer)))
+    }
+
+    /// Called only after validating every seed in the transaction. No failure or
+    /// publication between the first removal and the last installation.
+    private func insert(
+        _ reservation: DomainAgentSessionLinkPendingReservation,
+        seed: DomainAgentSessionLinkObservationSeed?, revision: UInt64
+    ) -> (DomainAgentSessionLinkGrant, Bool) {
         let grant = DomainAgentSessionLinkGrant(
             id: reservation.linkID,
             generation: reservation.generation,
@@ -512,9 +863,13 @@ package actor DomainAgentSessionLinkAuthority {
             target: reservation.target,
             createdAt: now(),
             capabilities: reservation.capabilities,
-            sourceScopeID: reservation.sourceScopeID
+            sourceScopeID: reservation.sourceScopeID,
+            level: reservation.level
         )
         links[grant.id] = LinkRecord(grant: grant, activationAuthorityRevision: revision)
+        communication.insert(grant)
+        guard grant.isObservation, let seed else { return (grant, false) }
+        activeObservers.insert(grant.observer)
         authorizationLinks[AuthorizationKey(observer: grant.observer, targetSessionID: grant.target.sessionID), default: []].insert(grant.id)
         outboundLinksByEndpoint[grant.observer, default: []].insert(grant.id)
 
@@ -533,38 +888,21 @@ package actor DomainAgentSessionLinkAuthority {
             let sequence = allocateChangeSequence(for: reservation.target.sessionID)
             targets[reservation.target.sessionID] = TargetRecord(
                 endpoint: reservation.target,
-                snapshot: canonicalSnapshot(initialSnapshot, previous: nil),
-                runFacts: runFacts,
+                snapshot: canonicalSnapshot(seed.snapshot, previous: nil),
+                runFacts: seed.runFacts,
                 changeSequence: sequence,
                 // Seeded only from the chain that is actually installing.
-                sourcePublicationHighWater: sourcePublicationSequence,
+                sourcePublicationHighWater: seed.sourcePublicationSequence,
                 inboundLinkIDs: [grant.id]
             )
         }
 
-        let linkSetRevision = advanceObserverLinkSetRevision(grant.observer.sessionID)
-        advanceTargetLinkSetRevision(grant.target.sessionID)
-        publish(DomainAgentSessionLinkChangeEvent(
-            kind: .activated,
-            authorityRevision: revision,
-            linkID: grant.id,
-            linkGeneration: grant.generation,
-            observerSessionID: grant.observer.sessionID,
-            targetSessionID: grant.target.sessionID,
-            observerLinkSetRevision: linkSetRevision
-        ))
-        return .activated(DomainAgentSessionLinkActivation(
-            grant: grant,
-            installsTargetObservation: installsTargetObservation,
-            // Read here, inside the same actor-isolated body that committed the membership write, so
-            // it is exactly the inventory `projectionInputs(forEndpoint:)` would return for this
-            // observer at this instant — with none of the window between.
-            observerInventory: links(forObserverEndpoint: grant.observer)
-        ))
+        return (grant, installsTargetObservation)
     }
 
     /// Rolls back a reservation whose seeding failed or whose endpoints drifted before activation.
     package func abandonReservation(_ reservation: DomainAgentSessionLinkPendingReservation) {
+        guard reservation.pairEditID == nil, pendingReservations[reservation.linkID] == reservation else { return }
         pendingReservations.removeValue(forKey: reservation.linkID)
     }
 
@@ -578,7 +916,11 @@ package actor DomainAgentSessionLinkAuthority {
         observer: DomainAgentSessionLinkEndpointIdentity,
         target: DomainAgentSessionLinkEndpointIdentity
     ) -> LinkRecord? {
-        links.values.first { $0.grant.observer == observer && $0.grant.target == target && hasSourceConsent($0.grant) }
+        let key = AuthorizationKey(observer: observer, targetSessionID: target.sessionID)
+        for id in authorizationLinks[key] ?? [] {
+            if let record = links[id], record.grant.target == target, hasSourceConsent(record.grant) { return record }
+        }
+        return nil
     }
 
     /// Returns the active grant recorded for one exact link generation.
@@ -606,7 +948,7 @@ package actor DomainAgentSessionLinkAuthority {
         source: DomainAgentSessionLinkEndpointIdentity
     ) -> DomainOverseerMessageWithdrawal? {
         guard !isDraining, !isShutDown, let record = activeRecord(for: reference),
-              record.grant.observer == observer, record.grant.target == source else { return nil }
+              record.grant.isObservation, record.grant.observer == observer, record.grant.target == source else { return nil }
         return DomainOverseerMessageWithdrawal(
             grant: record.grant, fence: record.revocationFence, consent: scopeConsent, now: now
         )
@@ -644,8 +986,9 @@ package actor DomainAgentSessionLinkAuthority {
     package func linkedTargetEndpoints(
         forObserverSessionID sessionID: UUID
     ) -> (endpoints: [DomainAgentSessionLinkEndpointIdentity], authorityRevision: UInt64) {
-        let endpoints = links.values.compactMap { record in
-            record.grant.observer.sessionID == sessionID ? record.grant.target : nil
+        let endpoints = relationshipIDs(for: sessionID).compactMap { id -> DomainAgentSessionLinkEndpointIdentity? in
+            guard let grant = links[id]?.grant, grant.isObservation, grant.observer.sessionID == sessionID else { return nil }
+            return grant.target
         }
         return (endpoints, authorityRevision)
     }
@@ -655,7 +998,8 @@ package actor DomainAgentSessionLinkAuthority {
         matching predicate: (LinkRecord) -> Bool
     ) -> DomainAgentSessionLinkInventory {
         var items: [DomainAgentSessionLinkInventoryItem] = []
-        for record in links.values where predicate(record) && hasSourceConsent(record.grant) {
+        for id in relationshipIDs(for: observerSessionID) {
+            guard let record = links[id], record.grant.isObservation, predicate(record), hasSourceConsent(record.grant) else { continue }
             items.append(inventoryItem(record, outbound: true))
         }
         items.sort(by: Self.orderedByTarget)
@@ -698,8 +1042,8 @@ package actor DomainAgentSessionLinkAuthority {
             }
         #endif
         var items: [DomainAgentSessionLinkInventoryItem] = []
-        // Intentionally retain the inherited full scan, including predicate/consent order.
-        for record in links.values {
+        for id in targets[targetSessionID]?.inboundLinkIDs ?? [] {
+            guard let record = links[id] else { continue }
             #if DEBUG
                 if scanStart != nil { recordVisits += 1 }
             #endif
@@ -769,8 +1113,9 @@ package actor DomainAgentSessionLinkAuthority {
             inbound: inbound,
             outboundTargetEndpoints: outboundTargetEndpoints,
             inboundObserverEndpoints: inboundObserverEndpoints,
-            activeOutboundObserverEndpoints: Set(links.values.map(\.grant.observer)),
-            notices: recentRevocationNotices[endpoint] ?? []
+            activeOutboundObserverEndpoints: activeObservers,
+            notices: recentRevocationNotices[endpoint] ?? [],
+            communication: communicationPage(for: endpoint)
         )
     }
 
@@ -782,8 +1127,8 @@ package actor DomainAgentSessionLinkAuthority {
         targetLinkSetRevisions[targetSessionID] ?? 0
     }
 
-    /// Groups exact membership once, sharing inventory ordering and revision semantics with the
-    /// ordinary inventory queries. Additional endpoints receive real empty inventories for final
+    /// Group only oversight membership. Peer pages belong to projectionInputs(forEndpoint:),
+    /// not the shared status/menu catalog. Additional endpoints receive real empty inventories for final
     /// agent publications, but never become retained catalog keys merely by being requested.
     package func presentationSnapshot(
         additionalEndpoints: Set<DomainAgentSessionLinkEndpointIdentity> = []
@@ -801,17 +1146,18 @@ package actor DomainAgentSessionLinkAuthority {
         var inbound: [DomainAgentSessionLinkEndpointIdentity: [DomainAgentSessionLinkInventoryItem]] = [:]
         var targetEndpoints: [DomainAgentSessionLinkEndpointIdentity: [UUID: DomainAgentSessionLinkEndpointIdentity]] = [:]
         var observerEndpoints: [DomainAgentSessionLinkEndpointIdentity: [UUID: DomainAgentSessionLinkEndpointIdentity]] = [:]
-        // W0(d) instrumentation does not optimize or narrow this inherited full scan.
-        for record in links.values {
-            #if DEBUG
-                if scanStart != nil { recordVisits += 1 }
-            #endif
-            guard hasSourceConsent(record.grant) else { continue }
-            let grant = record.grant
-            outbound[grant.observer, default: []].append(inventoryItem(record, outbound: true))
-            inbound[grant.target, default: []].append(inventoryItem(record, outbound: false))
-            targetEndpoints[grant.observer, default: [:]][grant.id] = grant.target
-            observerEndpoints[grant.target, default: [:]][grant.id] = grant.observer
+        for ids in outboundLinksByEndpoint.values {
+            for id in ids {
+                #if DEBUG
+                    if scanStart != nil { recordVisits += 1 }
+                #endif
+                guard let record = links[id], hasSourceConsent(record.grant) else { continue }
+                let grant = record.grant
+                outbound[grant.observer, default: []].append(inventoryItem(record, outbound: true))
+                inbound[grant.target, default: []].append(inventoryItem(record, outbound: false))
+                targetEndpoints[grant.observer, default: [:]][grant.id] = grant.target
+                observerEndpoints[grant.target, default: [:]][grant.id] = grant.observer
+            }
         }
         let activeObservers = Set(outbound.keys)
         let endpoints = activeObservers.union(inbound.keys).union(recentRevocationNotices.keys)
@@ -854,7 +1200,8 @@ package actor DomainAgentSessionLinkAuthority {
             capabilities: record.grant.capabilities,
             createdAt: record.grant.createdAt,
             sourceScopeID: record.grant.sourceScopeID,
-            targetWorkspaceID: record.grant.target.workspaceID
+            targetWorkspaceID: record.grant.target.workspaceID,
+            level: record.grant.level
         )
     }
 
@@ -905,7 +1252,7 @@ package actor DomainAgentSessionLinkAuthority {
         excludingOutboundTargets: Set<DomainAgentSessionLinkEndpointIdentity>
     ) -> DomainAgentSessionLinkGrant? {
         for id in outboundLinksByEndpoint[endpoint] ?? [] {
-            if let grant = links[id]?.grant, grant.observer == endpoint, hasSourceConsent(grant),
+            if let grant = links[id]?.grant, grant.qualifiesForLane, grant.observer == endpoint, hasSourceConsent(grant),
                !excludingOutboundTargets.contains(grant.target)
             {
                 return grant
@@ -913,7 +1260,7 @@ package actor DomainAgentSessionLinkAuthority {
         }
         guard let target = targets[endpoint.sessionID], target.endpoint == endpoint else { return nil }
         for id in target.inboundLinkIDs {
-            if let grant = links[id]?.grant, grant.target == endpoint, hasSourceConsent(grant) { return grant }
+            if let grant = links[id]?.grant, grant.qualifiesForLane, grant.target == endpoint, hasSourceConsent(grant) { return grant }
         }
         return nil
     }
@@ -948,7 +1295,12 @@ package actor DomainAgentSessionLinkAuthority {
         }
     }
 
+    /// Legacy observer/declaration predicate, never lane or communication eligibility.
     package func hasActiveLink(endpoint: DomainAgentSessionLinkEndpointIdentity) -> Bool {
+        hasActiveObservation(endpoint: endpoint)
+    }
+
+    package func hasActiveObservation(endpoint: DomainAgentSessionLinkEndpointIdentity) -> Bool {
         if hasActiveOutboundLink(observerEndpoint: endpoint) { return true }
         guard let target = targets[endpoint.sessionID], target.endpoint == endpoint else { return false }
         return target.inboundLinkIDs.contains { id in
@@ -1120,7 +1472,8 @@ package actor DomainAgentSessionLinkAuthority {
         else {
             return .failure(.noActiveLink)
         }
-        guard effectiveCapabilities(of: record.grant).contains(capability) else {
+        let elevationID = record.grant.capabilities.contains(capability) ? nil : capabilityElevation?.token(for: observerEndpoint.sessionID)
+        guard record.grant.isObservation, record.grant.capabilities.contains(capability) || elevationID != nil else {
             return .failure(.capabilityDenied)
         }
         return .success(DomainAgentSessionLinkLease(
@@ -1133,7 +1486,7 @@ package actor DomainAgentSessionLinkAuthority {
             observer: record.grant.observer,
             target: record.grant.target,
             issuedAt: now(),
-            sourceScopeID: record.grant.sourceScopeID
+            sourceScopeID: record.grant.sourceScopeID, elevationID: elevationID
         ))
     }
 
@@ -1171,7 +1524,10 @@ package actor DomainAgentSessionLinkAuthority {
             return .endpointInvalidated
         }
         guard record.grant.sourceScopeID == lease.sourceScopeID, hasSourceConsent(record.grant) else { return .linkRevoked }
-        guard effectiveCapabilities(of: record.grant).contains(lease.capability) else { return .capabilityDenied }
+        guard record.grant.isObservation,
+              record.grant.capabilities.contains(lease.capability)
+              || (lease.elevationID != nil && capabilityElevation?.token(for: lease.observer.sessionID) == lease.elevationID)
+        else { return .capabilityDenied }
         return nil
     }
 
@@ -1219,7 +1575,8 @@ package actor DomainAgentSessionLinkAuthority {
                 leaseID: UUID(), runtimeID: runtimeID, runtimeGeneration: runtimeGeneration,
                 linkID: record.grant.id, linkGeneration: record.grant.generation, capability: .manage,
                 observer: observer, target: requirement.target, issuedAt: now(),
-                sourceScopeID: record.grant.sourceScopeID
+                sourceScopeID: record.grant.sourceScopeID,
+                elevationID: record.grant.capabilities.contains(.manage) ? nil : capabilityElevation?.token(for: observer.sessionID)
             )
             guard let authorization = commitAuthorization(for: lease) else { return nil }
             authorizations.append(authorization)
@@ -1373,7 +1730,7 @@ package actor DomainAgentSessionLinkAuthority {
     }
 
     private func makeTargetState(linkID: UUID) -> DomainAgentSessionLinkTargetState? {
-        guard var record = links[linkID], hasSourceConsent(record.grant),
+        guard var record = links[linkID], record.grant.isObservation, hasSourceConsent(record.grant),
               let target = targets[record.grant.target.sessionID]
         else {
             return nil
@@ -1819,6 +2176,11 @@ package actor DomainAgentSessionLinkAuthority {
         let retained = sendLedger.values.filter(\.isSettled).count
         guard retained < Self.retainedSendOutcomeLimit else { return .retainedOutcomeLimitReached }
 
+        // A restricted grant can authorize send natively but need elevation for managed framing.
+        // Choose framing from the very token we retain; never refresh an already elevated lease.
+        guard let grant = links[lease.linkID]?.grant else { return .rejected(.linkRevoked) }
+        let nativeManagement = grant.capabilities.contains(.manage)
+        let managementElevationID = nativeManagement ? nil : lease.elevationID ?? capabilityElevation?.token(for: lease.observer.sessionID)
         let reservation = DomainAgentSessionLinkSendReservation(
             id: UUID(),
             linkID: lease.linkID,
@@ -1826,9 +2188,13 @@ package actor DomainAgentSessionLinkAuthority {
             observerSessionID: lease.observer.sessionID,
             targetSessionID: lease.target.sessionID,
             idempotencyKey: trimmedKey,
-            messageDigest: messageDigest
+            messageDigest: messageDigest,
+            hasManagement: nativeManagement || managementElevationID != nil
         )
-        sendLedger[key] = SendLedgerEntry(reservation: reservation, isCommitted: false, receipt: nil)
+        sendLedger[key] = SendLedgerEntry(
+            lease: lease, managementElevationID: managementElevationID,
+            reservation: reservation, isCommitted: false, receipt: nil
+        )
         sendLedgerOrder.append(key)
         return .reserved(reservation)
     }
@@ -1969,15 +2335,17 @@ package actor DomainAgentSessionLinkAuthority {
             }
             return .linkRevoked
         }
-        if requiresManagement, !effectiveCapabilities(of: record.grant).contains(.manage) {
-            if let entry = sendLedger[key], entry.reservation.id == reservation.id, !entry.isCommitted {
-                sendLedger.removeValue(forKey: key)
-                sendLedgerOrder.removeAll { $0 == key }
-            }
-            return .managementRevoked
-        }
         guard var entry = sendLedger[key], entry.reservation.id == reservation.id else {
             return .unknownReservation
+        }
+        let requiredElevation = entry.lease.elevationID ?? (requiresManagement ? entry.managementElevationID : nil)
+        let elevationRevoked = requiredElevation.map { capabilityElevation?.token(for: entry.lease.observer.sessionID) != $0 } ?? false
+        if (requiresManagement && !entry.reservation.hasManagement) || elevationRevoked {
+            if !entry.isCommitted {
+                sendLedger[key] = nil
+                sendLedgerOrder.removeAll { $0 == key }
+            }
+            return requiresManagement ? .managementRevoked : .linkRevoked
         }
         entry.isCommitted = true
         sendLedger[key] = entry
@@ -2064,6 +2432,15 @@ package actor DomainAgentSessionLinkAuthority {
 
     // MARK: - Revocation
 
+    /// Without an intent store, revocation itself is the lane retirement commit. Validate
+    /// the original Manage lease in this actor turn, before touching the grant or its fence.
+    package func revokeForLaneRetirement(lease: DomainAgentSessionLinkLease) -> DomainAgentSessionLinkRevocationDisposition? {
+        guard lease.capability == .manage, validate(lease: lease) == nil,
+              !hasOtherRelationship(forSessionID: lease.target.sessionID, excluding: lease.reference)
+        else { return nil }
+        return revoke(linkID: lease.linkID, generation: lease.linkGeneration, reason: .userRequested)
+    }
+
     package func revoke(
         linkID: UUID,
         generation: UInt64,
@@ -2087,14 +2464,15 @@ package actor DomainAgentSessionLinkAuthority {
         reason: DomainAgentSessionLinkRevocationReason,
         notNewerThanAuthorityRevision: UInt64? = nil
     ) -> [DomainAgentSessionLinkRevocationNotice] {
-        let affected = links.values
+        let affected = relationshipIDs(for: endpoint.sessionID).compactMap { links[$0] }
             .filter { $0.grant.observer == endpoint || $0.grant.target == endpoint }
             .filter { isNotNewer($0.activationAuthorityRevision, than: notNewerThanAuthorityRevision) }
             .map(\.grant.id)
-        dropPendingReservations(notNewerThan: notNewerThanAuthorityRevision) {
-            $0.observer == endpoint || $0.target == endpoint
+        dropPendingReservations(notNewerThan: notNewerThanAuthorityRevision) { $0 == endpoint }
+        if notNewerThanAuthorityRevision == nil, communication.eligible[endpoint.sessionID] == endpoint {
+            communication.setEligible(nil, for: endpoint.sessionID)
         }
-        return revokeLinks(withIDs: Set(affected), reason: reason)
+        return revokeLinks(withIDs: Set(affected), reason: reason, notNewerThan: notNewerThanAuthorityRevision)
     }
 
     private func isNotNewer(_ revision: UInt64, than limit: UInt64?) -> Bool {
@@ -2106,10 +2484,13 @@ package actor DomainAgentSessionLinkAuthority {
     /// so a late lifecycle observation cannot cancel a reservation created after it was taken.
     private func dropPendingReservations(
         notNewerThan limit: UInt64?,
-        matching predicate: (DomainAgentSessionLinkPendingReservation) -> Bool
+        matching predicate: (DomainAgentSessionLinkEndpointIdentity) -> Bool
     ) {
+        for edit in pairReservations.values where isNotNewer(edit.revision, than: limit) {
+            if predicate(edit.expected.first) || predicate(edit.expected.second) { abandonPairEdit(edit) }
+        }
         pendingReservations = pendingReservations.filter { _, reservation in
-            guard predicate(reservation) else { return true }
+            guard predicate(reservation.observer) || predicate(reservation.target) else { return true }
             return !isNotNewer(reservation.reservedAtAuthorityRevision, than: limit)
         }
     }
@@ -2122,14 +2503,12 @@ package actor DomainAgentSessionLinkAuthority {
         reason: DomainAgentSessionLinkRevocationReason,
         notNewerThanAuthorityRevision: UInt64? = nil
     ) -> [DomainAgentSessionLinkRevocationNotice] {
-        let affected = links.values
-            .filter { $0.grant.observer.sessionID == sessionID || $0.grant.target.sessionID == sessionID }
+        let affected = relationshipIDs(for: sessionID).compactMap { links[$0] }
             .filter { isNotNewer($0.activationAuthorityRevision, than: notNewerThanAuthorityRevision) }
             .map(\.grant.id)
-        dropPendingReservations(notNewerThan: notNewerThanAuthorityRevision) {
-            $0.observer.sessionID == sessionID || $0.target.sessionID == sessionID
-        }
-        return revokeLinks(withIDs: Set(affected), reason: reason)
+        dropPendingReservations(notNewerThan: notNewerThanAuthorityRevision) { $0.sessionID == sessionID }
+        if notNewerThanAuthorityRevision == nil { communication.setEligible(nil, for: sessionID) }
+        return revokeLinks(withIDs: Set(affected), reason: reason, notNewerThan: notNewerThanAuthorityRevision)
     }
 
     @discardableResult
@@ -2142,10 +2521,11 @@ package actor DomainAgentSessionLinkAuthority {
             .filter { $0.grant.observer.windowID == windowID || $0.grant.target.windowID == windowID }
             .filter { isNotNewer($0.activationAuthorityRevision, than: notNewerThanAuthorityRevision) }
             .map(\.grant.id)
-        dropPendingReservations(notNewerThan: notNewerThanAuthorityRevision) {
-            $0.observer.windowID == windowID || $0.target.windowID == windowID
+        dropPendingReservations(notNewerThan: notNewerThanAuthorityRevision) { $0.windowID == windowID }
+        if notNewerThanAuthorityRevision == nil {
+            for (id, endpoint) in communication.eligible where endpoint.windowID == windowID { communication.setEligible(nil, for: id) }
         }
-        return revokeLinks(withIDs: Set(affected), reason: reason)
+        return revokeLinks(withIDs: Set(affected), reason: reason, notNewerThan: notNewerThanAuthorityRevision)
     }
 
     @discardableResult
@@ -2164,27 +2544,52 @@ package actor DomainAgentSessionLinkAuthority {
             .filter { matches($0.grant.observer) || matches($0.grant.target) }
             .filter { isNotNewer($0.activationAuthorityRevision, than: notNewerThanAuthorityRevision) }
             .map(\.grant.id)
-        dropPendingReservations(notNewerThan: notNewerThanAuthorityRevision) {
-            matches($0.observer) || matches($0.target)
+        dropPendingReservations(notNewerThan: notNewerThanAuthorityRevision, matching: matches)
+        if notNewerThanAuthorityRevision == nil {
+            for (id, endpoint) in communication.eligible where matches(endpoint) { communication.setEligible(nil, for: id) }
         }
-        return revokeLinks(withIDs: Set(affected), reason: reason)
+        return revokeLinks(withIDs: Set(affected), reason: reason, notNewerThan: notNewerThanAuthorityRevision)
     }
 
     @discardableResult
     private func revokeLinks(
         withIDs linkIDs: Set<UUID>,
-        reason: DomainAgentSessionLinkRevocationReason
+        reason: DomainAgentSessionLinkRevocationReason,
+        notNewerThan limit: UInt64? = nil
     ) -> [DomainAgentSessionLinkRevocationNotice] {
-        guard !linkIDs.isEmpty else { return [] }
+        let removed = linkIDs.compactMap { links[$0]?.grant }
+        guard !removed.isEmpty else { return [] }
+        let pairs = Set(removed.map(\.pair))
+        // Bounded lifecycle sweeps already dropped matching reservations through their
+        // cutoff. Don't cancel a newer independent reverse Add by unordered pair here.
+        // Reconcile still retires edits whose expected three-slot snapshot just changed.
+        if limit == nil { cancelPendingEdits(for: pairs) }
+        let notices = detach(linkIDs, reason: reason)
+        let revision = advanceAuthorityRevision()
+        let affected = reconcile(pairs, committed: true).union(removed.flatMap { [$0.observer, $0.target] })
+        for id in Set(removed.filter(\.isObservation).map(\.target.sessionID)) { advanceTargetLinkSetRevision(id) }
+        for id in Set(removed.filter(\.isObservation).map(\.observer.sessionID)) { advanceObserverLinkSetRevision(id) }
+        let notice = notices.first { !$0.isMessagesPair }
+        publish(.init(
+            kind: .revoked, authorityRevision: revision, linkID: notice?.linkID, linkGeneration: notice?.generation,
+            observerSessionID: notice?.observerSessionID, targetSessionID: notice?.targetSessionID,
+            observerLinkSetRevision: notice.flatMap { observerLinkSetRevisions[$0.observerSessionID] },
+            affectedEndpoints: affected, communicationOnly: notice == nil
+        ))
+        return notices
+    }
+
+    private func detach(
+        _ linkIDs: Set<UUID>, reason: DomainAgentSessionLinkRevocationReason
+    ) -> [DomainAgentSessionLinkRevocationNotice] {
         var notices: [DomainAgentSessionLinkRevocationNotice] = []
-        var touchedObservers: Set<UUID> = []
-        var touchedTargets: Set<UUID> = []
         let revokedAt = now()
 
         for linkID in linkIDs.sorted(by: { $0.uuidString < $1.uuidString }) {
             guard let record = links[linkID] else { continue }
             record.revocationFence.revoke()
             links.removeValue(forKey: linkID)
+            communication.remove(record.grant)
             let key = AuthorizationKey(observer: record.grant.observer, targetSessionID: record.grant.target.sessionID)
             authorizationLinks[key]?.remove(linkID)
             if authorizationLinks[key]?.isEmpty == true { authorizationLinks.removeValue(forKey: key) }
@@ -2192,14 +2597,13 @@ package actor DomainAgentSessionLinkAuthority {
             outboundLinksByEndpoint[grant.observer]?.remove(linkID)
             if outboundLinksByEndpoint[grant.observer]?.isEmpty == true {
                 outboundLinksByEndpoint.removeValue(forKey: grant.observer)
+                activeObservers.remove(grant.observer)
             }
-            touchedObservers.insert(grant.observer.sessionID)
-            touchedTargets.insert(grant.target.sessionID)
-            // Captured before teardown so the last inbound revocation still names its target.
-            let targetDisplayName = targets[grant.target.sessionID]?.snapshot.displayName
+            // Neutral evidence never receives a target name, even if another grant shares it.
+            let targetDisplayName = grant.isObservation ? targets[grant.target.sessionID]?.snapshot.displayName : nil
 
             // Detach target observation once the last inbound link is gone.
-            if var target = targets[grant.target.sessionID] {
+            if grant.isObservation, var target = targets[grant.target.sessionID] {
                 target.inboundLinkIDs.remove(linkID)
                 if target.inboundLinkIDs.isEmpty {
                     targets.removeValue(forKey: grant.target.sessionID)
@@ -2221,9 +2625,10 @@ package actor DomainAgentSessionLinkAuthority {
                 targetDisplayName: targetDisplayName,
                 observerDisplayName: nil,
                 reason: reason,
-                revokedAt: revokedAt
+                revokedAt: revokedAt, isMessagesPair: !grant.isObservation
             )
             notices.append(notice)
+            guard grant.isObservation else { continue }
             recordRevocationNotice(notice, observer: grant.observer, target: grant.target)
 
             if let waiterID = record.activeWaiterID {
@@ -2231,25 +2636,6 @@ package actor DomainAgentSessionLinkAuthority {
             }
         }
 
-        guard !notices.isEmpty else { return [] }
-        let revision = advanceAuthorityRevision()
-        // Inbound membership changed for each affected target, so its own revision advances too.
-        for targetSessionID in touchedTargets.sorted(by: { $0.uuidString < $1.uuidString }) {
-            advanceTargetLinkSetRevision(targetSessionID)
-        }
-        for observerSessionID in touchedObservers.sorted(by: { $0.uuidString < $1.uuidString }) {
-            let linkSetRevision = advanceObserverLinkSetRevision(observerSessionID)
-            let notice = notices.first { $0.observerSessionID == observerSessionID }
-            publish(DomainAgentSessionLinkChangeEvent(
-                kind: .revoked,
-                authorityRevision: revision,
-                linkID: notice?.linkID,
-                linkGeneration: notice?.generation,
-                observerSessionID: observerSessionID,
-                targetSessionID: notice?.targetSessionID,
-                observerLinkSetRevision: linkSetRevision
-            ))
-        }
         return notices
     }
 
@@ -2312,6 +2698,7 @@ package actor DomainAgentSessionLinkAuthority {
     package func beginDrain() {
         guard !isDraining, !isShutDown else { return }
         isDraining = true
+        pairReservations.removeAll()
         pendingReservations.removeAll()
         let revision = advanceAuthorityRevision()
         for waiterID in waiters.keys.sorted(by: { $0.uuidString < $1.uuidString }) {
@@ -2336,6 +2723,10 @@ package actor DomainAgentSessionLinkAuthority {
         isShutDown = true
         localInputGenerations.removeAll()
         links.removeAll()
+        activeObservers.removeAll()
+        communication = .init()
+        communicationReadiness.clearInventories()
+        pairReservations.removeAll()
         authorizationLinks.removeAll()
         outboundLinksByEndpoint.removeAll()
         pendingReservations.removeAll()

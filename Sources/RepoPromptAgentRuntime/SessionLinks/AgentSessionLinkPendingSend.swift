@@ -70,13 +70,25 @@ package struct AgentSessionLinkPendingSend: Equatable {
     /// A replacement allocates a new one rather than mutating in place, so a drain suspended across
     /// the replacement compares out and can never commit the message it superseded.
     package let revision: UUID
-    package let reference: DomainAgentSessionLinkReference
-    /// The exact granted observer incarnation, not merely its session UUID: the drain reauthorizes
-    /// against this, and a duplicate live incarnation of the same UUID must not inherit the entry.
-    package let observerEndpoint: DomainAgentSessionLinkEndpointIdentity
-    package let targetSessionID: UUID
-    /// Exact target incarnation captured from the authorizing grant, never a UUID-only lookup.
-    package let targetEndpoint: DomainAgentSessionLinkEndpointIdentity
+    /// Pin the original elevation as well as both endpoint incarnations. A new Full Access
+    /// grant can authorize a new request, never a drain of an earlier one.
+    package let lease: DomainAgentSessionLinkLease
+    package var reference: DomainAgentSessionLinkReference {
+        lease.reference
+    }
+
+    package var observerEndpoint: DomainAgentSessionLinkEndpointIdentity {
+        lease.observer
+    }
+
+    package var targetSessionID: UUID {
+        lease.target.sessionID
+    }
+
+    package var targetEndpoint: DomainAgentSessionLinkEndpointIdentity {
+        lease.target
+    }
+
     /// Captured before the queued drain can suspend; a later user Stop invalidates it.
     package let startStopFence: AgentRunStartStopFence?
     package let message: String
@@ -104,10 +116,7 @@ package struct AgentSessionLinkPendingSend: Equatable {
 
     package init(
         revision: UUID,
-        reference: DomainAgentSessionLinkReference,
-        observerEndpoint: DomainAgentSessionLinkEndpointIdentity,
-        targetSessionID: UUID,
-        targetEndpoint: DomainAgentSessionLinkEndpointIdentity,
+        lease: DomainAgentSessionLinkLease,
         startStopFence: AgentRunStartStopFence? = nil,
         message: String,
         idempotencyKey: String,
@@ -119,10 +128,7 @@ package struct AgentSessionLinkPendingSend: Equatable {
         missedDrainTriggers: Set<ParkReason> = []
     ) {
         self.revision = revision
-        self.reference = reference
-        self.observerEndpoint = observerEndpoint
-        self.targetSessionID = targetSessionID
-        self.targetEndpoint = targetEndpoint
+        self.lease = lease
         self.startStopFence = startStopFence
         self.message = message
         self.idempotencyKey = idempotencyKey

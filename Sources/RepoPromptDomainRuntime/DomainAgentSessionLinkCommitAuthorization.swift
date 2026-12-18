@@ -52,6 +52,153 @@ private extension DomainAgentSessionLinkGrant {
     }
 }
 
+/// Synchronous veto, never a source of eligibility. A negative sample must fence both
+/// directions before the host can yield (or turn Computer Use off in the same turn).
+/// Only the authority can acknowledge a loss, after retiring the old membership fences.
+package final class DomainAgentSessionCommunicationReadiness: @unchecked Sendable {
+    package struct Sample: Sendable {
+        let owner: DomainAgentSessionCommunicationReadiness
+        let sequence: UInt64
+        let changes: [UUID: DomainAgentSessionLinkEndpointIdentity?]
+    }
+
+    private let lock = NSLock()
+    private var sequence: UInt64 = 0
+    /// Share the index's ordered keys (copy-on-write), not grants or a second peer graph.
+    /// Only one binding per session can be visible. A loss vetoes the caller and every
+    /// inventory containing it, even when the affected row is outside the requested page.
+    private struct Inventory {
+        var peers: [UUID] = []
+        var loss: UInt64?
+        var withdrawnPeers = 0
+    }
+
+    private var inventories: [UUID: Inventory] = [:]
+    #if DEBUG
+        private var visits = 0
+        var test_inventoryVisits: Int { lock.withLock { visits } }
+    #endif
+
+    private subscript(id: UUID) -> Inventory {
+        get {
+            #if DEBUG
+                visits += 1
+            #endif
+            return inventories[id] ?? Inventory()
+        }
+        set {
+            let empty = newValue.peers.isEmpty && newValue.loss == nil && newValue.withdrawnPeers == 0
+            inventories[id] = empty ? nil : newValue
+        }
+    }
+
+    /// Publish the index delta atomically with respect to sampling. Edges added or
+    /// removed during a pending withdrawal must inherit or shed that veto too.
+    func updatePeers(_ changes: [(DomainAgentSessionLinkPairKey, Int)], keys: (UUID) -> [UUID]) {
+        guard !changes.isEmpty else { return }
+        lock.withLock {
+            for (pair, delta) in changes {
+                let a = pair.lowID, b = pair.highID
+                self[a].peers = keys(a)
+                self[b].peers = keys(b)
+                if self[a].loss != nil { self[b].withdrawnPeers += delta }
+                if self[b].loss != nil { self[a].withdrawnPeers += delta }
+            }
+        }
+    }
+
+    func clearInventories() {
+        lock.withLock { inventories.removeAll() }
+    }
+
+    package func sample(_ changes: [UUID: DomainAgentSessionLinkEndpointIdentity?]) -> Sample {
+        lock.withLock {
+            sequence &+= 1
+            for (id, endpoint) in changes where endpoint == nil {
+                if self[id].loss == nil {
+                    for peer in self[id].peers { self[peer].withdrawnPeers += 1 }
+                }
+                self[id].loss = sequence
+            }
+            return Sample(owner: self, sequence: sequence, changes: changes)
+        }
+    }
+
+    /// A positive sample can overtake the negative one. Inherit the withdrawal exactly
+    /// once, even when several recoveries were sampled before the first acknowledgment.
+    func withdrawals(for sample: Sample) -> Set<UUID> {
+        lock.withLock {
+            Set(sample.changes.keys.filter { id in
+                guard let loss = self[id].loss else { return false }
+                return loss <= sample.sequence
+            })
+        }
+    }
+
+    func acknowledge(_ ids: Set<UUID>, through sample: Sample) {
+        lock.withLock {
+            for id in ids {
+                guard let loss = self[id].loss, loss <= sample.sequence else { continue }
+                for peer in self[id].peers { self[peer].withdrawnPeers -= 1 }
+                self[id].loss = nil
+            }
+        }
+    }
+
+    func permitsPage(_ caller: UUID) -> Bool {
+        lock.withLock {
+            let inventory = self[caller]
+            return inventory.loss == nil && inventory.withdrawnPeers == 0
+        }
+    }
+
+    func permitsPair(_ first: UUID, _ second: UUID) -> Bool {
+        lock.withLock { self[first].loss == nil && self[second].loss == nil }
+    }
+
+    fileprivate func withReadyPair<T>(_ first: UUID, _ second: UUID, _ body: () throws -> T) throws -> T {
+        try lock.withLock {
+            guard self[first].loss == nil, self[second].loss == nil else { throw DomainAgentSessionLinkError.linkRevoked }
+            return try body()
+        }
+    }
+}
+
+/// Exact, occurrence-local communication evidence. Adding another proof does not
+/// replace this one. Losing the original grant or the eligible binding withdraws it.
+package struct DomainAgentSessionCommunicationProof: Sendable {
+    package enum Direction: Sendable { case recipient, pair, sender }
+    package let sender: DomainAgentSessionLinkEndpointIdentity
+    package let recipient: DomainAgentSessionLinkEndpointIdentity
+    package let direction: Direction
+    package let reference: DomainAgentSessionLinkReference
+    package let sourceScopeID: UUID?
+    let readiness: DomainAgentSessionCommunicationReadiness
+    let membership: DomainAgentSessionLinkRevocationFence
+    let fence: DomainAgentSessionLinkRevocationFence
+    let consent: DomainDelegationScopeLinkConsent?
+    let now: @Sendable () -> Date
+
+    /// Bounded local mutation only. The nonrecursive readiness lock is held throughout:
+    /// never mutate readiness inputs (including via didSet) or emit a readiness signal here.
+    /// Do not call the authority, reenter a grant fence or perform I/O.
+    package func withLiveProof<T>(_ body: () -> T) throws -> T {
+        try readiness.withReadyPair(sender.sessionID, recipient.sessionID) {
+            try membership.withLiveLink {
+                try fence.withLiveLink {
+                    guard let sourceScopeID else { return body() }
+                    let holder = direction == .recipient ? recipient : sender
+                    let subject = direction == .recipient ? sender : recipient
+                    guard let value = consent?.withPermittedLink(
+                        scopeID: sourceScopeID, observer: holder.sessionID, target: subject.sessionID, at: now(), body
+                    ) else { throw DomainAgentSessionLinkError.linkRevoked }
+                    return value
+                }
+            }
+        }
+    }
+}
+
 /// Veto only for an already selected inverse message. Does not authorize a monitor operation.
 package struct DomainOverseerMessageWithdrawal {
     private let grant: DomainAgentSessionLinkGrant
@@ -114,8 +261,8 @@ package struct DomainAgentSessionLinkCommitAuthorization {
     package func withAuthorization<T>(_ body: () throws -> T) throws -> T {
         try fence.withLiveLink {
             try grant.checkSourceConsent(consent, now: now)
-            guard grant.capabilities.contains(lease.capability)
-                || elevation?.isElevated(observer: grant.observer.sessionID) == true
+            guard grant.isObservation, grant.capabilities.contains(lease.capability)
+                || (lease.elevationID != nil && elevation?.token(for: grant.observer.sessionID) == lease.elevationID)
             else {
                 throw DomainAgentSessionLinkError.capabilityDenied
             }

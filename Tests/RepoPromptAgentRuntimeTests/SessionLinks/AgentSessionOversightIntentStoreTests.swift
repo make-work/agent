@@ -1,5 +1,6 @@
 import Foundation
-import RepoPromptAgentRuntime
+@testable import RepoPromptAgentRuntime
+import RepoPromptDomainRuntime
 import RepoPromptPersistence
 import XCTest
 
@@ -52,6 +53,47 @@ final class AgentSessionOversightIntentStoreTests: XCTestCase {
 
     private func activeSavedPairs() throws -> Set<AgentSessionOversightIntent> {
         try Set(database.rows(kind: .link).filter { !$0.terminal }.map { try JSONDecoder().decode(AgentSessionOversightIntent.self, from: $0.payload) })
+    }
+
+    func testSynthetic73DirectionsKeepBothOrdersAndScopeThroughRepeatedMigration() async throws {
+        let hub = UUID(), scope = UUID()
+        let targets = (0 ..< 72).map { _ in UUID() }
+        var directions = targets.enumerated().map { index, target in
+            AgentSessionOversightIntent(observerSessionID: hub, targetSessionID: target, sourceScopeID: index == 1 ? scope : nil)
+        }
+        directions.append(.init(observerSessionID: targets[0], targetSessionID: hub))
+        // Freeze the old wire independently of the shipping encoder.
+        let links = directions.map { pair -> [String: String] in
+            var row = ["observerSessionID": pair.observerSessionID.uuidString, "targetSessionID": pair.targetSessionID.uuidString]
+            row["sourceScopeID"] = pair.sourceScopeID?.uuidString
+            return row
+        }
+        let bytes = try JSONSerialization.data(withJSONObject: ["version": 1, "links": links])
+        try bytes.write(to: fileURL)
+        var baseline: [OverseerContinuityRow]?
+        for _ in 0 ..< 2 {
+            let store = makeStore()
+            guard case let .ready(load) = await store.loadForLaunch() else { return XCTFail("Missing migration") }
+            XCTAssertEqual(load.pairs, Set(directions))
+            XCTAssertEqual(load.repositoryRowCount, 73)
+            XCTAssertEqual(load.invalidRowCount, 0)
+            for direction in directions {
+                let token = try XCTUnwrap(load.tokenByPair[direction])
+                XCTAssertEqual(token.pair.sourceScopeID, direction.sourceScopeID)
+                XCTAssertEqual(token.pair.level, .manage)
+                XCTAssertEqual(token.pair.level.capabilities, DomainAgentSessionLinkCapability.managed)
+                let receipt = await store.insert(direction)
+                XCTAssertEqual(receipt.token(for: direction), token)
+                XCTAssertNil(receipt.operationID)
+            }
+            await store.serializationBarrier()
+            let rows = try database.rows(kind: .link)
+            XCTAssertEqual(Set(rows.map(\.id)), Set(directions.map(\.continuityID)))
+            if let baseline { XCTAssertEqual(rows, baseline) }
+            baseline = rows
+            XCTAssertEqual(try Data(contentsOf: fileURL), bytes)
+            XCTAssertEqual(try database.legacySources().map(\.bytes), [bytes])
+        }
     }
 
     func testLegacyRowsAreMigratedWithoutRewritingSourceOrRestoringSelfPairs() async throws {
@@ -114,7 +156,33 @@ final class AgentSessionOversightIntentStoreTests: XCTestCase {
         XCTAssertFalse(reloaded.pairs.contains(value))
     }
 
-    func testFailedFirstOpenRecoversItsBaselineWithoutReplacingTheLiveDecision() async throws {
+    func testFailedPairSaveRetriesOneOperationWithoutPublishingHalfTheDecision() async throws {
+        let gate = FailureGate()
+        gate.setFailing(true)
+        let store = makeStore(beforeCommit: { try gate.check() })
+        _ = await store.loadForLaunch()
+        let key = pair()
+        guard let snapshot = await store.pairReview(for: key) else { return XCTFail("Missing empty pair") }
+        let added = await store.confirmPair(snapshot, decision: .link(forward: .observe, reverse: .messages))
+        let operation = try XCTUnwrap(added.operationID)
+        await store.serializationBarrier()
+        let state = await store.saveState
+        XCTAssertEqual(state, "failed")
+        XCTAssertNil(try database.receipt(operationID: operation))
+        XCTAssertTrue(try database.rows(kind: .link).isEmpty)
+        let stale = await store.confirmPair(snapshot, decision: .unlink)
+        XCTAssertEqual(stale.outcome, .tokenMismatch)
+        gate.setFailing(false)
+        await store.retrySaving()
+        let receipt = try XCTUnwrap(database.receipt(operationID: operation))
+        let rows = try database.rows(kind: .link)
+        XCTAssertEqual(rows.count, 2)
+        XCTAssertEqual(Set(rows.map(\.revision)), [receipt.revision])
+        XCTAssertEqual(rows.filter(\.terminal).map(\.id), [snapshot.reverse.key.continuityID])
+        XCTAssertEqual(try rows.filter { !$0.terminal }.map { try AgentSessionOversightIntent.decodeLink($0).level }, [.observe])
+    }
+
+    func testFailedFirstOpenBlocksBlindAddUntilBaselineIsRecovered() async throws {
         let value = pair()
         let original = makeStore()
         _ = await original.loadForLaunch()
@@ -126,19 +194,25 @@ final class AgentSessionOversightIntentStoreTests: XCTestCase {
         try Data("not a directory".utf8).write(to: privateDirectory)
         let recovering = makeStore()
         guard case .blocked = await recovering.loadForLaunch() else { return XCTFail("Expected failed open") }
-        let reasserted = await recovering.insert(value)
-        await recovering.serializationBarrier()
-        let token = try XCTUnwrap(reasserted.token(for: value))
-        let current = await recovering.isCurrent(token)
-        XCTAssertTrue(current, "An unavailable store cannot veto a current explicit live link")
+        let unreviewed = await recovering.insert(value)
+        XCTAssertEqual(unreviewed.outcome, .blocked)
+        XCTAssertNil(unreviewed.operationID)
+        XCTAssertNil(unreviewed.token(for: value))
+        let diagnostic = try XCTUnwrap(unreviewed.saveError)
+        let presentation = AgentSessionOversightPersistencePresentation(availability: .blocked(diagnostic))
+        XCTAssertTrue(diagnostic.contains("New links are blocked"))
+        XCTAssertEqual(presentation.noticeMessage, diagnostic, "Do not promise a live Add when the baseline could not be read")
         try FileManager.default.removeItem(at: privateDirectory)
         try FileManager.default.moveItem(at: parked, to: privateDirectory)
         await recovering.retrySaving()
         let state = await recovering.saveState
         XCTAssertEqual(state, "saved")
-        XCTAssertNotNil(try database.receipt(operationID: XCTUnwrap(reasserted.operationID)))
-        let after = await recovering.token(for: value)
-        XCTAssertEqual(after, token, "Restoration must not substitute an older live token")
+        let restored = await recovering.token(for: value)
+        XCTAssertNotNil(restored)
+        let reasserted = await recovering.insert(value)
+        XCTAssertEqual(reasserted.outcome, .unchanged)
+        XCTAssertEqual(reasserted.token(for: value), restored)
+        XCTAssertNil(reasserted.operationID)
     }
 
     func testStaleTokenAndSameTokenStaleAssertionCannotRemoveReassertedLink() async throws {

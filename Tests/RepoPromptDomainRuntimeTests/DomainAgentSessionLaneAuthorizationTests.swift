@@ -9,15 +9,20 @@ final class DomainAgentSessionLaneAuthorizationTests: XCTestCase {
             operation: .monitorCreateLane,
             caller: caller,
             hasActiveOutboundLink: false,
-            hasActiveInboundLink: true
+            hasLaneQualifyingLink: true
         )
         XCTAssertEqual(inboundOnly.basis, .observerGrantSet)
         let outboundOnly = DomainAgentSessionOperationAuthorizer.authorizeObserverScoped(
             operation: .monitorCreateLane,
             caller: caller,
-            hasActiveOutboundLink: true
+            hasActiveOutboundLink: true,
+            hasLaneQualifyingLink: true
         )
         XCTAssertEqual(outboundOnly.basis, .observerGrantSet)
+        let observeOnly = DomainAgentSessionOperationAuthorizer.authorizeObserverScoped(
+            operation: .monitorCreateLane, caller: caller, hasActiveOutboundLink: true
+        )
+        XCTAssertEqual(observeOnly.denial, .noActiveLink)
         let unlinked = DomainAgentSessionOperationAuthorizer.authorizeObserverScoped(
             operation: .monitorCreateLane,
             caller: caller,
@@ -28,7 +33,7 @@ final class DomainAgentSessionLaneAuthorizationTests: XCTestCase {
             operation: .monitorList,
             caller: caller,
             hasActiveOutboundLink: false,
-            hasActiveInboundLink: true
+            hasLaneQualifyingLink: true
         )
         XCTAssertEqual(listInboundOnly.denial, .noActiveOutboundLink)
         let administrative = DomainAgentSessionOperationAuthorizer.authorizeObserverScoped(

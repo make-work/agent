@@ -61,7 +61,51 @@ package enum DomainAgentSessionLinkCapability: String, CaseIterable, Hashable, S
     package static let managed: Set<DomainAgentSessionLinkCapability> = version1.union([.manage])
 }
 
+/// A user choice, not a lossy classification of arbitrary internal capabilities.
+public enum DomainAgentSessionLinkLevel: String, Codable, CaseIterable, Hashable, Sendable {
+    case messages, observe, manage
+
+    package var capabilities: Set<DomainAgentSessionLinkCapability> {
+        switch self {
+        case .messages: []
+        case .observe: [.poll, .wait, .read]
+        case .manage: DomainAgentSessionLinkCapability.managed
+        }
+    }
+}
+
+/// Persistent serialization key only. Never authorizes a live endpoint.
+public struct DomainAgentSessionLinkPairKey: Hashable, Sendable {
+    public let lowID: UUID
+    public let highID: UUID
+
+    public init?(_ a: UUID, _ b: UUID) {
+        guard a != b else { return nil }
+        (lowID, highID) = a.uuidString < b.uuidString ? (a, b) : (b, a)
+    }
+}
+
+package enum DomainAgentSessionLinkKey: Hashable, Sendable {
+    case direction(holder: UUID, subject: UUID)
+    case messages(DomainAgentSessionLinkPairKey)
+}
+
 package struct DomainAgentSessionLinkGrant: Identifiable, Hashable, Sendable {
+    /// nil denotes a restricted legacy grant. On Messages, observer/target are canonical
+    /// low/high storage positions only; neither endpoint is an observer.
+    package let level: DomainAgentSessionLinkLevel?
+    package var isObservation: Bool { level != .messages }
+    package var qualifiesForLane: Bool { level == nil || level == .manage }
+    package var reference: DomainAgentSessionLinkReference { .init(linkID: id, generation: generation) }
+    var pair: DomainAgentSessionLinkPairKey {
+        // All grant insertion paths reject self links before allocation.
+        DomainAgentSessionLinkPairKey(observer.sessionID, target.sessionID)!
+    }
+
+    package var key: DomainAgentSessionLinkKey {
+        level == .messages ? .messages(pair) : .direction(holder: observer.sessionID, subject: target.sessionID)
+    }
+
     /// Exact-target consent that owns this derived link, when present. Ordinary explicit links stay independent.
     package let sourceScopeID: UUID?
     package let id: UUID
@@ -78,8 +122,10 @@ package struct DomainAgentSessionLinkGrant: Identifiable, Hashable, Sendable {
         target: DomainAgentSessionLinkEndpointIdentity,
         createdAt: Date,
         capabilities: Set<DomainAgentSessionLinkCapability>,
-        sourceScopeID: UUID? = nil
+        sourceScopeID: UUID? = nil,
+        level: DomainAgentSessionLinkLevel? = nil
     ) {
+        self.level = level ?? (capabilities == DomainAgentSessionLinkCapability.managed ? .manage : nil)
         self.sourceScopeID = sourceScopeID
         self.id = id
         self.generation = generation
@@ -451,6 +497,7 @@ package struct DomainAgentSessionLinkTargetState: Hashable, Sendable {
 // MARK: - Inventory
 
 package struct DomainAgentSessionLinkInventoryItem: Hashable, Sendable {
+    package let level: DomainAgentSessionLinkLevel?
     package let targetWorkspaceID: UUID?
     package let sourceScopeID: UUID?
     package let linkID: UUID
@@ -472,8 +519,10 @@ package struct DomainAgentSessionLinkInventoryItem: Hashable, Sendable {
         capabilities: Set<DomainAgentSessionLinkCapability>,
         createdAt: Date,
         sourceScopeID: UUID? = nil,
-        targetWorkspaceID: UUID? = nil
+        targetWorkspaceID: UUID? = nil,
+        level: DomainAgentSessionLinkLevel? = nil
     ) {
+        self.level = level ?? (capabilities == DomainAgentSessionLinkCapability.managed ? .manage : nil)
         self.targetWorkspaceID = targetWorkspaceID
         self.sourceScopeID = sourceScopeID
         self.linkID = linkID
@@ -538,6 +587,8 @@ package enum DomainAgentSessionLinkRevocationReason: String, CaseIterable, Hasha
 }
 
 package struct DomainAgentSessionLinkRevocationNotice: Hashable, Sendable {
+    /// Neutral withdrawals are cleanup inputs, not observer notices.
+    package let isMessagesPair: Bool
     package let linkID: UUID
     package let generation: UInt64
     package let observerSessionID: UUID
@@ -565,8 +616,10 @@ package struct DomainAgentSessionLinkRevocationNotice: Hashable, Sendable {
         targetDisplayName: String?,
         observerDisplayName: String?,
         reason: DomainAgentSessionLinkRevocationReason,
-        revokedAt: Date
+        revokedAt: Date,
+        isMessagesPair: Bool = false
     ) {
+        self.isMessagesPair = isMessagesPair
         self.linkID = linkID
         self.generation = generation
         self.observerSessionID = observerSessionID
@@ -598,6 +651,8 @@ package struct DomainAgentSessionLinkRevocationNotice: Hashable, Sendable {
 /// would render — and attribute — the wrong incarnation. Available target-menu choices also need
 /// the authority's exact current outbound observers from that same membership snapshot.
 package struct DomainAgentSessionLinkEndpointProjectionInputs: Equatable, Sendable {
+    /// nil means unavailable/stale, not an empty membership acknowledgment.
+    package let communication: DomainAgentSessionCommunicationPage?
     /// Grants where this exact incarnation is the observer.
     package let outbound: DomainAgentSessionLinkInventory
     /// Grants where this exact incarnation is the target.
@@ -618,8 +673,10 @@ package struct DomainAgentSessionLinkEndpointProjectionInputs: Equatable, Sendab
         outboundTargetEndpoints: [UUID: DomainAgentSessionLinkEndpointIdentity],
         inboundObserverEndpoints: [UUID: DomainAgentSessionLinkEndpointIdentity],
         activeOutboundObserverEndpoints: Set<DomainAgentSessionLinkEndpointIdentity>,
-        notices: [DomainAgentSessionLinkRevocationNotice]
+        notices: [DomainAgentSessionLinkRevocationNotice],
+        communication: DomainAgentSessionCommunicationPage? = nil
     ) {
+        self.communication = communication
         self.outbound = outbound
         self.inbound = inbound
         self.outboundTargetEndpoints = outboundTargetEndpoints
@@ -630,7 +687,8 @@ package struct DomainAgentSessionLinkEndpointProjectionInputs: Equatable, Sendab
 }
 
 /// A single authority turn for sparse presentation and authoritative final clears.
-/// `endpoints` names retained link/notice keys, not the additional empty clear inputs.
+/// `endpoints` names retained oversight/notice keys, not neutral links or additional empty clears.
+/// Communication pages are read separately via the exact endpoint projection.
 package struct DomainAgentSessionLinkPresentationSnapshot: Sendable {
     package let authorityRevision: UInt64
     package let endpoints: Set<DomainAgentSessionLinkEndpointIdentity>
@@ -660,6 +718,8 @@ package enum DomainAgentSessionLinkError: String, Error, Equatable, Sendable {
 /// A reserved-but-not-yet-active link. The app bridge must seed an initial snapshot before the link
 /// becomes visible to any tool operation, so `poll` can never race an uninitialized active link.
 package struct DomainAgentSessionLinkPendingReservation: Hashable, Sendable {
+    package let level: DomainAgentSessionLinkLevel?
+    let pairEditID: UUID?
     package let sourceScopeID: UUID?
     package let linkID: UUID
     package let generation: UInt64
@@ -697,8 +757,12 @@ package struct DomainAgentSessionLinkPendingReservation: Hashable, Sendable {
         requiresExistingDirectLink: Bool = false,
         provisionallyInstallsTargetObservation: Bool,
         reservedAtAuthorityRevision: UInt64,
-        sourceScopeID: UUID? = nil
+        sourceScopeID: UUID? = nil,
+        level: DomainAgentSessionLinkLevel? = nil,
+        pairEditID: UUID? = nil
     ) {
+        self.level = level ?? (capabilities == DomainAgentSessionLinkCapability.managed ? .manage : nil)
+        self.pairEditID = pairEditID
         self.sourceScopeID = sourceScopeID
         self.linkID = linkID
         self.generation = generation
@@ -817,6 +881,7 @@ package enum DomainAgentSessionLinkTargetChangeDisposition: Equatable, Sendable 
 /// A lease is not durable authority: the caller must still revalidate both live endpoint identities
 /// before it reads or mutates target state.
 package struct DomainAgentSessionLinkLease: Hashable, Sendable {
+    let elevationID: UUID?
     package let sourceScopeID: UUID?
     package let leaseID: UUID
     package let runtimeID: UUID
@@ -838,8 +903,10 @@ package struct DomainAgentSessionLinkLease: Hashable, Sendable {
         observer: DomainAgentSessionLinkEndpointIdentity,
         target: DomainAgentSessionLinkEndpointIdentity,
         issuedAt: Date,
-        sourceScopeID: UUID? = nil
+        sourceScopeID: UUID? = nil,
+        elevationID: UUID? = nil
     ) {
+        self.elevationID = elevationID
         self.sourceScopeID = sourceScopeID
         self.leaseID = leaseID
         self.runtimeID = runtimeID
@@ -999,6 +1066,8 @@ package struct DomainAgentSessionLinkSendReservation: Hashable, Sendable {
     package let targetSessionID: UUID
     package let idempotencyKey: String
     package let messageDigest: String
+    /// Whether this reservation pinned Manage for the target's delivery framing.
+    package let hasManagement: Bool
 
     package init(
         id: UUID,
@@ -1007,7 +1076,8 @@ package struct DomainAgentSessionLinkSendReservation: Hashable, Sendable {
         observerSessionID: UUID,
         targetSessionID: UUID,
         idempotencyKey: String,
-        messageDigest: String
+        messageDigest: String,
+        hasManagement: Bool = false
     ) {
         self.id = id
         self.linkID = linkID
@@ -1016,6 +1086,7 @@ package struct DomainAgentSessionLinkSendReservation: Hashable, Sendable {
         self.targetSessionID = targetSessionID
         self.idempotencyKey = idempotencyKey
         self.messageDigest = messageDigest
+        self.hasManagement = hasManagement
     }
 }
 
@@ -1152,6 +1223,10 @@ package struct DomainAgentSessionLinkChangeEvent: Hashable, Sendable {
     }
 
     package let kind: Kind
+    /// All exact endpoints touched by this membership commit, including bulk withdrawals.
+    package let affectedEndpoints: Set<DomainAgentSessionLinkEndpointIdentity>
+    /// No observation was added or removed, even when a direction coexists with Messages.
+    package let communicationOnly: Bool
     package let authorityRevision: UInt64
     package let linkID: UUID?
     package let linkGeneration: UInt64?
@@ -1167,8 +1242,12 @@ package struct DomainAgentSessionLinkChangeEvent: Hashable, Sendable {
         linkGeneration: UInt64? = nil,
         observerSessionID: UUID? = nil,
         targetSessionID: UUID? = nil,
-        observerLinkSetRevision: UInt64? = nil
+        observerLinkSetRevision: UInt64? = nil,
+        affectedEndpoints: Set<DomainAgentSessionLinkEndpointIdentity> = [],
+        communicationOnly: Bool = false
     ) {
+        self.affectedEndpoints = affectedEndpoints
+        self.communicationOnly = communicationOnly
         self.kind = kind
         self.authorityRevision = authorityRevision
         self.linkID = linkID

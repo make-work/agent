@@ -40,6 +40,12 @@ final class TestAgentSessionLinkEndpointHost: AgentSessionLinkEndpointHost {
     private(set) var inventoryPublicationCount = 0
     private(set) var passiveNoticePublicationCount = 0
     private(set) var observationSnapshotCount = 0
+    var messageSessions: [DomainAgentSessionLinkEndpointIdentity: AgentTabSession] = [:]
+
+    func agentSessionLinkIsExcludedFromOverseerMessages(for endpoint: DomainAgentSessionLinkEndpointIdentity) -> Bool {
+        messageSessions[endpoint]?.isExcludedFromOverseerMessages ?? false
+    }
+
     private(set) var boundedCandidateVisits = 0
     private(set) var fullCandidateVisits = 0
     private(set) var candidateCallCount = 0

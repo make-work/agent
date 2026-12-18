@@ -1,7 +1,9 @@
 import Foundation
+import os
 import RepoPromptAgentRuntime
 @testable import RepoPromptApp
 import RepoPromptDomainRuntime
+import RepoPromptPersistence
 import XCTest
 
 /// Bounded, reason-aware automatic reauthorization of the launch snapshot.
@@ -118,7 +120,10 @@ final class AgentSessionOversightLaunchCoordinatorTests: XCTestCase {
         let gate: TestOversightWriteGate
     }
 
-    private func makeFixture(mode: AgentSessionOversightPersistenceMode = .enabled) -> Fixture {
+    private func makeFixture(
+        mode: AgentSessionOversightPersistenceMode = .enabled,
+        invalidate: @escaping @Sendable (UUID) async -> Void = { _ in }
+    ) -> Fixture {
         let authority = DomainAgentSessionLinkAuthority(
             identity: DomainRuntimeIdentity(
                 runtimeID: UUID(),
@@ -146,7 +151,7 @@ final class AgentSessionOversightLaunchCoordinatorTests: XCTestCase {
         let bridge = AgentSessionLinkRuntimeBridge(
             authority: authority,
             host: host,
-            toolAdvertisementInvalidator: { _ in }
+            toolAdvertisementInvalidator: invalidate
         )
         return Fixture(bridge: bridge, authority: authority, host: host, store: store, gate: gate)
     }
@@ -180,6 +185,445 @@ final class AgentSessionOversightLaunchCoordinatorTests: XCTestCase {
     private func replaceTopology(_ fixture: Fixture, with candidates: [AgentSessionLinkEndpointCandidate]) {
         fixture.host.candidates = candidates
         fixture.host.descriptors = candidates.map { descriptor(for: $0) }
+    }
+
+    /// Write the wire shapes directly so a regression to the v1 launch worklist is visible here.
+    private func seedLinkRows(_ intents: [AgentSessionOversightIntent], includeMessageGuards: Bool = false) throws {
+        let db = OverseerContinuityStore(databaseURL: directory.appendingPathComponent("Overseer/continuity.sqlite"), profile: "temporary-overseer")
+        var mutations: [OverseerContinuityMutation] = []
+        for intent in intents {
+            let a = intent.observerSessionID.uuidString, b = intent.targetSessionID.uuidString
+            let payload: Data = switch intent.level {
+            case .messages:
+                try JSONSerialization.data(withJSONObject: ["version": 2, "level": "messages", "lowID": a, "highID": b] as [String: Any])
+            case .observe:
+                try JSONSerialization.data(withJSONObject: ["version": 2, "level": "observe", "holderID": a, "subjectID": b] as [String: Any])
+            case .manage:
+                try JSONEncoder().encode(intent)
+            }
+            let row = OverseerContinuityRow(kind: .link, id: intent.continuityID, ownerID: a, anchorID: b, payload: payload, terminal: false)
+            mutations.append(.put(row, expectedRevision: nil))
+            if includeMessageGuards, intent.isMessages {
+                for (owner, anchor) in [(intent.observerSessionID, intent.targetSessionID), (intent.targetSessionID, intent.observerSessionID)] {
+                    let direction = AgentSessionOversightIntent(observerSessionID: owner, targetSessionID: anchor)
+                    let guardRow = try OverseerContinuityRow(
+                        kind: .link, id: direction.continuityID, ownerID: owner.uuidString, anchorID: anchor.uuidString,
+                        payload: JSONEncoder().encode(direction), terminal: true
+                    )
+                    mutations.append(.put(guardRow, expectedRevision: nil))
+                }
+            }
+        }
+        _ = try db.commit(operationID: UUID(), origin: "fixture", mutations: mutations)
+    }
+
+    func testLegacyManageRestoresAcrossPeerEligibilityLossDuringReservation() async throws {
+        try seedSavedPair()
+        let fixture = makeFixture()
+        let a = makeReadyCandidate(windowID: 1, sessionID: observerSessionID)
+        let b = makeReadyCandidate(windowID: 2, sessionID: targetSessionID)
+        replaceTopology(fixture, with: [a, b])
+        fixture.bridge.communicationToolEnabled = { true }
+        fixture.bridge.test_afterReservationBeforeActivation = { _ in
+            fixture.bridge.test_afterReservationBeforeActivation = nil
+            fixture.bridge.communicationToolEnabled = { false }
+            await fixture.bridge.refreshCommunicationEligibility(for: [a.sessionID, b.sessionID])
+        }
+        await fixture.bridge.bootstrapIntentStore(fixture.store)
+        await fixture.bridge.test_settleLaunchReconciliation()
+        XCTAssertEqual(fixture.bridge.test_launchEntryState(for: pair), .active)
+        XCTAssertEqual(fixture.bridge.test_launchRefusedEstablishmentCount(for: pair), 0)
+        let state = await fixture.authority.pairState(between: a.domainEndpoint, and: b.domainEndpoint)
+        XCTAssertEqual(state?.grants.values.first?.level, .manage)
+        let connected = await fixture.authority.hasActiveCommunication(endpoint: a.domainEndpoint)
+        XCTAssertFalse(connected)
+    }
+
+    func testOverseeRefusesDormantScopedManageWithoutReassertingOrBlockingStore() async throws {
+        let scoped = AgentSessionOversightIntent(observerSessionID: observerSessionID, targetSessionID: targetSessionID, sourceScopeID: UUID())
+        try seedLinkRows([scoped])
+        let fixture = makeFixture(mode: .dormant)
+        fixture.host.topology = .dormantAutoRestoreDisabled
+        let a = makeReadyCandidate(windowID: 1, sessionID: observerSessionID)
+        let b = makeReadyCandidate(windowID: 2, sessionID: targetSessionID)
+        replaceTopology(fixture, with: [a, b])
+        await fixture.bridge.bootstrapIntentStore(fixture.store)
+        await fixture.bridge.test_settleLaunchReconciliation()
+        let before = await fixture.store.linkPairAssertions(pair)
+        let result = await fixture.bridge.addMonitorLink(observerEndpoint: a.domainEndpoint, targetEndpoint: b.domainEndpoint)
+        guard case let .rejected(message) = result else { return XCTFail("A scoped row cannot become user-owned") }
+        XCTAssertTrue(message.contains("delegation scope"))
+        XCTAssertEqual(fixture.bridge.currentPersistencePresentation.availability, .dormant)
+        let after = await fixture.store.linkPairAssertions(pair)
+        XCTAssertEqual(after, before)
+        XCTAssertEqual(after.slots[pair]?.token?.pair.sourceScopeID, scoped.sourceScopeID)
+        let live = await liveReference(fixture)
+        XCTAssertNil(live)
+    }
+
+    func testMessagesWaitsForOrdinaryHydrationThenTracksEligibilityWithoutObservation() async throws {
+        try seedLinkRows([pair.messagesKey])
+        let fixture = makeFixture()
+        fixture.bridge.communicationToolEnabled = { true }
+        let a = makeReadyCandidate(windowID: 1, sessionID: observerSessionID)
+        let b = makeReadyCandidate(windowID: 2, sessionID: targetSessionID)
+        let token = try XCTUnwrap(b.restorationReadiness.bindingToken)
+        await fixture.bridge.bootstrapIntentStore(fixture.store)
+        await fixture.bridge.test_settleLaunchReconciliation()
+        XCTAssertEqual(fixture.bridge.test_launchEntryState(for: pair.messagesKey), .waiting)
+        let load = await fixture.store.readyLaunchLoad
+        XCTAssertEqual(load?.tokenByPair.count, 0)
+        XCTAssertEqual(load?.allLinkTokens[pair.messagesKey]?.pair.level, .messages)
+        replaceTopology(fixture, with: [a, withReadiness(b, .pending(token))])
+        fixture.bridge.noteCandidateReadinessChanged()
+        await fixture.bridge.test_settleLaunchReconciliation()
+        XCTAssertTrue(fixture.host.hydrationRequests.isEmpty, "A neutral slot cannot request observer or target hydration")
+        XCTAssertEqual(fixture.bridge.test_launchEntryState(for: pair.messagesKey), .waiting)
+        let before = await fixture.authority.hasOtherRelationship(forSessionID: a.sessionID)
+        XCTAssertFalse(before)
+        replaceTopology(fixture, with: [a, b])
+        fixture.bridge.communicationToolEnabled = { false }
+        for _ in 0 ... AgentSessionOversightLaunchCoordinator.maxAutomaticEstablishmentAttempts {
+            fixture.bridge.noteCandidateReadinessChanged()
+            await fixture.bridge.test_settleLaunchReconciliation()
+        }
+        XCTAssertEqual(fixture.bridge.test_launchRefusedEstablishmentCount(for: pair.messagesKey), 0)
+        let deniedBeforeRestore = await fixture.bridge.addMonitorLink(observerEndpoint: b.domainEndpoint, targetEndpoint: a.domainEndpoint)
+        XCTAssertNotNil(deniedBeforeRestore.failureMessage, "Saved Messages alone must block an unreviewed Oversee")
+        fixture.bridge.communicationToolEnabled = { true }
+        fixture.bridge.noteCandidateReadinessChanged()
+        await fixture.bridge.test_settleLaunchReconciliation()
+        XCTAssertEqual(fixture.bridge.test_launchEntryState(for: pair.messagesKey), .active)
+        XCTAssertTrue(fixture.host.hydrationRequests.isEmpty)
+        let initial = await fixture.authority.communicationPage(for: a.domainEndpoint)
+        XCTAssertEqual(initial?.items.map(\.endpoint), [b.domainEndpoint])
+        XCTAssertEqual(initial?.items.first?.yourLevel, .messages)
+        XCTAssertEqual(initial?.items.first?.peerLevel, .messages)
+        let administration = await fixture.bridge.oversightInventory(includeLocation: false)
+        XCTAssertTrue(administration.live.isEmpty && administration.persisted.isEmpty)
+        let rejected = await fixture.bridge.addMonitorLink(observerEndpoint: a.domainEndpoint, targetEndpoint: b.domainEndpoint)
+        XCTAssertNotNil(rejected.failureMessage, "A legacy shortcut cannot consent to replacing Messages")
+        let unchanged = await fixture.store.token(for: pair.messagesKey)
+        XCTAssertEqual(unchanged, load?.allLinkTokens[pair.messagesKey])
+        let afterRejection = await fixture.authority.communicationPage(for: a.domainEndpoint)
+        XCTAssertEqual(afterRejection?.communicationRevision, initial?.communicationRevision)
+        fixture.bridge.communicationToolEnabled = { false }
+        await fixture.bridge.test_auditObserverEligibility()
+        let disabled = await fixture.authority.hasActiveCommunication(endpoint: a.domainEndpoint)
+        XCTAssertFalse(disabled)
+        fixture.bridge.communicationToolEnabled = { true }
+        await fixture.bridge.test_auditObserverEligibility()
+        let restored = await fixture.authority.communicationPage(for: a.domainEndpoint)
+        XCTAssertEqual(restored?.items, initial?.items)
+        XCTAssertGreaterThan(try XCTUnwrap(restored?.communicationRevision), try XCTUnwrap(initial?.communicationRevision))
+        XCTAssertTrue(fixture.bridge.chains.isEmpty)
+        XCTAssertEqual(fixture.host.observationSnapshotCount, 0)
+        XCTAssertEqual(fixture.host.providerTaskRequests, 0)
+        let saved = await fixture.store.allLinkIntents()
+        XCTAssertEqual(saved, [pair.messagesKey])
+        await fixture.bridge.invalidateSession(a.sessionID, reason: .sessionDeleted)
+        let remaining = await fixture.authority.hasOtherRelationship(forSessionID: b.sessionID)
+        XCTAssertFalse(remaining)
+        await fixture.store.serializationBarrier()
+    }
+
+    func testPublishedToolWithdrawalFencesPendingAndRegisteredProofsAcrossSameTurnRecovery() async throws {
+        try seedLinkRows([pair])
+        let fixture = makeFixture()
+        defer { fixture.bridge.freezeForTermination() }
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: "link-readiness-\(UUID())"))
+        let tools = ToolAvailabilityStore(defaults: defaults)
+        let name = MCPWindowToolName.agentSessionLink
+        fixture.bridge.observeCommunicationAvailability(tools)
+        let a = makeReadyCandidate(windowID: 1, sessionID: observerSessionID)
+        let b = makeReadyCandidate(windowID: 2, sessionID: targetSessionID)
+        replaceTopology(fixture, with: [a, b])
+        let authority = fixture.authority
+
+        @MainActor func checkWithdrawal() async throws {
+            guard let before = await authority.communicationPage(for: a.domainEndpoint),
+                  let forward = await authority.communicationProof(sender: a.domainEndpoint, destinationSessionID: b.sessionID),
+                  let inverse = await authority.communicationProof(sender: b.domainEndpoint, destinationSessionID: a.sessionID)
+            else { return XCTFail("Missing pre-withdrawal membership") }
+            for proof in [forward, inverse] {
+                XCTAssertTrue(try proof.withLiveProof { true })
+            }
+            tools.debugDisableAndReenableWithoutPersistenceForTesting(name)
+            // Both publications completed without yielding to a queued audit.
+            for proof in [forward, inverse] {
+                XCTAssertThrowsError(try proof.withLiveProof { true })
+            }
+            try await AsyncTestWait.waitUntil("Tool recovery installed a new membership") {
+                guard let page = await authority.communicationPage(for: a.domainEndpoint) else { return false }
+                return page.eligiblePeerCount == 1 && page.communicationRevision > before.communicationRevision
+            }
+            for proof in [forward, inverse] {
+                XCTAssertThrowsError(try proof.withLiveProof { true })
+                let recovered = await authority.communicationProof(sender: proof.sender, destinationSessionID: proof.recipient.sessionID)
+                let fresh = try XCTUnwrap(recovered)
+                XCTAssertEqual(try fresh.withLiveProof { fresh.reference }, proof.reference)
+            }
+        }
+
+        var checkedPending = false
+        fixture.bridge.test_afterActivationBeforeDeletionFence = { _ in
+            fixture.bridge.test_afterActivationBeforeDeletionFence = nil
+            do {
+                try await checkWithdrawal()
+                checkedPending = true
+            } catch { XCTFail("Pending membership: \(error)") }
+        }
+        await fixture.bridge.bootstrapIntentStore(fixture.store)
+        await fixture.bridge.test_settleLaunchReconciliation()
+        XCTAssertTrue(checkedPending)
+        XCTAssertEqual(fixture.bridge.test_launchEntryState(for: pair), .active)
+        try await checkWithdrawal()
+    }
+
+    private enum ComputerUseInput: CaseIterable {
+        case arming, pending, controller
+
+        @MainActor
+        func set(_ active: Bool, on session: AgentTabSession) {
+            switch self {
+            case .arming:
+                session.codexComputerUseArmingRequestID = active ? UUID() : nil
+            case .pending:
+                session.pendingCodexComputerUseActivation = active ? .init(id: UUID(), createdAt: Date()) : nil
+            case .controller:
+                session.codexControllerFeatureState = active ? .init(
+                    computerUseEnabled: true, goalSupportEnabled: false, reasoningSummariesEnabled: false, memoriesEnabled: false
+                ) : nil
+            }
+        }
+    }
+
+    func testComputerUseFencesPendingAndRegisteredManageAtEitherEndpoint() async throws {
+        try seedLinkRows([pair])
+        let previous = AgentSessionLinkCandidateReadinessSignal.onChange
+        defer { AgentSessionLinkCandidateReadinessSignal.onChange = previous }
+        for input in ComputerUseInput.allCases {
+            for onObserver in [true, false] {
+                let fixture = makeFixture()
+                defer { fixture.bridge.freezeForTermination() }
+                fixture.bridge.communicationToolEnabled = { true }
+                let a = makeReadyCandidate(windowID: 1, sessionID: observerSessionID)
+                let b = makeReadyCandidate(windowID: 2, sessionID: targetSessionID)
+                replaceTopology(fixture, with: [a, b])
+                let endpoint = onObserver ? a : b
+                let session = AgentTabSession(tabID: endpoint.tabID, reconcileContextWindow: { _ in })
+                session.testInstallPersistentSessionBinding(sessionID: endpoint.sessionID)
+                fixture.host.messageSessions[endpoint.domainEndpoint] = session
+                AgentSessionLinkCandidateReadinessSignal.onChange = { [weak bridge = fixture.bridge] sessionID in
+                    bridge?.noteCandidateReadinessChanged(sessionID: sessionID)
+                }
+                let authority = fixture.authority
+                let label = "\(input), observer=\(onObserver)"
+                var issued: DomainAgentSessionCommunicationProof?
+                fixture.bridge.test_afterActivationBeforeDeletionFence = { _ in
+                    fixture.bridge.test_afterActivationBeforeDeletionFence = nil
+                    guard let forward = await authority.communicationProof(sender: a.domainEndpoint, destinationSessionID: b.sessionID),
+                          let inverse = await authority.communicationProof(sender: b.domainEndpoint, destinationSessionID: a.sessionID)
+                    else { return XCTFail("Missing pre-loss proofs: \(label)") }
+                    issued = forward
+                    XCTAssertEqual(try? forward.withLiveProof { true }, true, label)
+                    input.set(true, on: session)
+                    // No suspension: even a queued MainActor audit hasn't had a chance to run.
+                    XCTAssertNil(try? forward.withLiveProof { true }, label)
+                    XCTAssertNil(try? inverse.withLiveProof { true }, label)
+                    for (sender, recipient) in [(a, b), (b, a)] {
+                        let page = await authority.communicationPage(for: sender.domainEndpoint)
+                        let proof = await authority.communicationProof(sender: sender.domainEndpoint, destinationSessionID: recipient.sessionID)
+                        XCTAssertEqual(page?.eligiblePeerCount ?? 0, 0, label)
+                        XCTAssertNil(proof, label)
+                    }
+                }
+                await fixture.bridge.bootstrapIntentStore(fixture.store)
+                await fixture.bridge.test_settleLaunchReconciliation()
+                let old = try XCTUnwrap(issued, label)
+                XCTAssertEqual(fixture.bridge.test_launchEntryState(for: pair), .active, label)
+                let grant = await authority.activeGrant(for: old.reference)
+                XCTAssertEqual(grant?.level, .manage, label)
+                let hidden = await authority.hasActiveCommunication(endpoint: a.domainEndpoint)
+                XCTAssertFalse(hidden, label)
+
+                input.set(false, on: session)
+                try await AsyncTestWait.waitUntil("Readiness recovered: \(label)") {
+                    await authority.hasActiveCommunication(endpoint: a.domainEndpoint)
+                }
+                let recovered = await authority.communicationProof(sender: a.domainEndpoint, destinationSessionID: b.sessionID)
+                let live = try XCTUnwrap(recovered, label)
+                XCTAssertEqual(try live.withLiveProof { live.reference }, old.reference, label)
+                XCTAssertThrowsError(try old.withLiveProof { true }, label)
+                let before = await authority.communicationPage(for: a.domainEndpoint)
+                input.set(true, on: session)
+                input.set(false, on: session)
+                XCTAssertThrowsError(try live.withLiveProof { true }, label)
+                try await AsyncTestWait.waitUntil("New communication epoch: \(label)") {
+                    guard let page = await authority.communicationPage(for: a.domainEndpoint) else { return false }
+                    return page.eligiblePeerCount == 1 && page.communicationRevision > (before?.communicationRevision ?? 0)
+                }
+                XCTAssertThrowsError(try live.withLiveProof { true }, label)
+                let fresh = await authority.communicationProof(sender: b.domainEndpoint, destinationSessionID: a.sessionID)
+                XCTAssertEqual(try fresh?.withLiveProof { true }, true, label)
+                XCTAssertEqual(fresh?.reference, old.reference, label)
+            }
+        }
+    }
+
+    func testComputerUseReadinessRestoresThenHidesAndRevealsTheSameMessagesGrant() async throws {
+        try seedLinkRows([pair.messagesKey])
+        let fixture = makeFixture()
+        fixture.bridge.communicationToolEnabled = { true }
+        let a = makeReadyCandidate(windowID: 1, sessionID: pair.messagesKey.observerSessionID)
+        let b = makeReadyCandidate(windowID: 2, sessionID: pair.messagesKey.targetSessionID)
+        replaceTopology(fixture, with: [a, b])
+        let session = AgentTabSession(tabID: b.tabID, reconcileContextWindow: { _ in })
+        session.testInstallPersistentSessionBinding(sessionID: b.sessionID)
+        fixture.host.messageSessions[b.domainEndpoint] = session
+        let previous = AgentSessionLinkCandidateReadinessSignal.onChange
+        defer { AgentSessionLinkCandidateReadinessSignal.onChange = previous }
+        AgentSessionLinkCandidateReadinessSignal.onChange = { [weak bridge = fixture.bridge] sessionID in
+            bridge?.noteCandidateReadinessChanged(sessionID: sessionID)
+        }
+        session.codexComputerUseArmingRequestID = UUID()
+        await fixture.bridge.bootstrapIntentStore(fixture.store)
+        await fixture.bridge.test_settleLaunchReconciliation()
+        XCTAssertEqual(fixture.bridge.test_launchEntryState(for: pair.messagesKey), .waiting)
+        XCTAssertEqual(fixture.bridge.test_launchRefusedEstablishmentCount(for: pair.messagesKey), 0)
+
+        session.codexComputerUseArmingRequestID = nil
+        await fixture.bridge.test_settleLaunchReconciliation()
+        XCTAssertEqual(fixture.bridge.test_launchEntryState(for: pair.messagesKey), .active)
+        let original = await fixture.authority.pairState(between: a.domainEndpoint, and: b.domainEndpoint)
+        let reference = try XCTUnwrap(original?.grants.values.first?.reference)
+        let initial = await fixture.authority.communicationPage(for: a.domainEndpoint)
+        XCTAssertEqual(initial?.eligiblePeerCount, 1)
+
+        // No explicit audit or topology refresh: only real session didSet signals.
+        session.pendingCodexComputerUseActivation = .init(id: UUID(), createdAt: Date())
+        try await AsyncTestWait.waitUntil("Computer Use withdrew peer eligibility") {
+            await fixture.authority.communicationPage(for: a.domainEndpoint)?.eligiblePeerCount == 0
+        }
+        session.codexControllerFeatureState = .init(
+            computerUseEnabled: true, goalSupportEnabled: false, reasoningSummariesEnabled: false, memoriesEnabled: false
+        )
+        session.pendingCodexComputerUseActivation = nil
+        await fixture.bridge.test_settleLaunchReconciliation()
+        let hidden = await fixture.authority.hasActiveCommunication(endpoint: b.domainEndpoint)
+        XCTAssertFalse(hidden, "Negotiated enablement still excludes the endpoint")
+        session.codexControllerFeatureState = nil
+        try await AsyncTestWait.waitUntil("Controller release restored peer eligibility") {
+            await fixture.authority.communicationPage(for: a.domainEndpoint)?.eligiblePeerCount == 1
+        }
+        let restored = await fixture.authority.communicationPage(for: a.domainEndpoint)
+        XCTAssertGreaterThan(try XCTUnwrap(restored?.communicationRevision), try XCTUnwrap(initial?.communicationRevision))
+        let grant = await fixture.authority.activeGrant(for: reference)
+        XCTAssertEqual(grant?.level, .messages)
+        XCTAssertTrue(fixture.host.hydrationRequests.isEmpty)
+        XCTAssertEqual(fixture.host.observationSnapshotCount, 0)
+    }
+
+    func testObserveRelaunchDoesNotUpgradeAndReverseManageSurvivesStop() async throws {
+        let observe = AgentSessionOversightIntent(observerSessionID: observerSessionID, targetSessionID: targetSessionID, level: .observe)
+        let reverse = AgentSessionOversightIntent(observerSessionID: targetSessionID, targetSessionID: observerSessionID)
+        try seedLinkRows([observe, reverse])
+        let fixture = makeFixture()
+        fixture.bridge.communicationToolEnabled = { true }
+        let a = makeReadyCandidate(windowID: 1, sessionID: observerSessionID)
+        let b = makeReadyCandidate(windowID: 2, sessionID: targetSessionID)
+        replaceTopology(fixture, with: [a, b])
+        await fixture.bridge.bootstrapIntentStore(fixture.store)
+        await fixture.bridge.test_settleLaunchReconciliation()
+        let first = await fixture.authority.communicationPage(for: a.domainEndpoint)
+        XCTAssertEqual(first?.items.first?.yourLevel, .observe)
+        XCTAssertEqual(first?.items.first?.peerLevel, .manage)
+        let outbound = await fixture.authority.links(forObserver: a.sessionID)
+        let item = try XCTUnwrap(outbound.items.first)
+        let opposite = await fixture.authority.links(forObserver: b.sessionID)
+        XCTAssertEqual(opposite.items.count, 1)
+        guard case .success = await fixture.authority.authorize(operation: .monitorPoll, observerEndpoint: a.domainEndpoint, targetSessionID: b.sessionID),
+              case .failure(.capabilityDenied) = await fixture.authority.authorize(operation: .monitorSend, observerEndpoint: a.domainEndpoint, targetSessionID: b.sessionID)
+        else { return XCTFail("Observe must sample but cannot send") }
+        let escalation = await fixture.bridge.addMonitorLink(observerEndpoint: a.domainEndpoint, targetEndpoint: b.domainEndpoint)
+        XCTAssertNotNil(escalation.failureMessage)
+        let stopped = await fixture.bridge.stopMonitorLink(
+            observerEndpoint: a.domainEndpoint,
+            targetEndpoint: b.domainEndpoint,
+            expectedReference: .init(linkID: item.linkID, generation: item.generation)
+        )
+        XCTAssertEqual(stopped, .stopped)
+        let after = await fixture.authority.links(forObserver: b.sessionID)
+        XCTAssertEqual(after.items.map(\.linkID), opposite.items.map(\.linkID))
+        let saved = await fixture.store.allLinkIntents()
+        XCTAssertEqual(saved, [reverse])
+        await fixture.store.serializationBarrier()
+    }
+
+    func testScopedAddAndWithdrawalLeaveIndependentMessagesReferenceIntact() async throws {
+        try seedLinkRows([pair.messagesKey])
+        let fixture = makeFixture()
+        fixture.bridge.communicationToolEnabled = { true }
+        let a = makeReadyCandidate(windowID: 1, sessionID: observerSessionID)
+        let b = makeReadyCandidate(windowID: 2, sessionID: targetSessionID)
+        replaceTopology(fixture, with: [a, b])
+        await fixture.bridge.bootstrapIntentStore(fixture.store)
+        await fixture.bridge.test_settleLaunchReconciliation()
+        let before = await fixture.authority.pairState(between: a.domainEndpoint, and: b.domainEndpoint)
+        let original = try XCTUnwrap(before?.grants.values.first)
+        XCTAssertEqual(original.level, .messages)
+        let scopes = fixture.bridge.delegationScopes
+        let request = try scopes.requestScope(
+            requesterSessionID: a.sessionID, requesterTabID: nil, kind: .session(targetSessionID: b.sessionID),
+            capabilities: [.observe, .control, .restructure], guardrails: .init(), reason: nil, idempotencyKey: nil
+        ).get()
+        let scope = try scopes.approve(requestID: request.id).get()
+        let result = await fixture.bridge.addDelegatedMonitorLink(
+            observerEndpoint: a.domainEndpoint, targetEndpoint: b.domainEndpoint,
+            authorization: .init(sourceScopeID: scope.id) { scopes.record(id: scope.id)?.isActive == true }
+        )
+        XCTAssertNil(result.failureMessage)
+        let active = await fixture.authority.links(forObserver: a.sessionID)
+        XCTAssertEqual(active.items.first?.sourceScopeID, scope.id)
+        _ = scopes.revoke(scopeID: scope.id)
+        try await AsyncTestWait.waitUntil("scoped grant withdrawn") {
+            await fixture.authority.pairState(between: a.domainEndpoint, and: b.domainEndpoint)?.grants.count == 1
+        }
+        let neutral = await fixture.authority.activeGrant(for: original.reference)
+        XCTAssertEqual(neutral, original)
+        let restored = await fixture.authority.communicationPage(for: b.domainEndpoint)
+        XCTAssertEqual(restored?.items.first?.peerLevel, .messages)
+        try await AsyncTestWait.waitUntil("only independent evidence remains saved") {
+            await fixture.store.allLinkIntents() == [self.pair.messagesKey]
+        }
+        await fixture.store.serializationBarrier()
+    }
+
+    func testOldAppManageBesideMessagesRestoresBothAndStopDoesNotConsumeNeutralSlot() async throws {
+        try seedLinkRows([pair.messagesKey, pair])
+        let fixture = makeFixture()
+        fixture.bridge.communicationToolEnabled = { true }
+        let a = makeReadyCandidate(windowID: 1, sessionID: observerSessionID)
+        let b = makeReadyCandidate(windowID: 2, sessionID: targetSessionID)
+        replaceTopology(fixture, with: [a, b])
+        await fixture.bridge.bootstrapIntentStore(fixture.store)
+        await fixture.bridge.test_settleLaunchReconciliation()
+        let state = await fixture.authority.pairState(between: a.domainEndpoint, and: b.domainEndpoint)
+        XCTAssertEqual(state?.grants.count, 2)
+        let peer = await fixture.authority.communicationPage(for: b.domainEndpoint)
+        XCTAssertEqual(peer?.eligiblePeerCount, 1)
+        let reference = await liveReference(fixture)
+        let stopped = try await fixture.bridge.stopMonitorLink(
+            observerEndpoint: a.domainEndpoint,
+            targetEndpoint: b.domainEndpoint,
+            expectedReference: XCTUnwrap(reference)
+        )
+        XCTAssertEqual(stopped, .stopped)
+        let remaining = await fixture.authority.communicationPage(for: b.domainEndpoint)
+        XCTAssertEqual(remaining?.items.first?.peerLevel, .messages)
+        let saved = await fixture.store.allLinkIntents()
+        XCTAssertEqual(saved, [pair.messagesKey])
+        await fixture.store.serializationBarrier()
     }
 
     func testRecoveredInitialLoadSeedsRealBridgeOnceWithoutPendingWrites() async throws {
@@ -566,6 +1010,85 @@ final class AgentSessionOversightLaunchCoordinatorTests: XCTestCase {
         }
     }
 
+    /// One directed grant makes a skipped status refresh distinguishable from a bounded one.
+    func testTenThousandMessagesPairsStayOutOfLaunchAndStatusScans() async throws {
+        let messages = (0 ..< 10000).map { _ in
+            AgentSessionOversightIntent(observerSessionID: UUID(), targetSessionID: UUID()).messagesKey
+        }
+        try seedLinkRows(messages + [pair], includeMessageGuards: true)
+        let advertisements = OSAllocatedUnfairLock(initialState: [UUID]())
+        let fixture = makeFixture { id in advertisements.withLock { $0.append(id) } }
+        defer { fixture.bridge.freezeForTermination() }
+        fixture.bridge.communicationToolEnabled = { true }
+        let observer = makeReadyCandidate(windowID: 1, sessionID: observerSessionID)
+        let target = makeReadyCandidate(windowID: 1, sessionID: targetSessionID)
+        let peers = messages.flatMap { intent in
+            [
+                makeReadyCandidate(windowID: 1, sessionID: intent.observerSessionID),
+                makeReadyCandidate(windowID: 1, sessionID: intent.targetSessionID)
+            ]
+        }
+        replaceTopology(fixture, with: peers + [observer, target])
+
+        let scans = OSAllocatedUnfairLock(initialState: [DomainAgentSessionLinkAuthority.TestScanMeasurement]())
+        await fixture.authority.test_observeScans { sample in scans.withLock { $0.append(sample) } }
+        let events = await fixture.authority.changeEvents()
+        await fixture.bridge.bootstrapIntentStore(fixture.store)
+        await fixture.bridge.test_settleLaunchReconciliation()
+        await fixture.bridge.test_settleProjections()
+        let launched = await fixture.authority.snapshot()
+        XCTAssertEqual(launched.activeLinkCount, messages.count + 1)
+        XCTAssertEqual(launched.observedTargetCount, 1)
+        XCTAssertEqual(fixture.bridge.test_launchEntryState(for: pair), .active)
+        let directIDs = advertisements.withLock { Set($0) }
+        XCTAssertTrue(peers.allSatisfy { directIDs.contains($0.sessionID) }, "The lossy feed cannot own launch invalidation")
+        let launchScans = scans.withLock { $0.filter { $0.kind == .presentationSnapshot } }
+        XCTAssertLessThanOrEqual(launchScans.count, 4, "No per-pair oversight rebuild, even an empty one")
+        XCTAssertLessThanOrEqual(launchScans.reduce(0) { $0 + $1.recordVisits }, 4)
+        XCTAssertEqual(fixture.bridge.menuCatalog?.endpoints.count, 2)
+
+        // The feed buffers only the newest events. Replay that tail against the fully loaded
+        // graph through the real dispatcher, ending at a committed public status change.
+        let running = DomainAgentSessionObservationSnapshot(
+            sessionID: targetSessionID, displayName: target.displayName, providerDisplayName: target.providerDisplayName,
+            status: .running, board: .empty, idleForSend: false, pendingInteractionKind: nil,
+            latestVisibleAssistantPreview: nil, visibleRowCount: 0, lastActivityAt: Date(timeIntervalSince1970: 200)
+        )
+        guard case .accepted = await fixture.authority.publishTargetSnapshot(
+            endpoint: target.domainEndpoint, snapshot: running, sourcePublicationSequence: 100
+        ) else { return XCTFail("Expected a public target change") }
+        var neutralEvents = 0
+        for await event in events {
+            advertisements.withLock { $0.removeAll(keepingCapacity: true) }
+            scans.withLock { $0.removeAll(keepingCapacity: true) }
+            fixture.host.publishedInventoriesByEndpoint.removeAll()
+            let publications = fixture.host.projectionCount
+            let discovery = fixture.host.candidateCallCount
+            await fixture.bridge.applyChangeEvent(event)
+            let visits = scans.withLock { $0 }
+            if event.kind == .targetStateChanged, event.targetSessionID == targetSessionID {
+                XCTAssertGreaterThan(neutralEvents, 0)
+                XCTAssertEqual(visits.filter { $0.kind == .presentationSnapshot }.map(\.recordVisits), [1])
+                XCTAssertLessThanOrEqual(visits.reduce(0) { $0 + $1.recordVisits }, 3)
+                XCTAssertEqual(fixture.host.candidateCallCount, discovery)
+                XCTAssertEqual(fixture.host.projectionCount - publications, 1)
+                XCTAssertEqual(Set(fixture.host.publishedInventoriesByEndpoint.keys), [observer.domainEndpoint])
+                XCTAssertEqual(fixture.bridge.menuCatalog?.inputs.count, 2)
+                XCTAssertNil(fixture.bridge.menuCatalog?.inputs[observer.domainEndpoint]?.communication)
+                let exact = await fixture.authority.projectionInputs(forEndpoint: peers[0].domainEndpoint)
+                XCTAssertEqual(exact.communication?.eligiblePeerCount, 1)
+                return
+            }
+            guard event.kind == .activated, !event.affectedEndpoints.contains(observer.domainEndpoint) else { continue }
+            neutralEvents += 1
+            XCTAssertEqual(event.affectedEndpoints.count, 2)
+            XCTAssertTrue(visits.isEmpty, "A Messages activation must not enter the oversight refresh lane")
+            XCTAssertEqual(fixture.host.projectionCount, publications)
+            XCTAssertEqual(advertisements.withLock { Set($0) }, Set(event.affectedEndpoints.map(\.sessionID)))
+        }
+        XCTFail("Missing status event")
+    }
+
     /// Actual bridge/authority/launch reconciliation with READY fake addresses, not VM routing,
     /// provider startup or painted UI. Gate candidate visits/publications, with
     /// wall-clock samples retained as diagnostics for a controlled performance run.
@@ -650,6 +1173,24 @@ final class AgentSessionOversightLaunchCoordinatorTests: XCTestCase {
             let sparseReads = fixture.host.candidateCallCount
             await fixture.bridge.test_refreshStatus(sessionIDs: [candidates[0].sessionID])
             XCTAssertEqual(fixture.host.candidateCallCount, sparseReads, "Sparse status performs no full discovery")
+
+            // Measure only the synchronous didSet path, before the coalesced presentation pass.
+            let endpoint = candidates[0]
+            let session = AgentTabSession(tabID: endpoint.tabID, reconcileContextWindow: { _ in })
+            session.testInstallPersistentSessionBinding(sessionID: endpoint.sessionID)
+            fixture.host.messageSessions[endpoint.domainEndpoint] = session
+            let previous = AgentSessionLinkCandidateReadinessSignal.onChange
+            defer { AgentSessionLinkCandidateReadinessSignal.onChange = previous }
+            AgentSessionLinkCandidateReadinessSignal.onChange = { [weak bridge = fixture.bridge] sessionID in
+                bridge?.noteCandidateReadinessChanged(sessionID: sessionID)
+            }
+            let visits = fixture.host.boundedCandidateVisits
+            let fullVisits = fixture.host.fullCandidateVisits
+            session.codexComputerUseArmingRequestID = UUID()
+            XCTAssertEqual(fixture.host.boundedCandidateVisits - visits, 1)
+            session.codexComputerUseArmingRequestID = nil
+            XCTAssertEqual(fixture.host.boundedCandidateVisits - visits, 2)
+            XCTAssertEqual(fixture.host.fullCandidateVisits, fullVisits)
             XCTAssertEqual(fixture.host.providerTaskRequests, 0)
             XCTAssertTrue(fixture.host.hydrationRequests.isEmpty)
             print("OVERSIGHT_SCALE chats=\(chatCount) windows=3 observers=5 links=10 restoreMS=\(restoreMS) restoreReads=\(restoreReads) restoreVisits=\(restoreVisits) publications=\(restorePublications) refreshMS=\(refreshSamples) menuMS=\(menuSamples)")

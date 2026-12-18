@@ -60,7 +60,7 @@ extension AgentSessionLinkRuntimeBridge {
         replacePending: Bool
     ) async -> QueueOutcome {
         guard !isFrozenForTermination else { return .send(.rejected(.shuttingDown)) }
-        guard let host else { return .send(.rejected(.denied)) }
+        guard let host, target.lease.capability == .sendWhenIdle else { return .send(.rejected(.denied)) }
         // Exact granted incarnation only: a stale or duplicate live incarnation of the same session
         // UUID must not install an entry against a lease it was never granted.
         guard await authorizedObserver(target: target, host: host) != nil else { return .send(.rejected(.denied)) }
@@ -141,6 +141,9 @@ extension AgentSessionLinkRuntimeBridge {
 
         // Second arbitration. The probe suspended, so the entry this call decided to displace may
         // have drained, been cancelled, or been replaced meanwhile.
+        guard let admission = await authority.commitAuthorization(for: target.lease) else {
+            return .send(.rejected(.denied))
+        }
         let replaced: Bool
         switch await arbitrateSlot() {
         case let .install(wasReplaced): replaced = wasReplaced
@@ -158,10 +161,7 @@ extension AgentSessionLinkRuntimeBridge {
         }
         let entry = AgentSessionLinkPendingSend(
             revision: UUID(),
-            reference: reference,
-            observerEndpoint: target.lease.observer,
-            targetSessionID: target.lease.target.sessionID,
-            targetEndpoint: target.lease.target,
+            lease: target.lease,
             startStopFence: startStopFence,
             message: message,
             idempotencyKey: idempotencyKey,
@@ -169,8 +169,15 @@ extension AgentSessionLinkRuntimeBridge {
             workflow: workflow,
             queuedAt: now()
         )
-        pendingSendState.entries[reference] = entry
-        pendingSendState.results.removeValue(forKey: reference)
+        // A withdrawn replacement must not displace a still-authorized pending entry.
+        do {
+            try admission.withAuthorization {
+                pendingSendState.entries[reference] = entry
+                pendingSendState.results.removeValue(forKey: reference)
+            }
+        } catch {
+            return .send(.rejected(.denied))
+        }
         return await drainAndReport(
             reference: reference,
             revision: entry.revision,
@@ -294,10 +301,8 @@ extension AgentSessionLinkRuntimeBridge {
 
     /// Delivers one pending entry, if it is still the current one and the target now accepts it.
     ///
-    /// Every drain reauthorizes from scratch. Queue-time authorization proved the *user* asked for
-    /// this message; it never proved the link, the endpoint incarnations, or the target's readiness
-    /// are still what they were, and all three are re-proven here and again inside the transaction
-    /// after every await it crosses.
+    /// Revalidate the admitting lease, never establish or elevate a replacement. The transaction
+    /// uses that same lease for its ledger reservation and the authority's final commit check.
     private func drainPendingSend(reference: DomainAgentSessionLinkReference) async {
         guard !isFrozenForTermination else {
             pendingSendState.entries.removeValue(forKey: reference)
@@ -311,17 +316,11 @@ extension AgentSessionLinkRuntimeBridge {
         entry.beginDrainWindow()
         pendingSendState.entries[reference] = entry
 
-        let authorization = await authorizeTarget(
-            operation: .monitorSend,
-            observerEndpoint: entry.observerEndpoint,
-            targetSessionID: entry.targetSessionID
-        )
-        // The authorization suspended; a replacement or cancellation may have landed in that window.
-        guard pendingSendState.entries[reference]?.revision == revision else { return }
-        guard case let .success(target) = authorization, target.lease.reference == reference else {
-            // Either the grant is gone, or a *new* generation now owns this pair. A queued message
-            // belongs to the exact generation that admitted it, so it is dropped rather than migrated
-            // onto authority the user granted separately.
+        delegationScopes.reconcileGlobalAutoApprove()
+        guard let authorization = await authority.commitAuthorization(for: entry.lease),
+              let candidate = await revalidateEndpoints(for: entry.lease),
+              pendingSendState.entries[reference]?.revision == revision
+        else {
             clearPendingSend(
                 reference: reference,
                 revision: revision,
@@ -332,7 +331,7 @@ extension AgentSessionLinkRuntimeBridge {
         }
 
         let outcome = await performSend(
-            target: target,
+            target: AuthorizedTarget(lease: entry.lease, candidate: candidate),
             message: entry.message,
             idempotencyKey: entry.idempotencyKey,
             messageDigest: entry.requestDigest,
@@ -351,6 +350,7 @@ extension AgentSessionLinkRuntimeBridge {
             reference: reference,
             revision: revision,
             idempotencyKey: entry.idempotencyKey,
+            authorization: authorization,
             outcome: outcome
         )
     }
@@ -392,6 +392,7 @@ extension AgentSessionLinkRuntimeBridge {
         reference: DomainAgentSessionLinkReference,
         revision: UUID,
         idempotencyKey: String,
+        authorization: DomainAgentSessionLinkCommitAuthorization,
         outcome: SendOutcome
     ) {
         // Past the cutoff the entry has to reach a terminal state. Re-parking it would resurrect a
@@ -411,8 +412,16 @@ extension AgentSessionLinkRuntimeBridge {
                 return
             }
             guard var entry = pendingSendState.entries[reference], entry.revision == revision else { return }
-            let releasedMidDrain = entry.park(reason: reason)
-            pendingSendState.entries[reference] = entry
+            // Busy and ledger refusals may have suspended across withdrawal. Never re-park
+            // work that already lost its proof while the drain was in flight.
+            guard let releasedMidDrain = try? authorization.withAuthorization({
+                let released = entry.park(reason: reason)
+                pendingSendState.entries[reference] = entry
+                return released
+            }) else {
+                clear(nil)
+                return
+            }
             guard releasedMidDrain else { return }
             // The only edge this park waits for already passed, inside the drain that just ended.
             // Re-driving it here is what makes the trigger lossless without a timer: the event is

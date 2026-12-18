@@ -8,6 +8,474 @@ final class DomainAgentSessionLinkAuthorityTests: XCTestCase {
         case activationFailed
     }
 
+    // MARK: - Directional contract
+
+    func testNineDirectionalChoicesHaveIndependentOperationsAndOnePeer() async throws {
+        typealias Level = DomainAgentSessionLinkLevel
+        let levels: [Level] = [.messages, .observe, .manage]
+        let operations: [DomainAgentSessionTargetOperation] = [
+            .monitorPoll, .monitorWait, .monitorRead, .monitorCompact, .monitorSend, .monitorRespond, .monitorRetireLane,
+        ]
+        for first in levels {
+            for second in levels {
+                let authority = makeAuthority()
+                let a = makeEndpoint()
+                let b = makeEndpoint(windowID: 2)
+                await authority.updateCommunicationEligibility([a.sessionID: a, b.sessionID: b])
+                let change = try await edit(authority, a, b, .confirm(first: first, second: second))
+                let diagnostics = await authority.snapshot()
+                let directions = [first, second].filter { $0 != .messages }.count
+                XCTAssertEqual(diagnostics.activeLinkCount, max(1, directions))
+                XCTAssertEqual(diagnostics.observedTargetCount, directions)
+                XCTAssertEqual(change.activations.count, directions)
+                for (caller, peer, own, other) in [(a, b, first, second), (b, a, second, first)] {
+                    let projection = await authority.projectionInputs(forEndpoint: caller)
+                    let page = try XCTUnwrap(projection.communication)
+                    XCTAssertEqual(page.communicationRevision, 1)
+                    XCTAssertEqual(page.eligiblePeerCount, 1)
+                    XCTAssertEqual(page.items, [.init(endpoint: peer, yourLevel: own, peerLevel: other)])
+                    XCTAssertEqual(projection.outbound.items.count, own == .messages ? 0 : 1)
+                    XCTAssertEqual(projection.inbound.items.count, other == .messages ? 0 : 1)
+                    let proof = await authority.communicationProof(sender: caller, destinationSessionID: peer.sessionID)
+                    XCTAssertEqual(proof?.recipient, peer)
+                    XCTAssertEqual(proof?.direction, other != .messages ? .recipient : own == .messages ? .pair : .sender)
+                    let inverse = await authority.authorizeRequestAttention(requesterEndpoint: caller, liveEndpoints: [a, b])
+                    XCTAssertEqual((try? inverse.get()) != nil, other != .messages)
+                    let lane = await authority.hasLaneQualifyingLink(endpoint: caller)
+                    XCTAssertEqual(lane, first == .manage || second == .manage)
+                    for op in operations {
+                        let result = await authority.authorize(operation: op, observerEndpoint: caller, targetSessionID: peer.sessionID)
+                        let observing = op == .monitorPoll || op == .monitorWait || op == .monitorRead
+                        XCTAssertEqual((try? result.get()) != nil, own == .manage || (own == .observe && observing), "\(own)/\(other): \(op)")
+                    }
+                }
+            }
+        }
+    }
+
+    func testRestrictedLegacyCapabilitiesDoNotBecomePeerChoices() async throws {
+        typealias Capability = DomainAgentSessionLinkCapability
+        let authority = makeAuthority()
+        let a = makeEndpoint()
+        let restrictions: [Set<Capability>] = [Capability.version1, [.poll], [.poll, .wait, .read]]
+        let operations: [DomainAgentSessionTargetOperation] = [.monitorPoll, .monitorWait, .monitorRead, .monitorCompact, .monitorSend, .monitorRespond]
+        for capabilities in restrictions {
+            let b = makeEndpoint()
+            await authority.updateCommunicationEligibility([a.sessionID: a, b.sessionID: b])
+            let grant = try await activateLink(authority, observer: a, target: b, capabilities: capabilities)
+            XCTAssertNil(grant.level)
+            let projection = await authority.projectionInputs(forEndpoint: a)
+            XCTAssertEqual(projection.outbound.items.first?.capabilities, capabilities)
+            XCTAssertEqual(projection.communication?.communicationRevision, 0)
+            let lane = await authority.hasLaneQualifyingLink(endpoint: b)
+            XCTAssertTrue(lane)
+            let proof = await authority.communicationProof(sender: b, destinationSessionID: a.sessionID)
+            XCTAssertNil(proof)
+            for op in operations {
+                let result = await authority.authorize(operation: op, observerEndpoint: a, targetSessionID: b.sessionID)
+                XCTAssertEqual((try? result.get()) != nil, capabilities.contains(try XCTUnwrap(op.requiredMonitorCapability)))
+            }
+            let mixed = await authority.reserveLink(observer: b, target: a)
+            guard case .rejected = mixed else { return XCTFail("Mixed restricted pair") }
+            _ = await authority.revoke(linkID: grant.id, generation: grant.generation, reason: .userRequested)
+        }
+    }
+
+    func testLegacyManagedHubPreserves73DirectionsAndInverseSelection() async throws {
+        let authority = makeAuthority()
+        let hub = makeEndpoint()
+        let peers = (1...72).map { makeEndpoint(windowID: $0 + 1) }
+        for peer in peers {
+            let grant = try await activateLink(authority, observer: hub, target: peer)
+            XCTAssertEqual(grant.capabilities, [.poll, .wait, .read, .sendWhenIdle, .manage])
+            let inverse = try await authority.authorizeRequestAttention(requesterEndpoint: peer, liveEndpoints: [peer, hub]).get()
+            XCTAssertEqual(inverse.reference.linkID, grant.id)
+            let read = await authority.authorize(operation: .monitorRead, observerEndpoint: peer, targetSessionID: hub.sessionID)
+            XCTAssertEqual(read, .failure(.noActiveLink))
+        }
+        try await activateLink(authority, observer: peers[0], target: hub)
+        let snapshot = await authority.projectionInputs(forEndpoint: hub)
+        XCTAssertEqual(snapshot.inbound.items.map(\.observerSessionID), [peers[0].sessionID])
+        XCTAssertEqual(Set(snapshot.outbound.items.map(\.targetSessionID)), Set(peers.map(\.sessionID)))
+    }
+
+    @discardableResult
+    private func edit(
+        _ authority: DomainAgentSessionLinkAuthority,
+        _ a: DomainAgentSessionLinkEndpointIdentity, _ b: DomainAgentSessionLinkEndpointIdentity,
+        _ choice: DomainAgentSessionLinkPairEdit
+    ) async throws -> DomainAgentSessionLinkPairCommit {
+        let captured = await authority.pairState(between: a, and: b)
+        let pending = try await authority.reservePairEdit(expected: XCTUnwrap(captured), edit: choice)
+        var seeds: [UUID: DomainAgentSessionLinkObservationSeed] = [:]
+        for addition in pending.additions where addition.level != .messages {
+            seeds[addition.linkID] = .init(
+                endpoint: addition.target, snapshot: makeSnapshot(sessionID: addition.target.sessionID), sourcePublicationSequence: 1
+            )
+        }
+        return try await authority.commitPairEdit(pending, seeds: seeds)
+    }
+
+    func testPairEditValidatesAllSeedsAndStopWinsOverSuspendedOppositeEdit() async throws {
+        let authority = makeAuthority()
+        let a = makeEndpoint()
+        let b = makeEndpoint()
+        await authority.updateCommunicationEligibility([a.sessionID: a, b.sessionID: b])
+        let original = try await edit(authority, a, b, .confirm(first: .manage, second: .messages))
+        let grant = try XCTUnwrap(original.activations.first?.grant)
+        let invalid = try await authority.reservePairEdit(expected: original.state, edit: .confirm(first: .observe, second: .manage))
+        XCTAssertEqual(invalid.additions.count, 2)
+        do {
+            _ = try await authority.commitPairEdit(invalid, seeds: [
+                invalid.additions[0].linkID: .init(endpoint: b, snapshot: makeSnapshot(sessionID: b.sessionID), sourcePublicationSequence: 2),
+            ])
+            XCTFail("Partial seed set applied")
+        } catch { XCTAssertEqual(error as? DomainAgentSessionLinkPairError, .invalidSeed) }
+        let unchanged = await authority.pairState(between: a, and: b)
+        XCTAssertEqual(unchanged, original.state)
+        let pending = try await authority.reservePairEdit(expected: original.state, edit: .confirm(first: .manage, second: .observe))
+        XCTAssertEqual(pending.additions.count, 1)
+        let seed = try XCTUnwrap(pending.additions.first)
+        let bypass = await authority.activateLink(reservation: seed, initialSnapshot: makeSnapshot(sessionID: a.sessionID), sourcePublicationSequence: 1)
+        XCTAssertEqual(bypass, .rejected(.unknownReservation))
+        _ = await authority.revoke(linkID: grant.id, generation: grant.generation, reason: .userRequested)
+        do {
+            _ = try await authority.commitPairEdit(pending, seeds: [
+                seed.linkID: .init(endpoint: a, snapshot: makeSnapshot(sessionID: a.sessionID), sourcePublicationSequence: 1),
+            ])
+            XCTFail("Edit crossed Stop")
+        } catch { XCTAssertEqual(error as? DomainAgentSessionLinkPairError, .stale) }
+        let diagnostic = await authority.snapshot()
+        XCTAssertEqual(diagnostic.activeLinkCount, 0)
+        XCTAssertEqual(diagnostic.pendingReservationCount, 0)
+        let page = await authority.communicationPage(for: a)
+        XCTAssertEqual(page?.communicationRevision, 2)
+        XCTAssertEqual(page?.eligiblePeerCount, 0)
+    }
+
+    func testOppositeEditKeepsCursorAndProofButDemotionWithdrawsExactGeneration() async throws {
+        let authority = makeAuthority()
+        let a = makeEndpoint()
+        let b = makeEndpoint()
+        await authority.updateCommunicationEligibility([a.sessionID: a, b.sessionID: b])
+        let original = try await edit(authority, a, b, .confirm(first: .manage, second: .messages))
+        let lease = try await authority.authorize(operation: .monitorRead, observerEndpoint: a, targetSessionID: b.sessionID).get()
+        let cursor = try await authority.openReadCursor(
+            lease: lease, anchor: .init(itemID: "anchor", sequenceIndex: 1, sourceItemsRevision: 1), direction: .tail
+        ).get()
+        let captured = await authority.communicationProof(sender: a, destinationSessionID: b.sessionID)
+        let proof = try XCTUnwrap(captured)
+        XCTAssertEqual(proof.reference, lease.reference)
+        let reassert = try await edit(authority, a, b, .confirm(first: .manage, second: .messages))
+        XCTAssertEqual(original.state, reassert.state)
+        let reverse = try await edit(authority, a, b, .confirm(first: .manage, second: .observe))
+        XCTAssertEqual(reverse.activations.count, 1)
+        let inverse = await authority.communicationProof(sender: a, destinationSessionID: b.sessionID)
+        XCTAssertEqual(inverse?.reference, reverse.activations.first?.grant.reference)
+        XCTAssertTrue(try proof.withLiveProof { true })
+        guard case .resolved = await authority.resolveReadCursor(lease: lease, opaqueCursor: cursor.handle) else {
+            return XCTFail("Opposite addition invalidated this direction")
+        }
+        let before = await authority.projectionInputs(forEndpoint: a)
+        XCTAssertEqual(before.communication?.communicationRevision, 2)
+        XCTAssertEqual(before.outbound.linkSetRevision, 1)
+        let reduced = try await edit(authority, a, b, .confirm(first: .observe, second: .observe))
+        XCTAssertEqual(reduced.revocations.map(\.linkID), [lease.linkID])
+        XCTAssertThrowsError(try proof.withLiveProof { true })
+        XCTAssertTrue(try XCTUnwrap(inverse).withLiveProof { true })
+        let stale = await authority.validate(lease: lease)
+        XCTAssertEqual(stale, .linkRevoked)
+        let snapshot = await authority.snapshot()
+        XCTAssertEqual(snapshot.readCursorCount, 0)
+        let after = await authority.projectionInputs(forEndpoint: a)
+        XCTAssertEqual(after.communication?.communicationRevision, 3)
+        XCTAssertEqual(after.outbound.linkSetRevision, 2)
+        XCTAssertEqual(after.inbound.linkSetRevision, 1)
+    }
+
+    func testScopedProofExpiresWithoutHidingIndependentMessagesAfterRefresh() async throws {
+        let clock = LinkTestClock(Date(timeIntervalSince1970: 1000))
+        let authority = makeAuthority(now: { clock.now })
+        let a = makeEndpoint()
+        let b = makeEndpoint()
+        await authority.updateCommunicationEligibility([a.sessionID: a, b.sessionID: b])
+        let neutral = try await edit(authority, a, b, .confirm(first: .messages, second: .messages))
+        let deadline = clock.now.addingTimeInterval(100)
+        var scopes = DomainDelegationScopeAuthority()
+        let scope = try scopes.grant(.init(
+            granteeSessionID: a.sessionID, kind: .session(targetSessionID: b.sessionID),
+            capabilities: [.observe, .control, .restructure], guardrails: .init(expiresAt: deadline)
+        ), scopeID: UUID(), now: clock.now).get()
+        let consent = DomainDelegationScopeLinkConsent()
+        consent.replace([scope.grant])
+        _ = await authority.installScopeConsent(consent)
+        let scoped = try await activateLink(authority, observer: a, target: b, sourceScopeID: scope.id)
+        let backward = await authority.communicationProof(sender: b, destinationSessionID: a.sessionID)
+        let forward = await authority.communicationProof(sender: a, destinationSessionID: b.sessionID)
+        XCTAssertEqual(backward?.reference, scoped.reference)
+        XCTAssertEqual(forward?.reference, neutral.state.grants.values.first?.reference)
+        let blocked = await authority.hasOtherRelationship(forSessionID: b.sessionID, excluding: scoped.reference)
+        XCTAssertTrue(blocked)
+        do {
+            try await edit(authority, a, b, .confirm(first: .observe, second: .messages))
+            XCTFail("Edited scope-owned grant")
+        } catch { XCTAssertEqual(error as? DomainAgentSessionLinkPairError, .scopeOwned) }
+        clock.now = deadline
+        let stale = await authority.communicationPage(for: a, limit: 0)
+        XCTAssertNil(stale)
+        let old = try XCTUnwrap(backward)
+        XCTAssertThrowsError(try old.withLiveProof { true })
+        let changed = await authority.refreshCommunicationConsent()
+        XCTAssertEqual(changed, [a, b])
+        let current = await authority.communicationPage(for: a)
+        XCTAssertEqual(current?.items.first?.yourLevel, .messages)
+        XCTAssertEqual(current?.communicationRevision, 3)
+        XCTAssertTrue(try XCTUnwrap(forward).withLiveProof { true })
+        _ = await authority.revokeLinks(sourceScopeIDs: [scope.id])
+        let cleaned = await authority.communicationPage(for: a)
+        XCTAssertEqual(cleaned, current)
+    }
+
+    func testLegacyCoexistenceAndExplicitNeutralEvidenceNeverBecomeObservation() async throws {
+        let authority = makeAuthority()
+        let a = makeEndpoint()
+        let b = makeEndpoint()
+        await authority.updateCommunicationEligibility([a.sessionID: a, b.sessionID: b])
+        let managed = try await activateLink(authority, observer: a, target: b)
+        let both = try await edit(authority, b, a, .restore(level: .messages))
+        XCTAssertEqual(both.state.grants.count, 2)
+        let page = await authority.communicationPage(for: b)
+        XCTAssertEqual(page?.eligiblePeerCount, 1)
+        XCTAssertEqual(page?.communicationRevision, 2)
+        _ = await authority.revoke(linkID: managed.id, generation: managed.generation, reason: .userRequested)
+        let neutral = await authority.communicationProof(sender: a, destinationSessionID: b.sessionID)
+        XCTAssertEqual(neutral?.direction, .pair)
+        let elevation = DomainAgentSessionLinkCapabilityElevation()
+        await authority.installCapabilityElevation(elevation)
+        elevation.elevate(observer: a.sessionID)
+        let denied = await authority.authorize(operation: .monitorRespond, observerEndpoint: a, targetSessionID: b.sessionID)
+        XCTAssertEqual(denied, .failure(.noActiveLink))
+        let items = await authority.linkItems(forObservers: [a.sessionID, b.sessionID])
+        XCTAssertTrue(items.isEmpty)
+        let edges = DomainAgentSessionInventoryEdge.merge(liveItems: items, persistedKeys: [.messages(both.state.key)])
+        XCTAssertTrue(edges.isEmpty)
+        let upgraded = try await edit(authority, a, b, .confirm(first: .observe, second: .messages))
+        XCTAssertEqual(upgraded.revocations.map(\.isMessagesPair), [true])
+        let lease = try await authority.authorize(operation: .monitorRespond, observerEndpoint: a, targetSessionID: b.sessionID).get()
+        let disclosure = await authority.commitAuthorization(for: lease)
+        let elevated = await authority.communicationPage(for: a)
+        XCTAssertEqual(elevated?.items.first?.yourLevel, .observe)
+        elevation.revokeAll()
+        elevation.elevate(observer: a.sessionID)
+        let old = try XCTUnwrap(disclosure)
+        XCTAssertThrowsError(try old.withAuthorization { true })
+        let unchanged = await authority.communicationPage(for: a)
+        XCTAssertEqual(unchanged, elevated)
+        let reduced = try await edit(authority, a, b, .confirm(first: .messages, second: .messages))
+        XCTAssertEqual(reduced.state.grants.values.first?.level, .messages)
+        let unlinked = try await edit(authority, b, a, .unlink)
+        XCTAssertTrue(unlinked.state.grants.isEmpty)
+    }
+
+    func testReadinessRecoveryOvertakingLossRetiresProofAndPendingEdit() async throws {
+        let authority = makeAuthority()
+        let hub = makeEndpoint()
+        let a = makeEndpoint(windowID: 2)
+        let b = makeEndpoint(windowID: 3)
+        await authority.updateCommunicationEligibility([hub.sessionID: hub, a.sessionID: a, b.sessionID: b])
+        try await edit(authority, hub, a, .confirm(first: .messages, second: .messages))
+        try await edit(authority, hub, b, .confirm(first: .messages, second: .messages))
+        let issued = await authority.communicationProof(sender: hub, destinationSessionID: a.sessionID)
+        let unaffected = await authority.communicationProof(sender: hub, destinationSessionID: b.sessionID)
+        let proof = try XCTUnwrap(issued)
+        let capture = await authority.pairState(between: hub, and: a)
+        let pending = try await authority.reservePairEdit(expected: XCTUnwrap(capture), edit: .unlink)
+        let loss = authority.communicationReadiness.sample([a.sessionID: nil])
+        let recovery = authority.communicationReadiness.sample([a.sessionID: a])
+        let repeated = authority.communicationReadiness.sample([a.sessionID: a])
+        XCTAssertThrowsError(try proof.withLiveProof { true })
+        XCTAssertEqual(try unaffected?.withLiveProof { true }, true)
+        let staleCount = await authority.communicationPage(for: hub, limit: 0)
+        XCTAssertNil(staleCount, "Even an omitted peer affects counts")
+        let other = await authority.communicationPage(for: b)
+        XCTAssertEqual(other?.eligiblePeerCount, 1)
+        await authority.applyCommunicationReadiness(recovery)
+        await authority.applyCommunicationReadiness(loss)
+        do {
+            _ = try await authority.commitPairEdit(pending)
+            XCTFail("A reserved edit cannot cross a withdrawn endpoint epoch")
+        } catch { XCTAssertEqual(error as? DomainAgentSessionLinkPairError, .stale) }
+        XCTAssertThrowsError(try proof.withLiveProof { true })
+        let fresh = await authority.communicationProof(sender: hub, destinationSessionID: a.sessionID)
+        XCTAssertEqual(try fresh?.withLiveProof { true }, true)
+        XCTAssertEqual(fresh?.reference, proof.reference)
+        let unchanged = await authority.applyCommunicationReadiness(repeated)
+        XCTAssertTrue(unchanged.isEmpty)
+        XCTAssertEqual(try fresh?.withLiveProof { true }, true)
+    }
+
+    func testCommunicationReadsStayBoundedWithTenThousandPendingLossesAndHiddenWithdrawals() async throws {
+        let authority = makeAuthority()
+        let readiness = authority.communicationReadiness
+        let hub = makeEndpoint()
+        let peers = (2...4).map { makeEndpoint(windowID: $0) }.sorted { $0.sessionID.uuidString < $1.sessionID.uuidString }
+        let first = peers[0], hidden = peers[1], late = peers[2]
+        await authority.updateCommunicationEligibility([
+            hub.sessionID: hub, first.sessionID: first, hidden.sessionID: hidden, late.sessionID: late
+        ])
+        try await activateLink(authority, observer: hub, target: first)
+        try await activateLink(authority, observer: hub, target: hidden)
+        _ = readiness.sample(Dictionary(uniqueKeysWithValues: (0..<10_000).map { _ in (UUID(), nil) }))
+        #if DEBUG
+            let baseline = readiness.test_inventoryVisits
+        #endif
+        let count = await authority.communicationPage(for: hub, limit: 0)
+        let prefix = await authority.communicationPage(for: hub, limit: 1)
+        let proof = await authority.communicationProof(sender: hub, destinationSessionID: first.sessionID)
+        XCTAssertEqual(count?.eligiblePeerCount, 2)
+        XCTAssertEqual(count?.items, [])
+        XCTAssertEqual(prefix?.items.map(\.endpoint), [first])
+        XCTAssertNotNil(proof)
+        #if DEBUG
+            // One readiness lookup per page, including both count-only checks for proof selection.
+            XCTAssertEqual(readiness.test_inventoryVisits - baseline, 4)
+        #endif
+
+        let loss = readiness.sample([hidden.sessionID: nil])
+        let repeated = readiness.sample([hidden.sessionID: nil])
+        let stalePrefix = await authority.communicationPage(for: hub, limit: 1)
+        let staleCount = await authority.communicationPage(for: hub, limit: 0)
+        XCTAssertNil(stalePrefix)
+        XCTAssertNil(staleCount)
+        XCTAssertEqual(try proof?.withLiveProof { true }, true, "The veto affects counts, not an unrelated pair's proof")
+
+        // A new edge to an already withdrawn endpoint inherits its veto. Acknowledging
+        // the first loss must neither clear that veto nor leave a duplicate behind.
+        let lateLoss = readiness.sample([late.sessionID: nil])
+        let grant = try await activateLink(authority, observer: hub, target: late)
+        await authority.applyCommunicationReadiness(loss)
+        await authority.applyCommunicationReadiness(repeated)
+        let stillStale = await authority.communicationPage(for: hub, limit: 0)
+        XCTAssertNil(stillStale)
+        _ = await authority.revoke(linkID: grant.id, generation: grant.generation, reason: .userRequested)
+        let reduced = await authority.communicationPage(for: hub)
+        XCTAssertEqual(reduced?.items.map(\.endpoint), [first])
+        XCTAssertEqual(reduced?.eligiblePeerCount, 1)
+        await authority.applyCommunicationReadiness(lateLoss)
+        let settled = await authority.communicationPage(for: hub)
+        XCTAssertEqual(settled, reduced)
+    }
+
+    func testIndexedHubVisibilityHiddenChangesExactIdentityAndBulkRemoval() async throws {
+        let authority = makeAuthority()
+        let hub = makeEndpoint()
+        let peers = (1...15).map { makeEndpoint(windowID: $0 + 1) }.sorted { $0.sessionID.uuidString < $1.sessionID.uuidString }
+        await authority.updateCommunicationEligibility([hub.sessionID: hub])
+        for peer in peers {
+            await authority.updateCommunicationEligibility([peer.sessionID: peer])
+            try await edit(authority, hub, peer, .confirm(first: .messages, second: .messages))
+        }
+        let initial = await authority.communicationPage(for: hub)
+        XCTAssertEqual(initial?.items.map(\.endpoint), Array(peers.prefix(12)))
+        XCTAssertEqual(initial?.eligiblePeerCount, 15)
+        let tail = await authority.communicationPage(for: hub, offset: 12)
+        XCTAssertEqual(tail?.items.map(\.endpoint), Array(peers.suffix(3)))
+        try await edit(authority, hub, peers[13], .confirm(first: .messages, second: .manage))
+        let later = await authority.communicationPage(for: hub)
+        XCTAssertEqual(later?.items, initial?.items)
+        XCTAssertEqual(later?.communicationRevision, 16)
+        let old = await authority.communicationProof(sender: hub, destinationSessionID: peers[2].sessionID)
+        let capture = await authority.pairState(between: hub, and: peers[2])
+        let beforeLoss = try XCTUnwrap(capture)
+        let touched = await authority.updateCommunicationEligibility([peers[13].sessionID: nil, peers[2].sessionID: nil])
+        XCTAssertEqual(touched, [hub, peers[13], peers[2]])
+        let hidden = await authority.communicationPage(for: hub)
+        XCTAssertEqual(hidden?.eligiblePeerCount, 13)
+        XCTAssertEqual(hidden?.communicationRevision, 17)
+        XCTAssertEqual(hidden?.items.last?.endpoint, peers[12])
+        await authority.updateCommunicationEligibility([peers[2].sessionID: peers[2]])
+        let original = try XCTUnwrap(old)
+        XCTAssertThrowsError(try original.withLiveProof { true })
+        do {
+            _ = try await authority.reservePairEdit(expected: beforeLoss, edit: .confirm(first: .manage, second: .manage))
+            XCTFail("Pre-loss capture crossed eligibility restoration")
+        } catch { XCTAssertEqual(error as? DomainAgentSessionLinkPairError, .stale) }
+        for (sender, id) in [(peers[0], peers[1].sessionID), (hub, hub.sessionID), (hub, UUID()), (makeEndpoint(sessionID: hub.sessionID), peers[0].sessionID)] {
+            let denied = await authority.communicationProof(sender: sender, destinationSessionID: id)
+            XCTAssertNil(denied)
+        }
+        let notices = await authority.invalidateSession(sessionID: hub.sessionID, reason: .sessionDeleted)
+        XCTAssertEqual(notices.count, 15)
+        for peer in peers where peer != peers[13] {
+            let ended = await authority.communicationPage(for: peer)
+            XCTAssertEqual(ended?.eligiblePeerCount, 0)
+            XCTAssertEqual(ended?.communicationRevision, peer == peers[2] ? 4 : 2)
+        }
+    }
+
+    func testCommunicationRequiresUniqueUserOwnedCurrentBindingAtBothEnds() {
+        let workspaceID = UUID()
+        let binding = AgentPersistentSessionBindingIdentity(tabID: UUID(), sessionID: UUID(), workspaceID: workspaceID)
+        func candidate(
+            window: Int = 1, child: Bool = false, controlled: Bool = false, external: Bool = false,
+            role: Bool = true, deleting: Bool = false, transition: UInt64 = 1
+        ) -> AgentSessionLinkEndpointCandidate {
+            .init(
+                windowID: window, workspaceID: workspaceID, tabID: binding.tabID, sessionID: binding.sessionID,
+                persistentBindingGeneration: binding.generation, bindingTransitionGeneration: transition,
+                isTopLevel: !child, hasLoadedPersistedState: true, bindingTransitionInProgress: false,
+                isClosing: false, isMCPControlled: controlled, isMCPOriginated: external, roleAllowsOutboundMonitoring: role,
+                displayName: nil, providerDisplayName: nil, locationLabel: nil,
+                restorationReadiness: .authoritative(.init(bindingIdentity: binding, bindingTransitionGeneration: 1), .persistedPayloadApplied),
+                isDeletionInProgress: deleting
+            )
+        }
+        func resolve(_ candidates: [AgentSessionLinkEndpointCandidate], tool: Bool = true, computerUse: Bool = false) -> DomainAgentSessionLinkEndpointIdentity? {
+            AgentSessionLinkEndpointResolver.communicationEndpoint(
+                sessionID: binding.sessionID, candidates: candidates, toolEnabled: tool, computerUseActive: computerUse
+            )
+        }
+        let valid = candidate()
+        XCTAssertEqual(resolve([valid]), valid.domainEndpoint)
+        XCTAssertNil(resolve([valid, candidate(window: 2)]))
+        XCTAssertNil(resolve([valid], tool: false))
+        XCTAssertNil(resolve([valid], computerUse: true))
+        for invalid in [candidate(child: true), candidate(controlled: true), candidate(external: true), candidate(role: false),
+                        candidate(deleting: true), candidate(transition: 2)] {
+            XCTAssertNil(resolve([invalid]))
+        }
+    }
+
+    func testPreseededReductionPreemptsOppositeAdditionAndLaneReservationRechecksQualification() async throws {
+        let authority = makeAuthority()
+        let a = makeEndpoint()
+        let b = makeEndpoint()
+        let lane = makeEndpoint()
+        await authority.updateCommunicationEligibility([a.sessionID: a, b.sessionID: b])
+        let initial = try await edit(authority, a, b, .confirm(first: .manage, second: .messages))
+        let pending = try await authority.reservePairEdit(expected: initial.state, edit: .confirm(first: .manage, second: .manage))
+        guard case let .reserved(creation, _) = await authority.reserveLink(observer: b, target: lane, requiresExistingDirectLink: true) else {
+            return XCTFail("Managed inbound did not qualify")
+        }
+        let reduced = try await authority.applyPairEdit(
+            expected: initial.state, edit: .confirm(first: .observe, second: .messages),
+            seedsByTarget: [b: .init(endpoint: b, snapshot: makeSnapshot(sessionID: b.sessionID), sourcePublicationSequence: 2)]
+        )
+        XCTAssertEqual(reduced.state.grants.values.first?.level, .observe)
+        let activation = await authority.activateLink(
+            reservation: creation, initialSnapshot: makeSnapshot(sessionID: lane.sessionID), sourcePublicationSequence: 1
+        )
+        XCTAssertEqual(activation, .rejected(.observerHasNoActiveLink))
+        do {
+            _ = try await authority.commitPairEdit(pending)
+            XCTFail("Stale addition after demotion")
+        } catch { XCTAssertEqual(error as? DomainAgentSessionLinkPairError, .stale) }
+        for observer in [a, b] {
+            let attempt = await authority.reserveLink(observer: observer, target: lane, requiresExistingDirectLink: true)
+            XCTAssertEqual(attempt, .rejected(.observerHasNoActiveLink))
+        }
+    }
+
     // MARK: - Fixtures
 
     private func makeAuthority(
@@ -1298,6 +1766,22 @@ final class DomainAgentSessionLinkAuthorityTests: XCTestCase {
         let survivors = await authority.links(forTarget: target.sessionID)
         XCTAssertEqual(survivors.items.count, 1)
         XCTAssertEqual(survivors.items.first?.observerSessionID, secondObserver.sessionID)
+    }
+
+    func testBoundedInvalidationRevokesOlderDirectionButKeepsNewerReverseReservation() async throws {
+        let authority = makeAuthority()
+        let a = makeEndpoint(), b = makeEndpoint(windowID: 2)
+        try await activateLink(authority, observer: a, target: b)
+        let cutoff = await authority.snapshot().authorityRevision
+        guard case let .reserved(reverse, _) = await authority.reserveLink(observer: b, target: a) else {
+            return XCTFail("Expected a pending reverse Add")
+        }
+        let notices = await authority.invalidate(endpoint: b, reason: .tabClosed, notNewerThanAuthorityRevision: cutoff)
+        XCTAssertEqual(notices.map(\.observerSessionID), [a.sessionID])
+        let result = await authority.activateLink(
+            reservation: reverse, initialSnapshot: makeSnapshot(sessionID: a.sessionID), sourcePublicationSequence: 1
+        )
+        guard case .activated = result else { return XCTFail("The sweep crossed its revision cutoff: \(result)") }
     }
 
     func testStaleInvalidationDoesNotCancelANewerPendingReservation() async throws {

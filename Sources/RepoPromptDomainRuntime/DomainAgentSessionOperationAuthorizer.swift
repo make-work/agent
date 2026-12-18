@@ -386,13 +386,14 @@ package enum DomainAgentSessionOperationAuthorizer {
 
     /// Authorizes a targetless oversight operation against the caller's own grant set.
     ///
-    /// `list` requires an outbound link; `create_lane` accepts either direction. Neither
-    /// operation may use another caller's identity or infer a grant from catalog visibility.
+    /// List requires an outbound observation. Lane creation requires the distinct
+    /// authority predicate (legacy or Manage, in either direction); observation
+    /// alone is not proof of linked creation eligibility.
     package static func authorizeObserverScoped(
         operation: DomainAgentSessionTargetOperation,
         caller: DomainAgentSessionCallerIdentity,
         hasActiveOutboundLink: Bool,
-        hasActiveInboundLink: Bool = false
+        hasLaneQualifyingLink: Bool = false
     ) -> DomainAgentSessionAuthorizationDecision {
         guard operation.isObserverScoped else {
             return .denied(.targetScopedOperation)
@@ -403,7 +404,7 @@ package enum DomainAgentSessionOperationAuthorizer {
         switch operation {
         case .monitorList where hasActiveOutboundLink:
             return .authorized(.observerGrantSet)
-        case .monitorCreateLane where hasActiveOutboundLink || hasActiveInboundLink:
+        case .monitorCreateLane where hasLaneQualifyingLink:
             return .authorized(.observerGrantSet)
         case .monitorCreateLane:
             return .denied(.noActiveLink)

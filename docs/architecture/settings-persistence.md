@@ -619,6 +619,48 @@ Debug:   ~/Library/Application Support/RepoPrompt CE Debug/Overseer/continuity.s
   preserved and inactive with a diagnostic. Legacy bytes are read without opening or probing the
   release lock. An unavailable legacy source cannot veto a new approval.
 
+### Session link intent and downgrade
+
+SQLite `user_version` remains **1**. Only the `.link` payload changes. Never infer a grant from
+`owner_id` and `anchor_id`: they index deletion, not permission. Use canonical UUID strings for
+row IDs. A pair has two ordered slots and an optional unordered slot:
+
+| Intent | Row ID | Payload | Owner / anchor |
+| --- | --- | --- | --- |
+| Manage | `observer:target` | Untagged `observerSessionID`, `targetSessionID`, optional `sourceScopeID` | observer / target |
+| Observe | `holder:subject` | `version: 2`, `level: observe`, `holderID`, `subjectID` | holder / subject |
+| Messages | `pair:low:high` | `version: 2`, `level: messages`, `lowID`, `highID` | lower / higher UUID string |
+
+Manage and Observe share the same ordered identity. Messages is separate, not an observer.
+The JSON document codec remains v1 only. The SQLite decoder checks the shape before choosing a
+level, rejects hybrid, duplicate-key, future, self, mismatched and scoped v2 records, and keeps
+invalid rows inactive and protected even when terminal. Reads never normalize coexistence or
+rewrite payloads. Preserve unknown metadata on replacement and preserve the entire payload on
+terminalization. A saved level is intent, not live authority: require fresh eligible bindings and
+current consent for the exact saved source. Persist no observations, messages or wake state.
+
+A confirmed edit checks the two directions and Messages together, including dormant evidence,
+terminal revisions and expected absences. The outbox binds all three preconditions and just the
+changed mutations to one digest. After an exact receipt replay check, compare all three before
+writing anything. The operations schema, receipt encoding and legacy mutation digests do not
+change. Failed comparisons require fresh review, never automatic rebasing. Local withdrawal still
+applies if saving fails; a crash can restore the previous committed rights. Suppression uses only
+local tokens. Dormant mode loads for reconciliation but does not authorize automatic activation.
+
+A confirmed absent direction keeps its tombstone. If missing, insert a terminal v1 guard so even
+a delayed reciprocal import finds both ordered IDs occupied. Messages alone therefore starts
+with three rows, only one active. Unlink retains the guards. Relink may consume a known terminal
+slot by revision, never a deleted session. Directional Stop leaves the opposite and Messages
+alone. Legacy Oversee writes Manage through pair CAS without implicitly confirming the opposite
+absence. Retiring independent Messages evidence requires explicit pair review. A scoped Add
+cannot consume it or take over an existing user direction. New v2 creation is fixture-only in PR1.
+
+**Do not edit links during downgrade.** The pinned SQLite reader cannot decode v2 as Manage,
+and an unrelated save preserves those rows. But a fresh old Add can grant live management even
+when saving fails, or replace a recognized v1 guard. On upgrade keep a resulting Manage alongside
+Messages until a confirmed edit resolves redundancy. Pre-SQLite binaries can read stale original
+JSON and cannot honor later withdrawals; never use them against the same profile.
+
 ### Organizational placement and delegated worktree ownership
 
 - **Session placement.** `AgentSession` carries `organizationalParentID` and `delegationScopeID`,

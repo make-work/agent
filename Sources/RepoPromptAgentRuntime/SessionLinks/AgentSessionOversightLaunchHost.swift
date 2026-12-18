@@ -11,7 +11,7 @@ package enum AgentSessionOversightPersistenceCopy {
     package static let suppressedLaunch = "Saved oversight links are unavailable in this launch mode."
     package static let autoRestoreDisabled = "Saved oversight links will remain dormant while window restoration is turned off."
     package static let futureSchema = "Saved continuity uses a newer format and was preserved. Current approved links still work; use a compatible version to recover those saved records."
-    package static let unreadable = "Saved link continuity could not open. Existing data is preserved and current approved links still work. Check local storage permissions and disk space, then retry saving."
+    package static let unreadable = "Saved links could not be read. Existing data is preserved. New links are blocked until saved permissions can be checked. Check storage permissions and disk space, then retry."
     package static let quarantined = "Legacy link data could not be decoded and remains preserved for recovery; no unknown authority was activated."
     package static let terminalRestorationSummary = "Some saved oversight links couldn’t be restored. They were kept for a later launch."
     package static let deletedRestorationSummary = "Saved oversight links for deleted sessions were removed."
@@ -105,18 +105,18 @@ package struct AgentSessionOversightPersistencePresentation: Equatable {
     ///
     /// Continuity diagnostics never override actual caller/endpoint eligibility.
     package var addBlockerMessage: String? {
-        nil // Continuity cannot veto an explicit current-session user decision.
+        nil // Add checks the saved baseline at submission; a pending save alone is not a veto.
     }
 
     /// Informational line rendered even when Add is permitted.
     package var noticeMessage: String? {
         switch availability {
-        case .loading: "Saved link continuity is opening; new explicit live links remain usable."
+        case .loading: AgentSessionOversightPersistenceCopy.loading
         case .ready: nil
         case .dormant: AgentSessionOversightPersistenceCopy.autoRestoreDisabled
         case .suppressed: "Continuity saving is disabled for this launch; live links are process-local."
         case .saving: "Live changes apply now; continuity saving is pending."
-        case let .blocked(message): message + " New explicit live links remain usable; saving will retry."
+        case let .blocked(message): message
         }
     }
 

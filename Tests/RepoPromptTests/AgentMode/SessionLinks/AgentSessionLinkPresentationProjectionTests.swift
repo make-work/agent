@@ -592,7 +592,8 @@ final class AgentSessionLinkPresentationProjectionTests: XCTestCase {
         let previous = AgentSessionLinkCandidateReadinessSignal.onChange
         defer { AgentSessionLinkCandidateReadinessSignal.onChange = previous }
         var observed: [String] = []
-        AgentSessionLinkCandidateReadinessSignal.onChange = {
+        AgentSessionLinkCandidateReadinessSignal.onChange = { sessionID in
+            XCTAssertEqual(sessionID, fixture.endpoint.sessionID)
             observed.append("\(fixture.session.parentSessionID != nil):\(fixture.session.isMCPOriginated)")
         }
         fixture.session.parentSessionID = UUID()

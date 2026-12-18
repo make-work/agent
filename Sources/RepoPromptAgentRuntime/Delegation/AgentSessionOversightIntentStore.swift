@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptDomainRuntime
 import RepoPromptInstrumentation
 import RepoPromptPersistence
 
@@ -11,34 +12,56 @@ import RepoPromptPersistence
 // writes them on link creation and removal. Invariants: the durable payload carries no link IDs,
 // generations, endpoint incarnations, or Auto-wake/snooze state — those are process-local and are
 // re-derived on restore — and every mutation is token-fenced so a stale attempt cannot overwrite a
-// newer document. Legacy delegation fields are ignored; live grants derive their capabilities from
-// current authority defaults, never from UUID-keyed saved data.
+// newer document. Saved levels constrain restoration; no row by itself supplies live consent.
 
 // MARK: - Durable model
 
-/// One directed overseer → overseen relationship the user explicitly created.
-///
-/// Together with the document version, this is the **entire** durable
-/// payload. Link IDs, generations, endpoint incarnations, binding generations, reservations,
-/// observations, cursors, waiters, prompt inventories, and delivery state stay process-local in
-/// `DomainAgentSessionLinkAuthority` and are never written to disk.
+/// One ordered direction or the distinct, canonical Messages slot. For Messages the two UUIDs
+/// are low/high only: they never identify an observer or confer any observation rights.
+/// Codable is exclusively the legacy document codec. SQLite dispatches separately by shape.
 package struct AgentSessionOversightIntent: Codable, Hashable {
     package let observerSessionID: UUID
     package let targetSessionID: UUID
     package let sourceScopeID: UUID?
 
-    package init(observerSessionID: UUID, targetSessionID: UUID, sourceScopeID: UUID? = nil) {
-        self.observerSessionID = observerSessionID
-        self.targetSessionID = targetSessionID
+    package let level: DomainAgentSessionLinkLevel
+
+    package init(
+        observerSessionID: UUID,
+        targetSessionID: UUID,
+        sourceScopeID: UUID? = nil,
+        level: DomainAgentSessionLinkLevel = .manage
+    ) {
+        let key = level == .messages ? DomainAgentSessionLinkPairKey(observerSessionID, targetSessionID) : nil
+        self.observerSessionID = key?.lowID ?? observerSessionID
+        self.targetSessionID = key?.highID ?? targetSessionID
         self.sourceScopeID = sourceScopeID
+        self.level = level
+    }
+
+    package var isMessages: Bool {
+        level == .messages
+    }
+
+    package var pairKey: DomainAgentSessionLinkPairKey? {
+        DomainAgentSessionLinkPairKey(observerSessionID, targetSessionID)
+    }
+
+    package var messagesKey: Self {
+        .init(observerSessionID: observerSessionID, targetSessionID: targetSessionID, level: .messages)
+    }
+
+    func matchesValue(_ other: Self) -> Bool {
+        self == other && level == other.level && sourceScopeID == other.sourceScopeID
     }
 
     /// The relationship is the row key. Consent provenance is immutable payload, not another pair.
     package static func == (lhs: Self, rhs: Self) -> Bool {
-        lhs.observerSessionID == rhs.observerSessionID && lhs.targetSessionID == rhs.targetSessionID
+        lhs.isMessages == rhs.isMessages && lhs.observerSessionID == rhs.observerSessionID && lhs.targetSessionID == rhs.targetSessionID
     }
 
     package func hash(into hasher: inout Hasher) {
+        hasher.combine(isMessages)
         hasher.combine(observerSessionID)
         hasher.combine(targetSessionID)
     }
@@ -54,7 +77,10 @@ package struct AgentSessionOversightIntent: Codable, Hashable {
         if lhs.observerSessionID != rhs.observerSessionID {
             return lhs.observerSessionID.uuidString < rhs.observerSessionID.uuidString
         }
-        return lhs.targetSessionID.uuidString < rhs.targetSessionID.uuidString
+        if lhs.targetSessionID != rhs.targetSessionID {
+            return lhs.targetSessionID.uuidString < rhs.targetSessionID.uuidString
+        }
+        return !lhs.isMessages && rhs.isMessages
     }
 
     package func touches(sessionID: UUID) -> Bool {
@@ -170,10 +196,12 @@ package struct AgentSessionOversightIntentReadyLoad: Equatable {
     package var invalidRowCount: Int = 0
     package let source: Source
     package let storeRevision: UInt64
+    /// Legacy launch worklists restore Manage by default. Only level-aware consumers may use allLinkTokens.
     package let tokenByPair: [AgentSessionOversightIntent: AgentSessionOversightIntentToken]
+    package let allLinkTokens: [AgentSessionOversightIntent: AgentSessionOversightIntentToken]
 
     package var pairs: Set<AgentSessionOversightIntent> {
-        Set(tokenByPair.keys)
+        Set(allLinkTokens.keys)
     }
 
     package init(
@@ -187,7 +215,8 @@ package struct AgentSessionOversightIntentReadyLoad: Equatable {
         self.invalidRowCount = invalidRowCount
         self.source = source
         self.storeRevision = storeRevision
-        self.tokenByPair = tokenByPair
+        allLinkTokens = tokenByPair
+        self.tokenByPair = tokenByPair.filter { $0.value.pair.level == .manage }
     }
 }
 
@@ -302,6 +331,32 @@ package struct AgentSessionOversightIntentMutationReceipt: Equatable {
     }
 }
 
+/// Captured before presenting confirmation. Revalidate against all three slots after suspension,
+/// including an absent slot's assertion fence (a local add/remove ABA) and terminal row revision.
+package struct AgentSessionLinkPairReview: Equatable {
+    package struct Slot: Equatable {
+        package let key: AgentSessionOversightIntent
+        package let token: AgentSessionOversightIntentToken?
+        package let assertion: UInt64
+        package let revision: Int64?
+    }
+
+    fileprivate let store: UUID
+    package let forward: Slot
+    package let reverse: Slot
+    package let messages: Slot
+
+    fileprivate var expectation: OverseerLinkPairExpectation {
+        .init(
+            lowID: messages.key.observerSessionID,
+            highID: messages.key.targetSessionID,
+            forward: forward.revision,
+            reverse: reverse.revision,
+            messages: messages.revision
+        )
+    }
+}
+
 // MARK: - Store
 
 /// Process-local intent tokens and an asynchronous transactional continuity outbox.
@@ -317,9 +372,14 @@ package actor AgentSessionOversightIntentStore {
     private let beforeCommit: @Sendable () throws -> Void
     private let processGeneration: UUID
     private var tokenByPair: [AgentSessionOversightIntent: AgentSessionOversightIntentToken] = [:]
+    /// Counts live intent slots, not counterparts or saved rows. A waiting Messages slot
+    /// counts separately from either direction; terminal downgrade guards have no token.
+    private var relationshipCountBySession: [UUID: Int] = [:]
     private var assertions: [AgentSessionOversightIntent: UInt64] = [:]
-    private var savedRevisions: [AgentSessionOversightIntent: Int64] = [:]
-    private var localDecisions: Set<AgentSessionOversightIntent> = []
+    /// Only the initial validated load and this outbox's own acknowledgments advance the base.
+    private var savedRows: [String: OverseerContinuityRow] = [:]
+    private var protectedIDs: Set<String> = []
+    private var conflictedPairs: Set<DomainAgentSessionLinkPairKey> = []
     private var storeRevision: UInt64 = 0
     private var didLoad = false
     private var lastFailure: String?
@@ -328,8 +388,11 @@ package actor AgentSessionOversightIntentStore {
     private struct Pending {
         let id: UUID
         let transitions: [AgentSessionOversightIntentTokenTransition]
+        /// Canonical Messages key for a pair CAS, nil for an independent withdrawal.
+        var pair: AgentSessionOversightIntent?
+        var guards: [AgentSessionOversightIntent] = []
         var mutations: [OverseerContinuityMutation]?
-        var needsBaseline = false
+        var expectation: OverseerLinkPairExpectation?
     }
 
     private var pending: [Pending] = []
@@ -398,15 +461,20 @@ package actor AgentSessionOversightIntentStore {
             do {
                 let repository = repository
                 let rows = try await Task.detached { try repository.load() }.value
+                // Concurrent initial callers can return in either order. Never reinstall a baseline.
+                if let readyLaunchLoad { return .ready(readyLaunchLoad) }
                 var invalidIDs: [String] = []
                 let validated = rows.compactMap { row -> (OverseerContinuityRow, AgentSessionOversightIntent)? in
                     do {
-                        let pair = try JSONDecoder().decode(AgentSessionOversightIntent.self, from: row.payload)
-                        guard row.id == pair.continuityID, !pair.isSelfPair,
-                              row.ownerID == pair.observerSessionID.uuidString, row.anchorID == pair.targetSessionID.uuidString else { throw OverseerContinuityError.invalidRecord }
-                        return (row, pair)
+                        return try (row, AgentSessionOversightIntent.decodeLink(row))
                     } catch {
                         invalidIDs.append(row.id)
+                        protectedIDs.insert(row.id)
+                        if let owner = row.ownerID.flatMap(UUID.init(uuidString:)),
+                           let anchor = row.anchorID.flatMap(UUID.init(uuidString:))
+                        {
+                            protectedIDs.insert(AgentSessionOversightIntent(observerSessionID: owner, targetSessionID: anchor, level: .messages).continuityID)
+                        }
                         return nil
                     }
                 }
@@ -414,17 +482,16 @@ package actor AgentSessionOversightIntentStore {
                 invalidRowCount = invalidIDs.count
                 recoveryWarning = invalidIDs.isEmpty ? nil : "Invalid link entries remain preserved and inactive for recovery: \(invalidIDs.joined(separator: ", ")). Other valid rows restore normally."
                 for (row, pair) in validated {
-                    savedRevisions[pair] = max(savedRevisions[pair] ?? 0, row.revision)
-                    if !localDecisions.contains(pair) {
-                        if !row.terminal { tokenByPair[pair] = mint(pair) }
-                    }
+                    savedRows[row.id] = row
+                    if !row.terminal { installToken(mint(pair)) }
                 }
                 didLoad = true
                 lastFailure = nil
                 // A recovered read may have no pending writes to publish its ready transition.
                 postContinuityChange()
             } catch {
-                lastFailure = "Link continuity could not open (\(error)). Current explicit links remain usable in this process; saved links were preserved and saving will retry."
+                if let readyLaunchLoad { return .ready(readyLaunchLoad) }
+                lastFailure = "\(AgentSessionOversightPersistenceCopy.unreadable) Loading will retry automatically (\(error))."
                 scheduleRetry()
                 return .blocked(.unreadable)
             }
@@ -438,48 +505,196 @@ package actor AgentSessionOversightIntentStore {
         return .init(repositoryRowCount: repositoryRowCount, invalidRowCount: invalidRowCount, source: tokenByPair.isEmpty ? .missing : .loaded, storeRevision: storeRevision, tokenByPair: tokenByPair)
     }
 
-    package func insert(_ pair: AgentSessionOversightIntent) async -> AgentSessionOversightIntentMutationReceipt {
-        guard !pair.isSelfPair else { return receipt(.blocked, before: storeRevision, transitions: []) }
-        let before = storeRevision
+    private typealias Intent = AgentSessionOversightIntent
+    private typealias Transition = AgentSessionOversightIntentTokenTransition
+
+    private func installToken(_ token: AgentSessionOversightIntentToken) {
+        let pair = token.pair
+        guard tokenByPair.updateValue(token, forKey: pair) == nil else { return }
+        relationshipCountBySession[pair.observerSessionID, default: 0] += 1
+        relationshipCountBySession[pair.targetSessionID, default: 0] += 1
+    }
+
+    private func removeToken(for pair: Intent) {
+        guard tokenByPair.removeValue(forKey: pair) != nil else { return }
+        for id in [pair.observerSessionID, pair.targetSessionID] {
+            relationshipCountBySession[id, default: 0] -= 1
+            if relationshipCountBySession[id] == 0 { relationshipCountBySession[id] = nil }
+        }
+    }
+
+    /// Retirement must not interpret a missing launch baseline as an empty inventory.
+    package func hasOtherRelationship(forSessionID id: UUID, excluding direction: AgentSessionOversightIntent? = nil) -> Bool {
+        guard didLoad || !mode.performsProductionFileIO else { return true }
+        let count = relationshipCountBySession[id, default: 0]
+        guard let direction, !direction.isMessages, direction.touches(sessionID: id), tokenByPair[direction] != nil else {
+            return count > 0
+        }
+        return count > 1
+    }
+
+    private func review(_ intent: Intent) -> AgentSessionLinkPairReview? {
+        guard let key = intent.pairKey, didLoad || !mode.performsProductionFileIO else { return nil }
+        let messages = intent.messagesKey
+        let low = key.lowID, high = key.highID
+        let forward = Intent(observerSessionID: low, targetSessionID: high)
+        let reverse = Intent(observerSessionID: high, targetSessionID: low)
+        guard !conflictedPairs.contains(key),
+              ![forward, reverse, messages].contains(where: { protectedIDs.contains($0.continuityID) }) else { return nil }
+        func slot(_ key: Intent) -> AgentSessionLinkPairReview.Slot {
+            .init(key: key, token: tokenByPair[key], assertion: assertions[key, default: 0], revision: savedRows[key.continuityID]?.revision)
+        }
+        return .init(store: processGeneration, forward: slot(forward), reverse: slot(reverse), messages: slot(messages))
+    }
+
+    /// No implicit I/O or waiting on another edit. Ask again after initial load / save settlement.
+    package func pairReview(for intent: AgentSessionOversightIntent) -> AgentSessionLinkPairReview? {
+        guard let current = review(intent), !pending.contains(where: { operation in
+            operation.pair == current.messages.key || operation.transitions.contains { $0.pair.messagesKey == current.messages.key }
+        }) else { return nil }
+        return current
+    }
+
+    /// Legacy Oversee and scoped Add never infer a level change or a change of consent source.
+    /// An explicit editor confirmation is required to consume independent user Messages evidence.
+    package func insert(
+        _ pair: AgentSessionOversightIntent,
+        confirmed: AgentSessionLinkPairReview? = nil
+    ) async -> AgentSessionOversightIntentMutationReceipt {
+        guard !pair.isSelfPair, pair.level == .manage else { return receipt(.blocked, before: storeRevision, transitions: []) }
+        if !didLoad, mode.performsProductionFileIO { _ = await loadForLaunch() }
+        guard let current = review(pair) else { return receipt(.blocked, before: storeRevision, transitions: []) }
+        if let confirmed, confirmed != pairReview(for: pair) { return receipt(.tokenMismatch, before: storeRevision, transitions: []) }
         let old = tokenByPair[pair]
-        let sourceChanged = old.map { $0.pair.sourceScopeID != pair.sourceScopeID } ?? false
+        if let old {
+            guard old.pair.matchesValue(pair) || (pair.sourceScopeID != nil && old.pair.sourceScopeID == nil && old.pair.level == .manage)
+            else { return receipt(.blocked, before: storeRevision, transitions: []) }
+        }
+        let messages = current.messages
+        let consumesMessages = pair.sourceScopeID == nil && messages.token != nil && confirmed != nil
+        if old == nil, pair.sourceScopeID == nil, messages.token != nil, !consumesMessages {
+            return receipt(.blocked, before: storeRevision, transitions: [])
+        }
+        let before = storeRevision
         storeRevision &+= 1
-        let token = sourceChanged ? mint(pair) : old ?? mint(pair)
-        if sourceChanged { tokenByPair.removeValue(forKey: pair) }
-        tokenByPair[pair] = token
-        localDecisions.insert(pair)
-        assertions[pair, default: 0] &+= 1
-        let transitions = [AgentSessionOversightIntentTokenTransition(pair: pair, before: old, after: token)]
-        // A same-token reassertion changes only the process-local assertion fence. It must not
-        // rewrite a saved row or generate save notifications on every reconciliation pass.
-        let operation = old == nil || sourceChanged ? UUID() : nil
+        let token = old ?? mint(pair)
+        installToken(token)
+        assertions[token.pair, default: 0] &+= 1
+        var transitions = [Transition(pair: token.pair, before: old, after: token)]
+        if consumesMessages {
+            removeToken(for: messages.key)
+            transitions.append(.init(pair: messages.key, before: messages.token, after: nil))
+        }
+        var result = enqueuePair(current, before: before, transitions: transitions, chainedAdd: confirmed == nil)
+        result.assertionGeneration = assertions[token.pair]
+        return result
+    }
+
+    /// Internal for isolated fixtures only in PR1. No production entry point creates v2 evidence.
+    enum PairDecision {
+        case link(forward: DomainAgentSessionLinkLevel, reverse: DomainAgentSessionLinkLevel)
+        case unlink
+    }
+
+    func confirmPair(_ reviewed: AgentSessionLinkPairReview, decision: PairDecision) -> AgentSessionOversightIntentMutationReceipt {
+        guard reviewed == pairReview(for: reviewed.messages.key) else { return receipt(.tokenMismatch, before: storeRevision, transitions: []) }
+        var desired: [Intent: Intent] = [:]
+        if case let .link(forward, reverse) = decision {
+            for (slot, level) in [(reviewed.forward, forward), (reviewed.reverse, reverse)] {
+                if let scoped = slot.token?.pair, scoped.sourceScopeID != nil {
+                    guard scoped.level == level else { return receipt(.blocked, before: storeRevision, transitions: []) }
+                    desired[slot.key] = scoped
+                } else if level != .messages {
+                    desired[slot.key] = Intent(observerSessionID: slot.key.observerSessionID, targetSessionID: slot.key.targetSessionID, level: level)
+                }
+            }
+            if !desired.values.contains(where: { $0.sourceScopeID == nil }) {
+                desired[reviewed.messages.key] = reviewed.messages.key
+            }
+        }
+        let before = storeRevision
+        var transitions: [Transition] = []
+        var guards: [Intent] = []
+        for slot in [reviewed.forward, reviewed.reverse, reviewed.messages] {
+            if let value = desired[slot.key] {
+                if slot.token?.pair.matchesValue(value) == true { continue }
+                storeRevision &+= 1
+                let token = mint(value)
+                removeToken(for: slot.key)
+                installToken(token)
+                assertions[value, default: 0] &+= 1
+                transitions.append(.init(pair: value, before: slot.token, after: token))
+            } else if let old = slot.token {
+                storeRevision &+= 1
+                removeToken(for: slot.key)
+                transitions.append(.init(pair: old.pair, before: old, after: nil))
+            } else if mode.performsProductionFileIO, slot.revision == nil, !slot.key.isMessages {
+                guards.append(slot.key)
+            }
+        }
+        return enqueuePair(reviewed, before: before, transitions: transitions, guards: guards)
+    }
+
+    private func enqueuePair(
+        _ reviewed: AgentSessionLinkPairReview,
+        before: UInt64,
+        transitions: [Transition],
+        guards: [Intent] = [],
+        chainedAdd: Bool = false
+    ) -> AgentSessionOversightIntentMutationReceipt {
+        let writes = transitions.filter { $0.before != $0.after }
+        let changed = !writes.isEmpty || !guards.isEmpty
+        let operation = changed && mode.performsProductionFileIO ? UUID() : nil
         if let operation {
-            pending.append(.init(id: operation, transitions: transitions))
+            pending.append(.init(
+                id: operation,
+                transitions: writes,
+                pair: reviewed.messages.key,
+                guards: guards,
+                expectation: chainedAdd ? nil : reviewed.expectation
+            ))
             startSaving()
         }
-        var value = receipt(operation != nil ? .applied : .unchanged, before: before, transitions: transitions)
-        value.assertionGeneration = assertions[pair]
-        value.operationID = operation
-        return value
+        var result = receipt(changed ? .applied : .unchanged, before: before, transitions: transitions)
+        result.operationID = operation
+        return result
     }
 
     package func remove(
         _ pair: AgentSessionOversightIntent,
         ifCurrent token: AgentSessionOversightIntentToken,
-        assertedAt generation: UInt64? = nil
+        assertedAt generation: UInt64? = nil,
+        retirementAuthorization: DomainAgentSessionLinkCommitAuthorization? = nil
     ) async -> AgentSessionOversightIntentMutationReceipt {
         let before = storeRevision
+        if let retirementAuthorization {
+            let lease = retirementAuthorization.lease
+            guard lease.capability == .manage, !pair.isMessages,
+                  lease.observer.sessionID == pair.observerSessionID, lease.target.sessionID == pair.targetSessionID,
+                  tokenByPair[pair] == token, !hasOtherRelationship(forSessionID: pair.targetSessionID, excluding: pair)
+            else { return receipt(.blocked, before: before, transitions: []) }
+        }
         guard let current = tokenByPair[pair] else { return receipt(.absent, before: before, transitions: []) }
         guard current == token, generation.map({ $0 == assertions[pair, default: 0] }) ?? true else {
             return receipt(.tokenMismatch, before: before, transitions: [.init(pair: pair, before: current, after: current)])
         }
-        tokenByPair.removeValue(forKey: pair)
-        localDecisions.insert(pair)
+        if let retirementAuthorization {
+            // Linearize withdrawal against the local mutation, never against disk I/O.
+            do {
+                try retirementAuthorization.withAuthorization { removeToken(for: pair) }
+            } catch {
+                return receipt(.blocked, before: before, transitions: [])
+            }
+        } else {
+            removeToken(for: pair)
+        }
         storeRevision &+= 1
-        let transitions = [AgentSessionOversightIntentTokenTransition(pair: pair, before: current, after: nil)]
-        let operation = UUID()
-        pending.append(.init(id: operation, transitions: transitions))
-        startSaving()
+        let transitions = [AgentSessionOversightIntentTokenTransition(pair: current.pair, before: current, after: nil)]
+        let operation = mode.performsProductionFileIO ? UUID() : nil
+        if let operation {
+            pending.append(.init(id: operation, transitions: transitions))
+            startSaving()
+        }
         var value = receipt(.applied, before: before, transitions: transitions)
         value.operationID = operation
         return value
@@ -490,13 +705,14 @@ package actor AgentSessionOversightIntentStore {
         let transitions = tokenByPair.filter { $0.key.touches(sessionID: sessionID) }.map { AgentSessionOversightIntentTokenTransition(pair: $0.key, before: $0.value, after: nil) }
         guard !transitions.isEmpty else { return receipt(.unchanged, before: before, transitions: []) }
         for transition in transitions {
-            tokenByPair.removeValue(forKey: transition.pair)
-            localDecisions.insert(transition.pair)
+            removeToken(for: transition.pair)
         }
         storeRevision &+= 1
-        let operation = UUID()
-        pending.append(.init(id: operation, transitions: transitions))
-        startSaving()
+        let operation = mode.performsProductionFileIO ? UUID() : nil
+        if let operation {
+            pending.append(.init(id: operation, transitions: transitions))
+            startSaving()
+        }
         var value = receipt(.applied, before: before, transitions: transitions)
         value.operationID = operation
         return value
@@ -539,65 +755,74 @@ package actor AgentSessionOversightIntentStore {
         Task { @MainActor in NotificationCenter.default.post(name: Self.continuityDidChangeNotificationName, object: nil) }
     }
 
+    /// Only earlier FIFO operations on this owner can advance a captured slot. Never refresh
+    /// revisions from a competing writer or rebuild a request after an uncertain acknowledgment.
+    private func prepare(_ operation: Pending) throws -> Pending {
+        var prepared = operation
+        if let key = operation.pair {
+            guard let current = review(key), operation.expectation == nil || operation.expectation == current.expectation else {
+                throw OverseerContinuityError.revisionConflict
+            }
+            prepared.expectation = current.expectation
+        }
+        var mutations = try operation.transitions.map { transition -> OverseerContinuityMutation in
+            let pair = transition.pair
+            let previous = savedRows[pair.continuityID]
+            if transition.after != nil {
+                return try .put(pair.linkRow(replacing: previous), expectedRevision: previous?.revision)
+            }
+            if let previous { return .remove(kind: .link, id: previous.id, expectedRevision: previous.revision) }
+            return try .put(pair.linkRow(terminal: true), expectedRevision: nil)
+        }
+        for key in operation.guards {
+            try mutations.append(.put(key.linkRow(terminal: true), expectedRevision: nil))
+        }
+        prepared.mutations = mutations
+        return prepared
+    }
+
+    private func acknowledge(_ mutations: [OverseerContinuityMutation], receipt: OverseerContinuityReceipt) {
+        let revision = receipt.revision
+        let changed = Set(receipt.affectedIDs)
+        for mutation in mutations {
+            switch mutation {
+            case var .put(row, _):
+                row.revision = revision
+                savedRows[row.id] = row
+            case let .remove(_, id, _):
+                guard changed.contains(id) else { continue }
+                savedRows[id]?.terminal = true
+                savedRows[id]?.revision = revision
+            default: preconditionFailure("Non-link mutation in link outbox")
+            }
+        }
+    }
+
     private func drain() async {
-        // Load/reconcile continuity off the live Add path, before capturing row revisions.
-        if !didLoad { _ = await loadForLaunch() }
         defer { saving = nil
             postContinuityChange()
         }
         while !pending.isEmpty {
             do {
-                if pending[0].needsBaseline, didLoad {
-                    let operation = pending[0].id, database = repository.database
-                    let prior = try await Task.detached { try database.receipt(operationID: operation) }.value
-                    // A failed first open had no base revision. Reconcile only after proving that
-                    // this operation did not commit; a lost acknowledgement must replay verbatim.
-                    if prior == nil { pending[0].mutations = nil }
-                    pending[0].needsBaseline = false
-                }
-                let mutations: [OverseerContinuityMutation]
-                if let captured = pending[0].mutations { mutations = captured }
-                else {
-                    mutations = try pending[0].transitions.map { transition in
-                        let pair = transition.pair
-                        let expected = savedRevisions[pair]
-                        if transition.after != nil {
-                            return try .put(.init(
-                                kind: .link,
-                                id: pair.continuityID,
-                                ownerID: pair.observerSessionID.uuidString,
-                                anchorID: pair.targetSessionID.uuidString,
-                                payload: JSONEncoder().encode(pair)
-                            ), expectedRevision: expected)
-                        }
-                        if let expected { return .remove(kind: .link, id: pair.continuityID, expectedRevision: expected) }
-                        // A remove before any successful save still records a terminal row.
-                        return try .put(.init(
-                            kind: .link,
-                            id: pair.continuityID,
-                            ownerID: pair.observerSessionID.uuidString,
-                            anchorID: pair.targetSessionID.uuidString,
-                            payload: JSONEncoder().encode(pair),
-                            terminal: true
-                        ), expectedRevision: nil)
-                    }
-                    pending[0].mutations = mutations
-                    pending[0].needsBaseline = !didLoad
-                }
+                if pending[0].mutations == nil { pending[0] = try prepare(pending[0]) }
+                guard let mutations = pending[0].mutations else { throw OverseerContinuityError.invalidTransition }
+                let expectation = pending[0].expectation
                 let operation = pending[0].id, repository = repository, hook = beforeCommit
                 let committed = try await Task.detached {
                     try hook()
-                    return try repository.commit(operationID: operation, mutations: mutations, origin: "live-link-owner")
+                    return try repository.commit(operationID: operation, mutations: mutations, origin: "live-link-owner", linkPair: expectation)
                 }.value
-                for transition in pending[0].transitions {
-                    savedRevisions[transition.pair] = max(savedRevisions[transition.pair] ?? 0, committed.revision)
-                }
+                acknowledge(mutations, receipt: committed)
                 pending.removeFirst()
                 lastFailure = nil
                 retryDelay = 1
             } catch {
                 if let transition = error as? OverseerContinuityError, transition.isPermanentTransitionFailure {
                     let failed = pending.removeFirst()
+                    if let key = failed.pair?.pairKey { conflictedPairs.insert(key) }
+                    for change in failed.transitions {
+                        if let key = change.pair.pairKey { conflictedPairs.insert(key) }
+                    }
                     rejectedOperations[failed.id] = "Link continuity operation \(failed.id) was rejected (\(transition)); it was not saved and will not be retried automatically. Inspect the conflicting/deleted saved identity before making a fresh link decision. Other saves continue."
                     lastFailure = nil
                     continue
@@ -634,6 +859,10 @@ package actor AgentSessionOversightIntentStore {
     }
 
     package func allIntents() -> [AgentSessionOversightIntent] {
+        tokenByPair.keys.filter { !$0.isMessages }.sorted(by: AgentSessionOversightIntent.canonicallyOrdered)
+    }
+
+    package func allLinkIntents() -> [AgentSessionOversightIntent] {
         tokenByPair.keys.sorted(by: AgentSessionOversightIntent.canonicallyOrdered)
     }
 
