@@ -170,7 +170,7 @@ extension AgentSessionLinkExecutionRuntime {
         var strings = [packagedPrompt.isEmpty ? prompt : packagedPrompt]
         if includeOwedContent, let note = session.selfCompactState.parkedNote { strings.append(note.frame) }
         var supplement = ""
-        if includeSupplement, let context = agentSessionLinkPromptContext(for: session), context.epoch.allowsSupplement {
+        if includeSupplement, let context = agentSessionLinkPromptContext(for: session), context.epoch.allowsAnySupplement {
             let offeredPassive: AgentSessionLinkPassiveStatusNotices.Snapshot? = if includeOwedContent, let passive = context.passiveNotices {
                 session.isExcludedFromOverseerMessages
                     ? AgentSessionLinkPassiveStatusNotices.Snapshot(
@@ -178,11 +178,14 @@ extension AgentSessionLinkExecutionRuntime {
                         queueEpoch: passive.queueEpoch,
                         queueRevision: passive.queueRevision,
                         linkSetRevision: passive.linkSetRevision,
+                        communicationRevision: passive.communicationRevision,
                         isEnabled: passive.isEnabled,
                         isDeliverable: passive.isDeliverable,
+                        isCommunicationDeliverable: false,
                         entries: passive.entries,
                         attentionRequests: passive.attentionRequests,
                         overseerMessages: [],
+                        communicationPeers: [],
                         unacknowledgedOverflowCount: passive.unacknowledgedOverflowCount,
                         overflowProduced: passive.overflowProduced,
                         autoWakeLanes: passive.autoWakeLanes
@@ -192,7 +195,7 @@ extension AgentSessionLinkExecutionRuntime {
                 nil
             }
             let baseline = AgentSessionLinkPrompts.rendered(.init(
-                membershipKind: context.inventory.isEmpty ? nil : .inventory,
+                membershipKind: context.inventory.hasAnyMembership ? .inventory : nil,
                 inventory: context.inventory,
                 passiveNotices: offeredPassive,
                 toolReference: context.epoch.toolReference,

@@ -109,7 +109,8 @@ extension AgentSessionLinkRuntimeBridge {
     ) async {
         guard !isFrozenForTermination, let host else { return }
         if let sample {
-            await authority.applyCommunicationReadiness(sample)
+            let touched = await authority.applyCommunicationReadiness(sample)
+            if !touched.isEmpty { await refreshCommunicationProjection(for: touched) }
         } else {
             await refreshCommunicationEligibility(for: communicationAuditIDs(sessionID: sessionID))
         }
@@ -367,7 +368,7 @@ extension AgentSessionLinkRuntimeBridge {
     /// a newer token reasserted.
     func settleDurableIntent(
         after notices: [DomainAgentSessionLinkRevocationNotice],
-        capturedBookkeeping: [DomainAgentSessionLinkReference: ReferenceBookkeeping]
+        capturedBookkeeping: AgentSessionLinkBookkeepingStore
     ) async {
         guard !notices.isEmpty else { return }
         for notice in notices {

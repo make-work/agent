@@ -122,4 +122,67 @@ final class AgentSessionLinkToolSurfaceTests: XCTestCase {
             XCTAssertEqual(denial, .roleUnavailable(toolName: name))
         }
     }
+
+    func testRouteUnionSurfacesMatchPeerOnlyPureObserveAndInboundVariants() throws {
+        let full = try XCTUnwrap(MCPDomainCanonicalToolDefinitions.definition(named: MCPWindowToolName.agentSessionLink))
+
+        func opsAndFields(_ surface: AgentSessionLinkToolSurface) throws -> (ops: Set<String>, fields: Set<String>, viewDesc: String?, schemaDesc: String) {
+            let projected = surface.project(full)
+            XCTAssertEqual(surface.project(projected), projected, "projection must be idempotent")
+            let schema = try XCTUnwrap(projected.inputSchema.objectValue)
+            let properties = try XCTUnwrap(schema["properties"]?.objectValue)
+            let ops = Set(properties["op"]?.objectValue?["enum"]?.arrayValue?.compactMap(\.stringValue) ?? [])
+            return try (
+                ops: ops,
+                fields: Set(properties.keys),
+                viewDesc: properties["view"]?.objectValue?["description"]?.stringValue,
+                schemaDesc: XCTUnwrap(schema["description"]?.stringValue)
+            )
+        }
+
+        // 1. Peer alone: message + list with required view="peers".
+        let peerOnly = try opsAndFields(.peerOnly)
+        XCTAssertEqual(peerOnly.ops, ["list", "message"])
+        XCTAssertEqual(peerOnly.fields, ["op", "view", "cursor", "max_items", "session_id", "message"])
+        XCTAssertTrue(peerOnly.viewDesc?.contains("Required") == true)
+        XCTAssertTrue(peerOnly.schemaDesc.contains("view:\"peers\" (required)"))
+
+        // 2. Pure Observe holder: outbound discovery/read/poll/wait/snooze + self declaration + peer ops (no manage, no create_lane).
+        let pureObserve = try opsAndFields(.init(routes: [.outboundObserve, .peerCommunication]))
+        XCTAssertEqual(pureObserve.ops, ["list", "poll", "wait", "read", "snooze_auto_wake", "set_waiting_on", "message"])
+        XCTAssertFalse(pureObserve.ops.contains("create_lane"))
+        XCTAssertFalse(pureObserve.ops.contains("send"))
+        XCTAssertFalse(pureObserve.ops.contains("steer"))
+        XCTAssertFalse(pureObserve.viewDesc?.contains("Required") == true)
+
+        // 3. Inbound-only Observe: peer ops + inverse contact + set_waiting_on, NO create_lane.
+        let inboundObserve = try opsAndFields(.init(routes: [.inboundObservation, .peerCommunication]))
+        XCTAssertEqual(inboundObserve.ops, ["list", "message", "set_waiting_on", "request_attention", "message_overseer"])
+        XCTAssertFalse(inboundObserve.ops.contains("create_lane"))
+        XCTAssertTrue(inboundObserve.viewDesc?.contains("Required") == true)
+
+        // 4. Inbound-only Manage: existing 4 overseen ops + peer ops.
+        let inboundManage = try opsAndFields(.init(routes: [.inboundObservation, .laneCreation, .peerCommunication]))
+        XCTAssertEqual(inboundManage.ops, ["list", "message", "set_waiting_on", "request_attention", "message_overseer", "create_lane"])
+        XCTAssertTrue(inboundManage.viewDesc?.contains("Required") == true)
+
+        // 5. Restricted legacy inbound (no peer communication): exact 4 legacy ops, no view/message.
+        let legacyInbound = try opsAndFields(.overseenOnly)
+        XCTAssertEqual(legacyInbound.ops, ["set_waiting_on", "request_attention", "message_overseer", "create_lane"])
+        XCTAssertFalse(legacyInbound.fields.contains("view"))
+
+        // 6. Restricted legacy outbound (.version1 / poll-only): retains legacy outbound ops WITHOUT message or view="peers".
+        let restrictedOutbound = try opsAndFields(.init(routes: [.outboundRestricted]))
+        XCTAssertFalse(restrictedOutbound.ops.contains("message"))
+        XCTAssertFalse(restrictedOutbound.fields.contains("view"))
+        XCTAssertTrue(restrictedOutbound.ops.contains("list"))
+        XCTAssertTrue(restrictedOutbound.ops.contains("send"))
+        XCTAssertFalse(restrictedOutbound.schemaDesc.contains("view"))
+
+        // 7. Restricted legacy outbound + separate standard peer communication: gains message + optional view="peers".
+        let restrictedPlusPeer = try opsAndFields(.init(routes: [.outboundRestricted, .peerCommunication]))
+        XCTAssertTrue(restrictedPlusPeer.ops.contains("message"))
+        XCTAssertTrue(restrictedPlusPeer.fields.contains("view"))
+        XCTAssertFalse(restrictedPlusPeer.viewDesc?.contains("Required") == true)
+    }
 }

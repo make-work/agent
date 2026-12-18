@@ -499,6 +499,64 @@ final class AgentSelfMCPToolServiceTests: XCTestCase {
                     XCTAssertFalse(subagentGrants.additionalGrants.contains(MCPWindowToolName.selfConfigureWake))
                     session.parentSessionID = nil
 
+                    // 1b. Messages-only peer readiness withdrawal mid-sample fails closed (returns nil)
+                    //     and post-withdrawal snapshot never promotes empty routes to `.full`.
+                    let sharedAuthority = AgentSessionLinkRuntimeBridge.sharedLinkAuthority
+                    let peerEndpoint = DomainAgentSessionLinkEndpointIdentity(
+                        windowID: host.routeID + 99,
+                        workspaceID: UUID(),
+                        tabID: UUID(),
+                        sessionID: UUID(),
+                        persistentBindingGeneration: UUID(),
+                        bindingTransitionGeneration: 1
+                    )
+                    _ = await sharedAuthority.updateCommunicationEligibility([
+                        endpoint.sessionID: endpoint,
+                        peerEndpoint.sessionID: peerEndpoint
+                    ])
+                    do {
+                        if let pairState = await sharedAuthority.pairState(between: endpoint, and: peerEndpoint),
+                           let pairRes = try? await sharedAuthority.reservePairEdit(
+                               expected: pairState,
+                               edit: .confirm(first: .messages, second: .messages)
+                           )
+                        {
+                            _ = try? await sharedAuthority.commitPairEdit(pairRes)
+                        }
+                        let peerOnlySnapshot = await manager.liveSessionLinkGrantSnapshot(connectionID: connectionID)
+                        let peerOnlyGrants = try XCTUnwrap(peerOnlySnapshot)
+                        XCTAssertTrue(peerOnlyGrants.hasActiveCommunication)
+                        XCTAssertEqual(peerOnlyGrants.derivedToolSurface, .peerOnly)
+                        XCTAssertEqual(peerOnlyGrants.toolSurface, .peerOnly)
+
+                        await manager.debugSetBeforeSessionLinkCatalogRevalidationForTesting {
+                            _ = sharedAuthority.communicationReadiness.sample([peerEndpoint.sessionID: nil])
+                        }
+                        let racedSnapshot = await manager.liveSessionLinkGrantSnapshot(connectionID: connectionID)
+                        await manager.debugSetBeforeSessionLinkCatalogRevalidationForTesting(nil)
+                        XCTAssertNil(racedSnapshot, "synchronous readiness withdrawal mid-sample must fail closed")
+
+                        let afterLossSnapshot = await manager.liveSessionLinkGrantSnapshot(connectionID: connectionID)
+                        let afterLossGrants = try XCTUnwrap(afterLossSnapshot)
+                        XCTAssertFalse(afterLossGrants.hasActiveCommunication)
+                        XCTAssertFalse(afterLossGrants.hasAnyActiveLink)
+                        XCTAssertNil(afterLossGrants.derivedToolSurface, "empty routes after readiness loss must stay nil, never .full")
+                        XCTAssertFalse(afterLossGrants.additionalGrants.contains(MCPWindowToolName.agentSessionLink))
+                    } catch {
+                        await manager.debugSetBeforeSessionLinkCatalogRevalidationForTesting(nil)
+                        _ = await sharedAuthority.invalidateSession(sessionID: peerEndpoint.sessionID, reason: .sessionDeleted)
+                        _ = await sharedAuthority.updateCommunicationEligibility([
+                            endpoint.sessionID: nil,
+                            peerEndpoint.sessionID: nil
+                        ])
+                        throw error
+                    }
+                    _ = await sharedAuthority.invalidateSession(sessionID: peerEndpoint.sessionID, reason: .sessionDeleted)
+                    _ = await sharedAuthority.updateCommunicationEligibility([
+                        endpoint.sessionID: nil,
+                        peerEndpoint.sessionID: nil
+                    ])
+
                     // 2. Top-level Keep-alive change through the live independent host and current catalog route token succeeds.
                     let origin = AgentSelfMCPCallOrigin(endpoint: endpoint, runID: runID, runAttemptID: attempt.attemptID)
                     let liveInvocation = ToolInvocationContext(

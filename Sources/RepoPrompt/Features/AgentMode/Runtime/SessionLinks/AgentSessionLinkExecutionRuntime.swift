@@ -103,6 +103,7 @@ final class AgentSessionLinkExecutionRuntime {
         var test_agentSessionLinkLocalInputReadProof: ((AgentSessionLinkLocalInputDecoration) async -> Bool)?
         var test_agentSessionLinkManagedMetadataProof: ((DomainAgentSessionLinkEndpointIdentity, [DomainAgentSessionManagedObservationRequirement]) async -> [DomainAgentSessionLinkCommitAuthorization]?)?
         var test_agentSessionLinkOverseerMessageProof: ((AgentSessionLinkOutboundPromptClaim.OverseerMessageComponent) async -> DomainOverseerMessageWithdrawal?)?
+        var test_agentSessionLinkMembershipProof: ((DomainAgentSessionLinkEndpointIdentity, AgentSessionLinkOutboundPromptClaim.MembershipComponent) async -> DomainAgentSessionLinkMembershipProof?)?
     #endif
 
     func agentSessionLinkObserverEndpoint(tabID: UUID) -> DomainAgentSessionLinkEndpointIdentity? {

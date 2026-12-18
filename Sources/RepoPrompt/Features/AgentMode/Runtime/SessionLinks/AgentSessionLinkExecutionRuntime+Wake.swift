@@ -44,7 +44,7 @@ extension AgentSessionLinkExecutionRuntime {
 
         // Content gone: a natural turn claimed it, or membership moved. Release the reservation
         // without a transcript row — nothing was ever delivered under this wake's name.
-        guard snapshot.isDeliverable, snapshot.hasDeliverableContent else {
+        guard snapshot.isAnyDeliverable, snapshot.hasDeliverableContent else {
             // Once content is acknowledged or removed, an old failure must not suppress a later
             // independent edge with the same shape. A dispatching attempt retains its identity until
             // its own physical outcome settles; `cancel` deliberately refuses this queue-side race.
@@ -314,7 +314,7 @@ extension AgentSessionLinkExecutionRuntime {
             // A draft-deferred update has no producer ID. Suppress only a currently admissible
             // shape, with a fresh identity that a late acceptance cannot clear.
             guard session.oversight.autoWakeReevaluationOwed, session.hasLinkedWakeDraft || session.isComposerSubmissionInFlight,
-                  let snapshot = agentSessionLinkCurrentPassiveSnapshot(for: endpoint), snapshot.isDeliverable, snapshot.hasDeliverableContent,
+                  let snapshot = agentSessionLinkCurrentPassiveSnapshot(for: endpoint), snapshot.isAnyDeliverable, snapshot.hasDeliverableContent,
                   case .admit = agentSessionLinkWakeAdmissionDecision(
                       agentSessionLinkAutoWakeAdmission(snapshot, session: session, endpoint: endpoint),
                       fingerprint: snapshot.wakeEligibilityFingerprint, session: session
@@ -717,12 +717,25 @@ extension AgentSessionLinkExecutionRuntime {
                     guard let context = agentSessionLinkPromptContext(for: session),
                           context.epoch.endpoint == attempt.observerEndpoint else { return false }
                     if claim.hasLinks || claim.passive != nil {
-                        guard context.epoch.allowsSupplement, !context.inventory.isEmpty else { return false }
+                        guard context.epoch.allowsAnySupplement, context.inventory.hasAnyMembership else { return false }
+                        if claim.membership?.hasOutboundLinks == true
+                            || (claim.passive?.receipt.deliveredStatuses.isEmpty == false)
+                            || (claim.passive?.receipt.deliveredAttentionOccurrences.isEmpty == false)
+                            || (claim.passive?.includesUnattributedOverflow == true)
+                        {
+                            guard context.epoch.allowsSupplement, !context.inventory.isEmpty else { return false }
+                        }
+                        if claim.membership?.hasConnections == true || claim.overseerMessage?.kind == .peer {
+                            guard context.epoch.allowsCommunicationSupplement, context.inventory.hasConnections else { return false }
+                        }
                     } else if let membership = claim.membership {
                         // Closing notices carry no lane data, including when eligibility is suspended.
-                        let closingKind: AgentSessionLinkPromptSupplementKind = context.epoch.allowsSupplement ? .revocation : .suspension
-                        guard context.inventory.isEmpty, membership.kind == closingKind,
-                              membership.linkSetRevision == context.inventory.linkSetRevision else { return false }
+                        let closingKind = AgentSessionLinkPromptSupplementKind.closingKind(
+                            epoch: context.epoch,
+                            inventory: context.inventory
+                        )
+                        guard !context.inventory.hasAnyMembership, membership.kind == closingKind,
+                              membership.revision == context.inventory.membershipRevision else { return false }
                     }
                 }
                 attempt.phase = .dispatching
@@ -890,6 +903,10 @@ extension AgentSessionLinkExecutionRuntime {
             else {
                 return false
             }
+            let isWaitingContinuation = agentSessionLinkAutoWakeRoute(session, refusalPhase: attempt.phase) == .waitingContinuation
+            if isWaitingContinuation, claim.overseerMessage?.kind == .peer {
+                return false
+            }
             if let requiredMessage = attempt.requiredOverseerMessageOccurrence {
                 if !session.isExcludedFromOverseerMessages,
                    claim.overseerMessage?.occurrence == requiredMessage,
@@ -1000,8 +1017,12 @@ extension AgentSessionLinkExecutionRuntime {
               ),
               let context = agentSessionLinkPromptContext(for: session),
               context.epoch.endpoint == attempt.observerEndpoint,
-              context.epoch.allowsSupplement
+              context.epoch.allowsAnySupplement
         else {
+            return false
+        }
+        let isWaitingContinuation = agentSessionLinkAutoWakeRoute(session, refusalPhase: attempt.phase) == .waitingContinuation
+        if isWaitingContinuation, claim.overseerMessage?.kind == .peer {
             return false
         }
         let lanesByReference = agentSessionLinkAutoWakeLanesByReference(snapshot)
@@ -1020,14 +1041,15 @@ extension AgentSessionLinkExecutionRuntime {
                agentSessionLinkOverseerMessageOccurrenceIsLive(
                    requiredMessage,
                    snapshot: snapshot,
-                   inventory: context.inventory,
-                   lanesByReference: lanesByReference
+                   context: context,
+                   lanesByReference: lanesByReference,
+                   allowPeerMessages: !isWaitingContinuation
                )
             {
                 return true
             }
         }
-        if let required = attempt.requiredAttentionOccurrence {
+        if context.epoch.allowsSupplement, let required = attempt.requiredAttentionOccurrence {
             if passive.receipt.deliveredAttentionOccurrences.contains(required),
                agentSessionLinkAttentionOccurrenceIsLive(
                    required,
@@ -1040,9 +1062,9 @@ extension AgentSessionLinkExecutionRuntime {
             }
         }
 
-        // A rendered overseer message is an independent exact-lane basis only when Computer Use
-        // is not armed and it was not already parked in failure suppression. A newer unrendered
-        // message is absent from the receipt and therefore cannot justify an older dispatch.
+        // A rendered message is an independent basis only when Computer Use is not armed and it
+        // was not already parked in failure suppression. `op=message` (`.peer`) never turns into
+        // a waiting continuation; `message_overseer` (`.overseer`) keeps its inverse continuation.
         if !session.isExcludedFromOverseerMessages {
             let unsuppressedMessageOccurrences = Set(currentAdmission.admittingOverseerMessageOccurrences)
             if passive.receipt.deliveredOverseerMessageOccurrences.contains(where: { occurrence in
@@ -1050,12 +1072,17 @@ extension AgentSessionLinkExecutionRuntime {
                     && agentSessionLinkOverseerMessageOccurrenceIsLive(
                         occurrence,
                         snapshot: snapshot,
-                        inventory: context.inventory,
-                        lanesByReference: lanesByReference
+                        context: context,
+                        lanesByReference: lanesByReference,
+                        allowPeerMessages: !isWaitingContinuation
                     )
             }) {
                 return true
             }
+        }
+
+        guard context.epoch.allowsSupplement else {
+            return false
         }
 
         // A rendered attention occurrence is an independent exact-lane basis only when it was not
@@ -1121,7 +1148,7 @@ extension AgentSessionLinkExecutionRuntime {
             && currentAdmission.overflowAloneMayWake
     }
 
-    /// The single exact-current-lane predicate shared by admission and physical liveness.
+    /// Matches a pending `.overseer` or `.peer` message against its exact owning proof in `snapshot`.
     func agentSessionLinkOverseerMessageMatchesExactCurrentLane(
         _ message: AgentSessionLinkPassiveStatusNotices.PendingOverseerMessage,
         snapshot: AgentSessionLinkPassiveStatusNotices.Snapshot,
@@ -1130,22 +1157,35 @@ extension AgentSessionLinkExecutionRuntime {
         ]
     ) -> Bool {
         guard message.occurrence.queueEpoch == snapshot.queueEpoch,
-              message.observerEndpoint == snapshot.observerEndpoint,
-              let lane = lanesByReference[message.reference]
+              message.observerEndpoint == snapshot.observerEndpoint
         else {
             return false
         }
-        return lane.targetEndpoint == message.sourceEndpoint
-            && lane.targetSessionID == message.sourceSessionID
+        switch message.kind {
+        case .overseer:
+            guard snapshot.isDeliverable, let lane = lanesByReference[message.reference] else {
+                return false
+            }
+            return lane.targetEndpoint == message.sourceEndpoint
+                && lane.targetSessionID == message.sourceSessionID
+        case .peer:
+            guard snapshot.isCommunicationDeliverable else { return false }
+            return snapshot.communicationPeers.contains {
+                $0.endpoint == message.sourceEndpoint
+                    && $0.references.contains(message.reference)
+                    && (message.membershipGeneration == nil || $0.membershipGeneration == message.membershipGeneration)
+            }
+        }
     }
 
     private func agentSessionLinkOverseerMessageOccurrenceIsLive(
         _ occurrence: AgentSessionLinkPassiveStatusNotices.OverseerMessageOccurrenceIdentity,
         snapshot: AgentSessionLinkPassiveStatusNotices.Snapshot,
-        inventory: AgentSessionLinkPromptInventory,
+        context: AgentSessionLinkPromptContext,
         lanesByReference: [
             DomainAgentSessionLinkReference: AgentSessionLinkPassiveStatusNotices.AutoWakeLane
-        ]
+        ],
+        allowPeerMessages: Bool = true
     ) -> Bool {
         guard let message = snapshot.overseerMessages.first(where: { $0.occurrence == occurrence }),
               agentSessionLinkOverseerMessageMatchesExactCurrentLane(
@@ -1156,8 +1196,26 @@ extension AgentSessionLinkExecutionRuntime {
         else {
             return false
         }
-        return inventory.items.contains {
-            $0.targetSessionID == message.sourceSessionID && $0.reference == message.reference
+        switch message.kind {
+        case .overseer:
+            guard context.epoch.allowsSupplement else { return false }
+            return context.inventory.items.contains {
+                $0.targetSessionID == message.sourceSessionID && $0.reference == message.reference
+            }
+        case .peer:
+            guard allowPeerMessages,
+                  context.epoch.allowsCommunicationSupplement,
+                  context.inventory.hasConnections,
+                  snapshot.communicationRevision == context.inventory.communicationRevision,
+                  let snapPeer = snapshot.communicationPeers.first(where: { $0.endpoint == message.sourceEndpoint }),
+                  snapPeer.references.contains(message.reference),
+                  message.membershipGeneration == nil || snapPeer.membershipGeneration == message.membershipGeneration
+            else { return false }
+            if let invPeer = context.inventory.communicationPeers.first(where: { $0.endpoint == message.sourceEndpoint }) {
+                return invPeer.references.contains(message.reference)
+                    && (message.membershipGeneration == nil || invPeer.membershipGeneration == message.membershipGeneration)
+            }
+            return true
         }
     }
 

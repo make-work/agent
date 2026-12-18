@@ -33,6 +33,8 @@ final class TestAgentSessionLinkEndpointHost: AgentSessionLinkEndpointHost {
     var publishedPropsByEndpoint: [DomainAgentSessionLinkEndpointIdentity: AgentMonitorPillProps] = [:]
     var publishedInventoriesByEndpoint:
         [DomainAgentSessionLinkEndpointIdentity: AgentSessionLinkPromptInventory] = [:]
+    var publishedPassiveSnapshotsByEndpoint:
+        [DomainAgentSessionLinkEndpointIdentity: AgentSessionLinkPassiveStatusNotices.Snapshot] = [:]
     private(set) var publishedPresentations: [AgentSessionOversightPersistencePresentation] = []
     private(set) var hydrationRequests: [Set<UUID>] = []
 
@@ -41,9 +43,27 @@ final class TestAgentSessionLinkEndpointHost: AgentSessionLinkEndpointHost {
     private(set) var passiveNoticePublicationCount = 0
     private(set) var observationSnapshotCount = 0
     var messageSessions: [DomainAgentSessionLinkEndpointIdentity: AgentTabSession] = [:]
+    var excludedFromOverseerMessages: Set<DomainAgentSessionLinkEndpointIdentity> = []
+    var statusByEndpoint: [DomainAgentSessionLinkEndpointIdentity: DomainAgentSessionLinkStatus] = [:]
+    var dormantCoverageOverride: AgentSessionDormantCoverage?
+    private(set) var dormantCoverageCallCount = 0
+    private(set) var discoveryStatesCallCount = 0
+    var enforcesPromptInventoryHolds = false
+    private var nextPromptHoldToken: UInt64 = 1
+    private(set) var activePromptHoldTokensByEndpoint: [DomainAgentSessionLinkEndpointIdentity: Set<UInt64>] = [:]
+    private var retractedPromptInventoryByEndpoint: [DomainAgentSessionLinkEndpointIdentity: AgentSessionLinkPromptInventory] = [:]
+    private var committedPromptInventoryByEndpoint: [DomainAgentSessionLinkEndpointIdentity: AgentSessionLinkPromptInventory] = [:]
 
     func agentSessionLinkIsExcludedFromOverseerMessages(for endpoint: DomainAgentSessionLinkEndpointIdentity) -> Bool {
-        messageSessions[endpoint]?.isExcludedFromOverseerMessages ?? false
+        excludedFromOverseerMessages.contains(endpoint)
+            || (messageSessions[endpoint]?.isExcludedFromOverseerMessages ?? false)
+    }
+
+    func agentSessionLinkDormantCoverage() -> AgentSessionDormantCoverage? {
+        dormantCoverageCallCount += 1
+        if let dormantCoverageOverride { return dormantCoverageOverride }
+        if case .settledWithDormantShells = topology { return nil }
+        return .empty
     }
 
     private(set) var boundedCandidateVisits = 0
@@ -117,7 +137,8 @@ final class TestAgentSessionLinkEndpointHost: AgentSessionLinkEndpointHost {
     }
 
     func agentSessionLinkDiscoveryStates() -> [AgentSessionLinkDiscoveryState] {
-        discovery
+        discoveryStatesCallCount += 1
+        return discovery
     }
 
     func agentSessionLinkRestoreTopologyState() -> AgentSessionOversightRestoreTopologyState {
@@ -134,13 +155,14 @@ final class TestAgentSessionLinkEndpointHost: AgentSessionLinkEndpointHost {
         for candidate: AgentSessionLinkEndpointCandidate
     ) -> DomainAgentSessionObservationSnapshot {
         observationSnapshotCount += 1
+        let status = statusByEndpoint[candidate.domainEndpoint] ?? .idle
         return DomainAgentSessionObservationSnapshot(
             sessionID: candidate.sessionID,
             displayName: candidate.displayName,
             providerDisplayName: candidate.providerDisplayName,
-            status: .idle,
+            status: status,
             board: .empty,
-            idleForSend: true,
+            idleForSend: status == .idle,
             pendingInteractionKind: nil,
             latestVisibleAssistantPreview: defaultAssistantPreview,
             visibleRowCount: defaultVisibleRowCount,
@@ -149,9 +171,12 @@ final class TestAgentSessionLinkEndpointHost: AgentSessionLinkEndpointHost {
     }
 
     func agentSessionLinkStatusProjection(
-        for _: AgentSessionLinkEndpointCandidate
+        for candidate: AgentSessionLinkEndpointCandidate
     ) -> AgentSessionLinkStatusProjection? {
-        AgentSessionLinkStatusProjection(status: .idle, pendingInteractionKind: nil)
+        AgentSessionLinkStatusProjection(
+            status: statusByEndpoint[candidate.domainEndpoint] ?? .idle,
+            pendingInteractionKind: nil
+        )
     }
 
     func agentSessionLinkInstallObservation(
@@ -173,28 +198,62 @@ final class TestAgentSessionLinkEndpointHost: AgentSessionLinkEndpointHost {
         _ inventory: AgentSessionLinkPromptInventory,
         to endpoint: DomainAgentSessionLinkEndpointIdentity
     ) {
+        if enforcesPromptInventoryHolds, activePromptHoldTokensByEndpoint[endpoint]?.isEmpty == false {
+            return
+        }
         inventoryPublicationCount += 1
         publishedInventoriesByEndpoint[endpoint] = inventory
     }
 
     func agentSessionLinkPublishPassiveStatusNotices(
-        _: AgentSessionLinkPassiveStatusNotices.Snapshot,
-        to _: DomainAgentSessionLinkEndpointIdentity
+        _ snapshot: AgentSessionLinkPassiveStatusNotices.Snapshot,
+        to endpoint: DomainAgentSessionLinkEndpointIdentity
     ) {
         passiveNoticePublicationCount += 1
+        publishedPassiveSnapshotsByEndpoint[endpoint] = snapshot
     }
 
     func agentSessionLinkWithholdPromptInventory(
-        for _: DomainAgentSessionLinkEndpointIdentity
+        for endpoint: DomainAgentSessionLinkEndpointIdentity
     ) -> UInt64? {
-        nil
+        guard enforcesPromptInventoryHolds else { return nil }
+        let token = nextPromptHoldToken
+        nextPromptHoldToken += 1
+        if activePromptHoldTokensByEndpoint[endpoint, default: []].isEmpty {
+            retractedPromptInventoryByEndpoint[endpoint] = publishedInventoriesByEndpoint.removeValue(forKey: endpoint)
+        }
+        activePromptHoldTokensByEndpoint[endpoint, default: []].insert(token)
+        return token
     }
 
     func agentSessionLinkReleasePromptInventoryHold(
-        _: UInt64?,
-        for _: DomainAgentSessionLinkEndpointIdentity,
-        publishing _: AgentSessionLinkPromptInventory?
-    ) {}
+        _ token: UInt64?,
+        for endpoint: DomainAgentSessionLinkEndpointIdentity,
+        publishing inventory: AgentSessionLinkPromptInventory?
+    ) {
+        guard enforcesPromptInventoryHolds, let token else { return }
+        guard var outstanding = activePromptHoldTokensByEndpoint[endpoint], outstanding.contains(token) else {
+            if let inventory {
+                inventoryPublicationCount += 1
+                publishedInventoriesByEndpoint[endpoint] = inventory
+            }
+            return
+        }
+        outstanding.remove(token)
+        if let inventory {
+            committedPromptInventoryByEndpoint[endpoint] = inventory
+        }
+        guard outstanding.isEmpty else {
+            activePromptHoldTokensByEndpoint[endpoint] = outstanding
+            return
+        }
+        activePromptHoldTokensByEndpoint.removeValue(forKey: endpoint)
+        let retracted = retractedPromptInventoryByEndpoint.removeValue(forKey: endpoint)
+        let committed = committedPromptInventoryByEndpoint.removeValue(forKey: endpoint)
+        guard let finalValue = committed ?? retracted else { return }
+        inventoryPublicationCount += 1
+        publishedInventoriesByEndpoint[endpoint] = finalValue
+    }
 
     func agentSessionLinkTranscriptPage(
         for _: AgentSessionLinkEndpointCandidate,

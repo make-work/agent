@@ -811,7 +811,7 @@ extension AgentSessionLinkRuntimeBridge {
         }
         // Only reserveLink can return collateral revocations. Retaining the whole table
         // across a typed restore would force a copy on every reservation insertion.
-        let capturedBookkeeping = pair.level == .manage ? bookkeepingByReference : [:]
+        let capturedBookkeeping = pair.level == .manage ? bookkeepingByReference : AgentSessionLinkBookkeepingStore()
         let reservation: DomainAgentSessionLinkPendingReservation
         var collateralRevocations: [DomainAgentSessionLinkRevocationNotice] = []
         let edit: DomainAgentSessionLinkPairReservation?
@@ -1066,6 +1066,7 @@ extension AgentSessionLinkRuntimeBridge {
         // pre-activation inventory; it resumes and publishes inside this window, and the retraction
         // alone would not stop it.
         let hold = host.agentSessionLinkWithholdPromptInventory(for: observerEndpoint)
+        let targetHold = host.agentSessionLinkWithholdPromptInventory(for: targetEndpoint)
         let disposition: DomainAgentSessionLinkActivationDisposition
         if let edit {
             let observation = DomainAgentSessionLinkObservationSeed(
@@ -1091,6 +1092,7 @@ extension AgentSessionLinkRuntimeBridge {
             guard !stillOwned || automaticProofDrifted() || (edit != nil && !communicationEndpointsMatch(fence.state))
                 || (expectedEndpoints.requiresLiveRecheck && !liveCandidatesStillMatch(expectedEndpoints, pair: pair)) else { return nil }
             host.agentSessionLinkReleasePromptInventoryHold(hold, for: observerEndpoint, publishing: nil)
+            host.agentSessionLinkReleasePromptInventoryHold(targetHold, for: targetEndpoint, publishing: nil)
             await revoke(reference: value.grant.reference, settlesDurableIntent: false)
             return EstablishmentResult(outcome: .failed(.rebinding))
         }
@@ -1103,32 +1105,39 @@ extension AgentSessionLinkRuntimeBridge {
             // published. Awaiting the existing invalidation path keeps the prompt hold across both
             // authority activation and projection application.
             await invalidateToolAdvertisement(forObserverSession: observerEndpoint.sessionID)
+            await invalidateToolAdvertisement(forObserverSession: targetEndpoint.sessionID)
             // Activation and advertisement both suspend. Refresh peer eligibility before
-            // releasing the inventory hold; loss alone does not retire legacy Manage.
+            // releasing the inventory holds; loss alone does not retire legacy Manage.
             await refreshCommunicationEligibility(for: [observerSessionID, targetSessionID])
             if let refusal = await settleStaleLaneActivation(value) { return refusal }
-            host.agentSessionLinkReleasePromptInventoryHold(
-                hold,
-                for: observerEndpoint,
-                publishing: laneAnnotatedPromptInventory(value.observerInventory)
-            )
+            if let hold {
+                let observerPrompt = await buildPromptInventory(for: observerEndpoint) ?? laneAnnotatedPromptInventory(value.observerInventory)
+                host.agentSessionLinkReleasePromptInventoryHold(
+                    hold,
+                    for: observerEndpoint,
+                    publishing: observerPrompt
+                )
+            }
+            if let targetHold {
+                let targetPrompt = await buildPromptInventory(for: targetEndpoint)
+                host.agentSessionLinkReleasePromptInventoryHold(
+                    targetHold,
+                    for: targetEndpoint,
+                    publishing: targetPrompt
+                )
+            }
         case let .rejected(rejection):
-            // The authority already dropped the reservation on every rejection path, so there is no
-            // pending record left to roll back here. *This* write changed no membership, so it
-            // reports no inventory — which is a request to return the endpoint to its pre-fence
-            // value, not an assertion that nothing changed. An overlapping sibling may have committed
-            // meanwhile; the host settles that by revision, so this rejection cannot undo it.
             host.agentSessionLinkReleasePromptInventoryHold(
                 hold,
                 for: observerEndpoint,
                 publishing: nil
             )
-            // The restore hands back the value the first withhold retracted, which is stale if an
-            // ordinary publication was refused while the fence was up — a revocation refresh dropped
-            // there is dropped for good, leaving the endpoint over-reporting a link that is gone.
-            // Re-deriving from the authority after the fence settles is what repairs it; the
-            // activated arm already refreshes for its own reasons, so only this arm needed it.
-            await requestProjectionRefresh(.sessions([observerEndpoint.sessionID]))
+            host.agentSessionLinkReleasePromptInventoryHold(
+                targetHold,
+                for: targetEndpoint,
+                publishing: nil
+            )
+            await requestProjectionRefresh(.sessions([observerEndpoint.sessionID, targetEndpoint.sessionID]))
             bookkeepingByReference.removeValue(forKey: Self.reference(for: reservation))
             return EstablishmentResult(outcome: .rejected(message: Self.message(for: rejection)))
         }
@@ -1873,7 +1882,7 @@ extension AgentSessionLinkRuntimeBridge {
     ///   retirement lane. The caller republishes outside the reentrancy-sensitive section.
     func reconcile(
         after notices: [DomainAgentSessionLinkRevocationNotice],
-        capturedBookkeeping: [DomainAgentSessionLinkReference: ReferenceBookkeeping],
+        capturedBookkeeping: AgentSessionLinkBookkeepingStore,
         refreshingProjections: Bool = true,
         settlesDurableIntent: Bool = true
     ) async {
@@ -1920,6 +1929,7 @@ extension AgentSessionLinkRuntimeBridge {
         }
         await reconcile(afterTargetSessions: Set(notices.filter { !$0.isMessagesPair }.map(\.targetSessionID)))
         await pruneKnownEndpoints(sessionIDs: touched)
+        let departedMessages = Set(notices.filter(\.isMessagesPair).flatMap { [$0.observerEndpoint, $0.targetEndpoint].compactMap(\.self) })
         if !knownMessagesEndpoints.isEmpty {
             let departed = Set(notices.flatMap { [$0.observerEndpoint, $0.targetEndpoint].compactMap(\.self) })
             for endpoint in departed where knownMessagesEndpoints.contains(endpoint) {
@@ -1932,6 +1942,7 @@ extension AgentSessionLinkRuntimeBridge {
             await sweepKnownEndpointsForMembershipRefresh()
             await requestProjectionRefresh(.sessions(touched))
         }
+        if !departedMessages.isEmpty { await refreshCommunicationProjection(for: departedMessages, invalidateCatalog: false) }
         // Every revocation path — manual Stop, lifecycle invalidation, stale-endpoint sweep — funnels
         // through here, so this is the one place that covers losing a link the way the add path covers
         // gaining one.

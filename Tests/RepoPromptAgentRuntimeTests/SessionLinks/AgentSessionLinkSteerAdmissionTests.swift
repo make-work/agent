@@ -158,7 +158,7 @@ final class AgentSessionLinkSteerAdmissionTests: XCTestCase {
             message: "hello"
         )
         XCTAssertTrue(coordination.contains("delegation=\"bounded_coordination\""))
-        XCTAssertTrue(coordination.contains("framing_revision=\"2\""), "plain send framing is unchanged")
+        XCTAssertTrue(coordination.contains("framing_revision=\"3\""), "plain send coordination framing uses revision 3")
         XCTAssertFalse(coordination.contains("user_delegated_management"))
 
         // The input bound holds for whichever framing delivers the message.

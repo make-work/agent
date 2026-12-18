@@ -168,13 +168,15 @@ extension AgentSessionLinkRuntimeBridge {
 
     // MARK: - Projections
 
-    /// Peer membership is already committed in the authority's exact endpoint index. Only
-    /// tool availability consumes this delta here; Messages has no monitor, prompt or status
-    /// rows. Run inline as well as on the lossy feed, without joining the oversight coalescer.
-    func refreshCommunicationProjection(for endpoints: Set<DomainAgentSessionLinkEndpointIdentity>) async {
-        for id in Set(endpoints.map(\.sessionID)) {
-            await toolAdvertisementInvalidator(id)
-        }
+    func refreshCommunicationProjection(
+        for endpoints: Set<DomainAgentSessionLinkEndpointIdentity>,
+        invalidateCatalog: Bool = true
+    ) async {
+        await AgentSessionLinkPeerCommunication.refreshCommunicationProjection(
+            bridge: self,
+            for: endpoints,
+            invalidateCatalog: invalidateCatalog
+        )
     }
 
     /// Coalesces refreshes so a burst of authority events produces one projection pass.
@@ -215,8 +217,31 @@ extension AgentSessionLinkRuntimeBridge {
         }
         let previousCatalog = menuCatalog
         let previousKeys = previousCatalog?.endpoints ?? []
-        let retained = previousKeys.union(projectedEndpoints).union(passiveNoticesByObserver.keys)
-        let snapshot = await authority.presentationSnapshot(additionalEndpoints: retained)
+        let scopedReducers: Set<DomainAgentSessionLinkEndpointIdentity> = switch scope {
+        case .full: Set(passiveNoticesByObserver.keys)
+        case let .sessions(sessionIDs): Set(passiveNoticesByObserver.keys.filter { sessionIDs.contains($0.sessionID) })
+        }
+        let retained = previousKeys.union(projectedEndpoints).union(scopedReducers)
+        var trackedByEndpoint: [DomainAgentSessionLinkEndpointIdentity: Set<DomainAgentSessionLinkEndpointIdentity>] = [:]
+        let monoNow = monotonicNow()
+        for endpoint in scopedReducers {
+            if let tracked = passiveNoticesByObserver[endpoint]?.trackedCommunicationPeerEndpoints(nowMonotonic: monoNow), !tracked.isEmpty {
+                trackedByEndpoint[endpoint] = tracked
+            }
+        }
+        let exclusionSessionIDs: Set<UUID> = switch scope {
+        case .full: Set(retained.map(\.sessionID)).union(bookkeepingByReference.restoredBySessionID.keys)
+        case let .sessions(sessionIDs): sessionIDs
+        }
+        let excludedRefs = AgentSessionLinkPeerCommunication.blockedRestoredReferences(
+            for: exclusionSessionIDs, bridge: self
+        )
+        let snapshot = await authority.presentationSnapshot(
+            additionalEndpoints: retained,
+            communicationPageLimit: AgentSessionLinkPrompts.maximumPromptConnectionRows,
+            trackedPeerEndpointsByEndpoint: trackedByEndpoint,
+            excludingCommunicationReferencesBySessionID: excludedRefs
+        )
         #if DEBUG
             await test_afterPresentationSnapshot?()
         #endif
@@ -242,7 +267,7 @@ extension AgentSessionLinkRuntimeBridge {
         }
         endpoints.formUnion(removed)
         endpoints.formUnion(changedNoticeOwners)
-        endpoints.formUnion(Set(passiveNoticesByObserver.keys).subtracting(snapshot.endpoints))
+        let commByEndpoint = snapshot.communicationSnapshots
         var fullMap: [DomainAgentSessionLinkEndpointIdentity: AgentSessionLinkEndpointCandidate] = [:]
         if scope.isFull {
             // Discovery proves topology without resolving N execution locations. Only exact peers
@@ -275,12 +300,17 @@ extension AgentSessionLinkRuntimeBridge {
             let projection = await makeProjection(
                 for: candidate,
                 inputs: inputs,
+                communication: commByEndpoint[endpoint],
+                queriedCommunicationPeers: trackedByEndpoint[endpoint] ?? [],
+                excludedRestoredReferences: excludedRefs[endpoint.sessionID] ?? [],
                 candidatesByEndpoint: scope.isFull ? fullMap : presentationCandidates(inputs: inputs)
             )
             guard !isFrozenForTermination, self.host === host else { return }
             // An obsolete observer pair cannot discard the other observers in this scoped pass.
             guard let projection else { continue }
-            guard host.agentSessionLinkCandidate(for: endpoint, includeLocation: false) != nil else { continue }
+            guard projection.verifiedLive
+                || host.agentSessionLinkCandidate(for: endpoint, includeLocation: false) != nil
+            else { continue }
             host.agentSessionLinkPublishProjection(projection.props, to: endpoint)
             // Membership holds and inventory revisions remain the publication fence.
             host.agentSessionLinkPublishPromptInventory(projection.promptInventory, to: endpoint)
@@ -435,11 +465,15 @@ extension AgentSessionLinkRuntimeBridge {
         /// Present for every observer that currently holds — or has just stopped holding — a
         /// collectable direct outbound link.
         let passiveNotices: AgentSessionLinkPassiveStatusNotices.Snapshot?
+        let verifiedLive: Bool
     }
 
     private func makeProjection(
         for candidate: AgentSessionLinkEndpointCandidate,
         inputs: DomainAgentSessionLinkEndpointProjectionInputs,
+        communication: DomainAgentSessionLinkAuthority.CommunicationEndpointSnapshot? = nil,
+        queriedCommunicationPeers: Set<DomainAgentSessionLinkEndpointIdentity> = [],
+        excludedRestoredReferences: Set<DomainAgentSessionLinkReference> = [],
         candidatesByEndpoint: [DomainAgentSessionLinkEndpointIdentity: AgentSessionLinkEndpointCandidate]
     ) async -> EndpointProjection? {
         guard !isFrozenForTermination, let host else { return nil }
@@ -462,20 +496,54 @@ extension AgentSessionLinkRuntimeBridge {
         #endif
         // Reconciled here rather than inside the row builder, because this is the only pass that is
         // authoritative about membership *and* status at once.
-        // One post-await snapshot serves both eligibility and app-wide UUID uniqueness. Empty,
-        // unrelated chats need neither. Do not share this freshness-sensitive snapshot across hops.
-        let needsFreshCandidates = passiveNoticesByObserver[candidate.domainEndpoint] != nil
-            || !monitor.statusSamples.isEmpty || !inputs.outbound.items.isEmpty
-        let freshCandidates = needsFreshCandidates ? host.agentSessionLinkCandidates(
-            forSessionIDs: Set(inputs.outbound.items.map(\.targetSessionID)), includeLocation: false
-        ).values.flatMap(\.self) : []
-        let currentCandidate = needsFreshCandidates
+        // Resolve communication drift BEFORE sampling freshness-sensitive host candidates so no
+        // hop occurs between reading `currentCandidate`/`freshBySessionID` and reconciling.
+        guard let resolvedComm = await AgentSessionLinkPeerCommunication.resolveCommunicationAfterProjectionAwait(
+            bridge: self, endpoint: candidate.domainEndpoint, snapshot: communication,
+            queriedBefore: queriedCommunicationPeers, blockedBefore: excludedRestoredReferences
+        ), !isFrozenForTermination, self.host === host else { return nil }
+        let effectiveComm = resolvedComm.snapshot
+        let hasCommunicationPeers = (effectiveComm?.page?.eligiblePeerCount ?? 0) > 0
+        let needsPassiveCandidate = passiveNoticesByObserver[candidate.domainEndpoint] != nil
+            || !monitor.statusSamples.isEmpty
+        let needsFreshCandidates = needsPassiveCandidate
+            || !inputs.outbound.items.isEmpty
+            || hasCommunicationPeers
+            || projectedEndpoints.contains(candidate.domainEndpoint)
+        var lookupIDs = Set(inputs.outbound.items.map(\.targetSessionID))
+        if let commPage = effectiveComm?.page, commPage.eligiblePeerCount > 0 {
+            for peer in commPage.items {
+                lookupIDs.insert(peer.endpoint.sessionID)
+            }
+        }
+        let freshBySessionID: [UUID: [AgentSessionLinkEndpointCandidate]] = needsFreshCandidates && !lookupIDs.isEmpty
+            ? host.agentSessionLinkCandidates(forSessionIDs: lookupIDs, includeLocation: false)
+            : [:]
+        let freshCandidates = freshBySessionID.values.flatMap(\.self)
+        let currentCandidate = needsPassiveCandidate
             ? host.agentSessionLinkCandidate(for: candidate.domainEndpoint, includeLocation: false) : nil
         scheduleReadOnlyApprovals(observer: candidate.domainEndpoint, targetIDs: inputs.outbound.items.map(\.targetSessionID))
+        let communicationPeers: [AgentSessionLinkPassiveStatusNotices.CommunicationPeer] =
+            (effectiveComm?.peers ?? []).map { peer in
+                AgentSessionLinkPassiveStatusNotices.CommunicationPeer(
+                    endpoint: peer.endpoint, references: peer.references, membershipGeneration: peer.membershipGeneration
+                )
+            }
+        let commAvailable = effectiveComm?.isAvailable ?? true
+        let hasActiveCommPeers = (effectiveComm?.page?.eligiblePeerCount ?? 0) > 0
+        let commDeliverable = currentCandidate.map { current in
+            Self.communicationDeliveryIsPermitted(for: current)
+                && communicationToolEnabled()
+                && !host.agentSessionLinkIsExcludedFromOverseerMessages(for: current.domainEndpoint)
+                && !AgentSessionDeletionRegistry.shared.blocksNewOversight(sessionID: current.sessionID)
+                && commAvailable
+                && hasActiveCommPeers
+        } ?? false
         let passiveNotices = reconcilePassiveNotices(
-            for: candidate,
-            samples: monitor.statusSamples,
-            linkSetRevision: inputs.outbound.linkSetRevision,
+            for: candidate, samples: monitor.statusSamples, linkSetRevision: inputs.outbound.linkSetRevision,
+            communicationPeers: communicationPeers, communicationRevision: effectiveComm?.revision ?? 0,
+            communicationDeliverable: commDeliverable, communicationAvailable: commAvailable,
+            hasActiveCommunicationPeers: hasActiveCommPeers, queriedCommunicationPeers: resolvedComm.queriedPeers,
             currentCandidate: currentCandidate,
             localInputSources: inputs.outbound.items.compactMap { item in
                 guard item.capabilities.contains(.read),
@@ -486,13 +554,33 @@ extension AgentSessionLinkRuntimeBridge {
                 )
             }
         )
+        let builtInventory = promptInventory(
+            outbound: inputs.outbound, communication: effectiveComm,
+            freshCandidatesBySessionID: freshBySessionID, freshCandidates: freshCandidates,
+            excludedRestoredReferences: resolvedComm.blocked
+        )
         return EndpointProjection(
             props: monitor.props,
             // Built from the authority inventory, not from the UI rows: those substitute a live
             // candidate's name and status when the grant carries none, and neither substitution may
             // leak into agent-facing prompt text.
-            promptInventory: laneAnnotatedPromptInventory(inputs.outbound, freshCandidates: freshCandidates),
-            passiveNotices: passiveNotices
+            promptInventory: builtInventory,
+            passiveNotices: passiveNotices,
+            verifiedLive: currentCandidate != nil
+        )
+    }
+
+    func promptInventory(
+        outbound: DomainAgentSessionLinkInventory,
+        communication: DomainAgentSessionLinkAuthority.CommunicationEndpointSnapshot?,
+        freshCandidatesBySessionID: [UUID: [AgentSessionLinkEndpointCandidate]],
+        freshCandidates: [AgentSessionLinkEndpointCandidate],
+        excludedRestoredReferences: Set<DomainAgentSessionLinkReference> = []
+    ) -> AgentSessionLinkPromptInventory {
+        AgentSessionLinkPeerCommunication.promptInventory(
+            outbound: outbound, communication: communication, host: host,
+            freshCandidatesBySessionID: freshCandidatesBySessionID, freshCandidates: freshCandidates,
+            excludedRestoredReferences: excludedRestoredReferences
         )
     }
 

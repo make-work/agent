@@ -774,6 +774,10 @@ import SwiftUI
             debugBeforeCatalogResponseCommitForTesting = hook
         }
 
+        func debugSetBeforeSessionLinkCatalogRevalidationForTesting(_ hook: (@Sendable () async -> Void)?) {
+            debugBeforeSessionLinkCatalogRevalidationForTesting = hook
+        }
+
         func debugHasRunCatalogState(for runID: UUID) -> Bool {
             runCatalogObservationByRunID[runID] != nil || runCatalogWaitersByRunID[runID] != nil
                 || runCatalogCausalWatermarkByRunID[runID] != nil

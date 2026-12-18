@@ -30,9 +30,13 @@ package enum AgentSessionLinkProviderInputRelease {
     package struct Proof {
         package var periodicQuiet: PeriodicQuietProof?
         package let claim: AgentSessionLinkOutboundPromptClaim?
-        fileprivate let authorized: Bool
+        /// Legacy Bool fallback only for unit tests that supply a Bool `readProof` closure.
+        fileprivate let legacyReadAuthorized: Bool
+        fileprivate let enforcesMembershipProof: Bool
+        fileprivate let readAuthorizations: [DomainAgentSessionLinkCommitAuthorization]?
         fileprivate let managedAuthorizations: [DomainAgentSessionManagedObservationRequirement: DomainAgentSessionLinkCommitAuthorization]?
-        fileprivate let withdrawal: DomainOverseerMessageWithdrawal?
+        fileprivate let messageProof: DomainAgentSessionLinkMessageProof?
+        fileprivate let membershipProof: DomainAgentSessionLinkMembershipProof?
 
         package var routineQuietMode: AgentQuietCheckInMode? {
             periodicQuiet?.provider.quietMode ?? claim?.routineQuietMode
@@ -40,46 +44,190 @@ package enum AgentSessionLinkProviderInputRelease {
 
         package func replacingClaim(_ replacement: AgentSessionLinkOutboundPromptClaim?) -> Proof {
             let retainedProof = periodicQuiet.flatMap { proof -> PeriodicQuietProof? in
-                guard replacement?.passive?.receipt.deliveredAttentionOccurrences.isEmpty != false,
+                guard replacement?.overseerMessage == nil,
+                      replacement?.passive?.receipt.deliveredAttentionOccurrences.isEmpty != false,
                       AgentSessionLinkPrompts.periodicQuietSuffix(for: proof.provider, after: replacement?.fragment) != nil
                 else { return nil }
                 return proof
             }
+            let sameLocalInput = replacement?.localInput == claim?.localInput
+            let sameMembership = replacement?.membership == claim?.membership
             return Proof(
                 periodicQuiet: retainedProof,
-                claim: replacement, authorized: authorized && replacement?.localInput == claim?.localInput,
+                claim: replacement,
+                legacyReadAuthorized: legacyReadAuthorized && sameLocalInput,
+                enforcesMembershipProof: enforcesMembershipProof,
+                readAuthorizations: sameLocalInput ? readAuthorizations : nil,
                 managedAuthorizations: managedAuthorizations,
-                withdrawal: replacement?.overseerMessage == claim?.overseerMessage ? withdrawal : nil
+                messageProof: replacement?.overseerMessage == claim?.overseerMessage ? messageProof : nil,
+                membershipProof: sameMembership ? membershipProof : nil
             )
         }
 
-        fileprivate func permitsManagedMetadata(_ candidate: AgentSessionLinkOutboundPromptClaim) -> Bool {
-            guard !candidate.managedMetadataRequirements.isEmpty else { return true }
-            guard !Task.isCancelled, let managedAuthorizations else { return false }
-            // Reordering or removing rows does not require new authority. A newly added exact
-            // requirement still fails closed until a later dispatch proves it.
-            return candidate.managedMetadataRequirements.allSatisfy { requirement in
-                guard let authorization = managedAuthorizations[requirement] else { return false }
+        fileprivate func resolvedManagedAuthorizations(
+            for candidate: AgentSessionLinkOutboundPromptClaim
+        ) -> [DomainAgentSessionLinkCommitAuthorization]? {
+            guard !candidate.managedMetadataRequirements.isEmpty else { return [] }
+            guard !Task.isCancelled, let managedAuthorizations else { return nil }
+            var result: [DomainAgentSessionLinkCommitAuthorization] = []
+            result.reserveCapacity(candidate.managedMetadataRequirements.count)
+            for requirement in candidate.managedMetadataRequirements {
+                guard let authorization = managedAuthorizations[requirement] else { return nil }
                 let lease = authorization.lease
-                return lease.observer == candidate.observerEndpoint && lease.target == requirement.target
-                    && lease.linkID == requirement.reference.linkID && lease.linkGeneration == requirement.reference.generation
-                    && lease.capability == .manage && (try? authorization.withAuthorization { true }) == true
+                guard lease.observer == candidate.observerEndpoint,
+                      lease.target == requirement.target,
+                      lease.linkID == requirement.reference.linkID,
+                      lease.linkGeneration == requirement.reference.generation,
+                      lease.capability == .manage else { return nil }
+                result.append(authorization)
             }
+            return result
         }
 
-        fileprivate func permitsOverseerMessage(
-            _ candidate: AgentSessionLinkOutboundPromptClaim,
+        fileprivate func resolvedMembershipProof(
+            for candidate: AgentSessionLinkOutboundPromptClaim,
+            stillAuthorized: (AgentSessionLinkOutboundPromptClaim.MembershipComponent) -> Bool
+        ) -> (required: Bool, proof: DomainAgentSessionLinkMembershipProof?) {
+            guard let membership = candidate.membership, membership.kind == .inventory else {
+                return (false, nil)
+            }
+            guard !Task.isCancelled, stillAuthorized(membership) else {
+                return (true, nil)
+            }
+            let mustProve = enforcesMembershipProof || membership.hasConnections || membershipProof != nil
+            guard mustProve else {
+                return (false, nil)
+            }
+            guard let membershipProof,
+                  let observerEndpoint = candidate.observerEndpoint,
+                  membershipProof.endpoint == observerEndpoint,
+                  membershipProof.communicationRevision == membership.communicationRevision,
+                  membershipProof.outboundLinkSetRevision == membership.linkSetRevision,
+                  membershipProof.requiresConnections == membership.hasConnections,
+                  membershipProof.requiresOutbound == membership.hasOutboundLinks,
+                  Set(membership.renderedPeerSessionIDs).isSubset(of: Set(membershipProof.renderedPeerSessionIDs)),
+                  Set(membership.renderedOutboundReferences).isSubset(of: Set(membershipProof.renderedOutboundReferences))
+            else {
+                return (true, nil)
+            }
+            return (true, membershipProof)
+        }
+
+        fileprivate func resolvedMessageProof(
+            for candidate: AgentSessionLinkOutboundPromptClaim,
             allowed: Bool,
             stillAuthorized: (AgentSessionLinkOutboundPromptClaim.OverseerMessageComponent) -> Bool
+        ) -> (required: Bool, proof: DomainAgentSessionLinkMessageProof?) {
+            guard let message = candidate.overseerMessage else { return (false, nil) }
+            guard !Task.isCancelled,
+                  allowed,
+                  let messageProof,
+                  claim?.overseerMessage == message,
+                  candidate.observerEndpoint == message.observerEndpoint,
+                  messageProof.matches(
+                      reference: message.reference,
+                      recipient: message.observerEndpoint,
+                      source: message.sourceEndpoint,
+                      direction: message.proofDirection,
+                      membershipGeneration: message.membershipGeneration
+                  ),
+                  stillAuthorized(message),
+                  !Task.isCancelled
+            else {
+                return (true, nil)
+            }
+            return (true, messageProof)
+        }
+
+        fileprivate func resolvedReadAuthorizations(
+            for candidate: AgentSessionLinkOutboundPromptClaim
+        ) -> (permitted: Bool, authorizations: [DomainAgentSessionLinkCommitAuthorization]) {
+            guard let decoration = candidate.localInput else { return (true, []) }
+            guard !Task.isCancelled, candidate == claim else { return (false, []) }
+            if let readAuthorizations {
+                guard let observer = candidate.observerEndpoint else { return (false, []) }
+                let expected = Set(decoration.requirements.map {
+                    DomainAgentSessionReadDisclosureRequirement(
+                        observer: observer,
+                        target: $0.offer.range.target,
+                        reference: $0.offer.range.reference
+                    )
+                })
+                let provided = Set(readAuthorizations.map {
+                    DomainAgentSessionReadDisclosureRequirement(
+                        observer: $0.lease.observer,
+                        target: $0.lease.target,
+                        reference: .init(linkID: $0.lease.linkID, generation: $0.lease.linkGeneration)
+                    )
+                })
+                guard expected.isSubset(of: provided),
+                      readAuthorizations.allSatisfy({ $0.lease.capability == .read })
+                else { return (false, []) }
+                return (true, readAuthorizations)
+            }
+            return (legacyReadAuthorized, [])
+        }
+
+        fileprivate func permitsManagedMetadata(
+            _ candidate: AgentSessionLinkOutboundPromptClaim
         ) -> Bool {
-            guard let message = candidate.overseerMessage else { return true }
-            guard !Task.isCancelled, allowed, let withdrawal,
-                  claim?.overseerMessage == message, candidate.observerEndpoint == message.observerEndpoint,
-                  stillAuthorized(message), !Task.isCancelled
-            else { return false }
-            return withdrawal.messageStillLive(
-                reference: message.reference, observer: message.observerEndpoint, source: message.sourceEndpoint
+            guard !candidate.managedMetadataRequirements.isEmpty else { return true }
+            guard let managed = resolvedManagedAuthorizations(for: candidate) else { return false }
+            return (try? DomainAgentSessionLinkHandoffProof.withValidatedProofs(
+                message: nil,
+                membership: nil,
+                commitAuthorizations: managed
+            ) { true }) == true
+        }
+
+        /// Synchronously revalidates the entire proof set together under deduplicated, stably ordered
+        /// nonrecursive locks, running `body` while all required fences/consents/elevations are held.
+        fileprivate func withValidatedClaim<T>(
+            _ candidate: AgentSessionLinkOutboundPromptClaim,
+            includeMessage: Bool,
+            includeRead: Bool,
+            allowsOverseerMessages: Bool,
+            isOverseerMessageStillAuthorized: (AgentSessionLinkOutboundPromptClaim.OverseerMessageComponent) -> Bool,
+            isMembershipStillAuthorized: (AgentSessionLinkOutboundPromptClaim.MembershipComponent) -> Bool,
+            _ body: () -> T?
+        ) -> T? {
+            guard !Task.isCancelled else { return nil }
+            guard let managed = resolvedManagedAuthorizations(for: candidate) else { return nil }
+            let membershipResolution = resolvedMembershipProof(
+                for: candidate,
+                stillAuthorized: isMembershipStillAuthorized
             )
+            if membershipResolution.required, membershipResolution.proof == nil {
+                return nil
+            }
+            var messageToValidate: DomainAgentSessionLinkMessageProof?
+            if includeMessage {
+                let messageResolution = resolvedMessageProof(
+                    for: candidate,
+                    allowed: allowsOverseerMessages,
+                    stillAuthorized: isOverseerMessageStillAuthorized
+                )
+                if messageResolution.required, messageResolution.proof == nil {
+                    return nil
+                }
+                messageToValidate = messageResolution.proof
+            }
+            var allCommitAuthorizations = managed
+            if includeRead {
+                let readResolution = resolvedReadAuthorizations(for: candidate)
+                guard readResolution.permitted else { return nil }
+                allCommitAuthorizations.append(contentsOf: readResolution.authorizations)
+            }
+            if messageToValidate == nil, membershipResolution.proof == nil, allCommitAuthorizations.isEmpty {
+                return body()
+            }
+            return (try? DomainAgentSessionLinkHandoffProof.withValidatedProofs(
+                message: messageToValidate,
+                membership: membershipResolution.proof,
+                commitAuthorizations: allCommitAuthorizations
+            ) {
+                body()
+            }) ?? nil
         }
     }
 
@@ -155,10 +303,59 @@ package enum AgentSessionLinkProviderInputRelease {
         }
     }
 
+    /// Production proof gatherer returning lock-backed proofs for every required component,
+    /// including dual-revision and zero-row inventory membership proofs.
+    package static func prove(
+        _ claim: AgentSessionLinkOutboundPromptClaim?,
+        managedProof: (DomainAgentSessionLinkEndpointIdentity, [DomainAgentSessionManagedObservationRequirement]) async -> [DomainAgentSessionLinkCommitAuthorization]? = { _, _ in nil },
+        messageProof: (AgentSessionLinkOutboundPromptClaim.OverseerMessageComponent) async -> DomainAgentSessionLinkMessageProof? = { _ in nil },
+        membershipProof: (DomainAgentSessionLinkEndpointIdentity, AgentSessionLinkOutboundPromptClaim.MembershipComponent) async -> DomainAgentSessionLinkMembershipProof? = { _, _ in nil },
+        enforcesMembershipProof: Bool = true,
+        readAuthorizations: (AgentSessionLinkLocalInputDecoration) async -> [DomainAgentSessionLinkCommitAuthorization]?
+    ) async -> Proof {
+        var managedAuthorizations: [DomainAgentSessionManagedObservationRequirement: DomainAgentSessionLinkCommitAuthorization]?
+        if let claim, !claim.managedMetadataRequirements.isEmpty, let observer = claim.observerEndpoint,
+           let issued = await managedProof(observer, claim.managedMetadataRequirements)
+        {
+            managedAuthorizations = Dictionary(issued.map {
+                (.init(reference: .init(linkID: $0.lease.linkID, generation: $0.lease.linkGeneration), target: $0.lease.target), $0)
+            }, uniquingKeysWith: { first, _ in first })
+        }
+        let capturedMessageProof: DomainAgentSessionLinkMessageProof? = if let message = claim?.overseerMessage {
+            await messageProof(message)
+        } else {
+            nil
+        }
+        let capturedMembershipProof: DomainAgentSessionLinkMembershipProof? =
+            if let membership = claim?.membership, membership.kind == .inventory,
+            let observer = claim?.observerEndpoint,
+            enforcesMembershipProof || membership.hasConnections {
+                await membershipProof(observer, membership)
+            } else {
+                nil
+            }
+        let capturedReadAuthorizations: [DomainAgentSessionLinkCommitAuthorization]? = if let decoration = claim?.localInput {
+            await readAuthorizations(decoration)
+        } else {
+            nil
+        }
+        return Proof(
+            claim: claim,
+            legacyReadAuthorized: false,
+            enforcesMembershipProof: enforcesMembershipProof,
+            readAuthorizations: Task.isCancelled ? nil : capturedReadAuthorizations,
+            managedAuthorizations: Task.isCancelled ? nil : managedAuthorizations,
+            messageProof: Task.isCancelled ? nil : capturedMessageProof,
+            membershipProof: Task.isCancelled ? nil : capturedMembershipProof
+        )
+    }
+
+    /// Compatibility overload for existing unit tests using Bool read proof and withdrawal closure.
     package static func prove(
         _ claim: AgentSessionLinkOutboundPromptClaim?,
         managedProof: (DomainAgentSessionLinkEndpointIdentity, [DomainAgentSessionManagedObservationRequirement]) async -> [DomainAgentSessionLinkCommitAuthorization]? = { _, _ in nil },
         overseerMessageProof: (AgentSessionLinkOutboundPromptClaim.OverseerMessageComponent) async -> DomainOverseerMessageWithdrawal? = { _ in nil },
+        membershipProof: ((DomainAgentSessionLinkEndpointIdentity, AgentSessionLinkOutboundPromptClaim.MembershipComponent) async -> DomainAgentSessionLinkMembershipProof?)? = nil,
         readProof: (AgentSessionLinkLocalInputDecoration) async -> Bool
     ) async -> Proof {
         var managedAuthorizations: [DomainAgentSessionManagedObservationRequirement: DomainAgentSessionLinkCommitAuthorization]?
@@ -174,6 +371,13 @@ package enum AgentSessionLinkProviderInputRelease {
         } else {
             nil
         }
+        let capturedMembershipProof: DomainAgentSessionLinkMembershipProof? =
+            if let membershipProof, let membership = claim?.membership, membership.kind == .inventory,
+            let observer = claim?.observerEndpoint {
+                await membershipProof(observer, membership)
+            } else {
+                nil
+            }
         let authorized: Bool = if let decoration = claim?.localInput {
             await readProof(decoration)
         } else {
@@ -181,63 +385,81 @@ package enum AgentSessionLinkProviderInputRelease {
         }
         return Proof(
             claim: claim,
-            authorized: authorized && !Task.isCancelled,
-            managedAuthorizations: managedAuthorizations,
-            withdrawal: Task.isCancelled ? nil : withdrawal
+            legacyReadAuthorized: authorized && !Task.isCancelled,
+            enforcesMembershipProof: membershipProof != nil,
+            readAuthorizations: nil,
+            managedAuthorizations: Task.isCancelled ? nil : managedAuthorizations,
+            messageProof: Task.isCancelled ? nil : withdrawal.map { .overseer($0) },
+            membershipProof: Task.isCancelled ? nil : capturedMembershipProof
         )
     }
 
-    /// Recovery reuses already accepted bytes, not whatever content remains owed. Callers pass
-    /// the existing epoch/inventory reuse decision after their final suspension; live Manage
-    /// and overseer-message fences (Computer Use wall + exact link) are checked here even when
-    /// no passive row or pending claim remains.
+    /// Recovery reuses already accepted bytes, not whatever content remains owed. Revalidates the
+    /// whole proof set synchronously together under deduplicated fences; strips a revoked message
+    /// and revalidates any reduced claim at the same boundary.
     package static func handoffAcceptedReplay(
         _ claim: AgentSessionLinkOutboundPromptClaim?, proof: Proof?, isCurrent: Bool,
         requiresLaneBatch: Bool,
         allowsOverseerMessages: Bool = false,
         isOverseerMessageStillAuthorized: (AgentSessionLinkOutboundPromptClaim.OverseerMessageComponent) -> Bool = { _ in false },
+        isMembershipStillAuthorized: (AgentSessionLinkOutboundPromptClaim.MembershipComponent) -> Bool = { _ in true },
         wakeClaimSupportsAdmission: (AgentSessionLinkOutboundPromptClaim) -> Bool = { _ in false }
     ) -> ReleasedDispatchContext {
-        guard let claim, isCurrent, claim.localInput == nil,
-              claim.managedMetadataRequirements.isEmpty || proof?.permitsManagedMetadata(claim) == true
-        else {
+        guard let claim, isCurrent, claim.localInput == nil else {
             return ReleasedDispatchContext(claim: nil, fragment: nil, mustAbortDispatch: requiresLaneBatch, disclosedLocalInputs: false)
         }
-        var releasedClaim: AgentSessionLinkOutboundPromptClaim? = claim
-        if claim.overseerMessage != nil {
-            let permitted = proof?.permitsOverseerMessage(
-                claim, allowed: allowsOverseerMessages, stillAuthorized: isOverseerMessageStillAuthorized
-            ) == true
-            if !permitted {
-                let stripped = claim.strippingOverseerMessage
-                if requiresLaneBatch {
-                    guard let stripped, stripped.passive != nil,
-                          stripped.managedMetadataRequirements.isEmpty || proof?.permitsManagedMetadata(stripped) == true,
-                          wakeClaimSupportsAdmission(stripped)
-                    else {
-                        return ReleasedDispatchContext(claim: nil, fragment: nil, mustAbortDispatch: true, disclosedLocalInputs: false)
+        let effectiveProof = proof ?? Proof(
+            claim: nil, legacyReadAuthorized: false, enforcesMembershipProof: false, readAuthorizations: nil,
+            managedAuthorizations: nil, messageProof: nil, membershipProof: nil
+        )
+        if let validated = effectiveProof.withValidatedClaim(
+            claim,
+            includeMessage: true,
+            includeRead: false,
+            allowsOverseerMessages: allowsOverseerMessages,
+            isOverseerMessageStillAuthorized: isOverseerMessageStillAuthorized,
+            isMembershipStillAuthorized: isMembershipStillAuthorized,
+            { () -> ReleasedDispatchContext? in
+                if requiresLaneBatch, !wakeClaimSupportsAdmission(claim) {
+                    return ReleasedDispatchContext(claim: nil, fragment: nil, mustAbortDispatch: true, disclosedLocalInputs: false)
+                }
+                return ReleasedDispatchContext(claim: claim, fragment: claim.fragment, mustAbortDispatch: false, disclosedLocalInputs: false)
+            }
+        ) {
+            return validated
+        }
+        if claim.overseerMessage != nil, let stripped = claim.strippingOverseerMessage {
+            if let validatedStripped = effectiveProof.withValidatedClaim(
+                stripped,
+                includeMessage: false,
+                includeRead: false,
+                allowsOverseerMessages: allowsOverseerMessages,
+                isOverseerMessageStillAuthorized: isOverseerMessageStillAuthorized,
+                isMembershipStillAuthorized: isMembershipStillAuthorized,
+                { () -> ReleasedDispatchContext? in
+                    if requiresLaneBatch {
+                        guard stripped.passive != nil, wakeClaimSupportsAdmission(stripped) else {
+                            return ReleasedDispatchContext(claim: nil, fragment: nil, mustAbortDispatch: true, disclosedLocalInputs: false)
+                        }
                     }
                     return ReleasedDispatchContext(claim: stripped, fragment: stripped.fragment, mustAbortDispatch: false, disclosedLocalInputs: false)
                 }
-                releasedClaim = stripped
+            ) {
+                return validatedStripped
             }
         }
-        if requiresLaneBatch {
-            guard let finalClaim = releasedClaim, wakeClaimSupportsAdmission(finalClaim) else {
-                return ReleasedDispatchContext(claim: nil, fragment: nil, mustAbortDispatch: true, disclosedLocalInputs: false)
-            }
-            return ReleasedDispatchContext(claim: finalClaim, fragment: finalClaim.fragment, mustAbortDispatch: false, disclosedLocalInputs: false)
-        }
-        return ReleasedDispatchContext(claim: releasedClaim, fragment: releasedClaim?.fragment, mustAbortDispatch: false, disclosedLocalInputs: false)
+        return ReleasedDispatchContext(claim: nil, fragment: nil, mustAbortDispatch: requiresLaneBatch, disclosedLocalInputs: false)
     }
 
-    /// All synchronous checks and consumption happen in this same MainActor turn. Failed optional
-    /// authorization is baseline fallback, never an exception or a new dispatch refusal.
+    /// All synchronous checks and consumption happen inside one unified proof boundary in this same
+    /// MainActor turn. Failed optional authorization degrades to a revalidated safe subset or omits
+    /// the supplement on an independent turn; auto-wakes abort if their cause disappeared.
     package static func handoff(
         original: AgentSessionLinkOutboundPromptClaim?,
         proof: Proof,
         allowsOverseerMessages: Bool = false,
         isOverseerMessageStillAuthorized: (AgentSessionLinkOutboundPromptClaim.OverseerMessageComponent) -> Bool = { _ in false },
+        isMembershipStillAuthorized: (AgentSessionLinkOutboundPromptClaim.MembershipComponent) -> Bool = { _ in true },
         wakeClaimSupportsAdmission: (AgentSessionLinkOutboundPromptClaim) -> Bool = { _ in false },
         current: () -> AgentSessionLinkPromptClaimOutcome,
         isPending: (AgentSessionLinkOutboundPromptClaim) -> Bool,
@@ -247,14 +469,18 @@ package enum AgentSessionLinkProviderInputRelease {
             return ReleasedDispatchContext(claim: nil, fragment: nil, mustAbortDispatch: false, disclosedLocalInputs: false)
         }
         guard proof.permitsManagedMetadata(original) else {
-            return ReleasedDispatchContext(claim: nil, fragment: nil, mustAbortDispatch: original.dispatchID.isAutoWakeFamily, disclosedLocalInputs: false)
+            return ReleasedDispatchContext(
+                claim: nil,
+                fragment: nil,
+                mustAbortDispatch: original.dispatchID.isAutoWakeFamily,
+                disclosedLocalInputs: false
+            )
         }
-        // Manage proof and overseer-message proof suspend and cover only their respective rows.
-        // Reclaim the entire pending batch afterwards so watch rows, observer eligibility, and the
-        // Computer Use wall cannot be bypassed. Already accepted recovery uses handoffAcceptedReplay.
         if original.managedMetadataRequirements.isEmpty,
-           original.localInput == nil, original.routineQuietMode == nil,
+           original.localInput == nil,
+           original.routineQuietMode == nil,
            original.overseerMessage == nil,
+           !proof.enforcesMembershipProof && original.membership?.hasConnections != true,
            !original.dispatchID.isAutoWakeFamily || isPending(original)
         {
             return ReleasedDispatchContext(claim: original, fragment: original.fragment, mustAbortDispatch: false, disclosedLocalInputs: false)
@@ -263,42 +489,96 @@ package enum AgentSessionLinkProviderInputRelease {
         guard !outcome.mustAbortDispatch else {
             return ReleasedDispatchContext(claim: nil, fragment: nil, mustAbortDispatch: true, disclosedLocalInputs: false)
         }
-        var chosen = outcome.claim
-        if let candidate = chosen, !proof.permitsManagedMetadata(candidate) {
+        guard let candidate = outcome.claim else {
             return ReleasedDispatchContext(claim: nil, fragment: nil, mustAbortDispatch: original.dispatchID.isAutoWakeFamily, disclosedLocalInputs: false)
         }
-        if let candidate = chosen, candidate.overseerMessage != nil {
-            let permitted = proof.permitsOverseerMessage(
-                candidate, allowed: allowsOverseerMessages, stillAuthorized: isOverseerMessageStillAuthorized
-            )
-            if !permitted {
-                let stripped = candidate.strippingOverseerMessage
-                if original.dispatchID.isAutoWakeFamily {
-                    guard let stripped, stripped.passive != nil,
-                          wakeClaimSupportsAdmission(stripped)
-                    else {
-                        return ReleasedDispatchContext(claim: nil, fragment: nil, mustAbortDispatch: true, disclosedLocalInputs: false)
+        let isAutoWake = original.dispatchID.isAutoWakeFamily
+        let requiresWakeAdmissionCheck = isAutoWake && (original.overseerMessage != nil || candidate.overseerMessage != nil)
+
+        // 1. If optional Read decoration is present on the unchanged original claim, attempt full
+        // synchronous handoff (message + membership + managed + Read) together under one lock set.
+        if let decoration = original.localInput, candidate == original {
+            if let upgraded = proof.withValidatedClaim(
+                original,
+                includeMessage: true,
+                includeRead: true,
+                allowsOverseerMessages: allowsOverseerMessages,
+                isOverseerMessageStillAuthorized: isOverseerMessageStillAuthorized,
+                isMembershipStillAuthorized: isMembershipStillAuthorized,
+                { () -> ReleasedDispatchContext? in
+                    if requiresWakeAdmissionCheck, !wakeClaimSupportsAdmission(original) {
+                        return nil
                     }
+                    guard isPending(original), consume(decoration) else { return nil }
+                    return ReleasedDispatchContext(
+                        claim: original,
+                        fragment: decoration.fragment,
+                        mustAbortDispatch: false,
+                        disclosedLocalInputs: true,
+                        routineQuietMode: original.routineQuietMode
+                    )
                 }
-                chosen = stripped
+            ) {
+                return upgraded
             }
         }
-        if original.dispatchID.isAutoWakeFamily, let candidate = chosen,
-           original.overseerMessage != nil || candidate.overseerMessage != nil,
-           !wakeClaimSupportsAdmission(candidate)
-        {
-            return ReleasedDispatchContext(claim: nil, fragment: nil, mustAbortDispatch: true, disclosedLocalInputs: false)
+
+        // 2. Attempt full baseline handoff (message + membership + managed) synchronously together.
+        if let baseline = proof.withValidatedClaim(
+            candidate,
+            includeMessage: true,
+            includeRead: false,
+            allowsOverseerMessages: allowsOverseerMessages,
+            isOverseerMessageStillAuthorized: isOverseerMessageStillAuthorized,
+            isMembershipStillAuthorized: isMembershipStillAuthorized,
+            { () -> ReleasedDispatchContext? in
+                if requiresWakeAdmissionCheck, !wakeClaimSupportsAdmission(candidate) {
+                    return ReleasedDispatchContext(claim: nil, fragment: nil, mustAbortDispatch: true, disclosedLocalInputs: false)
+                }
+                return ReleasedDispatchContext(
+                    claim: candidate,
+                    fragment: candidate.fragment,
+                    mustAbortDispatch: false,
+                    disclosedLocalInputs: false,
+                    routineQuietMode: candidate.routineQuietMode
+                )
+            }
+        ) {
+            return baseline
         }
-        guard let decoration = original.localInput else {
-            return ReleasedDispatchContext(claim: chosen, fragment: chosen?.fragment, mustAbortDispatch: false, disclosedLocalInputs: false, routineQuietMode: chosen?.routineQuietMode)
+
+        // 3. If the candidate carried a message whose proof was revoked, strip the message and
+        // revalidate the reduced claim (membership + managed) synchronously at the same boundary.
+        if candidate.overseerMessage != nil, let stripped = candidate.strippingOverseerMessage {
+            if let reduced = proof.withValidatedClaim(
+                stripped,
+                includeMessage: false,
+                includeRead: false,
+                allowsOverseerMessages: allowsOverseerMessages,
+                isOverseerMessageStillAuthorized: isOverseerMessageStillAuthorized,
+                isMembershipStillAuthorized: isMembershipStillAuthorized,
+                { () -> ReleasedDispatchContext? in
+                    if isAutoWake {
+                        guard stripped.passive != nil, wakeClaimSupportsAdmission(stripped) else {
+                            return ReleasedDispatchContext(claim: nil, fragment: nil, mustAbortDispatch: true, disclosedLocalInputs: false)
+                        }
+                    }
+                    return ReleasedDispatchContext(
+                        claim: stripped,
+                        fragment: stripped.fragment,
+                        mustAbortDispatch: false,
+                        disclosedLocalInputs: false,
+                        routineQuietMode: stripped.routineQuietMode
+                    )
+                }
+            ) {
+                return reduced
+            }
         }
-        if chosen == original, proof.claim == original, proof.authorized,
-           !Task.isCancelled, isPending(original), consume(decoration)
-        {
-            return ReleasedDispatchContext(claim: original, fragment: decoration.fragment, mustAbortDispatch: false, disclosedLocalInputs: true, routineQuietMode: original.routineQuietMode)
-        }
-        // Includes drift, concurrent consumption, accepted replay, revoked Read and edited content.
-        // Reclaim once after the proof hop; the new claim's optional decoration is never upgraded.
-        return ReleasedDispatchContext(claim: chosen, fragment: chosen?.fragment, mustAbortDispatch: false, disclosedLocalInputs: false, routineQuietMode: chosen?.routineQuietMode)
+
+        // 4. No safe subset could be proved (e.g., revoked managed metadata, stale peer row in
+        // membership, or sole message lost). Omit the entire supplement on an independent turn;
+        // abort an auto-wake turn that depended on the lost cause.
+        return ReleasedDispatchContext(claim: nil, fragment: nil, mustAbortDispatch: isAutoWake, disclosedLocalInputs: false)
     }
 }

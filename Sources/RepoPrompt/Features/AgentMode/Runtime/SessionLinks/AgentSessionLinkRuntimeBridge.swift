@@ -70,7 +70,9 @@ final class AgentSessionLinkRuntimeBridge {
         }
 
         var isFull: Bool {
-            if case .full = self { return true }
+            if case .full = self {
+                return true
+            }
             return false
         }
     }
@@ -100,7 +102,9 @@ final class AgentSessionLinkRuntimeBridge {
         func noteActivity(_ date: Date?) -> Date? {
             guard let date else { return activityHighWater }
             if let activityHighWater {
-                if date > activityHighWater { self.activityHighWater = date }
+                if date > activityHighWater {
+                    self.activityHighWater = date
+                }
             } else {
                 activityHighWater = date
             }
@@ -329,32 +333,10 @@ final class AgentSessionLinkRuntimeBridge {
     /// Delegation-scope state (an authority *input* to oversight; it owns none of the four owners'
     /// responsibilities). Like `intentStore`, its durable store is installed by app composition.
     let delegationScopes: DelegationScopeRuntime
-    private var scopedLinkConsentInstalled = false
+    var scopedLinkConsentInstalled = false
 
     func ensureScopedLinkConsent() async -> Bool {
-        if !scopedLinkConsentInstalled {
-            scopedLinkConsentInstalled = true
-            delegationScopes.liveScopesDidChange = { [weak self] in
-                Task { @MainActor [weak self] in
-                    guard let self, !isFrozenForTermination else { return }
-                    // Includes the existing expiry timer; peer reads never repair stale consent.
-                    _ = await authority.refreshCommunicationConsent()
-                    noteTopologyMayHaveChanged()
-                }
-            }
-            delegationScopes.scopesDidInvalidate = { [weak self] ids in
-                Task { @MainActor [weak self] in
-                    guard let self, !isFrozenForTermination else { return }
-                    let captured = bookkeepingByReference
-                    let notices = await authority.revokeLinks(sourceScopeIDs: ids)
-                    await reconcile(after: notices, capturedBookkeeping: captured)
-                }
-            }
-        }
-        await authority.installCapabilityElevation(delegationScopes.authorization.linkCapabilityElevation)
-        guard await authority.installScopeConsent(delegationScopes.linkConsent) else { return false }
-        _ = await authority.refreshCommunicationConsent()
-        return true
+        await AgentSessionLinkPeerCommunication.ensureScopedLinkConsent(bridge: self)
     }
 
     /// Durable worktree ownership for delegated worktree creation/release; installed at launch.
@@ -508,7 +490,11 @@ final class AgentSessionLinkRuntimeBridge {
     /// establishment, and compensation. This is distinct from the retirement lane so Stop can still
     /// settle an in-flight establishment without deadlocking its rollback.
     var pairEstablishmentBarriers: [AgentSessionOversightIntent: PairEstablishmentLane] = [:]
-    var bookkeepingByReference: [DomainAgentSessionLinkReference: ReferenceBookkeeping] = [:]
+    var bookkeepingByReference = AgentSessionLinkBookkeepingStore()
+    var lastPublishedCommunicationSurfaceByEndpoint: [DomainAgentSessionLinkEndpointIdentity: AgentSessionLinkPeerCommunication.SurfaceStamp] = [:]
+    #if DEBUG
+        var test_afterListPeersAuthorityRead: (() async -> Void)?
+    #endif
     /// Process-memory, observer-local unread baselines. Never persisted and never agent-visible.
     var monitorSeenByReference: [DomainAgentSessionLinkReference: MonitorSeenRecord] = [:]
 
@@ -742,7 +728,9 @@ final class AgentSessionLinkRuntimeBridge {
         if state == "saved" {
             persistencePresentation.availability = await intentStore.persistenceMode == .enabled ? .ready : .dormant
             persistencePresentation.dismissWarnings(ids: ["oversight.continuity.save"])
-            if let detail { persistencePresentation.appendWarning(id: "oversight.continuity.recovery", message: detail) }
+            if let detail {
+                persistencePresentation.appendWarning(id: "oversight.continuity.recovery", message: detail)
+            }
         } else if state == "pending" {
             persistencePresentation.availability = .saving
         } else if state == "not_persisted" {
@@ -756,7 +744,9 @@ final class AgentSessionLinkRuntimeBridge {
     // MARK: - Attachment
 
     func attach(host: AgentSessionLinkEndpointHost) {
-        if self.host !== host { invalidateMenuCatalog() }
+        if self.host !== host {
+            invalidateMenuCatalog()
+        }
         self.host = host
         AgentSessionLinkInvalidationSink.invalidateBinding = { [weak self] windowID, tabID, reason in
             guard let self else { return }
@@ -873,10 +863,10 @@ final class AgentSessionLinkRuntimeBridge {
 
     func applyChangeEvent(_ event: DomainAgentSessionLinkChangeEvent) async {
         if event.communicationOnly {
-            // Peer readiness is already reflected in the index, not the observation catalog.
-            // Even a redundant relist advances the watermark of an in-flight self_noop offer.
-            guard event.kind != .targetStateChanged else { return }
-            await refreshCommunicationProjection(for: event.affectedEndpoints)
+            if event.kind != .targetStateChanged {
+                await invalidateToolAdvertisement(for: event)
+            }
+            await refreshCommunicationProjection(for: event.affectedEndpoints, invalidateCatalog: false)
             return
         }
         // Activation retracts catalog readiness before active inventory can publish; revocation
@@ -1113,7 +1103,9 @@ final class AgentSessionLinkRuntimeBridge {
     }
 
     func launchCoordinatorIfNeeded() -> AgentSessionOversightLaunchCoordinator {
-        if let launchCoordinator { return launchCoordinator }
+        if let launchCoordinator {
+            return launchCoordinator
+        }
         let coordinator = AgentSessionOversightLaunchCoordinator(
             delegate: self,
             deletionStatus: { AgentSessionDeletionRegistry.shared.deletionStatus(forSessionID: $0) },
@@ -1122,7 +1114,9 @@ final class AgentSessionLinkRuntimeBridge {
         // Born frozen when the process already is. The freeze is a one-way latch on the bridge, so a
         // coordinator created afterwards has to inherit it rather than start a reconciliation drain
         // that quitting has no way to stop.
-        if isFrozenForTermination { coordinator.freeze() }
+        if isFrozenForTermination {
+            coordinator.freeze()
+        }
         launchCoordinator = coordinator
         return coordinator
     }
