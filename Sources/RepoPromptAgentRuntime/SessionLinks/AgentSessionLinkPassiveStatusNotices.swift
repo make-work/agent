@@ -883,6 +883,44 @@ package struct AgentSessionLinkPassiveStatusNotices {
     private var cachedOrderedCommunicationPeers: [CommunicationPeer] = []
     private var communicationPeersOrderDirty = false
     #if DEBUG
+        private final class TestProofLockCounter: @unchecked Sendable {
+            private let lock = NSLock()
+            private var depth = 0
+            private var sortsUnderLock = 0
+
+            func enter() {
+                lock.withLock { depth += 1 }
+            }
+
+            func exit() {
+                lock.withLock { depth = max(0, depth - 1) }
+            }
+
+            func recordSortIfLocked() -> Bool {
+                lock.withLock {
+                    guard depth > 0 else { return false }
+                    sortsUnderLock += 1
+                    return true
+                }
+            }
+
+            var totalSortsUnderLock: Int {
+                lock.withLock { sortsUnderLock }
+            }
+        }
+
+        private static let testProofLockCounter = TestProofLockCounter()
+
+        package static var test_totalPeerSortsUnderLock: Int {
+            testProofLockCounter.totalSortsUnderLock
+        }
+
+        package static func test_withProofLockScope<T>(_ body: () throws -> T) rethrows -> T {
+            testProofLockCounter.enter()
+            defer { testProofLockCounter.exit() }
+            return try body()
+        }
+
         package private(set) var test_peerSortCount = 0
         package private(set) var test_peerSortUnderLockCount = 0
         package private(set) var test_peerEntriesInsertedCount = 0
@@ -961,8 +999,17 @@ package struct AgentSessionLinkPassiveStatusNotices {
             communicationPeersOrderDirty = false
             #if DEBUG
                 test_peerSortCount += 1
+                if Self.testProofLockCounter.recordSortIfLocked() {
+                    test_peerSortUnderLockCount += 1
+                }
             #endif
         }
+    }
+
+    /// Prunes expired spacing timers AND their idle peer-cache keys outside proof locks before
+    /// the next locked enqueue so send/ack cycles without projection refreshes stay O(pending+spacing).
+    package mutating func pruneExpiredMessageSpacingOutsideLock(nowMonotonic: ContinuousClock.Instant) {
+        pruneExpiredMessageSpacing(nowMonotonic: nowMonotonic)
     }
 
     /// Rebuilds the cached peer order and prunes expired spacing timers strictly outside proof locks.
@@ -977,15 +1024,34 @@ package struct AgentSessionLinkPassiveStatusNotices {
             communicationPeersOrderDirty = false
             #if DEBUG
                 test_peerSortCount += 1
+                if Self.testProofLockCounter.recordSortIfLocked() {
+                    test_peerSortUnderLockCount += 1
+                }
             #endif
         }
     }
 
+    private func sortedCommunicationPeersFallback() -> [CommunicationPeer] {
+        #if DEBUG
+            _ = Self.testProofLockCounter.recordSortIfLocked()
+        #endif
+        return communicationPeersByEndpoint.values.sorted { $0.sessionID.uuidString < $1.sessionID.uuidString }
+    }
+
     private mutating func pruneExpiredMessageSpacing(nowMonotonic: ContinuousClock.Instant) {
+        var prunedAnyPeer = false
         for (source, acceptedAt) in Array(lastAcceptedOverseerMessageMonotonicBySource)
             where nowMonotonic >= acceptedAt.advanced(by: Self.overseerMessageSpacingDuration)
         {
             lastAcceptedOverseerMessageMonotonicBySource.removeValue(forKey: source)
+            if pendingOverseerMessagesBySource[source] == nil,
+               communicationPeersByEndpoint.removeValue(forKey: source) != nil
+            {
+                prunedAnyPeer = true
+            }
+        }
+        if prunedAnyPeer {
+            communicationPeersOrderDirty = true
         }
     }
 
@@ -1034,7 +1100,7 @@ package struct AgentSessionLinkPassiveStatusNotices {
             attentionRequests: orderedPendingAttentionRequests,
             overseerMessages: orderedPendingOverseerMessages,
             communicationPeers: communicationPeersOrderDirty
-                ? communicationPeersByEndpoint.values.sorted { $0.sessionID.uuidString < $1.sessionID.uuidString }
+                ? sortedCommunicationPeersFallback()
                 : cachedOrderedCommunicationPeers,
             unacknowledgedOverflowCount: overflowProduced - overflowAcknowledged,
             overflowProduced: overflowProduced,

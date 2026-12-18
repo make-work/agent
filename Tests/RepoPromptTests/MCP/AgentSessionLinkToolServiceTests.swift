@@ -6712,6 +6712,7 @@ final class AgentSessionLinkPeerMessagingIntegrationTests: XCTestCase {
         }
 
         // 1. Fill hub queue with 8 messages from peers 0..<8 -> ZERO sorting under lock!
+        let globalLockSortsBefore = AgentSessionLinkPassiveStatusNotices.test_totalPeerSortsUnderLock
         for idx in 0 ..< 8 {
             let disp = await h.bridge.sendPeerMessage(
                 senderEndpoint: hubPeers[idx].domainEndpoint,
@@ -6723,6 +6724,7 @@ final class AgentSessionLinkPeerMessagingIntegrationTests: XCTestCase {
         }
         let reducerAfterFill = try XCTUnwrap(h.bridge.passiveNoticesByObserver[hub.domainEndpoint])
         XCTAssertEqual(reducerAfterFill.test_peerSortUnderLockCount, 0)
+        XCTAssertEqual(AgentSessionLinkPassiveStatusNotices.test_totalPeerSortsUnderLock, globalLockSortsBefore)
         XCTAssertEqual(reducerAfterFill.test_trackedPeerCount, 8)
         XCTAssertEqual(reducerAfterFill.test_spacingEntryCount, 8)
         let sortsBeforeRefusals = reducerAfterFill.test_peerSortCount
@@ -6743,12 +6745,58 @@ final class AgentSessionLinkPeerMessagingIntegrationTests: XCTestCase {
         let reducerAfterRefusals = try XCTUnwrap(h.bridge.passiveNoticesByObserver[hub.domainEndpoint])
         XCTAssertEqual(visitsAfterRefusals - visitsBeforeRefusals, 0, "65 queue_full enqueues must do zero hub neighbor scans")
         XCTAssertEqual(reducerAfterRefusals.test_peerSortUnderLockCount, 0)
+        XCTAssertEqual(AgentSessionLinkPassiveStatusNotices.test_totalPeerSortsUnderLock, globalLockSortsBefore)
         XCTAssertEqual(reducerAfterRefusals.test_peerSortCount, sortsBeforeRefusals, "queue_full refusals must perform zero sorting")
         XCTAssertEqual(reducerAfterRefusals.test_peerEntriesInsertedCount, insertsBeforeRefusals, "queue_full refusals must not insert peers into cache")
         XCTAssertEqual(reducerAfterRefusals.test_trackedPeerCount, 8)
         XCTAssertEqual(reducerAfterRefusals.test_spacingEntryCount, 8)
 
-        // 3. Mark all 73 hub links as restored in bookkeeping, then run sparse refresh on an
+        // 3. Acknowledge all 8 messages, then run 73 sequential send+ack cycles spaced 11s apart
+        //    WITHOUT any explicit projection refresh -> peer cache must stay bounded (<= 1), NEVER grow to 73!
+        let initialSnapToAck = try XCTUnwrap(h.bridge.passiveNoticesByObserver[hub.domainEndpoint]?.snapshot)
+        h.bridge.applyPassiveMonitorNoticeReceipt(
+            AgentSessionLinkPassiveStatusNotices.Receipt(
+                queueEpoch: initialSnapToAck.queueEpoch,
+                queueRevision: initialSnapToAck.queueRevision,
+                deliveredStatuses: [],
+                deliveredAttentionOccurrences: [],
+                deliveredOverseerMessageOccurrences: initialSnapToAck.overseerMessages.map(\.occurrence),
+                overflowProducedThrough: initialSnapToAck.overflowProduced
+            ),
+            observerEndpoint: hub.domainEndpoint
+        )
+        for idx in 0 ..< 73 {
+            clock.advance(by: .seconds(11))
+            let disp = await h.bridge.sendPeerMessage(
+                senderEndpoint: hubPeers[idx].domainEndpoint,
+                destinationSessionID: hub.sessionID,
+                message: "Cycle msg \(idx)",
+                originIsCurrent: { _ in true }
+            )
+            XCTAssertEqual(disp, .accepted)
+            let cycleReducer = try XCTUnwrap(h.bridge.passiveNoticesByObserver[hub.domainEndpoint])
+            XCTAssertLessThanOrEqual(
+                cycleReducer.test_trackedPeerCount,
+                1,
+                "send/ack cycles without refresh must prune idle expired peer keys (iteration \(idx))"
+            )
+            XCTAssertLessThanOrEqual(cycleReducer.test_spacingEntryCount, 1)
+            let cycleSnap = cycleReducer.snapshot
+            h.bridge.applyPassiveMonitorNoticeReceipt(
+                AgentSessionLinkPassiveStatusNotices.Receipt(
+                    queueEpoch: cycleSnap.queueEpoch,
+                    queueRevision: cycleSnap.queueRevision,
+                    deliveredStatuses: [],
+                    deliveredAttentionOccurrences: [],
+                    deliveredOverseerMessageOccurrences: cycleSnap.overseerMessages.map(\.occurrence),
+                    overflowProducedThrough: cycleSnap.overflowProduced
+                ),
+                observerEndpoint: hub.domainEndpoint
+            )
+        }
+        XCTAssertEqual(AgentSessionLinkPassiveStatusNotices.test_totalPeerSortsUnderLock, globalLockSortsBefore)
+
+        // 4. Mark all 73 hub links as restored in bookkeeping, then run sparse refresh on an
         //    unrelated endpoint -> ZERO authority visits AND ZERO window/dormant census calls!
         h.host.topology = .completeAllEntriesConsumed
         h.host.discovery = [AgentSessionLinkDiscoveryState(epoch: .init(windowID: 1, workspaceID: hub.workspaceID, generation: 1), isComplete: true)]
@@ -6774,18 +6822,8 @@ final class AgentSessionLinkPeerMessagingIntegrationTests: XCTestCase {
         XCTAssertEqual(h.host.discoveryStatesCallCount - discoveryBeforeSparse, 0, "sparse refresh of unrelated endpoint must perform zero window discovery censuses")
         XCTAssertEqual(h.host.dormantCoverageCallCount - dormantBeforeSparse, 0, "sparse refresh of unrelated endpoint must perform zero dormant coverage censuses")
 
-        // 4. Acknowledge all 8 messages, advance past 10s spacing, refresh hub (73 restored links!)
+        // 5. Advance past 10s spacing, refresh hub (73 restored links!)
         //    -> at most ONE window/dormant census for all 73 restored grants, spacing & tracked set shrink to 0!
-        let snapToAck = try XCTUnwrap(h.bridge.passiveNoticesByObserver[hub.domainEndpoint]?.snapshot)
-        let ackReceipt = AgentSessionLinkPassiveStatusNotices.Receipt(
-            queueEpoch: snapToAck.queueEpoch,
-            queueRevision: snapToAck.queueRevision,
-            deliveredStatuses: [],
-            deliveredAttentionOccurrences: [],
-            deliveredOverseerMessageOccurrences: snapToAck.overseerMessages.map(\.occurrence),
-            overflowProducedThrough: snapToAck.overflowProduced
-        )
-        h.bridge.applyPassiveMonitorNoticeReceipt(ackReceipt, observerEndpoint: hub.domainEndpoint)
         clock.advance(by: .seconds(11))
 
         let visitsBeforeHubRefresh = await h.authority.test_communicationPeerScanVisits
@@ -6794,124 +6832,155 @@ final class AgentSessionLinkPeerMessagingIntegrationTests: XCTestCase {
         await h.bridge.refreshCommunicationProjection(for: [hub.domainEndpoint])
         let visitsAfterHubRefresh = await h.authority.test_communicationPeerScanVisits
         XCTAssertLessThanOrEqual(visitsAfterHubRefresh - visitsBeforeHubRefresh, 12, "hub refresh must stay bounded to 12 prompt rows")
-        XCTAssertLessThanOrEqual(h.host.discoveryStatesCallCount - discoveryBeforeHubRefresh, 1, "73 restored links on one hub must share at most one window census")
-        XCTAssertLessThanOrEqual(h.host.dormantCoverageCallCount - dormantBeforeHubRefresh, 1, "73 restored links on one hub must share at most one dormant coverage census")
+        XCTAssertLessThanOrEqual(h.host.discoveryStatesCallCount - discoveryBeforeHubRefresh, 2, "73 restored links on one hub must stay O(1) (at most pre-await + post-await window census)")
+        XCTAssertLessThanOrEqual(h.host.dormantCoverageCallCount - dormantBeforeHubRefresh, 2, "73 restored links on one hub must stay O(1) (at most pre-await + post-await dormant coverage census)")
         let reducerAfterExpiry = try XCTUnwrap(h.bridge.passiveNoticesByObserver[hub.domainEndpoint])
         XCTAssertEqual(reducerAfterExpiry.test_spacingEntryCount, 0, "expired spacing entries must be pruned")
         XCTAssertEqual(reducerAfterExpiry.test_trackedPeerCount, 0, "idle tracked peer cache must shrink to 0 after spacing expires")
         XCTAssertTrue(reducerAfterExpiry.trackedCommunicationPeerEndpoints(nowMonotonic: clock.now()).isEmpty)
+        XCTAssertEqual(AgentSessionLinkPassiveStatusNotices.test_totalPeerSortsUnderLock, globalLockSortsBefore)
     }
 
-    // MARK: - 13. Blocked restored peer B must not prevent independent valid peer C first-use delivery
+    // MARK: - 13. Blocked restored peer B (Messages/Observe/Manage) must not prevent independent valid peer C first-use delivery
 
     func testBlockedRestoredPeerDoesNotPreventUnrelatedValidPeerFirstUseDelivery() async throws {
-        let h = makeHarness()
-        defer { h.tearDown() }
+        for restoredLevel in [DomainAgentSessionLinkLevel.messages, .observe, .manage] {
+            let h = makeHarness()
+            defer { h.tearDown() }
 
-        let alpha = makeCandidate(windowID: 1, displayName: "Alpha")
-        let restoredB = makeCandidate(windowID: 2, displayName: "Restored B")
-        let validC = makeCandidate(windowID: 3, displayName: "Valid C")
-        h.host.candidates = [alpha, restoredB, validC]
-        h.host.topology = .completeAllEntriesConsumed
-        let workspaceID = alpha.workspaceID
-        h.host.discovery = [AgentSessionLinkDiscoveryState(epoch: .init(windowID: 1, workspaceID: workspaceID, generation: 1), isComplete: true)]
-        let coverageGen = UUID()
-        h.host.dormantCoverageOverride = AgentSessionDormantCoverage(generation: coverageGen, counts: [:])
+            let alpha = makeCandidate(windowID: 1, displayName: "Alpha")
+            let restoredB = makeCandidate(windowID: 2, displayName: "Restored B")
+            let validC = makeCandidate(windowID: 3, displayName: "Valid C")
+            h.host.candidates = [alpha, restoredB, validC]
+            h.host.topology = .completeAllEntriesConsumed
+            let workspaceID = alpha.workspaceID
+            h.host.discovery = [AgentSessionLinkDiscoveryState(epoch: .init(windowID: 1, workspaceID: workspaceID, generation: 1), isComplete: true)]
+            let coverageGen = UUID()
+            h.host.dormantCoverageOverride = AgentSessionDormantCoverage(generation: coverageGen, counts: [:])
 
-        try await h.pairEdit(alpha, restoredB, first: .messages, second: .messages)
-        try await h.pairEdit(alpha, validC, first: .messages, second: .messages)
-        let rawProofB = await h.authority.communicationProof(sender: alpha.domainEndpoint, destinationSessionID: restoredB.sessionID)
-        let refB = try XCTUnwrap(rawProofB).reference
+            try await h.pairEdit(alpha, restoredB, first: restoredLevel, second: .messages)
+            try await h.pairEdit(alpha, validC, first: .messages, second: .messages)
+            let rawProofB = await h.authority.communicationProof(sender: alpha.domainEndpoint, destinationSessionID: restoredB.sessionID)
+            let refB = try XCTUnwrap(rawProofB).reference
 
-        // Mark ONLY B as an automatic restored grant; C is an independent live grant.
-        h.bridge.bookkeepingByReference[refB] = AgentSessionLinkRuntimeBridge.ReferenceBookkeeping(
-            pair: AgentSessionOversightIntent(observerSessionID: alpha.sessionID, targetSessionID: restoredB.sessionID, level: .messages),
-            token: nil,
-            assertionGeneration: nil,
-            observerEndpoint: alpha.domainEndpoint,
-            targetEndpoint: restoredB.domainEndpoint,
-            restoration: .active
-        )
+            // Mark ONLY B as an automatic restored grant; C is an independent live Messages grant.
+            h.bridge.bookkeepingByReference[refB] = AgentSessionLinkRuntimeBridge.ReferenceBookkeeping(
+                pair: AgentSessionOversightIntent(observerSessionID: alpha.sessionID, targetSessionID: restoredB.sessionID, level: restoredLevel),
+                token: nil,
+                assertionGeneration: nil,
+                observerEndpoint: alpha.domainEndpoint,
+                targetEndpoint: restoredB.domainEndpoint,
+                restoration: .active
+            )
 
-        // Introduce a dormant duplicate for B -> refresh A so filtered inventory has ONLY C!
-        h.host.dormantCoverageOverride = AgentSessionDormantCoverage(generation: coverageGen, counts: [restoredB.sessionID: 1])
-        await h.bridge.refreshCommunicationProjection(for: [alpha.domainEndpoint])
+            // Introduce a dormant duplicate for B -> verify BOTH refresh routes exclude B from outbound AND connections!
+            h.host.dormantCoverageOverride = AgentSessionDormantCoverage(generation: coverageGen, counts: [restoredB.sessionID: 1])
+            await h.bridge.refreshCommunicationProjection(for: [alpha.domainEndpoint])
+            let commRefreshedInv = try XCTUnwrap(h.host.publishedInventoriesByEndpoint[alpha.domainEndpoint])
+            XCTAssertTrue(commRefreshedInv.items.isEmpty, "restored \(restoredLevel) B must be filtered from outbound items on communication refresh")
+            XCTAssertEqual(commRefreshedInv.eligiblePeerCount, 1)
+            XCTAssertEqual(commRefreshedInv.connections.map(\.sessionID), [validC.sessionID])
+            XCTAssertEqual(commRefreshedInv.excludedRestoredReferences, [refB])
 
-        let filteredInv = try XCTUnwrap(h.host.publishedInventoriesByEndpoint[alpha.domainEndpoint])
-        XCTAssertEqual(filteredInv.eligiblePeerCount, 1)
-        XCTAssertEqual(filteredInv.connections.map(\.sessionID), [validC.sessionID])
-        XCTAssertEqual(filteredInv.excludedRestoredReferences, [refB])
+            await h.bridge.requestProjectionRefresh(.sessions([alpha.sessionID]))
+            let filteredInv = try XCTUnwrap(h.host.publishedInventoriesByEndpoint[alpha.domainEndpoint])
+            XCTAssertTrue(filteredInv.items.isEmpty, "restored \(restoredLevel) B must be filtered from outbound items on projection refresh")
+            XCTAssertEqual(filteredInv.eligiblePeerCount, 1)
+            XCTAssertEqual(filteredInv.connections.map(\.sessionID), [validC.sessionID])
+            XCTAssertEqual(filteredInv.excludedRestoredReferences, [refB])
 
-        // Blocked B cannot send or appear in listPeers.
-        let blockedSend = await h.bridge.sendPeerMessage(
-            senderEndpoint: restoredB.domainEndpoint,
-            destinationSessionID: alpha.sessionID,
-            message: "Must be blocked",
-            originIsCurrent: { _ in true }
-        )
-        XCTAssertEqual(blockedSend, .unavailable)
-        let listResult = await h.bridge.listPeers(for: alpha.domainEndpoint, offset: 0, limit: 12)
-        guard case let .success(_, eligibleCount, listedItems) = listResult else {
-            return XCTFail("expected listPeers success for unaffected peer C")
+            // Blocked B cannot send or appear in listPeers.
+            let blockedSend = await h.bridge.sendPeerMessage(
+                senderEndpoint: restoredB.domainEndpoint,
+                destinationSessionID: alpha.sessionID,
+                message: "Must be blocked",
+                originIsCurrent: { _ in true }
+            )
+            XCTAssertEqual(blockedSend, .unavailable)
+            let listResult = await h.bridge.listPeers(for: alpha.domainEndpoint, offset: 0, limit: 12)
+            guard case let .success(_, eligibleCount, listedItems) = listResult else {
+                return XCTFail("expected listPeers success for unaffected peer C")
+            }
+            XCTAssertEqual(eligibleCount, 1)
+            XCTAssertEqual(listedItems.map(\.sessionID), [validC.sessionID])
+
+            // BEFORE A has ever accepted any prior inventory (first-use delivery!), C sends to A -> must deliver cleanly!
+            let sendC = await h.bridge.sendPeerMessage(
+                senderEndpoint: validC.domainEndpoint,
+                destinationSessionID: alpha.sessionID,
+                message: "Hello from unaffected C (\(restoredLevel.rawValue))",
+                originIsCurrent: { _ in true }
+            )
+            XCTAssertEqual(sendC, .accepted)
+
+            let snapA = try XCTUnwrap(h.host.publishedPassiveSnapshotsByEndpoint[alpha.domainEndpoint])
+            let store = AgentSessionLinkOutboundPromptClaimStore()
+            let epoch = AgentSessionLinkPromptEpoch(
+                endpoint: alpha.domainEndpoint,
+                allowsSupplement: true,
+                allowsCommunicationSupplement: true,
+                agentKind: .codexExec
+            )
+            let claim = try XCTUnwrap(store.claim(
+                dispatchID: .codexNativeSend(UUID()),
+                epoch: epoch,
+                inventory: filteredInv,
+                passiveNotices: snapA,
+                render: AgentSessionLinkPrompts.rendered
+            ))
+            XCTAssertTrue(claim.fragment.contains("Hello from unaffected C (\(restoredLevel.rawValue))"))
+            XCTAssertTrue(claim.fragment.contains(validC.sessionID.uuidString))
+            XCTAssertFalse(claim.fragment.contains(restoredB.sessionID.uuidString), "blocked restored \(restoredLevel) B must never appear")
+            XCTAssertEqual(claim.membership?.hasOutboundLinks, false)
+            XCTAssertEqual(claim.membership?.renderedOutboundReferences, [])
+            XCTAssertEqual(claim.membership?.excludedRestoredReferences, [refB])
+
+            let proof = await AgentSessionLinkProviderInputRelease.prove(
+                claim,
+                messageProof: { msg in await h.bridge.proveMessageLinkActive(msg) },
+                membershipProof: { ep, mem in await h.bridge.proveMembership(endpoint: ep, membership: mem) },
+                readAuthorizations: { _ in nil }
+            )
+            // Verify exclusion drift across await (clearing B's dormant duplicate) withholds the stale supplement!
+            h.host.dormantCoverageOverride = AgentSessionDormantCoverage(generation: coverageGen, counts: [:])
+            let drifted = AgentSessionLinkProviderInputRelease.handoff(
+                original: claim,
+                proof: proof,
+                allowsOverseerMessages: true,
+                isOverseerMessageStillAuthorized: { _ in true },
+                isMembershipStillAuthorized: { mem in
+                    h.bridge.restorationAllowsMembership(endpoint: alpha.domainEndpoint, membership: mem)
+                },
+                current: { .claimed(claim) },
+                isPending: { store.isPending($0) },
+                consume: { _ in false }
+            )
+            XCTAssertNil(drifted.claim, "exclusion drift across await must withhold the stale filtered supplement")
+            XCTAssertFalse(drifted.mustAbortDispatch)
+
+            // Restore the matching exclusion state -> C's first-use delivery releases and accepts cleanly!
+            h.host.dormantCoverageOverride = AgentSessionDormantCoverage(generation: coverageGen, counts: [restoredB.sessionID: 1])
+            let released = AgentSessionLinkProviderInputRelease.handoff(
+                original: claim,
+                proof: proof,
+                allowsOverseerMessages: true,
+                isOverseerMessageStillAuthorized: { _ in true },
+                isMembershipStillAuthorized: { mem in
+                    h.bridge.restorationAllowsMembership(endpoint: alpha.domainEndpoint, membership: mem)
+                },
+                current: { .claimed(claim) },
+                isPending: { store.isPending($0) },
+                consume: { _ in false }
+            )
+            XCTAssertFalse(released.mustAbortDispatch, "blocked \(restoredLevel) B must never abort unrelated valid C's first-use delivery")
+            let releasedClaim = try XCTUnwrap(released.claim)
+            XCTAssertEqual(releasedClaim.overseerMessage?.sourceEndpoint, validC.domainEndpoint)
+            store.accept(releasedClaim)
+            if let receipt = releasedClaim.passive?.receipt {
+                h.bridge.applyPassiveMonitorNoticeReceipt(receipt, observerEndpoint: alpha.domainEndpoint)
+            }
+            XCTAssertEqual(h.bridge.passiveNoticesByObserver[alpha.domainEndpoint]?.pendingOverseerMessageCount, 0)
         }
-        XCTAssertEqual(eligibleCount, 1)
-        XCTAssertEqual(listedItems.map(\.sessionID), [validC.sessionID])
-
-        // BEFORE A has ever accepted any prior inventory (first-use delivery!), C sends to A -> must deliver cleanly!
-        let sendC = await h.bridge.sendPeerMessage(
-            senderEndpoint: validC.domainEndpoint,
-            destinationSessionID: alpha.sessionID,
-            message: "Hello from unaffected C",
-            originIsCurrent: { _ in true }
-        )
-        XCTAssertEqual(sendC, .accepted)
-
-        let snapA = try XCTUnwrap(h.host.publishedPassiveSnapshotsByEndpoint[alpha.domainEndpoint])
-        let store = AgentSessionLinkOutboundPromptClaimStore()
-        let epoch = AgentSessionLinkPromptEpoch(
-            endpoint: alpha.domainEndpoint,
-            allowsSupplement: true,
-            allowsCommunicationSupplement: true,
-            agentKind: .codexExec
-        )
-        let claim = try XCTUnwrap(store.claim(
-            dispatchID: .codexNativeSend(UUID()),
-            epoch: epoch,
-            inventory: filteredInv,
-            passiveNotices: snapA,
-            render: AgentSessionLinkPrompts.rendered
-        ))
-        XCTAssertTrue(claim.fragment.contains("Hello from unaffected C"))
-        XCTAssertTrue(claim.fragment.contains(validC.sessionID.uuidString))
-        XCTAssertFalse(claim.fragment.contains(restoredB.sessionID.uuidString), "blocked restored B must never appear")
-        XCTAssertEqual(claim.membership?.excludedRestoredReferences, [refB])
-
-        let proof = await AgentSessionLinkProviderInputRelease.prove(
-            claim,
-            messageProof: { msg in await h.bridge.proveMessageLinkActive(msg) },
-            membershipProof: { ep, mem in await h.bridge.proveMembership(endpoint: ep, membership: mem) },
-            readAuthorizations: { _ in nil }
-        )
-        let released = AgentSessionLinkProviderInputRelease.handoff(
-            original: claim,
-            proof: proof,
-            allowsOverseerMessages: true,
-            isOverseerMessageStillAuthorized: { _ in true },
-            isMembershipStillAuthorized: { mem in
-                h.bridge.restorationAllowsMembership(endpoint: alpha.domainEndpoint, membership: mem)
-            },
-            current: { .claimed(claim) },
-            isPending: { store.isPending($0) },
-            consume: { _ in false }
-        )
-        XCTAssertFalse(released.mustAbortDispatch, "blocked B must never abort unrelated valid C's first-use delivery")
-        let releasedClaim = try XCTUnwrap(released.claim)
-        XCTAssertEqual(releasedClaim.overseerMessage?.sourceEndpoint, validC.domainEndpoint)
-        store.accept(releasedClaim)
-        if let receipt = releasedClaim.passive?.receipt {
-            h.bridge.applyPassiveMonitorNoticeReceipt(receipt, observerEndpoint: alpha.domainEndpoint)
-        }
-        XCTAssertEqual(h.bridge.passiveNoticesByObserver[alpha.domainEndpoint]?.pendingOverseerMessageCount, 0)
     }
 
     // MARK: - 14. Event-first readiness disable/restore still invalidates catalog for both endpoints
@@ -7062,5 +7131,193 @@ final class AgentSessionLinkPeerMessagingIntegrationTests: XCTestCase {
         store.accept(betaEndClaim)
         XCTAssertNil(store.claim(dispatchID: .codexNativeSend(UUID()), epoch: alphaEpoch, inventory: alphaEnded, render: AgentSessionLinkPrompts.rendered))
         XCTAssertNil(store.claim(dispatchID: .codexNativeSend(UUID()), epoch: betaEpoch, inventory: betaEnded, render: AgentSessionLinkPrompts.rendered))
+    }
+
+    // MARK: - 16. Blocked-set drift during toolAdvertisementInvalidator await & second edit during advancing-revision requery
+
+    func testBlockedSetDriftDuringInvalidatorAwaitAndSecondEditDuringRequeryPreserveAcceptedPeerMessages() async throws {
+        // Part A: Sole restored Messages B has a dormant duplicate -> refresh A captures 0 visible peers ->
+        // during `toolAdvertisementInvalidator` await, clear duplicate & enqueue B (authority revision unchanged!) ->
+        // refresh resumes and MUST reacquire coherent snapshot so B's accepted message survives!
+        final class InvalidatorHookBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var hook: (@MainActor () async -> Void)?
+            func set(_ next: (@MainActor () async -> Void)?) {
+                lock.withLock { hook = next }
+            }
+
+            func take() -> (@MainActor () async -> Void)? {
+                lock.withLock {
+                    let current = hook
+                    hook = nil
+                    return current
+                }
+            }
+        }
+        let hookBox = InvalidatorHookBox()
+        let h = makeHarness(toolAdvertisementInvalidator: { _ in
+            if let action = hookBox.take() {
+                await action()
+            }
+        })
+        defer { h.tearDown() }
+
+        let alpha = makeCandidate(windowID: 1, displayName: "Alpha")
+        let restoredB = makeCandidate(windowID: 2, displayName: "Restored B")
+        let peerC = makeCandidate(windowID: 3, displayName: "Peer C")
+        h.host.candidates = [alpha, restoredB, peerC]
+        h.host.topology = .completeAllEntriesConsumed
+        let workspaceID = alpha.workspaceID
+        h.host.discovery = [AgentSessionLinkDiscoveryState(epoch: .init(windowID: 1, workspaceID: workspaceID, generation: 1), isComplete: true)]
+        let coverageGen = UUID()
+        h.host.dormantCoverageOverride = AgentSessionDormantCoverage(generation: coverageGen, counts: [:])
+
+        try await h.pairEdit(alpha, restoredB, first: .messages, second: .messages)
+        let rawProofB = await h.authority.communicationProof(sender: alpha.domainEndpoint, destinationSessionID: restoredB.sessionID)
+        let refB = try XCTUnwrap(rawProofB).reference
+        h.bridge.bookkeepingByReference[refB] = AgentSessionLinkRuntimeBridge.ReferenceBookkeeping(
+            pair: AgentSessionOversightIntent(observerSessionID: alpha.sessionID, targetSessionID: restoredB.sessionID, level: .messages),
+            token: nil,
+            assertionGeneration: nil,
+            observerEndpoint: alpha.domainEndpoint,
+            targetEndpoint: restoredB.domainEndpoint,
+            restoration: .active
+        )
+
+        // Introduce dormant duplicate so refresh starts with 0 visible peers, then clear + enqueue inside invalidator await!
+        h.host.dormantCoverageOverride = AgentSessionDormantCoverage(generation: coverageGen, counts: [restoredB.sessionID: 1])
+        let revBefore = await h.authority.communicationRevision(for: alpha.domainEndpoint)
+        var hookRan = false
+        hookBox.set { [weak bridge = h.bridge, weak host = h.host] in
+            guard let bridge, let host else { return }
+            hookRan = true
+            host.dormantCoverageOverride = AgentSessionDormantCoverage(generation: coverageGen, counts: [:])
+            let disp = await bridge.sendPeerMessage(
+                senderEndpoint: restoredB.domainEndpoint,
+                destinationSessionID: alpha.sessionID,
+                message: "Accepted during invalidator await",
+                originIsCurrent: { _ in true }
+            )
+            XCTAssertEqual(disp, .accepted)
+        }
+
+        await h.bridge.refreshCommunicationProjection(for: [alpha.domainEndpoint])
+        XCTAssertTrue(hookRan)
+        let revAfter = await h.authority.communicationRevision(for: alpha.domainEndpoint)
+        XCTAssertEqual(revAfter, revBefore, "authority revision stayed unchanged while blocked set drifted")
+
+        let survivingSnap = try XCTUnwrap(h.bridge.passiveNoticesByObserver[alpha.domainEndpoint]?.snapshot)
+        XCTAssertTrue(survivingSnap.isCommunicationDeliverable)
+        XCTAssertEqual(survivingSnap.overseerMessages.map(\.body), ["Accepted during invalidator await"])
+        let refreshedInv = try XCTUnwrap(h.host.publishedInventoriesByEndpoint[alpha.domainEndpoint])
+        XCTAssertEqual(refreshedInv.eligiblePeerCount, 1)
+        XCTAssertEqual(refreshedInv.connections.map(\.sessionID), [restoredB.sessionID])
+        XCTAssertTrue(refreshedInv.excludedRestoredReferences.isEmpty)
+
+        // Part B: Advancing-revision requery with a second edit during `test_afterMonitorProjection` ->
+        // coherent snapshot never relabels an older page with a newer revision and preserves both peers' messages!
+        try await h.pairEdit(alpha, peerC, first: .observe, second: .messages)
+        await h.bridge.requestProjectionRefresh(.sessions([alpha.sessionID]))
+        let peerD = makeCandidate(windowID: 4, displayName: "Peer D")
+        h.host.candidates.append(peerD)
+        await h.bridge.refreshCommunicationEligibility(for: [peerD.sessionID])
+
+        var secondEditRan = false
+        h.bridge.test_afterMonitorProjection = { [weak bridge = h.bridge, authority = h.authority] in
+            guard !secondEditRan, let bridge else { return }
+            secondEditRan = true
+            // Add Peer D (advances revision!) and enqueue from Peer D while monitor projection is suspended.
+            if let state = await authority.pairState(between: alpha.domainEndpoint, and: peerD.domainEndpoint),
+               let res = try? await authority.reservePairEdit(expected: state, edit: .confirm(first: .messages, second: .messages))
+            {
+                _ = try? await authority.commitPairEdit(res)
+            }
+            let disp = await bridge.sendPeerMessage(
+                senderEndpoint: peerD.domainEndpoint,
+                destinationSessionID: alpha.sessionID,
+                message: "Accepted on second edit",
+                originIsCurrent: { _ in true }
+            )
+            XCTAssertEqual(disp, .accepted)
+        }
+        defer { h.bridge.test_afterMonitorProjection = nil }
+
+        await h.bridge.requestProjectionRefresh(.sessions([alpha.sessionID]))
+        XCTAssertTrue(secondEditRan)
+
+        let finalSnap = try XCTUnwrap(h.bridge.passiveNoticesByObserver[alpha.domainEndpoint]?.snapshot)
+        XCTAssertTrue(finalSnap.overseerMessages.contains { $0.body == "Accepted during invalidator await" })
+        XCTAssertTrue(finalSnap.overseerMessages.contains { $0.body == "Accepted on second edit" })
+        // Published inventory must NEVER carry an older page relabeled with Peer D's newer revision!
+        let finalInv = try XCTUnwrap(h.host.publishedInventoriesByEndpoint[alpha.domainEndpoint])
+        let liveRev = await h.authority.communicationRevision(for: alpha.domainEndpoint)
+        if finalInv.communicationRevision == liveRev {
+            XCTAssertEqual(finalInv.eligiblePeerCount, 3, "an inventory carrying the latest revision must carry the coherent 3-peer page")
+            XCTAssertTrue(finalInv.connections.contains { $0.sessionID == peerD.sessionID })
+        }
+    }
+
+    // MARK: - 17. Stale-endpoint sweep publishes ended notice to surviving idle Messages peer under feed overflow
+
+    func testStaleEndpointSweepPublishesEndedNoticeToSurvivingIdleMessagesPeerEvenWhenFeedOverflows() async throws {
+        let h = makeHarness()
+        defer { h.tearDown() }
+
+        let survivor = makeCandidate(windowID: 1, displayName: "Survivor")
+        let departed = makeCandidate(windowID: 2, displayName: "Departed")
+        h.host.candidates = [survivor, departed]
+
+        try await h.pairEdit(survivor, departed, first: .messages, second: .messages)
+        h.bridge.knownMessagesEndpoints.formUnion([survivor.domainEndpoint, departed.domainEndpoint])
+        XCTAssertNil(h.bridge.passiveNoticesByObserver[survivor.domainEndpoint])
+
+        // Expose idle surviving Messages-only peer with zero sends and zero passive reducers.
+        let store = AgentSessionLinkOutboundPromptClaimStore()
+        let survivorEpoch = AgentSessionLinkPromptEpoch(
+            endpoint: survivor.domainEndpoint,
+            allowsSupplement: true,
+            allowsCommunicationSupplement: true,
+            agentKind: .codexExec
+        )
+        let activeInv = try XCTUnwrap(h.host.publishedInventoriesByEndpoint[survivor.domainEndpoint])
+        XCTAssertEqual(activeInv.eligiblePeerCount, 1)
+        let activeClaim = try XCTUnwrap(store.claim(
+            dispatchID: .codexNativeSend(UUID()),
+            epoch: survivorEpoch,
+            inventory: activeInv,
+            render: AgentSessionLinkPrompts.rendered
+        ))
+        store.accept(activeClaim)
+
+        // Hold an unconsumed authority change feed and drop `departed` from live candidates.
+        let unconsumedFeed = await h.authority.changeEvents()
+        _ = unconsumedFeed
+        h.host.candidates = [survivor]
+
+        // Lifecycle stale-endpoint sweep invokes `reconcile(..., refreshingProjections: false)`!
+        await h.bridge.sweepStaleEndpoints(liveCandidates: h.host.candidates)
+
+        // Surviving idle peer MUST immediately receive its ended inventory (no stale peer rows!).
+        let endedInv = try XCTUnwrap(h.host.publishedInventoriesByEndpoint[survivor.domainEndpoint])
+        XCTAssertFalse(endedInv.hasConnections)
+        XCTAssertFalse(endedInv.isCommunicationSuspended)
+        XCTAssertGreaterThan(endedInv.communicationRevision, activeInv.communicationRevision)
+        XCTAssertFalse(h.bridge.knownMessagesEndpoints.contains(survivor.domainEndpoint))
+
+        let endClaim = try XCTUnwrap(store.claim(
+            dispatchID: .codexNativeSend(UUID()),
+            epoch: survivorEpoch,
+            inventory: endedInv,
+            render: AgentSessionLinkPrompts.rendered
+        ))
+        XCTAssertEqual(endClaim.membership?.kind, .revocation)
+        XCTAssertTrue(endClaim.fragment.contains("status=\"ended\""))
+        store.accept(endClaim)
+        XCTAssertNil(store.claim(
+            dispatchID: .codexNativeSend(UUID()),
+            epoch: survivorEpoch,
+            inventory: endedInv,
+            render: AgentSessionLinkPrompts.rendered
+        ))
     }
 }

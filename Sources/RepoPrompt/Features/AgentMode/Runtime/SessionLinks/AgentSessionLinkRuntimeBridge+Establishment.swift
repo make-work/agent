@@ -1941,8 +1941,8 @@ extension AgentSessionLinkRuntimeBridge {
         if refreshingProjections {
             await sweepKnownEndpointsForMembershipRefresh()
             await requestProjectionRefresh(.sessions(touched))
-            if !departedMessages.isEmpty { await refreshCommunicationProjection(for: departedMessages, invalidateCatalog: false) }
         }
+        if !departedMessages.isEmpty { await refreshCommunicationProjection(for: departedMessages, invalidateCatalog: false) }
         // Every revocation path — manual Stop, lifecycle invalidation, stale-endpoint sweep — funnels
         // through here, so this is the one place that covers losing a link the way the add path covers
         // gaining one.

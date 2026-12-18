@@ -524,10 +524,10 @@ extension AgentSessionLinkRuntimeBridge {
         let currentCandidate = needsPassiveCandidate
             ? host.agentSessionLinkCandidate(for: candidate.domainEndpoint, includeLocation: false) : nil
         scheduleReadOnlyApprovals(observer: candidate.domainEndpoint, targetIDs: inputs.outbound.items.map(\.targetSessionID))
-        let resolvedComm = await AgentSessionLinkPeerCommunication.resolveCommunicationAfterProjectionAwait(
+        guard let resolvedComm = await AgentSessionLinkPeerCommunication.resolveCommunicationAfterProjectionAwait(
             bridge: self, endpoint: candidate.domainEndpoint, snapshot: communication,
             queriedBefore: queriedCommunicationPeers, blockedBefore: excludedRestoredReferences
-        )
+        ) else { return nil }
         let effectiveComm = resolvedComm.snapshot
         let communicationPeers: [AgentSessionLinkPassiveStatusNotices.CommunicationPeer] =
             (effectiveComm?.peers ?? []).map { peer in
@@ -563,7 +563,7 @@ extension AgentSessionLinkRuntimeBridge {
         let builtInventory = promptInventory(
             outbound: inputs.outbound, communication: effectiveComm,
             freshCandidatesBySessionID: freshBySessionID, freshCandidates: freshCandidates,
-            excludedRestoredReferences: excludedRestoredReferences
+            excludedRestoredReferences: resolvedComm.blocked
         )
         return EndpointProjection(
             props: monitor.props,
