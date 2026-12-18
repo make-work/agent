@@ -101,7 +101,9 @@ enum SpotlightLabelValidator {
     private static let urlSchemeRegex = try? NSRegularExpression(pattern: #"(?i)\b[a-z][a-z0-9+.-]{1,31}://"#)
     private static let inlineSchemeRegex = try? NSRegularExpression(pattern: #"(?i)\b(?:mailto|data|javascript|tel|urn):"#)
     private static let wwwURLRegex = try? NSRegularExpression(pattern: #"(?i)\bwww\.[a-z0-9-]+(?:\.[a-z0-9-]+)+"#)
-    private static let drivePrefixRegex = try? NSRegularExpression(pattern: #"^[A-Za-z]:[\\/]"#)
+    private static let rejectedPathRegex = try? NSRegularExpression(
+        pattern: #"(?:^|[\s(\[{"'`=:;,])(?:/[^\s/]|~/|\.\.?/|\\|[A-Za-z]:[\\/])"#
+    )
 
     static func validate(_ raw: String, homeDirectory: String = NSHomeDirectory()) -> String? {
         guard !raw.unicodeScalars.contains(where: {
@@ -109,16 +111,15 @@ enum SpotlightLabelValidator {
         }) else { return nil }
         let trimmed = raw.trimmingCharacters(in: .whitespaces)
         guard !trimmed.isEmpty, trimmed.count <= maxLength else { return nil }
-        guard !hasRejectedPathPrefix(trimmed), !containsRejectedURL(trimmed) else { return nil }
+        guard !containsRejectedPath(trimmed), !containsRejectedURL(trimmed) else { return nil }
         guard AgentSessionLinkTextRedactor.redact(trimmed, homeDirectory: homeDirectory) == trimmed else { return nil }
         return trimmed
     }
 
-    private static func hasRejectedPathPrefix(_ value: String) -> Bool {
-        if value.hasPrefix("/") || value.hasPrefix("~/") || value.hasPrefix("./")
-            || value.hasPrefix("../") || value.hasPrefix("\\") { return true }
+    private static func containsRejectedPath(_ value: String) -> Bool {
+        if value.hasPrefix("/") { return true }
         let range = NSRange(value.startIndex..., in: value)
-        return drivePrefixRegex?.firstMatch(in: value, range: range) != nil
+        return rejectedPathRegex?.firstMatch(in: value, range: range) != nil
     }
 
     private static func containsRejectedURL(_ value: String) -> Bool {
@@ -362,6 +363,12 @@ enum SpotlightIndexErrorClassifier {
             return false
         }
     }
+
+    static func isIndexingUnsupported(_ error: Error) -> Bool {
+        let nsError = error as NSError
+        return nsError.domain == CSIndexError.errorDomain
+            && nsError.code == CSIndexError.Code.indexingUnsupported.rawValue
+    }
 }
 
 final class SpotlightAtomicFreezeFlag: @unchecked Sendable {
@@ -433,7 +440,12 @@ actor SpotlightIndexWorker {
     }
 
     private var terminationCleanupQueued = false
-    private var hasPermanentFailure = false
+    private var hasPermanentUpsertFailure = false
+    private var hasPermanentDeleteFailure = false
+    private var hasPermanentFailure: Bool {
+        hasPermanentUpsertFailure && hasPermanentDeleteFailure
+    }
+
     private var transientRetryState: TransientRetryState = .idle
     private var retryTimer: (any SpotlightScheduledWork)?
     private var renewalTimer: (any SpotlightScheduledWork)?
@@ -562,6 +574,7 @@ actor SpotlightIndexWorker {
                 changed = true
                 if let previousID {
                     desired.removeValue(forKey: previousID)
+                    forcedUpsertIDs.remove(previousID)
                     desiredWindowItemIDByWindowID.removeValue(forKey: windowID)
                 }
                 if let nextRecord {
@@ -577,6 +590,7 @@ actor SpotlightIndexWorker {
                 changed = true
                 if let previousID {
                     desired.removeValue(forKey: previousID)
+                    forcedUpsertIDs.remove(previousID)
                     desiredAgentItemIDBySessionID.removeValue(forKey: sessionID)
                 }
                 if let nextRecord {
@@ -620,7 +634,8 @@ actor SpotlightIndexWorker {
             return
         }
         guard hasStarted || !pendingReindexRequests.isEmpty else { return }
-        if hasPermanentFailure { releaseAllPendingReindexAcknowledgements()
+        if hasPermanentFailure {
+            recordRepairIntentAndDrainPendingReindexRequestsForParking()
             return
         }
         if transientRetryState != .idle, transientRetryState != .executingSingleRetry, pendingReindexRequests.isEmpty { return }
@@ -630,6 +645,9 @@ actor SpotlightIndexWorker {
 
     private func runOperationLoop() async {
         defer {
+            if !pendingReindexRequests.isEmpty {
+                recordRepairIntentAndDrainPendingReindexRequestsForParking()
+            }
             isRunningOperation = false
             currentOperationTask = nil
         }
@@ -642,7 +660,8 @@ actor SpotlightIndexWorker {
                 }
                 return
             }
-            if hasPermanentFailure { releaseAllPendingReindexAcknowledgements()
+            if hasPermanentFailure {
+                recordRepairIntentAndDrainPendingReindexRequestsForParking()
                 return
             }
             if !pendingReindexRequests.isEmpty {
@@ -653,19 +672,26 @@ actor SpotlightIndexWorker {
             guard hasStarted, transientRetryState == .idle || transientRetryState == .executingSingleRetry else { return }
 
             if needsStartupReset {
+                guard !hasPermanentDeleteFailure else { return }
                 guard await performDomainReset(using: defaultAdapter) else { return }
                 continue
             }
             let deleteIDs = computePendingDeleteIDs()
-            if !deleteIDs.isEmpty {
+            if !deleteIDs.isEmpty, !hasPermanentDeleteFailure {
                 guard await performDelete(ids: deleteIDs, using: defaultAdapter) else { return }
                 continue
             }
-            let now = scheduler.now()
-            let upsertRecords = computePendingUpsertRecords(now: now)
-            if !upsertRecords.isEmpty {
-                guard await performUpsert(records: upsertRecords, now: now, using: defaultAdapter) else { return }
-                continue
+            if !hasPermanentUpsertFailure {
+                let now = scheduler.now()
+                let upsertRecords = computePendingUpsertRecords(now: now)
+                if !upsertRecords.isEmpty {
+                    let succeeded = await performUpsert(records: upsertRecords, now: now, using: defaultAdapter)
+                    if !succeeded {
+                        if hasPermanentUpsertFailure, !hasPermanentDeleteFailure { continue }
+                        return
+                    }
+                    continue
+                }
             }
             if transientRetryState == .executingSingleRetry { transientRetryState = .idle }
             scheduleRenewalTimerIfNeeded()
@@ -695,21 +721,29 @@ actor SpotlightIndexWorker {
         }.sorted { $0.id.rawValue < $1.id.rawValue }
     }
 
-    private func processReindexRequest(_ request: PendingReindexRequest) async -> Bool {
-        defer { request.acknowledgement.acknowledgeOnce() }
-        let adapter = request.adapter
-        guard checkAvailability(using: adapter) else {
-            switch request.kind {
-            case .all:
-                journaled.removeAll()
-                forcedUpsertIDs.formUnion(desired.keys)
-            case let .identifiers(rawIDs):
-                let owned = rawIDs.compactMap(SpotlightWindowItemID.init(rawValue:))
-                uncertainIDs.formUnion(owned)
-                for id in owned where desired[id] == nil {
+    private func recordReindexRepairIntent(for kind: PendingReindexRequest.Kind) {
+        switch kind {
+        case .all:
+            forcedDeleteIDs.formUnion(computePendingDeleteIDs())
+            forcedUpsertIDs.formUnion(desired.keys)
+        case let .identifiers(rawIDs):
+            for raw in rawIDs {
+                guard let id = SpotlightWindowItemID(rawValue: raw) else { continue }
+                uncertainIDs.insert(id)
+                if desired[id] == nil {
                     forcedDeleteIDs.insert(id)
+                } else {
+                    forcedUpsertIDs.insert(id)
                 }
             }
+        }
+    }
+
+    private func processReindexRequest(_ request: PendingReindexRequest) async -> Bool {
+        defer { request.acknowledgement.acknowledgeOnce() }
+        recordReindexRepairIntent(for: request.kind)
+        let adapter = request.adapter
+        guard checkAvailability(using: adapter) else {
             handleTransientFailure()
             return false
         }
@@ -717,15 +751,27 @@ actor SpotlightIndexWorker {
         case .all:
             let desiredCount = desired.count
             logger.info("operation=reindexAll count=\(desiredCount, privacy: .public)")
-            journaled.removeAll()
-            forcedUpsertIDs.removeAll()
-            forcedDeleteIDs.removeAll()
             if needsStartupReset || desired.isEmpty {
-                guard await performDomainReset(using: adapter) else { return false }
+                if !hasPermanentDeleteFailure {
+                    guard await performDomainReset(using: adapter) else { return false }
+                }
+            } else {
+                let pendingDeletes = computePendingDeleteIDs()
+                if !pendingDeletes.isEmpty, !hasPermanentDeleteFailure {
+                    guard await performDelete(ids: pendingDeletes, using: adapter) else { return false }
+                }
             }
             guard !isFrozenForTermination else { return false }
+            let postAwaitDeletes = computePendingDeleteIDs()
+            if !postAwaitDeletes.isEmpty, !hasPermanentDeleteFailure {
+                guard await performDelete(ids: postAwaitDeletes, using: adapter) else { return false }
+                guard !isFrozenForTermination else { return false }
+            }
             let records = desired.values.sorted { $0.id.rawValue < $1.id.rawValue }
-            if !records.isEmpty { return await performUpsert(records: records, now: scheduler.now(), using: adapter) }
+            if !records.isEmpty, !hasPermanentUpsertFailure {
+                let succeeded = await performUpsert(records: records, now: scheduler.now(), using: adapter)
+                return succeeded || (hasPermanentUpsertFailure && !hasPermanentDeleteFailure)
+            }
             return true
         case let .identifiers(rawIDs):
             var ownedIDs: [SpotlightWindowItemID] = []
@@ -740,10 +786,21 @@ actor SpotlightIndexWorker {
             }
             logger.info("operation=reindexIdentifiers owned=\(ownedIDs.count, privacy: .public) ignored=\(ignoredCount, privacy: .public)")
             let toDelete = ownedIDs.filter { desired[$0] == nil }.sorted { $0.rawValue < $1.rawValue }
-            let toUpsert = ownedIDs.compactMap { desired[$0] }.sorted { $0.id.rawValue < $1.id.rawValue }
-            if !toDelete.isEmpty, await !performDelete(ids: toDelete, using: adapter) { return false }
+            if !toDelete.isEmpty, !hasPermanentDeleteFailure {
+                guard await performDelete(ids: toDelete, using: adapter) else { return false }
+            }
             guard !isFrozenForTermination else { return false }
-            if !toUpsert.isEmpty, await !performUpsert(records: toUpsert, now: scheduler.now(), using: adapter) { return false }
+            let deletedSet = Set(toDelete)
+            let newlyVanished = ownedIDs.filter { !deletedSet.contains($0) && desired[$0] == nil }.sorted { $0.rawValue < $1.rawValue }
+            if !newlyVanished.isEmpty, !hasPermanentDeleteFailure {
+                guard await performDelete(ids: newlyVanished, using: adapter) else { return false }
+                guard !isFrozenForTermination else { return false }
+            }
+            let currentToUpsert = ownedIDs.compactMap { desired[$0] }.sorted { $0.id.rawValue < $1.id.rawValue }
+            if !currentToUpsert.isEmpty, !hasPermanentUpsertFailure {
+                let succeeded = await performUpsert(records: currentToUpsert, now: scheduler.now(), using: adapter)
+                return succeeded || (hasPermanentUpsertFailure && !hasPermanentDeleteFailure)
+            }
             return true
         }
     }
@@ -763,7 +820,7 @@ actor SpotlightIndexWorker {
             return true
         } catch {
             logOperationFailure(operation: "reset", count: 1, error: error)
-            handleOperationError(error)
+            handleOperationError(error, isUpsert: false)
             return false
         }
     }
@@ -787,7 +844,7 @@ actor SpotlightIndexWorker {
         } catch {
             uncertainIDs.formUnion(ids)
             logOperationFailure(operation: "delete", count: ids.count, error: error)
-            handleOperationError(error)
+            handleOperationError(error, isUpsert: false)
             return false
         }
     }
@@ -820,7 +877,7 @@ actor SpotlightIndexWorker {
         } catch {
             uncertainIDs.formUnion(records.map(\.id))
             logOperationFailure(operation: "upsert", count: records.count, error: error)
-            handleOperationError(error)
+            handleOperationError(error, isUpsert: true)
             return false
         }
     }
@@ -841,15 +898,32 @@ actor SpotlightIndexWorker {
         return available
     }
 
-    private func handleOperationError(_ error: Error) {
+    private func handleOperationError(_ error: Error, isUpsert: Bool) {
         if SpotlightIndexErrorClassifier.isPermanent(error) {
-            hasPermanentFailure = true
-            retryTimer?.cancel()
-            retryTimer = nil
-            renewalTimer?.cancel()
-            renewalTimer = nil
-            transientRetryState = .idle
-            releaseAllPendingReindexAcknowledgements()
+            if isUpsert {
+                hasPermanentUpsertFailure = true
+                renewalTimer?.cancel()
+                renewalTimer = nil
+                if hasPermanentDeleteFailure {
+                    retryTimer?.cancel()
+                    retryTimer = nil
+                    transientRetryState = .idle
+                    recordRepairIntentAndDrainPendingReindexRequestsForParking()
+                }
+            } else {
+                hasPermanentDeleteFailure = true
+                if SpotlightIndexErrorClassifier.isIndexingUnsupported(error) {
+                    hasPermanentUpsertFailure = true
+                    renewalTimer?.cancel()
+                    renewalTimer = nil
+                }
+                if hasPermanentUpsertFailure {
+                    retryTimer?.cancel()
+                    retryTimer = nil
+                    transientRetryState = .idle
+                    recordRepairIntentAndDrainPendingReindexRequestsForParking()
+                }
+            }
             return
         }
         handleTransientFailure()
@@ -898,7 +972,7 @@ actor SpotlightIndexWorker {
     private func scheduleRenewalTimerIfNeeded() {
         renewalTimer?.cancel()
         renewalTimer = nil
-        guard !isFrozenForTermination, !hasPermanentFailure,
+        guard !isFrozenForTermination, !hasPermanentUpsertFailure,
               let earliestIndexedAt = journaled.values.map(\.indexedAt).min() else { return }
         let delay = max(0, earliestIndexedAt.addingTimeInterval(Self.renewalInterval).timeIntervalSince(scheduler.now()))
         renewalTimer = scheduler.schedule(after: delay) { [weak self] in
@@ -907,9 +981,21 @@ actor SpotlightIndexWorker {
     }
 
     private func handleRenewalTimerFired() {
-        guard !isFrozenForTermination, !hasPermanentFailure else { return }
+        guard !isFrozenForTermination, !hasPermanentUpsertFailure else { return }
         renewalTimer = nil
         pumpIfNeeded()
+    }
+
+    private func recordRepairIntentAndDrainPendingReindexRequestsForParking() {
+        guard !pendingReindexRequests.isEmpty else { return }
+        let requests = pendingReindexRequests
+        pendingReindexRequests.removeAll()
+        for request in requests {
+            if !isFrozenForTermination {
+                recordReindexRepairIntent(for: request.kind)
+            }
+            request.acknowledgement.acknowledgeOnce()
+        }
     }
 
     private func releaseAllPendingReindexAcknowledgements() {
@@ -933,10 +1019,20 @@ actor SpotlightIndexWorker {
             uncertain: Set<SpotlightWindowItemID>,
             needsStartupReset: Bool,
             hasPermanentFailure: Bool,
+            hasPermanentUpsertFailure: Bool,
             isRunningOperation: Bool,
             isFrozen: Bool
         ) {
-            (desired, journaled.mapValues(\.record), uncertainIDs, needsStartupReset, hasPermanentFailure, isRunningOperation, isFrozenForTermination)
+            (
+                desired,
+                journaled.mapValues(\.record),
+                uncertainIDs,
+                needsStartupReset,
+                hasPermanentFailure,
+                hasPermanentUpsertFailure,
+                isRunningOperation,
+                isFrozenForTermination
+            )
         }
 
         func test_waitUntilIdle() async {
@@ -996,6 +1092,7 @@ final class SpotlightWindowIndexer: WindowStatesSpotlightObserving {
         var lastCatalogState: CatalogWindowState?
         var lastWindowSnapshot: SpotlightRawWindowSnapshot?
         var openBindingsByTabID: [UUID: OpenTabBinding] = [:]
+        var openTabIDsBySessionID: [UUID: Set<UUID>] = [:]
         var trackedSessionIDs: Set<UUID> = []
         var pendingMetadataSessionIDs: Set<UUID> = []
         var loadedPublishedSessionIDs: Set<UUID> = []
@@ -1043,12 +1140,16 @@ final class SpotlightWindowIndexer: WindowStatesSpotlightObserving {
         private(set) var test_windowsVisitedCount = 0
         private(set) var test_tabRowsVisitedCount = 0
         private(set) var test_sessionsEvaluatedCount = 0
+        private(set) var test_bindingLookupsCount = 0
+        private(set) var test_metadataMembershipEventsCount = 0
         private(set) var test_flushCount = 0
 
         func test_resetCounters() {
             test_windowsVisitedCount = 0
             test_tabRowsVisitedCount = 0
             test_sessionsEvaluatedCount = 0
+            test_bindingLookupsCount = 0
+            test_metadataMembershipEventsCount = 0
             test_flushCount = 0
         }
 
@@ -1058,6 +1159,7 @@ final class SpotlightWindowIndexer: WindowStatesSpotlightObserving {
             uncertain: Set<SpotlightWindowItemID>,
             needsStartupReset: Bool,
             hasPermanentFailure: Bool,
+            hasPermanentUpsertFailure: Bool,
             isRunningOperation: Bool,
             isFrozen: Bool
         ) {
@@ -1077,6 +1179,10 @@ final class SpotlightWindowIndexer: WindowStatesSpotlightObserving {
             acknowledgementHandler: @escaping @Sendable () -> Void
         ) async {
             await worker.handleReindexIdentifiers(identifiers, adapter: adapter, acknowledgement: SpotlightOnceAcknowledgement(acknowledgementHandler))
+        }
+
+        func test_flushWorkerDispatches() async {
+            await lastWorkerDispatchTask?.value
         }
 
         func test_drainWorker() async {
@@ -1181,6 +1287,7 @@ final class SpotlightWindowIndexer: WindowStatesSpotlightObserving {
         for registration in registrationsByWindowID.values {
             registration.cancellables.removeAll()
             registration.window?.workspaceManager.onSpotlightCarrierChange = nil
+            registration.window?.agentModeViewModel.sessionIndexStore.onSessionIndexMembershipChange = nil
         }
         registrationsByWindowID.removeAll()
         windowIDsByActiveWorkspaceID.removeAll()
@@ -1298,13 +1405,9 @@ final class SpotlightWindowIndexer: WindowStatesSpotlightObserving {
             .sink { [weak self] _ in self?.markWindowDirty(windowID, fullSessionScan: true) }
             .store(in: &registration.cancellables)
 
-        let indexStore = state.agentModeViewModel.sessionIndexStore
-        indexStore.$sessionListCacheReady.dropFirst()
-            .sink { [weak self] _ in self?.handleMetadataStoreChanged(windowID: windowID) }
-            .store(in: &registration.cancellables)
-        indexStore.$sessionIndex.dropFirst()
-            .sink { [weak self] _ in self?.handleMetadataStoreChanged(windowID: windowID) }
-            .store(in: &registration.cancellables)
+        state.agentModeViewModel.sessionIndexStore.onSessionIndexMembershipChange = { [weak self] change in
+            self?.handleMetadataMembershipChange(windowID: windowID, change: change)
+        }
 
         state.workspaceManager.onSpotlightCarrierChange = { [weak self] change in
             self?.handleWorkspaceCarrierChange(windowID: windowID, change: change)
@@ -1318,12 +1421,14 @@ final class SpotlightWindowIndexer: WindowStatesSpotlightObserving {
         registrationsByWindowID.removeValue(forKey: windowID)
         registration.cancellables.removeAll()
         registration.window?.workspaceManager.onSpotlightCarrierChange = nil
+        registration.window?.agentModeViewModel.sessionIndexStore.onSessionIndexMembershipChange = nil
 
         for sessionID in registration.trackedSessionIDs {
             removeWindow(windowID, fromSession: sessionID)
             markSessionDirty(sessionID)
         }
         registration.openBindingsByTabID.removeAll()
+        registration.openTabIDsBySessionID.removeAll()
         registration.trackedSessionIDs.removeAll()
         registration.pendingMetadataSessionIDs.removeAll()
         registration.loadedPublishedSessionIDs.removeAll()
@@ -1394,10 +1499,49 @@ final class SpotlightWindowIndexer: WindowStatesSpotlightObserving {
         }
     }
 
-    private func handleMetadataStoreChanged(windowID: Int) {
-        guard !isFrozen, hasSettledLaunchRestore, let registration = registrationsByWindowID[windowID] else { return }
-        for sessionID in registration.pendingMetadataSessionIDs.union(registration.loadedPublishedSessionIDs) {
-            markSessionDirty(sessionID)
+    private func handleMetadataMembershipChange(
+        windowID: Int,
+        change: AgentWorkspaceSessionIndexStore.SessionIndexMembershipChange
+    ) {
+        guard !isFrozen, hasSettledLaunchRestore,
+              let registration = registrationsByWindowID[windowID],
+              let window = registration.window else { return }
+        #if DEBUG
+            test_metadataMembershipEventsCount += 1
+        #endif
+        switch change {
+        case let .added(sessionID):
+            if registration.pendingMetadataSessionIDs.contains(sessionID) {
+                markSessionDirty(sessionID)
+            }
+        case let .removed(sessionIDs):
+            for sessionID in sessionIDs where registration.loadedPublishedSessionIDs.contains(sessionID) {
+                markSessionDirty(sessionID)
+            }
+        case .replaced:
+            let vm = window.agentModeViewModel
+            let store = vm.sessionIndexStore
+            let activeWorkspaceID = registration.lastWindowSnapshot?.workspaceID
+            let validOwner = !vm.isAwaitingWorkspaceAdoption
+                && activeWorkspaceID != nil
+                && (store.sessionIndexOwner.map { $0.workspaceID == activeWorkspaceID && store.isOwnerCurrent($0) } ?? false)
+            if !validOwner {
+                for sessionID in registration.loadedPublishedSessionIDs {
+                    markSessionDirty(sessionID)
+                }
+                return
+            }
+            let index = store.ownerValidatedSessionIndex
+            let ready = store.ownerValidatedSessionListCacheReady
+            for sessionID in registration.pendingMetadataSessionIDs {
+                let entry = index[sessionID]
+                if ready || entry != nil, entry?.id == sessionID {
+                    markSessionDirty(sessionID)
+                }
+            }
+            for sessionID in registration.loadedPublishedSessionIDs where index[sessionID]?.id != sessionID {
+                markSessionDirty(sessionID)
+            }
         }
     }
 
@@ -1522,7 +1666,7 @@ final class SpotlightWindowIndexer: WindowStatesSpotlightObserving {
               !window.isClosing, !host.isClosing,
               host.presented === window, host.readyState === window,
               window.nsWindow != nil, !window.hasUnfinishedRestoreExecution,
-              manager.allWindows.contains(where: { $0 === window }) else { return nil }
+              manager.indexedRegisteredWindow(withID: window.windowID) === window else { return nil }
 
         let wsManager = window.workspaceManager
         guard wsManager.isInitialized, !wsManager.isSwitchingWorkspace, wsManager.activeWorkspaceSwitch == nil,
@@ -1542,6 +1686,7 @@ final class SpotlightWindowIndexer: WindowStatesSpotlightObserving {
     private func reconcileAllOpenTabBindings(for registration: WindowRegistration) -> Set<UUID> {
         var affectedSessions = registration.trackedSessionIDs
         var nextBindings: [UUID: OpenTabBinding] = [:]
+        var nextTabIDsBySessionID: [UUID: Set<UUID>] = [:]
         var nextSessionIDs: Set<UUID> = []
 
         if let windowSnapshot = registration.lastWindowSnapshot, let window = registration.window,
@@ -1554,6 +1699,7 @@ final class SpotlightWindowIndexer: WindowStatesSpotlightObserving {
                 #endif
                 guard let sessionID = tab.activeAgentSessionID else { continue }
                 nextBindings[tab.id] = OpenTabBinding(tabID: tab.id, sessionID: sessionID, workspaceID: workspace.id, tabName: tab.name)
+                nextTabIDsBySessionID[sessionID, default: []].insert(tab.id)
                 nextSessionIDs.insert(sessionID)
                 affectedSessions.insert(sessionID)
             }
@@ -1568,6 +1714,7 @@ final class SpotlightWindowIndexer: WindowStatesSpotlightObserving {
             addWindow(registration.windowID, toSession: sessionID)
         }
         registration.openBindingsByTabID = nextBindings
+        registration.openTabIDsBySessionID = nextTabIDsBySessionID
         registration.trackedSessionIDs = nextSessionIDs
         return affectedSessions
     }
@@ -1587,16 +1734,26 @@ final class SpotlightWindowIndexer: WindowStatesSpotlightObserving {
             if let tab = window.workspaceManager.modelRoutingTab(workspaceID: workspace.id, tabID: tabID),
                let sessionID = tab.activeAgentSessionID
             {
+                if let previous, previous.sessionID != sessionID {
+                    removeOpenTabBindingIndex(tabID, forSession: previous.sessionID, in: registration)
+                    affectedSessions.insert(previous.sessionID)
+                }
                 registration.openBindingsByTabID[tabID] = OpenTabBinding(tabID: tab.id, sessionID: sessionID, workspaceID: workspace.id, tabName: tab.name)
+                registration.openTabIDsBySessionID[sessionID, default: []].insert(tabID)
                 affectedSessions.insert(sessionID)
-                if let previous, previous.sessionID != sessionID { affectedSessions.insert(previous.sessionID) }
             } else {
                 registration.openBindingsByTabID.removeValue(forKey: tabID)
-                if let previous { affectedSessions.insert(previous.sessionID) }
+                if let previous {
+                    removeOpenTabBindingIndex(tabID, forSession: previous.sessionID, in: registration)
+                    affectedSessions.insert(previous.sessionID)
+                }
             }
         }
         for sessionID in affectedSessions {
-            if registration.openBindingsByTabID.values.contains(where: { $0.sessionID == sessionID }) {
+            #if DEBUG
+                test_bindingLookupsCount += 1
+            #endif
+            if !(registration.openTabIDsBySessionID[sessionID]?.isEmpty ?? true) {
                 if registration.trackedSessionIDs.insert(sessionID).inserted { addWindow(registration.windowID, toSession: sessionID) }
             } else if registration.trackedSessionIDs.remove(sessionID) != nil {
                 removeWindow(registration.windowID, fromSession: sessionID)
@@ -1605,6 +1762,13 @@ final class SpotlightWindowIndexer: WindowStatesSpotlightObserving {
             }
         }
         return affectedSessions
+    }
+
+    private func removeOpenTabBindingIndex(_ tabID: UUID, forSession sessionID: UUID, in registration: WindowRegistration) {
+        registration.openTabIDsBySessionID[sessionID]?.remove(tabID)
+        if registration.openTabIDsBySessionID[sessionID]?.isEmpty == true {
+            registration.openTabIDsBySessionID.removeValue(forKey: sessionID)
+        }
     }
 
     private func evaluateAgentCandidate(for sessionID: UUID) -> SpotlightRawAgentSnapshot? {
@@ -1632,8 +1796,13 @@ final class SpotlightWindowIndexer: WindowStatesSpotlightObserving {
                   let workspace = window.workspaceManager.activeWorkspace,
                   workspace.id == windowSnapshot.workspaceID, !workspace.composeTabsDecodeWasLossy else { return nil }
 
-            let matchingTabs = registration.openBindingsByTabID.values.filter { $0.sessionID == sessionID }
-            guard matchingTabs.count == 1, let binding = matchingTabs.first,
+            #if DEBUG
+                test_bindingLookupsCount += 1
+            #endif
+            guard let matchingTabIDs = registration.openTabIDsBySessionID[sessionID],
+                  matchingTabIDs.count == 1,
+                  let bindingTabID = matchingTabIDs.first,
+                  let binding = registration.openBindingsByTabID[bindingTabID],
                   !ComposeTabState.isDefaultName(binding.tabName),
                   let uniqueCarrier = window.workspaceManager.uniqueSessionCarrier(tabID: binding.tabID),
                   uniqueCarrier.workspaceID == windowSnapshot.workspaceID, uniqueCarrier.stashedTabID == nil,

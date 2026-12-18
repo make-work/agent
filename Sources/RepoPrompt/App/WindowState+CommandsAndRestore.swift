@@ -518,6 +518,7 @@ extension WindowState {
         focusIntent: ComposeTabFocusIntent = .userInitiated,
         trace: WorkspaceRevealTrace? = nil,
         lookupIsCurrent: (@MainActor () -> Bool)? = nil,
+        onWillSwitchTab: (@MainActor () -> Void)? = nil,
         existingVisitIntent: UUID? = nil, onDeferredSuccess: (@MainActor () -> Void)? = nil
     ) async -> AgentSessionRouteResult {
         trace?.mark(.tabStart)
@@ -546,6 +547,7 @@ extension WindowState {
             guard let self else { return }
             let result = await navigateAgentDeepLinkTab(
                 tabID, sessionID: sessionID, workspaceID: workspaceID, focusIntent: focusIntent,
+                onWillSwitchTab: onWillSwitchTab,
                 existingVisitIntent: intent, onDeferredSuccess: onDeferredSuccess
             )
             if result == .routed { onDeferredSuccess?() }
@@ -594,6 +596,7 @@ extension WindowState {
                 return .tabUnavailable
             }
         } else if promptManager.activeComposeTabID != tabID {
+            onWillSwitchTab?()
             await promptManager.switchComposeTab(tabID, focusIntent: focusIntent, trace: trace)
         }
 
