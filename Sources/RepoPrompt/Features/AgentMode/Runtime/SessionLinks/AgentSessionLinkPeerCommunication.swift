@@ -382,6 +382,26 @@ enum AgentSessionLinkPeerCommunication {
         static var test_afterSendPeerMessageProof: (@MainActor (DomainAgentSessionCommunicationProof) async -> Void)?
     #endif
 
+    #if DEBUG
+        static func test_scheduleCoalescedCommunicationRefresh(
+            bridge: AgentSessionLinkRuntimeBridge,
+            for endpoints: Set<DomainAgentSessionLinkEndpointIdentity>,
+            invalidateCatalog: Bool = true
+        ) {
+            scheduleCoalescedCommunicationRefresh(bridge: bridge, for: endpoints, invalidateCatalog: invalidateCatalog)
+        }
+
+        static func test_waitForCoalescedCommunicationRefresh(bridge: AgentSessionLinkRuntimeBridge) async {
+            while let task = coalescedRefreshByBridge[ObjectIdentifier(bridge)]?.task {
+                await task.value
+            }
+        }
+
+        static func test_hasCoalescedRefreshState(for bridge: AgentSessionLinkRuntimeBridge) -> Bool {
+            coalescedRefreshByBridge[ObjectIdentifier(bridge)] != nil
+        }
+    #endif
+
     private struct PostAwaitCommunicationCheck {
         let blockedNow: Set<DomainAgentSessionLinkReference>
         let trackedNow: Set<DomainAgentSessionLinkEndpointIdentity>
@@ -389,8 +409,12 @@ enum AgentSessionLinkPeerCommunication {
     }
 
     private final class CoalescedRefreshState {
-        var pendingEndpoints: Set<DomainAgentSessionLinkEndpointIdentity> = []
-        var pendingInvalidateCatalog = false
+        static let maximumWorkerPassesPerEndpoint = 2
+
+        /// Maps each queued endpoint to whether catalog invalidation is requested.
+        var pendingInvalidateByEndpoint: [DomainAgentSessionLinkEndpointIdentity: Bool] = [:]
+        /// Per-endpoint remaining worker passes (never a global cap across unrelated endpoints).
+        var remainingPassesByEndpoint: [DomainAgentSessionLinkEndpointIdentity: Int] = [:]
         var task: Task<Void, Never>?
     }
 
@@ -435,44 +459,117 @@ enum AgentSessionLinkPeerCommunication {
         )
     }
 
-    /// Schedules one bounded, coalesced communication follow-up refresh when a pass discards due
-    /// to secondary drift, so endpoints converge without spinning indefinitely.
+    /// Schedules a coalesced communication follow-up refresh with per-endpoint bounded retry budgets.
+    /// Fresh external arrivals always receive a full per-endpoint budget and are drained until no
+    /// runnable work remains (never stranded by earlier batches or another endpoint's drift).
+    /// Continuous drift on one endpoint stops once its own budget is exhausted and clears its
+    /// cached surface stamp so the next communication/projection event repairs cleanly.
     private static func scheduleCoalescedCommunicationRefresh(
         bridge: AgentSessionLinkRuntimeBridge,
         for endpoints: Set<DomainAgentSessionLinkEndpointIdentity>,
         invalidateCatalog: Bool
     ) {
-        guard !endpoints.isEmpty, !bridge.isFrozenForTermination, bridge.host != nil else { return }
+        guard !endpoints.isEmpty else { return }
         let key = ObjectIdentifier(bridge)
+        guard !bridge.isFrozenForTermination, bridge.host != nil else {
+            if let existing = coalescedRefreshByBridge.removeValue(forKey: key) {
+                existing.pendingInvalidateByEndpoint.removeAll()
+                existing.remainingPassesByEndpoint.removeAll()
+            }
+            return
+        }
         let state = coalescedRefreshByBridge[key] ?? {
             let created = CoalescedRefreshState()
             coalescedRefreshByBridge[key] = created
             return created
         }()
-        state.pendingEndpoints.formUnion(endpoints)
-        state.pendingInvalidateCatalog = state.pendingInvalidateCatalog || invalidateCatalog
+        for endpoint in endpoints {
+            state.pendingInvalidateByEndpoint[endpoint] =
+                (state.pendingInvalidateByEndpoint[endpoint] ?? false) || invalidateCatalog
+            state.remainingPassesByEndpoint[endpoint] = CoalescedRefreshState.maximumWorkerPassesPerEndpoint
+        }
         guard state.task == nil else { return }
         state.task = Task { @MainActor [weak bridge] in
-            var remainingPasses = 2
-            while remainingPasses > 0 {
-                remainingPasses -= 1
-                guard let bridge, !bridge.isFrozenForTermination, bridge.host != nil else { break }
-                let batch = state.pendingEndpoints
-                let shouldInvalidate = state.pendingInvalidateCatalog
-                state.pendingEndpoints.removeAll()
-                state.pendingInvalidateCatalog = false
-                guard !batch.isEmpty else { break }
-                await refreshCommunicationProjection(
-                    bridge: bridge,
-                    for: batch,
-                    invalidateCatalog: shouldInvalidate,
-                    allowFollowUpSchedule: false
-                )
-                if state.pendingEndpoints.isEmpty { break }
+            defer {
+                state.task = nil
+                if state.pendingInvalidateByEndpoint.isEmpty
+                    || bridge == nil
+                    || bridge?.isFrozenForTermination == true
+                    || bridge?.host == nil
+                {
+                    state.pendingInvalidateByEndpoint.removeAll()
+                    state.remainingPassesByEndpoint.removeAll()
+                    coalescedRefreshByBridge.removeValue(forKey: key)
+                } else if let bridge {
+                    // Defensive handoff if fresh work arrived on the final turn before exit.
+                    let remaining = state.pendingInvalidateByEndpoint
+                    state.pendingInvalidateByEndpoint.removeAll()
+                    let invalidate = Set(remaining.filter(\.value).keys)
+                    let nonInvalidate = Set(remaining.filter { !$0.value }.keys)
+                    if !invalidate.isEmpty {
+                        scheduleCoalescedCommunicationRefresh(bridge: bridge, for: invalidate, invalidateCatalog: true)
+                    }
+                    if !nonInvalidate.isEmpty {
+                        scheduleCoalescedCommunicationRefresh(bridge: bridge, for: nonInvalidate, invalidateCatalog: false)
+                    }
+                }
             }
-            state.task = nil
-            if state.pendingEndpoints.isEmpty {
-                coalescedRefreshByBridge.removeValue(forKey: key)
+            while !state.pendingInvalidateByEndpoint.isEmpty {
+                guard let bridge, !bridge.isFrozenForTermination, bridge.host != nil else {
+                    state.pendingInvalidateByEndpoint.removeAll()
+                    state.remainingPassesByEndpoint.removeAll()
+                    return
+                }
+                let batch = state.pendingInvalidateByEndpoint
+                state.pendingInvalidateByEndpoint.removeAll()
+                let invalidateEndpoints = Set(batch.filter(\.value).keys)
+                let nonInvalidateEndpoints = Set(batch.filter { !$0.value }.keys)
+
+                var unresolved: [(DomainAgentSessionLinkEndpointIdentity, Bool)] = []
+                if !invalidateEndpoints.isEmpty {
+                    let stillDrifting = await refreshCommunicationProjectionReturningUnresolved(
+                        bridge: bridge,
+                        for: invalidateEndpoints,
+                        invalidateCatalog: true
+                    )
+                    unresolved.append(contentsOf: stillDrifting.map { ($0, true) })
+                }
+                if !nonInvalidateEndpoints.isEmpty {
+                    let stillDrifting = await refreshCommunicationProjectionReturningUnresolved(
+                        bridge: bridge,
+                        for: nonInvalidateEndpoints,
+                        invalidateCatalog: false
+                    )
+                    unresolved.append(contentsOf: stillDrifting.map { ($0, false) })
+                }
+
+                guard !bridge.isFrozenForTermination, bridge.host != nil else {
+                    state.pendingInvalidateByEndpoint.removeAll()
+                    state.remainingPassesByEndpoint.removeAll()
+                    return
+                }
+                let unresolvedSet = Set(unresolved.map(\.0))
+                for endpoint in batch.keys where !unresolvedSet.contains(endpoint) && state.pendingInvalidateByEndpoint[endpoint] == nil {
+                    state.remainingPassesByEndpoint.removeValue(forKey: endpoint)
+                }
+                for (endpoint, shouldInvalidate) in unresolved {
+                    if state.pendingInvalidateByEndpoint[endpoint] != nil {
+                        state.pendingInvalidateByEndpoint[endpoint] =
+                            (state.pendingInvalidateByEndpoint[endpoint] ?? false) || shouldInvalidate
+                        continue
+                    }
+                    let remaining = (state.remainingPassesByEndpoint[endpoint] ?? 0) - 1
+                    if remaining > 0 {
+                        state.remainingPassesByEndpoint[endpoint] = remaining
+                        state.pendingInvalidateByEndpoint[endpoint] = shouldInvalidate
+                    } else {
+                        // Exhausted this endpoint's self-retry budget under continuous drift: stop
+                        // spinning and clear cached surface stamp so the next lifecycle,
+                        // communication, or projection event always re-invalidates cleanly.
+                        state.remainingPassesByEndpoint.removeValue(forKey: endpoint)
+                        bridge.lastPublishedCommunicationSurfaceByEndpoint.removeValue(forKey: endpoint)
+                    }
+                }
             }
         }
     }
@@ -533,17 +630,35 @@ enum AgentSessionLinkPeerCommunication {
     /// O(endpoints.count), never entering the observation `presentationSnapshot` or menu lane.
     /// Evaluates the shared post-await staleness predicate AFTER ALL awaits before publishing or
     /// reconciling, reacquiring coherent snapshots within a bounded retry loop and scheduling a
-    /// bounded coalesced follow-up if drift persists.
+    /// per-endpoint bounded coalesced follow-up if drift persists.
     static func refreshCommunicationProjection(
         bridge: AgentSessionLinkRuntimeBridge,
         for endpoints: Set<DomainAgentSessionLinkEndpointIdentity>,
-        invalidateCatalog: Bool = true,
-        allowFollowUpSchedule: Bool = true
+        invalidateCatalog: Bool = true
     ) async {
-        guard !endpoints.isEmpty, !bridge.isFrozenForTermination, let host = bridge.host else { return }
+        let unresolved = await refreshCommunicationProjectionReturningUnresolved(
+            bridge: bridge,
+            for: endpoints,
+            invalidateCatalog: invalidateCatalog
+        )
+        if !unresolved.isEmpty {
+            scheduleCoalescedCommunicationRefresh(
+                bridge: bridge,
+                for: unresolved,
+                invalidateCatalog: invalidateCatalog
+            )
+        }
+    }
+
+    private static func refreshCommunicationProjectionReturningUnresolved(
+        bridge: AgentSessionLinkRuntimeBridge,
+        for endpoints: Set<DomainAgentSessionLinkEndpointIdentity>,
+        invalidateCatalog: Bool
+    ) async -> Set<DomainAgentSessionLinkEndpointIdentity> {
+        guard !endpoints.isEmpty, !bridge.isFrozenForTermination, let host = bridge.host else { return [] }
         var needsFollowUp: Set<DomainAgentSessionLinkEndpointIdentity> = []
         for endpoint in endpoints {
-            guard !bridge.isFrozenForTermination, bridge.host === host else { return }
+            guard !bridge.isFrozenForTermination, bridge.host === host else { return [] }
             var blocked = blockedRestoredReferences(for: endpoint.sessionID, bridge: bridge)
             var queriedPeers = bridge.passiveNoticesByObserver[endpoint]?.trackedCommunicationPeerEndpoints(
                 nowMonotonic: bridge.monotonicNow()
@@ -556,7 +671,7 @@ enum AgentSessionLinkPeerCommunication {
                     trackedPeerEndpoints: queriedPeers,
                     excludingReferences: blocked
                 )
-                guard !bridge.isFrozenForTermination, bridge.host === host else { return }
+                guard !bridge.isFrozenForTermination, bridge.host === host else { return [] }
                 let effectiveComm = fetched.communication
                 let stamp = SurfaceStamp(
                     revision: effectiveComm.revision,
@@ -567,7 +682,7 @@ enum AgentSessionLinkPeerCommunication {
                 if invalidateCatalog, bridge.lastPublishedCommunicationSurfaceByEndpoint[endpoint] != stamp {
                     bridge.lastPublishedCommunicationSurfaceByEndpoint[endpoint] = stamp
                     await bridge.toolAdvertisementInvalidator(endpoint.sessionID)
-                    guard !bridge.isFrozenForTermination, bridge.host === host else { return }
+                    guard !bridge.isFrozenForTermination, bridge.host === host else { return [] }
                 }
                 let check = evaluatePostAwaitCommunication(
                     bridge: bridge,
@@ -651,13 +766,7 @@ enum AgentSessionLinkPeerCommunication {
                 }
             }
         }
-        if allowFollowUpSchedule, !needsFollowUp.isEmpty {
-            scheduleCoalescedCommunicationRefresh(
-                bridge: bridge,
-                for: needsFollowUp,
-                invalidateCatalog: invalidateCatalog
-            )
-        }
+        return needsFollowUp
     }
 
     /// Live paged peer list for `agent_session_link(op=list, view=peers)`.

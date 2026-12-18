@@ -7825,6 +7825,214 @@ final class AgentSessionLinkPeerMessagingIntegrationTests: XCTestCase {
         XCTAssertTrue(claim.fragment.contains("Held C proof at r"), "surviving C peer text must be deliverable after refresh")
     }
 
+    func testCoalescedCommunicationRefreshSchedulerDrainsLateArrivalsBoundsContinuousDriftAndClearsOnTermination() async throws {
+        final class RouterBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var handler: (@MainActor (UUID) async -> Void)?
+            func set(_ next: (@MainActor (UUID) async -> Void)?) {
+                lock.withLock { handler = next }
+            }
+
+            func run(_ sessionID: UUID) async {
+                let current = lock.withLock { handler }
+                if let current {
+                    await current(sessionID)
+                }
+            }
+        }
+
+        let router = RouterBox()
+        let h = makeHarness(toolAdvertisementInvalidator: { sessionID in
+            await router.run(sessionID)
+        })
+        defer {
+            router.set(nil)
+            h.tearDown()
+        }
+
+        // Part A: A runs in batch 1 -> queues B during batch 1 -> B runs in batch 2 -> queues fresh C
+        // during batch 2 -> C MUST NOT be stranded, must converge and render its accepted peer message!
+        let epA = makeCandidate(windowID: 1, displayName: "Ep A")
+        let peerA = makeCandidate(windowID: 2, displayName: "Peer A")
+        let epB = makeCandidate(windowID: 3, displayName: "Ep B")
+        let peerB = makeCandidate(windowID: 4, displayName: "Peer B")
+        let epC = makeCandidate(windowID: 5, displayName: "Ep C")
+        let peerC = makeCandidate(windowID: 6, displayName: "Peer C")
+        h.host.candidates = [epA, peerA, epB, peerB, epC, peerC]
+
+        try await h.pairEdit(epA, peerA, first: .messages, second: .messages)
+        try await h.pairEdit(epB, peerB, first: .messages, second: .messages)
+        try await h.pairEdit(epC, peerC, first: .messages, second: .messages)
+
+        // Advance C's reducer via an accepted peer message while C's published inventory is stale/missing,
+        // and clear cached surface stamps for A, B, C so each batch enters toolAdvertisementInvalidator.
+        let sendC = await h.bridge.sendPeerMessage(
+            senderEndpoint: peerC.domainEndpoint,
+            destinationSessionID: epC.sessionID,
+            message: "Fresh C message",
+            originIsCurrent: { _ in true }
+        )
+        XCTAssertEqual(sendC, .accepted)
+        h.host.publishedInventoriesByEndpoint.removeValue(forKey: epC.domainEndpoint)
+        h.bridge.lastPublishedCommunicationSurfaceByEndpoint.removeValue(forKey: epA.domainEndpoint)
+        h.bridge.lastPublishedCommunicationSurfaceByEndpoint.removeValue(forKey: epB.domainEndpoint)
+        h.bridge.lastPublishedCommunicationSurfaceByEndpoint.removeValue(forKey: epC.domainEndpoint)
+
+        var batch1QueuedB = false
+        var batch2QueuedC = false
+        var visitedC = false
+        router.set { [weak bridge = h.bridge] sessionID in
+            guard let bridge else { return }
+            if sessionID == epA.sessionID, !batch1QueuedB {
+                batch1QueuedB = true
+                AgentSessionLinkPeerCommunication.test_scheduleCoalescedCommunicationRefresh(
+                    bridge: bridge,
+                    for: [epB.domainEndpoint]
+                )
+            } else if sessionID == epB.sessionID, !batch2QueuedC {
+                batch2QueuedC = true
+                AgentSessionLinkPeerCommunication.test_scheduleCoalescedCommunicationRefresh(
+                    bridge: bridge,
+                    for: [epC.domainEndpoint]
+                )
+            } else if sessionID == epC.sessionID {
+                visitedC = true
+            }
+        }
+
+        AgentSessionLinkPeerCommunication.test_scheduleCoalescedCommunicationRefresh(
+            bridge: h.bridge,
+            for: [epA.domainEndpoint]
+        )
+        await AgentSessionLinkPeerCommunication.test_waitForCoalescedCommunicationRefresh(bridge: h.bridge)
+
+        XCTAssertTrue(batch1QueuedB)
+        XCTAssertTrue(batch2QueuedC)
+        XCTAssertTrue(visitedC, "fresh endpoint C queued during batch 2 must be drained without being stranded")
+        XCTAssertFalse(
+            AgentSessionLinkPeerCommunication.test_hasCoalescedRefreshState(for: h.bridge),
+            "coalesced scheduler state must clear once all work drains"
+        )
+        let invC = try XCTUnwrap(h.host.publishedInventoriesByEndpoint[epC.domainEndpoint])
+        let snapC = try XCTUnwrap(h.host.publishedPassiveSnapshotsByEndpoint[epC.domainEndpoint])
+        let revC = await h.authority.communicationRevision(for: epC.domainEndpoint)
+        XCTAssertEqual(invC.communicationRevision, revC)
+        XCTAssertEqual(invC.connections.map(\.sessionID), [peerC.sessionID])
+        let storeC = AgentSessionLinkOutboundPromptClaimStore()
+        let epochC = AgentSessionLinkPromptEpoch(
+            endpoint: epC.domainEndpoint,
+            allowsSupplement: true,
+            allowsCommunicationSupplement: true,
+            agentKind: .codexExec
+        )
+        let claimC = try XCTUnwrap(storeC.claim(
+            dispatchID: .codexNativeSend(UUID()),
+            epoch: epochC,
+            inventory: invC,
+            passiveNotices: snapC,
+            render: AgentSessionLinkPrompts.rendered
+        ))
+        XCTAssertTrue(claimC.fragment.contains("Fresh C message"), "converged C must render its accepted peer text cleanly")
+
+        // Part B: Continuous drift on D stays strictly bounded by D's per-endpoint retry budget,
+        // clears D's cached surface stamp for future repair, and never starves/strands independent E!
+        let epD = makeCandidate(windowID: 7, displayName: "Ep D")
+        let peerD = makeCandidate(windowID: 8, displayName: "Peer D")
+        let epE = makeCandidate(windowID: 9, displayName: "Ep E")
+        let peerE = makeCandidate(windowID: 10, displayName: "Peer E")
+        h.host.candidates.append(contentsOf: [epD, peerD, epE, peerE])
+        h.host.topology = .completeAllEntriesConsumed
+        h.host.discovery = [AgentSessionLinkDiscoveryState(epoch: .init(windowID: 1, workspaceID: epD.workspaceID, generation: 1), isComplete: true)]
+        let covGen = UUID()
+        h.host.dormantCoverageOverride = AgentSessionDormantCoverage(generation: covGen, counts: [:])
+
+        try await h.pairEdit(epD, peerD, first: .messages, second: .messages)
+        try await h.pairEdit(epE, peerE, first: .messages, second: .messages)
+        let rawProofD = await h.authority.communicationProof(sender: epD.domainEndpoint, destinationSessionID: peerD.sessionID)
+        let refD = try XCTUnwrap(rawProofD).reference
+        h.bridge.bookkeepingByReference[refD] = AgentSessionLinkRuntimeBridge.ReferenceBookkeeping(
+            pair: AgentSessionOversightIntent(observerSessionID: epD.sessionID, targetSessionID: peerD.sessionID, level: .messages),
+            token: nil,
+            assertionGeneration: nil,
+            observerEndpoint: epD.domainEndpoint,
+            targetEndpoint: peerD.domainEndpoint,
+            restoration: .active
+        )
+        h.host.publishedInventoriesByEndpoint.removeValue(forKey: epE.domainEndpoint)
+        h.bridge.lastPublishedCommunicationSurfaceByEndpoint.removeValue(forKey: epD.domainEndpoint)
+        h.bridge.lastPublishedCommunicationSurfaceByEndpoint.removeValue(forKey: epE.domainEndpoint)
+
+        var driftToggle = false
+        var dInvalidationHits = 0
+        var queuedEFromD = false
+        router.set { [weak bridge = h.bridge, weak host = h.host] sessionID in
+            guard let bridge, let host else { return }
+            if sessionID == epD.sessionID {
+                dInvalidationHits += 1
+                driftToggle.toggle()
+                host.dormantCoverageOverride = AgentSessionDormantCoverage(
+                    generation: covGen,
+                    counts: driftToggle ? [peerD.sessionID: 1] : [:]
+                )
+                if !queuedEFromD {
+                    queuedEFromD = true
+                    AgentSessionLinkPeerCommunication.test_scheduleCoalescedCommunicationRefresh(
+                        bridge: bridge,
+                        for: [epE.domainEndpoint]
+                    )
+                }
+            }
+        }
+
+        AgentSessionLinkPeerCommunication.test_scheduleCoalescedCommunicationRefresh(
+            bridge: h.bridge,
+            for: [epD.domainEndpoint]
+        )
+        await AgentSessionLinkPeerCommunication.test_waitForCoalescedCommunicationRefresh(bridge: h.bridge)
+
+        XCTAssertEqual(dInvalidationHits, 6, "continuous drift on D must stop cleanly after its bounded 2x3 retry budget")
+        XCTAssertNil(
+            h.bridge.lastPublishedCommunicationSurfaceByEndpoint[epD.domainEndpoint],
+            "exhausted per-endpoint budget must clear cached surface stamp so the next event repairs cleanly"
+        )
+        let invE = try XCTUnwrap(h.host.publishedInventoriesByEndpoint[epE.domainEndpoint])
+        XCTAssertEqual(invE.connections.map(\.sessionID), [peerE.sessionID], "continuous drift on D must never starve or strand independent E")
+        XCTAssertFalse(AgentSessionLinkPeerCommunication.test_hasCoalescedRefreshState(for: h.bridge))
+
+        // Part C: Terminal/frozen bridge clears pendingEndpoints and removes coalescedRefreshByBridge entry!
+        let termRouter = RouterBox()
+        let hTerm = makeHarness(toolAdvertisementInvalidator: { sessionID in
+            await termRouter.run(sessionID)
+        })
+        defer {
+            termRouter.set(nil)
+            hTerm.tearDown()
+        }
+        let tA = makeCandidate(windowID: 11, displayName: "Term A")
+        let tPeerA = makeCandidate(windowID: 12, displayName: "Term Peer A")
+        let tB = makeCandidate(windowID: 13, displayName: "Term B")
+        hTerm.host.candidates = [tA, tPeerA, tB]
+        try await hTerm.pairEdit(tA, tPeerA, first: .messages, second: .messages)
+        hTerm.bridge.lastPublishedCommunicationSurfaceByEndpoint.removeValue(forKey: tA.domainEndpoint)
+        termRouter.set { [weak bridge = hTerm.bridge] sessionID in
+            guard let bridge, sessionID == tA.sessionID else { return }
+            AgentSessionLinkPeerCommunication.test_scheduleCoalescedCommunicationRefresh(
+                bridge: bridge,
+                for: [tB.domainEndpoint]
+            )
+            bridge.freezeForTermination()
+        }
+        AgentSessionLinkPeerCommunication.test_scheduleCoalescedCommunicationRefresh(
+            bridge: hTerm.bridge,
+            for: [tA.domainEndpoint]
+        )
+        await AgentSessionLinkPeerCommunication.test_waitForCoalescedCommunicationRefresh(bridge: hTerm.bridge)
+        XCTAssertFalse(
+            AgentSessionLinkPeerCommunication.test_hasCoalescedRefreshState(for: hTerm.bridge),
+            "frozen/terminal bridge must clear pending endpoints and remove scheduler state cleanly"
+        )
+    }
+
     // MARK: - 17. Stale-endpoint sweep publishes ended notice to surviving idle Messages peer under feed overflow
 
     func testStaleEndpointSweepPublishesEndedNoticeToSurvivingIdleMessagesPeerEvenWhenFeedOverflows() async throws {
