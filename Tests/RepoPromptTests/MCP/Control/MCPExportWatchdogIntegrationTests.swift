@@ -2909,8 +2909,45 @@ import XCTest
                     XCTAssertEqual(pacer.diagnostics().pacedAdmissions, 2)
                     XCTAssertEqual(pacer.diagnostics().queuedWaiterCount, 0)
 
-                    // Queue agent3 again at t=200 ms, send same-socket cancel via connection stop, and verify
-                    // agent1 claims the freed t=300 ms slot immediately without consuming a slot.
+                    // Queue agent3 at t=200 ms, cancel ONLY that single queued request task via
+                    // notifications/cancelled (keeping the socket open), and verify agent1 claims
+                    // the freed t=300 ms slot without consuming a spacing slot.
+                    let cancelledRequestID = agent3.client.nextRequestIDForTesting()
+                    let singleCancelledList = Task {
+                        try? await agent3.client.request(method: "tools/list", params: [:], timeoutSeconds: 5)
+                    }
+                    await waitUntilPacerQueued(pacer, equals: 1)
+                    let singleCancelSurvivor = Task {
+                        try await agent1.client.request(method: "tools/list", params: [:], timeoutSeconds: 5)
+                    }
+                    await waitUntilPacerQueued(pacer, equals: 2)
+                    await clock.waitUntilSleeperCount(atLeast: 1)
+
+                    try agent3.client.sendNotification(
+                        method: "notifications/cancelled",
+                        params: ["requestId": cancelledRequestID, "reason": "test single request cancel"]
+                    )
+                    await waitUntilPacerQueued(pacer, equals: 1)
+                    singleCancelledList.cancel()
+                    _ = await singleCancelledList.value
+                    XCTAssertEqual(pacer.diagnostics().cancelledWaiters, 1)
+                    XCTAssertEqual(pacer.diagnostics().queuedWaiterCount, 1)
+
+                    // Socket remains open and responsive after single-request cancellation.
+                    let postSingleCancelPing = try await agent3.client.request(method: "ping", params: [:], timeoutSeconds: 5)
+                    _ = try XCTUnwrap(Self.responseObject(from: postSingleCancelPing)["result"] as? [String: Any], postSingleCancelPing.rawJSON)
+
+                    clock.advance(by: .milliseconds(100))
+                    let singleCancelSurvivorResp = try await singleCancelSurvivor.value
+                    _ = try XCTUnwrap(
+                        Self.responseObject(from: singleCancelSurvivorResp)["result"] as? [String: Any],
+                        singleCancelSurvivorResp.rawJSON
+                    )
+                    XCTAssertEqual(pacer.diagnostics().pacedAdmissions, 3)
+                    XCTAssertEqual(pacer.diagnostics().queuedWaiterCount, 0)
+
+                    // Queue agent3 again at t=300 ms, close its socket via connection stop, and verify
+                    // agent1 claims the freed t=400 ms slot immediately without consuming a slot.
                     let sameSocketCancelledList = Task {
                         try? await agent3.client.request(method: "tools/list", params: [:], timeoutSeconds: 5)
                     }
@@ -2924,12 +2961,12 @@ import XCTest
                     await agent3.connectionManager.stop()
                     _ = await sameSocketCancelledList.value
                     XCTAssertEqual(pacer.diagnostics().queuedWaiterCount, 1)
-                    XCTAssertGreaterThanOrEqual(pacer.diagnostics().cancelledWaiters + pacer.diagnostics().droppedWaiters, 2)
+                    XCTAssertGreaterThanOrEqual(pacer.diagnostics().cancelledWaiters + pacer.diagnostics().droppedWaiters, 3)
 
                     clock.advance(by: .milliseconds(100))
                     let postCancelResp = try await postCancelSurvivor.value
                     _ = try XCTUnwrap(Self.responseObject(from: postCancelResp)["result"] as? [String: Any], postCancelResp.rawJSON)
-                    XCTAssertEqual(pacer.diagnostics().pacedAdmissions, 3)
+                    XCTAssertEqual(pacer.diagnostics().pacedAdmissions, 4)
                     XCTAssertEqual(pacer.diagnostics().queuedWaiterCount, 0)
                 } catch {
                     await manager.debugResetAntigravityToolListPacerForTesting()
@@ -2967,6 +3004,7 @@ import XCTest
                 let wasEnabled = await manager.isEnabledState
                 await manager.setEnabled(true)
                 let preWaitGate = TestReleaseFence(name: "Reserved waiter before wait(for:)")
+                let beforeTerminateGate = TestReleaseFence(name: "Before terminateConnection transport await")
                 var endpointsToCleanup: [PersistentMCPTestEndpoint] = []
                 var runIDsToCleanup: [(runID: UUID, windowID: Int)] = []
                 do {
@@ -3043,20 +3081,38 @@ import XCTest
                     await waitUntilPacerQueued(pacer, equals: 1)
                     await clock.waitUntilSleeperCount(atLeast: 1)
 
-                    await manager.terminateConnection(
-                        disconnectTarget.connectionID,
-                        reason: .userBootFromDashboard,
-                        message: "test pre-suspension disconnect"
-                    )
+                    let droppedBeforeTransportAwait = OSAllocatedUnfairLock<Int?>(initialState: nil)
+                    await manager.debugSetBeforeConnectionTerminateForTesting { connID in
+                        if connID == disconnectTarget.connectionID {
+                            droppedBeforeTransportAwait.withLock { $0 = pacer.diagnostics().droppedWaiters }
+                            await beforeTerminateGate.enterAndWait()
+                        }
+                    }
+                    let terminateTask = Task {
+                        await manager.terminateConnection(
+                            disconnectTarget.connectionID,
+                            reason: .userBootFromDashboard,
+                            message: "test pre-suspension disconnect"
+                        )
+                    }
+                    guard await beforeTerminateGate.waitUntilEntered() else {
+                        throw CancellationError()
+                    }
+                    // Waiter must ALREADY be dropped synchronously BEFORE connection.terminate's transport awaits run.
+                    XCTAssertEqual(droppedBeforeTransportAwait.withLock { $0 }, 1)
                     XCTAssertEqual(pacer.diagnostics().droppedWaiters, 1)
                     preWaitGate.release()
                     _ = await disconnectList.value
 
-                    // Survivor claims the t=100 ms slot cleanly without losing a slot to the disconnected waiter.
+                    // Survivor claims the t=100 ms slot cleanly even before terminateConnection's transport awaits finish.
                     clock.advance(by: .milliseconds(100))
                     let survivorResp1 = try await survivorAfterDisconnect.value
                     _ = try XCTUnwrap(Self.responseObject(from: survivorResp1)["result"] as? [String: Any], survivorResp1.rawJSON)
                     XCTAssertEqual(pacer.diagnostics().pacedAdmissions, 1)
+
+                    await manager.debugSetBeforeConnectionTerminateForTesting(nil)
+                    beforeTerminateGate.release()
+                    await terminateTask.value
 
                     // 2. Displaced mapping (schedulePendingPolicyConnectionReplacement): drops synchronously without consuming slot.
                     let displacedList = Task {
@@ -3135,6 +3191,8 @@ import XCTest
                     XCTAssertEqual(pacer.diagnostics().queuedWaiterCount, 0)
                 } catch {
                     preWaitGate.release()
+                    beforeTerminateGate.release()
+                    await manager.debugSetBeforeConnectionTerminateForTesting(nil)
                     await manager.debugSetBeforeAntigravityPacerWaitForTesting(nil)
                     await manager.debugResetAntigravityToolListPacerForTesting()
                     for entry in runIDsToCleanup {
@@ -3148,6 +3206,7 @@ import XCTest
                     await fixture.cleanup()
                     throw error
                 }
+                await manager.debugSetBeforeConnectionTerminateForTesting(nil)
                 await manager.debugSetBeforeAntigravityPacerWaitForTesting(nil)
                 await manager.debugResetAntigravityToolListPacerForTesting()
                 for entry in runIDsToCleanup {

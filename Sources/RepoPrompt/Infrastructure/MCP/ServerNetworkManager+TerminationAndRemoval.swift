@@ -238,6 +238,11 @@ extension ServerNetworkManager {
         }
 
         // 3. Terminate the connection (writes "killed" to meta.json for filesystem)
+        #if DEBUG
+            if let beforeTerminate = debugBeforeConnectionTerminateForTesting {
+                await beforeTerminate(id)
+            }
+        #endif
         await connection.terminate(reason: reason, message: message)
 
         // 4. Finish the same removal owner committed before transport termination.

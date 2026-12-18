@@ -905,6 +905,10 @@ import SwiftUI
             debugBeforeAntigravityPacerWaitForTesting = hook
         }
 
+        func debugSetBeforeConnectionTerminateForTesting(_ hook: (@Sendable (UUID) async -> Void)?) {
+            debugBeforeConnectionTerminateForTesting = hook
+        }
+
         func debugBatchBroadcastToolListChangedForTesting(
             count: Int,
             affectedWindowIDs: Set<Int>? = nil

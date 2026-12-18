@@ -1255,6 +1255,7 @@ actor ServerNetworkManager: MCPServerConnectionHost {
     #if DEBUG
         var debugBeforeToolListChangedSendForTesting: (@Sendable (UUID) async -> Void)?
         var debugBeforeAntigravityPacerWaitForTesting: (@Sendable (UUID, UUID) async -> Void)?
+        var debugBeforeConnectionTerminateForTesting: (@Sendable (UUID) async -> Void)?
     #endif
 
     /// Per-run "route may have changed" pulses for `awaitAuthoritativeRunCatalogRouteToken`.

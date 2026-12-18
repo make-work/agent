@@ -476,4 +476,97 @@ final class MCPToolListAdmissionPacerTests: XCTestCase {
         XCTAssertEqual(diag.droppedWaiters, 1)
         XCTAssertEqual(diag.queuedWaiterCount, 0)
     }
+
+    func testReverseContinuationAttachmentPreservesStrictReserveFIFOOrder() async {
+        let clock = VirtualPacerClock()
+        let pacer = MCPToolListAdmissionPacer(clock: clock.pacerClock)
+
+        let first = await pacer.acquire(connectionID: UUID(), runID: UUID())
+        XCTAssertEqual(first, .immediate)
+        XCTAssertEqual(clock.currentTime(), .zero)
+
+        let reservationA = pacer.reserve(connectionID: UUID(), runID: UUID())
+        guard case let .pending(ticketA) = reservationA else {
+            return XCTFail("Expected pending reservation A, got \(reservationA)")
+        }
+        let reservationB = pacer.reserve(connectionID: UUID(), runID: UUID())
+        guard case let .pending(ticketB) = reservationB else {
+            return XCTFail("Expected pending reservation B, got \(reservationB)")
+        }
+
+        let resultA = OSAllocatedUnfairLock(initialState: (MCPToolListAdmissionPacer.Outcome?, Duration?)(nil, nil))
+        let resultB = OSAllocatedUnfairLock(initialState: (MCPToolListAdmissionPacer.Outcome?, Duration?)(nil, nil))
+
+        // Attach B before A while both reservations precede the t=100 ms slot.
+        let taskB = Task {
+            let outcome = await pacer.wait(for: ticketB)
+            resultB.withLock { $0 = (outcome, clock.currentTime()) }
+        }
+        await waitUntilQueued(pacer, equals: 1)
+
+        let taskA = Task {
+            let outcome = await pacer.wait(for: ticketA)
+            resultA.withLock { $0 = (outcome, clock.currentTime()) }
+        }
+        await waitUntilQueued(pacer, equals: 2)
+        await clock.waitUntilSleeperCount(atLeast: 1)
+
+        clock.advance(by: .milliseconds(100))
+        await taskA.value
+        let outcomeA = resultA.withLock { $0 }
+        XCTAssertEqual(outcomeA.0, .paced)
+        XCTAssertEqual(outcomeA.1, .milliseconds(100))
+        XCTAssertNil(resultB.withLock { $0.0 })
+        XCTAssertEqual(pacer.diagnostics().queuedWaiterCount, 1)
+
+        await clock.waitUntilSleeperCount(atLeast: 1)
+        clock.advance(by: .milliseconds(100))
+        await taskB.value
+        let outcomeB = resultB.withLock { $0 }
+        XCTAssertEqual(outcomeB.0, .paced)
+        XCTAssertEqual(outcomeB.1, .milliseconds(200))
+
+        let diag = pacer.diagnostics()
+        XCTAssertEqual(diag.immediateAdmissions, 1)
+        XCTAssertEqual(diag.pacedAdmissions, 2)
+        XCTAssertEqual(diag.overflowBypasses, 0)
+        XCTAssertEqual(diag.maxWaitBypasses, 0)
+        XCTAssertEqual(diag.queuedWaiterCount, 0)
+    }
+
+    func testExpiredReservationReturnsMaxWaitBypassWithoutConsumingNextSlot() async {
+        let clock = VirtualPacerClock()
+        let pacer = MCPToolListAdmissionPacer(clock: clock.pacerClock)
+
+        let first = await pacer.acquire(connectionID: UUID(), runID: UUID())
+        XCTAssertEqual(first, .immediate)
+        XCTAssertEqual(clock.currentTime(), .zero)
+
+        let reservation = pacer.reserve(connectionID: UUID(), runID: UUID())
+        guard case let .pending(ticket) = reservation else {
+            return XCTFail("Expected pending reservation, got \(reservation)")
+        }
+
+        // Advance past the 1500 ms max-wait deadline before wait(for:) attaches.
+        clock.advance(by: .milliseconds(1600))
+        let expiredOutcome = await pacer.wait(for: ticket)
+        XCTAssertEqual(expiredOutcome, .maxWaitBypass)
+
+        let diagAfterBypass = pacer.diagnostics()
+        XCTAssertEqual(diagAfterBypass.immediateAdmissions, 1)
+        XCTAssertEqual(diagAfterBypass.pacedAdmissions, 0)
+        XCTAssertEqual(diagAfterBypass.maxWaitBypasses, 1)
+        XCTAssertEqual(diagAfterBypass.queuedWaiterCount, 0)
+
+        // The expired reservation must not have consumed or delayed the next admission slot.
+        let subsequentOutcome = await pacer.acquire(connectionID: UUID(), runID: UUID())
+        XCTAssertEqual(subsequentOutcome, .immediate)
+        XCTAssertEqual(clock.currentTime(), .milliseconds(1600))
+
+        let finalDiag = pacer.diagnostics()
+        XCTAssertEqual(finalDiag.immediateAdmissions, 2)
+        XCTAssertEqual(finalDiag.pacedAdmissions, 0)
+        XCTAssertEqual(finalDiag.maxWaitBypasses, 1)
+        XCTAssertEqual(finalDiag.queuedWaiterCount, 0)
+    }
 }

@@ -62,25 +62,18 @@ package final class MCPToolListAdmissionPacer: Sendable {
         case pending(WaiterTicket)
     }
 
-    private struct RegisteringWaiter: Sendable {
-        let connectionID: UUID
-        let runID: UUID
-        let enqueuedAt: Duration
-        var preDisposition: Outcome?
-    }
-
     private struct Waiter: Sendable {
         let id: UUID
         let connectionID: UUID
         let runID: UUID
         let deadline: Duration
-        let continuation: CheckedContinuation<Outcome, Never>
+        var continuation: CheckedContinuation<Outcome, Never>?
     }
 
     private struct State: Sendable {
         var nextEligibleAt: Duration?
         var waiters: [Waiter] = []
-        var registeringWaiters: [UUID: RegisteringWaiter] = [:]
+        var preResolvedOutcomes: [UUID: Outcome] = [:]
         var activePumpGeneration: UInt64 = 0
         var hasActivePump = false
         var activePumpTask: Task<Void, Never>?
@@ -134,16 +127,18 @@ package final class MCPToolListAdmissionPacer: Sendable {
             state.activePumpGeneration &+= 1
             let waiters = state.waiters
             state.waiters.removeAll()
+            state.preResolvedOutcomes.removeAll()
             return (pump, waiters)
         }
         pump?.cancel()
         for waiter in waiters {
-            waiter.continuation.resume(returning: .dropped)
+            waiter.continuation?.resume(returning: .dropped)
         }
     }
 
-    /// Synchronously resolves immediate admission/overflow or reserves a FIFO waiter slot
-    /// before any actor suspension so synchronous invalidations cannot miss a pre-suspended waiter.
+    /// Synchronously resolves immediate admission/overflow or enqueues an ordered FIFO waiter slot
+    /// before any actor suspension so synchronous invalidations and reverse continuation attachment
+    /// preserve FIFO order without missing pre-suspended waiters.
     package func reserve(connectionID: UUID, runID: UUID) -> Reservation {
         if Task.isCancelled {
             state.withLock { $0.cancelledWaiters += 1 }
@@ -151,44 +146,57 @@ package final class MCPToolListAdmissionPacer: Sendable {
         }
 
         let waiterID = UUID()
-        return state.withLock { state in
+        let (reservation, pumpTransition) = state.withLock { state -> (Reservation, PumpTransition) in
             let now = clock.now()
-            let activeRegisteringCount = state.registeringWaiters.values.reduce(0) { partial, entry in
-                entry.preDisposition == nil ? partial + 1 : partial
-            }
-            if state.waiters.isEmpty, activeRegisteringCount == 0,
+            let pruned = pruneExpiredUnattachedWaitersLocked(&state, now: now)
+            if state.waiters.isEmpty,
                state.nextEligibleAt.map({ now >= $0 }) ?? true
             {
                 state.nextEligibleAt = spacing > .zero ? now + spacing : now
                 state.immediateAdmissions += 1
-                return .resolved(.immediate)
+                let transition = pruned ? reconcilePumpLocked(&state, now: now) : PumpTransition()
+                return (.resolved(.immediate), transition)
             }
-            if state.waiters.count + activeRegisteringCount >= maxQueuedWaiters {
+            if state.waiters.count >= maxQueuedWaiters {
                 state.overflowBypasses += 1
-                return .resolved(.overflowBypass)
+                let transition = pruned ? reconcilePumpLocked(&state, now: now) : PumpTransition()
+                return (.resolved(.overflowBypass), transition)
             }
-            state.registeringWaiters[waiterID] = RegisteringWaiter(
-                connectionID: connectionID,
-                runID: runID,
-                enqueuedAt: now,
-                preDisposition: nil
+            state.waiters.append(
+                Waiter(
+                    id: waiterID,
+                    connectionID: connectionID,
+                    runID: runID,
+                    deadline: now + maxWait,
+                    continuation: nil
+                )
             )
-            return .pending(WaiterTicket(id: waiterID, connectionID: connectionID, runID: runID))
+            let transition = pruned ? reconcilePumpLocked(&state, now: now) : PumpTransition()
+            return (
+                .pending(WaiterTicket(id: waiterID, connectionID: connectionID, runID: runID)),
+                transition
+            )
         }
+        applyPumpTransition(pumpTransition)
+        return reservation
     }
 
     package func wait(for ticket: WaiterTicket) async -> Outcome {
         if Task.isCancelled {
-            return state.withLock { state in
-                if let entry = state.registeringWaiters.removeValue(forKey: ticket.id) {
-                    if let preDisposition = entry.preDisposition {
-                        return preDisposition
-                    }
-                    state.cancelledWaiters += 1
-                    return .cancelled
+            let (outcome, pumpTransition) = state.withLock { state -> (Outcome, PumpTransition) in
+                if let preResolved = state.preResolvedOutcomes.removeValue(forKey: ticket.id) {
+                    return (preResolved, PumpTransition())
                 }
-                return .cancelled
+                if let index = state.waiters.firstIndex(where: { $0.id == ticket.id }) {
+                    state.waiters.remove(at: index)
+                    state.cancelledWaiters += 1
+                    let transition = reconcilePumpLocked(&state, now: clock.now())
+                    return (.cancelled, transition)
+                }
+                return (.cancelled, PumpTransition())
             }
+            applyPumpTransition(pumpTransition)
+            return outcome
         }
 
         return await withTaskCancellationHandler {
@@ -230,16 +238,37 @@ package final class MCPToolListAdmissionPacer: Sendable {
 
     package func diagnostics() -> Diagnostics {
         state.withLock { state in
-            Diagnostics(
+            let attachedCount = state.waiters.reduce(0) { partial, waiter in
+                waiter.continuation != nil ? partial + 1 : partial
+            }
+            return Diagnostics(
                 immediateAdmissions: state.immediateAdmissions,
                 pacedAdmissions: state.pacedAdmissions,
                 overflowBypasses: state.overflowBypasses,
                 maxWaitBypasses: state.maxWaitBypasses,
                 cancelledWaiters: state.cancelledWaiters,
                 droppedWaiters: state.droppedWaiters,
-                queuedWaiterCount: state.waiters.count
+                queuedWaiterCount: attachedCount
             )
         }
+    }
+
+    private func pruneExpiredUnattachedWaitersLocked(_ state: inout State, now: Duration) -> Bool {
+        guard state.waiters.contains(where: { $0.continuation == nil && now >= $0.deadline }) else {
+            return false
+        }
+        var remaining: [Waiter] = []
+        remaining.reserveCapacity(state.waiters.count)
+        for waiter in state.waiters {
+            if waiter.continuation == nil, now >= waiter.deadline {
+                state.maxWaitBypasses += 1
+                state.preResolvedOutcomes[waiter.id] = .maxWaitBypass
+            } else {
+                remaining.append(waiter)
+            }
+        }
+        state.waiters = remaining
+        return true
     }
 
     private func registerContinuation(
@@ -247,95 +276,80 @@ package final class MCPToolListAdmissionPacer: Sendable {
         continuation: CheckedContinuation<Outcome, Never>
     ) -> (Outcome?, PumpTransition) {
         state.withLock { state in
-            guard let registering = state.registeringWaiters.removeValue(forKey: ticket.id) else {
+            if let preResolved = state.preResolvedOutcomes.removeValue(forKey: ticket.id) {
+                return (preResolved, PumpTransition())
+            }
+            guard let index = state.waiters.firstIndex(where: { $0.id == ticket.id }) else {
                 return (.dropped, PumpTransition())
             }
-            if let preDisposition = registering.preDisposition {
-                return (preDisposition, PumpTransition())
-            }
             let now = clock.now()
-            if state.waiters.isEmpty, state.nextEligibleAt.map({ now >= $0 }) ?? true {
-                state.nextEligibleAt = spacing > .zero ? now + spacing : now
-                state.immediateAdmissions += 1
-                return (.immediate, PumpTransition())
-            }
-            let deadline = registering.enqueuedAt + maxWait
-            if now >= deadline {
+            // Check ticket deadline BEFORE slot/immediate admission so expired reservations
+            // return maxWaitBypass without consuming or delaying the next spacing slot.
+            if now >= state.waiters[index].deadline {
+                state.waiters.remove(at: index)
                 state.maxWaitBypasses += 1
-                return (.maxWaitBypass, PumpTransition())
+                let transition = reconcilePumpLocked(&state, now: now)
+                return (.maxWaitBypass, transition)
             }
-            if state.waiters.count >= maxQueuedWaiters {
-                state.overflowBypasses += 1
-                return (.overflowBypass, PumpTransition())
+            if index == 0, state.nextEligibleAt.map({ now >= $0 }) ?? true {
+                state.waiters.remove(at: 0)
+                state.nextEligibleAt = spacing > .zero ? now + spacing : now
+                state.pacedAdmissions += 1
+                let transition = reconcilePumpLocked(&state, now: now)
+                return (.paced, transition)
             }
-            state.waiters.append(
-                Waiter(
-                    id: ticket.id,
-                    connectionID: ticket.connectionID,
-                    runID: ticket.runID,
-                    deadline: deadline,
-                    continuation: continuation
-                )
-            )
+            state.waiters[index].continuation = continuation
             let transition = reconcilePumpLocked(&state, now: now)
             return (nil, transition)
         }
     }
 
     private func cancelWaiter(id waiterID: UUID) {
-        let (removed, transition) = state.withLock { state -> (Waiter?, PumpTransition) in
-            if var registering = state.registeringWaiters[waiterID] {
-                if registering.preDisposition == nil {
-                    registering.preDisposition = .cancelled
-                    state.registeringWaiters[waiterID] = registering
-                    state.cancelledWaiters += 1
-                }
-                return (nil, PumpTransition())
-            }
+        let (removedContinuation, transition) = state.withLock { state -> (CheckedContinuation<Outcome, Never>?, PumpTransition) in
             guard let index = state.waiters.firstIndex(where: { $0.id == waiterID }) else {
                 return (nil, PumpTransition())
             }
             let waiter = state.waiters.remove(at: index)
             state.cancelledWaiters += 1
+            if waiter.continuation == nil {
+                state.preResolvedOutcomes[waiterID] = .cancelled
+            }
             let transition = reconcilePumpLocked(&state, now: clock.now())
-            return (waiter, transition)
+            return (waiter.continuation, transition)
         }
         applyPumpTransition(transition)
-        removed?.continuation.resume(returning: .cancelled)
+        removedContinuation?.resume(returning: .cancelled)
     }
 
     private func dropWaiters(matching predicate: @Sendable (ConnectionAndRun) -> Bool) {
-        let (removed, transition) = state.withLock { state -> ([Waiter], PumpTransition) in
-            for (id, var registering) in state.registeringWaiters {
-                if registering.preDisposition == nil,
-                   predicate(ConnectionAndRun(connectionID: registering.connectionID, runID: registering.runID))
-                {
-                    registering.preDisposition = .dropped
-                    state.registeringWaiters[id] = registering
-                    state.droppedWaiters += 1
-                }
-            }
-            var dropped: [Waiter] = []
+        let (removedContinuations, transition) = state.withLock { state -> ([CheckedContinuation<Outcome, Never>], PumpTransition) in
+            var droppedContinuations: [CheckedContinuation<Outcome, Never>] = []
             var remaining: [Waiter] = []
             remaining.reserveCapacity(state.waiters.count)
+            var droppedAny = false
             for waiter in state.waiters {
                 if predicate(ConnectionAndRun(connectionID: waiter.connectionID, runID: waiter.runID)) {
-                    dropped.append(waiter)
+                    droppedAny = true
                     state.droppedWaiters += 1
+                    if let continuation = waiter.continuation {
+                        droppedContinuations.append(continuation)
+                    } else {
+                        state.preResolvedOutcomes[waiter.id] = .dropped
+                    }
                 } else {
                     remaining.append(waiter)
                 }
             }
-            guard !dropped.isEmpty else {
+            guard droppedAny else {
                 return ([], PumpTransition())
             }
             state.waiters = remaining
             let transition = reconcilePumpLocked(&state, now: clock.now())
-            return (dropped, transition)
+            return (droppedContinuations, transition)
         }
         applyPumpTransition(transition)
-        for waiter in removed {
-            waiter.continuation.resume(returning: .dropped)
+        for continuation in removedContinuations {
+            continuation.resume(returning: .dropped)
         }
     }
 
@@ -345,7 +359,7 @@ package final class MCPToolListAdmissionPacer: Sendable {
     }
 
     private func reconcilePumpLocked(_ state: inout State, now: Duration) -> PumpTransition {
-        guard !state.waiters.isEmpty else {
+        guard let desiredWakeAt = nextPumpWakeAtLocked(state, now: now) else {
             let cancelled = state.activePumpTask
             let wasActive = state.hasActivePump
             state.hasActivePump = false
@@ -357,7 +371,6 @@ package final class MCPToolListAdmissionPacer: Sendable {
             return PumpTransition(cancelledPump: cancelled, startPump: nil)
         }
 
-        let desiredWakeAt = nextPumpWakeAtLocked(state, now: now)
         if state.hasActivePump, state.activePumpWakeAt == desiredWakeAt {
             return PumpTransition()
         }
@@ -432,18 +445,25 @@ package final class MCPToolListAdmissionPacer: Sendable {
             for waiter in state.waiters {
                 if now > waiter.deadline {
                     state.maxWaitBypasses += 1
-                    action.resumptions.append((waiter.continuation, .maxWaitBypass))
+                    if let continuation = waiter.continuation {
+                        action.resumptions.append((continuation, .maxWaitBypass))
+                    } else {
+                        state.preResolvedOutcomes[waiter.id] = .maxWaitBypass
+                    }
                 } else {
                     afterStrictExpiry.append(waiter)
                 }
             }
             state.waiters = afterStrictExpiry
 
-            if !state.waiters.isEmpty, state.nextEligibleAt.map({ now >= $0 }) ?? true {
-                let head = state.waiters.removeFirst()
+            if let head = state.waiters.first,
+               let headContinuation = head.continuation,
+               state.nextEligibleAt.map({ now >= $0 }) ?? true
+            {
+                state.waiters.removeFirst()
                 state.nextEligibleAt = spacing > .zero ? now + spacing : now
                 state.pacedAdmissions += 1
-                action.resumptions.append((head.continuation, .paced))
+                action.resumptions.append((headContinuation, .paced))
             }
 
             if !state.waiters.isEmpty {
@@ -452,7 +472,11 @@ package final class MCPToolListAdmissionPacer: Sendable {
                 for waiter in state.waiters {
                     if now >= waiter.deadline {
                         state.maxWaitBypasses += 1
-                        action.resumptions.append((waiter.continuation, .maxWaitBypass))
+                        if let continuation = waiter.continuation {
+                            action.resumptions.append((continuation, .maxWaitBypass))
+                        } else {
+                            state.preResolvedOutcomes[waiter.id] = .maxWaitBypass
+                        }
                     } else {
                         remaining.append(waiter)
                     }
@@ -460,26 +484,37 @@ package final class MCPToolListAdmissionPacer: Sendable {
                 state.waiters = remaining
             }
 
-            if state.waiters.isEmpty {
+            guard let nextWakeAt = nextPumpWakeAtLocked(state, now: now) else {
                 state.hasActivePump = false
                 state.activePumpTask = nil
                 state.activePumpWakeAt = nil
                 return action
             }
 
-            let nextWakeAt = nextPumpWakeAtLocked(state, now: now)
             state.activePumpWakeAt = nextWakeAt
             action.nextWakeAt = nextWakeAt
             return action
         }
     }
 
-    private func nextPumpWakeAtLocked(_ state: State, now: Duration) -> Duration {
-        let earliestDeadline = state.waiters.map(\.deadline).min()
-        let slotWakeAt = state.nextEligibleAt ?? now
-        if let earliestDeadline {
-            return min(slotWakeAt, earliestDeadline)
+    private func nextPumpWakeAtLocked(_ state: State, now: Duration) -> Duration? {
+        var earliestAttachedDeadline: Duration?
+        for waiter in state.waiters where waiter.continuation != nil {
+            if let current = earliestAttachedDeadline {
+                if waiter.deadline < current {
+                    earliestAttachedDeadline = waiter.deadline
+                }
+            } else {
+                earliestAttachedDeadline = waiter.deadline
+            }
         }
-        return slotWakeAt
+        guard let earliestAttachedDeadline else {
+            return nil
+        }
+        let slotWakeAt = state.nextEligibleAt ?? now
+        if state.waiters.first?.continuation != nil || slotWakeAt > now {
+            return min(slotWakeAt, earliestAttachedDeadline)
+        }
+        return earliestAttachedDeadline
     }
 }
