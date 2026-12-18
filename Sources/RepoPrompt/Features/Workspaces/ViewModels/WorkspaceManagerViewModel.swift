@@ -47,6 +47,14 @@ class WorkspaceManagerViewModel: ObservableObject {
         var workspaceChooserConsumptionHandlerForTesting: ((WorkspaceChooserConsumption) -> Void)?
     #endif
 
+    enum SpotlightCarrierChange {
+        case tabPresentation(workspaceID: UUID, tabIDs: Set<UUID>)
+        case carriers(workspaceID: UUID, sessionIDs: Set<UUID>, tabIDs: Set<UUID>)
+        case fullRebuild
+        case catalogAccepted
+    }
+
+    var onSpotlightCarrierChange: ((SpotlightCarrierChange) -> Void)?
     var agentCreatorNameSource: [UUID: AgentSessionCreatorNames.Source] = [:]
     struct SessionCarrierPosition: Hashable {
         let workspace: Int

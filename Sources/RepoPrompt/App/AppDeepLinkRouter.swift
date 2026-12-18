@@ -1,5 +1,7 @@
 import AppKit
+import Combine
 import Foundation
+import os
 import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 import RepoPromptWorkspaceCore
@@ -18,27 +20,77 @@ final class AppDeepLinkRouter {
         let source: Source
     }
 
+    enum SpotlightRouteOutcome: Equatable {
+        case revealed
+        case stale
+        case ambiguous
+        case blockedByDeletion
+        case cancelled
+        case unavailable
+
+        var logLabel: String {
+            switch self {
+            case .revealed: "revealed"
+            case .stale: "stale"
+            case .ambiguous: "ambiguous"
+            case .blockedByDeletion: "deleting"
+            case .cancelled: "cancelled"
+            case .unavailable: "unavailable"
+            }
+        }
+    }
+
+    struct SpotlightRevealContext: Equatable {
+        let windowID: Int
+        let sceneID: UUID
+        let workspaceID: UUID
+        let tabID: UUID?
+        let minimized: Bool
+        let backgrounded: Bool
+    }
+
     static let shared = AppDeepLinkRouter()
+
+    var onSpotlightStaleHit: ((SpotlightWindowItemID) -> Void)?
 
     private let windowStatesManager: WindowStatesManager
     private let workspaceStore: DomainWorkspaceStore?
     private let oversightPreview: (@MainActor ([AgentOversightDeepLinkOperation]) async -> Void)?
+    private let spotlightDeletionRegistry: AgentSessionDeletionRegistry
+    private let spotlightNotificationCenter: NotificationCenter
+    private let spotlightRevealOverride: (@MainActor (WindowState, SpotlightRevealContext) -> Void)?
+    private let spotlightLogger = Logger(
+        subsystem: Bundle.main.bundleIdentifier ?? "RepoPrompt",
+        category: "SpotlightWindows"
+    )
+    private var spotlightRequestGeneration: UInt64 = 0
+    private var spotlightRequestCancel: (() -> Void)?
+    private var spotlightDeactivationObserver: AnyCancellable?
     private lazy var oversightConfirmation = AppOversightConfirmation(manager: windowStatesManager)
 
     private init() {
         windowStatesManager = WindowStatesManager.shared
         workspaceStore = nil
         oversightPreview = nil
+        spotlightDeletionRegistry = .shared
+        spotlightNotificationCenter = .default
+        spotlightRevealOverride = nil
     }
 
     init(
         windowStatesManager: WindowStatesManager,
         workspaceStore: DomainWorkspaceStore? = nil,
-        oversightPreview: (@MainActor ([AgentOversightDeepLinkOperation]) async -> Void)? = nil
+        oversightPreview: (@MainActor ([AgentOversightDeepLinkOperation]) async -> Void)? = nil,
+        spotlightDeletionRegistry: AgentSessionDeletionRegistry? = nil,
+        spotlightNotificationCenter: NotificationCenter = .default,
+        spotlightRevealOverride: (@MainActor (WindowState, SpotlightRevealContext) -> Void)? = nil
     ) {
         self.windowStatesManager = windowStatesManager
         self.workspaceStore = workspaceStore
         self.oversightPreview = oversightPreview
+        self.spotlightDeletionRegistry = spotlightDeletionRegistry ?? .shared
+        self.spotlightNotificationCenter = spotlightNotificationCenter
+        self.spotlightRevealOverride = spotlightRevealOverride
     }
 
     func route(url: URL) async {
@@ -46,6 +98,7 @@ final class AppDeepLinkRouter {
     }
 
     func route(url: URL, preferredLegacyWindow: WindowState?, trace: WorkspaceRevealTrace? = nil, revealed: WindowState? = nil) async {
+        cancelSpotlightNavigation()
         switch AppDeepLinkRoute.parse(url: url) {
         case let .route(.legacyURL(legacyURL)):
             await routeLegacyURL(legacyURL, preferredWindow: preferredLegacyWindow)
@@ -71,6 +124,7 @@ final class AppDeepLinkRouter {
     }
 
     func route(notificationUserInfo userInfo: [AnyHashable: Any]) async {
+        cancelSpotlightNavigation()
         guard let route = AppDeepLinkRoute.parse(notificationUserInfo: userInfo) else {
             NSApp.activate(ignoringOtherApps: true)
             return
@@ -90,6 +144,7 @@ final class AppDeepLinkRouter {
     /// window is live (cold launch from the notification, or MCP background mode) queues the route URL;
     /// `WindowStatesManager.registerWindowState` drains it once a window registers.
     func route(notificationRoute route: AgentSessionDeepLinkRoute?) async {
+        cancelSpotlightNavigation()
         guard let route else {
             NSApp?.activate(ignoringOtherApps: true)
             return
@@ -109,10 +164,12 @@ final class AppDeepLinkRouter {
     func route(
         agentSession route: AgentSessionDeepLinkRoute, canReadRunningTranscript: Bool = false
     ) async -> AgentSessionRouteResult {
-        await routeAgentSession(route, sourceURL: nil, canReadRunningTranscript: canReadRunningTranscript)
+        cancelSpotlightNavigation()
+        return await routeAgentSession(route, sourceURL: nil, canReadRunningTranscript: canReadRunningTranscript)
     }
 
     func routeLoadedAgentSession(sessionID: UUID) async {
+        cancelSpotlightNavigation()
         await Self.routeLoadedAgentSession(sessionID: sessionID, resolve: { sessionID in
             self.windowStatesManager.agentSessionLinkCandidates(
                 forSessionIDs: [sessionID], includeLocation: false
@@ -749,6 +806,7 @@ final class AppDeepLinkRouter {
     }
 
     func receiveOpenURLs(_ urls: [URL], trace: WorkspaceRevealTrace) -> WindowState? {
+        cancelSpotlightNavigation()
         guard urls.count == 1, !windowStatesManager.isTerminating, !windowStatesManager.isLoadingWindowRestoreSnapshot,
               !MCPBackgroundModeCoordinator.shared.isBackgrounded,
               case let .route(.workspace(route)) = AppDeepLinkRoute.parse(url: urls[0]),
@@ -1137,5 +1195,632 @@ final class AppDeepLinkRouter {
     enum LegacyWindowPreference: Equatable {
         case earliest
         case latest
+    }
+
+    // MARK: - Core Spotlight Exact Routing
+
+    func cancelSpotlightNavigation() {
+        spotlightRequestGeneration &+= 1
+        spotlightRequestCancel?()
+        spotlightRequestCancel = nil
+        spotlightDeactivationObserver?.cancel()
+        spotlightDeactivationObserver = nil
+    }
+
+    func receiveSpotlightItem(_ itemID: SpotlightWindowItemID) {
+        cancelSpotlightNavigation()
+        let generation = spotlightRequestGeneration
+        installSpotlightDeactivationObserver(for: generation)
+        let task = Task { @MainActor [weak self] in
+            guard let self else { return }
+            _ = await executeSpotlightItem(itemID, generation: generation)
+        }
+        spotlightRequestCancel = { task.cancel() }
+    }
+
+    @discardableResult
+    func routeSpotlightItem(_ itemID: SpotlightWindowItemID) async -> SpotlightRouteOutcome {
+        cancelSpotlightNavigation()
+        let generation = spotlightRequestGeneration
+        installSpotlightDeactivationObserver(for: generation)
+        let task = Task { @MainActor [weak self] () -> SpotlightRouteOutcome in
+            guard let self else { return .cancelled }
+            return await executeSpotlightItem(itemID, generation: generation)
+        }
+        spotlightRequestCancel = { task.cancel() }
+        return await task.value
+    }
+
+    private func installSpotlightDeactivationObserver(for generation: UInt64) {
+        spotlightDeactivationObserver?.cancel()
+        spotlightDeactivationObserver = spotlightNotificationCenter.publisher(
+            for: NSApplication.didResignActiveNotification
+        )
+        .sink { [weak self] _ in
+            guard let self, spotlightRequestGeneration == generation else { return }
+            cancelSpotlightNavigation()
+        }
+    }
+
+    private func isSpotlightRequestCurrent(_ generation: UInt64) -> Bool {
+        !Task.isCancelled && !windowStatesManager.isTerminating && spotlightRequestGeneration == generation
+    }
+
+    private func reconcileSpotlightStaleHitIfCurrent(_ itemID: SpotlightWindowItemID, generation: UInt64) {
+        guard isSpotlightRequestCurrent(generation) else { return }
+        onSpotlightStaleHit?(itemID)
+    }
+
+    private func executeSpotlightItem(
+        _ itemID: SpotlightWindowItemID,
+        generation: UInt64
+    ) async -> SpotlightRouteOutcome {
+        defer {
+            if spotlightRequestGeneration == generation {
+                spotlightRequestCancel = nil
+                spotlightDeactivationObserver?.cancel()
+                spotlightDeactivationObserver = nil
+            }
+        }
+
+        let outcome: SpotlightRouteOutcome = switch itemID {
+        case let .window(sceneID, workspaceID):
+            await executeSpotlightWindowHit(
+                itemID: itemID,
+                sceneID: sceneID,
+                workspaceID: workspaceID,
+                generation: generation
+            )
+        case let .agent(sceneID, workspaceID, tabID, sessionID):
+            await executeSpotlightAgentHit(
+                itemID: itemID,
+                sceneID: sceneID,
+                workspaceID: workspaceID,
+                tabID: tabID,
+                sessionID: sessionID,
+                generation: generation
+            )
+        }
+        spotlightLogger.info(
+            "operation=route kind=\(itemID.kindLogLabel, privacy: .public) outcome=\(outcome.logLabel, privacy: .public)"
+        )
+        return outcome
+    }
+
+    private func executeSpotlightWindowHit(
+        itemID: SpotlightWindowItemID,
+        sceneID: UUID,
+        workspaceID: UUID,
+        generation: UInt64
+    ) async -> SpotlightRouteOutcome {
+        guard isSpotlightRequestCurrent(generation) else { return .cancelled }
+        await windowStatesManager.waitForWindowRestoreBeforeWorkspaceLink(workspaceID: workspaceID)
+        guard isSpotlightRequestCurrent(generation) else { return .cancelled }
+        guard let target = eligibleSpotlightWindow(sceneID: sceneID, workspaceID: workspaceID) else {
+            reconcileSpotlightStaleHitIfCurrent(itemID, generation: generation)
+            return .stale
+        }
+        // Window hits preserve the selected tab and go directly to reveal.
+        guard isSpotlightRequestCurrent(generation),
+              eligibleSpotlightWindow(sceneID: sceneID, workspaceID: workspaceID) === target
+        else { return .cancelled }
+        revealSpotlightTargetWindow(target, workspaceID: workspaceID, tabID: nil)
+        return .revealed
+    }
+
+    private func executeSpotlightAgentHit(
+        itemID: SpotlightWindowItemID,
+        sceneID: UUID,
+        workspaceID: UUID,
+        tabID: UUID,
+        sessionID: UUID,
+        generation: UInt64
+    ) async -> SpotlightRouteOutcome {
+        guard isSpotlightRequestCurrent(generation) else { return .cancelled }
+        if spotlightDeletionRegistry.isPermanentlyDeleted(sessionID: sessionID) {
+            reconcileSpotlightStaleHitIfCurrent(itemID, generation: generation)
+            return .stale
+        }
+        if spotlightDeletionRegistry.isDeletionInProgress(sessionID: sessionID) {
+            return .blockedByDeletion
+        }
+
+        guard await windowStatesManager.workspaceNavigation.begin(workspaceID) else {
+            return .cancelled
+        }
+        defer { windowStatesManager.workspaceNavigation.end(workspaceID) }
+        guard isSpotlightRequestCurrent(generation) else { return .cancelled }
+
+        await windowStatesManager.waitForWindowRestoreBeforeWorkspaceLink(workspaceID: workspaceID)
+        guard isSpotlightRequestCurrent(generation) else { return .cancelled }
+        if spotlightDeletionRegistry.isPermanentlyDeleted(sessionID: sessionID) {
+            reconcileSpotlightStaleHitIfCurrent(itemID, generation: generation)
+            return .stale
+        }
+        if spotlightDeletionRegistry.isDeletionInProgress(sessionID: sessionID) {
+            return .blockedByDeletion
+        }
+
+        guard let targetWindow = eligibleSpotlightWindow(sceneID: sceneID, workspaceID: workspaceID),
+              let originalWorkspace = targetWindow.workspaceManager.activeWorkspace,
+              !originalWorkspace.composeTabsDecodeWasLossy,
+              hasExactOpenSpotlightBinding(
+                  in: targetWindow,
+                  sceneID: sceneID,
+                  workspaceID: workspaceID,
+                  tabID: tabID,
+                  sessionID: sessionID
+              )
+        else {
+            reconcileSpotlightStaleHitIfCurrent(itemID, generation: generation)
+            return .stale
+        }
+
+        let liveWindows = windowStatesManager.allWindows.filter { !$0.isClosing }
+        let census = AgentSessionCarrierResolver.capture(
+            windows: liveWindows,
+            sessionIDs: [sessionID],
+            includeRuntimeOwners: true
+        )
+
+        if let presenter = census.presenter(sessionID: sessionID, workspaceID: workspaceID) {
+            // Writer lives in a different scene or tab: this hit is stale and must not reveal anything.
+            guard presenter.location.window === targetWindow,
+                  presenter.location.window.sceneID == sceneID,
+                  presenter.location.tab.id == tabID
+            else {
+                reconcileSpotlightStaleHitIfCurrent(itemID, generation: generation)
+                return .stale
+            }
+
+            return await routeLoadedSpotlightAgent(
+                itemID: itemID,
+                targetWindow: targetWindow,
+                sceneID: sceneID,
+                workspaceID: workspaceID,
+                tabID: tabID,
+                sessionID: sessionID,
+                generation: generation
+            )
+        }
+
+        // Empty live presenter: verify uncontested open binding + writer absence or own unhydrated runtime.
+        let physical = AgentSessionCarrierResolver.capture(
+            windows: liveWindows,
+            sessionIDs: [sessionID],
+            includeRuntimeOwners: false
+        )
+        guard physical.agrees(sessionID: sessionID, workspaceID: workspaceID),
+              !physical.replicatedSessionIDs.contains(sessionID),
+              physical.rows.count == 1,
+              physical.rows[0].window === targetWindow,
+              physical.rows[0].tab.id == tabID,
+              physical.rows[0].stashedTabID == nil
+        else {
+            return .ambiguous
+        }
+
+        guard !windowStatesManager.hasPreparedRuntime(sessionID),
+              targetWindow.agentModeViewModel.preparedSessionRuntimes?.hasPreparedRuntime(sessionID) != true
+        else {
+            return .unavailable
+        }
+
+        switch windowStatesManager.agentRuntimeStore.resolveWriter(sessionID: sessionID) {
+        case .unavailable(.absent):
+            if let existing = targetWindow.agentModeViewModel.sessions[tabID] {
+                guard !existing.bindingTransitionInProgress,
+                      !existing.hasLoadedPersistedState,
+                      existing.activeAgentSessionID == nil || existing.activeAgentSessionID == sessionID
+                else { return .unavailable }
+            }
+        case let .unique(writer):
+            guard writer.identity.workspaceID == workspaceID,
+                  writer.session.tabID == tabID,
+                  targetWindow.agentModeViewModel.sessions[tabID] === writer.session,
+                  !writer.session.hasLoadedPersistedState
+            else {
+                if targetWindow.agentModeViewModel.sessions[tabID] !== writer.session {
+                    reconcileSpotlightStaleHitIfCurrent(itemID, generation: generation)
+                    return .stale
+                }
+                return .unavailable
+            }
+        case .unavailable(.unscopedBinding):
+            guard let local = targetWindow.agentModeViewModel.sessions[tabID],
+                  local.activeAgentSessionID == sessionID,
+                  !local.hasLoadedPersistedState,
+                  !local.bindingTransitionInProgress,
+                  !liveWindows.contains(where: {
+                      $0 !== targetWindow && !$0.agentModeViewModel.runtimeSessionStore.liveSessionTabIDs(for: sessionID).isEmpty
+                  })
+            else { return .unavailable }
+        case .unavailable(.bindingTransition):
+            // A competing hydration is already in progress before our route started.
+            return .unavailable
+        case .conflicting:
+            return .ambiguous
+        }
+
+        let routeResult = await targetWindow.navigateAgentDeepLinkTab(
+            tabID,
+            sessionID: sessionID,
+            workspaceID: workspaceID,
+            workspaceLink: true,
+            focusIntent: .preservesLiveText,
+            lookupIsCurrent: { [weak self, weak targetWindow] in
+                guard let self, let targetWindow else { return false }
+                return isSpotlightHydrationCurrent(
+                    generation: generation,
+                    targetWindow: targetWindow,
+                    originalWorkspace: originalWorkspace,
+                    sceneID: sceneID,
+                    workspaceID: workspaceID,
+                    tabID: tabID,
+                    sessionID: sessionID
+                )
+            }
+        )
+
+        guard isSpotlightRequestCurrent(generation) else { return .cancelled }
+        if spotlightDeletionRegistry.isPermanentlyDeleted(sessionID: sessionID) {
+            reconcileSpotlightStaleHitIfCurrent(itemID, generation: generation)
+            return .stale
+        }
+        if spotlightDeletionRegistry.isDeletionInProgress(sessionID: sessionID) {
+            return .blockedByDeletion
+        }
+
+        guard routeResult == .routed,
+              eligibleSpotlightWindow(sceneID: sceneID, workspaceID: workspaceID) === targetWindow,
+              hasExactOpenSpotlightBinding(
+                  in: targetWindow,
+                  sceneID: sceneID,
+                  workspaceID: workspaceID,
+                  tabID: tabID,
+                  sessionID: sessionID
+              ),
+              targetWindow.promptManager.activeComposeTabID == tabID,
+              targetWindow.agentModeViewModel.sessions[tabID]?.activeAgentSessionID == sessionID
+        else {
+            if !hasExactOpenSpotlightBinding(
+                in: targetWindow,
+                sceneID: sceneID,
+                workspaceID: workspaceID,
+                tabID: tabID,
+                sessionID: sessionID
+            ) {
+                reconcileSpotlightStaleHitIfCurrent(itemID, generation: generation)
+                return .stale
+            }
+            return .unavailable
+        }
+
+        let finalWindows = windowStatesManager.allWindows.filter { !$0.isClosing }
+        let finalCensus = AgentSessionCarrierResolver.capture(
+            windows: finalWindows,
+            sessionIDs: [sessionID],
+            includeRuntimeOwners: true
+        )
+        guard let finalPresenter = finalCensus.presenter(
+            sessionID: sessionID,
+            workspaceID: workspaceID,
+            tabID: tabID
+        ),
+            finalPresenter.location.window === targetWindow,
+            finalPresenter.location.window.sceneID == sceneID,
+            finalPresenter.session.hasLoadedPersistedState,
+            !finalPresenter.session.bindingTransitionInProgress
+        else {
+            return .unavailable
+        }
+
+        guard isSpotlightRequestCurrent(generation),
+              eligibleSpotlightWindow(sceneID: sceneID, workspaceID: workspaceID) === targetWindow
+        else { return .cancelled }
+
+        revealSpotlightTargetWindow(targetWindow, workspaceID: workspaceID, tabID: tabID)
+        return .revealed
+    }
+
+    private func routeLoadedSpotlightAgent(
+        itemID: SpotlightWindowItemID,
+        targetWindow: WindowState,
+        sceneID: UUID,
+        workspaceID: UUID,
+        tabID: UUID,
+        sessionID: UUID,
+        generation: UInt64
+    ) async -> SpotlightRouteOutcome {
+        var didReveal = false
+
+        func resolvePresenterCandidates(_ targetSessionID: UUID) -> [AgentSessionLinkEndpointCandidate] {
+            guard isSpotlightRequestCurrent(generation),
+                  !spotlightDeletionRegistry.isPermanentlyDeleted(sessionID: targetSessionID),
+                  !spotlightDeletionRegistry.isDeletionInProgress(sessionID: targetSessionID),
+                  eligibleSpotlightWindow(sceneID: sceneID, workspaceID: workspaceID) === targetWindow,
+                  hasExactOpenSpotlightBinding(
+                      in: targetWindow,
+                      sceneID: sceneID,
+                      workspaceID: workspaceID,
+                      tabID: tabID,
+                      sessionID: targetSessionID
+                  )
+            else { return [] }
+            let liveWindows = windowStatesManager.allWindows.filter { !$0.isClosing }
+            let snapshot = AgentSessionCarrierResolver.capture(
+                windows: liveWindows,
+                sessionIDs: [targetSessionID],
+                includeRuntimeOwners: true
+            )
+            guard let presenter = snapshot.presenter(
+                sessionID: targetSessionID,
+                workspaceID: workspaceID,
+                tabID: tabID
+            ),
+                presenter.location.window === targetWindow,
+                presenter.location.window.sceneID == sceneID
+            else { return [] }
+            let candidates = targetWindow.agentModeViewModel.agentSessionLinkCandidates(
+                forSessionIDs: [targetSessionID],
+                includeLocation: false
+            )[targetSessionID] ?? []
+            return candidates.filter {
+                $0.windowID == targetWindow.windowID
+                    && $0.workspaceID == workspaceID
+                    && $0.tabID == tabID
+                    && $0.sessionID == targetSessionID
+            }
+        }
+
+        await Self.routeLoadedAgentSession(
+            sessionID: sessionID,
+            resolve: resolvePresenterCandidates,
+            isAvailable: { candidate in
+                self.isSpotlightRequestCurrent(generation)
+                    && !self.spotlightDeletionRegistry.isPermanentlyDeleted(sessionID: sessionID)
+                    && !self.spotlightDeletionRegistry.isDeletionInProgress(sessionID: sessionID)
+                    && self.eligibleSpotlightWindow(sceneID: sceneID, workspaceID: workspaceID) === targetWindow
+                    && self.hasExactOpenSpotlightBinding(
+                        in: targetWindow,
+                        sceneID: sceneID,
+                        workspaceID: workspaceID,
+                        tabID: tabID,
+                        sessionID: sessionID
+                    )
+                    && candidate.windowID == targetWindow.windowID
+                    && candidate.workspaceID == workspaceID
+                    && candidate.tabID == tabID
+                    && candidate.sessionID == sessionID
+            },
+            prepareNavigation: { route in
+                guard self.isSpotlightRequestCurrent(generation),
+                      !self.spotlightDeletionRegistry.isPermanentlyDeleted(sessionID: sessionID),
+                      !self.spotlightDeletionRegistry.isDeletionInProgress(sessionID: sessionID),
+                      self.eligibleSpotlightWindow(sceneID: sceneID, workspaceID: workspaceID) === targetWindow,
+                      self.hasExactOpenSpotlightBinding(
+                          in: targetWindow,
+                          sceneID: sceneID,
+                          workspaceID: workspaceID,
+                          tabID: tabID,
+                          sessionID: sessionID
+                      )
+                else { return }
+                if targetWindow.promptManager.activeComposeTabID != route.tabID {
+                    await targetWindow.promptManager.switchComposeTab(route.tabID, focusIntent: .preservesLiveText)
+                }
+            },
+            navigate: { _ in
+                guard self.isSpotlightRequestCurrent(generation),
+                      !self.spotlightDeletionRegistry.isPermanentlyDeleted(sessionID: sessionID),
+                      !self.spotlightDeletionRegistry.isDeletionInProgress(sessionID: sessionID),
+                      self.eligibleSpotlightWindow(sceneID: sceneID, workspaceID: workspaceID) === targetWindow,
+                      self.hasExactOpenSpotlightBinding(
+                          in: targetWindow,
+                          sceneID: sceneID,
+                          workspaceID: workspaceID,
+                          tabID: tabID,
+                          sessionID: sessionID
+                      ),
+                      targetWindow.promptManager.activeComposeTabID == tabID,
+                      targetWindow.agentModeViewModel.sessions[tabID]?.activeAgentSessionID == sessionID
+                else { return }
+                self.revealSpotlightTargetWindow(targetWindow, workspaceID: workspaceID, tabID: tabID)
+                didReveal = true
+            }
+        )
+
+        if didReveal { return .revealed }
+        guard isSpotlightRequestCurrent(generation) else { return .cancelled }
+        if spotlightDeletionRegistry.isPermanentlyDeleted(sessionID: sessionID) {
+            reconcileSpotlightStaleHitIfCurrent(itemID, generation: generation)
+            return .stale
+        }
+        if spotlightDeletionRegistry.isDeletionInProgress(sessionID: sessionID) {
+            return .blockedByDeletion
+        }
+        if !hasExactOpenSpotlightBinding(
+            in: targetWindow,
+            sceneID: sceneID,
+            workspaceID: workspaceID,
+            tabID: tabID,
+            sessionID: sessionID
+        ) {
+            reconcileSpotlightStaleHitIfCurrent(itemID, generation: generation)
+            return .stale
+        }
+        return .unavailable
+    }
+
+    private func eligibleSpotlightWindow(sceneID: UUID, workspaceID: UUID) -> WindowState? {
+        guard !windowStatesManager.isTerminating else { return nil }
+        let matches = windowStatesManager.sceneHosts.compactMap { host -> WindowState? in
+            guard !host.isClosing,
+                  let window = host.presented,
+                  host.readyState === window,
+                  !window.isClosing,
+                  window.sceneID == sceneID,
+                  window.nsWindow != nil,
+                  !window.hasUnfinishedRestoreExecution,
+                  windowStatesManager.allWindows.contains(where: { $0 === window }),
+                  window.workspaceManager.isInitialized,
+                  !window.workspaceManager.isSwitchingWorkspace,
+                  window.workspaceManager.activeWorkspaceSwitch == nil,
+                  window.workspaceManager.activeWorkspaceID == workspaceID,
+                  window.workspaceManager.activeWorkspace?.id == workspaceID,
+                  window.workspaceManager.isWorkspaceAvailableForWindowRestoration(workspaceID),
+                  window.workspaceManager.domainWorkspaceHealthByID[workspaceID]?.acceptsMutations != false
+            else { return nil }
+            return window
+        }
+        guard matches.count == 1 else { return nil }
+        return matches[0]
+    }
+
+    private func hasExactOpenSpotlightBinding(
+        in window: WindowState,
+        sceneID: UUID,
+        workspaceID: UUID,
+        tabID: UUID,
+        sessionID: UUID
+    ) -> Bool {
+        guard eligibleSpotlightWindow(sceneID: sceneID, workspaceID: workspaceID) === window,
+              let workspace = window.workspaceManager.activeWorkspace,
+              !workspace.composeTabsDecodeWasLossy,
+              workspace.composeTabs.contains(where: { $0.id == tabID && $0.activeAgentSessionID == sessionID }),
+              !workspace.stashedTabs.contains(where: { $0.tab.id == tabID || $0.tab.activeAgentSessionID == sessionID }),
+              let unique = window.workspaceManager.uniqueSessionCarrier(tabID: tabID),
+              unique.workspaceID == workspaceID,
+              unique.stashedTabID == nil,
+              unique.tab.id == tabID,
+              unique.tab.activeAgentSessionID == sessionID
+        else { return false }
+        let carriers = window.workspaceManager.sessionCarriers(sessionIDs: [sessionID])
+        return carriers.count == 1
+            && carriers[0].workspaceID == workspaceID
+            && carriers[0].stashedTabID == nil
+            && carriers[0].tab.id == tabID
+            && carriers[0].tab.activeAgentSessionID == sessionID
+    }
+
+    private func isSpotlightHydrationCurrent(
+        generation: UInt64,
+        targetWindow: WindowState,
+        originalWorkspace: WorkspaceModel,
+        sceneID: UUID,
+        workspaceID: UUID,
+        tabID: UUID,
+        sessionID: UUID
+    ) -> Bool {
+        guard isSpotlightRequestCurrent(generation),
+              !spotlightDeletionRegistry.isPermanentlyDeleted(sessionID: sessionID),
+              !spotlightDeletionRegistry.isDeletionInProgress(sessionID: sessionID),
+              eligibleSpotlightWindow(sceneID: sceneID, workspaceID: workspaceID) === targetWindow,
+              let currentWorkspace = targetWindow.workspaceManager.activeWorkspace,
+              AgentSavedSessionTargetLoader.sameStorage(originalWorkspace, currentWorkspace),
+              hasExactOpenSpotlightBinding(
+                  in: targetWindow,
+                  sceneID: sceneID,
+                  workspaceID: workspaceID,
+                  tabID: tabID,
+                  sessionID: sessionID
+              ),
+              !windowStatesManager.hasPreparedRuntime(sessionID),
+              targetWindow.agentModeViewModel.preparedSessionRuntimes?.hasPreparedRuntime(sessionID) != true
+        else { return false }
+
+        // Check physical placement separately from writer readiness during hydration.
+        let liveWindows = windowStatesManager.allWindows.filter { !$0.isClosing }
+        let physical = AgentSessionCarrierResolver.capture(
+            windows: liveWindows,
+            sessionIDs: [sessionID],
+            includeRuntimeOwners: false
+        )
+        guard physical.agrees(sessionID: sessionID, workspaceID: workspaceID),
+              !physical.replicatedSessionIDs.contains(sessionID),
+              physical.rows.count == 1,
+              physical.rows[0].window === targetWindow,
+              physical.rows[0].tab.id == tabID,
+              physical.rows[0].stashedTabID == nil
+        else { return false }
+
+        switch windowStatesManager.agentRuntimeStore.resolveWriter(sessionID: sessionID) {
+        case .unavailable(.absent):
+            return true
+        case let .unique(writer):
+            return writer.identity.workspaceID == workspaceID
+                && writer.session.tabID == tabID
+                && targetWindow.agentModeViewModel.sessions[tabID] === writer.session
+        case .unavailable(.bindingTransition):
+            // Permit .bindingTransition only for this exact local session with no other claimant.
+            guard let local = targetWindow.agentModeViewModel.sessions[tabID],
+                  local.activeAgentSessionID == sessionID,
+                  local.bindingTransitionInProgress,
+                  local.persistentSessionBindingIdentity?.workspaceID == workspaceID,
+                  !liveWindows.contains(where: {
+                      $0 !== targetWindow && !$0.agentModeViewModel.runtimeSessionStore.liveSessionTabIDs(for: sessionID).isEmpty
+                  })
+            else { return false }
+            return true
+        case .unavailable(.unscopedBinding):
+            guard let local = targetWindow.agentModeViewModel.sessions[tabID],
+                  local.activeAgentSessionID == sessionID,
+                  !local.hasLoadedPersistedState,
+                  !local.bindingTransitionInProgress,
+                  !liveWindows.contains(where: {
+                      $0 !== targetWindow && !$0.agentModeViewModel.runtimeSessionStore.liveSessionTabIDs(for: sessionID).isEmpty
+                  })
+            else { return false }
+            return true
+        case .conflicting:
+            return false
+        }
+    }
+
+    private func revealSpotlightTargetWindow(
+        _ target: WindowState,
+        workspaceID: UUID,
+        tabID: UUID?
+    ) {
+        let native = target.nsWindow
+        let groupSelected = native?.tabGroup?.selectedWindow
+        let minimized = (native?.isMiniaturized == true) || (groupSelected?.isMiniaturized == true)
+        let background = MCPBackgroundModeCoordinator.shared
+        let backgrounded = background.backgroundedWindowID == target.windowID
+
+        if let spotlightRevealOverride {
+            spotlightRevealOverride(
+                target,
+                SpotlightRevealContext(
+                    windowID: target.windowID,
+                    sceneID: target.sceneID,
+                    workspaceID: workspaceID,
+                    tabID: tabID,
+                    minimized: minimized,
+                    backgrounded: backgrounded
+                )
+            )
+            return
+        }
+
+        Self.revealLoadedSession(
+            minimized: minimized,
+            backgrounded: backgrounded,
+            deminiaturize: {
+                if let groupSelected, groupSelected.isMiniaturized {
+                    groupSelected.deminiaturize(nil)
+                }
+                if let native, native.isMiniaturized {
+                    native.deminiaturize(nil)
+                }
+            },
+            restore: background.restore,
+            focus: {
+                if let native, let group = native.tabGroup, group.selectedWindow !== native {
+                    group.selectedWindow = native
+                }
+                target.focusWindowIfPossible()
+            }
+        )
     }
 }

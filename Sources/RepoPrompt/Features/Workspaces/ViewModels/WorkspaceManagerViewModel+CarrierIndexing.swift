@@ -138,6 +138,7 @@ extension WorkspaceManagerViewModel {
     private func refreshAgentCreatorNames(workspaceID: UUID, tabIDs: Set<UUID>) {
         guard activeWorkspaceID == workspaceID else { return }
         var changed = false
+        var changedTabIDs: Set<UUID> = []
         for tabID in tabIDs {
             guard let tab = modelRoutingTab(workspaceID: workspaceID, tabID: tabID),
                   let sessionID = tab.activeAgentSessionID else { continue }
@@ -145,12 +146,14 @@ extension WorkspaceManagerViewModel {
             if agentCreatorNameSource[tabID] != source {
                 agentCreatorNameSource[tabID] = source
                 changed = true
+                changedTabIDs.insert(tabID)
             }
         }
         if changed {
             AgentSessionLinkRuntimeBridge.shared.noteCreatorNameSourceChanged(
                 windowID: promptViewModel.windowID, sources: agentCreatorNameSource
             )
+            onSpotlightCarrierChange?(.tabPresentation(workspaceID: workspaceID, tabIDs: changedTabIDs))
         }
     }
 
@@ -204,6 +207,7 @@ extension WorkspaceManagerViewModel {
             refreshSelectionMirrorContextRevision()
             refreshChooserRowsAfterLocalMutation(from: previous)
             refreshAgentCreatorNameSource()
+            onSpotlightCarrierChange?(.fullRebuild)
             return
         }
         switch publication.kind {
@@ -214,12 +218,17 @@ extension WorkspaceManagerViewModel {
             refreshChooserRowsAfterLocalMutation(from: previous)
             refreshAgentCreatorNames(workspaceID: publication.replacement.id, tabIDs: tabIDs)
         case .carriers:
-            replaceSessionCarrierIndexes(publication)
+            let affected = replaceSessionCarrierIndexes(publication)
             pruneUnpublishedComposeTabEdits()
             pruneLocalUnpublishedComposeTabs()
             refreshSelectionMirrorContextRevision()
             refreshChooserRowsAfterLocalMutation(from: previous)
             refreshAgentCreatorNameSource()
+            onSpotlightCarrierChange?(.carriers(
+                workspaceID: publication.replacement.id,
+                sessionIDs: affected.sessionIDs,
+                tabIDs: affected.tabIDs
+            ))
         }
     }
 
@@ -286,7 +295,8 @@ extension WorkspaceManagerViewModel {
         return true
     }
 
-    private func replaceSessionCarrierIndexes(_ publication: WorkspacePublication) {
+    @discardableResult
+    private func replaceSessionCarrierIndexes(_ publication: WorkspacePublication) -> (sessionIDs: Set<UUID>, tabIDs: Set<UUID>) {
         let workspaceIndex = publication.index
         let workspaceID = publication.replacement.id
         var tabIDs: Set<UUID> = []
@@ -399,6 +409,7 @@ extension WorkspaceManagerViewModel {
         for key in lifecycleKeys {
             lifecycleBindingPositions[key] = firstLifecyclePositions[key]
         }
+        return (sessionIDs: sessionIDs, tabIDs: tabIDs)
     }
 
     private func indexSessionCarrier(_ tab: ComposeTabState, position: SessionCarrierPosition) {

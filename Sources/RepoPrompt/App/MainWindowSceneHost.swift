@@ -386,6 +386,12 @@ final class MainWindowSceneHost: ObservableObject {
         presented = state
     }
 
+    #if DEBUG
+        func test_setPresented(_ state: WindowState?) {
+            presented = state
+        }
+    #endif
+
     private var interactive: Bool {
         revealed || demands.values.contains { $0.interactive && $0.authorized() }
     }
