@@ -868,5 +868,67 @@ import SwiftUI
         func debugIsTransportTerminalForTesting(connectionID: UUID) -> Bool {
             transportTerminalConnections.contains(connectionID)
         }
+
+        func debugInstallAntigravityToolListPacerForTesting(_ pacer: MCPToolListAdmissionPacer) {
+            antigravityToolListPacer.dropAllWaiters()
+            antigravityToolListPacer = pacer
+        }
+
+        func debugResetAntigravityToolListPacerForTesting() {
+            antigravityToolListPacer.dropAllWaiters()
+            antigravityToolListPacer = MCPToolListAdmissionPacer()
+        }
+
+        func debugAntigravityToolListPacerDiagnostics() -> MCPToolListAdmissionPacer.Diagnostics {
+            antigravityToolListPacer.diagnostics()
+        }
+
+        func debugIsVerifiedAntigravityListConnection(_ connectionID: UUID) -> Bool {
+            guard let incarnation = runCatalogSocketIncarnation(for: connectionID) else { return false }
+            return verifiedAntigravityListAdmissionToken(for: incarnation) != nil
+        }
+
+        func debugRunCatalogCausalWatermark(for runID: UUID) -> UInt64? {
+            runCatalogCausalWatermarkByRunID[runID]
+        }
+
+        @discardableResult
+        func debugInitializeRunCatalogCausalWatermark(for runID: UUID) -> UInt64 {
+            currentOrInitializeRunCatalogCausalWatermark(for: runID)
+        }
+
+        func debugSetBeforeToolListChangedSendForTesting(_ hook: (@Sendable (UUID) async -> Void)?) {
+            debugBeforeToolListChangedSendForTesting = hook
+        }
+
+        func debugBatchBroadcastToolListChangedForTesting(
+            count: Int,
+            affectedWindowIDs: Set<Int>? = nil
+        ) async {
+            for _ in 0 ..< max(0, count) {
+                await broadcastToolListChanged(affectedWindowIDs: affectedWindowIDs)
+            }
+        }
+
+        func debugToolListChangedPendingForcedCount(for connectionID: UUID) -> Int {
+            toolListChangedDeliveryByIncarnation.reduce(0) { partial, entry in
+                entry.key.connectionID == connectionID ? partial + entry.value.pendingForcedCount : partial
+            }
+        }
+
+        func debugFlushToolListChangedDeliveriesForTesting(connectionID: UUID? = nil) async {
+            while true {
+                let tasks: [Task<Void, Never>] = toolListChangedDeliveryByIncarnation.compactMap { incarnation, state in
+                    if let connectionID, incarnation.connectionID != connectionID {
+                        return nil
+                    }
+                    return state.drainTask
+                }
+                guard !tasks.isEmpty else { return }
+                for task in tasks {
+                    await task.value
+                }
+            }
+        }
     }
 #endif

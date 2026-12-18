@@ -855,6 +855,8 @@ extension ServerNetworkManager {
             connectionsBeingRemoved.insert(id)
             invalidateBootstrapReplacementCredits(predecessorConnectionID: id)
         }
+        antigravityToolListPacer.dropWaiters(connectionID: id)
+        cancelToolListChangedDelivery(forConnectionID: id)
         #if DEBUG
             let debugRemovalToken = committedRemoval?.debugOperationToken ?? UUID()
             if committedRemoval == nil {

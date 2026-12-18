@@ -1243,6 +1243,19 @@ actor ServerNetworkManager: MCPServerConnectionHost {
     var runCatalogCausalWatermarkByRunID: [UUID: UInt64] = [:]
     var runCatalogWaitersByRunID: [UUID: [UUID: RunCatalogWaiter]] = [:]
 
+    struct ToolListChangedDeliveryState {
+        var isSending = false
+        var hasPendingOrdinary = false
+        var pendingForcedCount = 0
+        var drainTask: Task<Void, Never>?
+    }
+
+    var toolListChangedDeliveryByIncarnation: [RunCatalogSocketIncarnation: ToolListChangedDeliveryState] = [:]
+    var antigravityToolListPacer = MCPToolListAdmissionPacer()
+    #if DEBUG
+        var debugBeforeToolListChangedSendForTesting: (@Sendable (UUID) async -> Void)?
+    #endif
+
     /// Per-run "route may have changed" pulses for `awaitAuthoritativeRunCatalogRouteToken`.
     ///
     /// A pulse is only a hint to re-run the strict token query; it never carries or implies
