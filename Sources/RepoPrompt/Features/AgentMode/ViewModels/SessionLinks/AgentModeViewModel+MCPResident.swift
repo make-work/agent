@@ -271,6 +271,28 @@ extension AgentModeViewModel {
         return nil
     }
 
+    private func residentAdmission(
+        _ session: TabSession, direct: Bool, draining: Bool = false
+    ) -> AgentSessionLinkSteerAdmission {
+        let readiness = AgentSessionLinkExecutionRuntime.agentSessionLinkDeliveryReadinessSnapshot(
+            session: session, endpointMatchesGrant: true, isClosing: false
+        )
+        let admission = AgentSessionLinkSteerAdmission.evaluate(
+            readiness: draining ? readiness.forDirectFollowUp : readiness,
+            runStateIsActive: session.runState.isActive, pendingPromptExists: false,
+            route: agentSessionLinkManagedSteerRoute(for: session)
+        )
+        guard direct, !draining, session.hasDirectFollowUps, session.selectedAgent.acpProviderID != nil else {
+            return admission
+        }
+        // A queued answer cannot run until the instruction wait ends.
+        if session.runState == .waitingForUser || session.directFollowUpQueueIsFull { return .blocked(.targetBusy) }
+        // The queue itself and the head's composer claim are expected while saving.
+        guard admission == .blocked(.targetBusy), !readiness.stopInProgress,
+              !readiness.isChangingExecutionLocation, !readiness.isPreparingInitialWorktree else { return admission }
+        return .steer(.acpQueued)
+    }
+
     func agentsMapResidentRefusal(
         _ target: MCPResidentTarget
     ) -> (AgentsMapDirectSend.Status, AgentsMapDirectSend.Reason.Code)? {
@@ -285,13 +307,7 @@ extension AgentModeViewModel {
             return (.busy, .notSendable)
         }
         if let refusal = Self.agentsMapProviderRefusal(session.selectedAgent) { return refusal }
-        switch AgentSessionLinkSteerAdmission.evaluate(
-            readiness: AgentSessionLinkExecutionRuntime.agentSessionLinkDeliveryReadinessSnapshot(
-                session: session, endpointMatchesGrant: true, isClosing: false
-            ),
-            runStateIsActive: session.runState.isActive, pendingPromptExists: false,
-            route: agentSessionLinkManagedSteerRoute(for: session)
-        ) {
+        switch residentAdmission(session, direct: true) {
         case .blocked(.providerSwitchUnconfirmed), .blocked(.providerHandoverNeedsReview):
             return (.needsApproval, .providerReview)
         case .blocked:
@@ -376,21 +392,13 @@ extension AgentModeViewModel {
                 return result(.queued, itemID: itemID, admitted: true, accepted: true)
             case .steered, .runStarted, .deliveredToWaitingInstruction:
                 return result(.sent, itemID: itemID, admitted: true, accepted: true, dispatched: true)
-            case .providerPromptWritten:
-                // Active ACP steers settle `.providerPromptWritten` on every definite transport
-                // write (uncertain writes settle `.unconfirmed` -> `outcome_unknown`). The frozen v1
-                // direct-send status enum has no `submitted` value, so `.sent` reports that the
-                // frame reached the live provider transport (unlike `.queued` local deferral),
-                // not that the provider accepted it. Idle ACP startup observes a different
-                // boundary and may report `outcome_unknown` after a provider rejection.
-                return result(.sent, itemID: itemID, admitted: true, accepted: true, dispatched: true)
-            case .persisted, .runStartFailed:
+            case .providerPromptWritten, .persisted, .runStartFailed:
                 return result(.error, reason: .init(.outcomeUnknown, acceptanceUnknown: true), itemID: itemID, admitted: true)
             }
         case .active(_, .notAccepted, nil):
             return result(.busy, reason: .init(.notSendable))
         case let .active(_, _, itemID):
-            // Every active route schedules the initial save. A withdrawal that only schedules
+            // A steer with an appended row schedules the initial save. A withdrawal that only schedules
             // its compensating save cannot prove the row never became durable.
             return result(.error, reason: .init(.outcomeUnknown, acceptanceUnknown: true), itemID: itemID, admitted: true)
         case let .idle(.delivered(delivery), _):
@@ -469,6 +477,7 @@ extension AgentModeViewModel {
         frame: String, workflow: AgentWorkflowDefinition?, attachments: [AgentFileAttachment],
         externalInputMetadata: AgentExternalInputMetadata?,
         originatingCommand: AgentSessionRuntimeStore.Command?,
+        drainingDirectSend: Bool = false,
         targetIsCurrent: @escaping @MainActor () -> Bool
     ) async -> ResidentTaskOutcome {
         let busy = ResidentTaskOutcome.refused(.busy, .notSendable, legacy: Self.mcpResidentBusyError)
@@ -494,13 +503,7 @@ extension AgentModeViewModel {
         if originatingCommand != nil, let (status, code) = Self.agentsMapProviderRefusal(session.selectedAgent) {
             return .refused(status, code, legacy: Self.mcpResidentBusyError)
         }
-        let admission = AgentSessionLinkSteerAdmission.evaluate(
-            readiness: AgentSessionLinkExecutionRuntime.agentSessionLinkDeliveryReadinessSnapshot(
-                session: session, endpointMatchesGrant: true, isClosing: false
-            ),
-            runStateIsActive: session.runState.isActive, pendingPromptExists: false,
-            route: agentSessionLinkManagedSteerRoute(for: session)
-        )
+        let admission = residentAdmission(session, direct: originatingCommand != nil, draining: drainingDirectSend)
         if !attachments.isEmpty {
             guard case .idleTurn = admission else {
                 return .refused(.busy, .notSendable, legacy: "Wait for the current run to finish before sending attachments.")
@@ -516,6 +519,29 @@ extension AgentModeViewModel {
             }
         } else {
             nil
+        }
+        if drainingDirectSend {
+            guard case .idleTurn = admission else { return busy }
+        } else if let originatingCommand, session.selectedAgent.acpProviderID != nil {
+            if admission == .steer(.acpQueued) {
+                guard let writer = AgentSessionRuntimeStore.WriterReceipt(originatingCommand) else { return busy }
+                let stop = AgentRunStartStopFence(session: session)
+                let provider = session.selectedAgent
+                let queued = session.enqueueDirectFollowUp { @MainActor [weak self, weak session] in
+                    guard let self, let session, session.selectedAgent == provider,
+                          stop.permitsQueuedDelivery(to: session), targetIsCurrent(),
+                          writer.disposition(for: session) == .current,
+                          let command = linkExecutionRuntime.admit(endpoint: endpoint),
+                          command.writer.session === session else { return }
+                    _ = await submitResidentTask(
+                        session: session, endpoint: endpoint, displayText: displayText, frame: frame,
+                        workflow: workflow, attachments: attachments, externalInputMetadata: externalInputMetadata,
+                        originatingCommand: command, drainingDirectSend: true, targetIsCurrent: targetIsCurrent
+                    )
+                }
+                guard queued else { return busy }
+                return .active(.acpQueued, .delivered(.queuedFollowUp), itemID: nil)
+            }
         }
         switch admission {
         case let .blocked(failure):
@@ -567,13 +593,14 @@ extension AgentModeViewModel {
                 attachments: attachments, prePersistIsCurrent: mapFence,
                 noteAppended: { itemID = $0 }
             ) {
-                targetIsCurrent() && (mapFence?() ?? true)
-                    && self.composerSubmitRuntime.isCurrent(claim) && stopFence.permitsStart(of: session)
-                    && AgentSessionLinkDeliveryReadiness.failure(snapshot: AgentSessionLinkExecutionRuntime.agentSessionLinkDeliveryReadinessSnapshot(
-                        session: session, endpointMatchesGrant: true, isClosing: false,
-                        ignoresComposerSubmissionInFlight: true,
-                        ignoresProviderSwitchStalenessAfterAcceptance: true
-                    )) == nil
+                guard targetIsCurrent(), mapFence?() ?? true,
+                      self.composerSubmitRuntime.isCurrent(claim), stopFence.permitsStart(of: session) else { return false }
+                let readiness = AgentSessionLinkExecutionRuntime.agentSessionLinkDeliveryReadinessSnapshot(
+                    session: session, endpointMatchesGrant: true, isClosing: false,
+                    ignoresComposerSubmissionInFlight: true,
+                    ignoresProviderSwitchStalenessAfterAcceptance: true
+                )
+                return AgentSessionLinkDeliveryReadiness.failure(snapshot: drainingDirectSend ? readiness.forDirectFollowUp : readiness) == nil
             }
             return .idle(outcome, itemID: itemID)
         }
