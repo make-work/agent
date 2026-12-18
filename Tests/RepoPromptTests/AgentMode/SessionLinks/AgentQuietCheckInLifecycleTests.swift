@@ -277,6 +277,33 @@ final class AgentQuietCheckInLifecycleTests: XCTestCase {
         }
     }
 
+    func testAntigravityLegacyUsageRequiresValidCountsAndClosedCost() async throws {
+        let request = ACPRunRequest(agentKind: .antigravity, modelString: nil, workspacePath: nil, resumeSessionID: nil, attachments: [], taskLabelKind: nil)
+        let valid: [String: Any] = ["amount": 0.25, "currency": "USD"]
+        let variants: [([String: Any], Bool)] = [
+            (["used": 0, "size": 1024, "cost": valid], true),
+            (["used": -1], false), (["size": true], false), (["used": 1.0], false),
+            (["cost": 0.25], false), (["cost": NSNull()], false),
+            (["cost": valid.merging(["toolCallId": "x"]) { _, new in new }], false),
+            (["cost": ["amount": true, "currency": "USD"]], false),
+            (["cost": ["amount": -1, "currency": "USD"]], false),
+            (["cost": ["amount": Double.infinity, "currency": "USD"]], false),
+            (["cost": ["amount": 0, "currency": " "]], false)
+        ]
+        for (fields, neutral) in variants {
+            let controller = try ACPAgentSessionController(provider: antigravityReplayProvider(), runRequest: request)
+            var update = fields
+            update["sessionUpdate"] = "usage_update"
+            let events = await controller.test_replayQuietNotifications(
+                [("session/update", ["sessionId": "current", "update": update])], sessionID: "current", loadReplay: false
+            )
+            XCTAssertEqual(events.contains { event in
+                guard case let .stream(result) = event else { return false }
+                return result.antigravityQuietEvidence == .rejectedUsage
+            }, !neutral, "\(fields)")
+        }
+    }
+
     func testAntigravityUsageMetadataVetoIsClosedAndFirstReasonWins() async throws {
         let request = ACPRunRequest(agentKind: .antigravity, modelString: nil, workspacePath: nil, resumeSessionID: nil, attachments: [], taskLabelKind: nil)
         let counts: [String: Any] = ["inputTokens": 22233, "outputTokens": 35, "cachedReadTokens": 0, "cachedWriteTokens": 0, "thoughtTokens": 29, "totalTokens": 22268]

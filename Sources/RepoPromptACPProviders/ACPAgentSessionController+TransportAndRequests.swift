@@ -471,9 +471,9 @@ extension ACPAgentSessionController {
             }
             return update.keys.allSatisfy { ["sessionUpdate", "used", "size", "cost"].contains($0) }
                 && (update["used"] != nil || update["size"] != nil || update["cost"] != nil)
-                && (update["used"] == nil || update["used"] is Int)
-                && (update["size"] == nil || update["size"] is Int)
-                && (update["cost"] == nil || update["cost"] is NSNumber || (update["cost"] as? [String: Any])?["amount"] is NSNumber)
+                && (update["used"] == nil || isTokenCount(update["used"]))
+                && (update["size"] == nil || isTokenCount(update["size"]))
+                && (update["cost"] == nil || isAntigravityUsageCost(update["cost"]))
         case "config_option_update":
             guard update.keys.allSatisfy({ ["sessionUpdate", "configOptions"].contains($0) }),
                   let options = update["configOptions"] as? [[String: Any]] else { return false }
@@ -494,6 +494,13 @@ extension ACPAgentSessionController {
               let usage = antigravity["turnUsage"] as? [String: Any] else { return false }
         let counters = ["inputTokens", "outputTokens", "cachedReadTokens", "cachedWriteTokens", "thoughtTokens", "totalTokens"]
         return usage.count == counters.count && counters.allSatisfy { isTokenCount(usage[$0]) }
+    }
+
+    private func isAntigravityUsageCost(_ value: Any?) -> Bool {
+        guard let cost = value as? [String: Any], cost.count == 2,
+              let currency = cost["currency"] as? String, !currency.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              let amount = cost["amount"] as? NSNumber, CFGetTypeID(amount) != CFBooleanGetTypeID() else { return false }
+        return amount.doubleValue.isFinite && amount.doubleValue >= 0
     }
 
     private func isTokenCount(_ value: Any?) -> Bool {
