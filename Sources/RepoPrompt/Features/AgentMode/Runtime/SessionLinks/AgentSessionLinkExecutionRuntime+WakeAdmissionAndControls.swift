@@ -64,7 +64,7 @@ extension AgentSessionLinkExecutionRuntime {
     ) -> AgentMonitorWakeNowRefusal? {
         if session.claudeContextBlocksAutoWake { return .claudeSizeFailure }
         guard let snapshot = agentSessionLinkCurrentPassiveSnapshot(for: endpoint),
-              snapshot.isDeliverable,
+              snapshot.isAnyDeliverable,
               snapshot.hasDeliverableContent
         else {
             return .noPendingUpdates
@@ -73,7 +73,7 @@ extension AgentSessionLinkExecutionRuntime {
         // promote, replace, or race the identity that fences an in-flight provider call.
         if session.oversight.pendingAutoWake != nil { return .alreadyWaking }
         guard agentSessionLinkAutoWakeRoute(session) != nil else { return .sessionBusy }
-        guard agentSessionLinkPromptContext(for: session)?.epoch.allowsSupplement == true else {
+        guard agentSessionLinkPromptContext(for: session)?.epoch.allowsAnySupplement == true else {
             return .notReady
         }
         guard agentSessionLinkAutoWakeAdmission(
@@ -964,11 +964,16 @@ extension AgentSessionLinkExecutionRuntime {
         } else {
             session.oversight.routineWakeIntervalDeferral(observerEndpoint: endpoint, now: now)
         }
+        let isWaitingContinuation = agentSessionLinkAutoWakeRoute(
+            session,
+            refusalPhase: acquiredAttempt?.phase
+        ) == .waitingContinuation
         let admittingOverseerMessages: [AgentSessionLinkPassiveStatusNotices.OverseerMessageOccurrenceIdentity] =
             session.isExcludedFromOverseerMessages
                 ? []
                 : snapshot.overseerMessages.compactMap { message in
                     guard isManual || !session.oversight.suppressedOverseerMessageOccurrences.contains(message.occurrence),
+                          !(isWaitingContinuation && message.kind == .peer),
                           agentSessionLinkOverseerMessageMatchesExactCurrentLane(
                               message,
                               snapshot: snapshot,
@@ -980,16 +985,16 @@ extension AgentSessionLinkExecutionRuntime {
                     return message.occurrence
                 }
         return AgentSessionLinkAutoWakeAdmission(
-            routineLanesBeforeInterval: routineLanes,
-            hasConcreteEntryBeforeInterval: snapshot.entries.contains {
+            routineLanesBeforeInterval: snapshot.isDeliverable ? routineLanes : [:],
+            hasConcreteEntryBeforeInterval: snapshot.isDeliverable && snapshot.entries.contains {
                 routineLanes[$0.reference] != nil && (isManual || $0.isRoutineWakeEligible)
             },
-            overflowAloneMayWakeBeforeInterval: agentSessionLinkOverflowAloneMayWake(
+            overflowAloneMayWakeBeforeInterval: snapshot.isDeliverable && agentSessionLinkOverflowAloneMayWake(
                 snapshot,
                 selectedLanes: selectedLanes,
                 snoozedReferences: snoozedReferences
             ),
-            admittingAttentionOccurrences: snapshot.attentionRequests.compactMap { request in
+            admittingAttentionOccurrences: snapshot.isDeliverable ? snapshot.attentionRequests.compactMap { request in
                 guard agentSessionLinkAttentionRequestMatchesExactCurrentLane(
                     request,
                     snapshot: snapshot,
@@ -998,7 +1003,7 @@ extension AgentSessionLinkExecutionRuntime {
                     return nil
                 }
                 return request.occurrence
-            },
+            } : [],
             admittingOverseerMessageOccurrences: admittingOverseerMessages,
             routineDeferredUntil: isManual ? nil : routineDeadline,
             isManual: isManual
@@ -1015,7 +1020,13 @@ extension AgentSessionLinkExecutionRuntime {
         admission.decision(
             fingerprint: fingerprint,
             suppressed: session.oversight.suppressedWakeFingerprint,
-            promptEligible: { agentSessionLinkPromptContext(for: session)?.epoch.allowsSupplement == true }
+            promptEligible: {
+                guard let context = agentSessionLinkPromptContext(for: session) else { return false }
+                if !admission.admittingOverseerMessageOccurrences.isEmpty {
+                    return context.epoch.allowsAnySupplement
+                }
+                return context.epoch.allowsSupplement
+            }
         )
     }
 

@@ -33,6 +33,8 @@ final class TestAgentSessionLinkEndpointHost: AgentSessionLinkEndpointHost {
     var publishedPropsByEndpoint: [DomainAgentSessionLinkEndpointIdentity: AgentMonitorPillProps] = [:]
     var publishedInventoriesByEndpoint:
         [DomainAgentSessionLinkEndpointIdentity: AgentSessionLinkPromptInventory] = [:]
+    var publishedPassiveSnapshotsByEndpoint:
+        [DomainAgentSessionLinkEndpointIdentity: AgentSessionLinkPassiveStatusNotices.Snapshot] = [:]
     private(set) var publishedPresentations: [AgentSessionOversightPersistencePresentation] = []
     private(set) var hydrationRequests: [Set<UUID>] = []
 
@@ -178,10 +180,11 @@ final class TestAgentSessionLinkEndpointHost: AgentSessionLinkEndpointHost {
     }
 
     func agentSessionLinkPublishPassiveStatusNotices(
-        _: AgentSessionLinkPassiveStatusNotices.Snapshot,
-        to _: DomainAgentSessionLinkEndpointIdentity
+        _ snapshot: AgentSessionLinkPassiveStatusNotices.Snapshot,
+        to endpoint: DomainAgentSessionLinkEndpointIdentity
     ) {
         passiveNoticePublicationCount += 1
+        publishedPassiveSnapshotsByEndpoint[endpoint] = snapshot
     }
 
     func agentSessionLinkWithholdPromptInventory(

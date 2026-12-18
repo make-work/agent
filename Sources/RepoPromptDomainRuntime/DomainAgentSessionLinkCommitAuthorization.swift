@@ -56,7 +56,7 @@ private extension DomainAgentSessionLinkGrant {
 /// directions before the host can yield (or turn Computer Use off in the same turn).
 /// Only the authority can acknowledge a loss, after retiring the old membership fences.
 package final class DomainAgentSessionCommunicationReadiness: @unchecked Sendable {
-    package struct Sample: Sendable {
+    package struct Sample {
         let owner: DomainAgentSessionCommunicationReadiness
         let sequence: UInt64
         let changes: [UUID: DomainAgentSessionLinkEndpointIdentity?]
@@ -76,7 +76,9 @@ package final class DomainAgentSessionCommunicationReadiness: @unchecked Sendabl
     private var inventories: [UUID: Inventory] = [:]
     #if DEBUG
         private var visits = 0
-        var test_inventoryVisits: Int { lock.withLock { visits } }
+        var test_inventoryVisits: Int {
+            lock.withLock { visits }
+        }
     #endif
 
     private subscript(id: UUID) -> Inventory {
@@ -116,7 +118,9 @@ package final class DomainAgentSessionCommunicationReadiness: @unchecked Sendabl
             sequence &+= 1
             for (id, endpoint) in changes where endpoint == nil {
                 if self[id].loss == nil {
-                    for peer in self[id].peers { self[peer].withdrawnPeers += 1 }
+                    for peer in self[id].peers {
+                        self[peer].withdrawnPeers += 1
+                    }
                 }
                 self[id].loss = sequence
             }
@@ -139,13 +143,15 @@ package final class DomainAgentSessionCommunicationReadiness: @unchecked Sendabl
         lock.withLock {
             for id in ids {
                 guard let loss = self[id].loss, loss <= sample.sequence else { continue }
-                for peer in self[id].peers { self[peer].withdrawnPeers -= 1 }
+                for peer in self[id].peers {
+                    self[peer].withdrawnPeers -= 1
+                }
                 self[id].loss = nil
             }
         }
     }
 
-    func permitsPage(_ caller: UUID) -> Bool {
+    package func permitsPage(_ caller: UUID) -> Bool {
         lock.withLock {
             let inventory = self[caller]
             return inventory.loss == nil && inventory.withdrawnPeers == 0
@@ -157,8 +163,28 @@ package final class DomainAgentSessionCommunicationReadiness: @unchecked Sendabl
     }
 
     fileprivate func withReadyPair<T>(_ first: UUID, _ second: UUID, _ body: () throws -> T) throws -> T {
+        try withReadyState(pages: [], pairs: [(first, second)], body)
+    }
+
+    /// Acquires the readiness lock once for all required page and pair checks.
+    /// Body must be bounded and synchronous with no readiness mutations or authority calls.
+    fileprivate func withReadyState<T>(
+        pages: [UUID],
+        pairs: [(UUID, UUID)],
+        _ body: () throws -> T
+    ) throws -> T {
         try lock.withLock {
-            guard self[first].loss == nil, self[second].loss == nil else { throw DomainAgentSessionLinkError.linkRevoked }
+            for page in pages {
+                let inventory = self[page]
+                guard inventory.loss == nil, inventory.withdrawnPeers == 0 else {
+                    throw DomainAgentSessionLinkError.linkRevoked
+                }
+            }
+            for (first, second) in pairs {
+                guard self[first].loss == nil, self[second].loss == nil else {
+                    throw DomainAgentSessionLinkError.linkRevoked
+                }
+            }
             return try body()
         }
     }
@@ -166,14 +192,15 @@ package final class DomainAgentSessionCommunicationReadiness: @unchecked Sendabl
 
 /// Exact, occurrence-local communication evidence. Adding another proof does not
 /// replace this one. Losing the original grant or the eligible binding withdraws it.
-package struct DomainAgentSessionCommunicationProof: Sendable {
-    package enum Direction: Sendable { case recipient, pair, sender }
+package struct DomainAgentSessionCommunicationProof {
+    package enum Direction: String, Codable, Hashable { case recipient, pair, sender }
     package let sender: DomainAgentSessionLinkEndpointIdentity
     package let recipient: DomainAgentSessionLinkEndpointIdentity
     package let direction: Direction
     package let reference: DomainAgentSessionLinkReference
     package let sourceScopeID: UUID?
     let readiness: DomainAgentSessionCommunicationReadiness
+    let pairKey: DomainAgentSessionLinkPairKey
     let membership: DomainAgentSessionLinkRevocationFence
     let fence: DomainAgentSessionLinkRevocationFence
     let consent: DomainDelegationScopeLinkConsent?
@@ -182,29 +209,38 @@ package struct DomainAgentSessionCommunicationProof: Sendable {
     /// Bounded local mutation only. The nonrecursive readiness lock is held throughout:
     /// never mutate readiness inputs (including via didSet) or emit a readiness signal here.
     /// Do not call the authority, reenter a grant fence or perform I/O.
-    package func withLiveProof<T>(_ body: () -> T) throws -> T {
+    package func withLiveProof<T>(_ body: () throws -> T) throws -> T {
         try readiness.withReadyPair(sender.sessionID, recipient.sessionID) {
             try membership.withLiveLink {
                 try fence.withLiveLink {
-                    guard let sourceScopeID else { return body() }
+                    guard let sourceScopeID else { return try body() }
                     let holder = direction == .recipient ? recipient : sender
                     let subject = direction == .recipient ? sender : recipient
-                    guard let value = consent?.withPermittedLink(
-                        scopeID: sourceScopeID, observer: holder.sessionID, target: subject.sessionID, at: now(), body
+                    guard let value = try consent?.withPermittedLinks(
+                        [(scopeID: sourceScopeID, observer: holder.sessionID, target: subject.sessionID)],
+                        at: now(),
+                        body
                     ) else { throw DomainAgentSessionLinkError.linkRevoked }
                     return value
                 }
             }
         }
     }
+
+    fileprivate var consentCheck: (scopeID: UUID, observer: UUID, target: UUID)? {
+        guard let sourceScopeID else { return nil }
+        let holder = direction == .recipient ? recipient : sender
+        let subject = direction == .recipient ? sender : recipient
+        return (scopeID: sourceScopeID, observer: holder.sessionID, target: subject.sessionID)
+    }
 }
 
 /// Veto only for an already selected inverse message. Does not authorize a monitor operation.
 package struct DomainOverseerMessageWithdrawal {
-    private let grant: DomainAgentSessionLinkGrant
-    private let fence: DomainAgentSessionLinkRevocationFence
-    private let consent: DomainDelegationScopeLinkConsent?
-    private let now: @Sendable () -> Date
+    fileprivate let grant: DomainAgentSessionLinkGrant
+    fileprivate let fence: DomainAgentSessionLinkRevocationFence
+    fileprivate let consent: DomainDelegationScopeLinkConsent?
+    fileprivate let now: @Sendable () -> Date
 
     init(
         grant: DomainAgentSessionLinkGrant, fence: DomainAgentSessionLinkRevocationFence,
@@ -221,12 +257,94 @@ package struct DomainOverseerMessageWithdrawal {
         observer: DomainAgentSessionLinkEndpointIdentity,
         source: DomainAgentSessionLinkEndpointIdentity
     ) -> Bool {
+        (try? withLiveMessage(reference: reference, observer: observer, source: source) { true }) == true
+    }
+
+    package func withLiveMessage<T>(
+        reference: DomainAgentSessionLinkReference,
+        observer: DomainAgentSessionLinkEndpointIdentity,
+        source: DomainAgentSessionLinkEndpointIdentity,
+        _ body: () throws -> T
+    ) throws -> T {
         guard grant.id == reference.linkID, grant.generation == reference.generation,
-              grant.observer == observer, grant.target == source else { return false }
-        return (try? fence.withLiveLink {
-            try grant.checkSourceConsent(consent, now: now)
-            return true
-        }) == true
+              grant.observer == observer, grant.target == source
+        else {
+            throw DomainAgentSessionLinkError.linkRevoked
+        }
+        return try fence.withLiveLink {
+            guard let scopeID = grant.sourceScopeID else { return try body() }
+            guard let value = try consent?.withPermittedLinks(
+                [(scopeID: scopeID, observer: grant.observer.sessionID, target: grant.target.sessionID)],
+                at: now(),
+                body
+            ) else { throw DomainAgentSessionLinkError.linkRevoked }
+            return value
+        }
+    }
+}
+
+/// Message delivery proof for synchronous handoff: either bidirectional communication proof
+/// (`op=message`) or observation-only inverse withdrawal (`op=message_overseer`, including
+/// restricted legacy observation grants excluded from peer communication).
+package enum DomainAgentSessionLinkMessageProof {
+    case communication(DomainAgentSessionCommunicationProof)
+    case overseer(DomainOverseerMessageWithdrawal)
+
+    package func matches(
+        reference: DomainAgentSessionLinkReference,
+        recipient: DomainAgentSessionLinkEndpointIdentity,
+        source: DomainAgentSessionLinkEndpointIdentity,
+        direction: DomainAgentSessionCommunicationProof.Direction?
+    ) -> Bool {
+        switch self {
+        case let .communication(proof):
+            proof.reference == reference
+                && proof.recipient == recipient
+                && proof.sender == source
+                && (direction == nil || proof.direction == direction)
+        case let .overseer(withdrawal):
+            withdrawal.grant.reference == reference
+                && withdrawal.grant.observer == recipient
+                && withdrawal.grant.target == source
+                && (direction == nil || direction == .recipient)
+        }
+    }
+}
+
+/// Authority-issued synchronous handoff proof for rendered communication membership rows.
+/// Captures the endpoint's readiness gate, each rendered peer's membership fence, and any
+/// scoped grant consents supporting those rows.
+package struct DomainAgentSessionLinkMembershipProof {
+    package let endpoint: DomainAgentSessionLinkEndpointIdentity
+    package let communicationRevision: UInt64
+    package let renderedPeerSessionIDs: [UUID]
+    fileprivate let readiness: DomainAgentSessionCommunicationReadiness
+    fileprivate let membershipFences: [(pair: DomainAgentSessionLinkPairKey, fence: DomainAgentSessionLinkRevocationFence)]
+    fileprivate let grantFences: [(linkID: UUID, fence: DomainAgentSessionLinkRevocationFence)]
+    fileprivate let consentChecks: [(scopeID: UUID, observer: UUID, target: UUID)]
+    fileprivate let consent: DomainDelegationScopeLinkConsent?
+    fileprivate let now: @Sendable () -> Date
+
+    init(
+        endpoint: DomainAgentSessionLinkEndpointIdentity,
+        communicationRevision: UInt64,
+        renderedPeerSessionIDs: [UUID],
+        readiness: DomainAgentSessionCommunicationReadiness,
+        membershipFences: [(pair: DomainAgentSessionLinkPairKey, fence: DomainAgentSessionLinkRevocationFence)],
+        grantFences: [(linkID: UUID, fence: DomainAgentSessionLinkRevocationFence)],
+        consentChecks: [(scopeID: UUID, observer: UUID, target: UUID)],
+        consent: DomainDelegationScopeLinkConsent?,
+        now: @escaping @Sendable () -> Date
+    ) {
+        self.endpoint = endpoint
+        self.communicationRevision = communicationRevision
+        self.renderedPeerSessionIDs = renderedPeerSessionIDs
+        self.readiness = readiness
+        self.membershipFences = membershipFences
+        self.grantFences = grantFences
+        self.consentChecks = consentChecks
+        self.consent = consent
+        self.now = now
     }
 }
 
@@ -235,11 +353,11 @@ package struct DomainOverseerMessageWithdrawal {
 /// for a successor grant. Consent and capability elevation remain live inputs, not cached Bools.
 package struct DomainAgentSessionLinkCommitAuthorization {
     package let lease: DomainAgentSessionLinkLease
-    private let fence: DomainAgentSessionLinkRevocationFence
-    private let grant: DomainAgentSessionLinkGrant
-    private let consent: DomainDelegationScopeLinkConsent?
-    private let elevation: DomainAgentSessionLinkCapabilityElevation?
-    private let now: @Sendable () -> Date
+    fileprivate let fence: DomainAgentSessionLinkRevocationFence
+    fileprivate let grant: DomainAgentSessionLinkGrant
+    fileprivate let consent: DomainDelegationScopeLinkConsent?
+    fileprivate let elevation: DomainAgentSessionLinkCapabilityElevation?
+    fileprivate let now: @Sendable () -> Date
 
     package init(
         lease: DomainAgentSessionLinkLease,
@@ -259,14 +377,159 @@ package struct DomainAgentSessionLinkCommitAuthorization {
 
     /// The body must be bounded, synchronous, and must not call back into link authority.
     package func withAuthorization<T>(_ body: () throws -> T) throws -> T {
-        try fence.withLiveLink {
-            try grant.checkSourceConsent(consent, now: now)
-            guard grant.isObservation, grant.capabilities.contains(lease.capability)
-                || (lease.elevationID != nil && elevation?.token(for: grant.observer.sessionID) == lease.elevationID)
-            else {
+        try DomainAgentSessionLinkHandoffProof.withValidatedProofs(commitAuthorizations: [self], body)
+    }
+}
+
+/// Synchronously revalidates a combined set of message, membership, Read, and Manage proofs at the
+/// final local handoff boundary. Acquires locks strictly in global nonrecursive order:
+/// readiness -> deduplicated membership fences (pair order) -> deduplicated grant fences (linkID order)
+/// -> shared consent -> shared elevation -> bounded local body.
+package enum DomainAgentSessionLinkHandoffProof {
+    package static func withValidatedProofs<T>(
+        message: DomainAgentSessionLinkMessageProof? = nil,
+        membership: DomainAgentSessionLinkMembershipProof? = nil,
+        commitAuthorizations: [DomainAgentSessionLinkCommitAuthorization] = [],
+        _ body: () throws -> T
+    ) throws -> T {
+        var readinessOwner: DomainAgentSessionCommunicationReadiness?
+        var readinessPages: [UUID] = []
+        var readinessPairs: [(UUID, UUID)] = []
+
+        var membershipFencesByID: [ObjectIdentifier: (pair: DomainAgentSessionLinkPairKey, fence: DomainAgentSessionLinkRevocationFence)] = [:]
+        var grantFencesByID: [ObjectIdentifier: (linkID: UUID, fence: DomainAgentSessionLinkRevocationFence)] = [:]
+
+        var consentOwner: DomainDelegationScopeLinkConsent?
+        var consentChecks: [(scopeID: UUID, observer: UUID, target: UUID)] = []
+        var clock: (@Sendable () -> Date)?
+
+        var elevationOwner: DomainAgentSessionLinkCapabilityElevation?
+        var elevationChecks: [(observer: UUID, elevationID: UUID)] = []
+
+        if let membership {
+            readinessOwner = membership.readiness
+            readinessPages.append(membership.endpoint.sessionID)
+            for item in membership.membershipFences {
+                membershipFencesByID[ObjectIdentifier(item.fence)] = item
+            }
+            for item in membership.grantFences {
+                grantFencesByID[ObjectIdentifier(item.fence)] = item
+            }
+            if !membership.consentChecks.isEmpty {
+                guard let owner = membership.consent else { throw DomainAgentSessionLinkError.linkRevoked }
+                consentOwner = owner
+                clock = membership.now
+                consentChecks.append(contentsOf: membership.consentChecks)
+            }
+        }
+
+        if let message {
+            switch message {
+            case let .communication(proof):
+                if let existing = readinessOwner, existing !== proof.readiness {
+                    throw DomainAgentSessionLinkError.linkRevoked
+                }
+                readinessOwner = proof.readiness
+                readinessPairs.append((proof.sender.sessionID, proof.recipient.sessionID))
+                membershipFencesByID[ObjectIdentifier(proof.membership)] = (proof.pairKey, proof.membership)
+                grantFencesByID[ObjectIdentifier(proof.fence)] = (proof.reference.linkID, proof.fence)
+                if let check = proof.consentCheck {
+                    guard let owner = proof.consent else { throw DomainAgentSessionLinkError.linkRevoked }
+                    if let existing = consentOwner, existing !== owner {
+                        throw DomainAgentSessionLinkError.linkRevoked
+                    }
+                    consentOwner = owner
+                    clock = clock ?? proof.now
+                    consentChecks.append(check)
+                }
+            case let .overseer(withdrawal):
+                grantFencesByID[ObjectIdentifier(withdrawal.fence)] = (withdrawal.grant.id, withdrawal.fence)
+                if let scopeID = withdrawal.grant.sourceScopeID {
+                    guard let owner = withdrawal.consent else { throw DomainAgentSessionLinkError.linkRevoked }
+                    if let existing = consentOwner, existing !== owner {
+                        throw DomainAgentSessionLinkError.linkRevoked
+                    }
+                    consentOwner = owner
+                    clock = clock ?? withdrawal.now
+                    consentChecks.append((scopeID: scopeID, observer: withdrawal.grant.observer.sessionID, target: withdrawal.grant.target.sessionID))
+                }
+            }
+        }
+
+        for authorization in commitAuthorizations {
+            guard authorization.grant.isObservation else {
                 throw DomainAgentSessionLinkError.capabilityDenied
             }
-            return try body()
+            grantFencesByID[ObjectIdentifier(authorization.fence)] = (authorization.grant.id, authorization.fence)
+            if let scopeID = authorization.grant.sourceScopeID {
+                guard let owner = authorization.consent else { throw DomainAgentSessionLinkError.linkRevoked }
+                if let existing = consentOwner, existing !== owner {
+                    throw DomainAgentSessionLinkError.linkRevoked
+                }
+                consentOwner = owner
+                clock = clock ?? authorization.now
+                consentChecks.append((scopeID: scopeID, observer: authorization.grant.observer.sessionID, target: authorization.grant.target.sessionID))
+            }
+            if !authorization.grant.capabilities.contains(authorization.lease.capability) {
+                guard let elevationID = authorization.lease.elevationID, let owner = authorization.elevation else {
+                    throw DomainAgentSessionLinkError.capabilityDenied
+                }
+                if let existing = elevationOwner, existing !== owner {
+                    throw DomainAgentSessionLinkError.capabilityDenied
+                }
+                elevationOwner = owner
+                elevationChecks.append((observer: authorization.grant.observer.sessionID, elevationID: elevationID))
+            }
         }
+
+        let orderedMembershipFences = membershipFencesByID.values.sorted { lhs, rhs in
+            if lhs.pair.lowID.uuidString != rhs.pair.lowID.uuidString {
+                return lhs.pair.lowID.uuidString < rhs.pair.lowID.uuidString
+            }
+            if lhs.pair.highID.uuidString != rhs.pair.highID.uuidString {
+                return lhs.pair.highID.uuidString < rhs.pair.highID.uuidString
+            }
+            return ObjectIdentifier(lhs.fence) < ObjectIdentifier(rhs.fence)
+        }.map(\.fence)
+
+        let orderedGrantFences = grantFencesByID.values.sorted { lhs, rhs in
+            if lhs.linkID.uuidString != rhs.linkID.uuidString {
+                return lhs.linkID.uuidString < rhs.linkID.uuidString
+            }
+            return ObjectIdentifier(lhs.fence) < ObjectIdentifier(rhs.fence)
+        }.map(\.fence)
+
+        let orderedFences = orderedMembershipFences + orderedGrantFences
+
+        func runUnderConsentAndElevation() throws -> T {
+            func runUnderElevation() throws -> T {
+                guard !elevationChecks.isEmpty else { return try body() }
+                guard let elevationOwner else { throw DomainAgentSessionLinkError.capabilityDenied }
+                guard let value = try elevationOwner.withVerifiedElevations(elevationChecks, body) else {
+                    throw DomainAgentSessionLinkError.capabilityDenied
+                }
+                return value
+            }
+            guard !consentChecks.isEmpty else { return try runUnderElevation() }
+            guard let consentOwner, let clock else { throw DomainAgentSessionLinkError.linkRevoked }
+            guard let value = try consentOwner.withPermittedLinks(consentChecks, at: clock(), runUnderElevation) else {
+                throw DomainAgentSessionLinkError.linkRevoked
+            }
+            return value
+        }
+
+        func runUnderFences(index: Int) throws -> T {
+            guard index < orderedFences.count else { return try runUnderConsentAndElevation() }
+            return try orderedFences[index].withLiveLink {
+                try runUnderFences(index: index + 1)
+            }
+        }
+
+        if let readinessOwner {
+            return try readinessOwner.withReadyState(pages: readinessPages, pairs: readinessPairs) {
+                try runUnderFences(index: 0)
+            }
+        }
+        return try runUnderFences(index: 0)
     }
 }

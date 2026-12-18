@@ -237,6 +237,41 @@ final class AgentSessionLinkToolCardPresentationTests: XCTestCase {
             XCTAssertNil(presentation.jumpSessionID)
             XCTAssertEqual(presentation.subtitle(), op)
         }
+
+        let peersList = try XCTUnwrap(AgentSessionLinkCardPresentation.build(argsJSON: #"{"op":"list","view":"peers"}"#))
+        XCTAssertNil(peersList.jumpSessionID)
+        XCTAssertEqual(peersList.subtitle(), "list · peers")
+
+        let peerMsgPending = try XCTUnwrap(AgentSessionLinkCardPresentation.build(
+            argsJSON: #"{"op":"message","session_id":"\#(firstID)","message":"hi"}"#
+        ))
+        XCTAssertEqual(peerMsgPending.jumpSessionID, firstID)
+        XCTAssertNil(peerMsgPending.outcomeLabel)
+        XCTAssertEqual(peerMsgPending.subtitle(displayName: "Peer A"), "message · Peer A")
+
+        let peerMsgQueued = try XCTUnwrap(AgentSessionLinkCardPresentation.build(
+            argsJSON: #"{"op":"message","session_id":"\#(firstID)","message":"hi"}"#,
+            resultJSON: #"{"structuredContent":{"result":"accepted","accepted":true,"session_id":"\#(firstID)"}}"#
+        ))
+        XCTAssertEqual(peerMsgQueued.jumpSessionID, firstID)
+        XCTAssertEqual(peerMsgQueued.outcomeLabel, "queued")
+        XCTAssertEqual(peerMsgQueued.subtitle(displayName: "Peer A"), "message (queued) · Peer A")
+
+        let peerMsgRefused = try XCTUnwrap(AgentSessionLinkCardPresentation.build(
+            argsJSON: #"{"op":"message","session_id":"\#(firstID)","message":"hi"}"#,
+            resultJSON: #"{"structuredContent":{"result":"message_pending","accepted":false}}"#
+        ))
+        XCTAssertEqual(peerMsgRefused.jumpSessionID, firstID)
+        XCTAssertEqual(peerMsgRefused.outcomeLabel, "refused")
+        XCTAssertEqual(peerMsgRefused.subtitle(displayName: "Peer A"), "message (refused) · Peer A")
+
+        let peerMsgError = try XCTUnwrap(AgentSessionLinkCardPresentation.build(
+            argsJSON: #"{"op":"message","session_id":"\#(firstID)","message":"hi"}"#,
+            resultJSON: #"{"error":"unavailable"}"#,
+            toolIsError: true
+        ))
+        XCTAssertEqual(peerMsgError.jumpSessionID, firstID)
+        XCTAssertEqual(peerMsgError.outcomeLabel, "refused")
     }
 
     func testMalformedOrMissingPayloadAndNameFallback() throws {

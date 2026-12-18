@@ -57,30 +57,106 @@ package struct AgentSessionLinkPromptInventoryItem: Hashable {
     }
 }
 
+/// One bidirectional communication counterpart row, shared by automatic prompt discovery and
+/// `list view=peers`. Contains only the four allowed fields (`session_id`, sanitized `name`,
+/// `your_level`, `peer_level`) — never workspace IDs, deep links, status, previews, or paths.
+package struct AgentSessionLinkPromptConnectionItem: Hashable {
+    package let sessionID: UUID
+    package let name: String
+    package let yourLevel: DomainAgentSessionLinkLevel
+    package let peerLevel: DomainAgentSessionLinkLevel
+
+    package init(
+        sessionID: UUID,
+        name: String?,
+        yourLevel: DomainAgentSessionLinkLevel,
+        peerLevel: DomainAgentSessionLinkLevel
+    ) {
+        self.sessionID = sessionID
+        self.name = DomainAgentSessionLinkTextBudget.normalized(
+            name,
+            maxBytes: DomainAgentSessionLinkTextBudget.displayNameMaxBytes
+        ) ?? ""
+        self.yourLevel = yourLevel
+        self.peerLevel = peerLevel
+    }
+}
+
+/// Dual membership revision pair `(communicationRevision, outbound.linkSetRevision)` captured from
+/// one authority snapshot. Ordering is component-wise: neither component may regress within an epoch.
+package struct AgentSessionLinkPromptMembershipRevision: Hashable {
+    package let outbound: UInt64
+    package let communication: UInt64
+
+    package init(outbound: UInt64, communication: UInt64 = 0) {
+        self.outbound = outbound
+        self.communication = communication
+    }
+
+    package func isNotRegressing(comparedTo other: Self) -> Bool {
+        outbound >= other.outbound && communication >= other.communication
+    }
+
+    package func strictlyAdvances(over other: Self) -> Bool {
+        isNotRegressing(comparedTo: other) && self != other
+    }
+
+    package func isOlderThan(_ other: Self) -> Bool {
+        outbound < other.outbound || communication < other.communication
+    }
+
+    package func componentMax(with other: Self) -> Self {
+        Self(
+            outbound: max(outbound, other.outbound),
+            communication: max(communication, other.communication)
+        )
+    }
+}
+
 /// The observer-scoped inventory an oversight supplement renders from.
 ///
-/// `linkSetRevision` advances **only** when this observer's grant membership changes. Target status
-/// transitions and display-name refreshes advance the authority revision instead, so they can never
-/// re-inject a supplement.
+/// `linkSetRevision` advances **only** when this observer's outbound grant membership changes.
+/// `communicationRevision` advances **only** when this endpoint's communication membership, levels,
+/// or eligibility change. Target status transitions and display-name refreshes advance neither.
 package struct AgentSessionLinkPromptInventory: Hashable {
     package let observerSessionID: UUID
     package let linkSetRevision: UInt64
     /// Sorted by target UUID so two renders of the same membership are byte-identical.
     package let items: [AgentSessionLinkPromptInventoryItem]
+    package let communicationRevision: UInt64
+    /// Total eligible direct communication peers (may exceed `connections.count` when bounded).
+    package let eligiblePeerCount: Int
+    /// Bounded prefix (sorted by session UUID) of direct bidirectional communication connections.
+    package let connections: [AgentSessionLinkPromptConnectionItem]
+    /// Internal communication peer endpoints and supporting references (never rendered).
+    package let communicationPeers: [AgentSessionLinkPassiveStatusNotices.CommunicationPeer]
 
     package init(
         observerSessionID: UUID,
         linkSetRevision: UInt64,
-        items: [AgentSessionLinkPromptInventoryItem]
+        items: [AgentSessionLinkPromptInventoryItem],
+        communicationRevision: UInt64 = 0,
+        eligiblePeerCount: Int? = nil,
+        connections: [AgentSessionLinkPromptConnectionItem] = [],
+        communicationPeers: [AgentSessionLinkPassiveStatusNotices.CommunicationPeer] = []
     ) {
         self.observerSessionID = observerSessionID
         self.linkSetRevision = linkSetRevision
         self.items = items.sorted { $0.targetSessionID.uuidString < $1.targetSessionID.uuidString }
+        self.communicationRevision = communicationRevision
+        let sortedConnections = connections.sorted { $0.sessionID.uuidString < $1.sessionID.uuidString }
+        self.connections = sortedConnections
+        self.eligiblePeerCount = max(eligiblePeerCount ?? sortedConnections.count, sortedConnections.count)
+        self.communicationPeers = communicationPeers.sorted { $0.sessionID.uuidString < $1.sessionID.uuidString }
     }
 
     package init(
         _ inventory: DomainAgentSessionLinkInventory,
-        createdByYou: (UUID) -> Bool = { _ in false }
+        createdByYou: (UUID) -> Bool = { _ in false },
+        communicationRevision: UInt64 = 0,
+        eligiblePeerCount: Int? = nil,
+        connections: [AgentSessionLinkPromptConnectionItem] = [],
+        communicationPeers: [AgentSessionLinkPassiveStatusNotices.CommunicationPeer] = []
     ) {
         self.init(
             observerSessionID: inventory.sessionID,
@@ -97,7 +173,11 @@ package struct AgentSessionLinkPromptInventory: Hashable {
                     createdByYou: createdByYou(item.targetSessionID),
                     targetWorkspaceID: item.targetWorkspaceID
                 )
-            }
+            },
+            communicationRevision: communicationRevision,
+            eligiblePeerCount: eligiblePeerCount,
+            connections: connections,
+            communicationPeers: communicationPeers
         )
     }
 
@@ -111,8 +191,25 @@ package struct AgentSessionLinkPromptInventory: Hashable {
         )
     }
 
+    /// Strictly outbound observation membership (`items.isEmpty`). Kept outbound-only so linked-only
+    /// timers and resident lane checks never treat a peer-only link as outbound observation.
     package var isEmpty: Bool {
         items.isEmpty
+    }
+
+    package var hasConnections: Bool {
+        eligiblePeerCount > 0 || !connections.isEmpty
+    }
+
+    package var hasAnyMembership: Bool {
+        !items.isEmpty || hasConnections
+    }
+
+    package var membershipRevision: AgentSessionLinkPromptMembershipRevision {
+        AgentSessionLinkPromptMembershipRevision(
+            outbound: linkSetRevision,
+            communication: communicationRevision
+        )
     }
 }
 
@@ -205,8 +302,10 @@ package enum AgentSessionLinkPromptProviderContext: String, Hashable, CaseIterab
 package struct AgentSessionLinkPromptEpoch: Hashable {
     /// The exact live incarnation this claim state belongs to.
     package let endpoint: DomainAgentSessionLinkEndpointIdentity
-    /// Whether this incarnation may currently be told about its links at all.
+    /// Whether this incarnation may currently be told about its outbound oversight links.
     package let allowsSupplement: Bool
+    /// Whether this incarnation may currently be told about its bidirectional communication peers.
+    package let allowsCommunicationSupplement: Bool
     /// Which provider runtime this incarnation is currently bound to.
     package let providerContext: AgentSessionLinkPromptProviderContext
     /// The model-visible oversight tool name for `providerContext`.
@@ -215,16 +314,22 @@ package struct AgentSessionLinkPromptEpoch: Hashable {
     /// and the reference its cache is keyed by cannot disagree.
     package let toolReference: String
 
+    package var allowsAnySupplement: Bool {
+        allowsSupplement || allowsCommunicationSupplement
+    }
+
     /// The defaults are the exact pair `agentKind: nil` produces, so an epoch built without provider
     /// context is self-consistent rather than a mismatched discriminator/reference combination.
     package init(
         endpoint: DomainAgentSessionLinkEndpointIdentity,
         allowsSupplement: Bool,
+        allowsCommunicationSupplement: Bool? = nil,
         providerContext: AgentSessionLinkPromptProviderContext = .unselected,
         toolReference: String = MCPWindowToolName.agentSessionLink
     ) {
         self.endpoint = endpoint
         self.allowsSupplement = allowsSupplement
+        self.allowsCommunicationSupplement = allowsCommunicationSupplement ?? allowsSupplement
         self.providerContext = providerContext
         self.toolReference = toolReference
     }
@@ -234,11 +339,13 @@ package struct AgentSessionLinkPromptEpoch: Hashable {
     package init(
         endpoint: DomainAgentSessionLinkEndpointIdentity,
         allowsSupplement: Bool,
+        allowsCommunicationSupplement: Bool? = nil,
         agentKind: AgentProviderKind?
     ) {
         self.init(
             endpoint: endpoint,
             allowsSupplement: allowsSupplement,
+            allowsCommunicationSupplement: allowsCommunicationSupplement,
             providerContext: AgentSessionLinkPromptProviderContext(agentKind: agentKind),
             toolReference: AgentSessionLinkPrompts.toolReference(agentKind: agentKind)
         )
@@ -312,134 +419,98 @@ package enum AgentSessionLinkPromptSupplementDecision {
         acceptedInventoryGuidanceRevision: UInt64? = AgentSessionLinkPrompts.currentInventoryGuidanceRevision,
         currentInventoryGuidanceRevision: UInt64 = AgentSessionLinkPrompts.currentInventoryGuidanceRevision
     ) -> AgentSessionLinkPromptSupplementKind? {
-        // Already acknowledged for this exact membership and inventory-guidance state: later turns
-        // are quiet. Status changes and renames do not advance either revision.
-        //
-        // The acknowledged state is `(revision, hadLinks)` rather than the revision alone. Eligibility
-        // loss empties the effective inventory while deliberately preserving the revision
-        // (`AgentSessionLinkPromptEligibility.effectiveInventory`), so a revision-only comparison
-        // would silence the one closing notice that contract promises and leave the model believing
-        // it can still oversee.
-        //
-        // An acknowledged *empty* state settles only while nothing naming a target may have reached
-        // the model since. Same-revision eligibility can flip repeatedly, so an acknowledged
-        // suspension followed by a restored inventory whose acceptance signal was lost lands back on
-        // this identical pair: the state matches, yet the model may now hold an inventory that
-        // postdates the notice. `possiblyDeliveredLinkRevision` is the only witness to that, and an
-        // acknowledged closing notice is what clears it — so requiring it to be absent keeps the
-        // empty state settled after exactly one notice while still erring toward over-notifying.
+        decide(
+            currentRevision: AgentSessionLinkPromptMembershipRevision(outbound: currentRevision),
+            hasLinks: hasLinks,
+            hasOutboundLinks: hasLinks,
+            hasConnections: false,
+            isEligibilitySuppressed: isEligibilitySuppressed,
+            lastAcceptedRevision: lastAcceptedRevision.map { AgentSessionLinkPromptMembershipRevision(outbound: $0) },
+            lastAcceptedHadLinks: lastAcceptedHadLinks,
+            lastAcceptedHadOutboundLinks: lastAcceptedHadLinks,
+            lastAcceptedHadConnections: false,
+            possiblyDeliveredLinkRevision: possiblyDeliveredLinkRevision.map { AgentSessionLinkPromptMembershipRevision(outbound: $0) },
+            acceptedInventoryGuidanceRevision: acceptedInventoryGuidanceRevision,
+            currentInventoryGuidanceRevision: currentInventoryGuidanceRevision
+        )
+    }
+
+    package static func decide(
+        currentRevision: AgentSessionLinkPromptMembershipRevision,
+        hasLinks: Bool,
+        hasOutboundLinks: Bool,
+        hasConnections: Bool,
+        isEligibilitySuppressed: Bool,
+        lastAcceptedRevision: AgentSessionLinkPromptMembershipRevision?,
+        lastAcceptedHadLinks: Bool,
+        lastAcceptedHadOutboundLinks: Bool,
+        lastAcceptedHadConnections: Bool,
+        possiblyDeliveredLinkRevision: AgentSessionLinkPromptMembershipRevision? = nil,
+        acceptedInventoryGuidanceRevision: UInt64? = AgentSessionLinkPrompts.currentInventoryGuidanceRevision,
+        currentInventoryGuidanceRevision: UInt64 = AgentSessionLinkPrompts.currentInventoryGuidanceRevision
+    ) -> AgentSessionLinkPromptSupplementKind? {
         if let lastAcceptedRevision,
            lastAcceptedRevision == currentRevision,
            lastAcceptedHadLinks == hasLinks,
+           lastAcceptedHadOutboundLinks == hasOutboundLinks,
+           lastAcceptedHadConnections == hasConnections,
            !hasLinks || (acceptedInventoryGuidanceRevision ?? 0) >= currentInventoryGuidanceRevision,
            hasLinks || possiblyDeliveredLinkRevision == nil
         {
             return nil
         }
         if hasLinks { return .inventory }
-        // No links now. A closing notice is only meaningful to an agent that was actually told it was
-        // overseeing something: an add-then-revoke that never reached a dispatch leaves the model with
-        // no oversight context to retract, and announcing one would be pure noise.
-        //
-        // "Told" deliberately includes *may have been told*. An acknowledgement proves a fragment
-        // landed, but its absence proves nothing: a dispatch the provider accepted whose acceptance
-        // signal never made it back leaves no acknowledged state at all, and the membership change
-        // that retires its pending claim erases the last trace of it. Closing on the union of the two
-        // costs an agent that never saw the inventory one stray sentence; closing on the
-        // acknowledgement alone strands an agent that did see it believing it still oversees a
-        // session it can no longer reach.
         guard hasExposedLinkInventory(
             lastAcceptedRevision: lastAcceptedRevision,
             lastAcceptedHadLinks: lastAcceptedHadLinks,
             possiblyDeliveredLinkRevision: possiblyDeliveredLinkRevision
         ) else { return nil }
-        // Two different empties reach this point and the model must not be told the same thing about
-        // them. Which one this is, is *stated* rather than inferred: `isEligibilitySuppressed` is the
-        // same eligibility bit that emptied the effective inventory in the first place
-        // (`AgentSessionLinkPromptEligibility.effectiveInventory`), carried down instead of being
-        // reconstructed here.
-        //
-        // It used to be reconstructed as `exposedRevision == currentRevision`, on the theory that a
-        // real revocation always arrives at a newer revision than the inventory the model holds. That
-        // premise is true but not sufficient: the authority advances this observer's revision on
-        // *every* membership mutation, including revoking one target while others remain
-        // (`DomainAgentSessionLinkAuthority`, revoke path). A partial change during a suppressed
-        // window was therefore indistinguishable from "your last link is gone", and the observer was
-        // handed the terminal "re-add it through the Oversee control" wording while the rest of its
-        // links were live and about to reappear.
-        //
-        // The replacement rule has no arithmetic in it: **while an observer is suppressed, no notice
-        // may be terminal**, because eligibility can return at any moment and re-teach whatever
-        // membership is authoritative then. Terminal revocation is reserved for an observer that is
-        // allowed to see its inventory and whose inventory is genuinely empty — the only state in
-        // which "you are no longer overseeing any session" is both true and complete.
-        //
-        // Where the two coincide — suppressed *and* authoritatively empty — the notice is
-        // deliberately still the suspension. The terminal wording names re-adding through Oversee as
-        // the remedy, which would restore nothing while this session remains ineligible, so it is the
-        // overclaiming half of the pair.
-        //
-        // What that costs is stated rather than hidden, because the state machine does not guarantee
-        // a terminal notice ever follows. If that suspension is acknowledged and eligibility later
-        // returns to empty membership, the restoration re-owe
-        // (`ObserverState.reoweInventoryOnRestoredEligibility`) clears the acknowledgement, but the
-        // acknowledged closing notice already cleared the exposure mark — so `hasExposedLinkInventory`
-        // finds nothing to close out and the observer is never told oversight ended for good. That is
-        // survivable only because the suspension wording is true in that state too: it retracts the
-        // list and forbids every use of oversight without claiming the grants survived, so the model
-        // is left conservative rather than misinformed.
-        //
-        // Consequence worth naming: the closing kind is now a function of the *epoch*, and an
-        // eligibility flip already mints a new epoch. Within one epoch it can no longer change under a
-        // pending claim's feet — which is exactly the drift the revision-derived version allowed, and
-        // why `kind` still does not need to be part of the acknowledged state.
         return isEligibilitySuppressed ? .suspension : .revocation
     }
 
-    /// Whether this observer holds, or may hold, an inventory that names a target.
-    ///
-    /// `false` means nothing naming a target has ever reached a dispatch, so there is nothing to
-    /// close out. The two inputs are unioned rather than ranked: an acknowledged inventory and an
-    /// unacknowledged one can coexist at different revisions, and either one is enough to owe the
-    /// model a closing notice.
-    ///
-    /// Deliberately a `Bool` and not the newest exposed revision. It *was* the revision, and
-    /// comparing that number against the current one is precisely how a reversible suspension came to
-    /// be announced as a terminal revocation. Nothing needs the number, so nothing is offered it.
     private static func hasExposedLinkInventory(
-        lastAcceptedRevision: UInt64?,
+        lastAcceptedRevision: AgentSessionLinkPromptMembershipRevision?,
         lastAcceptedHadLinks: Bool,
-        possiblyDeliveredLinkRevision: UInt64?
+        possiblyDeliveredLinkRevision: AgentSessionLinkPromptMembershipRevision?
     ) -> Bool {
         let acknowledged = lastAcceptedHadLinks ? lastAcceptedRevision : nil
         return acknowledged != nil || possiblyDeliveredLinkRevision != nil
     }
 
-    /// Whether acknowledging `claim` moves the accepted *membership* state forward. Inventory
-    /// guidance has its own monotone acknowledgement in `accept(_:)` before this gate.
-    ///
-    /// A strictly newer revision always does. At an unchanged revision, either direction of the
-    /// `hadLinks` flip does, because those are exactly the supplements `decide` newly emits for an
-    /// unchanged revision: `true → false` is the eligibility-loss suspension — an unchanged revision
-    /// can only empty by way of suppression, so it is never the terminal notice — and `false → true`
-    /// is the restoration that follows when eligibility returns before membership changes again.
-    /// Leaving either unacknowledged re-emits it on every subsequent accepted dispatch forever.
-    ///
-    /// This function deliberately does **not** try to distinguish a legitimate restoration from a
-    /// late in-flight retry carrying pre-loss state — at a fixed revision and epoch the two are
-    /// identical values. That distinction is the epoch's job:
-    /// `AgentSessionLinkOutboundPromptClaimStore.accept(_:)` refuses any claim minted in a prior
-    /// incarnation/eligibility epoch before it ever reaches this rule.
     package static func isForwardAcknowledgement(
         lastAcceptedRevision: UInt64?,
         lastAcceptedHadLinks: Bool,
         claimRevision: UInt64,
         claimHasLinks: Bool
     ) -> Bool {
+        isForwardMembershipAcknowledgement(
+            lastAcceptedRevision: lastAcceptedRevision.map { AgentSessionLinkPromptMembershipRevision(outbound: $0) },
+            lastAcceptedHadLinks: lastAcceptedHadLinks,
+            lastAcceptedHadOutboundLinks: lastAcceptedHadLinks,
+            lastAcceptedHadConnections: false,
+            claimRevision: AgentSessionLinkPromptMembershipRevision(outbound: claimRevision),
+            claimHasLinks: claimHasLinks,
+            claimHasOutboundLinks: claimHasLinks,
+            claimHasConnections: false
+        )
+    }
+
+    package static func isForwardMembershipAcknowledgement(
+        lastAcceptedRevision: AgentSessionLinkPromptMembershipRevision?,
+        lastAcceptedHadLinks: Bool,
+        lastAcceptedHadOutboundLinks: Bool,
+        lastAcceptedHadConnections: Bool,
+        claimRevision: AgentSessionLinkPromptMembershipRevision,
+        claimHasLinks: Bool,
+        claimHasOutboundLinks: Bool,
+        claimHasConnections: Bool
+    ) -> Bool {
         guard let lastAcceptedRevision else { return true }
-        if claimRevision > lastAcceptedRevision { return true }
+        if claimRevision.strictlyAdvances(over: lastAcceptedRevision) { return true }
         guard claimRevision == lastAcceptedRevision else { return false }
         return lastAcceptedHadLinks != claimHasLinks
+            || lastAcceptedHadOutboundLinks != claimHasOutboundLinks
+            || lastAcceptedHadConnections != claimHasConnections
     }
 }
 
@@ -549,17 +620,21 @@ package struct AgentSessionLinkPromptRenderResult {
     /// The passive component of `fragment`, or `nil` when the render carried none at all.
     package let passiveBatch: RenderedPassiveBatch?
     package let routineQuietMode: AgentQuietCheckInMode?
+    /// Exact peer session IDs rendered into `<connections>`, used to pin synchronous handoff proofs.
+    package let renderedPeerSessionIDs: [UUID]
 
     package init(
         fragment: String,
         fragmentWithoutOverseerMessage: String? = nil,
         passiveBatch: RenderedPassiveBatch? = nil,
-        routineQuietMode: AgentQuietCheckInMode? = nil
+        routineQuietMode: AgentQuietCheckInMode? = nil,
+        renderedPeerSessionIDs: [UUID] = []
     ) {
         self.fragment = fragment
         self.fragmentWithoutOverseerMessage = fragmentWithoutOverseerMessage
         self.passiveBatch = passiveBatch
         self.routineQuietMode = routineQuietMode
+        self.renderedPeerSessionIDs = renderedPeerSessionIDs
     }
 }
 
@@ -572,20 +647,39 @@ package struct AgentSessionLinkPromptRenderResult {
 /// be owed on the same dispatch. They are acknowledged independently and by different owners: the
 /// claim store settles membership, while the bridge-owned queue settles the passive receipt.
 package struct AgentSessionLinkOutboundPromptClaim: Hashable {
-    /// The membership half: what this fragment told the model about its overseen-session list.
+    /// The membership half: what this fragment told the model about its outbound and peer lists.
     package struct MembershipComponent: Hashable {
         package let linkSetRevision: UInt64
+        package let communicationRevision: UInt64
         package let kind: AgentSessionLinkPromptSupplementKind
         package let hasLinks: Bool
+        package let hasOutboundLinks: Bool
+        package let hasConnections: Bool
+        package let renderedPeerSessionIDs: [UUID]
+
+        package var revision: AgentSessionLinkPromptMembershipRevision {
+            AgentSessionLinkPromptMembershipRevision(
+                outbound: linkSetRevision,
+                communication: communicationRevision
+            )
+        }
 
         package init(
             linkSetRevision: UInt64,
+            communicationRevision: UInt64 = 0,
             kind: AgentSessionLinkPromptSupplementKind,
-            hasLinks: Bool
+            hasLinks: Bool,
+            hasOutboundLinks: Bool? = nil,
+            hasConnections: Bool = false,
+            renderedPeerSessionIDs: [UUID] = []
         ) {
             self.linkSetRevision = linkSetRevision
+            self.communicationRevision = communicationRevision
             self.kind = kind
             self.hasLinks = hasLinks
+            self.hasOutboundLinks = hasOutboundLinks ?? (hasLinks && !hasConnections)
+            self.hasConnections = hasConnections
+            self.renderedPeerSessionIDs = renderedPeerSessionIDs
         }
     }
 
@@ -662,6 +756,9 @@ package struct AgentSessionLinkOutboundPromptClaim: Hashable {
         package let sourceEndpoint: DomainAgentSessionLinkEndpointIdentity
         package let observerEndpoint: DomainAgentSessionLinkEndpointIdentity
         package let renderedBytes: Int
+        package let kind: AgentSessionLinkPassiveStatusNotices.MessageKind
+        package let proofDirection: DomainAgentSessionCommunicationProof.Direction?
+        package let sourceScopeID: UUID?
 
         package var reference: DomainAgentSessionLinkReference {
             occurrence.reference
@@ -671,12 +768,18 @@ package struct AgentSessionLinkOutboundPromptClaim: Hashable {
             occurrence: AgentSessionLinkPassiveStatusNotices.OverseerMessageOccurrenceIdentity,
             sourceEndpoint: DomainAgentSessionLinkEndpointIdentity,
             observerEndpoint: DomainAgentSessionLinkEndpointIdentity,
-            renderedBytes: Int
+            renderedBytes: Int,
+            kind: AgentSessionLinkPassiveStatusNotices.MessageKind = .overseer,
+            proofDirection: DomainAgentSessionCommunicationProof.Direction? = nil,
+            sourceScopeID: UUID? = nil
         ) {
             self.occurrence = occurrence
             self.sourceEndpoint = sourceEndpoint
             self.observerEndpoint = observerEndpoint
             self.renderedBytes = renderedBytes
+            self.kind = kind
+            self.proofDirection = proofDirection
+            self.sourceScopeID = sourceScopeID
         }
     }
 
@@ -731,7 +834,9 @@ package struct AgentSessionLinkOutboundPromptClaim: Hashable {
 
     /// Whether final provider-input release (including accepted replay) requires an async proof pass.
     package var requiresProviderInputProof: Bool {
-        !managedMetadataRequirements.isEmpty || overseerMessage != nil
+        !managedMetadataRequirements.isEmpty
+            || overseerMessage != nil
+            || !(membership?.renderedPeerSessionIDs.isEmpty ?? true)
     }
 
     /// Internal recovery is baseline-only even when the original handoff disclosed optional data.
@@ -948,43 +1053,21 @@ package final class AgentSessionLinkOutboundPromptClaimStore {
     /// Hard per-observer ceiling on unaccepted claims. Eviction is oldest-first: a claim that has sat
     /// unaccepted through this many later dispatches is not coming back, and the current dispatch's
     /// claim is always the one worth keeping.
-    package static let pendingClaimsPerObserverLimit = 16
+    package nonisolated static let pendingClaimsPerObserverLimit = 16
 
     private struct ObserverState {
         var pending: [AgentSessionLinkPromptDispatchID: AgentSessionLinkOutboundPromptClaim] = [:]
         /// Insertion order of `pending`, oldest first, so the bound evicts deterministically.
         var pendingOrder: [AgentSessionLinkPromptDispatchID] = []
-        var lastAcceptedRevision: UInt64?
+        var lastAcceptedRevision: AgentSessionLinkPromptMembershipRevision?
         var lastAcceptedHadLinks = false
+        var lastAcceptedHadOutboundLinks = false
+        var lastAcceptedHadConnections = false
         var lastAcceptedInventoryGuidanceRevision: UInt64?
-        /// Newest lane-guidance revision this observer physically accepted in the current epoch.
-        ///
-        /// Kept here rather than in a second acknowledgement store so it is reset by exactly the
-        /// transitions that already invalidate acknowledged context — incarnation change, provider
-        /// change, `forget`, `retainOnly`, `invalidateAcknowledgedContext` — and by nothing else. A
-        /// temporary eligibility flip on the same resumable provider context deliberately keeps it:
-        /// the model still holds the wording.
         var lastAcceptedLaneGuidanceRevision: UInt64?
-        /// Newest revision whose link-naming fragment was handed to a dispatch without ever being
-        /// acknowledged.
-        ///
-        /// Handing the fragment out is the last instant at which RepoPrompt can prove nothing was
-        /// delivered. After it, a provider may accept the turn and lose the acceptance signal, and the
-        /// membership change that retires the pending claim erases every other trace of the attempt.
-        /// Recording the ambiguity is what lets `decide` still close out an observer whose inventory
-        /// was dispatched but never acknowledged.
-        var possiblyDeliveredLinkRevision: UInt64?
-        /// Token for the current epoch. Fresh on creation and on every transition, so it is never
-        /// reused — including by the next incarnation created after this state is forgotten.
+        var possiblyDeliveredLinkRevision: AgentSessionLinkPromptMembershipRevision?
         var epochToken = AgentSessionLinkPromptEpochToken()
-        /// The incarnation/eligibility pair `epochToken` currently stands for.
         var epochIdentity: AgentSessionLinkPromptEpoch?
-        /// The single rendered result for the current claim fingerprint.
-        ///
-        /// Every claim with that fingerprint stores this exact `String` instance, so N concurrent
-        /// dispatches share one buffer instead of duplicating a fragment that may approach the
-        /// renderer's byte budget. The fingerprint now includes the passive queue identity, so a queue
-        /// revision change invalidates the cache exactly as a membership revision change does.
         var renderedFingerprint: ClaimFingerprint?
         var renderedResult: AgentSessionLinkPromptRenderResult?
 
@@ -1005,20 +1088,6 @@ package final class AgentSessionLinkOutboundPromptClaimStore {
             }
         }
 
-        /// Moves this observer's state onto `identity`, minting a new epoch token when anything
-        /// changed.
-        ///
-        /// Two different resets are deliberately distinguished:
-        ///
-        /// - **Any** transition retires every pending claim and the cached fragment: they were
-        ///   rendered for a state that no longer exists and can never ship.
-        /// - Only an **incarnation** change clears the acknowledgement *and* the possibly-delivered
-        ///   mark. A new incarnation is a new agent and must be taught oversight from scratch,
-        ///   whereas an eligibility flip on the same incarnation must keep the possibly-delivered
-        ///   mark so the single closing notice that `decide` promises still fires instead of being
-        ///   swallowed as "never acknowledged".
-        /// - An eligibility **restoration** on the same incarnation clears the acknowledgement only.
-        ///   See `reoweInventoryOnRestoredEligibility()`.
         mutating func rebase(to identity: AgentSessionLinkPromptEpoch) {
             guard epochIdentity != identity else { return }
             let previous = epochIdentity
@@ -1029,85 +1098,37 @@ package final class AgentSessionLinkOutboundPromptClaimStore {
             renderedFingerprint = nil
             renderedResult = nil
             guard let previous else { return }
-            // A provider change is treated exactly like an incarnation change, and deliberately so.
-            // The fragment names a provider-specific tool reference, and the turn that carries it is
-            // assembled into a context the previous provider's history never entered — so nothing the
-            // old context acknowledged is evidence about the new one. The bridge-owned passive queue
-            // is untouched by this: it lives outside the store and is simply re-rendered against the
-            // new epoch.
             guard previous.hasSameProviderIncarnation(as: identity) else {
                 lastAcceptedRevision = nil
                 lastAcceptedHadLinks = false
+                lastAcceptedHadOutboundLinks = false
+                lastAcceptedHadConnections = false
                 lastAcceptedInventoryGuidanceRevision = nil
-                // The replacement context never saw the guidance, so it is owed in full again. The
-                // bridge-owned queue receipt is untouched: what the model was *told* and what the
-                // queue considers *delivered* are independent facts.
                 lastAcceptedLaneGuidanceRevision = nil
-                // Cleared on exactly the condition that clears the acknowledgement, and for the same
-                // reason: a new incarnation is a new agent, so nothing was ever delivered to *it* and
-                // it has no oversight context to close out.
                 possiblyDeliveredLinkRevision = nil
                 return
             }
-            if !previous.allowsSupplement, identity.allowsSupplement {
+            if (!previous.allowsSupplement && identity.allowsSupplement)
+                || (!previous.allowsCommunicationSupplement && identity.allowsCommunicationSupplement)
+            {
                 reoweInventoryOnRestoredEligibility()
             }
         }
 
-        /// Re-owes whatever the live membership says, because a suspension notice may have reached
-        /// the model while this observer was ineligible.
-        ///
-        /// This is the mirror of the ambiguity `possiblyDeliveredLinkRevision` resolves, and it does
-        /// not fall out of that mark: `recordPossibleDelivery(of:)` only tracks *link-naming*
-        /// fragments, so a handed-out suspension leaves no trace at all. Without one, an inventory
-        /// acknowledged at revision R, a suspension dispatched at R whose acceptance signal was lost,
-        /// and eligibility returning at that same R land back on the acknowledged pair
-        /// `(R, hadLinks: true)` — `decide`'s exact-state early return then stays silent forever and
-        /// the model keeps the last thing it was told: that oversight is unavailable and its list is
-        /// stale.
-        ///
-        /// Clearing the acknowledgement rather than widening the recorded state is the deliberate
-        /// choice. An empty effective inventory can only become non-empty at an unchanged revision by
-        /// way of eligibility returning, so this transition is exactly co-extensive with the hole;
-        /// and the store only ever observes the ineligible epoch when a dispatch was actually claimed
-        /// during it, which is the only way a suspension could have been rendered. The residual cost
-        /// is one redundant inventory when that suspension provably never landed — the harmless
-        /// direction for a mechanism whose whole purpose is to over-notify rather than under-notify.
-        ///
-        /// The possibly-delivered mark is deliberately kept: the model may still hold the inventory,
-        /// so a later revocation must still close it out.
         private mutating func reoweInventoryOnRestoredEligibility() {
             lastAcceptedRevision = nil
             lastAcceptedHadLinks = false
+            lastAcceptedHadOutboundLinks = false
+            lastAcceptedHadConnections = false
         }
 
-        /// Records that `claim`'s fragment has been handed to a dispatch and may reach the model.
-        ///
-        /// Monotone: an older revision never lowers the mark, so a late retry of a superseded
-        /// dispatch cannot rewind what the model may already hold.
-        ///
-        /// A passive-only claim deliberately records nothing here. The mark tracks *link-naming*
-        /// membership fragments, and a status envelope hands the model no inventory to retract. In
-        /// practice the distinction never fires: a dispatch that owes the inventory renders it in the
-        /// same claim, so a passive-only claim can only exist once membership was already settled.
         mutating func recordPossibleDelivery(of claim: AgentSessionLinkOutboundPromptClaim) {
             guard let membership = claim.membership, membership.hasLinks else { return }
-            possiblyDeliveredLinkRevision = max(
-                possiblyDeliveredLinkRevision ?? membership.linkSetRevision,
-                membership.linkSetRevision
-            )
+            let current = membership.revision
+            possiblyDeliveredLinkRevision = possiblyDeliveredLinkRevision.map { $0.componentMax(with: current) } ?? current
         }
 
-        /// Retires pending claims that can never be shipped again.
-        ///
-        /// `claim(_:)` only reuses an existing entry when its revision matches the current one, so a
-        /// pending claim rendered against a superseded revision is definitively terminal: even its
-        /// own dispatch would re-render on retry.
-        ///
-        /// A passive-only claim is deliberately kept: it carries no membership revision, so membership
-        /// movement alone cannot make it stale. Its own passive fingerprint decides whether a retry
-        /// may reuse it, and the pending bound is what collects it if that retry never comes.
-        mutating func retirePending(olderThan revision: UInt64) {
+        mutating func retirePending(olderThan revision: AgentSessionLinkPromptMembershipRevision) {
             guard pendingOrder.contains(where: { Self.isStale(pending[$0], olderThan: revision) })
             else { return }
             pendingOrder.removeAll { dispatchID in
@@ -1118,27 +1139,21 @@ package final class AgentSessionLinkOutboundPromptClaimStore {
             }
         }
 
-        /// `static` so the predicate touches no other stored property while `pendingOrder` is being
-        /// mutated exclusively.
         private static func isStale(
             _ claim: AgentSessionLinkOutboundPromptClaim?,
-            olderThan revision: UInt64
+            olderThan revision: AgentSessionLinkPromptMembershipRevision
         ) -> Bool {
-            guard let membershipRevision = claim?.membership?.linkSetRevision else { return false }
-            return membershipRevision < revision
+            guard let membershipRevision = claim?.membership?.revision else { return false }
+            return membershipRevision.isOlderThan(revision)
         }
     }
 
-    /// Everything that decides whether an already-rendered fragment is still the current one.
-    ///
-    /// Both halves are optional and both participate: a membership change, a queue change, or either
-    /// component appearing or disappearing all make a cached fragment stale.
     private struct ClaimFingerprint: Hashable {
-        let membershipRevision: UInt64?
+        let membershipRevision: AgentSessionLinkPromptMembershipRevision?
         let membershipKind: AgentSessionLinkPromptSupplementKind?
+        let hasOutboundLinks: Bool
+        let hasConnections: Bool
         let passiveQueue: AgentSessionLinkOutboundPromptClaim.PassiveQueueFingerprint?
-        /// Participates so a cached fragment rendered with the reminder cannot be reused after the
-        /// guidance is re-owed in full, and vice versa.
         let laneGuidanceMode: AgentSessionLinkPrompts.LaneGuidanceMode?
         let inventoryGuidanceRevision: UInt64?
         let routineQuietMode: AgentQuietCheckInMode?
@@ -1155,8 +1170,10 @@ package final class AgentSessionLinkOutboundPromptClaimStore {
             requiredOverseerMessageOccurrence: AgentSessionLinkPassiveStatusNotices.OverseerMessageOccurrenceIdentity? = nil,
             allowsOverseerMessages: Bool = true
         ) {
-            membershipRevision = membershipKind == nil ? nil : inventory.linkSetRevision
+            membershipRevision = membershipKind == nil ? nil : inventory.membershipRevision
             self.membershipKind = membershipKind
+            hasOutboundLinks = membershipKind != nil && !inventory.isEmpty
+            hasConnections = membershipKind != nil && inventory.hasConnections
             passiveQueue = passiveNotices.map {
                 AgentSessionLinkOutboundPromptClaim.PassiveQueueFingerprint(
                     queueEpoch: $0.queueEpoch,
@@ -1175,8 +1192,10 @@ package final class AgentSessionLinkOutboundPromptClaimStore {
             requiredOverseerMessageOccurrence: AgentSessionLinkPassiveStatusNotices.OverseerMessageOccurrenceIdentity? = nil,
             allowsOverseerMessages: Bool = true
         ) {
-            membershipRevision = claim.membership?.linkSetRevision
+            membershipRevision = claim.membership?.revision
             membershipKind = claim.membership?.kind
+            hasOutboundLinks = claim.membership?.hasOutboundLinks ?? false
+            hasConnections = claim.membership?.hasConnections ?? false
             passiveQueue = claim.passiveQueue
             laneGuidanceMode = claim.laneGuidanceMode
             inventoryGuidanceRevision = claim.inventoryGuidanceRevision
@@ -1249,21 +1268,18 @@ package final class AgentSessionLinkOutboundPromptClaimStore {
         defer { states[observerSessionID] = state }
 
         state.rebase(to: epoch)
-        // Every pending claim rendered against a superseded revision is terminal by construction, so
-        // retire the whole cohort rather than waiting for an unrelated acceptance to prune it.
-        state.retirePending(olderThan: inventory.linkSetRevision)
+        state.retirePending(olderThan: inventory.membershipRevision)
 
-        // `epoch.allowsSupplement` is why the fix for the misclassified closing notice needed no new
-        // plumbing: the bit was already here, one line above the call that had to reconstruct it. The
-        // caller builds the epoch flag and the effective inventory from a single eligibility
-        // evaluation (`AgentModeViewModel.agentSessionLinkPromptContext`), so "suppressed" and
-        // "collapsed to empty" cannot disagree.
         let membershipKind = AgentSessionLinkPromptSupplementDecision.decide(
-            currentRevision: inventory.linkSetRevision,
-            hasLinks: !inventory.isEmpty,
-            isEligibilitySuppressed: !epoch.allowsSupplement,
+            currentRevision: inventory.membershipRevision,
+            hasLinks: inventory.hasAnyMembership,
+            hasOutboundLinks: !inventory.isEmpty,
+            hasConnections: inventory.hasConnections,
+            isEligibilitySuppressed: !epoch.allowsAnySupplement,
             lastAcceptedRevision: state.lastAcceptedRevision,
             lastAcceptedHadLinks: state.lastAcceptedHadLinks,
+            lastAcceptedHadOutboundLinks: state.lastAcceptedHadOutboundLinks,
+            lastAcceptedHadConnections: state.lastAcceptedHadConnections,
             possiblyDeliveredLinkRevision: state.possiblyDeliveredLinkRevision,
             acceptedInventoryGuidanceRevision: state.lastAcceptedInventoryGuidanceRevision,
             currentInventoryGuidanceRevision: inventoryGuidanceRevision
@@ -1398,7 +1414,10 @@ package final class AgentSessionLinkOutboundPromptClaimStore {
                     occurrence: message.occurrence,
                     sourceEndpoint: message.sourceEndpoint,
                     observerEndpoint: message.observerEndpoint,
-                    renderedBytes: AgentSessionLinkPrompts.overseerMessageBlock(message).utf8.count
+                    renderedBytes: AgentSessionLinkPrompts.overseerMessageBlock(message).utf8.count,
+                    kind: message.kind,
+                    proofDirection: message.proofDirection,
+                    sourceScopeID: message.sourceScopeID
                 )
             }
             passiveComponent = AgentSessionLinkOutboundPromptClaim.PassiveStatusComponent(
@@ -1440,8 +1459,12 @@ package final class AgentSessionLinkOutboundPromptClaimStore {
             membership: membershipKind.map {
                 AgentSessionLinkOutboundPromptClaim.MembershipComponent(
                     linkSetRevision: inventory.linkSetRevision,
+                    communicationRevision: inventory.communicationRevision,
                     kind: $0,
-                    hasLinks: !inventory.isEmpty
+                    hasLinks: inventory.hasAnyMembership,
+                    hasOutboundLinks: !inventory.isEmpty,
+                    hasConnections: inventory.hasConnections,
+                    renderedPeerSessionIDs: rendered.renderedPeerSessionIDs
                 )
             },
             passiveQueue: fingerprint.passiveQueue,
@@ -1489,7 +1512,10 @@ package final class AgentSessionLinkOutboundPromptClaimStore {
               state.epochToken == claim.epochToken, isPending(claim),
               context.inventory.observerSessionID == claim.observerSessionID else { return false }
         if let membership = claim.membership,
-           membership.linkSetRevision != context.inventory.linkSetRevision || membership.hasLinks != !context.inventory.isEmpty
+           membership.revision != context.inventory.membershipRevision
+           || membership.hasLinks != context.inventory.hasAnyMembership
+           || membership.hasOutboundLinks != !context.inventory.isEmpty
+           || membership.hasConnections != context.inventory.hasConnections
         { return false }
         guard let queue = claim.passiveQueue else { return true }
         guard let snapshot = Self.deliverablePassiveBatch(context.passiveNotices, epoch: context.epoch, inventory: context.inventory),
@@ -1498,7 +1524,8 @@ package final class AgentSessionLinkOutboundPromptClaimStore {
         // A newer correction can advance an existing status. Keep only the old receipt and
         // only while the same links and target incarnations are still pending.
         guard let passive = claim.passive, !passive.includesUnattributedOverflow,
-              passive.receipt.deliveredAttentionOccurrences.isEmpty else { return false }
+              passive.receipt.deliveredAttentionOccurrences.isEmpty,
+              passive.receipt.deliveredOverseerMessageOccurrences.isEmpty else { return false }
         return passive.receipt.deliveredStatuses.allSatisfy { delivered in
             snapshot.entries.contains { $0.reference == delivered.reference && $0.targetEndpoint == delivered.targetEndpoint }
         }
@@ -1544,15 +1571,19 @@ package final class AgentSessionLinkOutboundPromptClaimStore {
         inventory: AgentSessionLinkPromptInventory
     ) -> Bool {
         let observerSessionID = inventory.observerSessionID
-        let hasLinks = !inventory.isEmpty
+        let hasLinks = inventory.hasAnyMembership
+        let hasOutboundLinks = !inventory.isEmpty
+        let hasConnections = inventory.hasConnections
         guard epoch.endpoint.sessionID == observerSessionID,
               claim.observerSessionID == observerSessionID,
               claim.dispatchID == dispatchID,
               let state = states[observerSessionID],
               state.epochIdentity == epoch,
               state.epochToken == claim.epochToken,
-              state.lastAcceptedRevision == inventory.linkSetRevision,
-              state.lastAcceptedHadLinks == hasLinks
+              state.lastAcceptedRevision == inventory.membershipRevision,
+              state.lastAcceptedHadLinks == hasLinks,
+              state.lastAcceptedHadOutboundLinks == hasOutboundLinks,
+              state.lastAcceptedHadConnections == hasConnections
         else {
             return false
         }
@@ -1565,30 +1596,22 @@ package final class AgentSessionLinkOutboundPromptClaimStore {
         }
         let expectedKind: AgentSessionLinkPromptSupplementKind = if hasLinks {
             .inventory
-        } else if epoch.allowsSupplement {
+        } else if epoch.allowsAnySupplement {
             .revocation
         } else {
             .suspension
         }
         return membership == AgentSessionLinkOutboundPromptClaim.MembershipComponent(
             linkSetRevision: inventory.linkSetRevision,
+            communicationRevision: inventory.communicationRevision,
             kind: expectedKind,
-            hasLinks: hasLinks
+            hasLinks: hasLinks,
+            hasOutboundLinks: hasOutboundLinks,
+            hasConnections: hasConnections,
+            renderedPeerSessionIDs: membership.renderedPeerSessionIDs
         )
     }
 
-    /// The passive batch, if any, that may ride along with this exact dispatch.
-    ///
-    /// Every condition fails closed and none of them relaxes authorization. In order: the observer
-    /// must currently be allowed a supplement at all; the snapshot must have been reduced for *this*
-    /// exact incarnation; passive updates must be on and currently deliverable; there must be
-    /// something to say — entries, or unacknowledged overflow on its own, which is how a dropped-change
-    /// count reaches the agent and gets acknowledged even when no entry survives to carry it; and the
-    /// queue's membership revision must equal the effective inventory's, so
-    /// a batch reduced across a membership change waits for the bridge to republish rather than
-    /// shipping against a list that has moved. The final grant check is belt-and-braces on top of that
-    /// revision match: a status notice may only ever name a session this dispatch is also allowed to
-    /// be told it oversees.
     private static func deliverablePassiveBatch(
         _ snapshot: AgentSessionLinkPassiveStatusNotices.Snapshot?,
         epoch: AgentSessionLinkPromptEpoch,
@@ -1596,55 +1619,89 @@ package final class AgentSessionLinkOutboundPromptClaimStore {
         allowsOverseerMessages: Bool = true
     ) -> AgentSessionLinkPassiveStatusNotices.Snapshot? {
         guard let snapshot,
-              epoch.allowsSupplement,
+              epoch.allowsAnySupplement,
               snapshot.observerEndpoint == epoch.endpoint,
-              snapshot.isEnabled,
-              snapshot.isDeliverable,
-              !inventory.isEmpty,
-              snapshot.linkSetRevision == inventory.linkSetRevision
+              snapshot.isEnabled
         else { return nil }
-        let filteredMessages = allowsOverseerMessages ? snapshot.overseerMessages : []
-        let effectiveSnapshot = filteredMessages.count == snapshot.overseerMessages.count
-            ? snapshot
-            : AgentSessionLinkPassiveStatusNotices.Snapshot(
-                observerEndpoint: snapshot.observerEndpoint,
-                queueEpoch: snapshot.queueEpoch,
-                queueRevision: snapshot.queueRevision,
-                linkSetRevision: snapshot.linkSetRevision,
-                isEnabled: snapshot.isEnabled,
-                isDeliverable: snapshot.isDeliverable,
-                entries: snapshot.entries,
-                attentionRequests: snapshot.attentionRequests,
-                overseerMessages: filteredMessages,
-                unacknowledgedOverflowCount: snapshot.unacknowledgedOverflowCount,
-                overflowProduced: snapshot.overflowProduced,
-                autoWakeLanes: snapshot.autoWakeLanes
-            )
-        guard effectiveSnapshot.hasDeliverableContent else { return nil }
-        /// A stale managed-bearing snapshot cannot ride a downgraded grant even before proof.
-        func permitsMetadata(_ metadata: AgentSessionLinkPassiveStatusNotices.ManagedMetadata?, reference: DomainAgentSessionLinkReference, sessionID: UUID) -> Bool {
-            metadata == nil || inventory.items.contains {
-                $0.reference == reference && $0.targetSessionID == sessionID && $0.capabilityNames.contains("manage")
+
+        let observationDeliverable = epoch.allowsSupplement
+            && snapshot.isDeliverable
+            && !inventory.isEmpty
+            && snapshot.linkSetRevision == inventory.linkSetRevision
+        let communicationDeliverable = epoch.allowsCommunicationSupplement
+            && snapshot.isCommunicationDeliverable
+            && inventory.hasConnections
+            && snapshot.communicationRevision == inventory.communicationRevision
+
+        guard observationDeliverable || communicationDeliverable else { return nil }
+
+        let entries = observationDeliverable ? snapshot.entries : []
+        let attentionRequests = observationDeliverable ? snapshot.attentionRequests : []
+        let unacknowledgedOverflowCount = observationDeliverable ? snapshot.unacknowledgedOverflowCount : 0
+        let filteredMessages: [AgentSessionLinkPassiveStatusNotices.PendingOverseerMessage] = if allowsOverseerMessages {
+            snapshot.overseerMessages.filter { message in
+                switch message.kind {
+                case .overseer:
+                    observationDeliverable
+                case .peer:
+                    communicationDeliverable
+                }
             }
+        } else {
+            []
         }
-        guard effectiveSnapshot.entries.allSatisfy({ permitsMetadata($0.managedMetadata, reference: $0.reference, sessionID: $0.targetSessionID) }),
-              effectiveSnapshot.attentionRequests.allSatisfy({ permitsMetadata($0.managedMetadata, reference: $0.reference, sessionID: $0.targetSessionID) }) else { return nil }
-        let granted = Set(inventory.items.map(\.targetSessionID))
-        guard effectiveSnapshot.entries.allSatisfy({ granted.contains($0.targetSessionID) }) else { return nil }
-        guard effectiveSnapshot.attentionRequests.allSatisfy({ request in
-            request.occurrence.queueEpoch == effectiveSnapshot.queueEpoch
-                && inventory.items.contains(where: {
-                    $0.targetSessionID == request.targetSessionID
-                        && $0.reference == request.reference
-                })
-        }) else { return nil }
+
+        let effectiveSnapshot = AgentSessionLinkPassiveStatusNotices.Snapshot(
+            observerEndpoint: snapshot.observerEndpoint,
+            queueEpoch: snapshot.queueEpoch,
+            queueRevision: snapshot.queueRevision,
+            linkSetRevision: snapshot.linkSetRevision,
+            communicationRevision: snapshot.communicationRevision,
+            isEnabled: snapshot.isEnabled,
+            isDeliverable: observationDeliverable,
+            isCommunicationDeliverable: communicationDeliverable,
+            entries: entries,
+            attentionRequests: attentionRequests,
+            overseerMessages: filteredMessages,
+            communicationPeers: communicationDeliverable ? snapshot.communicationPeers : [],
+            unacknowledgedOverflowCount: unacknowledgedOverflowCount,
+            overflowProduced: snapshot.overflowProduced,
+            autoWakeLanes: observationDeliverable ? snapshot.autoWakeLanes : []
+        )
+        guard effectiveSnapshot.hasDeliverableContent else { return nil }
+
+        if observationDeliverable {
+            func permitsMetadata(_ metadata: AgentSessionLinkPassiveStatusNotices.ManagedMetadata?, reference: DomainAgentSessionLinkReference, sessionID: UUID) -> Bool {
+                metadata == nil || inventory.items.contains {
+                    $0.reference == reference && $0.targetSessionID == sessionID && $0.capabilityNames.contains("manage")
+                }
+            }
+            guard effectiveSnapshot.entries.allSatisfy({ permitsMetadata($0.managedMetadata, reference: $0.reference, sessionID: $0.targetSessionID) }),
+                  effectiveSnapshot.attentionRequests.allSatisfy({ permitsMetadata($0.managedMetadata, reference: $0.reference, sessionID: $0.targetSessionID) }) else { return nil }
+            let granted = Set(inventory.items.map(\.targetSessionID))
+            guard effectiveSnapshot.entries.allSatisfy({ granted.contains($0.targetSessionID) }) else { return nil }
+            guard effectiveSnapshot.attentionRequests.allSatisfy({ request in
+                request.occurrence.queueEpoch == effectiveSnapshot.queueEpoch
+                    && inventory.items.contains(where: {
+                        $0.targetSessionID == request.targetSessionID
+                            && $0.reference == request.reference
+                    })
+            }) else { return nil }
+        }
+
+        let peersByEndpoint = Dictionary(uniqueKeysWithValues: inventory.communicationPeers.map { ($0.endpoint, $0) })
         guard effectiveSnapshot.overseerMessages.allSatisfy({ message in
-            message.occurrence.queueEpoch == effectiveSnapshot.queueEpoch
-                && message.observerEndpoint == epoch.endpoint
-                && inventory.items.contains(where: {
+            guard message.occurrence.queueEpoch == effectiveSnapshot.queueEpoch,
+                  message.observerEndpoint == epoch.endpoint else { return false }
+            switch message.kind {
+            case .overseer:
+                return inventory.items.contains(where: {
                     $0.targetSessionID == message.sourceSessionID
                         && $0.reference == message.reference
                 })
+            case .peer:
+                return peersByEndpoint[message.sourceEndpoint]?.references.contains(message.reference) == true
+            }
         }) else { return nil }
         return effectiveSnapshot
     }
@@ -1722,57 +1779,39 @@ package final class AgentSessionLinkOutboundPromptClaimStore {
         // unacknowledged inventory keeps its mark and still earns its own notice.
         if !membership.hasLinks,
            let exposedRevision = state.possiblyDeliveredLinkRevision,
-           exposedRevision <= membership.linkSetRevision
+           membership.revision.isNotRegressing(comparedTo: exposedRevision)
         {
             state.possiblyDeliveredLinkRevision = nil
         }
-        guard AgentSessionLinkPromptSupplementDecision.isForwardAcknowledgement(
+        guard AgentSessionLinkPromptSupplementDecision.isForwardMembershipAcknowledgement(
             lastAcceptedRevision: state.lastAcceptedRevision,
             lastAcceptedHadLinks: state.lastAcceptedHadLinks,
-            claimRevision: membership.linkSetRevision,
-            claimHasLinks: membership.hasLinks
+            lastAcceptedHadOutboundLinks: state.lastAcceptedHadOutboundLinks,
+            lastAcceptedHadConnections: state.lastAcceptedHadConnections,
+            claimRevision: membership.revision,
+            claimHasLinks: membership.hasLinks,
+            claimHasOutboundLinks: membership.hasOutboundLinks,
+            claimHasConnections: membership.hasConnections
         ) else {
             states[claim.observerSessionID] = state
             return
         }
-        state.lastAcceptedRevision = membership.linkSetRevision
+        state.lastAcceptedRevision = membership.revision
         state.lastAcceptedHadLinks = membership.hasLinks
-        // A confirmed inventory pins the exposure at its own revision. The closing-notice half of
-        // this rule ran above, before the gate, because it must also apply to an acknowledgement
-        // that moves nothing else.
+        state.lastAcceptedHadOutboundLinks = membership.hasOutboundLinks
+        state.lastAcceptedHadConnections = membership.hasConnections
         if membership.hasLinks {
-            state.possiblyDeliveredLinkRevision = membership.linkSetRevision
+            state.possiblyDeliveredLinkRevision = membership.revision
         }
-        // Retires every other pending claim at or below the acknowledged revision, including the
-        // superseded inventory claims of a same-revision eligibility loss. Passive-only claims carry
-        // no membership revision and are deliberately left alone: their dispatches are still live.
         for dispatchID in state.pendingOrder
-            where (state.pending[dispatchID]?.membership?.linkSetRevision)
-            .map({ $0 <= membership.linkSetRevision }) == true
+            where (state.pending[dispatchID]?.membership?.revision)
+            .map({ membership.revision.isNotRegressing(comparedTo: $0) }) == true
         {
             state.removePending(dispatchID)
         }
         states[claim.observerSessionID] = state
     }
 
-    /// Re-owes the supplement to an observer whose **provider context** was rebuilt from scratch.
-    ///
-    /// A non-resuming turn reconstructs its entire history from the app transcript, and the transcript
-    /// deliberately never contains the supplement — it is a provider-only envelope. Everything the
-    /// previous context was taught is therefore gone, even though the incarnation, the endpoint, and
-    /// the epoch are all unchanged and the store still reads "acknowledged".
-    ///
-    /// This is the acknowledgement half of what an incarnation change resets, without minting a new
-    /// epoch: the agent is the same and its in-flight claims remain valid, but it must be taught
-    /// oversight again. The possibly-delivered mark clears with it — a context that was never taught
-    /// the inventory has nothing to close out, so a later empty revision must stay quiet rather than
-    /// announce the end of oversight the model never heard about.
-    ///
-    /// The accepted lane-guidance revision clears with it, and for the same reason: the rebuilt
-    /// context never saw the trust wording, so the next lane batch owes it in full.
-    ///
-    /// Pending claims are deliberately left alone. They belong to dispatches that are still live and
-    /// will be acknowledged or abandoned on their own terms.
     package func invalidateAcknowledgedContext(observerSessionID: UUID) {
         guard var state = states[observerSessionID] else { return }
         guard state.lastAcceptedRevision != nil
@@ -1784,6 +1823,8 @@ package final class AgentSessionLinkOutboundPromptClaimStore {
         }
         state.lastAcceptedRevision = nil
         state.lastAcceptedHadLinks = false
+        state.lastAcceptedHadOutboundLinks = false
+        state.lastAcceptedHadConnections = false
         state.lastAcceptedInventoryGuidanceRevision = nil
         state.possiblyDeliveredLinkRevision = nil
         state.lastAcceptedLaneGuidanceRevision = nil
@@ -1832,7 +1873,11 @@ package final class AgentSessionLinkOutboundPromptClaimStore {
     }
 
     package func test_lastAcceptedRevision(observerSessionID: UUID) -> UInt64? {
-        states[observerSessionID]?.lastAcceptedRevision
+        states[observerSessionID]?.lastAcceptedRevision?.outbound
+    }
+
+    package func test_lastAcceptedCommunicationRevision(observerSessionID: UUID) -> UInt64? {
+        states[observerSessionID]?.lastAcceptedRevision?.communication
     }
 
     package func test_lastAcceptedInventoryGuidanceRevision(observerSessionID: UUID) -> UInt64? {
@@ -1844,7 +1889,11 @@ package final class AgentSessionLinkOutboundPromptClaimStore {
     }
 
     package func test_possiblyDeliveredLinkRevision(observerSessionID: UUID) -> UInt64? {
-        states[observerSessionID]?.possiblyDeliveredLinkRevision
+        states[observerSessionID]?.possiblyDeliveredLinkRevision?.outbound
+    }
+
+    package func test_possiblyDeliveredCommunicationRevision(observerSessionID: UUID) -> UInt64? {
+        states[observerSessionID]?.possiblyDeliveredLinkRevision?.communication
     }
 
     package func test_pendingClaimCount(observerSessionID: UUID) -> Int {
@@ -1874,17 +1923,20 @@ package enum AgentSessionLinkPromptEligibility {
         package var isMCPControlled: Bool
         package var isMCPOriginated: Bool
         package var roleAllowsOutboundMonitoring: Bool
+        package var roleAllowsCommunication: Bool
 
         package init(
             isChildSession: Bool,
             isMCPControlled: Bool,
             isMCPOriginated: Bool,
-            roleAllowsOutboundMonitoring: Bool
+            roleAllowsOutboundMonitoring: Bool,
+            roleAllowsCommunication: Bool? = nil
         ) {
             self.isChildSession = isChildSession
             self.isMCPControlled = isMCPControlled
             self.isMCPOriginated = isMCPOriginated
             self.roleAllowsOutboundMonitoring = roleAllowsOutboundMonitoring
+            self.roleAllowsCommunication = roleAllowsCommunication ?? roleAllowsOutboundMonitoring
         }
     }
 
@@ -1895,26 +1947,28 @@ package enum AgentSessionLinkPromptEligibility {
             && input.roleAllowsOutboundMonitoring
     }
 
-    /// The inventory an ineligible observer is allowed to see.
-    ///
-    /// Membership is emptied but the revision is preserved, which keeps the closing path intact: an
-    /// observer that already accepted a real inventory and then lost eligibility still receives
-    /// exactly one *suspension* notice rather than being left believing it can still oversee.
-    ///
-    /// The preserved revision is bookkeeping, not evidence. It is what lets the acknowledged state,
-    /// the pending-claim retirement, and the possibly-delivered mark line up across the flip so the
-    /// notice settles after exactly one. It deliberately does **not** tell `decide` whether this
-    /// emptiness is reversible — the eligibility bit carried on the epoch does, because a partial
-    /// membership change during a suppressed window moves the revision without ending oversight.
+    package static func allowsCommunicationSupplement(_ input: Input) -> Bool {
+        !input.isChildSession
+            && !input.isMCPControlled
+            && !input.isMCPOriginated
+            && input.roleAllowsCommunication
+    }
+
     package static func effectiveInventory(
         _ inventory: AgentSessionLinkPromptInventory,
         input: Input
     ) -> AgentSessionLinkPromptInventory {
-        guard !allowsSupplement(input) else { return inventory }
+        let allowsOutbound = allowsSupplement(input)
+        let allowsCommunication = allowsCommunicationSupplement(input)
+        if allowsOutbound, allowsCommunication { return inventory }
         return AgentSessionLinkPromptInventory(
             observerSessionID: inventory.observerSessionID,
             linkSetRevision: inventory.linkSetRevision,
-            items: []
+            items: allowsOutbound ? inventory.items : [],
+            communicationRevision: inventory.communicationRevision,
+            eligiblePeerCount: allowsCommunication ? inventory.eligiblePeerCount : 0,
+            connections: allowsCommunication ? inventory.connections : [],
+            communicationPeers: allowsCommunication ? inventory.communicationPeers : []
         )
     }
 }

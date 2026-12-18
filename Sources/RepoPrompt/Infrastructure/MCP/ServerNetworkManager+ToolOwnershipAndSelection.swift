@@ -1052,10 +1052,14 @@ extension ServerNetworkManager {
     /// incarnation the user never granted anything to.
     struct LiveSessionLinkGrantSnapshot: Equatable {
         let routeToken: AgentSessionLinkRunCatalogRouteToken
-        /// Catalog reachability only. This confers no outbound observer authority.
+        /// Catalog reachability only (observation or peer communication). Confers no outbound authority.
         let hasAnyActiveLink: Bool
-        /// Kept separate for observer prompt/catalog readiness and outbound operations.
+        /// Kept separate for observer prompt/catalog readiness, `self_noop`, and outbound operations.
         let hasActiveOutboundLink: Bool
+        /// Active bidirectional peer communication reachability.
+        var hasActiveCommunication = false
+        /// Derived truthful tool surface for `agent_session_link`.
+        var derivedToolSurface: AgentSessionLinkToolSurface?
         /// Catalog reachability only; every scope operation re-authorizes at execution.
         var isSessionAdminEligible = false
         var canConfigureOwnWake = false
@@ -1088,7 +1092,9 @@ extension ServerNetworkManager {
         }
 
         var toolSurface: AgentSessionLinkToolSurface {
-            hasActivatedOverseer ? .full : AgentSessionLinkToolSurface(
+            if hasActivatedOverseer { return .full }
+            if let derivedToolSurface { return derivedToolSurface }
+            return AgentSessionLinkToolSurface(
                 hasAnyActiveLink: hasAnyActiveLink,
                 hasActiveOutboundLink: hasActiveOutboundLink
             )
@@ -1131,30 +1137,47 @@ extension ServerNetworkManager {
         let linkAuthority = AgentSessionLinkRuntimeBridge.sharedLinkAuthority
         let outboundRevision = await linkAuthority.observerLinkSetRevision(routeToken.observerEndpoint.sessionID)
         let inboundRevision = await linkAuthority.targetLinkSetRevision(routeToken.observerEndpoint.sessionID)
+        let communicationRevision = await linkAuthority.communicationRevision(for: routeToken.observerEndpoint)
         let hasAnyActiveLink: Bool
         let hasActiveOutboundLink: Bool
+        let hasActiveCommunication: Bool
+        let derivedSurface: AgentSessionLinkToolSurface?
         #if DEBUG
-            if let debugAnyActiveSessionLinkEndpointsForTesting {
-                hasAnyActiveLink = debugAnyActiveSessionLinkEndpointsForTesting.contains(routeToken.observerEndpoint)
+            if debugAnyActiveSessionLinkEndpointsForTesting != nil || debugOutboundSessionLinkEndpointsForTesting != nil {
+                hasActiveCommunication = await linkAuthority.hasActiveCommunication(endpoint: routeToken.observerEndpoint)
+                if let debugAnyActiveSessionLinkEndpointsForTesting {
+                    hasAnyActiveLink = debugAnyActiveSessionLinkEndpointsForTesting.contains(routeToken.observerEndpoint)
+                } else {
+                    let hasObservation = await linkAuthority.hasActiveLink(endpoint: routeToken.observerEndpoint)
+                    hasAnyActiveLink = hasObservation || hasActiveCommunication
+                }
+                if let debugOutboundSessionLinkEndpointsForTesting {
+                    hasActiveOutboundLink = debugOutboundSessionLinkEndpointsForTesting.contains(routeToken.observerEndpoint)
+                } else {
+                    hasActiveOutboundLink = await linkAuthority.hasActiveOutboundLink(observerEndpoint: routeToken.observerEndpoint)
+                }
+                derivedSurface = nil
             } else {
-                hasAnyActiveLink = await linkAuthority.hasActiveLink(
-                    endpoint: routeToken.observerEndpoint
-                )
-            }
-            if let debugOutboundSessionLinkEndpointsForTesting {
-                hasActiveOutboundLink = debugOutboundSessionLinkEndpointsForTesting.contains(routeToken.observerEndpoint)
-            } else {
+                let hasObservation = await linkAuthority.hasActiveLink(endpoint: routeToken.observerEndpoint)
+                hasActiveCommunication = await linkAuthority.hasActiveCommunication(endpoint: routeToken.observerEndpoint)
+                hasAnyActiveLink = hasObservation || hasActiveCommunication
                 hasActiveOutboundLink = await linkAuthority.hasActiveOutboundLink(
                     observerEndpoint: routeToken.observerEndpoint
                 )
+                derivedSurface = hasAnyActiveLink
+                    ? await linkAuthority.agentSessionLinkToolSurface(for: routeToken.observerEndpoint)
+                    : nil
             }
         #else
-            hasAnyActiveLink = await linkAuthority.hasActiveLink(
-                endpoint: routeToken.observerEndpoint
-            )
+            let hasObservation = await linkAuthority.hasActiveLink(endpoint: routeToken.observerEndpoint)
+            hasActiveCommunication = await linkAuthority.hasActiveCommunication(endpoint: routeToken.observerEndpoint)
+            hasAnyActiveLink = hasObservation || hasActiveCommunication
             hasActiveOutboundLink = await linkAuthority.hasActiveOutboundLink(
                 observerEndpoint: routeToken.observerEndpoint
             )
+            derivedSurface = hasAnyActiveLink
+                ? await linkAuthority.agentSessionLinkToolSurface(for: routeToken.observerEndpoint)
+                : nil
         #endif
         // One immutable, request-local sample from the owning actor; never a capability cache.
         // Scope discovery is read-only. Collecting it alongside the other role facts removes
@@ -1181,6 +1204,7 @@ extension ServerNetworkManager {
         await AgentSessionLinkRuntimeBridge.shared.overseerBootstrapState(for: routeToken.observerEndpoint) == bootstrapState,
         await linkAuthority.observerLinkSetRevision(routeToken.observerEndpoint.sessionID) == outboundRevision,
         await linkAuthority.targetLinkSetRevision(routeToken.observerEndpoint.sessionID) == inboundRevision,
+        await linkAuthority.communicationRevision(for: routeToken.observerEndpoint) == communicationRevision,
         Self.catalogAdvertisementRevision == advertisementRevision,
         runCatalogSocketIsCurrent(incarnation), runIDByConnectionID[connectionID] == runID,
         runPolicyStateByRunID[runID]?.admissionRevision == runState.admissionRevision,
@@ -1197,6 +1221,8 @@ extension ServerNetworkManager {
             routeToken: routeToken,
             hasAnyActiveLink: hasAnyActiveLink,
             hasActiveOutboundLink: hasActiveOutboundLink,
+            hasActiveCommunication: hasActiveCommunication,
+            derivedToolSurface: derivedSurface,
             // The targeted bootstrap remains reachable for another exact-target request. It
             // requests consent; activation and existing links never grant scope authority.
             canBecomeOverseer: isEnabledState && oversightEnabled && eligible,

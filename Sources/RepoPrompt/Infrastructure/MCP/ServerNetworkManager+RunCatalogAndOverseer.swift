@@ -667,10 +667,12 @@ extension ServerNetworkManager {
         let authority = AppDomainRuntimeComposition.shared.runtime.agentSessionLinkAuthority
         let outbound = await authority.observerLinkSetRevision(route.observerEndpoint.sessionID)
         let inbound = await authority.targetLinkSetRevision(route.observerEndpoint.sessionID)
+        let communication = await authority.communicationRevision(for: route.observerEndpoint)
         guard revision == Self.catalogAdvertisementRevision, isCurrentCatalogRouteToken(route) else { return nil }
         return MCPRunCatalogOfferInputs(
             advertisementRevision: revision, registryID: registry.registryID, registryRevision: registryRevision,
             selfNoopRegistration: selfNoopRegistration, outboundRevision: outbound, inboundRevision: inbound,
+            communicationRevision: communication,
             policyRevision: runPolicyStateByRunID[route.runID]?.admissionRevision,
             connectionPolicyRevision: policyGenerationByConnectionID[route.connectionID] ?? 0,
             connectionIdentity: connections[route.connectionID].map { ObjectIdentifier($0) },

@@ -2,32 +2,6 @@ import Foundation
 import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 
-/// In-memory assertion fences, including absent slots. Unlike the persistence review these
-/// remain comparable while the outbox commits this operation's own write.
-struct LinkPairAssertions: Equatable {
-    struct Slot: Equatable {
-        let token: AgentSessionOversightIntentToken?
-        let assertion: UInt64
-    }
-
-    var slots: [AgentSessionOversightIntent: Slot]
-}
-
-extension AgentSessionOversightIntentStore {
-    func linkPairAssertions(_ pair: AgentSessionOversightIntent) -> LinkPairAssertions {
-        let a = pair.observerSessionID, b = pair.targetSessionID
-        let keys: [AgentSessionOversightIntent] = [
-            .init(observerSessionID: a, targetSessionID: b),
-            .init(observerSessionID: b, targetSessionID: a), pair.messagesKey
-        ]
-        var result = LinkPairAssertions(slots: [:])
-        for key in keys {
-            result.slots[key] = .init(token: token(for: key), assertion: assertionGeneration(for: key))
-        }
-        return result
-    }
-}
-
 @MainActor
 extension AgentSessionLinkRuntimeBridge {
     /// Only for lifecycle sweeps. A neutral endpoint never enters either observation set.
@@ -120,39 +94,47 @@ extension AgentSessionLinkRuntimeBridge {
         _ edit: DomainAgentSessionLinkPairReservation, reservation: DomainAgentSessionLinkPendingReservation,
         pair: AgentSessionOversightIntent, proof: AgentSessionOversightRestorationProof, fence: PairFence
     ) async -> EstablishmentResult {
-        let reference = Self.reference(for: reservation)
-        let failure = EstablishmentResult(outcome: .failed(.rebinding))
-        guard await pairFenceIsCurrent(fence, pair: pair), liveCandidatesStillMatch(proof, pair: pair),
-              bookkeepingByReference[reference] != nil
-        else {
-            await authority.abandonPairEdit(edit)
-            bookkeepingByReference.removeValue(forKey: reference)
-            return failure
-        }
-        do {
-            _ = try await authority.commitPairEdit(edit)
-        } catch {
-            bookkeepingByReference.removeValue(forKey: reference)
-            return failure
-        }
-        await refreshCommunicationEligibility(for: [pair.observerSessionID, pair.targetSessionID])
-        guard bookkeepingByReference[reference] != nil else {
-            await revoke(reference: reference, settlesDurableIntent: false)
-            return failure
-        }
-        knownMessagesEndpoints.formUnion([reservation.observer, reservation.target])
-        await refreshCommunicationProjection(for: [reservation.observer, reservation.target])
-        guard await intentStore?.linkPairAssertions(pair) == fence.assertions,
-              await authority.activeGrant(for: reference)?.level == .messages,
-              !isFrozenForTermination, !isRetiringEndpoint(in: pair), liveCandidatesStillMatch(proof, pair: pair),
-              communicationEndpointsMatch(fence.state), bookkeepingByReference[reference] != nil
-        else {
-            await revoke(reference: reference, settlesDurableIntent: false)
-            return failure
-        }
-        return EstablishmentResult(
-            outcome: .added(linkID: reference.linkID, targetSessionID: pair.targetSessionID),
-            observerEndpoint: reservation.observer, targetEndpoint: reservation.target, reference: reference
+        await AgentSessionLinkPeerCommunication.activateRestoredMessages(
+            bridge: self, edit, reservation: reservation, pair: pair, proof: proof, fence: fence
         )
+    }
+
+    // MARK: - Peer discovery and bidirectional messaging
+
+    typealias PeerListResult = AgentSessionLinkPeerCommunication.PeerListResult
+    typealias PeerMessageDisposition = AgentSessionLinkPeerCommunication.PeerMessageDisposition
+
+    func buildPromptInventory(for endpoint: DomainAgentSessionLinkEndpointIdentity) async -> AgentSessionLinkPromptInventory? {
+        await AgentSessionLinkPeerCommunication.buildPromptInventory(bridge: self, for: endpoint)
+    }
+
+    func listPeers(for callerEndpoint: DomainAgentSessionLinkEndpointIdentity, offset: Int, limit: Int) async -> PeerListResult {
+        await AgentSessionLinkPeerCommunication.listPeers(bridge: self, for: callerEndpoint, offset: offset, limit: limit)
+    }
+
+    func sendPeerMessage(
+        senderEndpoint: DomainAgentSessionLinkEndpointIdentity,
+        destinationSessionID: UUID,
+        message: String,
+        originIsCurrent: @MainActor (DomainAgentSessionLinkEndpointIdentity) -> Bool
+    ) async -> PeerMessageDisposition {
+        await AgentSessionLinkPeerCommunication.sendPeerMessage(
+            bridge: self, senderEndpoint: senderEndpoint,
+            destinationSessionID: destinationSessionID, message: message, originIsCurrent: originIsCurrent
+        )
+    }
+
+    func proveMessageLinkActive(_ message: AgentSessionLinkOutboundPromptClaim.OverseerMessageComponent) async -> DomainAgentSessionLinkMessageProof? {
+        await AgentSessionLinkPeerCommunication.proveMessageLinkActive(bridge: self, message)
+    }
+
+    func proveMembership(endpoint: DomainAgentSessionLinkEndpointIdentity, communicationRevision: UInt64, renderedPeerSessionIDs: [UUID]) async -> DomainAgentSessionLinkMembershipProof? {
+        await AgentSessionLinkPeerCommunication.proveMembership(
+            bridge: self, endpoint: endpoint, communicationRevision: communicationRevision, renderedPeerSessionIDs: renderedPeerSessionIDs
+        )
+    }
+
+    func proveLocalInputReadAuthorizations(_ decoration: AgentSessionLinkLocalInputDecoration, observer: DomainAgentSessionLinkEndpointIdentity) async -> [DomainAgentSessionLinkCommitAuthorization]? {
+        await AgentSessionLinkPeerCommunication.proveLocalInputReadAuthorizations(bridge: self, decoration, observer: observer)
     }
 }

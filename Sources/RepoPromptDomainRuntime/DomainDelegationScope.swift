@@ -15,7 +15,7 @@ import Foundation
 // MARK: - Capabilities
 
 /// One delegable capability. The set is closed: anything not representable here is human-only.
-package enum DomainDelegationScopeCapability: String, CaseIterable, Codable, Hashable, Sendable {
+package enum DomainDelegationScopeCapability: String, CaseIterable, Codable, Hashable {
     /// Inventory, search, poll/wait/read across members.
     case observe
     /// Rename, pin/unpin/reorder, group, archive/unarchive.
@@ -51,7 +51,7 @@ package enum DomainDelegationScopeCapability: String, CaseIterable, Codable, Has
 /// None of these maps to a `DomainDelegationScopeCapability`, so no scope can carry them. The
 /// operation authorizer additionally refuses the scope basis for the existing operations that
 /// perform them (for example `agent_manage.cleanup_sessions`, which deletes sessions).
-package enum DomainDelegationScopeHumanOnlyAction: String, CaseIterable, Hashable, Sendable {
+package enum DomainDelegationScopeHumanOnlyAction: String, CaseIterable, Hashable {
     case deleteSession = "delete_session"
     case removeWorktree = "remove_worktree"
     case pruneWorktree = "prune_worktree"
@@ -83,7 +83,9 @@ package final class DomainDelegationScopeLinkConsent: @unchecked Sendable {
 
     /// A scoped peer page must fail closed between synchronous consent publication and
     /// the link owner's indexed refresh, even when the withdrawn peer is off the page.
-    var publicationRevision: UInt64 { lock.withLock { revision } }
+    var publicationRevision: UInt64 {
+        lock.withLock { revision }
+    }
 
     package func replace(_ grants: [DomainDelegationScopeGrant]) {
         let next = Dictionary(uniqueKeysWithValues: grants.map { ($0.id, $0) })
@@ -110,15 +112,31 @@ package final class DomainDelegationScopeLinkConsent: @unchecked Sendable {
     func withPermittedLink<T>(
         scopeID: UUID, observer: UUID, target: UUID, at date: Date, _ body: () -> T
     ) -> T? {
-        lock.withLock {
-            guard let grant = grants[scopeID], grant.granteeSessionID == observer,
-                  grant.capabilities.isSuperset(of: [.observe, .control, .restructure]),
-                  grant.guardrails.expiresAt.map({ $0 > date }) ?? true else { return nil }
-            switch grant.kind {
-            case let .session(approvedTarget): return approvedTarget == target ? body() : nil
-            case .allSessions: return grant.unrestricted ? body() : nil
-            case .tree, .workspace: return nil
+        withPermittedLinks([(scopeID: scopeID, observer: observer, target: target)], at: date, body)
+    }
+
+    /// Validates an entire proof set under one nonrecursive lock acquisition.
+    /// Acquire readiness and link fences before calling. The body must stay bounded and local.
+    func withPermittedLinks<T>(
+        _ checks: [(scopeID: UUID, observer: UUID, target: UUID)],
+        at date: Date,
+        _ body: () throws -> T
+    ) rethrows -> T? {
+        try lock.withLock {
+            for check in checks {
+                guard let grant = grants[check.scopeID], grant.granteeSessionID == check.observer,
+                      grant.capabilities.isSuperset(of: [.observe, .control, .restructure]),
+                      grant.guardrails.expiresAt.map({ $0 > date }) ?? true else { return nil }
+                switch grant.kind {
+                case let .session(approvedTarget):
+                    guard approvedTarget == check.target else { return nil }
+                case .allSessions:
+                    guard grant.unrestricted else { return nil }
+                case .tree, .workspace:
+                    return nil
+                }
             }
+            return try body()
         }
     }
 }
@@ -128,7 +146,7 @@ package final class DomainDelegationScopeLinkConsent: @unchecked Sendable {
 /// App-presented run state of one target, for operations whose requirement depends on it.
 ///
 /// `unknown` is treated exactly like `running`, so an uncertain state can only demand more authority.
-package enum DomainDelegationScopeTargetState: String, Hashable, Sendable {
+package enum DomainDelegationScopeTargetState: String, Hashable {
     /// Idle or finished: nothing to stop.
     case idle
     case running
@@ -139,7 +157,7 @@ package enum DomainDelegationScopeTargetState: String, Hashable, Sendable {
 
 /// What a scope covers. Membership is never taken from tool arguments; the app presents a
 /// `DomainDelegationScopeMembershipProof` computed from persisted provenance.
-package enum DomainDelegationScopeKind: Hashable, Sendable {
+package enum DomainDelegationScopeKind: Hashable {
     /// The grantee plus exactly one managed target; never its descendants or other workspace sessions.
     case session(targetSessionID: UUID)
     /// The root plus every session whose organizational parent chain reaches it.
@@ -209,7 +227,7 @@ extension DomainDelegationScopeKind: Codable {
 ///
 /// Limits count the **whole** subtree: a parent's `maxLiveSessions` includes every live member of
 /// every nested overseer's sub-scope.
-package struct DomainDelegationScopeGuardrails: Codable, Hashable, Sendable {
+package struct DomainDelegationScopeGuardrails: Codable, Hashable {
     package static let defaultBulkConfirmationThreshold = 25
 
     package var maxLiveSessions: Int?
@@ -285,7 +303,7 @@ package struct DomainDelegationScopeGuardrails: Codable, Hashable, Sendable {
 }
 
 /// Which guardrail a spawn or worktree operation exceeded.
-package enum DomainDelegationScopeGuardrail: String, Codable, Hashable, Sendable {
+package enum DomainDelegationScopeGuardrail: String, Codable, Hashable {
     case maxLiveSessions = "max_live_sessions"
     case maxDepth = "max_depth"
     case maxWorktrees = "max_worktrees"
@@ -294,7 +312,7 @@ package enum DomainDelegationScopeGuardrail: String, Codable, Hashable, Sendable
 // MARK: - Durable grant and live record
 
 /// How a scope came to exist. Scopes are created only by the user or by attenuation.
-package enum DomainDelegationScopeOrigin: Hashable, Sendable {
+package enum DomainDelegationScopeOrigin: Hashable {
     case user
     case attenuatedFrom(scopeID: UUID)
 
@@ -340,7 +358,7 @@ extension DomainDelegationScopeOrigin: Codable {
 
 /// The durable intent of one scope. Carries no generation: generations are process-local and a
 /// launch reactivates every persisted grant under a fresh one.
-package struct DomainDelegationScopeGrant: Codable, Hashable, Sendable {
+package struct DomainDelegationScopeGrant: Codable, Hashable {
     package let id: UUID
     package let granteeSessionID: UUID
     package let kind: DomainDelegationScopeKind
@@ -416,7 +434,7 @@ package struct DomainDelegationScopeGrant: Codable, Hashable, Sendable {
 }
 
 /// Lifecycle of a live scope record.
-package enum DomainDelegationScopeState: String, Hashable, Sendable {
+package enum DomainDelegationScopeState: String, Hashable {
     case active
     /// Revoked by the user, released by its grantee, or cascaded from a revoked ancestor.
     case revoked
@@ -424,7 +442,7 @@ package enum DomainDelegationScopeState: String, Hashable, Sendable {
 }
 
 /// One scope as the authority currently holds it.
-package struct DomainDelegationScopeRecord: Hashable, Sendable {
+package struct DomainDelegationScopeRecord: Hashable {
     package let grant: DomainDelegationScopeGrant
     /// Bumped on every state change. A presented generation that differs is stale.
     package let generation: UInt64
@@ -452,8 +470,8 @@ package struct DomainDelegationScopeRecord: Hashable, Sendable {
 /// The app projects it from persisted provenance (`parentSessionID`, `createdByOverseerSessionID`,
 /// and later `organizationalParentID`) exactly as link leases are presented today. It is never
 /// constructed from tool arguments.
-package struct DomainDelegationScopeMembershipProof: Hashable, Sendable {
-    package enum Basis: Hashable, Sendable {
+package struct DomainDelegationScopeMembershipProof: Hashable {
+    package enum Basis: Hashable {
         /// A uniquely resolved app-owned identity in an exact-target grant.
         case exactSession
         /// Organizational chain from the target (first) up to the tree root (last), inclusive.
@@ -482,7 +500,7 @@ package struct DomainDelegationScopeMembershipProof: Hashable, Sendable {
 }
 
 /// App-measured usage of one scope (whole subtree), presented for spawn/worktree guardrails.
-package struct DomainDelegationScopeUsage: Hashable, Sendable {
+package struct DomainDelegationScopeUsage: Hashable {
     package let scopeID: UUID
     package let liveSessionCount: Int
     package let worktreeCount: Int
@@ -503,7 +521,7 @@ package struct DomainDelegationScopeUsage: Hashable, Sendable {
 
 /// A user-approved batch card, bound to the exact scope generation, operation, item set, key, and
 /// operation arguments.
-package struct DomainDelegationScopeConfirmation: Hashable, Sendable {
+package struct DomainDelegationScopeConfirmation: Hashable {
     package let confirmationID: UUID
     package let scopeID: UUID
     package let scopeGeneration: UInt64
@@ -538,7 +556,7 @@ package struct DomainDelegationScopeConfirmation: Hashable, Sendable {
 
 /// Proof issued by `DomainDelegationScopeAuthority` that one caller may exercise one capability on
 /// one target under one live scope generation. Consumed by `DomainAgentSessionOperationAuthorizer`.
-package struct DomainDelegationScopeLease: Hashable, Sendable {
+package struct DomainDelegationScopeLease: Hashable {
     package let scopeID: UUID
     package let generation: UInt64
     package let capability: DomainDelegationScopeCapability
@@ -570,7 +588,7 @@ package struct DomainDelegationScopeLease: Hashable, Sendable {
 /// established, so it discloses nothing about another session's scopes. Every other case is
 /// diagnostic only: callers must render it with the uniform "not found / not available" text so an
 /// Agent caller cannot probe whether an unrelated session or scope exists.
-package enum DomainDelegationScopeDenial: Error, Hashable, Sendable {
+package enum DomainDelegationScopeDenial: Error, Hashable {
     /// Caller-visible and recoverable: the scope does not hold this capability.
     case capabilityMissing(DomainDelegationScopeCapability)
     /// Per item, not per batch: the target is running (or its state is unknown) and the operation
@@ -663,7 +681,7 @@ package enum DomainDelegationScopeDenial: Error, Hashable, Sendable {
 }
 
 /// The items one authorization admitted, and the items it set aside as needing `control`.
-package struct DomainDelegationScopeAuthorizedItems: Equatable, Sendable {
+package struct DomainDelegationScopeAuthorizedItems: Equatable {
     /// One lease per admitted target, in request order. Empty for scope-level operations.
     package let leases: [DomainDelegationScopeLease]
     package let bases: [DomainAgentSessionAuthorityBasis]
@@ -687,7 +705,7 @@ package struct DomainDelegationScopeAuthorizedItems: Equatable, Sendable {
 }
 
 /// Why an operation needs a batch confirmation card.
-package enum DomainDelegationScopeConfirmationReason: String, Hashable, Sendable {
+package enum DomainDelegationScopeConfirmationReason: String, Hashable {
     /// An operation that always forces a card (`retire`, `worktree_release`). The raw value is kept
     /// stable for callers; it does not mean anything is deleted.
     case destructive

@@ -598,7 +598,7 @@ extension AgentSessionLinkMCPToolService {
         }
     }
 
-    static let listKeys: Set<String> = ["op", "cursor", "max_items"]
+    static let listKeys: Set<String> = ["op", "view", "cursor", "max_items"]
     static let pollKeys: Set<String> = ["op", "session_id", "session_ids"]
     static let waitKeys: Set<String> = [
         "op", "session_id", "session_ids", "cursor", "cursors", "until", "timeout_seconds"
@@ -620,6 +620,7 @@ extension AgentSessionLinkMCPToolService {
     static let snoozeAutoWakeKeys: Set<String> = ["op", "session_id", "duration_seconds", "clear"]
     static let requestAttentionKeys: Set<String> = ["op", "observer_session_id"]
     static let messageOverseerKeys: Set<String> = ["op", "message", "observer_session_id"]
+    static let messageKeys: Set<String> = ["op", "session_id", "message"]
     /// The same answer fields `agent_run respond` accepts, minus `amendment` and workflow selection:
     /// an observer may not amend exec policy or start a workflow on another session's behalf.
     static let respondKeys: Set<String> = [
@@ -669,6 +670,12 @@ extension AgentSessionLinkMCPToolService {
     )
     static let messageOverseerDeniedError = MCPError.invalidParams(
         "No active inbound session link authorizes message_overseer for this exact session."
+    )
+    static let peerMessageDeniedError = MCPError.invalidParams(
+        "No active session link authorizes message for this exact session and target."
+    )
+    static let peerListUnavailableError = MCPError.invalidParams(
+        "agent_session_link list (view=\"peers\") requires an active bidirectional session connection for this exact session."
     )
 
     static func error(

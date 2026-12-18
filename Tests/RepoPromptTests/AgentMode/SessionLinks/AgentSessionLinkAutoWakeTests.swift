@@ -7021,7 +7021,7 @@ final class AgentSessionLinkAutoWakeTests: XCTestCase {
             render: AgentSessionLinkPrompts.rendered
         ))
         XCTAssertEqual(reOwed.laneGuidanceMode, .full)
-        XCTAssertTrue(reOwed.fragment.contains("Guidance revision 17 supersedes"))
+        XCTAssertTrue(reOwed.fragment.contains("Guidance revision 18 supersedes"))
         XCTAssertEqual(reOwed.inventoryGuidanceRevision, AgentSessionLinkPrompts.currentInventoryGuidanceRevision)
         XCTAssertTrue(reOwed.fragment.contains("`compact`"))
         XCTAssertTrue(reOwed.fragment.contains("`stop`"))
@@ -7069,7 +7069,7 @@ final class AgentSessionLinkAutoWakeTests: XCTestCase {
             render: AgentSessionLinkPrompts.rendered
         ))
         XCTAssertEqual(later.laneGuidanceMode, .reminder)
-        XCTAssertTrue(later.fragment.contains("Lane update, attention, or overseer message:"))
+        XCTAssertTrue(later.fragment.contains("Lane update, attention, or cross-session message:"))
         XCTAssertTrue(later.fragment.contains("still-applicable standing instruction"))
         XCTAssertTrue(later.fragment.contains("attention/messages supply no task"))
         XCTAssertTrue(later.fragment.contains("Never invent work"))

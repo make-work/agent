@@ -168,13 +168,8 @@ extension AgentSessionLinkRuntimeBridge {
 
     // MARK: - Projections
 
-    /// Peer membership is already committed in the authority's exact endpoint index. Only
-    /// tool availability consumes this delta here; Messages has no monitor, prompt or status
-    /// rows. Run inline as well as on the lossy feed, without joining the oversight coalescer.
     func refreshCommunicationProjection(for endpoints: Set<DomainAgentSessionLinkEndpointIdentity>) async {
-        for id in Set(endpoints.map(\.sessionID)) {
-            await toolAdvertisementInvalidator(id)
-        }
+        await AgentSessionLinkPeerCommunication.refreshCommunicationProjection(bridge: self, for: endpoints)
     }
 
     /// Coalesces refreshes so a burst of authority events produces one projection pass.
@@ -215,7 +210,9 @@ extension AgentSessionLinkRuntimeBridge {
         }
         let previousCatalog = menuCatalog
         let previousKeys = previousCatalog?.endpoints ?? []
-        let retained = previousKeys.union(projectedEndpoints).union(passiveNoticesByObserver.keys)
+        let retained = previousKeys
+            .union(projectedEndpoints)
+            .union(passiveNoticesByObserver.keys)
         let snapshot = await authority.presentationSnapshot(additionalEndpoints: retained)
         #if DEBUG
             await test_afterPresentationSnapshot?()
@@ -243,6 +240,13 @@ extension AgentSessionLinkRuntimeBridge {
         endpoints.formUnion(removed)
         endpoints.formUnion(changedNoticeOwners)
         endpoints.formUnion(Set(passiveNoticesByObserver.keys).subtracting(snapshot.endpoints))
+        let commByEndpoint = endpoints.isEmpty
+            ? [:]
+            : await authority.communicationSnapshots(
+                for: endpoints,
+                limit: AgentSessionLinkPrompts.maximumPromptConnectionRows
+            )
+        guard !isFrozenForTermination, self.host === host else { return }
         var fullMap: [DomainAgentSessionLinkEndpointIdentity: AgentSessionLinkEndpointCandidate] = [:]
         if scope.isFull {
             // Discovery proves topology without resolving N execution locations. Only exact peers
@@ -275,6 +279,7 @@ extension AgentSessionLinkRuntimeBridge {
             let projection = await makeProjection(
                 for: candidate,
                 inputs: inputs,
+                communication: commByEndpoint[endpoint],
                 candidatesByEndpoint: scope.isFull ? fullMap : presentationCandidates(inputs: inputs)
             )
             guard !isFrozenForTermination, self.host === host else { return }
@@ -440,6 +445,7 @@ extension AgentSessionLinkRuntimeBridge {
     private func makeProjection(
         for candidate: AgentSessionLinkEndpointCandidate,
         inputs: DomainAgentSessionLinkEndpointProjectionInputs,
+        communication: DomainAgentSessionLinkAuthority.CommunicationEndpointSnapshot? = nil,
         candidatesByEndpoint: [DomainAgentSessionLinkEndpointIdentity: AgentSessionLinkEndpointCandidate]
     ) async -> EndpointProjection? {
         guard !isFrozenForTermination, let host else { return nil }
@@ -464,18 +470,56 @@ extension AgentSessionLinkRuntimeBridge {
         // authoritative about membership *and* status at once.
         // One post-await snapshot serves both eligibility and app-wide UUID uniqueness. Empty,
         // unrelated chats need neither. Do not share this freshness-sensitive snapshot across hops.
-        let needsFreshCandidates = passiveNoticesByObserver[candidate.domainEndpoint] != nil
-            || !monitor.statusSamples.isEmpty || !inputs.outbound.items.isEmpty
-        let freshCandidates = needsFreshCandidates ? host.agentSessionLinkCandidates(
-            forSessionIDs: Set(inputs.outbound.items.map(\.targetSessionID)), includeLocation: false
-        ).values.flatMap(\.self) : []
-        let currentCandidate = needsFreshCandidates
+        let hasCommunicationPeers = (communication?.page?.eligiblePeerCount ?? 0) > 0
+        let needsPassiveCandidate = passiveNoticesByObserver[candidate.domainEndpoint] != nil
+            || !monitor.statusSamples.isEmpty
+        let needsFreshCandidates = needsPassiveCandidate
+            || !inputs.outbound.items.isEmpty
+            || hasCommunicationPeers
+            || projectedEndpoints.contains(candidate.domainEndpoint)
+        var lookupIDs = Set(inputs.outbound.items.map(\.targetSessionID))
+        var reusedBySessionID: [UUID: [AgentSessionLinkEndpointCandidate]] = [:]
+        if let commPage = communication?.page, commPage.eligiblePeerCount > 0 {
+            let canReusePresentationPeers = inputs.outbound.items.isEmpty && !needsPassiveCandidate
+            for peer in commPage.items {
+                if canReusePresentationPeers, let existing = candidatesByEndpoint[peer.endpoint] {
+                    reusedBySessionID[peer.endpoint.sessionID, default: []].append(existing)
+                } else {
+                    lookupIDs.insert(peer.endpoint.sessionID)
+                }
+            }
+        }
+        var freshBySessionID: [UUID: [AgentSessionLinkEndpointCandidate]] = needsFreshCandidates && !lookupIDs.isEmpty
+            ? host.agentSessionLinkCandidates(forSessionIDs: lookupIDs, includeLocation: false)
+            : [:]
+        for (id, reused) in reusedBySessionID where freshBySessionID[id] == nil {
+            freshBySessionID[id] = reused
+        }
+        let freshCandidates = freshBySessionID.values.flatMap(\.self)
+        let currentCandidate = needsPassiveCandidate
             ? host.agentSessionLinkCandidate(for: candidate.domainEndpoint, includeLocation: false) : nil
         scheduleReadOnlyApprovals(observer: candidate.domainEndpoint, targetIDs: inputs.outbound.items.map(\.targetSessionID))
+        let communicationPeers: [AgentSessionLinkPassiveStatusNotices.CommunicationPeer] =
+            (communication?.peers ?? []).map { peer in
+                AgentSessionLinkPassiveStatusNotices.CommunicationPeer(
+                    endpoint: peer.endpoint,
+                    references: peer.references
+                )
+            }
+        let commDeliverable = currentCandidate.map { current in
+            Self.communicationDeliveryIsPermitted(for: current)
+                && communicationToolEnabled()
+                && !host.agentSessionLinkIsExcludedFromOverseerMessages(for: current.domainEndpoint)
+                && !AgentSessionDeletionRegistry.shared.blocksNewOversight(sessionID: current.sessionID)
+                && communication?.page != nil
+        } ?? false
         let passiveNotices = reconcilePassiveNotices(
             for: candidate,
             samples: monitor.statusSamples,
             linkSetRevision: inputs.outbound.linkSetRevision,
+            communicationPeers: communicationPeers,
+            communicationRevision: communication?.revision ?? 0,
+            communicationDeliverable: commDeliverable,
             currentCandidate: currentCandidate,
             localInputSources: inputs.outbound.items.compactMap { item in
                 guard item.capabilities.contains(.read),
@@ -486,13 +530,34 @@ extension AgentSessionLinkRuntimeBridge {
                 )
             }
         )
+        let builtInventory = promptInventory(
+            outbound: inputs.outbound,
+            communication: communication,
+            freshCandidatesBySessionID: freshBySessionID,
+            freshCandidates: freshCandidates
+        )
         return EndpointProjection(
             props: monitor.props,
             // Built from the authority inventory, not from the UI rows: those substitute a live
             // candidate's name and status when the grant carries none, and neither substitution may
             // leak into agent-facing prompt text.
-            promptInventory: laneAnnotatedPromptInventory(inputs.outbound, freshCandidates: freshCandidates),
+            promptInventory: builtInventory,
             passiveNotices: passiveNotices
+        )
+    }
+
+    func promptInventory(
+        outbound: DomainAgentSessionLinkInventory,
+        communication: DomainAgentSessionLinkAuthority.CommunicationEndpointSnapshot?,
+        freshCandidatesBySessionID: [UUID: [AgentSessionLinkEndpointCandidate]],
+        freshCandidates: [AgentSessionLinkEndpointCandidate]
+    ) -> AgentSessionLinkPromptInventory {
+        AgentSessionLinkPeerCommunication.promptInventory(
+            outbound: outbound,
+            communication: communication,
+            host: host,
+            freshCandidatesBySessionID: freshCandidatesBySessionID,
+            freshCandidates: freshCandidates
         )
     }
 

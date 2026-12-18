@@ -1,7 +1,7 @@
 import Foundation
 
-package struct DomainAgentSessionCommunicationPage: Equatable, Sendable {
-    package struct Peer: Equatable, Sendable {
+package struct DomainAgentSessionCommunicationPage: Equatable {
+    package struct Peer: Equatable {
         package let endpoint: DomainAgentSessionLinkEndpointIdentity
         package let yourLevel: DomainAgentSessionLinkLevel
         package let peerLevel: DomainAgentSessionLinkLevel
@@ -59,7 +59,10 @@ struct DomainAgentSessionCommunicationIndex {
     private(set) var ids: [Pair: Set<UUID>] = [:]
     private(set) var pairs: [UUID: Set<Pair>] = [:]
     private var scopedEndpoints: [Pair: Set<Endpoint>] = [:]
-    var scopedPairs: Set<Pair> { Set(scopedEndpoints.keys) }
+    var scopedPairs: Set<Pair> {
+        Set(scopedEndpoints.keys)
+    }
+
     private(set) var epochs: [Pair: UInt64] = [:]
     private var inventories: [Endpoint: Inventory] = [:]
     private var visible: [Pair: (Endpoint, Endpoint, DomainAgentSessionLinkRevocationFence)] = [:]
@@ -145,8 +148,12 @@ struct DomainAgentSessionCommunicationIndex {
     }
 
     mutating func finish(_ changed: Set<Pair>, touched: Set<Endpoint>, freshnessChanges: Set<Endpoint>) {
-        for pair in changed { epochs[pair, default: 0] &+= 1 }
-        for endpoint in touched { inventories[endpoint, default: Inventory()].revision &+= 1 }
+        for pair in changed {
+            epochs[pair, default: 0] &+= 1
+        }
+        for endpoint in touched {
+            inventories[endpoint, default: Inventory()].revision &+= 1
+        }
         for endpoint in freshnessChanges {
             let stamps = inventories[endpoint]?.scoped.values
             inventories[endpoint]?.earliestExpiry = stamps?.compactMap(\.expiry).min()
@@ -182,5 +189,37 @@ struct DomainAgentSessionCommunicationIndex {
         guard eligible[sender.sessionID] == sender, let entry = inventories[sender]?.entries[destination],
               eligible[destination] == entry.peer.endpoint, let membership = visible[pair] else { return nil }
         return (entry.peer.endpoint, entry.references, membership.2)
+    }
+
+    func revision(for endpoint: Endpoint) -> UInt64 {
+        inventories[endpoint]?.revision ?? 0
+    }
+
+    func peers(
+        for endpoint: Endpoint,
+        consent: DomainDelegationScopeLinkConsent?,
+        at date: Date,
+        readiness: DomainAgentSessionCommunicationReadiness
+    ) -> (revision: UInt64, peers: [(endpoint: Endpoint, references: Set<DomainAgentSessionLinkReference>)])? {
+        guard eligible[endpoint.sessionID] == endpoint else { return nil }
+        let inventory = inventories[endpoint] ?? Inventory()
+        if let stamp = inventory.oldestRevision, stamp != consent?.publicationRevision { return nil }
+        if let deadline = inventory.earliestExpiry, deadline <= date { return nil }
+        guard readiness.permitsPage(endpoint.sessionID) else { return nil }
+        var result: [(endpoint: Endpoint, references: Set<DomainAgentSessionLinkReference>)] = []
+        result.reserveCapacity(inventory.keys.count)
+        for id in inventory.keys {
+            guard let entry = inventory.entries[id], entry.peer.endpoint == eligible[id] else { return nil }
+            result.append((endpoint: entry.peer.endpoint, references: entry.references))
+        }
+        return (revision: inventory.revision, peers: result)
+    }
+
+    var activeEndpoints: Set<Endpoint> {
+        var result: Set<Endpoint> = []
+        for (endpoint, inventory) in inventories where !inventory.keys.isEmpty && eligible[endpoint.sessionID] == endpoint {
+            result.insert(endpoint)
+        }
+        return result
     }
 }

@@ -12,6 +12,22 @@ struct AgentSessionLinkCardPresentation: Equatable {
     let firstSessionID: UUID?
     let targetCount: Int
     let laneName: String?
+    /// Display-only outcome tag for queued/refused peer messages; never claims delivery or live rights.
+    let outcomeLabel: String?
+
+    init(
+        operation: String,
+        firstSessionID: UUID?,
+        targetCount: Int,
+        laneName: String?,
+        outcomeLabel: String? = nil
+    ) {
+        self.operation = operation
+        self.firstSessionID = firstSessionID
+        self.targetCount = targetCount
+        self.laneName = laneName
+        self.outcomeLabel = outcomeLabel
+    }
 
     struct SubtitleSegments: Equatable {
         let plainText: String
@@ -47,8 +63,9 @@ struct AgentSessionLinkCardPresentation: Equatable {
 
     func subtitleSegments(displayName: String? = nil) -> SubtitleSegments {
         if let jumpSessionID {
+            let prefix = outcomeLabel.map { "\(operation) (\($0)) ·" } ?? "\(operation) ·"
             return SubtitleSegments(
-                plainText: "\(operation) ·",
+                plainText: prefix,
                 link: SubtitleSegments.Link(
                     sessionID: jumpSessionID,
                     label: resolvedName(for: jumpSessionID, displayName: displayName)
@@ -59,17 +76,18 @@ struct AgentSessionLinkCardPresentation: Equatable {
     }
 
     private func plainSubtitle(displayName: String?) -> String {
+        let prefix = outcomeLabel.map { "\(operation) (\($0))" } ?? operation
         if let firstSessionID {
             let name = resolvedName(for: firstSessionID, displayName: displayName)
-            return targetCount > 1 ? "\(operation) · \(name) (+\(targetCount - 1))" : "\(operation) · \(name)"
+            return targetCount > 1 ? "\(prefix) · \(name) (+\(targetCount - 1))" : "\(prefix) · \(name)"
         }
         if targetCount > 1 {
-            return "\(operation) · \(targetCount) lanes"
+            return "\(prefix) · \(targetCount) lanes"
         }
         if let laneName {
-            return "\(operation) · \(laneName)"
+            return "\(prefix) · \(laneName)"
         }
-        return operation
+        return prefix
     }
 
     private func resolvedName(for sessionID: UUID, displayName: String?) -> String {
@@ -83,7 +101,7 @@ struct AgentSessionLinkCardPresentation: Equatable {
 
         let targetOps: Set = [
             "wait", "send", "steer", "poll", "read", "respond", "stop", "compact",
-            "snooze_auto_wake", "retire_lane", "set_model", "cancel_pending_send"
+            "snooze_auto_wake", "retire_lane", "set_model", "cancel_pending_send", "message"
         ]
         let isCreate = operation == "create_lane"
         let isTargetOp = targetOps.contains(operation)
@@ -95,6 +113,10 @@ struct AgentSessionLinkCardPresentation: Equatable {
             count = firstID == nil ? 0 : 1
         } else if isCreate {
             laneName = nonempty(args["session_name"] as? String)
+        } else if operation == "list",
+                  nonempty(args["view"] as? String)?.lowercased() == "peers"
+        {
+            laneName = "peers"
         }
 
         var allowsReceiptTarget = isCreate
@@ -109,7 +131,7 @@ struct AgentSessionLinkCardPresentation: Equatable {
                     && (args["session_ids"] == nil || args["session_ids"] is NSNull)
                     && (args["cursors"] as? [String])?.first.flatMap(nonempty) != nil
             )
-                || (operation != "wait" && operation != "poll" && count == 0)
+                || (operation != "wait" && operation != "poll" && operation != "message" && count == 0)
         }
 
         if allowsReceiptTarget, toolIsError != true,
@@ -123,7 +145,27 @@ struct AgentSessionLinkCardPresentation: Equatable {
             }
         }
 
-        return Self(operation: operation, firstSessionID: firstID, targetCount: count, laneName: laneName)
+        var outcomeLabel: String?
+        if operation == "message", resultJSON != nil || toolIsError == true {
+            if toolIsError == true {
+                outcomeLabel = "refused"
+            } else if let result = ToolJSON.structuredResultObject(from: resultJSON) {
+                let code = (result["result"] as? String)?.lowercased()
+                if code == "accepted" {
+                    outcomeLabel = "queued"
+                } else if result["accepted"] as? Bool == false || code == "message_pending" || code == "message_rate_limited" || code == "message_queue_full" {
+                    outcomeLabel = "refused"
+                }
+            }
+        }
+
+        return Self(
+            operation: operation,
+            firstSessionID: firstID,
+            targetCount: count,
+            laneName: laneName,
+            outcomeLabel: outcomeLabel
+        )
     }
 
     private static func targetReferences(in args: [String: Any], isWait: Bool) -> [UUID?] {

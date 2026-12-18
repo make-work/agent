@@ -756,30 +756,37 @@ extension AgentSessionLinkRuntimeBridge {
         for candidate: AgentSessionLinkEndpointCandidate,
         samples: [AgentSessionLinkPassiveStatusNotices.Sample],
         linkSetRevision: UInt64,
+        communicationPeers: [AgentSessionLinkPassiveStatusNotices.CommunicationPeer] = [],
+        communicationRevision: UInt64 = 0,
+        communicationDeliverable: Bool = false,
         currentCandidate current: AgentSessionLinkEndpointCandidate?,
         localInputSources: [AgentSessionLinkPassiveStatusNotices.LocalInputSource]
     ) -> AgentSessionLinkPassiveStatusNotices.Snapshot? {
         let endpoint = candidate.domainEndpoint
         let existing = passiveNoticesByObserver[endpoint]
         let samples = samples.filter { restorationAllowsDelivery($0.reference) }
+        let filteredPeers = communicationPeers.compactMap { peer -> AgentSessionLinkPassiveStatusNotices.CommunicationPeer? in
+            let allowed = peer.references.filter { restorationAllowsDelivery($0) }
+            guard !allowed.isEmpty else { return nil }
+            return AgentSessionLinkPassiveStatusNotices.CommunicationPeer(
+                endpoint: peer.endpoint,
+                references: allowed
+            )
+        }
+        // Peer-only recipients without observation samples allocate reducers lazily on first
+        // peer message in `sendPeerMessage`, avoiding idle reducer churn across large graphs.
         guard existing != nil || !samples.isEmpty else { return nil }
-        // Eligibility is re-read after this pass's authority hop rather than taken from the candidate
-        // captured before it. Eligibility produces no authority event and no revision to compare, so
-        // a suppression that landed during the hop has nothing else to catch it — and an observer that
-        // cannot be told anything must stop accumulating rather than keep a backlog. Fails closed: an
-        // endpoint that vanished during the hop is not deliverable.
-        // The caller supplies the fresh post-hop exact candidate; nil is an authoritative absence,
-        // never a request to reconstruct candidates or reuse the pre-hop presentation snapshot.
         let deliverable = current.map(Self.passiveDeliveryIsPermitted) ?? false
         var notices = existing
             ?? AgentSessionLinkPassiveStatusNotices(observerEndpoint: endpoint)
-        // One clock value per reconciliation, so a single sample set cannot stamp two edges with two
-        // different "now"s, and so the timestamp names the status edge rather than render time.
         let observedAt = now()
         notices.enable(
             samples: samples,
             linkSetRevision: linkSetRevision,
             deliverable: deliverable,
+            communicationPeers: filteredPeers,
+            communicationRevision: communicationRevision,
+            communicationDeliverable: communicationDeliverable,
             observedAt: observedAt
         )
         let masterEnabled = current.map {
@@ -799,17 +806,11 @@ extension AgentSessionLinkRuntimeBridge {
         notices.setAutoWakeLanes(autoWakeLanes)
         notices.reconcileLocalInputSources(localInputSources)
         let snapshot = notices.snapshot
-        if samples.isEmpty {
-            // The last direct link went away. Publish one terminal empty snapshot so the view model
-            // cannot keep serving deliverable content, then drop the reducer: a later re-add gets a
-            // fresh queue epoch and a silent baseline rather than resuming this one's history.
+        if samples.isEmpty && filteredPeers.isEmpty {
             passiveNoticesByObserver.removeValue(forKey: endpoint)
         } else {
             passiveNoticesByObserver[endpoint] = notices
         }
-        // The reducer already owns the last exact endpoint value. Compare only its bounded queue
-        // projection, not source history or a second publication cache. Equal authoritative passes
-        // must not enqueue another UI/wake publication; lifecycle/readiness has its own hooks.
         return existing?.snapshot == snapshot ? nil : snapshot
     }
 
@@ -844,6 +845,20 @@ extension AgentSessionLinkRuntimeBridge {
                 isMCPControlled: candidate.isMCPControlled,
                 isMCPOriginated: candidate.isMCPOriginated,
                 roleAllowsOutboundMonitoring: candidate.roleAllowsOutboundMonitoring
+            )
+        )
+    }
+
+    static func communicationDeliveryIsPermitted(
+        for candidate: AgentSessionLinkEndpointCandidate
+    ) -> Bool {
+        AgentSessionLinkPromptEligibility.allowsCommunicationSupplement(
+            AgentSessionLinkPromptEligibility.Input(
+                isChildSession: !candidate.isTopLevel,
+                isMCPControlled: candidate.isMCPControlled,
+                isMCPOriginated: candidate.isMCPOriginated,
+                roleAllowsOutboundMonitoring: candidate.roleAllowsOutboundMonitoring,
+                roleAllowsCommunication: candidate.roleAllowsOutboundMonitoring
             )
         )
     }

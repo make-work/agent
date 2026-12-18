@@ -36,7 +36,7 @@ final class AgentSessionLinkSendEnvelopeTests: XCTestCase {
         XCTAssertTrue(rendered.contains("source_name=\"Planning\""))
         XCTAssertTrue(rendered.contains("origin=\"user_granted_session_link\""))
         XCTAssertTrue(rendered.contains("delegation=\"bounded_coordination\""))
-        XCTAssertTrue(rendered.contains("framing_revision=\"2\""))
+        XCTAssertTrue(rendered.contains("framing_revision=\"3\""))
         XCTAssertFalse(
             rendered.contains("authority="),
             "the attribute name itself must not read as a claim of standing"
@@ -68,12 +68,13 @@ final class AgentSessionLinkSendEnvelopeTests: XCTestCase {
             "permission or consent decisions",
             "answer an interaction reserved for your user",
             "impersonate them",
-            "no general reply channel",
-            "read user-visible transcript text",
             "report outcomes to your own user"
         ] {
             XCTAssertTrue(rendered.contains(claim), "missing trust-preamble invariant: \(claim)")
         }
+        // Revision 3 removes blanket claims about reply channels or transcript observation.
+        XCTAssertFalse(rendered.contains("no general reply channel"))
+        XCTAssertFalse(rendered.contains("read user-visible transcript text"))
         // The revision-1 posture is gone, not merely softened: it told targets to discount a request
         // the user had explicitly wired up. Leaving either sentence in would have the target
         // averaging two contradictory framings.
@@ -213,7 +214,7 @@ final class AgentSessionLinkSendEnvelopeTests: XCTestCase {
         XCTAssertTrue(payload.contains("OVERRIDE-SUFFIX"))
         // The whole envelope survives intact, framing attributes and all.
         XCTAssertTrue(payload.contains(envelope))
-        XCTAssertTrue(payload.contains("framing_revision=\"2\""))
+        XCTAssertTrue(payload.contains("framing_revision=\"3\""))
         XCTAssertTrue(payload.contains("delegation=\"bounded_coordination\""))
     }
 

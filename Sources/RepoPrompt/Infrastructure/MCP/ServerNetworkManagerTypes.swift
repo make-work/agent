@@ -312,6 +312,7 @@ struct MCPRunCatalogOfferInputs: Equatable {
     let selfNoopRegistration: MCPDomainToolRegistrationHandle?
     let outboundRevision: UInt64
     let inboundRevision: UInt64
+    var communicationRevision: UInt64 = 0
     let policyRevision: UUID?
     let connectionPolicyRevision: UInt64
     let connectionIdentity: ObjectIdentifier?
