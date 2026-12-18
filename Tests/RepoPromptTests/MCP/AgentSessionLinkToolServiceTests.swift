@@ -1534,7 +1534,11 @@ final class AgentSessionLinkToolServiceTests: XCTestCase {
                 case "insert": fixture.bridge.test_afterAddInsertionBeforeEstablishment = { _ in loseActivation() }
                 case "reserve": fixture.bridge.test_afterReservationBeforeActivation = { _ in loseActivation() }
                 case "seed": fixture.bridge.test_beforeSynchronousSeed = { loseActivation() }
-                case "advertisement": fixture.host.duringAdvertisementInvalidation = { id in if id == endpoint.sessionID { loseActivation() } }
+                case "advertisement": fixture.host.duringAdvertisementInvalidation = {
+                        id in if id == endpoint.sessionID {
+                            loseActivation()
+                        }
+                    }
                 case "activation": fixture.bridge.test_afterActivationBeforeDeletionFence = { _ in loseActivation() }
                 default: XCTFail("uncovered fence")
                 }
@@ -2179,7 +2183,11 @@ final class AgentSessionLinkToolServiceTests: XCTestCase {
         XCTAssertEqual(AgentSessionLaneMCPToolService.selectDestination(candidates: [destination, other], workspaceSelector: destination.workspaceID.uuidString, callerWindowID: 99), destination)
         let routed = AgentSessionLaneMCPToolService.selectDestinationResult(candidates: [destination, other], workspaceSelector: nil, callerWindowID: 4, callerWorkspaceID: other.workspaceID)
         XCTAssertNil(routed.destination, "A stale window-only match must not override the routed workspace")
-        if case let .unavailable(failure) = routed { XCTAssertEqual(failure, .selectorAmbiguous) } else { XCTFail("Ambiguous route accepted") }
+        if case let .unavailable(failure) = routed {
+            XCTAssertEqual(failure, .selectorAmbiguous)
+        } else {
+            XCTFail("Ambiguous route accepted")
+        }
         let duplicate = AgentSessionLaneDestination(windowID: 9, workspaceID: destination.workspaceID, workspaceName: destination.workspaceName)
         XCTAssertEqual(AgentSessionLaneMCPToolService.selectDestinationResult(candidates: [destination, duplicate], workspaceSelector: nil, callerWindowID: 99, callerWorkspaceID: nil).destination, destination)
         var receipt = AgentSessionLaneCreateReceipt.refused(.destinationUnavailable)
@@ -2385,7 +2393,11 @@ final class AgentSessionLinkToolServiceTests: XCTestCase {
             var checked = false
             fixture.host.beforeMessageEnqueue = {
                 checked = true
-                if cancel { withUnsafeCurrentTask { $0?.cancel() } } else { live = false }
+                if cancel {
+                    withUnsafeCurrentTask { $0?.cancel() }
+                } else {
+                    live = false
+                }
             }
             let task = Task { @MainActor [sender] in
                 try await sender.execute(args: ["op": .string("message_overseer"), "message": .string("obsolete")])
@@ -4400,7 +4412,9 @@ final class AgentSessionLinkToolServiceTests: XCTestCase {
         }
 
         func agentSessionLinkReleaseLaneRetirement(endpoint: DomainAgentSessionLinkEndpointIdentity, claimID: UUID) {
-            if retirementClaims[endpoint] == claimID { retirementClaims.removeValue(forKey: endpoint) }
+            if retirementClaims[endpoint] == claimID {
+                retirementClaims.removeValue(forKey: endpoint)
+            }
         }
 
         func agentSessionLinkHasActiveChildSessions(parentSessionID _: UUID) -> Bool {
@@ -4445,7 +4459,9 @@ final class AgentSessionLinkToolServiceTests: XCTestCase {
             selection: AgentSessionLanePolicy.RoleSelection,
             workflow _: AgentWorkflowDefinition?
         ) async throws -> AgentSessionLaneHostCreationOutcome {
-            if let laneCreationError { throw laneCreationError }
+            if let laneCreationError {
+                throw laneCreationError
+            }
             laneCreationCount += 1
             lastLaneSelection = selection
             var lane = AgentSessionLinkEndpointCandidate(
@@ -4488,7 +4504,9 @@ final class AgentSessionLinkToolServiceTests: XCTestCase {
                     )
                 ))
             }
-            if failLaneSave { return .creationIncomplete(sessionID: lane.sessionID, tabID: lane.tabID) }
+            if failLaneSave {
+                return .creationIncomplete(sessionID: lane.sessionID, tabID: lane.tabID)
+            }
             return .created(sessionID: lane.sessionID, tabID: lane.tabID, bindingToken: token)
         }
 
@@ -4802,7 +4820,9 @@ final class AgentSessionLinkToolServiceTests: XCTestCase {
 
         @MainActor
         func call(_ arguments: [String: Value]) async throws -> [String: Value] {
-            if let ingress { return try await ingress.call("agent_session_link", arguments) }
+            if let ingress {
+                return try await ingress.call("agent_session_link", arguments)
+            }
             let value = try await service.execute(args: arguments)
             return try XCTUnwrap(value.objectValue)
         }
@@ -4925,7 +4945,9 @@ final class AgentSessionLinkToolServiceTests: XCTestCase {
         let observer = makeCandidate(windowID: 1, displayName: "Planning")
         let target = makeCandidate(windowID: 2, displayName: "Build API")
         host.candidates = [observer, target]
-        if running { host.runningTarget = target.sessionID }
+        if running {
+            host.runningTarget = target.sessionID
+        }
         host.transcriptPages[target.sessionID] = AgentSessionLinkTranscriptPage(
             items: [
                 AgentSessionLinkTranscriptItem(
@@ -5740,7 +5762,9 @@ final class AgentSessionLinkPeerMessagingIntegrationTests: XCTestCase {
             var pages = 0
             repeat {
                 var args: [String: Value] = ["op": .string("list"), "view": .string("peers"), "max_items": .int(20)]
-                if let cursor { args["cursor"] = .string(cursor) }
+                if let cursor {
+                    args["cursor"] = .string(cursor)
+                }
                 let resp = try await executeObject(hubService, args: args)
                 let rows = try XCTUnwrap(resp["items"]?.arrayValue)
                 pagedIDs.append(contentsOf: rows.compactMap { $0.objectValue?["session_id"]?.stringValue })
@@ -8504,5 +8528,106 @@ final class AgentSessionLinkPeerMessagingIntegrationTests: XCTestCase {
         let proofVisitsAfter = await h.authority.test_membershipProofScopeVisits
         XCTAssertNotNil(zeroRowProof)
         XCTAssertEqual(proofVisitsAfter - proofVisitsBefore, 0, "zero-row proof on 73-scoped hub must not scan all 73 outbound links")
+    }
+
+    func testConcurrentFullAccessAuthorizationCoalescesFirstScopedConsentInstallation() async {
+        let h = makeHarness()
+        defer {
+            AgentSessionLinkPeerCommunication.test_beforeScopedConsentElevationInstall = nil
+            h.tearDown()
+        }
+
+        let observer = makeCandidate(windowID: 1, displayName: "Observer")
+        let target = makeCandidate(windowID: 2, displayName: "Target")
+        h.host.candidates = [observer, target]
+
+        // Establish a plain Observe-only link (no `.steer`/Manage capability stored on the link).
+        guard case let .reserved(reservation, _) = await h.authority.reserveLink(
+            observer: observer.domainEndpoint,
+            target: target.domainEndpoint,
+            capabilities: DomainAgentSessionLinkCapability.version1
+        ), case .activated = await h.authority.activateLink(
+            reservation: reservation,
+            initialSnapshot: h.host.agentSessionLinkObservationSnapshot(for: target),
+            sourcePublicationSequence: 1
+        ) else {
+            return XCTFail("expected Observe-only link activation")
+        }
+
+        // Turn on global full access WITHOUT having run `ensureScopedLinkConsent()` yet.
+        h.bridge.delegationScopes.isGlobalAutoApproveEnabled = { true }
+        XCTAssertTrue(
+            h.bridge.delegationScopes.authorization.elevatesLinkCapabilities(observerSessionID: observer.sessionID)
+        )
+        XCTAssertFalse(h.bridge.scopedLinkConsentInstalled)
+
+        // Suspend the first `ensureScopedLinkConsent()` right BEFORE `installCapabilityElevation`.
+        @MainActor
+        final class CoalesceGate {
+            var enteredFirstInstall = false
+            var enteredContinuation: CheckedContinuation<Void, Never>?
+            var releaseContinuation: CheckedContinuation<Void, Never>?
+            var secondFinishedEarly = false
+        }
+        let gate = CoalesceGate()
+        AgentSessionLinkPeerCommunication.test_beforeScopedConsentElevationInstall = {
+            gate.enteredFirstInstall = true
+            gate.enteredContinuation?.resume()
+            gate.enteredContinuation = nil
+            await withCheckedContinuation { continuation in
+                gate.releaseContinuation = continuation
+            }
+        }
+
+        let firstInstallTask = Task { @MainActor in
+            await h.bridge.ensureScopedLinkConsent()
+        }
+        if !gate.enteredFirstInstall {
+            await withCheckedContinuation { continuation in
+                if gate.enteredFirstInstall {
+                    continuation.resume()
+                } else {
+                    gate.enteredContinuation = continuation
+                }
+            }
+        }
+
+        // While the first setup is STILL suspended before elevation, run a concurrent full-access
+        // authorization for `.monitorSteer`. It must coalesce onto the in-flight setup instead of
+        // observing `scopedLinkConsentInstalled == true` early and failing with `capabilityDenied`.
+        let secondAuthTask = Task { @MainActor in
+            let result = await h.bridge.authorizeTarget(
+                operation: .monitorSteer,
+                observerEndpoint: observer.domainEndpoint,
+                targetSessionID: target.sessionID,
+                allowLinkEstablishment: false
+            )
+            gate.secondFinishedEarly = true
+            return result
+        }
+
+        for _ in 0 ..< 10 {
+            await Task.yield()
+        }
+        XCTAssertFalse(
+            gate.secondFinishedEarly,
+            "concurrent authorization must wait for in-flight scoped-consent + elevation setup to complete"
+        )
+        XCTAssertFalse(
+            h.bridge.scopedLinkConsentInstalled,
+            "scopedLinkConsentInstalled must not be published before elevation and consent installation complete"
+        )
+
+        // Release the first install so elevation + consent + initial refresh complete together.
+        gate.releaseContinuation?.resume()
+        gate.releaseContinuation = nil
+
+        let installed = await firstInstallTask.value
+        let secondAuth = await secondAuthTask.value
+        XCTAssertTrue(installed)
+        XCTAssertTrue(h.bridge.scopedLinkConsentInstalled)
+        guard case .success = secondAuth else {
+            return XCTFail("expected coalesced concurrent authorization to succeed after elevation, got \(secondAuth)")
+        }
     }
 }

@@ -646,7 +646,11 @@ final class DomainAgentSessionLinkAuthorityTests: XCTestCase {
             let issued = await authority.overseerMessageWithdrawal(observer: observer, reference: ref, source: source)
             let check = try XCTUnwrap(issued)
             XCTAssertTrue(check.messageStillLive(reference: ref, observer: observer, source: source))
-            if expires { clock.now = deadline } else { consent.replace([]) }
+            if expires {
+                clock.now = deadline
+            } else {
+                consent.replace([])
+            }
             XCTAssertFalse(check.messageStillLive(reference: ref, observer: observer, source: source))
             let denied = await authority.overseerMessageWithdrawal(observer: observer, reference: ref, source: source)
             XCTAssertNil(denied)
@@ -754,7 +758,9 @@ final class DomainAgentSessionLinkAuthorityTests: XCTestCase {
         line: UInt = #line
     ) async throws {
         for _ in 0 ..< 400 {
-            if await authority.snapshot().parkedWaiterCount >= count { return }
+            if await authority.snapshot().parkedWaiterCount >= count {
+                return
+            }
             try await Task.sleep(nanoseconds: 5_000_000)
         }
         XCTFail("Waiter never parked", file: file, line: line)
@@ -4998,5 +5004,158 @@ extension DomainAgentSessionLinkAuthorityTests {
             excludingReferences: Set(refs.prefix(2))
         )
         XCTAssertNil(withdrawnPage, "readiness withdrawal must still fail closed at Int.max offset")
+    }
+
+    func testFreshnessRefreshTracksExactLinkPermissionAndRejectsZeroRowProofWhenGrantLacksControl() async throws {
+        let baseDate = Date(timeIntervalSince1970: 5000)
+        let expiry = baseDate.addingTimeInterval(300)
+        let authority = makeAuthority(now: { baseDate })
+        let consent = DomainDelegationScopeLinkConsent()
+        let installed = await authority.installScopeConsent(consent)
+        XCTAssertTrue(installed)
+
+        let observer = makeEndpoint(windowID: 1)
+        let target = makeEndpoint(windowID: 2)
+        let otherTarget = makeEndpoint(windowID: 3)
+        let scopeID = UUID()
+
+        // 1. Install a valid permitting grant `S` and activate the sole scoped outbound link.
+        consent.replace([
+            DomainDelegationScopeGrant(
+                id: scopeID,
+                granteeSessionID: observer.sessionID,
+                kind: .session(targetSessionID: target.sessionID),
+                capabilities: [.observe, .control, .restructure],
+                guardrails: DomainDelegationScopeGuardrails(expiresAt: expiry),
+                origin: .user,
+                grantedAt: baseDate
+            )
+        ])
+        _ = try await activateLink(authority, observer: observer, target: target, sourceScopeID: scopeID)
+        let initialOutRev = await authority.observerLinkSetRevision(observer.sessionID)
+        let commRev = await authority.communicationRevision(for: observer)
+        let validZeroRowProof = await authority.membershipProof(
+            for: observer,
+            outboundLinkSetRevision: initialOutRev,
+            communicationRevision: commRev,
+            requiresOutbound: true,
+            requiresConnections: false,
+            renderedPeerSessionIDs: [],
+            renderedOutboundReferences: []
+        )
+        XCTAssertNotNil(validZeroRowProof, "valid permitting grant must mint zero-row proof")
+
+        // 2. Replace `S` under the SAME ID with an UNEXPIRED grant lacking `.control`.
+        consent.replace([
+            DomainDelegationScopeGrant(
+                id: scopeID,
+                granteeSessionID: observer.sessionID,
+                kind: .session(targetSessionID: target.sessionID),
+                capabilities: [.observe],
+                guardrails: DomainDelegationScopeGuardrails(expiresAt: expiry.addingTimeInterval(60)),
+                origin: .user,
+                grantedAt: baseDate
+            )
+        ])
+        _ = await authority.refreshCommunicationConsent()
+        let revAfterDowngrade = await authority.observerLinkSetRevision(observer.sessionID)
+        XCTAssertGreaterThan(revAfterDowngrade, initialOutRev)
+
+        let deniedLackingControl = await authority.membershipProof(
+            for: observer,
+            outboundLinkSetRevision: revAfterDowngrade,
+            communicationRevision: commRev,
+            requiresOutbound: true,
+            requiresConnections: false,
+            renderedPeerSessionIDs: [],
+            renderedOutboundReferences: []
+        )
+        XCTAssertNil(
+            deniedLackingControl,
+            "unexpired grant under the same ID lacking `.control` must never pass zero-row proof after refresh"
+        )
+
+        // 3. Replace `S` under the SAME ID with an unexpired grant that HAS `.control` but points
+        //    to a DIFFERENT target -> must STILL reject zero-row proof after refresh!
+        consent.replace([
+            DomainDelegationScopeGrant(
+                id: scopeID,
+                granteeSessionID: observer.sessionID,
+                kind: .session(targetSessionID: otherTarget.sessionID),
+                capabilities: [.observe, .control, .restructure],
+                guardrails: DomainDelegationScopeGuardrails(expiresAt: expiry.addingTimeInterval(120)),
+                origin: .user,
+                grantedAt: baseDate
+            )
+        ])
+        _ = await authority.refreshCommunicationConsent()
+        let revAfterWrongTarget = await authority.observerLinkSetRevision(observer.sessionID)
+        let deniedWrongTarget = await authority.membershipProof(
+            for: observer,
+            outboundLinkSetRevision: revAfterWrongTarget,
+            communicationRevision: commRev,
+            requiresOutbound: true,
+            requiresConnections: false,
+            renderedPeerSessionIDs: [],
+            renderedOutboundReferences: []
+        )
+        XCTAssertNil(
+            deniedWrongTarget,
+            "unexpired grant under the same ID for a different target must never pass zero-row proof after refresh"
+        )
+
+        // 4. Replace `S` with non-unrestricted `.allSessions` -> must STILL reject zero-row proof!
+        consent.replace([
+            DomainDelegationScopeGrant(
+                id: scopeID,
+                granteeSessionID: observer.sessionID,
+                kind: .allSessions,
+                capabilities: [.observe, .control, .restructure],
+                guardrails: DomainDelegationScopeGuardrails(expiresAt: expiry.addingTimeInterval(180)),
+                origin: .user,
+                grantedAt: baseDate,
+                unrestricted: false
+            )
+        ])
+        _ = await authority.refreshCommunicationConsent()
+        let revAfterRestrictedAll = await authority.observerLinkSetRevision(observer.sessionID)
+        let deniedRestrictedAll = await authority.membershipProof(
+            for: observer,
+            outboundLinkSetRevision: revAfterRestrictedAll,
+            communicationRevision: commRev,
+            requiresOutbound: true,
+            requiresConnections: false,
+            renderedPeerSessionIDs: [],
+            renderedOutboundReferences: []
+        )
+        XCTAssertNil(
+            deniedRestrictedAll,
+            "non-unrestricted `.allSessions` grant under the same ID must never pass zero-row proof after refresh"
+        )
+
+        // 5. Restoring a valid permitting grant under `S` + refresh re-enables zero-row proof minting.
+        consent.replace([
+            DomainDelegationScopeGrant(
+                id: scopeID,
+                granteeSessionID: observer.sessionID,
+                kind: .session(targetSessionID: target.sessionID),
+                capabilities: [.observe, .control, .restructure],
+                guardrails: DomainDelegationScopeGuardrails(expiresAt: expiry.addingTimeInterval(240)),
+                origin: .user,
+                grantedAt: baseDate
+            )
+        ])
+        _ = await authority.refreshCommunicationConsent()
+        let revAfterRestore = await authority.observerLinkSetRevision(observer.sessionID)
+        let restoredZeroRowProof = await authority.membershipProof(
+            for: observer,
+            outboundLinkSetRevision: revAfterRestore,
+            communicationRevision: commRev,
+            requiresOutbound: true,
+            requiresConnections: false,
+            renderedPeerSessionIDs: [],
+            renderedOutboundReferences: []
+        )
+        XCTAssertNotNil(restoredZeroRowProof, "restoring a valid permitting grant must re-enable zero-row proof minting")
     }
 }

@@ -423,6 +423,9 @@ enum AgentSessionLinkPeerCommunication {
         /// Test hook invoked inside `activateRestoredMessages` after prompt holds are acquired
         /// and right before `authority.commitPairEdit(edit)` runs.
         static var test_beforeRestoredMessagesCommit: (@MainActor () async -> Void)?
+        /// Test hook invoked inside `ensureScopedLinkConsent` right before installing capability
+        /// elevation so concurrent authorization coalescing can be tested deterministically.
+        static var test_beforeScopedConsentElevationInstall: (@MainActor () async -> Void)?
         /// Counts individual restored-reference gate checks across sends/projections for O(1) tests.
         static var test_restoredBlockedCheckVisits = 0
     #endif
@@ -464,6 +467,58 @@ enum AgentSessionLinkPeerCommunication {
     }
 
     private static var coalescedRefreshByBridge: [ObjectIdentifier: CoalescedRefreshState] = [:]
+    private static var scopedConsentInstallTaskByBridge: [ObjectIdentifier: Task<Bool, Never>] = [:]
+
+    /// Coalesces first-time scoped-consent + capability-elevation installation per bridge so a
+    /// concurrent caller never observes `scopedLinkConsentInstalled == true` before elevation,
+    /// consent installation, and the initial communication-consent refresh have all completed.
+    static func ensureScopedLinkConsent(bridge: AgentSessionLinkRuntimeBridge) async -> Bool {
+        if bridge.scopedLinkConsentInstalled {
+            return await bridge.authority.installScopeConsent(bridge.delegationScopes.linkConsent)
+        }
+        let key = ObjectIdentifier(bridge)
+        if let inFlight = scopedConsentInstallTaskByBridge[key] {
+            return await inFlight.value
+        }
+        let task = Task<Bool, Never> { @MainActor [weak bridge] in
+            defer { scopedConsentInstallTaskByBridge.removeValue(forKey: key) }
+            guard let bridge, !bridge.isFrozenForTermination else { return false }
+            bridge.delegationScopes.liveScopesDidChange = { [weak bridge] in
+                Task { @MainActor [weak bridge] in
+                    guard let bridge, !bridge.isFrozenForTermination else { return }
+                    // Includes the existing expiry timer; peer reads never repair stale consent.
+                    _ = await bridge.authority.refreshCommunicationConsent()
+                    bridge.noteTopologyMayHaveChanged()
+                }
+            }
+            bridge.delegationScopes.scopesDidInvalidate = { [weak bridge] ids in
+                Task { @MainActor [weak bridge] in
+                    guard let bridge, !bridge.isFrozenForTermination else { return }
+                    let captured = bridge.bookkeepingByReference
+                    let notices = await bridge.authority.revokeLinks(sourceScopeIDs: ids)
+                    await bridge.reconcile(after: notices, capturedBookkeeping: captured)
+                }
+            }
+            #if DEBUG
+                await test_beforeScopedConsentElevationInstall?()
+            #endif
+            guard !bridge.isFrozenForTermination else { return false }
+            await bridge.authority.installCapabilityElevation(
+                bridge.delegationScopes.authorization.linkCapabilityElevation
+            )
+            guard !bridge.isFrozenForTermination,
+                  await bridge.authority.installScopeConsent(bridge.delegationScopes.linkConsent)
+            else {
+                return false
+            }
+            _ = await bridge.authority.refreshCommunicationConsent()
+            guard !bridge.isFrozenForTermination else { return false }
+            bridge.scopedLinkConsentInstalled = true
+            return true
+        }
+        scopedConsentInstallTaskByBridge[key] = task
+        return await task.value
+    }
 
     /// Single authoritative post-await staleness predicate shared by both
     /// `resolveCommunicationAfterProjectionAwait` and `refreshCommunicationProjection`.
@@ -1225,7 +1280,11 @@ enum AgentSessionLinkPeerCommunication {
             || !bridge.pairEstablishmentBarriers.isEmpty
             || !bridge.establishmentTasks.isEmpty
         else { return [] }
-        var ids: Set<UUID> = if let sessionID { [sessionID] } else { Set(bridge.knownRelationshipEndpoints.map(\.sessionID)) }
+        var ids: Set<UUID> = if let sessionID {
+            [sessionID]
+        } else {
+            Set(bridge.knownRelationshipEndpoints.map(\.sessionID))
+        }
         for pair in bridge.pairEstablishmentBarriers.keys {
             ids.insert(pair.observerSessionID)
             ids.insert(pair.targetSessionID)

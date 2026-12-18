@@ -96,6 +96,45 @@ package final class DomainDelegationScopeLinkConsent: @unchecked Sendable {
         }
     }
 
+    enum ScopeTargetRequirement: Equatable {
+        case single(UUID)
+        case multiple
+    }
+
+    struct ScopeFreshnessRequirement {
+        let scopeID: UUID
+        let observer: UUID?
+        let target: ScopeTargetRequirement
+    }
+
+    private static func permitsGrant(
+        _ grant: DomainDelegationScopeGrant,
+        observer: UUID,
+        target: ScopeTargetRequirement,
+        at date: Date
+    ) -> (permitsAll: Bool, permitsAny: Bool) {
+        guard grant.granteeSessionID == observer,
+              grant.capabilities.isSuperset(of: [.observe, .control, .restructure]),
+              grant.guardrails.expiresAt.map({ $0 > date }) ?? true
+        else { return (false, false) }
+        switch grant.kind {
+        case let .session(approvedTarget):
+            switch target {
+            case let .single(expectedTarget):
+                let matches = approvedTarget == expectedTarget
+                return (matches, matches)
+            case .multiple:
+                // A single-session grant cannot cover multiple targets (`permitsAll == false`),
+                // but may still cover one target in the bucket so its expiry stays conservatively pinned.
+                return (false, true)
+            }
+        case .allSessions:
+            return (grant.unrestricted, grant.unrestricted)
+        case .tree, .workspace:
+            return (false, false)
+        }
+    }
+
     /// Read-only bound for actual catalog ingress, limited to its exact indexed link consents.
     package func earliestExpiry(scopeIDs: Set<UUID>, at date: Date) -> Date? {
         lock.withLock {
@@ -104,35 +143,72 @@ package final class DomainDelegationScopeLinkConsent: @unchecked Sendable {
     }
 
     /// Atomically captures the current consent publication revision, earliest future expiry
-    /// (plus the owning scope ID), and active-unexpired grant count for `scopeIDs` under one lock
-    /// so proofs and freshness caches cannot observe a torn state and incremental updates stay O(1).
+    /// (plus the owning scope ID), and fully permitted grant count for `scopeRequirements` under
+    /// one lock so proofs and freshness caches validate exact link-consent permission in O(|scopes|).
     func freshnessSnapshot(
-        scopeIDs: Set<UUID>,
+        scopeRequirements: [ScopeFreshnessRequirement],
         at date: Date
-    ) -> (revision: UInt64, earliestExpiry: Date?, earliestExpiryScopeID: UUID?, activeGrantCount: Int) {
+    ) -> (
+        revision: UInt64,
+        earliestExpiry: Date?,
+        earliestExpiryScopeID: UUID?,
+        activeGrantCount: Int,
+        allPermitsMultipleTargets: Bool
+    ) {
         lock.withLock {
             var earliest: Date?
             var earliestScopeID: UUID?
             var activeGrantCount = 0
-            for scopeID in scopeIDs {
-                guard let grant = grants[scopeID] else { continue }
-                if let expiry = grant.guardrails.expiresAt {
-                    guard expiry > date else { continue }
+            var allPermitsMultipleTargets = !scopeRequirements.isEmpty
+            for requirement in scopeRequirements {
+                guard let grant = grants[requirement.scopeID] else {
+                    allPermitsMultipleTargets = false
+                    continue
+                }
+                let verdict: (permitsAll: Bool, permitsAny: Bool)
+                if let observer = requirement.observer {
+                    verdict = Self.permitsGrant(grant, observer: observer, target: requirement.target, at: date)
+                } else {
+                    // Multiple distinct observers share one scope ID: no single grant can permit all
+                    // observers, though its future expiry may still gate one observer on fallback.
+                    let basePermitted = grant.capabilities.isSuperset(of: [.observe, .control, .restructure])
+                        && (grant.guardrails.expiresAt.map { $0 > date } ?? true)
+                        && {
+                            switch grant.kind {
+                            case let .session(approvedTarget):
+                                if case let .single(expectedTarget) = requirement.target {
+                                    return approvedTarget == expectedTarget
+                                }
+                                return true
+                            case .allSessions:
+                                return grant.unrestricted
+                            case .tree, .workspace:
+                                return false
+                            }
+                        }()
+                    verdict = (false, basePermitted)
+                }
+                if verdict.permitsAll {
                     activeGrantCount += 1
+                    if !(grant.kind == .allSessions && grant.unrestricted) {
+                        allPermitsMultipleTargets = false
+                    }
+                } else {
+                    allPermitsMultipleTargets = false
+                }
+                if verdict.permitsAny, let expiry = grant.guardrails.expiresAt {
                     if let current = earliest {
-                        if expiry < current || (expiry == current && scopeID.uuidString < (earliestScopeID?.uuidString ?? "")) {
+                        if expiry < current || (expiry == current && requirement.scopeID.uuidString < (earliestScopeID?.uuidString ?? "")) {
                             earliest = expiry
-                            earliestScopeID = scopeID
+                            earliestScopeID = requirement.scopeID
                         }
                     } else {
                         earliest = expiry
-                        earliestScopeID = scopeID
+                        earliestScopeID = requirement.scopeID
                     }
-                } else {
-                    activeGrantCount += 1
                 }
             }
-            return (revision, earliest, earliestScopeID, activeGrantCount)
+            return (revision, earliest, earliestScopeID, activeGrantCount, allPermitsMultipleTargets)
         }
     }
 
@@ -161,17 +237,9 @@ package final class DomainDelegationScopeLinkConsent: @unchecked Sendable {
                 return nil
             }
             for check in checks {
-                guard let grant = grants[check.scopeID], grant.granteeSessionID == check.observer,
-                      grant.capabilities.isSuperset(of: [.observe, .control, .restructure]),
-                      grant.guardrails.expiresAt.map({ $0 > date }) ?? true else { return nil }
-                switch grant.kind {
-                case let .session(approvedTarget):
-                    guard approvedTarget == check.target else { return nil }
-                case .allSessions:
-                    guard grant.unrestricted else { return nil }
-                case .tree, .workspace:
-                    return nil
-                }
+                guard let grant = grants[check.scopeID],
+                      Self.permitsGrant(grant, observer: check.observer, target: .single(check.target), at: date).permitsAll
+                else { return nil }
             }
             return try body()
         }
@@ -466,7 +534,9 @@ package struct DomainDelegationScopeGrant: Codable, Hashable {
         try container.encode(guardrails, forKey: .guardrails)
         try container.encode(origin, forKey: .origin)
         try container.encode(grantedAt, forKey: .grantedAt)
-        if unrestricted { try container.encode(true, forKey: .unrestricted) }
+        if unrestricted {
+            try container.encode(true, forKey: .unrestricted)
+        }
     }
 }
 
