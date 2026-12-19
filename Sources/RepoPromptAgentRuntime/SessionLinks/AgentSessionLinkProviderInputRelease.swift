@@ -231,6 +231,12 @@ package enum AgentSessionLinkProviderInputRelease {
         }
     }
 
+    /// The caller verifies the live placeholder and tool offer before rendering this cue.
+    package static func defaultTabNamingCue(forTitle title: String) -> String {
+        let placeholder = title.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        return "Give tab “\(placeholder)” a short task title with `set_status(session_name)`."
+    }
+
     package struct ReleasedDispatchContext {
         package let claim: AgentSessionLinkOutboundPromptClaim?
         package let fragment: String?

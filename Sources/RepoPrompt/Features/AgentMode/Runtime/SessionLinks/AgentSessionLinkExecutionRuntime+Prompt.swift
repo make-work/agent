@@ -967,11 +967,9 @@ extension AgentSessionLinkExecutionRuntime {
         agentSessionLinkPromptClaimStore.invalidateAcknowledgedContext(observerSessionID: sessionID)
     }
 
-    /// Composes the final provider-bound string for one logical dispatch.
-    ///
-    /// Returns the (possibly unchanged) text plus the claim the caller must acknowledge at its
-    /// provider's acceptance signal. When the dispatch fails or its outcome is unknown, the caller
-    /// simply does not acknowledge and the still-current claim stays pending for the retry.
+    /// Compose the provider text and claim for one logical dispatch.
+    /// Acknowledge only on provider acceptance. A failed or uncertain dispatch leaves
+    /// the current claim pending for retry.
     func agentSessionLinkDecoratedProviderText(
         _ providerText: String,
         session: TabSession,
@@ -979,20 +977,12 @@ extension AgentSessionLinkExecutionRuntime {
     ) -> AgentSessionLinkDecoratedProviderText {
         let captured = AgentSessionLinkDispatchContext(session: session, dispatchID: dispatchID)
         let outcome = agentSessionLinkPromptClaimOutcome(for: session, dispatchID: dispatchID)
-        guard let claim = outcome.claim else {
-            return AgentSessionLinkDecoratedProviderText(
-                dispatchContext: captured,
-                text: providerText,
-                claim: nil,
-                mustAbortDispatch: outcome.mustAbortDispatch
-            )
-        }
+        let claim = outcome.claim
         return AgentSessionLinkDecoratedProviderText(
             quietMarkerProducerLifetime: session.retainQuietMarkerProducer(for: claim),
             dispatchContext: captured,
             text: AgentSessionLinkPromptComposer.decorated(providerText, with: claim),
-            claim: claim,
-            mustAbortDispatch: false
+            claim: claim, mustAbortDispatch: outcome.mustAbortDispatch
         )
     }
 
@@ -1326,17 +1316,12 @@ extension AgentSessionLinkExecutionRuntime {
             isOverseerMessageStillAuthorized: { message in
                 session.oversight.overseerMessageOwners[message.occurrence] == nil
                     && self.overseerMessageLinkStillAuthorized(
-                        message,
-                        for: session,
+                        message, for: session,
                         isWaitingContinuation: isInstructionResult || self.isWaitingContinuationDispatch(session, dispatchID: dispatchID)
                     )
             },
-            isMembershipStillAuthorized: { membership in
-                self.membershipStillAuthorized(membership, for: session)
-            },
-            wakeClaimSupportsAdmission: { candidate in
-                self.agentSessionLinkWakeClaimSupportsAdmission(candidate, for: session)
-            },
+            isMembershipStillAuthorized: { self.membershipStillAuthorized($0, for: session) },
+            wakeClaimSupportsAdmission: { self.agentSessionLinkWakeClaimSupportsAdmission($0, for: session) },
             current: { self.agentSessionLinkPromptClaimOutcome(for: session, dispatchID: dispatchID, routineQuietMode: provenMode) },
             isPending: { self.agentSessionLinkPromptClaimStore.isPending($0) },
             consume: { decoration in
@@ -1379,8 +1364,7 @@ extension AgentSessionLinkExecutionRuntime {
         return released.withTabNamingCue(tabNamingCue(for: session, dispatchID: dispatchID))
     }
 
-    /// Sample the execution title and the current client's actual tool list only at provider handoff.
-    /// A missing catalog skips this turn's cue without delaying dispatch or changing the transcript.
+    /// Sample the live title and returned tool list at handoff. A missing catalog skips the cue.
     func tabNamingCue(for session: TabSession, dispatchID: AgentSessionLinkPromptDispatchID) -> String? {
         guard commands.isAvailable(), !Self.dispatchRequiresLaneBatch(session, dispatchID),
               sessions[session.tabID] === session,
@@ -1393,8 +1377,7 @@ extension AgentSessionLinkExecutionRuntime {
               projection.hasUnchangedOffer, projection.returnedCatalog?[MCPWindowToolName.setStatus]?.count == 1,
               hasCurrentRunCatalogRouteTokenInCurrentMCPServer(route, tabID: session.tabID)
         else { return nil }
-        let placeholder = title.split(whereSeparator: \.isWhitespace).joined(separator: " ")
-        return "Give tab “\(placeholder)” a short task title with `set_status(session_name)`."
+        return AgentSessionLinkProviderInputRelease.defaultTabNamingCue(forTitle: title)
     }
 
     /// Shared physical boundary used by native Codex (including fallback/auth replay), Claude,
