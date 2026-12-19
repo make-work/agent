@@ -1316,12 +1316,17 @@ extension AgentSessionLinkExecutionRuntime {
             isOverseerMessageStillAuthorized: { message in
                 session.oversight.overseerMessageOwners[message.occurrence] == nil
                     && self.overseerMessageLinkStillAuthorized(
-                        message, for: session,
+                        message,
+                        for: session,
                         isWaitingContinuation: isInstructionResult || self.isWaitingContinuationDispatch(session, dispatchID: dispatchID)
                     )
             },
-            isMembershipStillAuthorized: { self.membershipStillAuthorized($0, for: session) },
-            wakeClaimSupportsAdmission: { self.agentSessionLinkWakeClaimSupportsAdmission($0, for: session) },
+            isMembershipStillAuthorized: { membership in
+                self.membershipStillAuthorized(membership, for: session)
+            },
+            wakeClaimSupportsAdmission: { candidate in
+                self.agentSessionLinkWakeClaimSupportsAdmission(candidate, for: session)
+            },
             current: { self.agentSessionLinkPromptClaimOutcome(for: session, dispatchID: dispatchID, routineQuietMode: provenMode) },
             isPending: { self.agentSessionLinkPromptClaimStore.isPending($0) },
             consume: { decoration in
