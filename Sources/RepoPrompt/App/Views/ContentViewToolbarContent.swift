@@ -9,7 +9,20 @@ struct ContentViewToolbarContent: ToolbarContent {
     @Binding var showRecommendationsPopover: Bool
     @Binding var showMCPServerPopover: Bool
 
+    #if DEBUG
+        static var omitToolbarForTesting = false
+    #endif
+
     var body: some ToolbarContent {
+        #if DEBUG
+            if !Self.omitToolbarForTesting { items }
+        #else
+            items
+        #endif
+    }
+
+    @ToolbarContentBuilder
+    private var items: some ToolbarContent {
         if #available(macOS 26.0, *) {
             agentChatTitleItem
                 .sharedBackgroundVisibility(.hidden)
@@ -43,7 +56,14 @@ struct ContentViewToolbarContent: ToolbarContent {
 
         // Update pill (user-initiated Sparkle UI)
         ToolbarItem(placement: .automatic) {
-            UpdateAvailableToolbarPill(sparkleManager: SparkleUpdaterManager.shared)
+            #if DEBUG
+                // A hosted test has no app delegate to install the updater.
+                if let manager = SparkleUpdaterManager.shared {
+                    UpdateAvailableToolbarPill(sparkleManager: manager)
+                }
+            #else
+                UpdateAvailableToolbarPill(sparkleManager: SparkleUpdaterManager.shared)
+            #endif
         }
     }
 

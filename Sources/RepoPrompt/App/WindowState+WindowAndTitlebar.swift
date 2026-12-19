@@ -828,8 +828,15 @@ extension WindowState {
         applyAgentTitlebarAccessoryIfPossible()
     }
 
+    #if DEBUG
+        static var omitTitlebarAccessoryForTesting = false
+    #endif
+
     /// Installs the titlebar accessory if conditions are met (Agent mode active + window attached)
     func applyAgentTitlebarAccessoryIfPossible() {
+        #if DEBUG
+            guard !Self.omitTitlebarAccessoryForTesting else { return }
+        #endif
         guard !shouldSuppressObservationSideEffects,
               wantsAgentTitlebarAccessory,
               let window = nsWindow,

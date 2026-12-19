@@ -1,9 +1,15 @@
 import AppKit
 import Combine
+import Darwin
+import ObjectiveC
 import RepoPromptAgentRuntime
 @testable import RepoPromptApp
+import RepoPromptDesignSystem
 import RepoPromptDomainRuntime
+@testable import RepoPromptSecureStorage
 import RepoPromptSettingsCore
+import RepoPromptShared
+import RepoPromptTestSandboxPreflight
 import RepoPromptWorkspaceContext
 import SwiftUI
 import XCTest
@@ -916,3 +922,562 @@ final class MainWindowSceneHostTests: XCTestCase {
         await tearDown(owner, windows: windows)
     }
 }
+
+#if DEBUG
+    /// Run through Tests/Diagnostics/run-window-activation.sh on the isolated lab desktop.
+    @MainActor
+    final class WindowActivationBenchmarkTests: XCTestCase {
+        private struct Root: View {
+            @ObservedObject var host: MainWindowSceneHost
+            @ObservedObject var state: WindowState
+
+            var body: some View {
+                ContentView(windowState: state)
+                    .environmentObject(state)
+                    .environment(\.windowIsPresentationVisible, state.isPresentationVisible)
+                    .agentDetailPresentation(in: host)
+                    .navigationTitle(host.title)
+                    .toolbarRole(.automatic)
+            }
+        }
+
+        private final class HostingView: NSHostingView<Root> {
+            var passes: [UInt64]?
+
+            override func layout() {
+                passes?.append(clock_gettime_nsec_np(CLOCK_UPTIME_RAW))
+                super.layout()
+            }
+        }
+
+        @MainActor
+        private struct Scene {
+            let window: NSWindow
+            let host: MainWindowSceneHost
+            let workspace: WorkspaceModel
+
+            var draft: String? {
+                guard let tab = workspace.activeComposeTabID else { return nil }
+                return host.presented?.agentModeViewModel.draftRuntime.text(for: tab)
+            }
+        }
+
+        private var targetWindowID: CGWindowID?
+
+        private var scenes: [Scene] = []
+        private let marker = "WWWW "
+
+        func testWindowActivation() async throws {
+            guard let cell = try WindowActivationCell.admitted(ProcessInfo.processInfo.environment) else {
+                throw XCTSkip("Dedicated window activation lab only")
+            }
+            try WindowActivationCell.requireLab()
+            guard rp_test_sandbox_preflight_passed(),
+                  rp_test_is_isolated_defaults(Unmanaged.passUnretained(UserDefaults.standard).toOpaque()),
+                  UserDefaults.standard.object(forKey: "GlobalCustomStorageURL") == nil else { throw WindowActivationFailure.isolation }
+            let sandbox = try WorkspaceTestProcessSandbox.validate()
+            let temporary = FileManager.default.temporaryDirectory.resolvingSymlinksInPath()
+            let isolated = AppProfileLocations(
+                identity: .repoPromptCE(.debug),
+                homeDirectory: sandbox.appendingPathComponent("home"),
+                releaseCustomStorageRoots: []
+            )
+            try WindowActivationCell.requirePrivateRoot(sandbox, temporary: temporary, profile: isolated.applicationSupportRoot)
+            try isolated.validateMetadataURL(isolated.applicationSupportRoot, within: isolated.homeDirectory)
+            guard SecureKeyValueStorageFactory.defaultBackend() is EphemeralSecureKeyValueStore else {
+                throw WindowActivationFailure.isolation
+            }
+            _ = try WindowActivationDriver(preflight: true)
+            try checkProcessProfile(isolated)
+            let nonce = UUID().uuidString
+            let home = temporary.appendingPathComponent(nonce, isDirectory: true)
+            try FileManager.default.createDirectory(at: home, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+            defer { XCTAssertNoThrow(try FileManager.default.removeItem(at: home)) }
+            let locations = AppProfileLocations(
+                identity: .repoPromptCE(.debug),
+                homeDirectory: home,
+                profileName: nonce,
+                releaseCustomStorageRoots: []
+            )
+            let root = locations.applicationSupportRoot
+            try locations.validateMetadataURL(root, within: home)
+            let policy = AppMetadataPathPolicy(locations: locations, roots: [root])
+            try policy.validate(locations.workspaceRoot)
+            let storage = WorkspaceFixtureStorage(root: locations.workspaceRoot)
+            let runtime = MCPDomainRuntime(configuration: .init(
+                mode: .app, profileIdentifier: nonce, storageDirectory: root, workspaceStorageDirectory: locations.workspaceRoot,
+                eventDirectory: root.appendingPathComponent("Events"), temporaryDirectory: root.appendingPathComponent("Temp"),
+                externalReloadInterval: nil, metadataPathPolicy: policy
+            ))
+            try await cleaningUp({
+                _ = await runtime.shutdown()
+                await storage.remove()
+            }) {
+                try await runtime.start()
+                try await run(cell, runtime: runtime, storage: storage)
+            }
+        }
+
+        /// AppProfileLocations.current normally reads named release domains even with
+        /// isolated standard preferences. Initialize it once with no external roots.
+        private func checkProcessProfile(_ expected: AppProfileLocations) throws {
+            guard let method = class_getInstanceMethod(type(of: UserDefaults.standard), #selector(UserDefaults.persistentDomain(forName:)))
+            else { throw WindowActivationFailure.isolation }
+            let empty: @convention(block) (AnyObject, NSString) -> NSDictionary? = { _, _ in nil }
+            let replacement = imp_implementationWithBlock(empty)
+            let previous = method_setImplementation(method, replacement)
+            defer {
+                method_setImplementation(method, previous)
+                imp_removeBlock(replacement)
+            }
+            let profile = AppProfileLocations.current
+            guard profile.identity == expected.identity,
+                  profile.homeDirectory.resolvingSymlinksInPath().path == expected.homeDirectory.path,
+                  !AppLaunchConfiguration.current.forcesMCPAutoStart, !AppLaunchConfiguration.current.isUITestSession
+            else {
+                throw WindowActivationFailure.isolation
+            }
+        }
+
+        private func cleaningUp(_ cleanup: () async -> Void, operation: () async throws -> Void) async throws {
+            do { try await operation() } catch {
+                await cleanup()
+                throw error
+            }
+            await cleanup()
+        }
+
+        private func run(_ cell: WindowActivationCell, runtime: MCPDomainRuntime, storage: WorkspaceFixtureStorage) async throws {
+            let app = NSApplication.shared
+            let previousPolicy = app.activationPolicy()
+            let previousTabbing = NSWindow.allowsAutomaticWindowTabbing
+            guard app.delegate == nil, app.windows.allSatisfy({ !$0.isVisible }), app.setActivationPolicy(.regular) else {
+                throw WindowActivationFailure.lab
+            }
+            let settings = GlobalSettingsStore.shared
+            let previousMCP = settings.scalarPreferences.mcp
+            let log = StartupPhaseLogTests.Recorder(ticks: [1])
+            defer {
+                log.resetLifecycleTrace()
+                ContentViewToolbarContent.omitToolbarForTesting = false
+                WindowState.omitTitlebarAccessoryForTesting = false
+                settings.updateScalarPreferences(commit: false) { $0.mcp = previousMCP }
+                NSWindow.allowsAutomaticWindowTabbing = previousTabbing
+                app.setActivationPolicy(previousPolicy)
+            }
+            settings.setMCPAutoStart(false, commit: false)
+            NSWindow.allowsAutomaticWindowTabbing = false
+            ContentViewToolbarContent.omitToolbarForTesting = cell.contrast == "toolbar" || cell.contrast == "both"
+            WindowState.omitTitlebarAccessoryForTesting = cell.contrast == "accessory" || cell.contrast == "both"
+            if cell.contrast != "probes-off" { log.installLifecycleTrace() }
+            app.finishLaunching()
+            app.activate()
+            let owner = WindowStatesManager.makeForTesting(windowSessionFileURL: runtime.configuration.storageDirectory.appendingPathComponent("Windows.json"))
+            try await AppDomainRuntimeComposition.shared.withRuntimeForTesting(runtime) {
+                try await cleaningUp({ await self.closeScenes(owner) }) {
+                    do {
+                        try await prepareScenes(cell, owner: owner, runtime: runtime, storage: storage, log: log)
+                    } catch {
+                        try recordCensus(log, failure: error as? WindowActivationFailure ?? .topology)
+                        throw error
+                    }
+                    try recordCensus(log)
+                    if !cell.preflight { try await measure(cell) }
+                }
+            }
+        }
+
+        private func prepareScenes(
+            _ cell: WindowActivationCell,
+            owner: WindowStatesManager,
+            runtime: MCPDomainRuntime,
+            storage: WorkspaceFixtureStorage,
+            log: StartupPhaseLogTests.Recorder
+        ) async throws {
+            let policy = try XCTUnwrap(runtime.configuration.metadataPathPolicy)
+            let authority = DomainWorkspaceAuthorityClient(store: runtime.workspaceStore, windowID: 101)
+            for index in 0 ..< cell.count {
+                let tab = ComposeTabState(name: "Bench")
+                let workspace = storage.isolate(WorkspaceModel(name: "Bench \(index)", repoPaths: [], composeTabs: [tab], activeComposeTabID: tab.id))
+                let url = try CanonicalSavedWorkspaceFixture.documentURL(for: workspace)
+                try policy.validate(url)
+                guard !workspace.isEphemeral, try await authority.create(workspace, fileURL: url).disposition == .applied else {
+                    throw WindowActivationFailure.isolation
+                }
+                let key = UUID()
+                let host = WindowContentView.makeSceneHost(
+                    sceneSample: .init(initial: key, stateInitial: key),
+                    windowStatesManager: owner,
+                    defersMinimizedAgentDetail: cell.fresh
+                )
+                host.automaticProviderModelDiscoveryEnabledForTesting = false
+                let window = NSWindow(
+                    contentRect: NSRect(x: 0, y: 0, width: 1100, height: 760),
+                    styleMask: [.titled, .closable, .miniaturizable, .resizable],
+                    backing: .buffered,
+                    defer: false
+                )
+                window.isReleasedWhenClosed = false
+                scenes.append(Scene(window: window, host: host, workspace: workspace))
+                window.tabbingMode = .disallowed
+                window.center()
+                if index == 0 { window.makeKeyAndOrderFront(nil) } else { window.orderBack(nil) }
+                if index == cell.targetIndex {
+                    try await WindowActivationDriver.wait(failure: .windowMapping) {
+                        self.targetWindowID = self.windowServerID(window)
+                        return self.targetWindowID != nil
+                    }
+                }
+                if index > 0 { try await minimize(window) }
+            }
+            for (index, scene) in scenes.enumerated() {
+                let host = scene.host
+                let window = scene.window
+                host.attachWindow(window)
+                host.receiveScene(.constant(host.sceneSample?.observedKey), attached: true)
+                let state = try XCTUnwrap(host.presented)
+                let manager = state.workspaceManager
+                await manager.awaitInitialized()
+                try await WindowActivationDriver.wait { manager.workspace(withID: scene.workspace.id) != nil }
+                guard await manager.requestWorkspaceSwitch(to: scene.workspace, silent: true) == .switched,
+                      await state.agentModeViewModel.awaitWorkspaceRuntimeAdoption(expectedWorkspaceID: scene.workspace.id)
+                else {
+                    throw WindowActivationFailure.topology
+                }
+                let view = HostingView(rootView: Root(host: host, state: state))
+                window.contentView = view
+                window.setContentSize(NSSize(width: 1100, height: 760))
+                // The only forced pass, identical for both controls. Never reveal a hidden view to realize it.
+                view.layoutSubtreeIfNeeded()
+                window.tabbingMode = .disallowed
+                window.isRestorable = false
+                guard host.isAgentDetailDeferred == (cell.fresh && index > 0) else { throw WindowActivationFailure.placement }
+            }
+            for scene in scenes {
+                try await WindowActivationDriver.wait(failure: .sidebar) { scene.host.presented?.agentModeViewModel.isAgentModeActive == true }
+                if !scene.host.isAgentDetailDeferred {
+                    try await WindowActivationDriver.wait(failure: .detail) { self.editor(in: scene.window.contentView) != nil }
+                }
+            }
+            try await WindowActivationDriver.wait(failure: .chrome) { self.scenes.allSatisfy(self.chromeMatches) }
+            if cell.contrast != "probes-off" {
+                try validateInitialRealization(cell, log: log)
+            }
+            if cell.visited || cell.reveal {
+                for (index, scene) in scenes.enumerated() where index > 0 && (cell.visited || index == cell.targetIndex) {
+                    scene.window.deminiaturize(nil)
+                    scene.window.makeKeyAndOrderFront(nil)
+                    try await WindowActivationDriver.wait(failure: .detail) {
+                        scene.window.isKeyWindow && self.editor(in: scene.window.contentView) != nil
+                    }
+                    if cell.visited { try await minimize(scene.window) }
+                }
+            }
+            let target = scenes[cell.targetIndex].window
+            target.makeKeyAndOrderFront(nil)
+            try await WindowActivationDriver.wait { target.isKeyWindow && NSApp.isActive }
+            guard targetWindowID != nil, windowServerID(target) == targetWindowID else { throw WindowActivationFailure.windowMapping }
+            guard owner.allWindows.count == cell.count, owner.dormantHosts.isEmpty,
+                  scenes.count(where: { $0.host.isAgentDetailDeferred }) == cell.deferredCount else { throw WindowActivationFailure.topology }
+            for (index, scene) in scenes.enumerated() {
+                let host = scene.host
+                guard let state = host.presented, state === host.readyState, state.nsWindow === scene.window, host.materializationCount == 1,
+                      state.workspaceManager.activeWorkspaceID == scene.workspace.id, state.promptManager.activeComposeTabID == scene.workspace.activeComposeTabID,
+                      !state.mcpServer.windowToolsAreRequested, scene.window.isMiniaturized == (index > 0 && index != cell.targetIndex),
+                      scene.draft == "", scene.window.tabbingMode == .disallowed,
+                      (scene.window.tabbedWindows?.count ?? 0) <= 1, chromeMatches(scene),
+                      (editor(in: scene.window.contentView) == nil) == host.isAgentDetailDeferred else { throw WindowActivationFailure.topology }
+            }
+        }
+
+        private func validateInitialRealization(_ cell: WindowActivationCell, log: StartupPhaseLogTests.Recorder) throws {
+            let presentations = Dictionary(grouping: log.events("present")) { $0["window"] }
+            let creations = Dictionary(grouping: log.events("created")) { $0["window"] }
+            let attachments = Dictionary(grouping: log.events("attached")) { $0["window"] }
+            for (index, scene) in scenes.enumerated() {
+                let id = scene.host.windowID
+                let hidden = index > 0
+                let deferred = hidden && cell.fresh
+                guard scene.host.pendingRestorePlacement == nil, scene.host.state?.pendingRestorePlacement == nil,
+                      !scene.host.awaitingNativeTabs, presentations[id]?.count == 1, let first = presentations[id]?.first,
+                      first["native"] == scene.window.windowNumber, first["pending"] == 0, first["bound"] == 1,
+                      first["eligible"] == (hidden ? 1 : 0), first["mini"] == (hidden ? 1 : 0),
+                      first["deferred"] == (deferred ? 1 : 0), scene.host.isAgentDetailDeferred == deferred,
+                      scene.host.materializationCount == 1, scene.window.isMiniaturized == hidden else { throw WindowActivationFailure.placement }
+                let mounted = Set((attachments[id] ?? []).filter { $0["native"] == scene.window.windowNumber }.compactMap { $0["mount"] })
+                let views = creations[id] ?? []
+                let branches = views.filter { mounted.contains($0["mount"] ?? -1) }.compactMap { $0["branch"] }
+                guard branches.count(where: { $0 == AgentColumnWitness.Branch.sidebar.rawValue }) == 1 else { throw WindowActivationFailure.sidebar }
+                guard views.count == (deferred ? 1 : 2),
+                      branches.count(where: { $0 == AgentColumnWitness.Branch.detail.rawValue }) == (deferred ? 0 : 1)
+                else {
+                    throw WindowActivationFailure.detail
+                }
+            }
+            guard log.events("dismantled").isEmpty, log.events("deminiaturized").isEmpty else { throw WindowActivationFailure.placement }
+        }
+
+        /// Keep the census outside the timed path. Never read UI labels, draft strings or workspace names here.
+        private func recordCensus(_ log: StartupPhaseLogTests.Recorder, failure: WindowActivationFailure? = nil) throws {
+            let created = log.events("created")
+            func observed(_ count: Int) -> Any {
+                if StartupPhaseLog.tracesWindowLifecycle { return count }
+                return NSNull()
+            }
+            let evidence: [String: Any] = [
+                "scene": "hosted", "isolated": true, "live": scenes.compactMap(\.host.readyState).count,
+                "eligible": observed(log.events("present").count(where: { $0["eligible"] == 1 })),
+                "sidebars": observed(created.count(where: { $0["branch"] == AgentColumnWitness.Branch.sidebar.rawValue })),
+                "details": observed(created.count(where: { $0["branch"] == AgentColumnWitness.Branch.detail.rawValue })),
+                "sparkle_substitute": SparkleUpdaterManager.shared == nil, "toolbar_substitute": ContentViewToolbarContent.omitToolbarForTesting,
+                "accessory_substitute": WindowState.omitTitlebarAccessoryForTesting, "windows": scenes.map { chrome($0.window) },
+                "failure": failure?.rawValue ?? 0, "predicate": failure.map { String(describing: $0) } ?? "passed"
+            ]
+            try print("RPCE_WINDOW57_CENSUS " + String(decoding: JSONSerialization.data(withJSONObject: evidence), as: UTF8.self))
+        }
+
+        private func chrome(_ window: NSWindow) -> [String: Any] {
+            func name(_ object: AnyObject?) -> String {
+                guard let object else { return "" }
+                return String(describing: type(of: object)).prefix { $0 != "<" }.description
+            }
+            func hasTitle(_ view: NSView) -> Bool {
+                view is AgentChatOptionsButton || view.accessibilityIdentifier() == "AgentChatTitle" || view.subviews.contains(where: hasTitle)
+            }
+            let toolbar = window.toolbar
+            let items: [[String: Any]] = (toolbar?.items ?? []).map { item in
+                let centered = toolbar?.centeredItemIdentifiers.contains(item.itemIdentifier) == true
+                return [
+                    "id": item.itemIdentifier.rawValue,
+                    "class": name(item),
+                    "view": name(item.view),
+                    "placement": centered ? "principal" : (item.isNavigational ? "navigation" : "automatic"),
+                    "title": item.view.map(hasTitle) ?? false
+                ]
+            }
+            let accessories: [[String: Any]] = window.titlebarAccessoryViewControllers.map {
+                ["class": name($0), "layout": $0.layoutAttribute.rawValue]
+            }
+            return [
+                "identifier": toolbar?.identifier ?? "",
+                "class": name(toolbar),
+                "visible": toolbar?.isVisible == true,
+                "count": items.count,
+                "items": items,
+                "accessories": accessories
+            ]
+        }
+
+        /// NSWindow's number must name this process's real normal-layer surface before going to the Dock.
+        private func windowServerID(_ window: NSWindow) -> CGWindowID? {
+            guard let id = CGWindowID(exactly: window.windowNumber), id != kCGNullWindowID,
+                  let rows = CGWindowListCopyWindowInfo(.optionIncludingWindow, id) as? [[String: Any]], rows.count == 1,
+                  let row = rows.first, row[kCGWindowNumber as String] as? CGWindowID == id,
+                  row[kCGWindowOwnerPID as String] as? pid_t == getpid(), row[kCGWindowLayer as String] as? Int == 0,
+                  row[kCGWindowIsOnscreen as String] as? Bool == true else { return nil }
+            return id
+        }
+
+        private func chromeMatches(_ scene: Scene) -> Bool {
+            let hasToolbar = scene.window.toolbar?.items.isEmpty == false
+            let accessory = scene.host.presented?.agentTitlebarAccessory
+            let attached = scene.window.titlebarAccessoryViewControllers.contains { $0 === accessory }
+            return hasToolbar != ContentViewToolbarContent.omitToolbarForTesting && attached != WindowState.omitTitlebarAccessoryForTesting
+        }
+
+        private func editor(in view: NSView?) -> MentionTextView? {
+            guard let view else { return nil }
+            if let field = view as? MentionTextView, field.isEditable { return field }
+            for child in view.subviews {
+                if let field = editor(in: child) { return field }
+            }
+            return nil
+        }
+
+        private func minimize(_ window: NSWindow) async throws {
+            window.miniaturize(nil)
+            try await WindowActivationDriver.wait(failure: .placement) {
+                window.isMiniaturized && !window.isKeyWindow && !window.isMainWindow && !window.isVisible && !window.occlusionState.contains(.visible)
+            }
+        }
+
+        private func measure(_ cell: WindowActivationCell) async throws {
+            let scene = scenes[cell.targetIndex]
+            let target = scene.window
+            let field = try XCTUnwrap(editor(in: target.contentView))
+            guard let targetWindowID, windowServerID(target) == targetWindowID else { throw WindowActivationFailure.windowMapping }
+            guard field.string.isEmpty, target.makeFirstResponder(field) else { throw WindowActivationFailure.input }
+            let end = marker.utf16.count
+            let glyph = NSRange(location: end, length: 1)
+            field.insertText(marker + "m", replacementRange: field.selectedRange())
+            func caret(_ location: Int) -> NSRect {
+                field.firstRect(forCharacterRange: NSRange(location: location, length: 0), actualRange: nil)
+            }
+            let first = caret(0), left = caret(end), right = caret(end + 1)
+            let crop = first.union(right).insetBy(dx: -4, dy: -4).integral
+            guard first.height > 0, left.minX > first.minX, right.minX > left.minX,
+                  target.frame.contains(crop), target.screen?.visibleFrame.contains(crop) == true else { throw WindowActivationFailure.frame }
+            field.insertText("", replacementRange: glyph)
+            guard field.string == marker else { throw WindowActivationFailure.input }
+            let driver = try WindowActivationDriver()
+            defer { XCTAssertNoThrow(try driver.stop()) }
+            // The helper learns both real rendered templates outside the measured switches.
+            _ = try await driver.exchange("start", values: [
+                "window": Int(targetWindowID), "x": Int(crop.minX), "y": Int(crop.minY), "width": Int(crop.width), "height": Int(crop.height),
+                "left": Int((left.minX - crop.minX) * 2), "right": Int((right.minX - crop.minX) * 2)
+            ])
+            let calibration = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
+            field.insertText("m", replacementRange: NSRange(location: end, length: 0))
+            _ = try await driver.exchange("glyph", since: calibration)
+            for index in 0 ..< 10 {
+                guard field.string == marker + "m", target.firstResponder === field else { throw WindowActivationFailure.input }
+                let reset = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
+                field.insertText("", replacementRange: glyph)
+                guard field.string == marker, field.selectedRange() == NSRange(location: end, length: 0) else { throw WindowActivationFailure.input }
+                try await WindowActivationDriver.wait(failure: .draft) { scene.draft == self.marker }
+                _ = try await driver.exchange("cover", since: reset)
+                try await WindowActivationDriver.wait { !NSApp.isActive }
+                if cell.reveal {
+                    guard windowServerID(target) == targetWindowID else { throw WindowActivationFailure.windowMapping }
+                    try await minimize(target)
+                    guard scenes[0].window.isVisible, !scenes[0].window.isMiniaturized else { throw WindowActivationFailure.placement }
+                }
+                try await trial(index, cell: cell, driver: driver, field: field)
+            }
+        }
+
+        private func trial(_ index: Int, cell: WindowActivationCell, driver: WindowActivationDriver, field: NSTextView) async throws {
+            let scene = scenes[cell.targetIndex]
+            let target = scene.window
+            let native = try XCTUnwrap(targetWindowID)
+            let center = NotificationCenter.default
+            let token = Int.random(in: 1 ... Int(Int32.max))
+            let views = scenes.compactMap { $0.window.contentView as? HostingView }
+            guard views.count == cell.count else { throw WindowActivationFailure.topology }
+            let tracing = cell.contrast != "probes-off"
+            let trace = tracing ? WorkspaceRevealTrace() : nil
+            var sample = WindowActivationSample()
+            let observer = try XCTUnwrap(CFRunLoopObserverCreateWithHandler(nil, CFRunLoopActivity.beforeWaiting.rawValue, false, Int.max) { _, _ in
+                MainActor.assumeIsolated {
+                    let time = DispatchTime.now()
+                    sample.waiting = time.uptimeNanoseconds
+                    trace?.mark(.activationBeforeWaiting, at: time)
+                }
+            })
+            let will = center.publisher(for: NSApplication.willBecomeActiveNotification).sink { _ in
+                trace?.mark(.willActivate)
+                if cell.reveal {
+                    target.deminiaturize(nil)
+                    target.makeKeyAndOrderFront(nil)
+                }
+            }
+            let did = center.publisher(for: NSApplication.didBecomeActiveNotification).sink { _ in
+                let time = DispatchTime.now()
+                sample.didActivate(at: time.uptimeNanoseconds)
+                trace?.mark(.didActivate, at: time)
+                CFRunLoopAddObserver(CFRunLoopGetMain(), observer, .commonModes)
+            }
+            let change = center.publisher(for: NSText.didChangeNotification).sink { note in
+                let time = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
+                guard (note.object as? NSTextView) === field else {
+                    sample.failure = .draft
+                    return
+                }
+                guard sample.accepted == nil, sample.dispatched != nil, field.window === target, target.firstResponder === field,
+                      field.string.utf16.elementsEqual((self.marker + "m").utf16)
+                else {
+                    sample.failure = .input
+                    return
+                }
+                sample.accepted = time
+            }
+            defer {
+                will.cancel()
+                did.cancel()
+                change.cancel()
+                CFRunLoopObserverInvalidate(observer)
+                for view in views {
+                    view.passes = nil
+                }
+            }
+            let monitor = try XCTUnwrap(NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
+                MainActor.assumeIsolated {
+                    let time = DispatchTime.now()
+                    guard sample.dispatched == nil, event.cgEvent?.getIntegerValueField(.eventSourceUserData) == Int64(token),
+                          event.windowNumber == Int(native), event.window === target, target.isKeyWindow,
+                          target.firstResponder === field, event.characters == "m"
+                    else {
+                        sample.failure = .input
+                        return
+                    }
+                    sample.dispatched = time.uptimeNanoseconds
+                    if tracing {
+                        WorkspaceRevealTrace.firstInput(
+                            window: scene.host.windowID,
+                            number: target.windowNumber,
+                            timestamp: event.timestamp,
+                            at: time
+                        )
+                    }
+                }
+                return event
+            })
+            defer { NSEvent.removeMonitor(monitor) }
+            if tracing { for view in views {
+                view.passes = []
+            } }
+            let first = WindowActivationClock.read()
+            let reply: WindowActivationReply
+            do {
+                reply = try await driver.exchange("go", values: ["token": token])
+            } catch {
+                sample.failure = error as? WindowActivationFailure ?? .driver
+                reply = WindowActivationReply(nonce: "", phase: "go", start: nil, posted: nil, expose: nil, visible: nil, glyph: nil, ok: false)
+            }
+            let last = WindowActivationClock.read()
+            if cell.reveal, reply.expose == nil { sample.failure = sample.failure ?? .frame }
+            var layouts: [Int]?
+            if tracing, let start = reply.start, let end = reply.glyph, start <= end {
+                layouts = views.map { view in view.passes?.count(where: { (start ... end).contains($0) }) ?? 0 }
+            }
+            if !target.isKeyWindow || target.firstResponder !== field || field.window !== target || windowServerID(target) != native {
+                sample.failure = sample.failure ?? .windowMapping
+            }
+            for (ordinal, current) in scenes.enumerated() {
+                let expected = ordinal == cell.targetIndex ? marker + "m" : ""
+                if current.draft != expected || (ordinal == cell.targetIndex && field.string != expected) {
+                    sample.failure = sample.failure ?? .draft
+                }
+                if current.host.state?.workspaceManager.activeWorkspaceID != current.workspace.id ||
+                    current.host.state?.promptManager.activeComposeTabID != current.workspace.activeComposeTabID ||
+                    current.window.isMiniaturized != (ordinal > 0 && ordinal != cell.targetIndex) ||
+                    (ordinal == 0 && !current.window.isVisible)
+                {
+                    sample.failure = sample.failure ?? .topology
+                }
+            }
+            try print(sample.result(trial: index, reply: reply, from: first, to: last, layouts: layouts))
+            if let failure = sample.validate(reply, from: first, to: last) { throw failure }
+        }
+
+        private func closeScenes(_ owner: WindowStatesManager) async {
+            owner.restoreCoordinator.cancelForTermination()
+            owner.setTerminatingForTesting(true)
+            for scene in scenes.reversed() {
+                let host = scene.host
+                host.terminate()
+                scene.window.contentView = nil
+                host.attachWindow(nil)
+                scene.window.delegate = nil
+                if let state = host.state {
+                    owner.unregisterWindowState(state)
+                    await state.tearDown()
+                } else {
+                    owner.unregisterHost(host)
+                }
+                scene.window.close()
+            }
+            scenes.removeAll()
+        }
+    }
+#endif
