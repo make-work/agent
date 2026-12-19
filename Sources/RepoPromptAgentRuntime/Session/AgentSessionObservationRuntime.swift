@@ -110,6 +110,9 @@ package final class AgentSessionObservationRuntime {
 
     package init(scope: AgentSessionRuntimeStore.Scope) {
         self.scope = scope
+        scope.presentation.onTranscriptObserverAttached = { [weak self] session in
+            self?.scheduleDetachedQuietDisplayRefreshIfNeeded(for: session)
+        }
     }
 
     package func install(on session: AgentTabSession) {
@@ -246,7 +249,8 @@ package final class AgentSessionObservationRuntime {
         guard let scope, scope.sessions[session.tabID] === session, !scope.hasReleasedWriterClaims,
               !session.terminalCommitInProgress, session.derivedTranscriptSyncState == nil,
               !session.items.isEmpty || !session.transcript.turns.isEmpty,
-              !scope.presentation.isActivelyPresenting(session) else { return }
+              !scope.presentation.isActivelyPresenting(session),
+              scope.presentation.hasTranscriptObserver(for: session) else { return }
         session.pendingDerivedTranscriptRefreshReason = .liveMutation
         session.derivedTranscriptRefreshGeneration &+= 1
         let scheduledGeneration = session.derivedTranscriptRefreshGeneration

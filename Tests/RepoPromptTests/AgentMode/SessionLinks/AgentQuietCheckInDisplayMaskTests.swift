@@ -2241,6 +2241,48 @@ final class AgentQuietPublishedFrameTests: XCTestCase {
             await vm.test_retireAndCancelFixture()
         }
     }
+
+    func testUnobservedInactiveTabSkipsEagerMaskRebuildAndRefreshesWhenDetachedViewerAttaches() async throws {
+        let f = try await AgentSelfNoopTests.Fixture.assembled(agent: .antigravity)
+        let vm = f.window.agentModeViewModel, session = f.session
+        vm.test_setCurrentTabIDOverride(UUID())
+        let marker = AgentChatItem.laneUpdateAutoWake(wakeID: f.wakeID, acceptedAt: Date(), sequenceIndex: session.nextSequenceIndex)
+        XCTAssertTrue(session.appendAcceptedHostMarker(marker))
+        let thought = AgentChatItem.thinking("Private reasoning", sequenceIndex: session.nextSequenceIndex)
+        session.appendItem(thought)
+        let tool = try await f.appendProvedACPDeclaration()
+        vm.refreshDerivedTranscriptState(for: session, publishActivePresentation: false)
+        let members: Set<UUID> = [marker.id, thought.id, tool]
+        XCTAssertTrue(Set(session.workingTranscriptProjection.workingRows.map(\.id)).isDisjoint(with: members))
+
+        var rebuilds = 0
+        AgentTranscriptDebugInstrumentation.configure(.init(rebuildHandler: { _ in rebuilds += 1 }))
+        defer { AgentTranscriptDebugInstrumentation.reset() }
+        // Vetoing an unobserved inactive tab clears sync state without triggering an eager rebuild.
+        session.noteAcceptedStream(.init(type: "system", text: "Agent cancelled"), owner: f.owner)
+        XCTAssertNil(session.quietDisplayCandidate)
+        XCTAssertNil(session.derivedTranscriptSyncState)
+        await Task.yield()
+        await Task.yield()
+        XCTAssertEqual(rebuilds, 0, "Unobserved inactive tabs must not rebuild eagerly on mask change")
+
+        guard case let .unique(writer) = vm.runtimeSessionStore.resolveWriter(
+            workspaceID: f.endpoint.workspaceID, sessionID: f.endpoint.sessionID
+        ) else {
+            XCTFail("Expected unique runtime writer for assembled Antigravity fixture")
+            await vm.test_retireAndCancelFixture()
+            return
+        }
+        let viewer = AgentRunningSessionTranscript(writer: writer, title: "Late Detached Antigravity")
+        try await AsyncTestWait.waitUntil("late-attaching detached viewer refreshes stale inactive mask") {
+            await MainActor.run {
+                guard let rows = viewer.snapshot?.workingRows else { return false }
+                return members.isSubset(of: Set(rows.map(\.id)))
+            }
+        }
+        XCTAssertGreaterThan(rebuilds, 0)
+        await vm.test_retireAndCancelFixture()
+    }
 }
 
 @MainActor
