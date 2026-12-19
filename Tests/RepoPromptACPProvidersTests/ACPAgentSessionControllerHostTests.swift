@@ -1090,13 +1090,15 @@ final class ACPAgentSessionControllerHostTests: XCTestCase {
             }
             func remaining() -> Int {
                 // The numeric fd can already have been reused by another test.
-                descriptors.filter { endpoint in
+                descriptors.count(where: { endpoint in
                     var info = Darwin.stat()
                     return fstat(endpoint.fd, &info) == 0 && info.st_ino == endpoint.inode
-                }.count
+                })
             }
             let deadline = ContinuousClock.now + .seconds(2)
-            while remaining() > 0, ContinuousClock.now < deadline { await Task.yield() }
+            while remaining() > 0, ContinuousClock.now < deadline {
+                await Task.yield()
+            }
             withExtendedLifetime(process) { XCTAssertEqual(remaining(), 0, "unexpectedExit=\(unexpectedExit)") }
             let current = await controller.process
             XCTAssertNil(current)
