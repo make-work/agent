@@ -335,6 +335,27 @@ final class AgentSessionLinkTurnBudgetTests: XCTestCase {
         XCTAssertEqual((attrs[.size] as? NSNumber)?.intValue, 0, "Spend must never bootstrap a zero-byte DB file")
         try FileManager.default.removeItem(at: url)
 
+        // 2b. World-readable (0o755) parent directory or symlink ancestor fails closed with unsafeLocation
+        //     without creating or modifying anything.
+        let unsafeRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("TurnBudgetUnsafe-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: unsafeRoot) }
+        let unsafeParent = unsafeRoot.appendingPathComponent("public", isDirectory: true)
+        try FileManager.default.createDirectory(
+            at: unsafeParent,
+            withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o755]
+        )
+        let unsafeURL = unsafeParent.appendingPathComponent("continuity.sqlite")
+        FileManager.default.createFile(atPath: unsafeURL.path, contents: Data(), attributes: [.posixPermissions: 0o600])
+        let unsafeStore = OverseerContinuityStore(databaseURL: unsafeURL, profile: "test-profile")
+        XCTAssertThrowsError(try unsafeStore.spendTurn(pair: pair, limit: 2)) { error in
+            XCTAssertEqual(error as? OverseerContinuityError, .unsafeLocation)
+        }
+        XCTAssertThrowsError(try unsafeStore.readTurnUsage(pairs: [pair])) { error in
+            XCTAssertEqual(error as? OverseerContinuityError, .unsafeLocation)
+        }
+
         // 3. Existing continuity DB without `link_turn_usage_v1`: spend must fail closed without creating the table.
         _ = try store.engineSettings()
         XCTAssertFalse(try store.test_turnUsageTableExists())
@@ -396,6 +417,35 @@ final class AgentSessionLinkTurnBudgetTests: XCTestCase {
                 [
                     "CREATE TABLE link_turn_usage_v1 (session_a TEXT NOT NULL, session_b TEXT NOT NULL, used INTEGER NOT NULL CHECK(used >= 0), revision INTEGER NOT NULL CHECK(revision >= 0), PRIMARY KEY(session_a, session_b), CHECK(session_a < session_b)) STRICT",
                     "CREATE INDEX link_turn_usage_v1_session_b ON link_turn_usage_v1(session_b COLLATE NOCASE)"
+                ]
+            ),
+            (
+                "extra UNIQUE ON CONFLICT REPLACE",
+                [
+                    "CREATE TABLE link_turn_usage_v1 (session_a TEXT NOT NULL, session_b TEXT NOT NULL, used INTEGER NOT NULL CHECK(used >= 0), revision INTEGER NOT NULL CHECK(revision >= 0), PRIMARY KEY(session_a, session_b), UNIQUE(session_a) ON CONFLICT REPLACE, CHECK(session_a < session_b)) STRICT",
+                    "CREATE INDEX link_turn_usage_v1_session_b ON link_turn_usage_v1(session_b)"
+                ]
+            ),
+            (
+                "PRIMARY KEY ON CONFLICT IGNORE",
+                [
+                    "CREATE TABLE link_turn_usage_v1 (session_a TEXT NOT NULL, session_b TEXT NOT NULL, used INTEGER NOT NULL CHECK(used >= 0), revision INTEGER NOT NULL CHECK(revision >= 0), PRIMARY KEY(session_a, session_b) ON CONFLICT IGNORE, CHECK(session_a < session_b)) STRICT",
+                    "CREATE INDEX link_turn_usage_v1_session_b ON link_turn_usage_v1(session_b)"
+                ]
+            ),
+            (
+                "COLLATE NOCASE primary key column",
+                [
+                    "CREATE TABLE link_turn_usage_v1 (session_a TEXT COLLATE NOCASE NOT NULL, session_b TEXT NOT NULL, used INTEGER NOT NULL CHECK(used >= 0), revision INTEGER NOT NULL CHECK(revision >= 0), PRIMARY KEY(session_a, session_b), CHECK(session_a < session_b)) STRICT",
+                    "CREATE INDEX link_turn_usage_v1_session_b ON link_turn_usage_v1(session_b)"
+                ]
+            ),
+            (
+                "out-of-line extra UNIQUE index",
+                [
+                    "CREATE TABLE link_turn_usage_v1 (session_a TEXT NOT NULL, session_b TEXT NOT NULL, used INTEGER NOT NULL CHECK(used >= 0), revision INTEGER NOT NULL CHECK(revision >= 0), PRIMARY KEY(session_a, session_b), CHECK(session_a < session_b)) STRICT",
+                    "CREATE INDEX link_turn_usage_v1_session_b ON link_turn_usage_v1(session_b)",
+                    "CREATE UNIQUE INDEX link_turn_usage_v1_extra_unique ON link_turn_usage_v1(session_a)"
                 ]
             ),
             (

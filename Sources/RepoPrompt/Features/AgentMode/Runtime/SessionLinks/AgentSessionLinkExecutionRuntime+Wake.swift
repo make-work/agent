@@ -989,12 +989,13 @@ extension AgentSessionLinkExecutionRuntime {
             observerEndpoint: passive.observerEndpoint
         )
         for delivered in passive.receipt.deliveredStatuses {
-            guard AgentSessionLinkTurnBudgetWiring.basisMatchesPaidDebit(
-                .wakeRoutineStatus(reference: delivered.reference, targetSessionID: delivered.targetEndpoint.sessionID),
-                attempt: nil, claim: claim
-            ), delivered.isRoutineWakeEligible, selectedLanes[delivered.reference] != nil,
-            !snoozedReferences.contains(delivered.reference)
-            else { continue }
+            guard claim.isManualAutoWake || (
+                AgentSessionLinkTurnBudgetWiring.basisMatchesPaidDebit(
+                    .wakeRoutineStatus(reference: delivered.reference, targetSessionID: delivered.targetEndpoint.sessionID),
+                    attempt: nil, claim: claim
+                ) && delivered.isRoutineWakeEligible && selectedLanes[delivered.reference] != nil
+                    && !snoozedReferences.contains(delivered.reference)
+            ) else { continue }
             if context.inventory.items.contains(where: {
                 $0.targetSessionID == delivered.targetEndpoint.sessionID
                     && ($0.reference == nil || $0.reference == delivered.reference)
@@ -1002,13 +1003,17 @@ extension AgentSessionLinkExecutionRuntime {
                 return true
             }
         }
-        return AgentSessionLinkRuntimeBridge.shared.turnBudget.effectiveLimit() == 0
-            && snapshot.linkSetRevision == context.inventory.linkSetRevision
+        return snapshot.linkSetRevision == context.inventory.linkSetRevision
             && passive.includesUnattributedOverflow
-            && agentSessionLinkAllLiveLanesAdmitUnattributedOverflow(
-                snapshot,
-                selectedLanes: selectedLanes,
-                snoozedReferences: snoozedReferences
+            && (
+                claim.isManualAutoWake
+                    ? !context.inventory.items.isEmpty
+                    : AgentSessionLinkRuntimeBridge.shared.turnBudget.effectiveLimit() == 0
+                    && agentSessionLinkAllLiveLanesAdmitUnattributedOverflow(
+                        snapshot,
+                        selectedLanes: selectedLanes,
+                        snoozedReferences: snoozedReferences
+                    )
             )
     }
 

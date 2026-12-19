@@ -73,7 +73,10 @@ package final class OverseerContinuityStore: @unchecked Sendable {
         }
     #endif
 
-    func connection() throws -> SessionCatalogDatabase {
+    /// Validates the continuity database location (file URL, non-empty profile, no ancestor
+    /// symlinks outside `/var`/`/tmp`, private `0o700` owner-only parent directory, local mount).
+    /// When `createParentIfMissing` is `false`, never creates missing directories.
+    func validateLocation(createParentIfMissing: Bool) throws {
         guard databaseURL.isFileURL, !profile.isEmpty else { throw OverseerContinuityError.unsafeLocation }
         let parent = databaseURL.deletingLastPathComponent()
         var ancestor = parent
@@ -94,13 +97,19 @@ package final class OverseerContinuityStore: @unchecked Sendable {
                   (attributes[.ownerAccountID] as? NSNumber)?.uint32Value == getuid(),
                   ((attributes[.posixPermissions] as? NSNumber)?.intValue ?? 0) & 0o077 == 0
             else { throw OverseerContinuityError.unsafeLocation }
-        } else {
+        } else if createParentIfMissing {
             try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        } else {
+            throw OverseerTurnUsageError.storageUnavailable
         }
         var filesystem = statfs()
         guard statfs(parent.path, &filesystem) == 0, filesystem.f_flags & UInt32(MNT_LOCAL) != 0 else {
             throw OverseerContinuityError.unsafeLocation
         }
+    }
+
+    func connection() throws -> SessionCatalogDatabase {
+        try validateLocation(createParentIfMissing: true)
         if FileManager.default.fileExists(atPath: databaseURL.path) {
             let attributes = try FileManager.default.attributesOfItem(atPath: databaseURL.path)
             guard attributes[.type] as? FileAttributeType == .typeRegular,

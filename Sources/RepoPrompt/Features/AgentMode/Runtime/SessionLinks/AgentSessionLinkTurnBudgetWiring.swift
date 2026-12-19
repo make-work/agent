@@ -152,6 +152,21 @@ enum AgentSessionLinkTurnBudgetWiring {
         return .targetBusy
     }
 
+    /// Captures an immutable payment/policy guard for direct transactions whose async startup or
+    /// provider delivery may outlive the outer bridge `await`:
+    /// - If `dispatchID` already paid, it stays permitted permanently (even after `unregister`).
+    /// - If it was unpaid (admitted while `automaticLinkTurnLimit == 0`), it remains permitted
+    ///   ONLY while the effective limit stays `0`.
+    static func immutableDirectReleaseGuard(dispatchID: String?) -> @Sendable () -> Bool {
+        let wasPaid = dispatchID.map { paidDirectTransactionIDs.contains($0) } ?? false
+        if wasPaid { return { true } }
+        return {
+            MainActor.assumeIsolated {
+                AgentSessionLinkRuntimeBridge.shared.turnBudget.effectiveLimit() == 0
+            }
+        }
+    }
+
     static func populateMonitorTurnBudget(
         _ props: inout AgentMonitorPillProps,
         bridge: AgentSessionLinkRuntimeBridge
@@ -567,21 +582,31 @@ enum AgentSessionLinkTurnBudgetWiring {
             // Limit was enabled after admission basis froze with no paying pair; reevaluate cleanly.
             return .exhausted
         }
+        var boundClaim: AgentSessionLinkOutboundPromptClaim?
         let outcome = await turnBudget.spendTurn(
             pair: pair,
             logicalDispatchID: claim.dispatchID.rawValue,
-            cause: cause
+            cause: cause,
+            onDebitedBeforeRecovery: { debit in
+                if var current = session.oversight.pendingAutoWake, current.wakeID == wakeID {
+                    current.committedTurnBudgetDebit = debit
+                    session.oversight.pendingAutoWake = current
+                }
+                boundClaim = runtime.agentSessionLinkPromptClaimStore.attachTurnBudgetDebit(debit, to: claim) ?? claim
+            }
         )
         switch outcome {
         case .unlimited:
             return .proceed(claim)
         case let .debited(debit):
-            if var current = session.oversight.pendingAutoWake, current.wakeID == wakeID {
-                current.committedTurnBudgetDebit = debit
-                session.oversight.pendingAutoWake = current
+            if boundClaim == nil {
+                if var current = session.oversight.pendingAutoWake, current.wakeID == wakeID {
+                    current.committedTurnBudgetDebit = debit
+                    session.oversight.pendingAutoWake = current
+                }
+                boundClaim = runtime.agentSessionLinkPromptClaimStore.attachTurnBudgetDebit(debit, to: claim) ?? claim
             }
-            let bound = runtime.agentSessionLinkPromptClaimStore.attachTurnBudgetDebit(debit, to: claim) ?? claim
-            return .proceed(bound)
+            return .proceed(boundClaim ?? claim)
         case .exhausted:
             return .exhausted
         case .deletedSession, .unavailable:
@@ -834,12 +859,16 @@ extension AgentSessionLinkRuntimeBridge {
         republishPassiveNoticesForTurnBudget(sessionIDs: sessionIDs)
     }
 
-    func handleTurnBudgetPolicyChanged(newLimit: Int, previousLimit: Int) {
+    func handleTurnBudgetPolicyChanged(
+        newLimit: Int,
+        previousLimit: Int,
+        recoveredFromStorageWarning: Bool = false
+    ) {
         guard !isFrozenForTermination else { return }
         if let catalog = menuCatalog, !catalog.endpoints.isEmpty {
             requestMonitorProjectionRefresh(forExactObserverEndpoints: catalog.endpoints)
         }
-        if newLimit == 0 || (previousLimit > 0 && newLimit > previousLimit) {
+        if recoveredFromStorageWarning || newLimit == 0 || (previousLimit > 0 && newLimit > previousLimit) {
             notePendingSendTurnBudgetReleased(forPairs: nil)
             republishPassiveNoticesForTurnBudget(sessionIDs: nil)
         }

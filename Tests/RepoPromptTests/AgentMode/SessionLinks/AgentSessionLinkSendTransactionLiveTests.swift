@@ -1777,6 +1777,7 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
         settings.setAutomaticLinkTurnLimit(0, commit: false)
         defer {
             settings.setAutomaticLinkTurnLimit(previousLimit, commit: false)
+            AgentSessionLinkRuntimeBridge.shared.turnBudget.test_installBacking(InMemoryAgentSessionLinkTurnBudgetBacking())
             AgentSessionLinkRuntimeBridge.shared.turnBudget.test_resetCachedState()
         }
 
@@ -1804,6 +1805,7 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
         settings.setAutomaticLinkTurnLimit(0, commit: false)
         defer {
             settings.setAutomaticLinkTurnLimit(previousLimit, commit: false)
+            AgentSessionLinkRuntimeBridge.shared.turnBudget.test_installBacking(InMemoryAgentSessionLinkTurnBudgetBacking())
             AgentSessionLinkRuntimeBridge.shared.turnBudget.test_resetCachedState()
         }
 
@@ -1841,6 +1843,7 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
         settings.setAutomaticLinkTurnLimit(0, commit: false)
         defer {
             settings.setAutomaticLinkTurnLimit(previousLimit, commit: false)
+            AgentSessionLinkRuntimeBridge.shared.turnBudget.test_installBacking(InMemoryAgentSessionLinkTurnBudgetBacking())
             AgentSessionLinkRuntimeBridge.shared.turnBudget.test_resetCachedState()
         }
 
@@ -1876,6 +1879,7 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
         settings.setAutomaticLinkTurnLimit(0, commit: false)
         defer {
             settings.setAutomaticLinkTurnLimit(previousLimit, commit: false)
+            AgentSessionLinkRuntimeBridge.shared.turnBudget.test_installBacking(InMemoryAgentSessionLinkTurnBudgetBacking())
             AgentSessionLinkRuntimeBridge.shared.turnBudget.test_resetCachedState()
         }
 
@@ -1902,24 +1906,119 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
             XCTAssertFalse(fixture.events.contains(.providerControllerCreated))
         }
 
-        // 2. Enabling turn limit during compact's delivery flush withholds provider start cleanly.
-        let flushFixture = try makeFixture(claudeSupportsPhysicalSend: true)
-        flushFixture.session.providerSessionID = "claude-live-session"
-        flushFixture.driftHook.duringDeliveryFlush = {
-            settings.setAutomaticLinkTurnLimit(1, commit: false)
+        /// 2. Enabling turn limit POST-flush inside Claude's async startup task (after recorder acceptance
+        ///    and lease acquire, at `.providerInitializationStarted`) withholds the `/compact` write cleanly.
+        func installRoutedClaudeRunService(_ fixture: Fixture) {
+            fixture.viewModel.test_initializeRunService(
+                connectionPolicyInstaller: { _, _, _, _, _, _, _, runID, _, _, _, _, _ in
+                    if let runID { await MCPRoutingWaiter.notifyRouted(runID: runID) }
+                },
+                expectedPIDPolicyArmer: { _ in true }
+            )
+            let connectionID = UUID()
+            let endpoint = fixture.candidate.domainEndpoint
+            fixture.viewModel.test_agentSessionLinkAuthoritativeRunCatalogRouteToken = { runID, windowID, tabID in
+                guard windowID == endpoint.windowID, tabID == endpoint.tabID else { return nil }
+                return .init(
+                    runID: runID, observerEndpoint: endpoint, connectionID: connectionID,
+                    routingAuthorityGeneration: 1, connectionLifecycleGeneration: 1
+                )
+            }
+            fixture.viewModel.test_agentSessionLinkCurrentRunCatalogRouteToken = { token, tabID in
+                token.connectionID == connectionID && tabID == endpoint.tabID
+            }
         }
-        let flushOutcome = await flushFixture.viewModel.linkExecutionRuntime.agentSessionLinkPerformCompact(
-            to: flushFixture.candidate,
+
+        let asyncCompactFixture = try makeFixture(claudeSupportsPhysicalSend: true)
+        installRoutedClaudeRunService(asyncCompactFixture)
+        asyncCompactFixture.session.providerSessionID = "claude-live-session"
+        var compactBoundaryHit = false
+        asyncCompactFixture.viewModel.runService.testAtClaudeStartupBoundary = { boundary in
+            if boundary == .providerInitializationStarted {
+                compactBoundaryHit = true
+                settings.setAutomaticLinkTurnLimit(1, commit: false)
+            }
+        }
+        defer { asyncCompactFixture.viewModel.runService.testAtClaudeStartupBoundary = nil }
+        let asyncCompactOutcome = await asyncCompactFixture.viewModel.linkExecutionRuntime.agentSessionLinkPerformCompact(
+            to: asyncCompactFixture.candidate,
             request: compactRequest,
             liveness: { Self.liveLiveness },
             commitAuthorization: { .committed }
         )
-        guard case let .delivered(delivery) = flushOutcome else {
-            return XCTFail("Expected persisted-only compact delivery when limit enabled mid-flush, got \(flushOutcome)")
+        await asyncCompactFixture.session.agentTask?.value
+        XCTAssertTrue(compactBoundaryHit, "Expected Claude compact startup task to reach providerInitializationStarted")
+        if case .delivered = asyncCompactOutcome {
+            XCTAssertFalse(
+                asyncCompactFixture.events.contains(.providerMessageSent),
+                "Unchecked Claude compact must abort before controller.sendUserMessage when limit is enabled during async startup"
+            )
+        } else {
+            XCTFail("Expected durable delivery for post-flush compact, got \(asyncCompactOutcome)")
         }
-        XCTAssertEqual(delivery.deliveryState, .persisted)
-        XCTAssertFalse(flushFixture.events.contains(.providerControllerCreated))
-        XCTAssertFalse(flushFixture.events.contains(.providerMessageSent))
+
+        // 2b. Paid Claude compact completes through controller.sendUserMessage even after outer transaction
+        //     releases its composer claim and unregisters `dispatchID`.
+        settings.setAutomaticLinkTurnLimit(1, commit: false)
+        let paidCompactFixture = try makeFixture(claudeSupportsPhysicalSend: true)
+        installRoutedClaudeRunService(paidCompactFixture)
+        paidCompactFixture.session.providerSessionID = "live-send-stub"
+        let paidCompactDispatchID = "compact:paid-claude-\(UUID().uuidString)"
+        AgentSessionLinkTurnBudgetWiring.registerPaidDirectTransaction(paidCompactDispatchID)
+        var paidCompactRequest = compactRequest
+        paidCompactRequest.turnBudgetDispatchID = paidCompactDispatchID
+        _ = await paidCompactFixture.viewModel.linkExecutionRuntime.agentSessionLinkPerformCompact(
+            to: paidCompactFixture.candidate,
+            request: paidCompactRequest,
+            liveness: { Self.liveLiveness },
+            commitAuthorization: { .committed }
+        )
+        AgentSessionLinkTurnBudgetWiring.unregisterPaidDirectTransaction(paidCompactDispatchID)
+        try await AsyncTestWait.waitUntil("paid Claude compact sends /compact") {
+            paidCompactFixture.events.contains(.providerMessageSent)
+        }
+        await paidCompactFixture.viewModel.runService.cancelRun(
+            tabID: paidCompactFixture.tabID, session: paidCompactFixture.session, completion: .terminalTeardownCompleted
+        )
+
+        // 3. Same post-recorder Claude async startup guard for ordinary `send` (unpaid aborts; paid completes
+        //    even after outer bridge unregisters `dispatchID` before `agentTask` finishes).
+        settings.setAutomaticLinkTurnLimit(0, commit: false)
+        let unpaidSendFixture = try makeFixture(claudeSupportsPhysicalSend: true)
+        installRoutedClaudeRunService(unpaidSendFixture)
+        var sendBoundaryHit = false
+        unpaidSendFixture.viewModel.runService.testAtClaudeStartupBoundary = { boundary in
+            if boundary == .providerInitializationStarted {
+                sendBoundaryHit = true
+                settings.setAutomaticLinkTurnLimit(1, commit: false)
+            }
+        }
+        defer { unpaidSendFixture.viewModel.runService.testAtClaudeStartupBoundary = nil }
+        _ = await send(unpaidSendFixture, request: makeRequest())
+        await unpaidSendFixture.session.agentTask?.value
+        XCTAssertTrue(sendBoundaryHit)
+        XCTAssertFalse(
+            unpaidSendFixture.events.contains(.providerMessageSent),
+            "Unchecked Claude send must abort before controller.sendUserMessage when limit is enabled during async startup"
+        )
+
+        // Paid Claude send: even if outer bridge unregisters `dispatchID` before `agentTask` completes,
+        // the immutable guard keeps the paid send authorized through controller.sendUserMessage.
+        settings.setAutomaticLinkTurnLimit(1, commit: false)
+        let paidSendFixture = try makeFixture(claudeSupportsPhysicalSend: true)
+        installRoutedClaudeRunService(paidSendFixture)
+        let paidDispatchID = "send:paid-claude-\(UUID().uuidString)"
+        AgentSessionLinkTurnBudgetWiring.registerPaidDirectTransaction(paidDispatchID)
+        var paidRequest = makeRequest()
+        paidRequest.turnBudgetDispatchID = paidDispatchID
+        _ = await send(paidSendFixture, request: paidRequest)
+        AgentSessionLinkTurnBudgetWiring.unregisterPaidDirectTransaction(paidDispatchID)
+        try await AsyncTestWait.waitUntil("paid Claude send dispatches to provider") {
+            paidSendFixture.events.contains(.providerMessageSent)
+        }
+        await paidSendFixture.viewModel.runService.cancelRun(
+            tabID: paidSendFixture.tabID, session: paidSendFixture.session, completion: .terminalTeardownCompleted
+        )
     }
 }
 

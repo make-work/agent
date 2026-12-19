@@ -376,6 +376,114 @@ final class AgentSessionLinkSteerTransactionLiveTests: XCTestCase {
         }
     }
 
+    func testEnablingTurnLimitWhileWaitingInstructionSteerSuspendedInSerialGateWithdrawsWithoutResuming() async throws {
+        let settings = GlobalSettingsStore.shared
+        let previousLimit = settings.automaticLinkTurnLimit()
+        defer {
+            settings.setAutomaticLinkTurnLimit(previousLimit, commit: false)
+            AgentSessionLinkRuntimeBridge.shared.turnBudget.test_resetCachedState()
+        }
+
+        // 1. Unpaid steer admitted while limit == 0, then suspended in serial gate while user enables
+        //    limit = 1 -> must withdraw staged row and NEVER resume the waiting continuation!
+        settings.setAutomaticLinkTurnLimit(0, commit: false)
+        let unpaidFixture = try makeFixture()
+        let unpaidSession = unpaidFixture.session
+        unpaidSession.installRunID(UUID())
+        _ = unpaidSession.beginRunAttempt(source: "turn-budget-steer-unpaid")
+        unpaidSession.runState = .waitingForUser
+        let unpaidResumed = Task { @MainActor in
+            try await withCheckedThrowingContinuation { continuation in
+                installInstructionWaitForTest(
+                    session: unpaidSession,
+                    runtime: unpaidFixture.viewModel.linkExecutionRuntime,
+                    continuation: continuation
+                )
+            }
+        }
+        try await AsyncTestWait.waitUntil("unpaid waiting continuation") {
+            await MainActor.run { unpaidSession.instructionContinuation != nil }
+        }
+        let unpaidTicket = unpaidSession.codexDispatchSerialGate.issueTicket()
+        let unpaidAdmitted = await unpaidSession.codexDispatchSerialGate.awaitTurn(unpaidTicket)
+        XCTAssertTrue(unpaidAdmitted)
+        let unpaidSink = AgentSessionLinkManagedSteerSink()
+        let unpaidGuard = AgentSessionLinkTurnBudgetWiring.immutableDirectReleaseGuard(dispatchID: nil)
+        XCTAssertTrue(unpaidFixture.viewModel.submitNoncomposerSteer(
+            tabID: unpaidFixture.tabID,
+            session: unpaidSession,
+            displayText: "unpaid steer task",
+            turn: AgentNoncomposerTurn(
+                endpoint: unpaidFixture.candidate.domainEndpoint,
+                providerText: "unpaid steer task",
+                sink: unpaidSink,
+                turnBudgetReleaseIsCurrent: unpaidGuard
+            ),
+            route: .waitingInstruction
+        ))
+        XCTAssertTrue(unpaidSession.items.contains { $0.kind == .user })
+        // Enable positive turn limit while suspended behind the serial gate!
+        settings.setAutomaticLinkTurnLimit(1, commit: false)
+        unpaidSession.codexDispatchSerialGate.finish(unpaidTicket)
+        let unpaidOutcome = await unpaidSink.awaitOutcome(timeoutSeconds: 2)
+        guard case .notAccepted = unpaidOutcome else {
+            return XCTFail("Expected unpaid steer suspended across limit enablement to be withdrawn, got \(unpaidOutcome)")
+        }
+        XCTAssertFalse(unpaidSession.items.contains { $0.kind == .user }, "Withdrawn steer must roll back staged row")
+        XCTAssertNotNil(unpaidSession.instructionContinuation, "Withdrawn unpaid steer must NEVER resume waiting continuation")
+        unpaidSession.instructionContinuation?.resume(throwing: CancellationError())
+        unpaidSession.instructionWait = nil
+        _ = try? await unpaidResumed.value
+
+        // 2. Paid steer: even if outer bridge unregisters `dispatchID` while suspended in the serial gate
+        //    under limit = 1, the immutable payment guard lets the paid continuation resume cleanly!
+        settings.setAutomaticLinkTurnLimit(1, commit: false)
+        let paidFixture = try makeFixture()
+        let paidSession = paidFixture.session
+        paidSession.installRunID(UUID())
+        _ = paidSession.beginRunAttempt(source: "turn-budget-steer-paid")
+        paidSession.runState = .waitingForUser
+        let paidResumed = Task { @MainActor in
+            try await withCheckedThrowingContinuation { continuation in
+                installInstructionWaitForTest(
+                    session: paidSession,
+                    runtime: paidFixture.viewModel.linkExecutionRuntime,
+                    continuation: continuation
+                )
+            }
+        }
+        try await AsyncTestWait.waitUntil("paid waiting continuation") {
+            await MainActor.run { paidSession.instructionContinuation != nil }
+        }
+        let paidTicket = paidSession.codexDispatchSerialGate.issueTicket()
+        let paidAdmitted = await paidSession.codexDispatchSerialGate.awaitTurn(paidTicket)
+        XCTAssertTrue(paidAdmitted)
+        let paidDispatchID = "steer:paid-\(UUID().uuidString)"
+        AgentSessionLinkTurnBudgetWiring.registerPaidDirectTransaction(paidDispatchID)
+        let paidGuard = AgentSessionLinkTurnBudgetWiring.immutableDirectReleaseGuard(dispatchID: paidDispatchID)
+        AgentSessionLinkTurnBudgetWiring.unregisterPaidDirectTransaction(paidDispatchID)
+        let paidSink = AgentSessionLinkManagedSteerSink()
+        XCTAssertTrue(paidFixture.viewModel.submitNoncomposerSteer(
+            tabID: paidFixture.tabID,
+            session: paidSession,
+            displayText: "paid steer task",
+            turn: AgentNoncomposerTurn(
+                endpoint: paidFixture.candidate.domainEndpoint,
+                providerText: "paid steer task",
+                sink: paidSink,
+                turnBudgetReleaseIsCurrent: paidGuard
+            ),
+            route: .waitingInstruction
+        ))
+        paidSession.codexDispatchSerialGate.finish(paidTicket)
+        let paidOutcome = await paidSink.awaitOutcome(timeoutSeconds: 2)
+        guard case .delivered(.deliveredToWaitingInstruction) = paidOutcome else {
+            return XCTFail("Expected paid steer to resume waiting continuation, got \(paidOutcome)")
+        }
+        let response = try await paidResumed.value
+        XCTAssertEqual(response.text, "paid steer task")
+    }
+
     func testResidentCountsUseExactExistingBoardAndRefuseUnsettledMembership() throws {
         let fixture = try makeFixture()
         let endpoint = fixture.candidate.domainEndpoint

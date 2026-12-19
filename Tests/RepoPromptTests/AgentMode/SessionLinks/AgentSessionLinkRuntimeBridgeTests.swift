@@ -15564,7 +15564,9 @@ extension AgentSessionLinkRuntimeBridgeTests {
         XCTAssertEqual(compactUnavailable, .blocked(.turnBudgetUnavailable))
         XCTAssertNotNil(bridge.turnBudget.storageUnavailableDiagnostic)
 
-        // Storage recovery clears global warning AND republishes passive queues for other blocked observers.
+        // Storage recovery clears global warning AND republishes passive queues for the exact other
+        // blocked observer session (not merely repainting the resumed pair).
+        host.publishedPassiveNoticesByEndpoint.removeAll()
         let passivePubsBeforeRecovery = host.passiveNoticePublicationCount
         backing.setInjectedError(nil)
         let recoveredResume = await bridge.resumeTurnBudget(pair: pair, expectedRevision: 5, expectedUsed: 2)
@@ -15575,7 +15577,37 @@ extension AgentSessionLinkRuntimeBridgeTests {
             passivePubsBeforeRecovery,
             "Storage recovery must republish passive queues for blocked sessions, not only repaint UI"
         )
-        XCTAssertNotNil(host.publishedPassiveNoticesByEndpoint[otherObserver.domainEndpoint])
+        XCTAssertEqual(
+            host.publishedPassiveNoticesByEndpoint[otherObserver.domainEndpoint]?.observerEndpoint,
+            otherObserver.domainEndpoint,
+            "Storage recovery must republish the exact other blocked observer endpoint"
+        )
+
+        // Clearing a prior storage warning during a policy change MUST also republish blocked
+        // passive queues even when the limit is LOWERED (e.g. 3 -> 2).
+        settings.setAutomaticLinkTurnLimit(3, commit: false)
+        backing.setInjectedError(OverseerTurnUsageError.incompatibleSchema)
+        let otherPair = try XCTUnwrap(DomainAgentSessionLinkPairKey(otherObserver.sessionID, otherTarget.sessionID))
+        _ = await bridge.turnBudget.checkCapacityBeforeCutoff(pair: otherPair)
+        XCTAssertNotNil(bridge.turnBudget.storageUnavailableDiagnostic)
+        // Clear cached loadedPairs so lowering 3 -> 2 reads from storage and clears the warning.
+        bridge.turnBudget.test_resetCachedState()
+        backing.setInjectedError(OverseerTurnUsageError.incompatibleSchema)
+        _ = await bridge.turnBudget.checkCapacityBeforeCutoff(pair: otherPair)
+        XCTAssertNotNil(bridge.turnBudget.storageUnavailableDiagnostic)
+        backing.setInjectedError(nil)
+        host.publishedPassiveNoticesByEndpoint.removeAll()
+        settings.setAutomaticLinkTurnLimit(2, commit: false)
+        try await AsyncTestWait.waitUntil("lowered-limit storage recovery republishes other observer") {
+            await MainActor.run {
+                bridge.turnBudget.storageUnavailableDiagnostic == nil
+                    && host.publishedPassiveNoticesByEndpoint[otherObserver.domainEndpoint] != nil
+            }
+        }
+        XCTAssertEqual(
+            host.publishedPassiveNoticesByEndpoint[otherObserver.domainEndpoint]?.observerEndpoint,
+            otherObserver.domainEndpoint
+        )
 
         // Absent/uninitialized usage table under positive limit must NOT look healthy or clear warnings
         // or permit `when_sendable` past its cutoff.

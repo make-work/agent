@@ -58,6 +58,7 @@ final class AgentSessionLinkTurnBudgetCoordinator {
     #if DEBUG
         var test_beforeSpend: (@MainActor (DomainAgentSessionLinkPairKey) async -> Void)?
         var test_afterSpendBeforeReturn: (@MainActor (DomainAgentSessionLinkPairKey) async -> Void)?
+        var test_onStorageRecovered: (@MainActor () -> Void)?
     #endif
 
     init(
@@ -258,7 +259,8 @@ final class AgentSessionLinkTurnBudgetCoordinator {
     func spendTurn(
         pair: DomainAgentSessionLinkPairKey,
         logicalDispatchID: String,
-        cause: AgentSessionLinkTurnBudgetCause
+        cause: AgentSessionLinkTurnBudgetCause,
+        onDebitedBeforeRecovery: (@MainActor (AgentSessionLinkTurnBudgetDebit) -> Void)? = nil
     ) async -> SpendOutcome {
         let limit = effectiveLimit()
         guard limit > 0 else { return .unlimited }
@@ -288,20 +290,24 @@ final class AgentSessionLinkTurnBudgetCoordinator {
             case let .success(.debited(record)):
                 loadedPairs.insert(pair)
                 mergeRecordsMonotonically([record])
-                if postLimit > 0 {
-                    clearStorageWarning(reevaluateIfRecovered: true)
-                    if record.used >= postLimit {
-                        notifyPairHoldStateChanged(pair)
-                    }
-                }
-                return .debited(AgentSessionLinkTurnBudgetDebit(
+                let debit = AgentSessionLinkTurnBudgetDebit(
                     pair: pair,
                     logicalDispatchID: logicalDispatchID,
                     cause: cause,
                     committedRevision: record.revision,
                     usedAfterDebit: record.used,
                     effectiveLimitAtDebit: attemptLimit
-                ))
+                )
+                // Bind debit proof onto any preparing wake BEFORE storage-recovery republication
+                // so a synchronous passive snapshot refresh cannot cancel the just-paid sole payer.
+                onDebitedBeforeRecovery?(debit)
+                if postLimit > 0 {
+                    clearStorageWarning(reevaluateIfRecovered: true)
+                    if record.used >= postLimit {
+                        notifyPairHoldStateChanged(pair)
+                    }
+                }
+                return .debited(debit)
             case let .success(.exhausted(record)):
                 loadedPairs.insert(pair)
                 mergeRecordsMonotonically([record])
@@ -503,9 +509,10 @@ final class AgentSessionLinkTurnBudgetCoordinator {
             let pendingRead = writer.submitReadUsage(pairs: Array(missing))
             let result = await pendingRead.value()
             guard policyGeneration == capturedGeneration, effectiveLimit() == newLimit else { return }
+            var recoveredFromWarning = false
             switch result {
             case let .success(records):
-                clearStorageWarning()
+                recoveredFromWarning = clearStorageWarning()
                 for pair in missing {
                     loadedPairs.insert(pair)
                 }
@@ -513,12 +520,24 @@ final class AgentSessionLinkTurnBudgetCoordinator {
             case .failure:
                 recordStorageUnavailable(Self.warningMessage)
             }
-            reevaluateLiveSessionsAfterPolicyChange(newLimit: newLimit, previousLimit: previousLimit)
+            reevaluateLiveSessionsAfterPolicyChange(
+                newLimit: newLimit,
+                previousLimit: previousLimit,
+                recoveredFromStorageWarning: recoveredFromWarning
+            )
         }
     }
 
-    private func reevaluateLiveSessionsAfterPolicyChange(newLimit: Int, previousLimit: Int) {
-        bridge?.handleTurnBudgetPolicyChanged(newLimit: newLimit, previousLimit: previousLimit)
+    private func reevaluateLiveSessionsAfterPolicyChange(
+        newLimit: Int,
+        previousLimit: Int,
+        recoveredFromStorageWarning: Bool = false
+    ) {
+        bridge?.handleTurnBudgetPolicyChanged(
+            newLimit: newLimit,
+            previousLimit: previousLimit,
+            recoveredFromStorageWarning: recoveredFromStorageWarning
+        )
     }
 
     private func reevaluateAfterCapacityRestored(
@@ -556,6 +575,9 @@ final class AgentSessionLinkTurnBudgetCoordinator {
         bridge?.dismissPersistenceWarnings(ids: [Self.warningID])
         if reevaluateIfRecovered, effectiveLimit() > 0 {
             bridge?.handleTurnBudgetStorageRecovered()
+            #if DEBUG
+                test_onStorageRecovered?()
+            #endif
         }
         return true
     }

@@ -663,6 +663,7 @@ extension AgentSessionLinkExecutionRuntime {
             return .blocked(failure)
         }
         let workspaceID = command.identity.workspaceID
+        let immutableBudgetGuard = AgentSessionLinkTurnBudgetWiring.immutableDirectReleaseGuard(dispatchID: request.turnBudgetDispatchID)
 
         return await persistAndStartNoncomposerTurn(
             session: liveSession,
@@ -678,7 +679,7 @@ extension AgentSessionLinkExecutionRuntime {
             stopFence: stopFence,
             providerSwitchPreparation: switchPreparation,
             linkReference: .init(linkID: request.linkID, generation: request.linkGeneration),
-            startupIsCurrent: { AgentSessionLinkTurnBudgetWiring.permitsDirectLocalRelease(dispatchID: request.turnBudgetDispatchID) }
+            startupIsCurrent: { immutableBudgetGuard() }
         ) {
             let dispatchLiveness = liveness()
             guard self.agentSessionLinkLiveSession(matching: candidate) === liveSession,
@@ -686,7 +687,7 @@ extension AgentSessionLinkExecutionRuntime {
                   self.composerSubmitClaimIsCurrent(claim),
                   stopFence.permitsStart(of: liveSession),
                   self.commands.workspaceID(liveSession) == candidate.workspaceID,
-                  AgentSessionLinkTurnBudgetWiring.permitsDirectLocalRelease(dispatchID: request.turnBudgetDispatchID)
+                  immutableBudgetGuard()
             else { return false }
             return AgentSessionLinkDeliveryReadiness.failure(
                 snapshot: Self.agentSessionLinkDeliveryReadinessSnapshot(

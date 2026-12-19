@@ -263,6 +263,7 @@ extension AgentSessionLinkExecutionRuntime {
         //    never sends a message; Claude Code and an advertising ACP session receive exactly
         //    `/compact` through their ordinary run pipelines, so status, events, and (for Claude) the
         //    compaction boundary flow as for any turn.
+        let immutableBudgetGuard = AgentSessionLinkTurnBudgetWiring.immutableDirectReleaseGuard(dispatchID: request.turnBudgetDispatchID)
         let dispatch = await agentSessionLinkDispatchNativeCompact(
             session: liveSession,
             tabID: candidate.tabID,
@@ -274,7 +275,7 @@ extension AgentSessionLinkExecutionRuntime {
                       command.isCurrent,
                       current.permitsDelivery,
                       composerSubmitClaimIsCurrent(claim),
-                      AgentSessionLinkTurnBudgetWiring.permitsDirectLocalRelease(dispatchID: request.turnBudgetDispatchID)
+                      immutableBudgetGuard()
                 else { return false }
                 return AgentSessionLinkDeliveryReadiness.evaluate(
                     snapshot: AgentSessionLinkExecutionRuntime.agentSessionLinkDeliveryReadinessSnapshot(
@@ -284,7 +285,8 @@ extension AgentSessionLinkExecutionRuntime {
                         ignoresComposerSubmissionInFlight: true
                     )
                 ) == .ready && !Self.agentSessionLinkCompactHasQueuedProviderWork(liveSession)
-            }
+            },
+            postStartDispatchIsAllowed: immutableBudgetGuard
         )
         if dispatch == .notStarted {
             releaseComposerSubmitClaim(claim)
@@ -309,6 +311,7 @@ extension AgentSessionLinkExecutionRuntime {
         tabID: UUID,
         support: AgentSessionLinkCompactSupport,
         isStillAdmissible: @escaping @MainActor () -> Bool,
+        postStartDispatchIsAllowed: (@Sendable () -> Bool)? = nil,
         selfCompactDispatchID: AgentSelfCompactionDispatchID? = nil
     ) async -> AgentNativeCompactDispatchResult {
         guard let scope, session.tabID == tabID,
@@ -344,7 +347,10 @@ extension AgentSessionLinkExecutionRuntime {
                 selfCompactDispatchID: selfCompactDispatchID,
                 isClaudeOverflowRecovery: selfCompactDispatchID != nil && session.selfCompactState.active?.claudeOverflowHoldID != nil
             )
-            let recorder = AgentRunStartOutcomeRecorder(allowsStartup: mayDispatch)
+            let recorder = AgentRunStartOutcomeRecorder(
+                allowsStartup: mayDispatch,
+                allowsPostStartDispatch: postStartDispatchIsAllowed ?? { true }
+            )
             _ = await startAgentRun(
                 command: command,
                 initialMessage: providerCommand.providerText,

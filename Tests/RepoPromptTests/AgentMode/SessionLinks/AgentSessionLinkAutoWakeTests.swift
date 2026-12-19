@@ -11,6 +11,7 @@ import RepoPromptCodexProvider
 @testable import RepoPromptDomainRuntime
 import RepoPromptInstrumentation
 @testable import RepoPromptMCPServer
+import RepoPromptPersistence
 import RepoPromptRemoteProtocol
 import RepoPromptSettingsCore
 import RepoPromptTestSupport
@@ -8992,6 +8993,137 @@ final class AgentSessionLinkAutoWakeTests: XCTestCase {
         fixture.session.codexComputerUseArmingRequestID = nil
     }
 
+    func testSettledStrippedReplayHonorsManualWakeNowUnderPositiveTurnLimit() async throws {
+        let settings = GlobalSettingsStore.shared
+        let previousLimit = settings.automaticLinkTurnLimit()
+        settings.setAutomaticLinkTurnLimit(1, commit: false)
+        defer {
+            settings.setAutomaticLinkTurnLimit(previousLimit, commit: false)
+            AgentSessionLinkRuntimeBridge.shared.turnBudget.test_installBacking(InMemoryAgentSessionLinkTurnBudgetBacking())
+            AgentSessionLinkRuntimeBridge.shared.turnBudget.test_resetCachedState()
+        }
+
+        let fixture = try makeFixture()
+        let endpoint = try AgentSessionLinkEndpointTestSupport.endpoint(fixture.viewModel, tabID: fixture.tabID)
+        let sampleAttention = Self.attentionRequest(0)
+        let ref = sampleAttention.reference
+        let targetEp = sampleAttention.targetEndpoint
+        let lanes: [AgentSessionLinkPassiveStatusNotices.AutoWakeLane] = [
+            .init(reference: ref, targetEndpoint: targetEp, targetSessionID: targetEp.sessionID, isEffectivelySelected: false)
+        ]
+        let inventory = AgentSessionLinkPromptInventory(
+            observerSessionID: endpoint.sessionID,
+            linkSetRevision: 1,
+            items: [.init(targetSessionID: targetEp.sessionID, displayName: "Worker", capabilityNames: ["poll", "wait", "read", "send_when_idle", "manage"], reference: ref)]
+        )
+        fixture.viewModel.linkExecutionRuntime.agentSessionLinkPublishPromptInventory(inventory, to: endpoint)
+        // Manual `Wake now` works even when automatic wakes are off and positive turn limit is enabled.
+        fixture.session.oversight.autoWakeOnUpdates = false
+        fixture.session.runState = .running
+
+        let message = AgentSessionLinkPassiveStatusNotices.PendingOverseerMessage(
+            occurrence: .init(queueEpoch: Self.laneQueueEpoch, reference: ref, messageSequence: 1),
+            sourceEndpoint: targetEp,
+            observerEndpoint: endpoint,
+            queuedAt: Date(timeIntervalSince1970: 1_700_000_010),
+            body: "Manual overflow-paired message"
+        )
+        let preReceiptSnap = AgentSessionLinkPassiveStatusNotices.Snapshot(
+            observerEndpoint: endpoint,
+            queueEpoch: Self.laneQueueEpoch,
+            queueRevision: 1,
+            linkSetRevision: 1,
+            isEnabled: true,
+            isDeliverable: true,
+            entries: [],
+            attentionRequests: [],
+            overseerMessages: [message],
+            unacknowledgedOverflowCount: 1,
+            overflowProduced: 1,
+            autoWakeLanes: lanes
+        )
+        fixture.viewModel.linkExecutionRuntime.agentSessionLinkPublishPassiveStatusNotices(preReceiptSnap, to: endpoint)
+
+        let manualWakeID = UUID()
+        fixture.session.oversight.pendingAutoWake = AgentSessionLinkAutoWakeAttempt(
+            wakeID: manualWakeID,
+            observerEndpoint: endpoint,
+            queueEpoch: Self.laneQueueEpoch,
+            queueRevision: 1,
+            wakeFingerprint: preReceiptSnap.wakeEligibilityFingerprint,
+            admissionBasis: .manual,
+            attemptedFingerprint: nil,
+            physicalOutcome: .notAttempted,
+            phase: .preparingDispatch,
+            task: nil,
+            stopFence: AgentRunStartStopFence(session: fixture.session)
+        )
+        let claim = try XCTUnwrap(fixture.viewModel.linkExecutionRuntime.agentSessionLinkPromptClaim(
+            for: fixture.session,
+            dispatchID: .autoWake(wakeID: manualWakeID)
+        ))
+        XCTAssertTrue(claim.isManualAutoWake)
+        XCTAssertNil(claim.turnBudgetDebit)
+        XCTAssertEqual(claim.passive?.includesUnattributedOverflow, true)
+
+        XCTAssertTrue(fixture.viewModel.linkExecutionRuntime.agentSessionLinkAcquirePhysicalDispatch(
+            for: fixture.session,
+            dispatchID: claim.dispatchID
+        ))
+        fixture.viewModel.linkExecutionRuntime.acceptAgentSessionLinkDispatch(
+            session: fixture.session,
+            context: AgentSessionLinkDispatchContext(session: fixture.session, dispatchID: claim.dispatchID),
+            claim: claim
+        )
+        XCTAssertNil(fixture.session.oversight.pendingAutoWake)
+        let postReceiptSnap = AgentSessionLinkPassiveStatusNotices.Snapshot(
+            observerEndpoint: endpoint,
+            queueEpoch: Self.laneQueueEpoch,
+            queueRevision: 2,
+            linkSetRevision: 1,
+            isEnabled: true,
+            isDeliverable: true,
+            entries: [],
+            attentionRequests: [],
+            overseerMessages: [],
+            unacknowledgedOverflowCount: 0,
+            overflowProduced: 1,
+            autoWakeLanes: lanes
+        )
+        fixture.viewModel.linkExecutionRuntime.agentSessionLinkPublishPassiveStatusNotices(postReceiptSnap, to: endpoint)
+
+        fixture.viewModel.linkExecutionRuntime.test_agentSessionLinkOverseerMessageProof = { $0.fixtureWithdrawal }
+        let proof = await fixture.viewModel.linkExecutionRuntime.agentSessionLinkProveProviderInput(for: fixture.session, claim: claim)
+
+        // Arm Computer Use -> stripped settled manual Wake now replay must remain admissible under N=1!
+        fixture.session.codexComputerUseArmingRequestID = UUID()
+        let replay = fixture.viewModel.linkExecutionRuntime.agentSessionLinkHandoffAcceptedReplay(
+            for: fixture.session,
+            claim: claim,
+            proof: proof,
+            requiresLaneBatch: true
+        )
+        XCTAssertFalse(replay.mustAbortDispatch, "Manual Wake now stripped settled replay must remain admissible under N>0 with current membership")
+        XCTAssertFalse(replay.fragment?.contains("Manual overflow-paired message") == true)
+        XCTAssertNil(replay.claim?.overseerMessage)
+
+        // Revoking live membership must still fail closed even for manual Wake now.
+        let emptyInventory = AgentSessionLinkPromptInventory(
+            observerSessionID: endpoint.sessionID,
+            linkSetRevision: 1,
+            items: []
+        )
+        fixture.viewModel.linkExecutionRuntime.agentSessionLinkPublishPromptInventory(emptyInventory, to: endpoint)
+        let revokedReplay = fixture.viewModel.linkExecutionRuntime.agentSessionLinkHandoffAcceptedReplay(
+            for: fixture.session,
+            claim: claim,
+            proof: proof,
+            requiresLaneBatch: true
+        )
+        XCTAssertTrue(revokedReplay.mustAbortDispatch, "Manual Wake now stripped replay must still require live membership")
+        fixture.session.codexComputerUseArmingRequestID = nil
+    }
+
     func testSettledStrippedReplayRejectsIneligibleCoverageOnlyStatusHitchhiker() async throws {
         let fixture = try makeFixture()
         let endpoint = try AgentSessionLinkEndpointTestSupport.endpoint(fixture.viewModel, tabID: fixture.tabID)
@@ -15934,6 +16066,63 @@ extension AgentSessionLinkAutoWakeTests {
         let secondAdmission = runtime.agentSessionLinkAutoWakeAdmission(mixedSnapshot, session: session, endpoint: observer)
         XCTAssertFalse(secondAdmission.hasAdmissionBasis)
         XCTAssertEqual(secondAdmission.turnBudgetBlockedReason, .turnBudgetHeld)
+
+        // 5b. Concurrent failed unrelated read sets storage warning during N=1 preparation:
+        //     `spendTurn` recovers storage and triggers synchronous passive snapshot republication.
+        //     The paid debit proof MUST be bound onto `pendingAutoWake` BEFORE recovery republishes,
+        //     so the sole N=1 payer is NEVER cancelled or tombstoned!
+        session.oversight.pendingAutoWake = nil
+        _ = await AgentSessionLinkRuntimeBridge.shared.turnBudget.resumePair(
+            pair: pairAC, expectedRevision: 1, expectedUsed: 1
+        )
+        let unrelatedPair = try XCTUnwrap(DomainAgentSessionLinkPairKey(UUID(), UUID()))
+        backing.setInjectedError(OverseerTurnUsageError.incompatibleSchema)
+        _ = await AgentSessionLinkRuntimeBridge.shared.turnBudget.checkCapacityBeforeCutoff(pair: unrelatedPair)
+        XCTAssertNotNil(AgentSessionLinkRuntimeBridge.shared.turnBudget.storageUnavailableDiagnostic)
+        backing.setInjectedError(nil)
+
+        let recWakeID = UUID()
+        let recDispatchID = AgentSessionLinkPromptDispatchID.autoWake(wakeID: recWakeID)
+        var recAttempt = AgentSessionLinkAutoWakeAttempt(
+            wakeID: recWakeID,
+            observerEndpoint: observer,
+            queueEpoch: queueEpoch,
+            queueRevision: 2,
+            wakeFingerprint: mixedSnapshot.wakeEligibilityFingerprint,
+            admissionBasis: .purposefulOverseerMessage(msgC.occurrence),
+            attemptedFingerprint: nil,
+            physicalOutcome: .notAttempted,
+            phase: .preparingDispatch,
+            task: nil,
+            stopFence: AgentRunStartStopFence(session: session)
+        )
+        recAttempt.admittedTurnLimit = 1
+        recAttempt.payingTurnBudgetPair = pairAC
+        recAttempt.payingTurnBudgetPeerSessionID = targetC.sessionID
+        recAttempt.payingTurnBudgetCause = .wakeMessage(msgC.occurrence)
+        session.oversight.pendingAutoWake = recAttempt
+        let recClaim = try XCTUnwrap(runtime.agentSessionLinkDecoratedProviderText("", session: session, dispatchID: recDispatchID).claim)
+        var recoveryRepublished = false
+        var debitWasBoundDuringRecovery = false
+        AgentSessionLinkRuntimeBridge.shared.turnBudget.test_onStorageRecovered = {
+            recoveryRepublished = true
+            debitWasBoundDuringRecovery = session.oversight.pendingAutoWake?.committedTurnBudgetDebit != nil
+            runtime.agentSessionLinkPublishPassiveStatusNotices(mixedSnapshot, to: observer)
+        }
+        defer { AgentSessionLinkRuntimeBridge.shared.turnBudget.test_onStorageRecovered = nil }
+        let boundRecClaim = await AgentSessionLinkTurnBudgetWiring.debitAndBindAutoWake(
+            runtime: runtime, session: session, wakeID: recWakeID, endpoint: observer, claim: recClaim
+        )
+        AgentSessionLinkRuntimeBridge.shared.turnBudget.test_onStorageRecovered = nil
+        XCTAssertTrue(recoveryRepublished, "Expected spendTurn to trigger storage-recovery republication")
+        XCTAssertTrue(debitWasBoundDuringRecovery, "Paid debit proof MUST be bound onto pendingAutoWake BEFORE recovery republishes")
+        XCTAssertNotNil(boundRecClaim)
+        XCTAssertEqual(session.oversight.pendingAutoWake?.wakeID, recWakeID)
+        XCTAssertEqual(session.oversight.pendingAutoWake?.phase, .preparingDispatch)
+        XCTAssertTrue(
+            runtime.agentSessionLinkAcquireAutoWakePhysicalDispatch(for: session, dispatchID: recDispatchID),
+            "Paid N=1 wake surviving synchronous storage-recovery republication must physically dispatch"
+        )
 
         // 6. Accepted replay cannot substitute a different rendered routine status row when the paid
         //    message is stripped, and a different rendered routine lane cannot rescue a snoozed payer!

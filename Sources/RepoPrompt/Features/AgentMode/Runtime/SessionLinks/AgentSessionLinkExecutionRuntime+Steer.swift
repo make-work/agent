@@ -214,12 +214,10 @@ extension AgentSessionLinkExecutionRuntime {
             framing: .management
         )
         let sink = AgentSessionLinkManagedSteerSink()
+        let turnBudgetGuard = AgentSessionLinkTurnBudgetWiring.immutableDirectReleaseGuard(dispatchID: managedRequest.turnBudgetDispatchID)
         let turn = AgentSessionLinkManagedTurn(
-            candidate: candidate,
-            providerText: envelope,
-            attribution: managedRequest.attribution,
-            sink: sink,
-            liveness: liveness
+            candidate: candidate, providerText: envelope, attribution: managedRequest.attribution,
+            sink: sink, liveness: liveness, turnBudgetReleaseIsCurrent: turnBudgetGuard
         )
         let acceptedAt = Date()
         guard submitNoncomposerSteer(

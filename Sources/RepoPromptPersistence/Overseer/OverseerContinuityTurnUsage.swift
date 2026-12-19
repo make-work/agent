@@ -168,6 +168,9 @@ extension OverseerContinuityStore {
                 "INSERT INTO \(Self.turnUsageTableName)(session_a, session_b, used, revision) VALUES (?, ?, 1, 1)",
                 [.text(pair.sessionAString), .text(pair.sessionBString)]
             )
+            guard try db.integer("SELECT changes()") == 1 else {
+                throw OverseerTurnUsageError.incompatibleSchema
+            }
             return .debited(OverseerTurnUsageRecord(pair: pair, used: 1, revision: 1))
         }
     }
@@ -313,7 +316,7 @@ extension OverseerContinuityStore {
     // MARK: - Private helpers
 
     private func validateExistingReadOnlyFile() throws {
-        guard databaseURL.isFileURL, !profile.isEmpty else { throw OverseerContinuityError.unsafeLocation }
+        try validateLocation(createParentIfMissing: false)
         let attributes = try FileManager.default.attributesOfItem(atPath: databaseURL.path)
         guard attributes[.type] as? FileAttributeType == .typeRegular,
               (attributes[.ownerAccountID] as? NSNumber)?.uint32Value == getuid(),
@@ -373,52 +376,28 @@ extension OverseerContinuityStore {
         return db
     }
 
-    /// Strips SQL line (`-- ...`) and block (`/* ... */`) comments outside string/identifier
-    /// literals so commented-out text can never satisfy DDL CHECK-constraint verification.
-    private static func strippingSQLComments(_ sql: String) -> String {
-        var result = ""
-        result.reserveCapacity(sql.count)
+    private static let canonicalTurnUsageDDLTokens: [String] = [
+        "create", "table", turnUsageTableName, "(",
+        "session_a", "text", "not", "null", ",",
+        "session_b", "text", "not", "null", ",",
+        "used", "integer", "not", "null", "check", "(", "used", ">=", "0", ")", ",",
+        "revision", "integer", "not", "null", "check", "(", "revision", ">=", "0", ")", ",",
+        "primary", "key", "(", "session_a", ",", "session_b", ")", ",",
+        "check", "(", "session_a", "<", "session_b", ")",
+        ")", "strict"
+    ]
+
+    /// Tokenizes comment-stripped SQL DDL strictly for canonical equality comparison.
+    /// Rejects string literals, quoted identifiers, unclosed comments, or unexpected punctuation so
+    /// quoted fake CHECK text, extra UNIQUE / ON CONFLICT clauses, or non-BINARY collations cannot
+    /// masquerade as the canonical `link_turn_usage_v1` schema.
+    private static func canonicalDDLTokens(_ sql: String) -> [String]? {
         let chars = Array(sql)
+        var tokens: [String] = []
         var i = 0
-        var inSingle = false
-        var inDouble = false
         while i < chars.count {
             let c = chars[i]
-            if inSingle {
-                result.append(c)
-                if c == "'" {
-                    if i + 1 < chars.count, chars[i + 1] == "'" {
-                        result.append(chars[i + 1])
-                        i += 2
-                        continue
-                    }
-                    inSingle = false
-                }
-                i += 1
-                continue
-            }
-            if inDouble {
-                result.append(c)
-                if c == "\"" {
-                    if i + 1 < chars.count, chars[i + 1] == "\"" {
-                        result.append(chars[i + 1])
-                        i += 2
-                        continue
-                    }
-                    inDouble = false
-                }
-                i += 1
-                continue
-            }
-            if c == "'", !inDouble {
-                inSingle = true
-                result.append(c)
-                i += 1
-                continue
-            }
-            if c == "\"", !inSingle {
-                inDouble = true
-                result.append(c)
+            if c.isWhitespace {
                 i += 1
                 continue
             }
@@ -431,16 +410,41 @@ extension OverseerContinuityStore {
             }
             if c == "/", i + 1 < chars.count, chars[i + 1] == "*" {
                 i += 2
-                while i + 1 < chars.count, !(chars[i] == "*" && chars[i + 1] == "/") {
+                var closed = false
+                while i + 1 < chars.count {
+                    if chars[i] == "*", chars[i + 1] == "/" {
+                        i += 2
+                        closed = true
+                        break
+                    }
                     i += 1
                 }
-                i = min(i + 2, chars.count)
+                guard closed else { return nil }
                 continue
             }
-            result.append(c)
-            i += 1
+            if c == "(" || c == ")" || c == "," || c == "<" {
+                tokens.append(String(c))
+                i += 1
+                continue
+            }
+            if c == ">", i + 1 < chars.count, chars[i + 1] == "=" {
+                tokens.append(">=")
+                i += 2
+                continue
+            }
+            if c.isLetter || c.isNumber || c == "_" {
+                var word = ""
+                while i < chars.count, chars[i].isLetter || chars[i].isNumber || chars[i] == "_" {
+                    word.append(chars[i])
+                    i += 1
+                }
+                tokens.append(word.lowercased())
+                continue
+            }
+            // Reject quotes, semicolons, or any other punctuation not present in the canonical DDL.
+            return nil
         }
-        return result
+        return tokens
     }
 
     private func inspectTurnUsageSchema(in db: SessionCatalogDatabase) throws -> TurnUsageSchemaState {
@@ -459,20 +463,13 @@ extension OverseerContinuityStore {
         guard master.type == "table" else {
             return .incompatible
         }
-        // Require SQLite STRICT table semantics and all three CHECK constraints (`used >= 0`,
-        // `revision >= 0`, `session_a < session_b`) on comment-stripped DDL.
+        // Require SQLite STRICT table semantics and exact canonical table DDL (no extra UNIQUE /
+        // ON CONFLICT clauses, no non-BINARY PK collation, no quoted fake CHECK text).
         let strictFlags = try db.rows("PRAGMA table_list(\(Self.turnUsageTableName))") { row in
             SessionCatalogDatabase.integerValue(row, column: 5)
         }
-        guard strictFlags.first == 1 else {
-            return .incompatible
-        }
-        let normalizedSQL = Self.strippingSQLComments(master.sql)
-            .lowercased()
-            .filter { !$0.isWhitespace }
-        guard normalizedSQL.contains("check(used>=0)"),
-              normalizedSQL.contains("check(revision>=0)"),
-              normalizedSQL.contains("check(session_a<session_b)")
+        guard strictFlags.first == 1,
+              Self.canonicalDDLTokens(master.sql) == Self.canonicalTurnUsageDDLTokens
         else {
             return .incompatible
         }
@@ -506,13 +503,18 @@ extension OverseerContinuityStore {
         let indexes = try db.rows("PRAGMA index_list(\(Self.turnUsageTableName))") { row in
             try (
                 name: SessionCatalogDatabase.string(row, column: 1),
+                unique: SessionCatalogDatabase.integerValue(row, column: 2) != 0,
+                origin: SessionCatalogDatabase.string(row, column: 3).lowercased(),
                 partial: SessionCatalogDatabase.integerValue(row, column: 4) != 0
             )
         }
+        var hasValidPrimaryKeyIndex = false
         var hasSecondEndpointIndex = false
-        for index in indexes where !index.partial {
-            // Use `PRAGMA index_xinfo` to prove the leading key column is `session_b` with
-            // `BINARY` collation (rejecting NOCASE / non-BINARY indexes that force a SCAN).
+        for index in indexes {
+            // Reject any extra UNIQUE constraint or out-of-line UNIQUE index (e.g. ON CONFLICT REPLACE/IGNORE).
+            if index.unique, index.origin != "pk" {
+                return .incompatible
+            }
             let quoted = index.name.replacingOccurrences(of: "\"", with: "\"\"")
             let keyColumns = try db.rows("PRAGMA index_xinfo(\"\(quoted)\")") { row in
                 try (
@@ -522,15 +524,28 @@ extension OverseerContinuityStore {
                     isKey: SessionCatalogDatabase.integerValue(row, column: 5) != 0
                 )
             }
+            if index.origin == "pk" {
+                let pkKeys = keyColumns.filter(\.isKey).sorted { $0.seqno < $1.seqno }
+                guard pkKeys.count == 2,
+                      pkKeys[0].name == "session_a", pkKeys[0].collation == "BINARY",
+                      pkKeys[1].name == "session_b", pkKeys[1].collation == "BINARY"
+                else {
+                    return .incompatible
+                }
+                hasValidPrimaryKeyIndex = true
+                continue
+            }
+            guard !index.partial else { continue }
+            // Use `PRAGMA index_xinfo` to prove the leading key column is `session_b` with
+            // `BINARY` collation (rejecting NOCASE / non-BINARY indexes that force a SCAN).
             if let leading = keyColumns.first(where: { $0.seqno == 0 && $0.isKey }),
                leading.name == "session_b",
                leading.collation == "BINARY"
             {
                 hasSecondEndpointIndex = true
-                break
             }
         }
-        return hasSecondEndpointIndex ? .compatible : .incompatible
+        return (hasValidPrimaryKeyIndex && hasSecondEndpointIndex) ? .compatible : .incompatible
     }
 
     private func requireNeitherEndpointDeleted(pair: OverseerTurnUsagePair, in db: SessionCatalogDatabase) throws {

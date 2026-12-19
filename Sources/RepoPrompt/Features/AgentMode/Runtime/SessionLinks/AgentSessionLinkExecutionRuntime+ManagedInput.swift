@@ -123,9 +123,11 @@ extension AgentSessionLinkExecutionRuntime {
               (route != .claudeInterrupt && route != .acpQueued) || owner.execution != nil else { return false }
         guard admitsWorkflow(workflow, for: session), let receipt = AgentSessionRuntimeStore.WriterReceipt(command) else { return false }
         let resourcesAreCurrent = environment.resourcesAreCurrent
+        let budgetIsCurrent = turn.turnBudgetReleaseIsCurrent
+        guard budgetIsCurrent?() ?? true else { return false }
         let inputAdmission = AgentSessionProviderInputRuntime.Admission(isCurrent: { [weak session] in
             guard let session else { return false }
-            return receipt.disposition(for: session) == .current && resourcesAreCurrent()
+            return receipt.disposition(for: session) == .current && resourcesAreCurrent() && (budgetIsCurrent?() ?? true)
         }, ownsCleanup: { [weak session] in
             guard let session else { return false }
             return receipt.disposition(for: session) != .claimLost
@@ -217,7 +219,7 @@ extension AgentSessionLinkExecutionRuntime {
             )
             if !enqueueACPSteering(
                 steering, session: session, owner: owner, service: service,
-                admitted: { command.isCurrent && environment.resourcesAreCurrent() }
+                admitted: { command.isCurrent && environment.resourcesAreCurrent() && (budgetIsCurrent?() ?? true) }
             ) {
                 withdrawManagedInput(command: command, session: session, row: row, rollback: rollback, turn: turn)
             }
@@ -313,7 +315,8 @@ extension AgentSessionLinkExecutionRuntime {
             defer { session.codexDispatchSerialGate.finish(ticket) }
             var capturedWorkspace: AgentSessionProviderInputRuntime.WorkspaceSource?
             @MainActor func isCurrent() -> Bool {
-                command.isCurrent && environment.resourcesAreCurrent() && (capturedWorkspace?.isCurrent() ?? true)
+                command.isCurrent && environment.resourcesAreCurrent() && (turn.turnBudgetReleaseIsCurrent?() ?? true)
+                    && (capturedWorkspace?.isCurrent() ?? true)
                     && stopFence.permitsStart(of: session)
                     && agentSessionLinkObserverEndpoint(tabID: session.tabID) == turn.endpoint
                     && session.runState.isActive && session.activeRunOwnership == ownership
@@ -461,7 +464,7 @@ extension AgentSessionLinkExecutionRuntime {
         rollback: AgentTurnUserAnchorRollbackState, turn: AgentNoncomposerTurn, environment: ManagedInputEnvironment
     ) {
         dispatchWaitingInstruction(
-            command: command, text: text, environment: environment,
+            command: command, text: text, environment: environment, releaseIsCurrent: turn.turnBudgetReleaseIsCurrent,
             rejectInput: { [self] _ in
                 withdrawManagedInput(command: command, session: session, row: row, rollback: rollback, turn: turn)
             },
@@ -473,6 +476,7 @@ extension AgentSessionLinkExecutionRuntime {
         command: AgentSessionRuntimeStore.Command, text: String, attachments: [AgentFileAttachment] = [],
         taggedFiles: [AgentTaggedFileAttachment] = [], skipsSlashExpansion: Bool = false,
         localComposerCandidate: UUID? = nil, environment: ManagedInputEnvironment?, stop: AgentRunStartStopFence? = nil,
+        releaseIsCurrent: (@Sendable () -> Bool)? = nil,
         rejectInput: @escaping (String) -> Void, acceptInput: @escaping () -> Void
     ) {
         let owner = command.writer.scope
@@ -492,7 +496,8 @@ extension AgentSessionLinkExecutionRuntime {
             var capturedWorkspace: AgentSessionProviderInputRuntime.WorkspaceSource?
             @MainActor func isCurrent() -> Bool {
                 guard let waitID else { return false }
-                return command.isCurrent && (stop?.permitsStart(of: session) ?? true) && (environment?.resourcesAreCurrent() ?? true) && (capturedWorkspace?.isCurrent() ?? true)
+                return command.isCurrent && (stop?.permitsStart(of: session) ?? true) && (releaseIsCurrent?() ?? true)
+                    && (environment?.resourcesAreCurrent() ?? true) && (capturedWorkspace?.isCurrent() ?? true)
                     && ownsInstructionWait(command: command, waitID: waitID)
                     && (
                         ownership.map { session.isCurrentRunAttemptForCurrentBinding($0) && session.quietLedger.isOpen(owner: $0) }
@@ -570,7 +575,8 @@ extension AgentSessionLinkExecutionRuntime {
                       claim: monitoring.claim,
                       origin: .user,
                       inputProof: proof,
-                      undecoratedProviderText: augmented
+                      undecoratedProviderText: augmented,
+                      releaseIsCurrent: releaseIsCurrent
                   )
             else { reject()
                 return
