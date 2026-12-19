@@ -158,17 +158,145 @@ final class DomainUnavailableDocumentProofTests: XCTestCase {
         XCTAssertFalse(linked)
     }
 
-    func testTemporaryDocumentMustBeAdmittedByMetadataPolicy() async throws {
+    func testDebugMetadataPolicyAdmitsMissingTempDocumentAndBlocksProtectedReleaseRoots() async throws {
         let fixture = ProofFixture()
         defer { fixture.remove() }
-        let document = try await fixture.seedMissing()
-        for admitted in [true, false] {
-            let store = fixture.store(policyRoot: admitted ? fixture.root : fixture.storage)
-            let snapshot = await store.snapshot()
-            XCTAssertEqual(snapshot.unavailableWorkspaceIDs, [document.workspaceID])
-            let proven = await store.unavailableWorkspacesAreProvenAbsent([document.workspaceID])
-            XCTAssertEqual(proven, admitted)
+        let fm = FileManager.default
+        let home = fixture.root.appendingPathComponent("home", isDirectory: true)
+        let debugAppSupport = home.appendingPathComponent("Library/Application Support/RepoPrompt CE Debug", isDirectory: true)
+        let debugWorkspaces = debugAppSupport.appendingPathComponent("Workspaces", isDirectory: true)
+        let releaseStateRoot = home.appendingPathComponent("Library/Application Support/RepoPrompt CE", isDirectory: true)
+        let customReleaseRoot = fixture.root.appendingPathComponent("release-custom", isDirectory: true)
+        try fm.createDirectory(at: debugWorkspaces, withIntermediateDirectories: true)
+
+        let document = try fixture.document()
+        let seedStore = fixture.store(storage: debugAppSupport, workspaceStorage: debugWorkspaces)
+        let created = await seedStore.execute(.init(operationID: UUID(), origin: .standalone, command: .createWorkspace(document)))
+        XCTAssertEqual(created.disposition, .applied)
+        try fm.removeItem(at: document.fileURL.deletingLastPathComponent())
+
+        let debugConfig = fixture.configuration(
+            storage: debugAppSupport,
+            workspaceStorage: debugWorkspaces,
+            homeDirectory: home,
+            admittedRoots: [debugAppSupport, debugWorkspaces],
+            releaseCustomStorageRoots: [customReleaseRoot]
+        )
+        let policy = try XCTUnwrap(debugConfig.metadataPathPolicy)
+        // Real reads/writes still enforce outsideOwnedRoot on temporary paths.
+        XCTAssertThrowsError(try policy.validate(document.fileURL)) { error in
+            XCTAssertTrue(String(describing: error).contains("outsideOwnedRoot"), "\(error)")
         }
+
+        let persistence = DomainPersistenceCoordinator(configuration: debugConfig, identity: fixture.identity)
+        let store = DomainWorkspaceStore(authority: .init(identity: fixture.identity, persistence: persistence, metrics: .disabled))
+        let snapshot = await store.snapshot()
+        XCTAssertEqual(snapshot.unavailableWorkspaceIDs, [document.workspaceID])
+        let proven = await store.unavailableWorkspacesAreProvenAbsent([document.workspaceID])
+        XCTAssertTrue(proven)
+
+        // Direct paths targeting protected release roots (default or custom) must still fail closed.
+        let releaseDoc = releaseStateRoot.appendingPathComponent("Workspaces/gone/workspace.json")
+        let customReleaseDoc = customReleaseRoot.appendingPathComponent("gone/workspace.json")
+        for protectedURL in [releaseDoc, customReleaseDoc] {
+            XCTAssertThrowsError(try policy.validateReadOnlyNonReleasePath(protectedURL)) { error in
+                XCTAssertTrue(String(describing: error).contains("releaseAlias"), "\(error)")
+            }
+            let result = await persistence.unavailableDocumentsAreProvenAbsent([.init(
+                workspaceID: UUID(), fileURL: protectedURL, reason: "workspace_document_unavailable", fileMetadata: .missing
+            )])
+            XCTAssertFalse(result, protectedURL.path)
+        }
+
+        // Symlinks under temp pointing into a protected release root (live or dangling) must fail closed.
+        try fm.createDirectory(at: releaseStateRoot, withIntermediateDirectories: true)
+        let liveAlias = fixture.root.appendingPathComponent("alias-live-release")
+        try fm.createSymbolicLink(at: liveAlias, withDestinationURL: releaseStateRoot)
+        let liveAliasedDoc = liveAlias.appendingPathComponent("gone/workspace.json")
+        XCTAssertThrowsError(try policy.validateReadOnlyNonReleasePath(liveAliasedDoc)) { error in
+            XCTAssertTrue(String(describing: error).contains("releaseAlias"), "\(error)")
+        }
+        let liveAliasedResult = await persistence.unavailableDocumentsAreProvenAbsent([.init(
+            workspaceID: UUID(), fileURL: liveAliasedDoc, reason: "workspace_document_unavailable", fileMetadata: .missing
+        )])
+        XCTAssertFalse(liveAliasedResult)
+
+        // Dangling symlinks targeting a protected release root are also blocked by the lstat walk.
+        let danglingAlias = fixture.root.appendingPathComponent("alias-dangling-custom-release")
+        try fm.createSymbolicLink(at: danglingAlias, withDestinationURL: customReleaseRoot)
+        let danglingAliasedDoc = danglingAlias.appendingPathComponent("gone/workspace.json")
+        let danglingAliasedResult = await persistence.unavailableDocumentsAreProvenAbsent([.init(
+            workspaceID: UUID(), fileURL: danglingAliasedDoc, reason: "workspace_document_unavailable", fileMetadata: .missing
+        )])
+        XCTAssertFalse(danglingAliasedResult)
+    }
+
+    func testAbsentJournalDirectoryFallsBackToRuntimeRootAndFailsClosedOnInvalidState() async throws {
+        let fixture = ProofFixture()
+        defer { fixture.remove() }
+        let fm = FileManager.default
+        let document = try await fixture.seedMissing()
+        let journalDir = fixture.runtime.appendingPathComponent("working-journals", isDirectory: true)
+        try fm.removeItem(at: journalDir)
+        XCTAssertFalse(fm.fileExists(atPath: journalDir.path))
+
+        let store = fixture.store()
+        let snapshot = await store.snapshot()
+        XCTAssertEqual(snapshot.unavailableWorkspaceIDs, [document.workspaceID])
+        XCTAssertFalse(fm.fileExists(atPath: journalDir.path))
+
+        let provenWithoutJournalDir = await store.unavailableWorkspacesAreProvenAbsent([document.workspaceID])
+        XCTAssertTrue(provenWithoutJournalDir)
+        XCTAssertFalse(fm.fileExists(atPath: journalDir.path))
+
+        // Legacy profile where even runtimeRoot has not been created yet falls back to storageDirectory.
+        let legacyFixture = ProofFixture()
+        defer { legacyFixture.remove() }
+        try fm.createDirectory(at: legacyFixture.storage, withIntermediateDirectories: true)
+        let legacyMissingDoc = legacyFixture.root.appendingPathComponent("legacy-gone/workspace.json")
+        let legacyProven = await legacyFixture.persistence().unavailableDocumentsAreProvenAbsent([.init(
+            workspaceID: UUID(), fileURL: legacyMissingDoc, reason: "workspace_document_unavailable", fileMetadata: .missing
+        )])
+        XCTAssertTrue(legacyProven)
+        XCTAssertFalse(fm.fileExists(atPath: legacyFixture.runtime.path))
+
+        // Missing storageDirectory must fail closed even if a separate workspaceStorageDirectory exists.
+        let unmountedFixture = ProofFixture()
+        defer { unmountedFixture.remove() }
+        let separateWorkspaceRoot = unmountedFixture.root.appendingPathComponent("custom-workspaces", isDirectory: true)
+        try fm.createDirectory(at: separateWorkspaceRoot, withIntermediateDirectories: true)
+        let unmountedPersistence = unmountedFixture.persistence(workspaceStorage: separateWorkspaceRoot)
+        let unmountedDoc = unmountedFixture.root.appendingPathComponent("unmounted-gone/workspace.json")
+        let unmountedResult = await unmountedPersistence.unavailableDocumentsAreProvenAbsent([.init(
+            workspaceID: UUID(), fileURL: unmountedDoc, reason: "workspace_document_unavailable", fileMetadata: .missing
+        )])
+        XCTAssertFalse(unmountedResult)
+
+        // Regular file at working-journals/ must fail closed.
+        try Data("not-a-dir".utf8).write(to: journalDir)
+        let fileJournalDir = await store.unavailableWorkspacesAreProvenAbsent([document.workspaceID])
+        XCTAssertFalse(fileJournalDir)
+        try fm.removeItem(at: journalDir)
+
+        // Symlink at working-journals/ (dangling or to real dir) must fail closed.
+        let realTarget = fixture.root.appendingPathComponent("real-journals", isDirectory: true)
+        try fm.createSymbolicLink(at: journalDir, withDestinationURL: realTarget)
+        let danglingJournalLink = await store.unavailableWorkspacesAreProvenAbsent([document.workspaceID])
+        XCTAssertFalse(danglingJournalLink)
+        try fm.createDirectory(at: realTarget, withIntermediateDirectories: true)
+        let liveJournalLink = await store.unavailableWorkspacesAreProvenAbsent([document.workspaceID])
+        XCTAssertFalse(liveJournalLink)
+        try fm.removeItem(at: journalDir)
+
+        // Search-only (0o100: hits access(R_OK | X_OK)) and mode-000 (EACCES) runtimeRoot must fail closed.
+        try XCTSkipIf(geteuid() == 0, "Root can traverse mode 000/100 directories")
+        defer { _ = chmod(fixture.runtime.path, 0o700) }
+        XCTAssertEqual(chmod(fixture.runtime.path, 0o100), 0)
+        let searchOnlyRuntimeRoot = await store.unavailableWorkspacesAreProvenAbsent([document.workspaceID])
+        XCTAssertFalse(searchOnlyRuntimeRoot)
+        XCTAssertEqual(chmod(fixture.runtime.path, 0), 0)
+        let deniedRuntimeRoot = await store.unavailableWorkspacesAreProvenAbsent([document.workspaceID])
+        XCTAssertFalse(deniedRuntimeRoot)
     }
 
     func testOnlyLocalAbsoluteTemporaryURLsQualify() async throws {
@@ -191,6 +319,13 @@ final class DomainUnavailableDocumentProofTests: XCTestCase {
             )])
             XCTAssertTrue(result, root)
         }
+        // A single batch spanning multiple temporary roots (and repeated roots) reuses cached root checks.
+        let multiRootBatch: [DomainPersistenceBootstrap.UnavailableWorkspace] = (roots + roots).enumerated().map { index, root in
+            let url = URL(fileURLWithPath: "\(root)/\(unique)-batch-\(index)/gone/workspace.json", isDirectory: false)
+            return .init(workspaceID: UUID(), fileURL: url, reason: "workspace_document_unavailable", fileMetadata: .missing)
+        }
+        let multiRootResult = await persistence.unavailableDocumentsAreProvenAbsent(multiRootBatch)
+        XCTAssertTrue(multiRootResult)
         for raw in [
             "file:///Volumes/\(unique)/gone/workspace.json", "file://server/tmp/\(unique)/workspace.json",
             "file:tmp/\(unique)/workspace.json", "file:///tmp/\(unique)/../gone/workspace.json",
@@ -216,20 +351,54 @@ private struct ProofFixture {
         runtime.appendingPathComponent("working-journals/\(document.workspaceID.uuidString).json")
     }
 
-    func persistence(policyRoot: URL? = nil) -> DomainPersistenceCoordinator {
-        let configuration = DomainRuntimeConfiguration(
-            mode: .app, profileIdentifier: "proof", storageDirectory: storage,
+    func configuration(
+        storage: URL? = nil,
+        workspaceStorage: URL? = nil,
+        homeDirectory: URL? = nil,
+        admittedRoots: [URL]? = nil,
+        releaseCustomStorageRoots: [URL] = []
+    ) -> DomainRuntimeConfiguration {
+        let storageDir = storage ?? self.storage
+        return DomainRuntimeConfiguration(
+            mode: .app, profileIdentifier: "proof", storageDirectory: storageDir,
+            workspaceStorageDirectory: workspaceStorage ?? storageDir.appendingPathComponent("Workspaces", isDirectory: true),
             eventDirectory: root.appendingPathComponent("events"), temporaryDirectory: root,
             externalReloadInterval: nil,
-            metadataPathPolicy: policyRoot.map { admitted in
-                .init(locations: .init(identity: .repoPromptCE(.debug), homeDirectory: root, releaseCustomStorageRoots: []), roots: [admitted])
+            metadataPathPolicy: admittedRoots.map { roots in
+                .init(
+                    locations: .init(
+                        identity: .repoPromptCE(.debug),
+                        homeDirectory: homeDirectory ?? root,
+                        releaseCustomStorageRoots: releaseCustomStorageRoots
+                    ),
+                    roots: roots
+                )
             }
         )
-        return .init(configuration: configuration, identity: identity)
     }
 
-    func store(policyRoot: URL? = nil) -> DomainWorkspaceStore {
-        .init(authority: .init(identity: identity, persistence: persistence(policyRoot: policyRoot), metrics: .disabled))
+    func persistence(
+        storage: URL? = nil,
+        workspaceStorage: URL? = nil
+    ) -> DomainPersistenceCoordinator {
+        .init(
+            configuration: configuration(
+                storage: storage,
+                workspaceStorage: workspaceStorage
+            ),
+            identity: identity
+        )
+    }
+
+    func store(
+        storage: URL? = nil,
+        workspaceStorage: URL? = nil
+    ) -> DomainWorkspaceStore {
+        .init(authority: .init(
+            identity: identity,
+            persistence: persistence(storage: storage, workspaceStorage: workspaceStorage),
+            metrics: .disabled
+        ))
     }
 
     func document() throws -> DomainWorkspaceDocument {

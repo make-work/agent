@@ -397,6 +397,10 @@ package struct DomainPersistenceCoordinator {
         try configuration.metadataPathPolicy?.validate(url)
     }
 
+    private func validateReadOnlyNonReleasePath(_ url: URL) throws {
+        try configuration.metadataPathPolicy?.validateReadOnlyNonReleasePath(url)
+    }
+
     private func withValidatedLock<T>(at url: URL, cancellation: DomainBlockingCancellation?, _ body: () throws -> T) throws -> T {
         try validateMetadata(url)
         return try DomainPersistenceLock.withLock(at: url, cancellation: cancellation, body)
@@ -1007,13 +1011,16 @@ package struct DomainPersistenceCoordinator {
     func unavailableDocumentsAreProvenAbsent(_ candidates: [DomainPersistenceBootstrap.UnavailableWorkspace]) async -> Bool {
         do {
             return try await DomainBlockingIO.run { cancellation in
-                try validateMetadata(journalDirectory)
-                var directory = stat()
-                guard lstat(journalDirectory.path, &directory) == 0, directory.st_mode & S_IFMT == S_IFDIR else { return false }
+                guard let device = try absenceProofReferenceDevice() else { return false }
+                var verifiedTemporaryRoots: [String: String] = [:]
                 // Reject an uncertain batch before reading any potentially large working journals.
                 for candidate in candidates {
                     try cancellation.check()
-                    guard try hasMissingTemporaryParent(candidate.fileURL, device: directory.st_dev) else { return false }
+                    guard try hasMissingTemporaryParent(
+                        candidate.fileURL,
+                        device: device,
+                        verifiedRoots: &verifiedTemporaryRoots
+                    ) else { return false }
                 }
                 for candidate in candidates {
                     try cancellation.check()
@@ -1032,6 +1039,12 @@ package struct DomainPersistenceCoordinator {
                           journal.workingDocument == nil, journal.pendingSave == nil, journal.revisions.dirtyRevision == nil,
                           journal.revisions.workingRevision == journal.revisions.savedRevision else { return false }
                 }
+                var directory = stat()
+                if lstat(journalDirectory.path, &directory) == 0 {
+                    guard directory.st_mode & S_IFMT == S_IFDIR else { return false }
+                } else {
+                    guard errno == ENOENT else { return false }
+                }
                 return true
             }
         } catch {
@@ -1040,9 +1053,45 @@ package struct DomainPersistenceCoordinator {
         }
     }
 
+    private func absenceProofReferenceDevice() throws -> dev_t? {
+        try validateMetadata(journalDirectory)
+        let journalPath = journalDirectory.standardizedFileURL.path
+        let stopPath = configuration.storageDirectory.standardizedFileURL.path
+        var current = journalDirectory.standardizedFileURL
+        while true {
+            var info = stat()
+            if lstat(current.path, &info) == 0 {
+                guard info.st_mode & S_IFMT == S_IFDIR else { return nil }
+                if current.path != journalPath {
+                    try validateMetadata(current)
+                    guard access(current.path, R_OK | X_OK) == 0 else { return nil }
+                }
+                return info.st_dev
+            }
+            guard errno == ENOENT, current.path != stopPath else { return nil }
+            let parent = current.deletingLastPathComponent()
+            guard parent.path != current.path else { return nil }
+            current = parent
+        }
+    }
+
+    private func verifiedTemporaryRoot(_ root: String, device: dev_t) -> String? {
+        guard let resolved = realpath(root, nil) else { return nil }
+        defer { free(resolved) }
+        let ancestor = String(cString: resolved)
+        var info = stat()
+        guard ancestor == (root.hasPrefix("/private/") ? root : "/private" + root),
+              lstat(ancestor, &info) == 0, info.st_dev == device, info.st_mode & S_IFMT == S_IFDIR else { return nil }
+        return ancestor
+    }
+
     /// Only local macOS temporary storage qualifies. ENOENT elsewhere can mean an offline volume.
     /// Resolve the system alias alone; walk descendants without following even a dangling link.
-    private func hasMissingTemporaryParent(_ url: URL, device: dev_t) throws -> Bool {
+    private func hasMissingTemporaryParent(
+        _ url: URL,
+        device: dev_t,
+        verifiedRoots: inout [String: String]
+    ) throws -> Bool {
         let path = url.path
         guard url.isFileURL, url.baseURL == nil, path.hasPrefix("/"), !path.utf8.contains(0),
               url == URL(fileURLWithPath: path, isDirectory: false), path.hasSuffix("/workspace.json"),
@@ -1050,13 +1099,17 @@ package struct DomainPersistenceCoordinator {
         else { return false }
         let components = path.dropFirst(root.count + 1).split(separator: "/", omittingEmptySubsequences: false)
         guard components.count >= 2, !components.contains(where: { $0.isEmpty || $0 == "." || $0 == ".." }) else { return false }
-        try validateMetadata(url)
-        guard let resolved = realpath(root, nil) else { return false }
-        defer { free(resolved) }
-        var ancestor = String(cString: resolved)
+        try validateReadOnlyNonReleasePath(url)
+        let resolvedRoot: String
+        if let cached = verifiedRoots[root] {
+            resolvedRoot = cached
+        } else {
+            guard let verified = verifiedTemporaryRoot(root, device: device) else { return false }
+            verifiedRoots[root] = verified
+            resolvedRoot = verified
+        }
+        var ancestor = resolvedRoot
         var info = stat()
-        guard ancestor == (root.hasPrefix("/private/") ? root : "/private" + root),
-              lstat(ancestor, &info) == 0, info.st_dev == device, info.st_mode & S_IFMT == S_IFDIR else { return false }
         for component in components.dropLast() {
             let child = ancestor + "/" + component
             if lstat(child, &info) != 0 {
