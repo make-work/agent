@@ -3,6 +3,7 @@ import RepoPromptACPProviders
 import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
+import RepoPromptPersistence
 import RepoPromptSecureStorage
 import RepoPromptSettingsCore
 import RepoPromptShared
@@ -1795,6 +1796,130 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
             "Unchecked send must not launch provider work after turn limit is enabled during flush"
         )
         XCTAssertFalse(fixture.events.contains(.providerMessageSent))
+    }
+
+    func testEnablingTurnLimitDuringAsyncProviderStartupWithholdsSend() async throws {
+        let settings = GlobalSettingsStore.shared
+        let previousLimit = settings.automaticLinkTurnLimit()
+        settings.setAutomaticLinkTurnLimit(0, commit: false)
+        defer {
+            settings.setAutomaticLinkTurnLimit(previousLimit, commit: false)
+            AgentSessionLinkRuntimeBridge.shared.turnBudget.test_resetCachedState()
+        }
+
+        let provider = AgentSessionLinkCapturingACPProvider(
+            providerID: .antigravity,
+            commandPath: "/usr/bin/false",
+            environment: [:]
+        )
+        let fixture = try makeFixture(acpProvider: provider)
+        fixture.session.selectedAgent = .antigravity
+        var augmentationReached = false
+        fixture.viewModel.test_afterProviderInputAugmentation = {
+            augmentationReached = true
+            // Limit enabled AFTER persistence flush, during async provider startup preparation.
+            settings.setAutomaticLinkTurnLimit(1, commit: false)
+        }
+        defer { fixture.viewModel.test_afterProviderInputAugmentation = nil }
+
+        let outcome = await send(fixture, request: makeRequest())
+        XCTAssertTrue(augmentationReached)
+        guard case let .delivered(delivery) = outcome else {
+            return XCTFail("Expected persisted-only delivery when limit enabled during async startup, got \(outcome)")
+        }
+        XCTAssertEqual(delivery.deliveryState, .persisted)
+        XCTAssertFalse(
+            fixture.events.contains(.providerControllerCreated),
+            "Unchecked send must not launch provider work after turn limit is enabled during async startup"
+        )
+        XCTAssertFalse(fixture.events.contains(.providerMessageSent))
+    }
+
+    func testUnpaidDirectSendClassifiesNewlyEnabledPolicyAndStorageUnavailableAccurately() async throws {
+        let settings = GlobalSettingsStore.shared
+        let previousLimit = settings.automaticLinkTurnLimit()
+        settings.setAutomaticLinkTurnLimit(0, commit: false)
+        defer {
+            settings.setAutomaticLinkTurnLimit(previousLimit, commit: false)
+            AgentSessionLinkRuntimeBridge.shared.turnBudget.test_resetCachedState()
+        }
+
+        // 1. Newly enabled limit with unheld pair -> retryable `.targetBusy`, NOT false `.turnBudgetExhausted`.
+        let fixture1 = try makeFixture()
+        let newlyEnabled = await send(fixture1, request: makeRequest(), commit: {
+            settings.setAutomaticLinkTurnLimit(5, commit: false)
+            return .committed
+        })
+        XCTAssertEqual(newlyEnabled, .blocked(.targetBusy))
+        XCTAssertTrue(fixture1.session.items.isEmpty)
+
+        // 2. Storage unavailable while limit is enabled -> `.turnBudgetUnavailable`, NOT `.turnBudgetExhausted`.
+        settings.setAutomaticLinkTurnLimit(0, commit: false)
+        let brokenBacking = InMemoryAgentSessionLinkTurnBudgetBacking()
+        brokenBacking.setInjectedError(OverseerTurnUsageError.incompatibleSchema)
+        let coordinator = AgentSessionLinkRuntimeBridge.shared.turnBudget
+        coordinator.test_installBacking(brokenBacking)
+        let fixture2 = try makeFixture()
+        let pair2 = try XCTUnwrap(DomainAgentSessionLinkPairKey(Self.observerEndpoint.sessionID, fixture2.candidate.sessionID))
+        let unavailable = await send(fixture2, request: makeRequest(), commit: {
+            settings.setAutomaticLinkTurnLimit(2, commit: false)
+            _ = await coordinator.checkCapacityBeforeCutoff(pair: pair2)
+            return .committed
+        })
+        XCTAssertEqual(unavailable, .blocked(.turnBudgetUnavailable))
+        XCTAssertTrue(fixture2.session.items.isEmpty)
+    }
+
+    func testRealCompactPropagatesTurnBudgetRefusalsAndWithholdsUncheckedStartup() async throws {
+        let settings = GlobalSettingsStore.shared
+        let previousLimit = settings.automaticLinkTurnLimit()
+        settings.setAutomaticLinkTurnLimit(0, commit: false)
+        defer {
+            settings.setAutomaticLinkTurnLimit(previousLimit, commit: false)
+            AgentSessionLinkRuntimeBridge.shared.turnBudget.test_resetCachedState()
+        }
+
+        let compactRequest = AgentSessionLinkCompactRequest(
+            linkID: UUID(),
+            linkGeneration: 1,
+            observerEndpoint: Self.observerEndpoint,
+            observerDisplayName: "Observer"
+        )
+
+        // 1. Real `agentSessionLinkPerformCompact` propagates `.turnBudgetExhausted` and `.turnBudgetUnavailable`
+        //    directly from `commitAuthorization` (never collapsing them to `.linkRevoked`).
+        for expected in [AgentSessionLinkSendCommitOutcome.turnBudgetExhausted, .turnBudgetUnavailable] {
+            let fixture = try makeFixture()
+            fixture.session.providerSessionID = "claude-live-session"
+            let outcome = await fixture.viewModel.linkExecutionRuntime.agentSessionLinkPerformCompact(
+                to: fixture.candidate,
+                request: compactRequest,
+                liveness: { Self.liveLiveness },
+                commitAuthorization: { expected }
+            )
+            XCTAssertEqual(outcome, .blocked(expected.refusal))
+            XCTAssertTrue(fixture.session.items.isEmpty)
+            XCTAssertFalse(fixture.events.contains(.providerControllerCreated))
+        }
+
+        // 2. Enabling turn limit during compact's delivery flush withholds provider start cleanly.
+        let flushFixture = try makeFixture(claudeSupportsPhysicalSend: true)
+        flushFixture.session.providerSessionID = "claude-live-session"
+        flushFixture.driftHook.duringDeliveryFlush = {
+            settings.setAutomaticLinkTurnLimit(1, commit: false)
+        }
+        let flushOutcome = await flushFixture.viewModel.linkExecutionRuntime.agentSessionLinkPerformCompact(
+            to: flushFixture.candidate,
+            request: compactRequest,
+            liveness: { Self.liveLiveness },
+            commitAuthorization: { .committed }
+        )
+        guard case let .delivered(delivery) = flushOutcome else {
+            return XCTFail("Expected persisted-only compact delivery when limit enabled mid-flush, got \(flushOutcome)")
+        }
+        XCTAssertEqual(delivery.deliveryState, .persisted)
+        XCTAssertFalse(flushFixture.events.contains(.providerControllerCreated))
+        XCTAssertFalse(flushFixture.events.contains(.providerMessageSent))
     }
 }
 

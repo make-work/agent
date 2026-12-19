@@ -887,6 +887,8 @@ package struct AgentSessionLinkOutboundPromptClaim: Hashable {
     package var managedMetadataRequirements: [DomainAgentSessionManagedObservationRequirement] = []
     /// Committed automatic turn debit bound to this claim across reentry, fallback, and accepted replay.
     package var turnBudgetDebit: AgentSessionLinkTurnBudgetDebit?
+    /// True when this claim originated from an explicit user `Wake now`, preserved across settled replay.
+    package var isManualAutoWake: Bool = false
 
     /// Whether final provider-input release (including accepted replay) requires an async proof pass.
     package var requiresProviderInputProof: Bool {
@@ -953,6 +955,7 @@ package struct AgentSessionLinkOutboundPromptClaim: Hashable {
         )
         copy.managedMetadataRequirements = managedMetadataRequirements
         copy.turnBudgetDebit = turnBudgetDebit
+        copy.isManualAutoWake = isManualAutoWake
         return copy
     }
 
@@ -1329,6 +1332,7 @@ package final class AgentSessionLinkOutboundPromptClaimStore {
         allowsOverseerMessages: Bool = true,
         allowsPeerMessages: Bool = true,
         allowedOverseerMessageSourceSessionID: UUID? = nil,
+        isManualAutoWake: Bool = false,
         decorateLocalInputs: (AgentSessionLinkPromptRenderResult) -> AgentSessionLinkLocalInputDecoration? = { _ in nil },
         inventoryGuidanceRevision: UInt64 = AgentSessionLinkPrompts.currentInventoryGuidanceRevision,
         render: (AgentSessionLinkPromptRenderRequest) -> AgentSessionLinkPromptRenderResult
@@ -1605,6 +1609,7 @@ package final class AgentSessionLinkOutboundPromptClaimStore {
             claim.managedMetadataRequirements = offered.filter { seen.insert($0).inserted }
         }
         claim.localInput = decorateLocalInputs(rendered)
+        claim.isManualAutoWake = isManualAutoWake || (state.pending[dispatchID]?.isManualAutoWake == true)
         if let previousDebit = state.pending[dispatchID]?.turnBudgetDebit,
            previousDebit.logicalDispatchID == dispatchID.rawValue
         {

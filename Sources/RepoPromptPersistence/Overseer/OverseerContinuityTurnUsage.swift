@@ -49,6 +49,7 @@ package enum OverseerTurnResumeOutcome: Equatable {
 }
 
 package enum OverseerTurnUsageError: Error, Equatable {
+    case storageUnavailable
     case incompatibleSchema
     case invalidCount
     case deletedSession
@@ -82,13 +83,14 @@ extension OverseerContinuityStore {
     }
 
     /// Indexed point reads for visible or pending pairs. Never creates the database file, table,
-    /// or missing pair rows.
+    /// or missing pair rows. Fails closed with `.storageUnavailable` if storage or
+    /// `link_turn_usage_v1` has not been bootstrapped yet.
     package func readTurnUsage(pairs: [OverseerTurnUsagePair]) throws -> [OverseerTurnUsageRecord] {
         guard !pairs.isEmpty else { return [] }
         try acquireAccess()
         defer { Self.accessLock.unlock() }
         guard FileManager.default.fileExists(atPath: databaseURL.path) else {
-            return []
+            throw OverseerTurnUsageError.storageUnavailable
         }
         try validateExistingReadOnlyFile()
         let db = try SessionCatalogDatabase(url: databaseURL, readOnly: true)
@@ -96,13 +98,16 @@ extension OverseerContinuityStore {
         try db.execute("BEGIN")
         defer { try? db.execute("ROLLBACK") }
         let version = try Int(db.integer("PRAGMA user_version") ?? 0)
-        guard version == 1 else { throw OverseerContinuityError.incompatibleSchema(version) }
+        guard version == 1 else {
+            if version == 0 { throw OverseerTurnUsageError.storageUnavailable }
+            throw OverseerContinuityError.incompatibleSchema(version)
+        }
         guard try db.rows("SELECT profile FROM profile_state WHERE singleton=1", map: { try SessionCatalogDatabase.string($0) }).first == profile else {
             throw OverseerContinuityError.profileMismatch
         }
         switch try inspectTurnUsageSchema(in: db) {
         case .absent:
-            return []
+            throw OverseerTurnUsageError.storageUnavailable
         case .incompatible:
             throw OverseerTurnUsageError.incompatibleSchema
         case .compatible:
@@ -119,8 +124,8 @@ extension OverseerContinuityStore {
     }
 
     /// Atomically debits one automatic turn for `pair` if `used < limit`.
-    /// Never creates missing storage or `link_turn_usage_v1` — table creation is restricted to
-    /// enablement and enabled startup (`ensureTurnUsageTable`).
+    /// Never creates missing storage, bootstraps an uninitialized/zero-byte DB, or creates
+    /// `link_turn_usage_v1` — creation is restricted strictly to `ensureTurnUsageTable()`.
     /// Does not advance `profile_state.revision` or append an `operations` receipt.
     package func spendTurn(pair: OverseerTurnUsagePair, limit: Int) throws -> OverseerTurnSpendOutcome {
         guard limit > 0, let limit64 = Int64(exactly: limit) else {
@@ -128,13 +133,15 @@ extension OverseerContinuityStore {
         }
         try acquireAccess()
         defer { Self.accessLock.unlock() }
-        guard FileManager.default.fileExists(atPath: databaseURL.path) else {
-            throw OverseerTurnUsageError.incompatibleSchema
-        }
-        let db = try connection()
+        let db = try existingTurnUsageConnection()
         return try transaction(db) {
-            guard try inspectTurnUsageSchema(in: db) == .compatible else {
+            switch try inspectTurnUsageSchema(in: db) {
+            case .absent:
+                throw OverseerTurnUsageError.storageUnavailable
+            case .incompatible:
                 throw OverseerTurnUsageError.incompatibleSchema
+            case .compatible:
+                break
             }
             try requireNeitherEndpointDeleted(pair: pair, in: db)
             if let current = try readUsageRow(pair: pair, in: db) {
@@ -167,18 +174,16 @@ extension OverseerContinuityStore {
 
     /// Resets every nonzero usage row touching `sessionID` using two separate indexed endpoint
     /// predicates in a single transaction, bumping each modified row's revision.
+    /// Fails closed with `.storageUnavailable` if storage or `link_turn_usage_v1` is absent.
     package func resetTurnUsage(forSession sessionID: UUID) throws -> [OverseerTurnUsageRecord] {
         try acquireAccess()
         defer { Self.accessLock.unlock() }
-        guard FileManager.default.fileExists(atPath: databaseURL.path) else {
-            return []
-        }
-        let db = try connection()
+        let db = try existingTurnUsageConnection()
         let endpoint = sessionID.uuidString
         return try transaction(db) {
             switch try inspectTurnUsageSchema(in: db) {
             case .absent:
-                return []
+                throw OverseerTurnUsageError.storageUnavailable
             case .incompatible:
                 throw OverseerTurnUsageError.incompatibleSchema
             case .compatible:
@@ -214,6 +219,7 @@ extension OverseerContinuityStore {
 
     /// Compare-and-swap reset for one held pair. Compares the current pair, displayed revision,
     /// and held count (`used >= limit`) before resetting just that pair and bumping its revision.
+    /// Fails closed with `.storageUnavailable` if storage or `link_turn_usage_v1` is absent.
     package func resumeTurnUsage(
         pair: OverseerTurnUsagePair,
         expectedRevision: Int64,
@@ -225,14 +231,11 @@ extension OverseerContinuityStore {
         }
         try acquireAccess()
         defer { Self.accessLock.unlock() }
-        guard FileManager.default.fileExists(atPath: databaseURL.path) else {
-            return .stale(current: nil)
-        }
-        let db = try connection()
+        let db = try existingTurnUsageConnection()
         return try transaction(db) {
             switch try inspectTurnUsageSchema(in: db) {
             case .absent:
-                return .stale(current: nil)
+                throw OverseerTurnUsageError.storageUnavailable
             case .incompatible:
                 throw OverseerTurnUsageError.incompatibleSchema
             case .compatible:
@@ -339,6 +342,107 @@ extension OverseerContinuityStore {
         }
     }
 
+    /// Opens an already-initialized continuity database read-write WITHOUT `SQLITE_OPEN_CREATE`
+    /// and WITHOUT bootstrapping a zero-byte or `user_version == 0` file.
+    private func existingTurnUsageConnection() throws -> SessionCatalogDatabase {
+        guard FileManager.default.fileExists(atPath: databaseURL.path) else {
+            throw OverseerTurnUsageError.storageUnavailable
+        }
+        try validateExistingReadOnlyFile()
+        let db = try SessionCatalogDatabase(url: databaseURL, readOnly: false, createIfMissing: false)
+        let version = try Int(db.integer("PRAGMA user_version") ?? 0)
+        guard version == 1 else {
+            if version == 0 { throw OverseerTurnUsageError.storageUnavailable }
+            throw OverseerContinuityError.incompatibleSchema(version)
+        }
+        guard try db.rows("SELECT profile FROM profile_state WHERE singleton=1", map: { try SessionCatalogDatabase.string($0) }).first == profile else {
+            throw OverseerContinuityError.profileMismatch
+        }
+        try db.execute("PRAGMA busy_timeout = 250")
+        let journal = try db.rows("PRAGMA journal_mode = DELETE") { try SessionCatalogDatabase.string($0) }.first
+        try db.execute("PRAGMA synchronous = EXTRA")
+        try db.execute("PRAGMA fullfsync = ON")
+        try db.execute("PRAGMA foreign_keys = ON")
+        try db.execute("PRAGMA trusted_schema = OFF")
+        guard journal == "delete", try db.integer("PRAGMA synchronous") == 3,
+              try db.integer("PRAGMA fullfsync") == 1, try db.integer("PRAGMA foreign_keys") == 1,
+              try db.rows("PRAGMA locking_mode", map: { try SessionCatalogDatabase.string($0) }).first == "normal"
+        else {
+            throw OverseerContinuityError.unsupportedEngineSettings
+        }
+        return db
+    }
+
+    /// Strips SQL line (`-- ...`) and block (`/* ... */`) comments outside string/identifier
+    /// literals so commented-out text can never satisfy DDL CHECK-constraint verification.
+    private static func strippingSQLComments(_ sql: String) -> String {
+        var result = ""
+        result.reserveCapacity(sql.count)
+        let chars = Array(sql)
+        var i = 0
+        var inSingle = false
+        var inDouble = false
+        while i < chars.count {
+            let c = chars[i]
+            if inSingle {
+                result.append(c)
+                if c == "'" {
+                    if i + 1 < chars.count, chars[i + 1] == "'" {
+                        result.append(chars[i + 1])
+                        i += 2
+                        continue
+                    }
+                    inSingle = false
+                }
+                i += 1
+                continue
+            }
+            if inDouble {
+                result.append(c)
+                if c == "\"" {
+                    if i + 1 < chars.count, chars[i + 1] == "\"" {
+                        result.append(chars[i + 1])
+                        i += 2
+                        continue
+                    }
+                    inDouble = false
+                }
+                i += 1
+                continue
+            }
+            if c == "'", !inDouble {
+                inSingle = true
+                result.append(c)
+                i += 1
+                continue
+            }
+            if c == "\"", !inSingle {
+                inDouble = true
+                result.append(c)
+                i += 1
+                continue
+            }
+            if c == "-", i + 1 < chars.count, chars[i + 1] == "-" {
+                i += 2
+                while i < chars.count, chars[i] != "\n" {
+                    i += 1
+                }
+                continue
+            }
+            if c == "/", i + 1 < chars.count, chars[i + 1] == "*" {
+                i += 2
+                while i + 1 < chars.count, !(chars[i] == "*" && chars[i + 1] == "/") {
+                    i += 1
+                }
+                i = min(i + 2, chars.count)
+                continue
+            }
+            result.append(c)
+            i += 1
+        }
+        return result
+    }
+
     private func inspectTurnUsageSchema(in db: SessionCatalogDatabase) throws -> TurnUsageSchemaState {
         let masterRows = try db.rows(
             "SELECT type, COALESCE(sql, '') FROM sqlite_master WHERE name = ?",
@@ -356,14 +460,14 @@ extension OverseerContinuityStore {
             return .incompatible
         }
         // Require SQLite STRICT table semantics and all three CHECK constraints (`used >= 0`,
-        // `revision >= 0`, `session_a < session_b`).
+        // `revision >= 0`, `session_a < session_b`) on comment-stripped DDL.
         let strictFlags = try db.rows("PRAGMA table_list(\(Self.turnUsageTableName))") { row in
             SessionCatalogDatabase.integerValue(row, column: 5)
         }
         guard strictFlags.first == 1 else {
             return .incompatible
         }
-        let normalizedSQL = master.sql
+        let normalizedSQL = Self.strippingSQLComments(master.sql)
             .lowercased()
             .filter { !$0.isWhitespace }
         guard normalizedSQL.contains("check(used>=0)"),
@@ -377,20 +481,24 @@ extension OverseerContinuityStore {
             let type: String
             let notNull: Bool
             let pk: Int64
+            let hidden: Int64
         }
-        let columns = try db.rows("PRAGMA table_info(\(Self.turnUsageTableName))") { row in
+        // Use `PRAGMA table_xinfo` so hidden, virtual generated, and stored generated columns are
+        // visible and fail closed.
+        let columns = try db.rows("PRAGMA table_xinfo(\(Self.turnUsageTableName))") { row in
             try ColumnSpec(
                 name: SessionCatalogDatabase.string(row, column: 1),
                 type: SessionCatalogDatabase.string(row, column: 2).uppercased(),
                 notNull: SessionCatalogDatabase.integerValue(row, column: 3) != 0,
-                pk: SessionCatalogDatabase.integerValue(row, column: 5)
+                pk: SessionCatalogDatabase.integerValue(row, column: 5),
+                hidden: SessionCatalogDatabase.integerValue(row, column: 6)
             )
         }
         let expected: [ColumnSpec] = [
-            ColumnSpec(name: "session_a", type: "TEXT", notNull: true, pk: 1),
-            ColumnSpec(name: "session_b", type: "TEXT", notNull: true, pk: 2),
-            ColumnSpec(name: "used", type: "INTEGER", notNull: true, pk: 0),
-            ColumnSpec(name: "revision", type: "INTEGER", notNull: true, pk: 0)
+            ColumnSpec(name: "session_a", type: "TEXT", notNull: true, pk: 1, hidden: 0),
+            ColumnSpec(name: "session_b", type: "TEXT", notNull: true, pk: 2, hidden: 0),
+            ColumnSpec(name: "used", type: "INTEGER", notNull: true, pk: 0, hidden: 0),
+            ColumnSpec(name: "revision", type: "INTEGER", notNull: true, pk: 0, hidden: 0)
         ]
         guard columns == expected else {
             return .incompatible
@@ -403,12 +511,21 @@ extension OverseerContinuityStore {
         }
         var hasSecondEndpointIndex = false
         for index in indexes where !index.partial {
-            // Quote index identifier defensively; validate it leads with `session_b`.
+            // Use `PRAGMA index_xinfo` to prove the leading key column is `session_b` with
+            // `BINARY` collation (rejecting NOCASE / non-BINARY indexes that force a SCAN).
             let quoted = index.name.replacingOccurrences(of: "\"", with: "\"\"")
-            let indexedColumns = try db.rows("PRAGMA index_info(\"\(quoted)\")") { row in
-                try SessionCatalogDatabase.string(row, column: 2)
+            let keyColumns = try db.rows("PRAGMA index_xinfo(\"\(quoted)\")") { row in
+                try (
+                    seqno: SessionCatalogDatabase.integerValue(row, column: 0),
+                    name: try? SessionCatalogDatabase.string(row, column: 2),
+                    collation: SessionCatalogDatabase.string(row, column: 4).uppercased(),
+                    isKey: SessionCatalogDatabase.integerValue(row, column: 5) != 0
+                )
             }
-            if indexedColumns.first == "session_b" {
+            if let leading = keyColumns.first(where: { $0.seqno == 0 && $0.isKey }),
+               leading.name == "session_b",
+               leading.collation == "BINARY"
+            {
                 hasSecondEndpointIndex = true
                 break
             }

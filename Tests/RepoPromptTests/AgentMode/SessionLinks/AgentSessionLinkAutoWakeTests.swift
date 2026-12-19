@@ -15917,7 +15917,11 @@ extension AgentSessionLinkAutoWakeTests {
         let boundN1Claim = try XCTUnwrap(rawBoundN1Claim)
         XCTAssertEqual(boundN1Claim.turnBudgetDebit?.usedAfterDebit, 1)
         XCTAssertTrue(AgentSessionLinkRuntimeBridge.shared.turnBudget.isKnownHeld(pair: pairAC))
+        // Snapshot republication while the paid N=1 wake is still `.preparingDispatch` must NOT cancel it.
+        runtime.agentSessionLinkPublishPassiveStatusNotices(mixedSnapshot, to: observer)
         let paidN1Attempt = try XCTUnwrap(session.oversight.pendingAutoWake)
+        XCTAssertEqual(paidN1Attempt.wakeID, n1WakeID)
+        XCTAssertEqual(paidN1Attempt.phase, .preparingDispatch)
         XCTAssertTrue(
             runtime.agentSessionLinkAutoWakeAttemptIsStillEligible(paidN1Attempt, session: session),
             "Paid N=1 last-credit wake must NOT self-block at eligibility check"
@@ -16021,6 +16025,39 @@ extension AgentSessionLinkAutoWakeTests {
             "Stripping the paid message on accepted replay must not substitute rendered routine status rows"
         )
 
+        // 6a-manual. Settled accepted replay of a manual `Wake now` (after `pendingAutoWake` clears)
+        //            must keep honoring the manual exemption even when turn limit > 0 and debit is nil.
+        session.oversight.pendingAutoWake = nil
+        let manualWakeID = UUID()
+        let manualDispatchID = AgentSessionLinkPromptDispatchID.autoWake(wakeID: manualWakeID)
+        session.oversight.pendingAutoWake = AgentSessionLinkAutoWakeAttempt(
+            wakeID: manualWakeID,
+            observerEndpoint: observer,
+            queueEpoch: queueEpoch,
+            queueRevision: 3,
+            wakeFingerprint: dualStatusSnapshot.wakeEligibilityFingerprint,
+            admissionBasis: .manual,
+            attemptedFingerprint: nil,
+            physicalOutcome: .notAttempted,
+            phase: .preparingDispatch,
+            task: nil,
+            stopFence: AgentRunStartStopFence(session: session)
+        )
+        let manualDecorated = runtime.agentSessionLinkDecoratedProviderText("", session: session, dispatchID: manualDispatchID)
+        let manualClaim = try XCTUnwrap(manualDecorated.claim)
+        XCTAssertTrue(manualClaim.isManualAutoWake)
+        XCTAssertNil(manualClaim.turnBudgetDebit)
+        runtime.agentSessionLinkRecordAcceptedAutoWake(manualClaim)
+        XCTAssertNil(session.oversight.pendingAutoWake, "Acceptance clears pendingAutoWake")
+        XCTAssertTrue(
+            runtime.agentSessionLinkWakeClaimSupportsAdmission(
+                manualClaim,
+                for: session,
+                isAcceptedReplay: true
+            ),
+            "Settled accepted replay of manual Wake now must remain admissible after pendingAutoWake clears"
+        )
+
         // 6b. Snoozing the paying routine lane B while lane C remains unsnoozed and rendered in the
         //     same batch must NOT let lane C rescue snoozed payer B!
         session.oversight.pendingAutoWake = nil
@@ -16082,8 +16119,63 @@ extension AgentSessionLinkAutoWakeTests {
         XCTAssertFalse(AgentSessionLinkTurnBudgetWiring.permitsDirectLocalRelease(dispatchID: nil))
 
         // 8. Pending retry / recovery enforces effective message policy: enabling limit mid-flight
-        //    on a periodic wake claim that previously included a queued message strips/blocks it.
+        //    on a periodic wake claim that previously included and owned a proved queued message
+        //    strips the message and releases its prior ownership.
         settings.setAutomaticLinkTurnLimit(0, commit: false)
+        session.oversight.pendingAutoWake?.task?.cancel()
+        session.oversight.pendingAutoWake = nil
+        let retryAuthority = DomainAgentSessionLinkAuthority(
+            identity: DomainRuntimeIdentity(runtimeID: UUID(), lifecycleGeneration: 1, processID: 1, mode: .app, createdAt: .distantPast)
+        )
+        _ = await retryAuthority.updateCommunicationEligibility([observer.sessionID: observer, targetC.sessionID: targetC])
+        let rawRetryPairState = await retryAuthority.pairState(between: observer, and: targetC)
+        let retryPairState = try XCTUnwrap(rawRetryPairState)
+        let retryPairRes = try await retryAuthority.reservePairEdit(expected: retryPairState, edit: .confirm(first: .messages, second: .messages))
+        _ = try await retryAuthority.commitPairEdit(retryPairRes)
+        let rawRetryCommProof = await retryAuthority.communicationProof(sender: targetC, destinationSessionID: observer.sessionID)
+        let retryCommProof = try XCTUnwrap(rawRetryCommProof)
+        let retryCommMsg = AgentSessionLinkPassiveStatusNotices.PendingOverseerMessage(
+            occurrence: .init(queueEpoch: queueEpoch, reference: retryCommProof.reference, messageSequence: 9),
+            sourceEndpoint: targetC,
+            observerEndpoint: observer,
+            queuedAt: Date().addingTimeInterval(2),
+            body: "Proved peer message",
+            kind: .peer,
+            proofDirection: retryCommProof.direction,
+            membershipGeneration: retryCommProof.membershipGeneration
+        )
+        let retryInventory = AgentSessionLinkPromptInventory(
+            observerSessionID: observer.sessionID,
+            linkSetRevision: 1,
+            items: inventory.items,
+            communicationRevision: 2,
+            eligiblePeerCount: 1,
+            connections: [
+                .init(sessionID: targetC.sessionID, name: "Worker C", yourLevel: .messages, peerLevel: .messages)
+            ]
+        )
+        runtime.agentSessionLinkPublishPromptInventory(retryInventory, to: observer)
+        if let settleClaim = runtime.agentSessionLinkPromptClaim(for: session, dispatchID: .codexNativeSend(UUID())) {
+            runtime.acceptAgentSessionLinkPromptClaim(settleClaim)
+        }
+        let retryCommSnapshot = AgentSessionLinkPassiveStatusNotices.Snapshot(
+            observerEndpoint: observer,
+            queueEpoch: queueEpoch,
+            queueRevision: 4,
+            linkSetRevision: 1,
+            communicationRevision: 2,
+            isEnabled: true,
+            isDeliverable: true,
+            isCommunicationDeliverable: true,
+            entries: [],
+            attentionRequests: [],
+            overseerMessages: [retryCommMsg],
+            communicationPeers: [.init(endpoint: targetC, references: retryCommProof.pairReferences, membershipGeneration: retryCommProof.membershipGeneration)],
+            unacknowledgedOverflowCount: 0,
+            overflowProduced: 0,
+            autoWakeLanes: []
+        )
+        runtime.agentSessionLinkPublishPassiveStatusNotices(retryCommSnapshot, to: observer)
         session.oversight.pendingAutoWake?.task?.cancel()
         session.oversight.pendingAutoWake = nil
         runtime.agentSessionLinkReconcilePeriodicWake(for: observer)
@@ -16096,20 +16188,49 @@ extension AgentSessionLinkAutoWakeTests {
             session: session,
             dispatchID: periodicRetryDispatch
         ).claim)
-        XCTAssertNotNil(offPeriodicClaim.overseerMessage)
-        let retryProof = await runtime.agentSessionLinkProveProviderInput(for: session, claim: offPeriodicClaim)
-
-        // Enable limit = 1 before pending retry -> effective message policy must strip the queued message!
-        settings.setAutomaticLinkTurnLimit(1, commit: false)
-        let retriedClaim = try runtime.agentSessionLinkRetryPendingBaseline(
+        let retryProof = await AgentSessionLinkProviderInputRelease.prove(
+            offPeriodicClaim,
+            messageProof: { _ in .communication(retryCommProof) },
+            readAuthorizations: { _ in nil }
+        )
+        let initialRelease = runtime.agentSessionLinkHandoffProviderInput(
             for: session,
             dispatchID: periodicRetryDispatch,
             claim: offPeriodicClaim,
             proof: retryProof
         )
+        let releasedPeriodicClaim = try XCTUnwrap(initialRelease.claim)
+        let offPeriodicMsg = try XCTUnwrap(releasedPeriodicClaim.overseerMessage)
+        XCTAssertEqual(
+            session.oversight.overseerMessageOwners[offPeriodicMsg.occurrence],
+            periodicRetryDispatch,
+            "Periodic claim released while limit was off must own the queued message before retry"
+        )
+        // Baseline check: while limit is still 0, pending retry preserves the owned message.
+        let stillOffRetry = try runtime.agentSessionLinkRetryPendingBaseline(
+            for: session,
+            dispatchID: periodicRetryDispatch,
+            claim: releasedPeriodicClaim,
+            proof: retryProof
+        )
+        XCTAssertEqual(stillOffRetry?.overseerMessage?.occurrence, offPeriodicMsg.occurrence)
+
+        // Enable limit = 1 before pending retry -> effective message policy must strip the queued message
+        // and release prior message ownership so the message stays queued and unacknowledged.
+        settings.setAutomaticLinkTurnLimit(1, commit: false)
+        let retriedClaim = try runtime.agentSessionLinkRetryPendingBaseline(
+            for: session,
+            dispatchID: periodicRetryDispatch,
+            claim: releasedPeriodicClaim,
+            proof: retryProof
+        )
         XCTAssertNil(
             retriedClaim?.overseerMessage,
             "Pending retry on a periodic wake must not carry an unaccepted queued message once limit > 0"
+        )
+        XCTAssertNil(
+            session.oversight.overseerMessageOwners[offPeriodicMsg.occurrence],
+            "Stripping the message on pending retry must release its prior ownership"
         )
     }
 }

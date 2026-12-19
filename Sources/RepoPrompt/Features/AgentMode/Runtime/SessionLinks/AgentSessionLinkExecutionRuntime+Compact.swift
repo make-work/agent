@@ -181,11 +181,11 @@ extension AgentSessionLinkExecutionRuntime {
             return .blocked(postCommitSupport == .noProviderSession ? .noProviderSession : .notSupported)
         }
 
-        guard AgentSessionLinkTurnBudgetWiring.permitsDirectLocalRelease(
-            dispatchID: request.turnBudgetDispatchID
-        ) else {
+        if let failure = AgentSessionLinkTurnBudgetWiring.directLocalReleaseFailure(
+            dispatchID: request.turnBudgetDispatchID, pair: .init(request.observerSessionID, candidate.sessionID)
+        ) {
             releaseComposerSubmitClaim(claim)
-            return .blocked(.turnBudgetExhausted)
+            return .blocked(failure)
         }
         // 6. Durable acceptance of the *request*. A `.system` row with fixed text plus typed
         //    attribution: no user row, no turn anchor, no draft, workflow, or handoff mutation.
@@ -273,7 +273,8 @@ extension AgentSessionLinkExecutionRuntime {
                 guard !Task.isCancelled,
                       command.isCurrent,
                       current.permitsDelivery,
-                      composerSubmitClaimIsCurrent(claim)
+                      composerSubmitClaimIsCurrent(claim),
+                      AgentSessionLinkTurnBudgetWiring.permitsDirectLocalRelease(dispatchID: request.turnBudgetDispatchID)
                 else { return false }
                 return AgentSessionLinkDeliveryReadiness.evaluate(
                     snapshot: AgentSessionLinkExecutionRuntime.agentSessionLinkDeliveryReadinessSnapshot(
@@ -343,7 +344,7 @@ extension AgentSessionLinkExecutionRuntime {
                 selfCompactDispatchID: selfCompactDispatchID,
                 isClaudeOverflowRecovery: selfCompactDispatchID != nil && session.selfCompactState.active?.claudeOverflowHoldID != nil
             )
-            let recorder = AgentRunStartOutcomeRecorder()
+            let recorder = AgentRunStartOutcomeRecorder(allowsStartup: mayDispatch)
             _ = await startAgentRun(
                 command: command,
                 initialMessage: providerCommand.providerText,
@@ -351,7 +352,8 @@ extension AgentSessionLinkExecutionRuntime {
                 startOutcome: recorder,
                 providerSwitchPreparation: nil
             )
-            return recorder.outcome.didStart ? .started : .startFailed
+            if recorder.outcome.didStart { return .started }
+            return !recorder.hasRecordedOutcome && !mayDispatch() ? .notStarted : .startFailed
         case .notSupported, .noProviderSession:
             return .notStarted
         }

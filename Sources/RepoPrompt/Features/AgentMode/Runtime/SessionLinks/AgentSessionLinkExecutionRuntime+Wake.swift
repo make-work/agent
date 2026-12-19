@@ -56,16 +56,15 @@ extension AgentSessionLinkExecutionRuntime {
         }
 
         let fingerprint = snapshot.wakeEligibilityFingerprint
-        // Manual permission belongs only to the attempt's original endpoint and queue epoch.
-        let reservationBasis = session.oversight.pendingAutoWake.flatMap { attempt in
+        // Manual permission and paid-cause identity belong only to the attempt's original endpoint
+        // and queue epoch.
+        let matchingAttempt = session.oversight.pendingAutoWake.flatMap { attempt in
             attempt.observerEndpoint == endpoint && attempt.queueEpoch == snapshot.queueEpoch
-                ? attempt.admissionBasis : nil
+                ? attempt : nil
         }
         let admission = agentSessionLinkAutoWakeAdmission(
-            snapshot,
-            session: session,
-            endpoint: endpoint,
-            basis: reservationBasis
+            snapshot, session: session, endpoint: endpoint,
+            basis: matchingAttempt?.admissionBasis, acquiredAttempt: matchingAttempt
         )
         let requiredOverseerMessageOccurrence = admission.requiredOverseerMessageOccurrence(
             fingerprint: fingerprint,
@@ -150,7 +149,7 @@ extension AgentSessionLinkExecutionRuntime {
                 // must leave it alone when another unsnoozed lane still admits. `cancel` owns the phase
                 // rules — `.preparingDispatch` becomes `.cancelledBeforeDispatch`, `.dispatching` is never
                 // touched.
-                guard admission.hasAdmissionBasis else {
+                guard AgentSessionLinkTurnBudgetWiring.admissionSupportsAttempt(admission, attempt: attempt) else {
                     // A tombstone is *already* cancelled, and cancelling it again is not idempotent:
                     // `cancel` only converts `.preparingDispatch` into a tombstone, so a second call
                     // falls through and clears the slot outright — which deletes the dispatch-ID rewrite

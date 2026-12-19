@@ -367,7 +367,7 @@ final class AgentSessionLinkTurnBudgetCoordinator {
                     let affectedSessions = Set(affectedPairs.flatMap { [$0.lowID, $0.highID] })
                     reevaluateAfterCapacityRestored(pairs: Set(affectedPairs), sessions: affectedSessions)
                     if recoveredStorage {
-                        reevaluateLiveSessionsAfterPolicyChange(newLimit: effectiveLimit(), previousLimit: effectiveLimit())
+                        bridge?.handleTurnBudgetStorageRecovered()
                     }
                 case .failure:
                     guard effectiveLimit() > 0 else { return }
@@ -404,7 +404,7 @@ final class AgentSessionLinkTurnBudgetCoordinator {
             let recoveredStorage = clearStorageWarning()
             reevaluateAfterCapacityRestored(pairs: [pair], sessions: [pair.lowID, pair.highID])
             if recoveredStorage, postLimit > 0 {
-                reevaluateLiveSessionsAfterPolicyChange(newLimit: postLimit, previousLimit: postLimit)
+                bridge?.handleTurnBudgetStorageRecovered()
             }
             return .resumed
         case let .success(.stale(current)):
@@ -554,11 +554,8 @@ final class AgentSessionLinkTurnBudgetCoordinator {
         guard storageUnavailableDiagnostic != nil else { return false }
         storageUnavailableDiagnostic = nil
         bridge?.dismissPersistenceWarnings(ids: [Self.warningID])
-        if reevaluateIfRecovered {
-            let current = effectiveLimit()
-            if current > 0 {
-                reevaluateLiveSessionsAfterPolicyChange(newLimit: current, previousLimit: current)
-            }
+        if reevaluateIfRecovered, effectiveLimit() > 0 {
+            bridge?.handleTurnBudgetStorageRecovered()
         }
         return true
     }
@@ -566,13 +563,13 @@ final class AgentSessionLinkTurnBudgetCoordinator {
     // MARK: - Testing Seams
 
     #if DEBUG
-        func test_installBacking(_ backing: any AgentSessionLinkTurnBudgetBacking) {
+        func test_installBacking(_ backing: any AgentSessionLinkTurnBudgetBacking, ensureIfEnabled: Bool = true) {
             writer.replaceBacking(backing)
             usageByPair.removeAll()
             loadedPairs.removeAll()
             consumedLocalResetTokens.removeAll()
             storageUnavailableDiagnostic = nil
-            if effectiveLimit() > 0 {
+            if ensureIfEnabled, effectiveLimit() > 0 {
                 writer.submitEnsureTable()
             }
         }

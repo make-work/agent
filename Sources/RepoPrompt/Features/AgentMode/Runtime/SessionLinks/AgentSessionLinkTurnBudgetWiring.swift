@@ -134,6 +134,24 @@ enum AgentSessionLinkTurnBudgetWiring {
         return paidDirectTransactionIDs.contains(dispatchID)
     }
 
+    /// Returns the accurate refusal reason when an unpaid direct transaction is blocked at local
+    /// release: distinguishes storage unavailability, known pair exhaustion, and a newly-enabled
+    /// policy (retryable `.targetBusy` so an unheld pair is never misreported as exhausted).
+    static func directLocalReleaseFailure(
+        dispatchID: String?,
+        pair: DomainAgentSessionLinkPairKey? = nil
+    ) -> AgentSessionLinkSendFailure? {
+        guard !permitsDirectLocalRelease(dispatchID: dispatchID) else { return nil }
+        let budget = AgentSessionLinkRuntimeBridge.shared.turnBudget
+        if budget.isStorageUnavailable {
+            return .turnBudgetUnavailable
+        }
+        if let pair, budget.isKnownHeld(pair: pair) {
+            return .turnBudgetExhausted
+        }
+        return .targetBusy
+    }
+
     static func populateMonitorTurnBudget(
         _ props: inout AgentMonitorPillProps,
         bridge: AgentSessionLinkRuntimeBridge
@@ -424,6 +442,7 @@ enum AgentSessionLinkTurnBudgetWiring {
         accepted: Bool
     ) -> Bool {
         guard !accepted, let claim else { return true }
+        if claim.isManualAutoWake { return true }
         let policy = messagePolicyForPendingClaim(session: session, claim: claim)
         guard policy.allowsOverseerMessages else { return false }
         if let allowedSource = policy.allowedSourceSessionID {
@@ -581,7 +600,7 @@ enum AgentSessionLinkTurnBudgetWiring {
         guard turnBudget.effectiveLimit() > 0 else {
             return true
         }
-        if attempt?.isManual == true || attempt?.isPeriodic == true {
+        if claim.isManualAutoWake || attempt?.isManual == true || attempt?.isPeriodic == true {
             return true
         }
         guard let debit = attempt?.committedTurnBudgetDebit ?? claim.turnBudgetDebit else {
@@ -610,6 +629,7 @@ enum AgentSessionLinkTurnBudgetWiring {
     struct ClaimMessagePolicy {
         let allowsOverseerMessages: Bool
         let allowedSourceSessionID: UUID?
+        let isManualAutoWake: Bool
     }
 
     /// Determines whether queued cross-session messages may be rendered into this dispatch when
@@ -625,37 +645,76 @@ enum AgentSessionLinkTurnBudgetWiring {
         effectiveID: AgentSessionLinkPromptDispatchID,
         periodicAttempt: AgentSessionLinkAutoWakeAttempt?
     ) -> ClaimMessagePolicy {
+        let isManualWake = effectiveID.autoWakeID != nil
+            && session.oversight.pendingAutoWake?.wakeID == effectiveID.autoWakeID
+            && session.oversight.pendingAutoWake?.isManual == true
         guard !session.isExcludedFromOverseerMessages else {
-            return ClaimMessagePolicy(allowsOverseerMessages: false, allowedSourceSessionID: nil)
+            return ClaimMessagePolicy(
+                allowsOverseerMessages: false,
+                allowedSourceSessionID: nil,
+                isManualAutoWake: isManualWake
+            )
         }
         guard AgentSessionLinkRuntimeBridge.shared.turnBudget.effectiveLimit() > 0 else {
-            return ClaimMessagePolicy(allowsOverseerMessages: true, allowedSourceSessionID: nil)
+            return ClaimMessagePolicy(
+                allowsOverseerMessages: true,
+                allowedSourceSessionID: nil,
+                isManualAutoWake: isManualWake
+            )
         }
         if periodicAttempt != nil {
-            return ClaimMessagePolicy(allowsOverseerMessages: false, allowedSourceSessionID: nil)
+            return ClaimMessagePolicy(
+                allowsOverseerMessages: false,
+                allowedSourceSessionID: nil,
+                isManualAutoWake: false
+            )
         }
         if let wakeID = effectiveID.autoWakeID,
            let attempt = session.oversight.pendingAutoWake,
            attempt.wakeID == wakeID
         {
             if attempt.isManual {
-                return ClaimMessagePolicy(allowsOverseerMessages: true, allowedSourceSessionID: nil)
+                return ClaimMessagePolicy(
+                    allowsOverseerMessages: true,
+                    allowedSourceSessionID: nil,
+                    isManualAutoWake: true
+                )
             }
             if let payingPeer = attempt.payingTurnBudgetPeerSessionID {
-                return ClaimMessagePolicy(allowsOverseerMessages: true, allowedSourceSessionID: payingPeer)
+                return ClaimMessagePolicy(
+                    allowsOverseerMessages: true,
+                    allowedSourceSessionID: payingPeer,
+                    isManualAutoWake: false
+                )
             }
             if let debit = attempt.committedTurnBudgetDebit,
                let observerID = session.activeAgentSessionID,
                let peerID = debit.pair.otherSessionID(from: observerID)
             {
-                return ClaimMessagePolicy(allowsOverseerMessages: true, allowedSourceSessionID: peerID)
+                return ClaimMessagePolicy(
+                    allowsOverseerMessages: true,
+                    allowedSourceSessionID: peerID,
+                    isManualAutoWake: false
+                )
             }
-            return ClaimMessagePolicy(allowsOverseerMessages: false, allowedSourceSessionID: nil)
+            return ClaimMessagePolicy(
+                allowsOverseerMessages: false,
+                allowedSourceSessionID: nil,
+                isManualAutoWake: false
+            )
         }
         if isProvenLocalUserTurn(session) {
-            return ClaimMessagePolicy(allowsOverseerMessages: true, allowedSourceSessionID: nil)
+            return ClaimMessagePolicy(
+                allowsOverseerMessages: true,
+                allowedSourceSessionID: nil,
+                isManualAutoWake: false
+            )
         }
-        return ClaimMessagePolicy(allowsOverseerMessages: false, allowedSourceSessionID: nil)
+        return ClaimMessagePolicy(
+            allowsOverseerMessages: false,
+            allowedSourceSessionID: nil,
+            isManualAutoWake: false
+        )
     }
 
     /// True only when the current non-wake turn is positively identified as a local-composer user
@@ -686,7 +745,7 @@ enum AgentSessionLinkTurnBudgetWiring {
         let turnBudget = AgentSessionLinkRuntimeBridge.shared.turnBudget
         for session in runtime.sessions.values {
             guard runtime.commands.isAvailable(), runtime.scope?.isRetiring == false,
-                  let sessionID = session.activeAgentSessionID,
+                  session.activeAgentSessionID != nil,
                   let endpoint = runtime.agentSessionLinkObserverEndpoint(tabID: session.tabID)
             else { continue }
             if newLimit > 0,
@@ -784,6 +843,17 @@ extension AgentSessionLinkRuntimeBridge {
             notePendingSendTurnBudgetReleased(forPairs: nil)
             republishPassiveNoticesForTurnBudget(sessionIDs: nil)
         }
+    }
+
+    /// Explicitly refreshes projections, parked sends, and passive wake queues across all live
+    /// observers after turn-budget storage recovers from an unavailable state.
+    func handleTurnBudgetStorageRecovered() {
+        guard !isFrozenForTermination else { return }
+        if let catalog = menuCatalog, !catalog.endpoints.isEmpty {
+            requestMonitorProjectionRefresh(forExactObserverEndpoints: catalog.endpoints)
+        }
+        notePendingSendTurnBudgetReleased(forPairs: nil)
+        republishPassiveNoticesForTurnBudget(sessionIDs: nil)
     }
 
     /// One-click Resume entry point called by `AgentMonitorPopoverView`.

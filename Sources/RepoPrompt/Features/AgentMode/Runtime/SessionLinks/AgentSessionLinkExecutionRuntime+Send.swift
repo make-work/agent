@@ -656,11 +656,11 @@ extension AgentSessionLinkExecutionRuntime {
             releaseComposerSubmitClaim(claim)
             return .blocked(failure == .endpointInvalidated ? .endpointPostReadiness : failure)
         }
-        guard AgentSessionLinkTurnBudgetWiring.permitsDirectLocalRelease(
-            dispatchID: request.turnBudgetDispatchID
-        ) else {
+        if let failure = AgentSessionLinkTurnBudgetWiring.directLocalReleaseFailure(
+            dispatchID: request.turnBudgetDispatchID, pair: .init(request.observerSessionID, candidate.sessionID)
+        ) {
             releaseComposerSubmitClaim(claim)
-            return .blocked(.turnBudgetExhausted)
+            return .blocked(failure)
         }
         let workspaceID = command.identity.workspaceID
 
@@ -677,7 +677,8 @@ extension AgentSessionLinkExecutionRuntime {
             managedLiveness: liveness,
             stopFence: stopFence,
             providerSwitchPreparation: switchPreparation,
-            linkReference: .init(linkID: request.linkID, generation: request.linkGeneration)
+            linkReference: .init(linkID: request.linkID, generation: request.linkGeneration),
+            startupIsCurrent: { AgentSessionLinkTurnBudgetWiring.permitsDirectLocalRelease(dispatchID: request.turnBudgetDispatchID) }
         ) {
             let dispatchLiveness = liveness()
             guard self.agentSessionLinkLiveSession(matching: candidate) === liveSession,
@@ -1004,7 +1005,9 @@ extension AgentSessionLinkExecutionRuntime {
             scheduleSave(for: tabID)
         }
 
-        if managedStart?.isRevoked == true, managedStart?.ownership == nil { return .delivered(persistedOnly) }
+        if !startRecorder.outcome.didStart, managedStart?.ownership == nil,
+           managedStart?.isRevoked == true || (!startRecorder.hasRecordedOutcome && !startupIsCurrent())
+        { return .delivered(persistedOnly) }
         let physicalDispatch: AgentRunDispatchObservation.Outcome?
         if externalInputFence == nil {
             physicalDispatch = nil

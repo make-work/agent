@@ -886,6 +886,7 @@ extension AgentSessionLinkExecutionRuntime {
             allowsOverseerMessages: messagePolicy.allowsOverseerMessages,
             allowsPeerMessages: !isWaitingContinuationWake,
             allowedOverseerMessageSourceSessionID: messagePolicy.allowedSourceSessionID,
+            isManualAutoWake: messagePolicy.isManualAutoWake,
             decorateLocalInputs: { baseline in
                 #if DEBUG
                     if let decorate = self.test_agentSessionLinkLocalInputDecoration { return decorate(baseline) }

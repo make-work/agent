@@ -15544,6 +15544,18 @@ extension AgentSessionLinkRuntimeBridgeTests {
         let compactExhausted = await bridge.compact(target: compactTarget, idempotencyKey: "c1")
         XCTAssertEqual(compactExhausted, .blocked(.turnBudgetExhausted))
 
+        // Register a second unrelated pair with a pending passive notice so we can prove storage
+        // recovery wakes/republishes OTHER blocked sessions (not merely repainting the resumed pair).
+        let otherObserver = makeCandidate(windowID: 2, displayName: "Other Observer")
+        let otherTarget = makeCandidate(windowID: 2, displayName: "Other Target")
+        host.candidates.append(contentsOf: [otherObserver, otherTarget])
+        _ = await bridge.addMonitorLink(
+            pair: AgentSessionOversightIntent(
+                observerSessionID: otherObserver.sessionID,
+                targetSessionID: otherTarget.sessionID
+            )
+        )
+
         // Storage failure blocks automatic input (send & compact) with turn_budget_unavailable and surfaces local warning.
         backing.setInjectedError(OverseerTurnUsageError.incompatibleSchema)
         let unavailable = await bridge.send(target: target, message: "Blocked on storage", idempotencyKey: "k4", workflowReference: nil)
@@ -15552,11 +15564,27 @@ extension AgentSessionLinkRuntimeBridgeTests {
         XCTAssertEqual(compactUnavailable, .blocked(.turnBudgetUnavailable))
         XCTAssertNotNil(bridge.turnBudget.storageUnavailableDiagnostic)
 
-        // Storage recovery clears global warning on next successful operation.
+        // Storage recovery clears global warning AND republishes passive queues for other blocked observers.
+        let passivePubsBeforeRecovery = host.passiveNoticePublicationCount
         backing.setInjectedError(nil)
         let recoveredResume = await bridge.resumeTurnBudget(pair: pair, expectedRevision: 5, expectedUsed: 2)
         XCTAssertEqual(recoveredResume, .resumed)
         XCTAssertNil(bridge.turnBudget.storageUnavailableDiagnostic)
+        XCTAssertGreaterThan(
+            host.passiveNoticePublicationCount,
+            passivePubsBeforeRecovery,
+            "Storage recovery must republish passive queues for blocked sessions, not only repaint UI"
+        )
+        XCTAssertNotNil(host.publishedPassiveNoticesByEndpoint[otherObserver.domainEndpoint])
+
+        // Absent/uninitialized usage table under positive limit must NOT look healthy or clear warnings
+        // or permit `when_sendable` past its cutoff.
+        let freshUninitialized = InMemoryAgentSessionLinkTurnBudgetBacking()
+        bridge.turnBudget.test_installBacking(freshUninitialized, ensureIfEnabled: false)
+        let absentCapacity = await bridge.turnBudget.checkCapacityBeforeCutoff(pair: pair)
+        XCTAssertEqual(absentCapacity, .unavailable, "Absent storage must fail closed as .unavailable, never healthy")
+        XCTAssertNotNil(bridge.turnBudget.storageUnavailableDiagnostic)
+        XCTAssertFalse(freshUninitialized.isTableCreated, "Checking capacity on absent storage must not create the table")
     }
 
     func testTurnBudgetRespondChargesContinuationsNotCancelAndDisableDuringDebitPublishesNoHold() async throws {

@@ -182,7 +182,7 @@ package final class InMemoryAgentSessionLinkTurnBudgetBacking: AgentSessionLinkT
         hook?("readUsage")
         return try lock.withLock {
             if let injectedError { throw injectedError }
-            guard tableCreated else { return [] }
+            guard tableCreated else { throw OverseerTurnUsageError.storageUnavailable }
             var seen = Set<OverseerTurnUsagePair>()
             var result: [OverseerTurnUsageRecord] = []
             for pair in pairs.compactMap(\.turnUsagePair) where seen.insert(pair).inserted {
@@ -203,7 +203,7 @@ package final class InMemoryAgentSessionLinkTurnBudgetBacking: AgentSessionLinkT
         return try lock.withLock {
             if let injectedError { throw injectedError }
             guard tableCreated else {
-                throw OverseerTurnUsageError.incompatibleSchema
+                throw OverseerTurnUsageError.storageUnavailable
             }
             guard !deletedSessions.contains(usagePair.sessionA), !deletedSessions.contains(usagePair.sessionB) else {
                 throw OverseerTurnUsageError.deletedSession
@@ -226,7 +226,7 @@ package final class InMemoryAgentSessionLinkTurnBudgetBacking: AgentSessionLinkT
         hook?("resetUsage")
         return try lock.withLock {
             if let injectedError { throw injectedError }
-            guard tableCreated else { return [] }
+            guard tableCreated else { throw OverseerTurnUsageError.storageUnavailable }
             var updated: [OverseerTurnUsageRecord] = []
             for (pair, entry) in rows where (pair.sessionA == sessionID || pair.sessionB == sessionID) && entry.used > 0 {
                 let nextRevision = entry.revision + 1
@@ -250,7 +250,7 @@ package final class InMemoryAgentSessionLinkTurnBudgetBacking: AgentSessionLinkT
         }
         return try lock.withLock {
             if let injectedError { throw injectedError }
-            guard tableCreated else { return .stale(current: nil) }
+            guard tableCreated else { throw OverseerTurnUsageError.storageUnavailable }
             guard !deletedSessions.contains(usagePair.sessionA), !deletedSessions.contains(usagePair.sessionB) else {
                 throw OverseerTurnUsageError.deletedSession
             }

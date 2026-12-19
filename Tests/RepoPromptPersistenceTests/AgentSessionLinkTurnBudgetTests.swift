@@ -18,8 +18,10 @@ final class AgentSessionLinkTurnBudgetTests: XCTestCase {
         let b = UUID()
         let pair = try XCTUnwrap(OverseerTurnUsagePair(a, b))
 
-        // Reading before any DB exists must not create the file or directory.
-        XCTAssertEqual(try store.readTurnUsage(pairs: [pair]), [])
+        // Reading before any DB exists must fail closed as storageUnavailable without creating the file or directory.
+        XCTAssertThrowsError(try store.readTurnUsage(pairs: [pair])) { error in
+            XCTAssertEqual(error as? OverseerTurnUsageError, .storageUnavailable)
+        }
         XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
 
         // Ordinary continuity operations create continuity_rows but NOT link_turn_usage_v1.
@@ -33,8 +35,10 @@ final class AgentSessionLinkTurnBudgetTests: XCTestCase {
         _ = try store.commit(operationID: UUID(), origin: "test", mutations: [.put(linkRow, expectedRevision: nil)])
         XCTAssertFalse(try store.test_turnUsageTableExists())
 
-        // Reading after DB exists still must not create link_turn_usage_v1.
-        XCTAssertEqual(try store.readTurnUsage(pairs: [pair]), [])
+        // Reading after DB exists (without link_turn_usage_v1) still fails closed without creating the table.
+        XCTAssertThrowsError(try store.readTurnUsage(pairs: [pair])) { error in
+            XCTAssertEqual(error as? OverseerTurnUsageError, .storageUnavailable)
+        }
         XCTAssertFalse(try store.test_turnUsageTableExists())
 
         // Deleting a session on a never-enabled profile must not create link_turn_usage_v1.
@@ -305,17 +309,37 @@ final class AgentSessionLinkTurnBudgetTests: XCTestCase {
 
         let pair = try XCTUnwrap(OverseerTurnUsagePair(UUID(), UUID()))
 
-        // 1. Missing DB file: spend must fail closed without creating the file.
+        // 1. Missing DB file: spend/read/reset/resume must fail closed without creating the file.
         XCTAssertThrowsError(try store.spendTurn(pair: pair, limit: 2)) { error in
-            XCTAssertEqual(error as? OverseerTurnUsageError, .incompatibleSchema)
+            XCTAssertEqual(error as? OverseerTurnUsageError, .storageUnavailable)
+        }
+        XCTAssertThrowsError(try store.resetTurnUsage(forSession: pair.sessionA)) { error in
+            XCTAssertEqual(error as? OverseerTurnUsageError, .storageUnavailable)
+        }
+        XCTAssertThrowsError(try store.resumeTurnUsage(pair: pair, expectedRevision: 0, expectedUsed: 0, limit: 2)) { error in
+            XCTAssertEqual(error as? OverseerTurnUsageError, .storageUnavailable)
         }
         XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
 
-        // 2. Existing continuity DB without `link_turn_usage_v1`: spend must fail closed without creating the table.
+        // 2. Zero-byte DB file: spend must NOT bootstrap it; file remains 0 bytes.
+        try FileManager.default.createDirectory(
+            at: url.deletingLastPathComponent(),
+            withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700]
+        )
+        FileManager.default.createFile(atPath: url.path, contents: Data(), attributes: [.posixPermissions: 0o600])
+        XCTAssertThrowsError(try store.spendTurn(pair: pair, limit: 2)) { error in
+            XCTAssertEqual(error as? OverseerContinuityError, .invalidRecord)
+        }
+        let attrs = try FileManager.default.attributesOfItem(atPath: url.path)
+        XCTAssertEqual((attrs[.size] as? NSNumber)?.intValue, 0, "Spend must never bootstrap a zero-byte DB file")
+        try FileManager.default.removeItem(at: url)
+
+        // 3. Existing continuity DB without `link_turn_usage_v1`: spend must fail closed without creating the table.
         _ = try store.engineSettings()
         XCTAssertFalse(try store.test_turnUsageTableExists())
         XCTAssertThrowsError(try store.spendTurn(pair: pair, limit: 2)) { error in
-            XCTAssertEqual(error as? OverseerTurnUsageError, .incompatibleSchema)
+            XCTAssertEqual(error as? OverseerTurnUsageError, .storageUnavailable)
         }
         XCTAssertFalse(try store.test_turnUsageTableExists())
     }
@@ -345,6 +369,36 @@ final class AgentSessionLinkTurnBudgetTests: XCTestCase {
                 ]
             ),
             (
+                "commented-out CHECK constraints",
+                [
+                    """
+                    CREATE TABLE link_turn_usage_v1 (
+                        session_a TEXT NOT NULL,
+                        session_b TEXT NOT NULL,
+                        used INTEGER NOT NULL /* CHECK(used >= 0) */,
+                        revision INTEGER NOT NULL CHECK(revision >= 0),
+                        -- CHECK(session_a < session_b)
+                        PRIMARY KEY(session_a, session_b)
+                    ) STRICT
+                    """,
+                    "CREATE INDEX link_turn_usage_v1_session_b ON link_turn_usage_v1(session_b)"
+                ]
+            ),
+            (
+                "hidden generated column",
+                [
+                    "CREATE TABLE link_turn_usage_v1 (session_a TEXT NOT NULL, session_b TEXT NOT NULL, used INTEGER NOT NULL CHECK(used >= 0), revision INTEGER NOT NULL CHECK(revision >= 0), shadow TEXT GENERATED ALWAYS AS (session_a) VIRTUAL, PRIMARY KEY(session_a, session_b), CHECK(session_a < session_b)) STRICT",
+                    "CREATE INDEX link_turn_usage_v1_session_b ON link_turn_usage_v1(session_b)"
+                ]
+            ),
+            (
+                "NOCASE collation session_b index",
+                [
+                    "CREATE TABLE link_turn_usage_v1 (session_a TEXT NOT NULL, session_b TEXT NOT NULL, used INTEGER NOT NULL CHECK(used >= 0), revision INTEGER NOT NULL CHECK(revision >= 0), PRIMARY KEY(session_a, session_b), CHECK(session_a < session_b)) STRICT",
+                    "CREATE INDEX link_turn_usage_v1_session_b ON link_turn_usage_v1(session_b COLLATE NOCASE)"
+                ]
+            ),
+            (
                 "missing session_b secondary index",
                 [
                     "CREATE TABLE link_turn_usage_v1 (session_a TEXT NOT NULL, session_b TEXT NOT NULL, used INTEGER NOT NULL CHECK(used >= 0), revision INTEGER NOT NULL CHECK(revision >= 0), PRIMARY KEY(session_a, session_b), CHECK(session_a < session_b)) STRICT"
@@ -360,7 +414,7 @@ final class AgentSessionLinkTurnBudgetTests: XCTestCase {
             for sql in entry.createSQL {
                 try rawDB.execute(sql)
             }
-            try rawDB.execute("INSERT INTO link_turn_usage_v1 VALUES ('a', 'b', 4, 1)")
+            try rawDB.execute("INSERT INTO link_turn_usage_v1(session_a, session_b, used, revision) VALUES ('a', 'b', 4, 1)")
 
             XCTAssertThrowsError(try store.ensureTurnUsageTable(), "Expected ensureTurnUsageTable to reject \(entry.label)") { error in
                 XCTAssertEqual(error as? OverseerTurnUsageError, .incompatibleSchema)
