@@ -506,7 +506,8 @@ extension AgentSessionLinkRuntimeBridge {
         // hop occurs between reading `currentCandidate`/`freshBySessionID` and reconciling.
         guard let resolvedComm = await AgentSessionLinkPeerCommunication.resolveCommunicationAfterProjectionAwait(
             bridge: self, endpoint: candidate.domainEndpoint, snapshot: communication,
-            queriedBefore: queriedCommunicationPeers, blockedBefore: excludedRestoredReferences
+            queriedBefore: queriedCommunicationPeers, blockedBefore: excludedRestoredReferences,
+            authorityRevision: inputs.outbound.authorityRevision
         ), !isFrozenForTermination, self.host === host else { return nil }
         let effectiveComm = resolvedComm.snapshot
         let hasCommunicationPeers = (effectiveComm?.page?.eligiblePeerCount ?? 0) > 0
@@ -1122,11 +1123,13 @@ extension AgentSessionLinkRuntimeBridge {
             // Rows only: `statusSamples` are deliberately dropped here. Location, Seen, settings,
             // sidebar-menu, and observer-role repaints are not authoritative status observations;
             // presentation work cannot queue a notice or trigger Auto-wake.
-            let monitor = await makeMonitorProjection(
-                for: candidate,
-                inputs: inputs,
-                candidatesByEndpoint: candidates
-            )
+            let monitor = await makeMonitorProjection(for: candidate, inputs: inputs, candidatesByEndpoint: candidates)
+            guard !AgentSessionLinkPeerCommunication.isProjectionStale(
+                for: observer, authorityRevision: inputs.outbound.authorityRevision, communicationRevision: nil, bridge: self
+            ) else {
+                AgentSessionLinkPeerCommunication.didDropCatalogProjection(for: observer, bridge: self)
+                continue
+            }
             if let monitor { host.agentSessionLinkPublishProjection(monitor.props, to: observer) }
         }
     }

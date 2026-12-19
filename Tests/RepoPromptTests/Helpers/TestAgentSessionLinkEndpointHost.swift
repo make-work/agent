@@ -291,6 +291,22 @@ final class TestAgentSessionLinkEndpointHost: AgentSessionLinkEndpointHost {
         return sendBlockedOutcome
     }
 
+    var autoWakeTargetSessionIDsByEndpoint: [DomainAgentSessionLinkEndpointIdentity: Set<UUID>] = [:]
+
+    func agentSessionLinkAutoWakeTargetSessionIDs(
+        for candidate: AgentSessionLinkEndpointCandidate
+    ) -> Set<UUID> {
+        autoWakeTargetSessionIDsByEndpoint[candidate.domainEndpoint] ?? []
+    }
+
+    func agentSessionLinkSetAutoWakeTargetSessionIDs(
+        _ targetSessionIDs: Set<UUID>,
+        for observer: DomainAgentSessionLinkEndpointIdentity
+    ) -> Bool {
+        autoWakeTargetSessionIDsByEndpoint[observer] = targetSessionIDs
+        return true
+    }
+
     func agentSessionLinkPerformCompact(
         to _: AgentSessionLinkEndpointCandidate,
         request _: AgentSessionLinkCompactRequest,

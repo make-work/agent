@@ -405,6 +405,32 @@ package final class AgentSessionOversightLaunchCoordinator {
         markDirty()
     }
 
+    /// Rebinds a parked close entry to a replacement durable token minted by post-store
+    /// compensation without clearing parking, so same-process window reopen still restores it.
+    package func rebindParkedToken(
+        pair: AgentSessionOversightIntent,
+        token: AgentSessionOversightIntentToken,
+        assertedAt generation: UInt64
+    ) {
+        guard !isFrozen else { return }
+        var entry = entries[pair] ?? Entry(pair: pair, token: token)
+        entry.token = token
+        entry.assertionGeneration = generation
+        if entry.parkedReference == nil {
+            let parked = DomainAgentSessionLinkReference(linkID: UUID(), generation: 0)
+            entry.parkedReference = parked
+            entry.closedReferences.insert(parked)
+        }
+        entry.state = .terminal(.lifecycleRevoked)
+        entry.observerEndpoint = nil
+        entry.targetEndpoint = nil
+        entry.reference = nil
+        entries[pair] = entry
+        if !launchPairOrder.contains(pair) { launchPairOrder.append(pair) }
+        synchronizeDuplicateWarning()
+        markDirty()
+    }
+
     /// Marks waiting launch entries whose observed endpoint lived on `(windowID, leavingWorkspaceID)`
     /// so an offscreen execution candidate cannot restore the link until its saved tab returns.
     package func noteWorkspaceSwitch(windowID: Int, leavingWorkspaceID workspaceID: UUID) {

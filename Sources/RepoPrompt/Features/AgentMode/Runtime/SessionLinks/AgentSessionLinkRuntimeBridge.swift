@@ -526,6 +526,7 @@ final class AgentSessionLinkRuntimeBridge {
     /// Lifecycle coverage only. These endpoints imply neither role nor live rights.
     var knownMessagesEndpoints = AgentSessionLinkIndexedEndpointSet()
     var cachedMessagesPeersByEndpoint: [DomainAgentSessionLinkEndpointIdentity: [DomainAgentSessionLinkMessagesPeer]] = [:]
+    let communicationRevisionStore = AgentSessionLinkCommunicationRevisionStore()
     /// Last snapshot accepted for each observed target.
     ///
     /// `@Published` inputs replay their current value to every new subscriber, so installing an
