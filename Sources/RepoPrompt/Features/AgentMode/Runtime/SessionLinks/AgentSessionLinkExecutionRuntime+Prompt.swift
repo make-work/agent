@@ -1374,8 +1374,27 @@ extension AgentSessionLinkExecutionRuntime {
             }
         }
         // An auto-wake can own the claim even when the delivery is an MCP tool result.
-        guard !isInstructionResult, !released.mustAbortDispatch, operatorIsHere(for: session, dispatchID: dispatchID) else { return released }
-        return released.withOperatorHere()
+        guard !isInstructionResult, !released.mustAbortDispatch else { return released }
+        if operatorIsHere(for: session, dispatchID: dispatchID) { released = released.withOperatorHere() }
+        return released.withTabNamingCue(tabNamingCue(for: session, dispatchID: dispatchID))
+    }
+
+    /// Sample the execution title and the current client's actual tool list only at provider handoff.
+    /// A missing catalog skips this turn's cue without delaying dispatch or changing the transcript.
+    func tabNamingCue(for session: TabSession, dispatchID: AgentSessionLinkPromptDispatchID) -> String? {
+        guard commands.isAvailable(), !Self.dispatchRequiresLaneBatch(session, dispatchID),
+              sessions[session.tabID] === session,
+              let endpoint = agentSessionLinkObserverEndpoint(tabID: session.tabID),
+              let title = scope?.executableHost?.workspaceActivation?.executionSessionTitle(for: endpoint),
+              ComposeTabState.isDefaultName(title),
+              ToolAvailabilityStore.shared.isEnabled(MCPWindowToolName.setStatus),
+              let projection = agentSessionLinkRunCatalogProjectionByEndpoint[endpoint],
+              let route = projection.routeToken, route.runID == session.runID, route.observerEndpoint == endpoint,
+              projection.hasUnchangedOffer, projection.returnedCatalog?[MCPWindowToolName.setStatus]?.count == 1,
+              hasCurrentRunCatalogRouteTokenInCurrentMCPServer(route, tabID: session.tabID)
+        else { return nil }
+        let placeholder = title.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        return "Give tab “\(placeholder)” a short task title with `set_status(session_name)`."
     }
 
     /// Shared physical boundary used by native Codex (including fallback/auth replay), Claude,

@@ -267,6 +267,14 @@ package enum AgentSessionLinkProviderInputRelease {
 
         private var operatorHere = false
         private var announced = false
+        private var tabNamingCue: String?
+
+        package func withTabNamingCue(_ cue: String?) -> Self {
+            var copy = self
+            // A retry can outlive the live wake reservation. The released input still owns its quiet contract.
+            copy.tabNamingCue = routineQuietMode == nil && claim?.dispatchID.isAutoWakeFamily != true ? cue : nil
+            return copy
+        }
 
         package func withOperatorHere() -> Self {
             var copy = self
@@ -285,15 +293,18 @@ package enum AgentSessionLinkProviderInputRelease {
             return text(undecorated, fragment: fragment, operatorHere: operatorHere)
         }
 
-        /// Keep the released quiet instruction, but never replay optional Read input or the first presence sample.
-        package func retryText(_ undecorated: String, baseline: AgentSessionLinkOutboundPromptClaim?, operatorHere: Bool) -> String {
-            text(undecorated, fragment: baseline?.fragment, operatorHere: operatorHere)
+        /// Keep the released quiet instruction, but resample presence and the live tab title.
+        package func retryText(
+            _ undecorated: String, baseline: AgentSessionLinkOutboundPromptClaim?, operatorHere: Bool, tabNamingCue: String? = nil
+        ) -> String {
+            withTabNamingCue(tabNamingCue).text(undecorated, fragment: baseline?.fragment, operatorHere: operatorHere)
         }
 
         private func text(_ undecorated: String, fragment: String?, operatorHere: Bool) -> String {
             let prefix = operatorHere ? #"<operator_presence state="here" />"# + "\n" : ""
             let composed = fragment.map { AgentSessionLinkPromptComposer.decorated(undecorated, fragment: $0) } ?? undecorated
-            return prefix + composed + (periodicQuietInstruction ?? "")
+            let naming = tabNamingCue.map { $0 + "\n" } ?? ""
+            return prefix + naming + composed + (periodicQuietInstruction ?? "")
         }
 
         package func message(_ undecorated: AgentMessage) -> AgentMessage {

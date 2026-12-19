@@ -880,7 +880,8 @@ extension CodexAgentModeCoordinator {
                                 }
                                 let baseline = released.retryText(
                                     text, baseline: releasedMonitoringClaim,
-                                    operatorHere: linkExecutionRuntime.operatorIsHere(for: session, dispatchID: promptDispatchID)
+                                    operatorHere: linkExecutionRuntime.operatorIsHere(for: session, dispatchID: promptDispatchID),
+                                    tabNamingCue: linkExecutionRuntime.tabNamingCue(for: session, dispatchID: promptDispatchID)
                                 )
                                 let retry = parkedNote.map { $0.frame + "\n\n" + baseline } ?? baseline
                                 return oracleAwareness?.decorating(retry) ?? retry
