@@ -1045,20 +1045,44 @@ enum AgentSessionLinkPairTransaction {
                                     refreshingProjections: false
                                 )
                             }
-                            bridge.launchCoordinator?.markDirty()
+                            // Requeue ONLY the exact still-active owner for transient rollback failure
+                            // (e.g. incomplete discovery) without reviving already-terminal entries.
+                            _ = bridge.launchCoordinator?.requeueActiveRestoredAfterTransientRollbackFailure(
+                                pair: key,
+                                reference: grant.reference,
+                                token: expectedToken,
+                                assertedAt: currentAssertion
+                            )
                             continue
                         }
-                        if preservedRestoration != nil, let addition = restoreRes.additions.first {
-                            let ref = AgentSessionLinkRuntimeBridge.reference(for: addition)
-                            bridge.launchCoordinator?.rebindActiveRestoredReference(
-                                pair: key,
-                                from: grant.reference,
-                                to: ref,
-                                token: expectedToken,
-                                assertedAt: currentAssertion,
-                                observerEndpoint: addition.observer,
-                                targetEndpoint: addition.target
-                            )
+                        if preservedRestoration != nil {
+                            let transferred: Bool
+                            if restoreRes.additions.count == 1, let addition = restoreRes.additions.first {
+                                let ref = AgentSessionLinkRuntimeBridge.reference(for: addition)
+                                transferred = bridge.launchCoordinator?.rebindActiveRestoredReference(
+                                    pair: key,
+                                    from: grant.reference,
+                                    to: ref,
+                                    token: expectedToken,
+                                    assertedAt: currentAssertion,
+                                    observerEndpoint: addition.observer,
+                                    targetEndpoint: addition.target
+                                ) ?? false
+                            } else {
+                                transferred = false
+                            }
+                            if !transferred {
+                                for addition in restoreRes.additions {
+                                    let ref = AgentSessionLinkRuntimeBridge.reference(for: addition)
+                                    bridge.bookkeepingByReference.removeValue(forKey: ref)
+                                    await bridge.revoke(
+                                        reference: ref,
+                                        settlesDurableIntent: false,
+                                        refreshingProjections: false
+                                    )
+                                }
+                                continue
+                            }
                         }
                         for activation in restoredCommit.activations {
                             bridge.knownObserverEndpoints.insert(activation.grant.observer)
@@ -1227,6 +1251,25 @@ enum AgentSessionLinkPairTransaction {
                                   ) == true
                             else { continue }
                             parkedPriorBySlot[bookkeeping.pair] = (reference, token, assertion)
+                        }
+                        // Also capture genuine existing parked ownership from the coordinator for
+                        // reviewed dormant slots (e.g. a parked link reopened while unrelated
+                        // discovery was incomplete). Strictly fenced by exact prior token & assertion;
+                        // unparked dormant slots return nil and never receive synthetic parking.
+                        if let reviewed = snapshot.pairReview {
+                            for slot in [reviewed.forward, reviewed.reverse, reviewed.messages] {
+                                guard parkedPriorBySlot[slot.key] == nil,
+                                      dormantPriorSlots[slot.key] != nil,
+                                      let token = slot.token,
+                                      let assertion = snapshot.pairAssertions?.slots[slot.key]?.assertion,
+                                      let parkedRef = bridge.launchCoordinator?.parkedReference(
+                                          for: slot.key,
+                                          token: token,
+                                          assertedAt: assertion
+                                      )
+                                else { continue }
+                                parkedPriorBySlot[slot.key] = (parkedRef, token, assertion)
+                            }
                         }
                     }
                     let targetSlots: [AgentSessionOversightIntent: AgentSessionOversightIntent] = if permanentlyDeleted {

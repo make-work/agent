@@ -452,8 +452,28 @@ package final class AgentSessionOversightLaunchCoordinator {
         markDirty()
     }
 
+    /// Returns the exact captured parked reference for `pair` ONLY if an entry already holds a
+    /// genuine parked close capture matching `token` and `assertionGeneration`. Never creates or
+    /// mutates state.
+    package func parkedReference(
+        for pair: AgentSessionOversightIntent,
+        token: AgentSessionOversightIntentToken,
+        assertedAt generation: UInt64
+    ) -> DomainAgentSessionLinkReference? {
+        guard let entry = entries[pair],
+              let parked = entry.parkedReference,
+              entry.closedReferences.contains(parked),
+              entry.token == token,
+              entry.assertionGeneration == generation
+        else { return nil }
+        return parked
+    }
+
     /// Transfers active-entry audit ownership to a rollback reference restored after a rejected
     /// interactive replacement, fenced by exact token, assertion generation, and prior reference.
+    /// Returns `true` ONLY when exact ownership transferred; callers must revoke the replacement
+    /// on `false` so no live restored grant escapes active audit.
+    @discardableResult
     package func rebindActiveRestoredReference(
         pair: AgentSessionOversightIntent,
         from previousReference: DomainAgentSessionLinkReference,
@@ -462,19 +482,46 @@ package final class AgentSessionOversightLaunchCoordinator {
         assertedAt generation: UInt64,
         observerEndpoint: DomainAgentSessionLinkEndpointIdentity,
         targetEndpoint: DomainAgentSessionLinkEndpointIdentity
-    ) {
+    ) -> Bool {
         guard !isFrozen,
               var entry = entries[pair],
               entry.state == .active,
               entry.reference == previousReference,
               entry.token == token,
               entry.assertionGeneration == generation
-        else { return }
+        else { return false }
         entry.reference = replacementReference
         entry.observerEndpoint = observerEndpoint
         entry.targetEndpoint = targetEndpoint
         entries[pair] = entry
         markDirty()
+        return true
+    }
+
+    /// Requeues an exact `.active` launch entry after transient rollback failure (for example,
+    /// incomplete discovery at rollback time) without reviving already-terminal entries.
+    @discardableResult
+    package func requeueActiveRestoredAfterTransientRollbackFailure(
+        pair: AgentSessionOversightIntent,
+        reference previousReference: DomainAgentSessionLinkReference,
+        token: AgentSessionOversightIntentToken,
+        assertedAt generation: UInt64
+    ) -> Bool {
+        guard !isFrozen,
+              var entry = entries[pair],
+              entry.state == .active,
+              entry.reference == previousReference,
+              entry.token == token,
+              entry.assertionGeneration == generation
+        else { return false }
+        entry.state = .waiting
+        entry.didStartReservation = false
+        entry.reference = nil
+        entry.observerEndpoint = nil
+        entry.targetEndpoint = nil
+        entries[pair] = entry
+        markDirty()
+        return true
     }
 
     /// Marks waiting launch entries whose observed endpoint lived on `(windowID, leavingWorkspaceID)`
