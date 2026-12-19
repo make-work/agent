@@ -824,7 +824,10 @@ enum SettingsTab: String, CaseIterable {
                 "get_code_structure"
             ]
         case .experimental:
-            ["toolbar buttons", "interview", "re-prompt", "reprompt", "model router", "auto effort", "code maps", "computer use", "command center", "@-mention", "mention menu"]
+            [
+                "toolbar buttons", "interview", "re-prompt", "reprompt", "model router", "auto effort", "code maps", "computer use",
+                "command center", "@-mention", "mention menu", "operator presence", "auto-set presence", "here", "away"
+            ]
         case .telemetry:
             ["telemetry", "privacy", "crash", "diagnostics", "sentry"]
         case .remote:

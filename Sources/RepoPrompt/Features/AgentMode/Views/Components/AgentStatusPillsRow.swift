@@ -116,6 +116,11 @@ struct AgentStatusPillsRow: View {
             if !subject.isDraft {
                 AgentKeepAlivePill(props: snapshot.keepAlive)
             }
+            if subject.isCurrent, let tabID = snapshot.currentTabID,
+               let window = WindowStatesManager.shared.indexedRegisteredWindow(withID: windowID)
+            {
+                AgentOperatorPresencePill(presence: window.operatorPresence, tabID: tabID)
+            }
 
             if OptionalToolbarButton.interview.isVisible(in: shownButtons, activeOrBusy: snapshot.interviewFirst) {
                 AgentInterviewPill(
