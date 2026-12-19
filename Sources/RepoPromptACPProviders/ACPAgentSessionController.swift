@@ -406,6 +406,7 @@ package actor ACPAgentSessionController {
 
     var state: State = .idle {
         didSet {
+            _ = admitUnlessRetiring()
             // A controller that can no longer run turns advertises nothing, whichever path retired it
             // (prompt or protocol failure, process exit, shutdown).
             switch state {
@@ -426,6 +427,48 @@ package actor ACPAgentSessionController {
         case .idle, .sessionOpen, .failed, .closed:
             return false
         }
+    }
+
+    /// The app rechecks its writer and detaches synchronously on MainActor. Until that
+    /// commit, new provider work wins and invalidates the idle observation. After it,
+    /// no work may enter while the detached controller is waiting for shutdown.
+    package final class IdleRetirementClaim: Sendable {
+        private enum State { case pending, invalidated, committed }
+        private let state = OSAllocatedUnfairLock(initialState: State.pending)
+
+        package func commit() -> Bool {
+            state.withLock {
+                guard $0 == .pending else { return false }
+                $0 = .committed
+                return true
+            }
+        }
+
+        fileprivate func invalidate() -> Bool {
+            state.withLock {
+                guard $0 != .committed else { return false }
+                $0 = .invalidated
+                return true
+            }
+        }
+    }
+
+    private var idleRetirement: IdleRetirementClaim?
+
+    func admitUnlessRetiring() -> Bool {
+        guard let idleRetirement else { return true }
+        guard idleRetirement.invalidate() else { return false }
+        self.idleRetirement = nil
+        return true
+    }
+
+    package func claimIdleRetirement() -> IdleRetirementClaim? {
+        guard !hasExecutionInFlight, heldSteeringReplacement == nil, supersededPromptTurnID == nil,
+              pendingPermissionRequests.isEmpty, antigravityOpenToolIDs.isEmpty,
+              !antigravityToolInventoryUncertain, admitUnlessRetiring() else { return nil }
+        let claim = IdleRetirementClaim()
+        idleRetirement = claim
+        return claim
     }
 
     var process: SpawnedProcess?
@@ -910,7 +953,7 @@ package actor ACPAgentSessionController {
                 return false
             }
         #endif
-        guard state == .sessionOpen, process != nil, sessionID != nil else { return false }
+        guard state == .sessionOpen, process != nil, sessionID != nil, admitUnlessRetiring() else { return false }
         heldSteeringReplacement = nil
         didEmitTerminal = false
         lastPromptFailurePreservedSession = false
@@ -925,7 +968,7 @@ package actor ACPAgentSessionController {
     }
 
     package func bootstrap(permitsLaunch: (@MainActor @Sendable () -> Bool)? = nil) async throws -> BootstrapResult {
-        guard state == .idle else {
+        guard state == .idle, admitUnlessRetiring() else {
             throw ControllerError.invalidState(expected: "idle", actual: state)
         }
         try ProviderProcessLaunchPolicy.check(allowsLaunchInTests: allowsProviderProcessLaunchForTesting)

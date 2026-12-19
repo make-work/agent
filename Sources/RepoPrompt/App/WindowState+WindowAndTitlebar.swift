@@ -585,6 +585,12 @@ extension WindowState {
                       let select = workspaceAccent.menuAction
                 else { return nil }
                 return .init(current: workspaceAccent.state.color, select: select)
+            },
+            reconnect: { [weak self] target in
+                guard let self, let sessionID = target.agentSessionID else { return nil }
+                return agentModeViewModel.reconnectAction(tabID: target.tabID, sessionID: sessionID, workspaceID: target.workspaceID) { [weak self] in
+                    self?.agentChatTitleClusterMenuTargetIsValid(target) == true
+                }
             }
         )
     }

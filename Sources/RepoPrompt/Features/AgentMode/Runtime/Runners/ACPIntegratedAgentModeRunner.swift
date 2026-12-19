@@ -28,6 +28,7 @@ final class ACPIntegratedAgentModeRunner {
     let terminalCommitBarrier: AgentRunTerminalCommitBarrier
     let toolTrackingHooks: AgentToolTrackingHooks
     let antigravityHostIsDrained: (UUID) -> Bool
+    let droppedTransport: (UUID) async -> ACPDeferredRouteRecovery.Evidence?
     let toolTrackingState = ToolTrackingState()
     /// Host-owned callbacks for ACP attempt steering readiness and exact terminal cut.
     var onACPSteeringAttemptReady: (@MainActor (AgentTabSession) -> Void)?
@@ -57,6 +58,7 @@ final class ACPIntegratedAgentModeRunner {
         terminalCommitBarrier: AgentRunTerminalCommitBarrier,
         toolTrackingHooks: AgentToolTrackingHooks,
         antigravityHostIsDrained: @escaping (UUID) -> Bool = { _ in false },
+        droppedTransport: @escaping (UUID) async -> ACPDeferredRouteRecovery.Evidence? = ACPDeferredRouteRecovery.droppedTransport(runID:),
         antigravityPermission: @escaping (AgentProviderPermissionProfile) -> AgentProviderRuntimePermissionBinding = { profile in
             let level = profile.antigravityPermissionLevel(loadUserConfigured: { AntigravityAgentToolPreferences.permissionLevel() })
             return .init(acpSessionModeID: level.rawValue, autoApproveAllACPToolPermissions: level == .yolo)
@@ -67,6 +69,7 @@ final class ACPIntegratedAgentModeRunner {
         self.terminalCommitBarrier = terminalCommitBarrier
         self.toolTrackingHooks = toolTrackingHooks
         self.antigravityHostIsDrained = antigravityHostIsDrained
+        self.droppedTransport = droppedTransport
     }
 
     typealias ExistingControllerProbe = ACPExistingControllerProbe
@@ -160,6 +163,10 @@ final class ACPIntegratedAgentModeRunner {
                 .antigravityFullAccessAuthority(for: session.permissionProfile) ?? { false }
             controller.updateAntigravityFullAccessAuthority(authority)
         }
+        // Keep the original process and Stop generation across every probe, including a
+        // negative transport lookup. Only our synchronous replacement clears the run ID.
+        let existingRunID = session.runID
+        let existingStopFence = stopFence ?? AgentRunStartStopFence(session: session)
         let admitExistingController: (ExistingControllerProbe, ACPAgentSessionController?) async -> Bool = { [self] probe, controller in
             #if DEBUG
                 testAfterExistingControllerProbe?(probe)
@@ -169,8 +176,11 @@ final class ACPIntegratedAgentModeRunner {
                 startOutcome?.recordStartFailure(message: nil)
                 return false
             }
+            let expectedRunID = probe == .replacementShutdown ? nil : existingRunID
             if resourcesCurrent, origin.isCurrent, providerLaunchInput?.isCurrent(for: session) != false,
                startOutcome?.allowsPostStartDispatch() != false,
+               !Task.isCancelled, existingStopFence.permitsStart(of: session),
+               session.selectedAgent == runRequest.agentKind, session.runID == expectedRunID,
                session.acpController === controller { return true }
             startOutcome?.recordStartFailure(message: nil)
             // A lost claim cannot retire a controller or settle attachments now shared with a
@@ -211,6 +221,19 @@ final class ACPIntegratedAgentModeRunner {
         if let existingController = session.acpController {
             let isCompatible = await existingController.isCompatibleWith(request: runRequest)
             guard await admitExistingController(.compatibility, existingController) else { return nil }
+            // A dropped, previously admitted transport cannot be adopted by the next lease.
+            // Probe before the existing reusability fence, even when no evidence is found.
+            var droppedRunID: UUID?
+            if isCompatible, dedicatedNoteID == nil, runRequest.agentKind == .antigravity,
+               let runID = session.runID, let resumeID = runRequest.resumeSessionID, !resumeID.isEmpty,
+               let evidence = await droppedTransport(runID),
+               let process = await existingController.routingProcessRegistration(includeCompletedTurn: true),
+               process.receipt.runID == runID, let route = origin.writer.scope.executableHost?.route,
+               process.receipt.routeOwner === route, evidence.matches(process, writer: origin.identity, tabID: tabID)
+            {
+                droppedRunID = runID
+            }
+            let retirement = droppedRunID == nil ? nil : await existingController.claimIdleRetirement()
             let hasReusableSession = isCompatible ? await existingController.hasReusableSession : false
             guard await admitExistingController(.reusability, existingController) else { return nil }
             if dedicatedNoteID != nil, !isCompatible || !hasReusableSession
@@ -224,8 +247,22 @@ final class ACPIntegratedAgentModeRunner {
                 )
                 return nil
             }
-            if isCompatible,
-               hasReusableSession,
+            if let runID = droppedRunID {
+                // Recheck the exact process after all probes. This turn has not sent anything;
+                // fall through to ordinary replacement with the original resume request, once.
+                guard hasReusableSession, session.runID == runID, session.providerSessionID == runRequest.resumeSessionID,
+                      let route = origin.writer.scope.executableHost?.route, !route.isClosing,
+                      route.runRouteBindings.connectionID(forRunID: runID) == nil,
+                      session.pendingACPSteeringInstructions.isEmpty, session.acpSteeringFlushTask == nil,
+                      antigravityHostIsDrained(runID), retirement?.commit() == true
+                else {
+                    await cancelExistingControllerStartupBeforeSend(
+                        session: session, ownership: ownership, attachmentReservationID: attachmentReservationID
+                    )
+                    return nil
+                }
+            }
+            if isCompatible, hasReusableSession, droppedRunID == nil,
                let runID = AgentModeProcessRunIdentity.existingProcessRunID(for: session)
             {
                 guard isStartupStillCurrent(session: session, runID: runID, runAttemptID: runAttemptID) else { return nil }
