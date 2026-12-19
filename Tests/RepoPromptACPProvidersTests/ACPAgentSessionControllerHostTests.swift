@@ -183,7 +183,8 @@ final class ACPAgentSessionControllerHostTests: XCTestCase {
             """#.write(to: script, atomically: true, encoding: .utf8)
             let provider = FixtureProvider(providerID: .antigravity, script: script.path, observations: directory.path)
             let request = ACPRunRequest(agentKind: .antigravity, modelString: nil, workspacePath: directory.path, resumeSessionID: "restored", attachments: [], taskLabelKind: nil)
-            let controller = try ACPAgentSessionController(provider: provider, runRequest: request, host: RecordingHost(), allowsProviderProcessLaunchForTesting: true)
+            let host = RecordingHost(expectsManualPermission: variant == "balanced")
+            let controller = try ACPAgentSessionController(provider: provider, runRequest: request, host: host, allowsProviderProcessLaunchForTesting: true)
             do {
                 let bootstrap = try await controller.bootstrap()
                 XCTAssertEqual(bootstrap.didFallbackToNewSessionAfterLoadFailure, variant == "fallback", variant)
@@ -195,7 +196,16 @@ final class ACPAgentSessionControllerHostTests: XCTestCase {
                         XCTAssertTrue(prepared, variant)
                     }
                     let stream = await controller.currentEventsStream()
-                    try await controller.prompt(AgentMessage(systemPrompt: "", userMessage: "Routine wake"))
+                    // Pause the reconnect caller between the actor probe and its final
+                    // synchronous admission. A whole prompt can run in that interval.
+                    let priorClaim = await controller.claimIdleRetirement()
+                    let busy = expectedUncertain || ["unclosed", "unicode"].contains(variant) || (variant == "cross-turn" && turn == 2)
+                    XCTAssertEqual(priorClaim == nil, busy, "\(variant), turn \(turn)")
+                    try await controller.prompt(AgentMessage(systemPrompt: "", userMessage: "Routine wake")) {
+                        let duringPrompt = await controller.claimIdleRetirement()
+                        XCTAssertNil(duringPrompt, "An acknowledged prompt has not reached terminal settlement yet")
+                    }
+                    if let priorClaim { XCTAssertFalse(priorClaim.commit(), "A new prompt superseded the idle probe") }
                     var evidence: [AIStreamResult.AntigravityQuietEvidence] = []
                     for await event in stream {
                         if case let .stream(result) = event, let quiet = result.antigravityQuietEvidence {
@@ -209,6 +219,24 @@ final class ACPAgentSessionControllerHostTests: XCTestCase {
                         || (variant == "cross-turn" && turn == 3)
                     XCTAssertEqual(evidence.contains(.idleStartEndTurn), expectedIdle, "\(variant), turn \(turn)")
                     XCTAssertEqual(controller.antigravityToolInventory == .uncertain, expectedUncertain, "\(variant), turn \(turn)")
+                }
+                if variant == "balanced" {
+                    let pending = await controller.claimIdleRetirement()
+                    let claim = try XCTUnwrap(pending)
+                    await controller.handlePermissionRequest(id: .int(42), params: [
+                        "sessionId": "restored", "toolCall": ["toolCallId": "late", "status": "completed"]
+                    ])
+                    XCTAssertFalse(claim.commit())
+                    XCTAssertEqual(controller.antigravityToolInventory, .empty)
+                    let blocked = await controller.claimIdleRetirement()
+                    XCTAssertNil(blocked, "The pending permission alone must block retirement after end_turn")
+                    let permissions = await controller.permissionStorageKeyByApprovalID.count
+                    XCTAssertEqual(permissions, 1)
+                    await controller.cancelPendingPermissionRequestsLocally()
+                    let fresh = await controller.claimIdleRetirement()
+                    XCTAssertTrue(try XCTUnwrap(fresh).commit())
+                    let prepared = await controller.prepareForNextTurn()
+                    XCTAssertFalse(prepared, "A committed claim must exclude work before shutdown starts")
                 }
                 await controller.shutdown()
             } catch {
@@ -1285,6 +1313,7 @@ private final class RecordingHost: ACPAgentSessionHost, @unchecked Sendable {
     private var initialConfiguration: ACPSessionConfiguration?
     private let clearedExpectation: XCTestExpectation?
     private let allowsDiagnostics: Bool
+    private let expectsManualPermission: Bool
     private let beforeClear: (@Sendable () async -> Void)?
 
     private let beforeFilter: (@Sendable () async -> Void)?
@@ -1292,12 +1321,14 @@ private final class RecordingHost: ACPAgentSessionHost, @unchecked Sendable {
     init(
         clearedExpectation: XCTestExpectation? = nil,
         allowsDiagnostics: Bool = false,
+        expectsManualPermission: Bool = false,
         beforeClear: (@Sendable () async -> Void)? = nil,
         beforeFilter: (@Sendable () async -> Void)? = nil
     ) {
         self.beforeFilter = beforeFilter
         self.clearedExpectation = clearedExpectation
         self.allowsDiagnostics = allowsDiagnostics
+        self.expectsManualPermission = expectsManualPermission
         self.beforeClear = beforeClear
     }
 
@@ -1427,7 +1458,8 @@ private final class RecordingHost: ACPAgentSessionHost, @unchecked Sendable {
         return false
     }
 
-    func permissionOneTimeAllow(options _: [(optionID: String, kind: String)], providerID _: ACPProviderID) -> String? {
+    func permissionOneTimeAllow(options: [(optionID: String, kind: String)], providerID: ACPProviderID) -> String? {
+        if expectsManualPermission, providerID == .antigravity, options.isEmpty { return nil }
         XCTFail("Unexpected permission policy")
         return nil
     }

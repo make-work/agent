@@ -76,6 +76,14 @@ extension AgentModeRunService {
             !Task.isCancelled && presentationCurrent() && canReconnect(target, command: command, owning: claim)
         }
         guard current() else { return false }
+        if let controller = session.acpController {
+            guard let retirement = await controller.claimIdleRetirement(), current(),
+                  session.acpController === controller, retirement.commit() else { return false }
+            session.acpController = nil
+            AgentModeProcessRunIdentity.clearProcessRunID(for: session)
+            await controller.shutdown()
+            return true
+        }
         let claudeRef = await session.claudeController?.currentSessionRef()
         guard current() else { return false }
         do {
@@ -86,11 +94,7 @@ extension AgentModeRunService {
         }
         guard current() else { return false }
         // From here through detachment there is no suspension. Never clear tab state after await.
-        if let controller = session.acpController {
-            session.acpController = nil
-            AgentModeProcessRunIdentity.clearProcessRunID(for: session)
-            await controller.shutdown()
-        } else if let controller = session.claudeController {
+        if let controller = session.claudeController {
             let claude = dependencies.claudeCoordinator
             guard let detached = claude.detachClaudeController(
                 controller, from: session, removeToolTracking: true, preservingAttemptEvents: false

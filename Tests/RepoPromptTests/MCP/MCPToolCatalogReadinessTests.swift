@@ -440,7 +440,7 @@ final class MCPToolCatalogReadinessTests: XCTestCase {
         }
 
         func testTicketedRestoredAntigravityFirstListCompletesWhileMainActorIsBlocked() async throws {
-            try await withRestoredAgent(outbound: true) { client, bindings, session in
+            try await withRestoredAgent(outbound: true) { client, bindings, session, _ in
                 let sample = try XCTUnwrap(bindings.startupCatalogs.withLock { $0.values.first })
                 let route = sample.route
                 XCTAssertEqual(route.observerEndpoint.sessionID, session.activeAgentSessionID)
@@ -480,8 +480,59 @@ final class MCPToolCatalogReadinessTests: XCTestCase {
             }
         }
 
+        func testFirstListResamplesWhenLinkIsRevokedAfterExpectedSurface() async throws {
+            try await withRestoredAgent(outbound: true) { client, bindings, _, reference in
+                let grant = try XCTUnwrap(reference)
+                let sample = try XCTUnwrap(bindings.startupCatalogs.withLock { $0.values.first })
+                let route = sample.route
+                let manager = ServerNetworkManager.shared
+                let sessionID = route.observerEndpoint.sessionID
+                await manager.notifyToolListChangedForAgentSession(sessionID, forceRelist: true)
+                let before = await manager.debugRunCatalogProjection(for: route.runID)
+                XCTAssertEqual(before?.hasActiveOutboundLink, true)
+                let gate = MCPReadinessTestGate()
+                await manager.debugSetAfterExpectedCatalogSurfaceForTesting { await gate.arriveAndWait() }
+                let request = Task { try await client.request(method: "tools/list", params: [:], timeoutSeconds: 5) }
+                let entered = await gate.waitUntilEntered(timeout: .seconds(3))
+                await manager.debugSetAfterExpectedCatalogSurfaceForTesting(nil)
+                XCTAssertTrue(entered)
+                let bridge = AgentSessionLinkRuntimeBridge.shared
+                await bridge.revokeLink(linkID: grant.linkID, generation: grant.generation)
+                await bridge.test_settleProjections()
+                await manager.notifyToolListChangedForAgentSession(sessionID, forceRelist: true)
+                let revoked = await manager.debugRunCatalogProjection(for: route.runID)
+                let early = await manager.runCatalogListSuccessByConnectionID[route.connectionID]
+                await gate.release()
+                let response = try await request.value
+                XCTAssertNil(early)
+                XCTAssertEqual(revoked?.routeToken, route)
+                XCTAssertEqual(revoked?.hasAnyActiveLink, false)
+                XCTAssertNotEqual(before?.expectedSurface, revoked?.expectedSurface)
+                let object = try MCPExportWatchdogIntegrationTests.responseObject(from: response)
+                let tools = try XCTUnwrap((object["result"] as? [String: Any])?["tools"] as? [[String: Any]])
+                let decoded = try JSONDecoder().decode([MCP.Tool].self, from: JSONSerialization.data(withJSONObject: tools))
+                XCTAssertEqual(try AgentSessionLinkCatalogSurface.fingerprint(decoded), revoked?.expectedSurface)
+                let success = await manager.runCatalogListSuccessByConnectionID[route.connectionID]
+                XCTAssertEqual(success, .init(socket: sample.socket, runID: route.runID))
+            }
+        }
+
+        func testOnlyDisplacedStartupMappingIsWithdrawnEvenAfterRestoration() async throws {
+            try await withRestoredAgent(outbound: false) { _, bindings, _, _ in
+                let sample = try XCTUnwrap(bindings.startupCatalogs.withLock { $0.values.first })
+                let route = sample.route
+                let unrelated = UUID()
+                bindings.connectionIDByRunID[unrelated] = UUID()
+                bindings.connectionIDByRunID.removeValue(forKey: unrelated)
+                XCTAssertTrue(bindings.startupCatalogs.withLock { $0[route.connectionID] === sample })
+                bindings.connectionIDByRunID[route.runID] = UUID()
+                bindings.connectionIDByRunID[route.runID] = route.connectionID
+                XCTAssertNil(bindings.startupCatalogs.withLock { $0[route.connectionID] })
+            }
+        }
+
         func testEndingOriginalAttemptWithdrawsStartupInputsBeforeRelist() async throws {
-            try await withRestoredAgent(outbound: false) { client, bindings, session in
+            try await withRestoredAgent(outbound: false) { client, bindings, session, _ in
                 let sample = try XCTUnwrap(bindings.startupCatalogs.withLock { $0.values.first })
                 XCTAssertTrue(session.endCurrentRunAttempt(source: "catalog withdrawal"))
                 XCTAssertNil(bindings.startupCatalogs.withLock { $0[sample.socket.connectionID] })
@@ -499,7 +550,7 @@ final class MCPToolCatalogReadinessTests: XCTestCase {
 
         private func withRestoredAgent(
             outbound: Bool,
-            probe: @escaping @MainActor @Sendable (PersistentMCPTestSocketClient, MCPRunRouteBindings, AgentTabSession) async throws -> Void
+            probe: @escaping @MainActor @Sendable (PersistentMCPTestSocketClient, MCPRunRouteBindings, AgentTabSession, DomainAgentSessionLinkReference?) async throws -> Void
         ) async throws {
             try await MCPSharedServerTestLease.shared.withLease { lease in
                 let fixture = try await PersistentMCPTestFixture.make(lease: lease, domainRuntime: AppDomainRuntimeComposition.shared.runtime)
@@ -564,11 +615,12 @@ final class MCPToolCatalogReadinessTests: XCTestCase {
                     )
                     let ticket = try XCTUnwrap(receipt?.runBindingTicket)
                     await manager.registerExpectedAgentPID(getpid(), for: clientName, runID: runID, registration: receipt)
+                    let initialGrant = grant
                     _ = try await PersistentMCPTestEndpoint.make(
                         label: "startup", networkManager: manager, clientName: clientName,
                         useProductionAgentAdmission: true, runBindingTicket: ticket,
                         beforeInitialToolList: { client in
-                            try await probe(client, host.route.runRouteBindings, session)
+                            try await probe(client, host.route.runRouteBindings, session, initialGrant)
                             throw ProbeExit.completed
                         }
                     )

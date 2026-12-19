@@ -632,6 +632,7 @@ extension ServerNetworkManager {
         }
         guard listOwnerIsCurrent() else { throw MCPError.internalError(Self.runCatalogNotReadyDetail) }
         // Earlier readiness and hydration hops completed before we sampled the catalog.
+        let firstList = offerRunID.map { runCatalogListSuccessByConnectionID[connectionID] != .init(socket: incarnation, runID: $0) } ?? false
         let catalogStartWatermark = offerRunID.map { currentOrInitializeRunCatalogCausalWatermark(for: $0) }
         let catalogStartProjectionRevision = offerRunID.map { runCatalogObservationByRunID[$0]?.projectionRevision ?? 0 }
         #if DEBUG
@@ -765,6 +766,7 @@ extension ServerNetworkManager {
             // Capture barriers and deadlines must belong to the exact route used for shaping.
             offerInputs: offerRoute == sessionLinkGrantSnapshot?.routeToken ? offerInputs : nil,
             offerExpiresAt: qualifiedOfferExpiry,
+            firstList: firstList,
             catalogStartWatermark: catalogStartWatermark,
             catalogStartProjectionRevision: catalogStartProjectionRevision,
             startup: startup

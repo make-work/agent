@@ -58,9 +58,7 @@ final class ACPIntegratedAgentModeRunner {
         terminalCommitBarrier: AgentRunTerminalCommitBarrier,
         toolTrackingHooks: AgentToolTrackingHooks,
         antigravityHostIsDrained: @escaping (UUID) -> Bool = { _ in false },
-        droppedTransport: @escaping (UUID) async -> ACPDeferredRouteRecovery.Evidence? = {
-            await ACPDeferredRouteRecovery.droppedTransport(runID: $0, network: .shared)
-        },
+        droppedTransport: @escaping (UUID) async -> ACPDeferredRouteRecovery.Evidence? = ACPDeferredRouteRecovery.droppedTransport(runID:),
         antigravityPermission: @escaping (AgentProviderPermissionProfile) -> AgentProviderRuntimePermissionBinding = { profile in
             let level = profile.antigravityPermissionLevel(loadUserConfigured: { AntigravityAgentToolPreferences.permissionLevel() })
             return .init(acpSessionModeID: level.rawValue, autoApproveAllACPToolPermissions: level == .yolo)
@@ -233,6 +231,7 @@ final class ACPIntegratedAgentModeRunner {
             {
                 droppedRunID = runID
             }
+            let retirement = droppedRunID == nil ? nil : await existingController.claimIdleRetirement()
             let hasReusableSession = isCompatible ? await existingController.hasReusableSession : false
             guard await admitExistingController(.reusability, existingController) else { return nil }
             if dedicatedNoteID != nil, !isCompatible || !hasReusableSession
@@ -253,7 +252,7 @@ final class ACPIntegratedAgentModeRunner {
                       let route = origin.writer.scope.executableHost?.route, !route.isClosing,
                       route.runRouteBindings.connectionID(forRunID: runID) == nil,
                       session.pendingACPSteeringInstructions.isEmpty, session.acpSteeringFlushTask == nil,
-                      antigravityHostIsDrained(runID)
+                      antigravityHostIsDrained(runID), retirement?.commit() == true
                 else {
                     await cancelExistingControllerStartupBeforeSend(
                         session: session, ownership: ownership, attachmentReservationID: attachmentReservationID

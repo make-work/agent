@@ -269,7 +269,7 @@ extension ACPAgentSessionController {
     }
 
     func handleNotification(method: String, params: [String: Any], inboundSequence: UInt64) {
-        guard antigravityHeadlessTools?.violation == nil else { return }
+        guard antigravityHeadlessTools?.violation == nil, admitUnlessRetiring() else { return }
         guard method == "session/update" else {
             emitQuietSemanticUncertaintyIfCurrent(params: params)
             return
@@ -638,6 +638,7 @@ extension ACPAgentSessionController {
     }
 
     func handlePermissionRequest(id: JSONRPCID, params: [String: Any]) {
+        guard admitUnlessRetiring() else { return }
         switch state {
         case .failed, .closing, .closed:
             return

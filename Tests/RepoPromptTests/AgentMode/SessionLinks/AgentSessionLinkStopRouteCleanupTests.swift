@@ -1,5 +1,5 @@
 import Foundation
-import RepoPromptACPProviders
+@testable import RepoPromptACPProviders
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 @_spi(TestSupport) @testable import RepoPromptApp
@@ -187,7 +187,11 @@ private actor StopRoutePolicyStore {
 
 @MainActor
 final class ACPDeferredRouteRecoveryTests: XCTestCase {
-    private enum Scenario { case dropped, absent, wrongPolicy, superseded, stoppedWithoutEvidence }
+    private enum Scenario { case dropped, absent, wrongPolicy, superseded, stoppedWithoutEvidence, openTool }
+
+    func testDroppedRouteCannotRetireControllerWithOpenNativeTool() async throws {
+        try await exercise(.openTool)
+    }
 
     func testExactDropReplacesBeforePromptWithFreshRunAndSameResumeID() async throws {
         try await exercise(.dropped)
@@ -262,7 +266,14 @@ final class ACPDeferredRouteRecoveryTests: XCTestCase {
                     return nil
                 }
                 if scenario == .superseded { _ = session.beginRunAttempt(source: "successor") }
-                if scenario == .absent { return await ACPDeferredRouteRecovery.droppedTransport(runID: id, network: .shared) }
+                if scenario == .absent { return await ACPDeferredRouteRecovery.droppedTransport(runID: id) }
+                if scenario == .openTool {
+                    await controller.handleNotification(method: "session/update", params: [
+                        "sessionId": resumeID,
+                        "update": ["sessionUpdate": "tool_call", "toolCallId": "spanning", "status": "running"]
+                    ], inboundSequence: 1)
+                    XCTAssertEqual(controller.antigravityToolInventory, .open)
+                }
                 return evidence
             }
         )
@@ -277,8 +288,10 @@ final class ACPDeferredRouteRecoveryTests: XCTestCase {
         )
         XCTAssertEqual(probes, 1)
         switch scenario {
-        case .superseded, .stoppedWithoutEvidence:
+        case .superseded, .stoppedWithoutEvidence, .openTool:
             XCTAssertNil(prepared)
+            let reusable = await controller.hasReusableSession
+            XCTAssertTrue(reusable)
             XCTAssertTrue(leases.isEmpty)
             XCTAssertTrue(session.acpController === controller)
             XCTAssertEqual(session.runID, runID)

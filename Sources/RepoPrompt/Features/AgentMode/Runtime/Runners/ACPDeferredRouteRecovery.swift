@@ -27,6 +27,10 @@ enum ACPDeferredRouteRecovery {
         }
     }
 
+    static func droppedTransport(runID: UUID) async -> Evidence? {
+        await droppedTransport(runID: runID, network: .shared)
+    }
+
     /// Read the single retained transport and the physical connection fence together. A live
     /// connection with a stale catalog, a server restart, or a successor policy is not a drop.
     static func droppedTransport(runID: UUID, network: isolated ServerNetworkManager) -> Evidence? {

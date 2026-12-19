@@ -102,12 +102,21 @@ final class MCPHostRouteResources {
         modelEndpointForTab = resolve
     }
 
-    private var connections: [UUID: RetainedConnection] = [:] {
-        didSet {
-            for (id, sample) in runRouteBindings.startupCatalogs.withLock({ $0 }) where connections[id]?.policyID != sample.policyID {
-                runRouteBindings.withdraw(sample)
-            }
+    private var connections: [UUID: RetainedConnection] = [:]
+
+    @discardableResult
+    private func replaceConnection(_ connectionID: UUID, with retained: RetainedConnection?) -> RetainedConnection? {
+        let previous = if let retained {
+            connections.updateValue(retained, forKey: connectionID)
+        } else {
+            connections.removeValue(forKey: connectionID)
         }
+        if let sample = runRouteBindings.startupCatalogs.withLock({ $0[connectionID] }),
+           retained?.policyID != sample.policyID
+        {
+            runRouteBindings.withdraw(sample)
+        }
+        return previous
     }
 
     private var registrationTask: Task<DomainWindowDescriptor?, Never>?
@@ -383,7 +392,7 @@ final class MCPHostRouteResources {
                 }?.registration
             }
             guard let registration else { return }
-            connections[connectionID] = RetainedConnection(registration: registration, policyID: ownership?.policyID)
+            replaceConnection(connectionID, with: RetainedConnection(registration: registration, policyID: ownership?.policyID))
             guard !isClosing, ownership?.isConsumed != true else { return }
             let bound = await coordinator.bind(connection: registration, binding: binding, operationID: UUID())
             if bound.disposition != .applied, bound.disposition != .unchanged {
@@ -399,7 +408,7 @@ final class MCPHostRouteResources {
             await predecessor?.value
             if let ownership {
                 guard let retained = self.connections[connectionID], retained.policyID == ownership.policyID else { return }
-                self.connections.removeValue(forKey: connectionID)
+                self.replaceConnection(connectionID, with: nil)
                 await self.releaseConnection(retained.registration)
             } else {
                 await self.releaseDisconnectedConnection(connectionID)
@@ -452,7 +461,7 @@ final class MCPHostRouteResources {
         guard runRouteBindings.transferProcessConnection(connectionID, from: origin, to: successor) else { return false }
         if let renewal { renewProviderAttempt(connectionID: connectionID, attemptID: renewal.snapshot.runAttemptIDAtBinding) }
         if let retained = connections[connectionID] {
-            connections[connectionID] = RetainedConnection(registration: retained.registration, policyID: successor.policyID)
+            replaceConnection(connectionID, with: RetainedConnection(registration: retained.registration, policyID: successor.policyID))
         }
         #if DEBUG
             await test_afterProcessConnectionTransfer?(successor)
@@ -751,7 +760,7 @@ final class MCPHostRouteResources {
     }
 
     func releaseContextOwnerIfUnregisteredAndDrained() {
-        guard runRouteBindings.connectionIDToRunID.isEmpty,
+        guard runRouteBindings.connectionIDToRunID.snapshot.isEmpty,
               !runRouteBindings.hasRetainedCleanupOwnership else { return }
         contextCleanupOwner = nil
         if catalogHandle == nil {
@@ -763,7 +772,7 @@ final class MCPHostRouteResources {
     /// Retain the observed registration even if close has just begun: teardown must retract an
     /// in-flight producer's exact effect. This receipt is cleanup ownership, not fresh admission.
     func retainConnection(_ registration: DomainConnectionRegistration) {
-        connections[registration.connectionID] = RetainedConnection(registration: registration, policyID: nil)
+        replaceConnection(registration.connectionID, with: RetainedConnection(registration: registration, policyID: nil))
     }
 
     /// Transport disconnect may arrive through a different legacy server than the provider that
@@ -773,7 +782,7 @@ final class MCPHostRouteResources {
         let snapshot = await coordinator.snapshot()
         guard let registration = snapshot.connections.first(where: { $0.registration.connectionID == connectionID })?.registration else { return }
         if connections[connectionID]?.registration == registration {
-            connections.removeValue(forKey: connectionID)
+            replaceConnection(connectionID, with: nil)
         }
         await releaseConnection(registration)
     }
@@ -820,7 +829,7 @@ final class MCPHostRouteResources {
             defer { AppDomainRuntimeComposition.shared.forgetRouteResources(self, in: self.domainRuntime) }
             guard let coordinator = self.coordinator else { return }
             for connectionID in Array(self.connections.keys) {
-                guard let registration = self.connections.removeValue(forKey: connectionID) else { continue }
+                guard let registration = self.replaceConnection(connectionID, with: nil) else { continue }
                 await self.releaseConnection(registration.registration)
             }
             guard let descriptor = self.descriptor else { return }

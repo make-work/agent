@@ -399,6 +399,7 @@ extension ServerNetworkManager {
         returnedCatalog: [String: [MCP.Tool]]? = nil,
         offerInputs: MCPRunCatalogOfferInputs? = nil,
         offerExpiresAt: Date? = nil,
+        firstList: Bool = false,
         catalogStartWatermark: UInt64? = nil,
         catalogStartProjectionRevision: UInt64? = nil,
         startup: MCPStartupCatalog? = nil
@@ -479,6 +480,12 @@ extension ServerNetworkManager {
         let liveCatalogPresence = liveAnyLinkPresence == true || finalSnapshot?.hasActivatedOverseer == true
         let membershipAgrees = returnedSurface.map { $0 == expectedSurface }
             ?? (liveCatalogPresence == returnedSessionLinkPresence)
+        // A relist can record late evidence and request repair. The first response must
+        // already be current, since a client may never relist. Reject before staging
+        // any publication so the existing admission-bounded retry reshapes the result.
+        if firstList, !catalogIsCurrent || !membershipAgrees || returnedSurface != computedSurface {
+            return .init(needsRelist: false, requiresRetry: true)
+        }
         // The currently authoritative successor may replace a preserved unready predecessor.
         // A late predecessor completion still fails `routeIsCurrent` and cannot overwrite a
         // successor observation it does not own.
@@ -1503,8 +1510,8 @@ extension ServerNetworkManager {
                       let runID = Self.validatedLiveRunID(
                           candidateRunID: candidateRunID,
                           connectionID: connectionID,
-                          connectionIDByRunID: owner.runRouteBindings.connectionIDByRunID,
-                          connectionIDToRunID: owner.runRouteBindings.connectionIDToRunID
+                          connectionIDByRunID: owner.runRouteBindings.connectionIDByRunID.snapshot,
+                          connectionIDToRunID: owner.runRouteBindings.connectionIDToRunID.snapshot
                       ),
                       owner.runRouteBindings.hasCurrentMapping(runID: runID, connectionID: connectionID)
                 else {

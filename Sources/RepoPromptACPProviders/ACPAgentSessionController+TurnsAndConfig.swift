@@ -23,6 +23,7 @@ extension ACPAgentSessionController {
         replacementToken: SteeringReplacementToken? = nil,
         acknowledgeBeforeTerminal: (@MainActor @Sendable () async -> Void)? = nil
     ) async throws {
+        guard admitUnlessRetiring() else { throw ControllerError.transportClosed }
         let promptTurnID = UUID()
         if provider.providerID == .antigravity {
             antigravityIdleStartTurnID = !steeringActivePrompt && state == .sessionOpen

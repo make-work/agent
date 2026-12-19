@@ -1,6 +1,6 @@
 import AppKit
 import Foundation
-import RepoPromptACPProviders
+@testable import RepoPromptACPProviders
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 @_spi(TestSupport) @testable import RepoPromptApp
@@ -326,6 +326,17 @@ final class AgentReconnectTests: XCTestCase {
         let live = await controller.hasReusableSession
         XCTAssertTrue(live)
         session.pendingACPSteeringInstructions = []
+        let runID = session.runID
+        await controller.handlePermissionRequest(id: .int(7), params: [
+            "sessionId": loadID, "toolCall": ["toolCallId": "late", "status": "completed"]
+        ])
+        let duringPermission = await action.reconnect()
+        XCTAssertFalse(duringPermission)
+        XCTAssertTrue(session.acpController === controller)
+        XCTAssertEqual(session.runID, runID)
+        let remaining = await controller.permissionStorageKeyByApprovalID.count
+        XCTAssertEqual(remaining, 1)
+        await controller.cancelPendingPermissionRequestsLocally()
         let accepted = await action.reconnect()
         XCTAssertTrue(accepted)
         let stillLive = await controller.hasReusableSession
