@@ -31,6 +31,7 @@ final class TestAgentSessionLinkEndpointHost: AgentSessionLinkEndpointHost {
     var hydrationHandler: ((Set<UUID>) -> Void)?
 
     var publishedPropsByEndpoint: [DomainAgentSessionLinkEndpointIdentity: AgentMonitorPillProps] = [:]
+    var publishedPropsHistoryByEndpoint: [DomainAgentSessionLinkEndpointIdentity: [AgentMonitorPillProps]] = [:]
     var publishedInventoriesByEndpoint:
         [DomainAgentSessionLinkEndpointIdentity: AgentSessionLinkPromptInventory] = [:]
     var publishedPassiveSnapshotsByEndpoint:
@@ -192,6 +193,7 @@ final class TestAgentSessionLinkEndpointHost: AgentSessionLinkEndpointHost {
     ) {
         projectionCount += 1
         publishedPropsByEndpoint[endpoint] = props
+        publishedPropsHistoryByEndpoint[endpoint, default: []].append(props)
     }
 
     func agentSessionLinkPublishPromptInventory(

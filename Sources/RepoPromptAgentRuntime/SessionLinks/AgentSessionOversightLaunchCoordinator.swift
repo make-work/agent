@@ -405,29 +405,75 @@ package final class AgentSessionOversightLaunchCoordinator {
         markDirty()
     }
 
-    /// Rebinds a parked close entry to a replacement durable token minted by post-store
+    /// Rebinds an already-parked close entry to a replacement durable token minted by post-store
     /// compensation without clearing parking, so same-process window reopen still restores it.
+    /// Never invents a parked reference or creates an entry for dormant/uncaptured slots.
     package func rebindParkedToken(
         pair: AgentSessionOversightIntent,
-        token: AgentSessionOversightIntentToken,
+        ifParkedReference expectedReference: DomainAgentSessionLinkReference,
+        previousToken: AgentSessionOversightIntentToken,
+        previousAssertionGeneration: UInt64,
+        to token: AgentSessionOversightIntentToken,
         assertedAt generation: UInt64
     ) {
-        guard !isFrozen else { return }
-        var entry = entries[pair] ?? Entry(pair: pair, token: token)
+        guard !isFrozen,
+              var entry = entries[pair],
+              entry.parkedReference == expectedReference,
+              entry.closedReferences.contains(expectedReference),
+              entry.token == previousToken,
+              entry.assertionGeneration == previousAssertionGeneration
+        else { return }
         entry.token = token
         entry.assertionGeneration = generation
-        if entry.parkedReference == nil {
-            let parked = DomainAgentSessionLinkReference(linkID: UUID(), generation: 0)
-            entry.parkedReference = parked
-            entry.closedReferences.insert(parked)
-        }
         entry.state = .terminal(.lifecycleRevoked)
         entry.observerEndpoint = nil
         entry.targetEndpoint = nil
         entry.reference = nil
         entries[pair] = entry
-        if !launchPairOrder.contains(pair) { launchPairOrder.append(pair) }
         synchronizeDuplicateWarning()
+        markDirty()
+    }
+
+    /// Updates the durable token of an existing unparked launch entry after post-store compensation
+    /// without inventing parking or promoting a terminal/dormant slot back to active/waiting.
+    package func updateUnparkedTokenPreservingState(
+        pair: AgentSessionOversightIntent,
+        token: AgentSessionOversightIntentToken,
+        assertedAt generation: UInt64
+    ) {
+        guard !isFrozen,
+              var entry = entries[pair],
+              entry.parkedReference == nil
+        else { return }
+        entry.token = token
+        entry.assertionGeneration = generation
+        entries[pair] = entry
+        synchronizeDuplicateWarning()
+        markDirty()
+    }
+
+    /// Transfers active-entry audit ownership to a rollback reference restored after a rejected
+    /// interactive replacement, fenced by exact token, assertion generation, and prior reference.
+    package func rebindActiveRestoredReference(
+        pair: AgentSessionOversightIntent,
+        from previousReference: DomainAgentSessionLinkReference,
+        to replacementReference: DomainAgentSessionLinkReference,
+        token: AgentSessionOversightIntentToken,
+        assertedAt generation: UInt64,
+        observerEndpoint: DomainAgentSessionLinkEndpointIdentity,
+        targetEndpoint: DomainAgentSessionLinkEndpointIdentity
+    ) {
+        guard !isFrozen,
+              var entry = entries[pair],
+              entry.state == .active,
+              entry.reference == previousReference,
+              entry.token == token,
+              entry.assertionGeneration == generation
+        else { return }
+        entry.reference = replacementReference
+        entry.observerEndpoint = observerEndpoint
+        entry.targetEndpoint = targetEndpoint
+        entries[pair] = entry
         markDirty()
     }
 

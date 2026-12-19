@@ -592,6 +592,54 @@ enum AgentSessionLinkPeerCommunication {
         _ = bridge.enqueueProjectionRefresh(.sessions([endpoint.sessionID]))
     }
 
+    static func resolvedMenuInputs(
+        for endpoint: DomainAgentSessionLinkEndpointIdentity,
+        catalog: DomainAgentSessionLinkPresentationSnapshot,
+        bridge: AgentSessionLinkRuntimeBridge
+    ) -> DomainAgentSessionLinkEndpointProjectionInputs {
+        if let existing = catalog.inputs[endpoint] {
+            let communicationRevision = catalog.communicationSnapshots[endpoint]?.revision
+                ?? existing.communication?.communicationRevision
+            if isProjectionStale(
+                for: endpoint,
+                authorityRevision: existing.outbound.authorityRevision,
+                communicationRevision: communicationRevision,
+                bridge: bridge
+            ) {
+                return DomainAgentSessionLinkEndpointProjectionInputs(
+                    outbound: existing.outbound,
+                    inbound: existing.inbound,
+                    outboundTargetEndpoints: existing.outboundTargetEndpoints,
+                    inboundObserverEndpoints: existing.inboundObserverEndpoints,
+                    activeOutboundObserverEndpoints: existing.activeOutboundObserverEndpoints,
+                    notices: existing.notices,
+                    communication: existing.communication,
+                    messagesPeers: bridge.cachedMessagesPeersByEndpoint[endpoint] ?? []
+                )
+            }
+            return existing
+        }
+        return DomainAgentSessionLinkEndpointProjectionInputs(
+            outbound: DomainAgentSessionLinkInventory(
+                sessionID: endpoint.sessionID,
+                linkSetRevision: 0,
+                authorityRevision: catalog.authorityRevision,
+                items: []
+            ),
+            inbound: DomainAgentSessionLinkInventory(
+                sessionID: endpoint.sessionID,
+                linkSetRevision: 0,
+                authorityRevision: catalog.authorityRevision,
+                items: []
+            ),
+            outboundTargetEndpoints: [:],
+            inboundObserverEndpoints: [:],
+            activeOutboundObserverEndpoints: catalog.activeOutboundObserverEndpoints,
+            notices: [],
+            messagesPeers: bridge.cachedMessagesPeersByEndpoint[endpoint] ?? []
+        )
+    }
+
     private static func publishedCommunicationRevision(
         for endpoint: DomainAgentSessionLinkEndpointIdentity,
         bridge: AgentSessionLinkRuntimeBridge
@@ -892,6 +940,7 @@ enum AgentSessionLinkPeerCommunication {
             authorityRevision: authorityRevision
         )
         guard !postRequery.isStale else {
+            bridge.communicationRevisionStore.pendingMixedRetryEndpoints.insert(endpoint)
             scheduleCoalescedCommunicationRefresh(bridge: bridge, for: [endpoint], invalidateCatalog: true)
             return nil
         }
@@ -1005,20 +1054,21 @@ enum AgentSessionLinkPeerCommunication {
             )
             let previousMessagesPeers = bridge.cachedMessagesPeersByEndpoint[endpoint] ?? []
             let messagesPeersChanged = previousMessagesPeers != inputs.messagesPeers
-            let needsMixedRetry = bridge.communicationRevisionStore.pendingMixedRetryEndpoints.remove(endpoint) != nil
+            let needsMixedRetry = bridge.communicationRevisionStore.pendingMixedRetryEndpoints.contains(endpoint)
             if inputs.messagesPeers.isEmpty {
                 bridge.cachedMessagesPeersByEndpoint.removeValue(forKey: endpoint)
             } else {
                 bridge.cachedMessagesPeersByEndpoint[endpoint] = inputs.messagesPeers
             }
             guard let currentCandidate = host.agentSessionLinkCandidate(for: endpoint, includeLocation: false) else {
+                bridge.communicationRevisionStore.pendingMixedRetryEndpoints.remove(endpoint)
                 continue
             }
             var lookupIDs = Set(inputs.outbound.items.map(\.targetSessionID))
             if let page = effectiveComm.page {
                 lookupIDs.formUnion(page.items.map(\.endpoint.sessionID))
             }
-            if messagesPeersChanged {
+            if messagesPeersChanged || needsMixedRetry {
                 lookupIDs.formUnion(inputs.messagesPeers.map(\.peerEndpoint.sessionID))
             }
             let candidatesByID = lookupIDs.isEmpty
@@ -1040,8 +1090,9 @@ enum AgentSessionLinkPeerCommunication {
                     || bridge.knownObserverEndpoints.contains(endpoint)
                     || bridge.knownTargetEndpoints.contains(endpoint)
                 if needsCatalogRefresh {
+                    // Keep `pendingMixedRetryEndpoints` set until a catalog pass actually publishes.
                     mixedSessionIDsNeedingCatalogRefresh.insert(endpoint.sessionID)
-                } else if messagesPeersChanged {
+                } else {
                     let candidatesByEndpoint = Dictionary(
                         flatCandidates.map { ($0.domainEndpoint, $0) },
                         uniquingKeysWith: { first, _ in first }
@@ -1071,6 +1122,7 @@ enum AgentSessionLinkPeerCommunication {
                         host: host
                     )
                     host.agentSessionLinkPublishProjection(props, to: endpoint)
+                    bridge.communicationRevisionStore.pendingMixedRetryEndpoints.remove(endpoint)
                 }
             }
 

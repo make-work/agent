@@ -1019,6 +1019,8 @@ enum AgentSessionLinkPairTransaction {
                             await bridge.authority.abandonPairEdit(restoreRes)
                             continue
                         }
+                        let preservedRestoration = priorBookkeepingByReference[grant.reference]?.restoration
+                        var restoredReferencesInvalidated = false
                         for addition in restoreRes.additions {
                             let ref = AgentSessionLinkRuntimeBridge.reference(for: addition)
                             bridge.bookkeepingByReference[ref] = AgentSessionLinkRuntimeBridge.ReferenceBookkeeping(
@@ -1027,7 +1029,35 @@ enum AgentSessionLinkPairTransaction {
                                 assertionGeneration: currentAssertion,
                                 observerEndpoint: addition.observer,
                                 targetEndpoint: addition.target,
-                                restoration: nil
+                                restoration: preservedRestoration
+                            )
+                            if preservedRestoration != nil, !bridge.restorationAllowsDelivery(ref) {
+                                restoredReferencesInvalidated = true
+                            }
+                        }
+                        if restoredReferencesInvalidated {
+                            for addition in restoreRes.additions {
+                                let ref = AgentSessionLinkRuntimeBridge.reference(for: addition)
+                                bridge.bookkeepingByReference.removeValue(forKey: ref)
+                                await bridge.revoke(
+                                    reference: ref,
+                                    settlesDurableIntent: false,
+                                    refreshingProjections: false
+                                )
+                            }
+                            bridge.launchCoordinator?.markDirty()
+                            continue
+                        }
+                        if preservedRestoration != nil, let addition = restoreRes.additions.first {
+                            let ref = AgentSessionLinkRuntimeBridge.reference(for: addition)
+                            bridge.launchCoordinator?.rebindActiveRestoredReference(
+                                pair: key,
+                                from: grant.reference,
+                                to: ref,
+                                token: expectedToken,
+                                assertedAt: currentAssertion,
+                                observerEndpoint: addition.observer,
+                                targetEndpoint: addition.target
                             )
                         }
                         for activation in restoredCommit.activations {
@@ -1178,13 +1208,33 @@ enum AgentSessionLinkPairTransaction {
                         return .compensatedAfterCommit(.applied, refreshSurfaces: false)
                     }
                     let permanentlyDeleted = isAnyEndpointPermanentlyDeleted()
-                    let preservesParked = priorPreservesOrdinaryClose()
+                    var parkedPriorBySlot: [
+                        AgentSessionOversightIntent: (
+                            reference: DomainAgentSessionLinkReference,
+                            token: AgentSessionOversightIntentToken,
+                            assertion: UInt64
+                        )
+                    ] = [:]
+                    if !permanentlyDeleted {
+                        for (reference, bookkeeping) in priorBookkeepingByReference {
+                            guard let token = bookkeeping.token,
+                                  let assertion = bookkeeping.assertionGeneration,
+                                  bridge.launchCoordinator?.preservesClosedReference(
+                                      reference,
+                                      pair: bookkeeping.pair,
+                                      token: token,
+                                      assertedAt: assertion
+                                  ) == true
+                            else { continue }
+                            parkedPriorBySlot[bookkeeping.pair] = (reference, token, assertion)
+                        }
+                    }
                     let targetSlots: [AgentSessionOversightIntent: AgentSessionOversightIntent] = if permanentlyDeleted {
                         [:]
-                    } else if preservesParked {
-                        priorTargetSlots
                     } else {
-                        dormantPriorSlots
+                        priorTargetSlots.filter { slotKey, _ in
+                            parkedPriorBySlot[slotKey] != nil || dormantPriorSlots[slotKey] != nil
+                        }
                     }
                     if let store, let receipt = storeReceipt {
                         var expectedTokens: [AgentSessionOversightIntent: AgentSessionOversightIntentToken?] = [:]
@@ -1206,13 +1256,24 @@ enum AgentSessionLinkPairTransaction {
                             for transition in compReceipt.transitions {
                                 let assertion = await store.assertionGeneration(for: transition.pair)
                                 if let after = transition.after {
-                                    // Rebind parked ownership without clearing parking so
-                                    // same-process window reopen still restores the saved link.
-                                    bridge.launchCoordinator?.rebindParkedToken(
-                                        pair: transition.pair,
-                                        token: after,
-                                        assertedAt: assertion
-                                    )
+                                    if let parked = parkedPriorBySlot[transition.pair] {
+                                        // Rebind only exact captured parked owners without clearing parking.
+                                        bridge.launchCoordinator?.rebindParkedToken(
+                                            pair: transition.pair,
+                                            ifParkedReference: parked.reference,
+                                            previousToken: parked.token,
+                                            previousAssertionGeneration: parked.assertion,
+                                            to: after,
+                                            assertedAt: assertion
+                                        )
+                                    } else {
+                                        // Never invent parking for dormant/uncaptured slots.
+                                        bridge.launchCoordinator?.updateUnparkedTokenPreservingState(
+                                            pair: transition.pair,
+                                            token: after,
+                                            assertedAt: assertion
+                                        )
+                                    }
                                 } else {
                                     bridge.launchCoordinator?.noteRevocation(
                                         pair: transition.pair,
@@ -1228,7 +1289,7 @@ enum AgentSessionLinkPairTransaction {
                             bridge.publishPersistencePresentation()
                         }
                     }
-                    await revokeProvisionalAndSettleRemovals(clearsAutoWakeSelection: permanentlyDeleted || !preservesParked)
+                    await revokeProvisionalAndSettleRemovals(clearsAutoWakeSelection: permanentlyDeleted || parkedPriorBySlot.isEmpty)
                     return .compensatedAfterCommit(
                         .failed(message: AgentSessionLinkResolveFailure.closing.uiMessage),
                         refreshSurfaces: true
@@ -1257,6 +1318,27 @@ enum AgentSessionLinkPairTransaction {
             host.agentSessionLinkReleasePromptInventoryHold(secondHold, for: second, publishing: nil)
             return outcome
         case let .compensatedAfterCommit(outcome, refreshSurfaces):
+            if refreshSurfaces, !bridge.isFrozenForTermination {
+                let departed = [first, second].filter {
+                    host.agentSessionLinkCandidate(for: $0, includeLocation: false) == nil
+                }
+                for endpoint in departed {
+                    let capturedBookkeeping = bridge.bookkeepingByReference
+                    let notices = await bridge.authority.invalidate(endpoint: endpoint, reason: .bindingChanged)
+                    await bridge.retireLocalInput(for: [endpoint])
+                    bridge.knownObserverEndpoints.remove(endpoint)
+                    bridge.knownTargetEndpoints.remove(endpoint)
+                    bridge.knownMessagesEndpoints.remove(endpoint)
+                    bridge.removeChain(forTargetSession: endpoint.sessionID, matching: endpoint)
+                    await bridge.reconcile(
+                        after: notices,
+                        capturedBookkeeping: capturedBookkeeping,
+                        refreshingProjections: false,
+                        settlesDurableIntent: true
+                    )
+                    bridge.launchCoordinator?.noteLifecycleEnded(sessionIDs: [endpoint.sessionID])
+                }
+            }
             if firstHold != nil {
                 let prompt = await bridge.buildPromptInventory(for: first)
                 host.agentSessionLinkReleasePromptInventoryHold(firstHold, for: first, publishing: prompt)

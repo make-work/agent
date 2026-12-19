@@ -374,14 +374,7 @@ extension AgentSessionLinkRuntimeBridge {
         guard !isFrozenForTermination, let catalog = menuCatalog,
               host?.agentSessionLinkCandidate(for: endpoint, includeLocation: false) != nil
         else { return nil }
-        if let existing = catalog.inputs[endpoint] { return existing }
-        return DomainAgentSessionLinkEndpointProjectionInputs(
-            outbound: DomainAgentSessionLinkInventory(sessionID: endpoint.sessionID, linkSetRevision: 0, authorityRevision: catalog.authorityRevision, items: []),
-            inbound: DomainAgentSessionLinkInventory(sessionID: endpoint.sessionID, linkSetRevision: 0, authorityRevision: catalog.authorityRevision, items: []),
-            outboundTargetEndpoints: [:], inboundObserverEndpoints: [:],
-            activeOutboundObserverEndpoints: catalog.activeOutboundObserverEndpoints, notices: [],
-            messagesPeers: cachedMessagesPeersByEndpoint[endpoint] ?? []
-        )
+        return AgentSessionLinkPeerCommunication.resolvedMenuInputs(for: endpoint, catalog: catalog, bridge: self)
     }
 
     /// Fresh single-row choice construction at a menu tracking boundary, never during row rendering.
