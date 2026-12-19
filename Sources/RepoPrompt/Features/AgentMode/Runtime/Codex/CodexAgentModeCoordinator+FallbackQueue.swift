@@ -615,7 +615,8 @@ extension CodexAgentModeCoordinator {
                     }
                     let retry = released.retryText(
                         head.providerText, baseline: carryingClaim,
-                        operatorHere: linkExecutionRuntime.operatorIsHere(for: session, dispatchID: promptDispatchID)
+                        operatorHere: linkExecutionRuntime.operatorIsHere(for: session, dispatchID: promptDispatchID),
+                        tabNamingCue: linkExecutionRuntime.tabNamingCue(for: session, dispatchID: promptDispatchID)
                     )
                     return oracle?.decorating(retry) ?? retry
                 }
