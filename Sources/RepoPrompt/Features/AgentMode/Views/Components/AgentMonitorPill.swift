@@ -8,6 +8,66 @@ import SwiftUI
 
 private let automaticWakePauseMessage = "Automatic wakes are paused in Settings."
 
+struct AgentStatusIconButton: View {
+    let systemImage: String
+    let isActive: Bool
+    let action: () -> Void
+    @ObservedObject private var fontScale = FontScaleManager.shared
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: systemImage)
+                .font(fontScale.preset.swiftUIFont(sizeAtNormal: 13))
+                .foregroundStyle(isActive ? AnyShapeStyle(Color.accentColor) : AnyShapeStyle(.secondary))
+                .padding(.horizontal, AgentPillMetrics.horizontalPadding())
+                .frame(height: AgentPillMetrics.height())
+                .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: AgentPillMetrics.cornerRadius()))
+        }
+        .buttonStyle(.plain)
+    }
+}
+
+struct AgentOperatorPresencePill: View {
+    @ObservedObject var presence: WindowOperatorPresence
+    let tabID: UUID
+    @State private var noWakeGeneration: UInt64?
+
+    var body: some View {
+        if let (target, button) = presentation(lookup: WindowOperatorPresence.lookup(windowID:)) {
+            let status = button.isActive ? (noWakeGeneration == presence.generation ? "Here · no wake" : "Here") : "Away"
+            let next = button.isActive ? "Away" : "Here"
+            button
+                .hoverTooltip("Operator presence: \(status) — click to mark \(next). Right-click to announce presence and request a wake when idle.", .top)
+                .accessibilityLabel("Operator presence")
+                .accessibilityValue(status)
+                .accessibilityHint("Mark \(next) without waking the agent.")
+                .contextMenu {
+                    Button("Announce presence") { announce(target) }
+                }
+                .accessibilityAction(named: Text("Announce presence")) { announce(target) }
+        }
+    }
+
+    func presentation(lookup: @escaping @MainActor (Int) -> WindowOperatorPresence?) -> (target: WindowOperatorPresence.Target, button: AgentStatusIconButton)? {
+        guard let target = presence.target, target.tabID == tabID, lookup(target.windowID) === presence else { return nil }
+        let here = presence.state == "here"
+        let button = AgentStatusIconButton(systemImage: here ? "person.fill" : "person.slash", isActive: here) {
+            guard presence.target == target, lookup(target.windowID) === presence else { return }
+            presence.setHere(!here)
+        }
+        return (target, button)
+    }
+
+    private func announce(_ target: WindowOperatorPresence.Target) {
+        Task { @MainActor in
+            guard presence.target == target else { return }
+            let wake = await presence.announce()
+            guard presence.target == target, wake != "stale" else { return }
+            noWakeGeneration = wake == "busy" ? presence.generation : nil
+        }
+    }
+}
+
 struct AgentKeepAlivePill: View {
     let props: AgentKeepAlivePillProps?
     @ObservedObject private var settings = GlobalSettingsStore.shared
@@ -20,15 +80,9 @@ struct AgentKeepAlivePill: View {
     var body: some View {
         let paused = settings.automaticWakesPaused()
         let enabled = !paused && props?.enabled == true
-        Button { showPopover.toggle() } label: {
-            Image(systemName: enabled ? "clock.fill" : "clock")
-                .font(fontScale.preset.swiftUIFont(sizeAtNormal: 13))
-                .foregroundStyle(enabled ? AnyShapeStyle(Color.accentColor) : AnyShapeStyle(.secondary))
-                .padding(.horizontal, AgentPillMetrics.horizontalPadding())
-                .frame(height: AgentPillMetrics.height())
-                .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: AgentPillMetrics.cornerRadius()))
+        AgentStatusIconButton(systemImage: enabled ? "clock.fill" : "clock", isActive: enabled) {
+            showPopover.toggle()
         }
-        .buttonStyle(.plain)
         .disabled(!paused && props == nil)
         .hoverTooltip(paused ? automaticWakePauseMessage : (props == nil ? Copy.unavailable : Copy.title), .top)
         .accessibilityLabel(Copy.title)

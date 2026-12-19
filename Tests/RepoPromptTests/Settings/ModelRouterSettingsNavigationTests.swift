@@ -34,6 +34,34 @@ final class ExperimentalSettingsNavigationTests: XCTestCase {
         XCTAssertTrue(SettingsTab.experimental.searchTags.contains("re-prompt"))
         XCTAssertTrue(SettingsTab.experimental.searchTags.contains("computer use"))
         XCTAssertTrue(SettingsTab.experimental.searchTags.contains("code maps"))
+        XCTAssertEqual(SettingsTab.allCases.filter { $0.searchTags.contains("operator presence") }, [.experimental])
+    }
+
+    func testOperatorPresenceDefaultsOffAndReadsExistingPreferencesInExperimental() {
+        let defaults = UserDefaults.standard
+        let enabledKey = "agentModeOperatorPresenceEnabled"
+        let focusKey = "agentModeOperatorPresenceAutoHereOnFocus"
+        let previousEnabled = defaults.object(forKey: enabledKey)
+        let previousFocus = defaults.object(forKey: focusKey)
+        defer {
+            defaults.set(previousEnabled, forKey: enabledKey)
+            defaults.set(previousFocus, forKey: focusKey)
+        }
+
+        defaults.removeObject(forKey: enabledKey)
+        defaults.removeObject(forKey: focusKey)
+        let fresh = ExperimentalSettingsView()
+        XCTAssertFalse(fresh.presenceEnabled)
+        XCTAssertFalse(fresh.autoHereOnFocus)
+        XCTAssertFalse(WindowOperatorPresence.enabled)
+
+        defaults.set(true, forKey: focusKey)
+        let disabled = ExperimentalSettingsView()
+        XCTAssertTrue(disabled.autoHereOnFocus, "Disabling presence must retain the focus preference")
+        XCTAssertFalse(disabled.presenceEnabled)
+        defaults.set(true, forKey: enabledKey)
+        XCTAssertTrue(ExperimentalSettingsView().presenceEnabled)
+        XCTAssertTrue(WindowOperatorPresence.enabled)
     }
 }
 

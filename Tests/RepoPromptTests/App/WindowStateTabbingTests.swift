@@ -562,6 +562,50 @@ final class WindowOperatorPresenceTests: XCTestCase {
         ))
     }
 
+    func testStatusPillTogglesTheDisplayedTabBetweenAwayAndHere() throws {
+        let presence = WindowOperatorPresence(index: .init())
+        defer { presence.clear() }
+        let pill = AgentOperatorPresencePill(presence: presence, tabID: tabID)
+        let lookup: @MainActor (Int) -> WindowOperatorPresence? = { $0 == 1 ? presence : nil }
+        XCTAssertNil(pill.presentation(lookup: lookup))
+        presence.install(windowID: 1, pane: pane(UUID()))
+        XCTAssertNil(AgentOperatorPresencePill(presence: presence, tabID: UUID()).presentation(lookup: lookup))
+
+        let away = try XCTUnwrap(pill.presentation(lookup: lookup)?.button)
+        XCTAssertEqual(away.systemImage, "person.slash")
+        XCTAssertFalse(away.isActive)
+        away.action()
+        XCTAssertEqual(presence.state, "here")
+        let here = try XCTUnwrap(pill.presentation(lookup: lookup)?.button)
+        XCTAssertEqual(here.systemImage, "person.fill")
+        XCTAssertTrue(here.isActive)
+        here.action()
+        XCTAssertEqual(presence.state, "away")
+        XCTAssertEqual(pill.presentation(lookup: lookup)?.button.systemImage, "person.slash")
+    }
+
+    func testStatusPillHidesWhenDisabledAndRejectsClicksAfterDisableOrRebind() throws {
+        let presence = WindowOperatorPresence(index: .init())
+        defer { presence.clear() }
+        let session = UUID()
+        presence.install(windowID: 1, pane: pane(session))
+        let pill = AgentOperatorPresencePill(presence: presence, tabID: tabID)
+        var displayed: WindowOperatorPresence? = presence
+        let lookup: @MainActor (Int) -> WindowOperatorPresence? = { _ in displayed }
+        let button = try XCTUnwrap(pill.presentation(lookup: lookup)?.button)
+
+        // Disabling the setting revokes lookup even before the window clears its target.
+        displayed = nil
+        XCTAssertNil(pill.presentation(lookup: lookup))
+        button.action()
+        XCTAssertEqual(presence.state, "away")
+
+        displayed = presence
+        presence.install(windowID: 1, pane: pane(session))
+        button.action()
+        XCTAssertEqual(presence.state, "away", "An old button must not mark the replacement binding Here")
+    }
+
     func testClockReadsExpireAtRefreshedDeadlineWithoutWaitingForTimerDelivery() {
         var now = ContinuousClock.now
         let presence = WindowOperatorPresence(index: .init(), now: { now })

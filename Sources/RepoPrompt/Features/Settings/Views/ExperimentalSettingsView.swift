@@ -6,6 +6,8 @@ import SwiftUI
 struct ExperimentalSettingsView: View {
     @ObservedObject private var settings = GlobalSettingsStore.shared
     @Environment(\.repoPromptFontScalePreset) private var fontPreset
+    @AppStorage(SettingKeys.agentModeOperatorPresenceEnabled) private(set) var presenceEnabled = false
+    @AppStorage(SettingKeys.agentModeOperatorPresenceAutoHereOnFocus) private(set) var autoHereOnFocus = false
 
     var body: some View {
         ScrollView {
@@ -38,6 +40,15 @@ struct ExperimentalSettingsView: View {
                         description: "Allows you to tag files directly in the compose prompt box using \"@file\" suggestions.",
                         isOn: Binding(get: { settings.experimentalAttributedTextEditor() }, set: { settings.setExperimentalAttributedTextEditor($0) })
                     )
+                    VStack(alignment: .leading, spacing: 8) {
+                        SettingToggle(
+                            title: "Enable Operator Presence",
+                            description: "Share Here or Away with the displayed agent chat. Sending a message sets Here for 25 minutes. Only Announce presence requests a wake.",
+                            isOn: $presenceEnabled
+                        )
+                        Toggle("Auto-set presence to Here when opening/focusing a window", isOn: $autoHereOnFocus)
+                            .disabled(!presenceEnabled)
+                    }
                 }
             }
             .padding(fontPreset.scaledClamped(20, max: 28))
