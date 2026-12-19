@@ -138,7 +138,7 @@ extension AgentSessionLinkExecutionRuntime {
         let commit = await commitAuthorization()
         guard commit == .committed else {
             releaseComposerSubmitClaim(claim)
-            return .blocked(commit == .shuttingDown ? .shuttingDown : .linkRevoked)
+            return .blocked(commit.refusal)
         }
 
         // 5. Re-prove everything the commit await could have changed, including provider support: a
@@ -181,6 +181,12 @@ extension AgentSessionLinkExecutionRuntime {
             return .blocked(postCommitSupport == .noProviderSession ? .noProviderSession : .notSupported)
         }
 
+        if let failure = AgentSessionLinkTurnBudgetWiring.directLocalReleaseFailure(
+            dispatchID: request.turnBudgetDispatchID, pair: .init(request.observerSessionID, candidate.sessionID)
+        ) {
+            releaseComposerSubmitClaim(claim)
+            return .blocked(failure)
+        }
         // 6. Durable acceptance of the *request*. A `.system` row with fixed text plus typed
         //    attribution: no user row, no turn anchor, no draft, workflow, or handoff mutation.
         let requestItem = AgentChatItem.overseerCompactionRequest(
@@ -230,7 +236,8 @@ extension AgentSessionLinkExecutionRuntime {
               command.isCurrent,
               dispatchLiveness.permitsDelivery,
               composerSubmitClaimIsCurrent(claim),
-              dispatchSupport == support
+              dispatchSupport == support,
+              AgentSessionLinkTurnBudgetWiring.permitsDirectLocalRelease(dispatchID: request.turnBudgetDispatchID)
         else {
             releaseComposerSubmitClaim(claim)
             return .delivered(persistedOnly)
@@ -256,6 +263,7 @@ extension AgentSessionLinkExecutionRuntime {
         //    never sends a message; Claude Code and an advertising ACP session receive exactly
         //    `/compact` through their ordinary run pipelines, so status, events, and (for Claude) the
         //    compaction boundary flow as for any turn.
+        let immutableBudgetGuard = AgentSessionLinkTurnBudgetWiring.immutableDirectReleaseGuard(dispatchID: request.turnBudgetDispatchID)
         let dispatch = await agentSessionLinkDispatchNativeCompact(
             session: liveSession,
             tabID: candidate.tabID,
@@ -266,7 +274,8 @@ extension AgentSessionLinkExecutionRuntime {
                 guard !Task.isCancelled,
                       command.isCurrent,
                       current.permitsDelivery,
-                      composerSubmitClaimIsCurrent(claim)
+                      composerSubmitClaimIsCurrent(claim),
+                      immutableBudgetGuard()
                 else { return false }
                 return AgentSessionLinkDeliveryReadiness.evaluate(
                     snapshot: AgentSessionLinkExecutionRuntime.agentSessionLinkDeliveryReadinessSnapshot(
@@ -276,7 +285,8 @@ extension AgentSessionLinkExecutionRuntime {
                         ignoresComposerSubmissionInFlight: true
                     )
                 ) == .ready && !Self.agentSessionLinkCompactHasQueuedProviderWork(liveSession)
-            }
+            },
+            postStartDispatchIsAllowed: immutableBudgetGuard
         )
         if dispatch == .notStarted {
             releaseComposerSubmitClaim(claim)
@@ -301,6 +311,7 @@ extension AgentSessionLinkExecutionRuntime {
         tabID: UUID,
         support: AgentSessionLinkCompactSupport,
         isStillAdmissible: @escaping @MainActor () -> Bool,
+        postStartDispatchIsAllowed: (@Sendable () -> Bool)? = nil,
         selfCompactDispatchID: AgentSelfCompactionDispatchID? = nil
     ) async -> AgentNativeCompactDispatchResult {
         guard let scope, session.tabID == tabID,
@@ -336,7 +347,10 @@ extension AgentSessionLinkExecutionRuntime {
                 selfCompactDispatchID: selfCompactDispatchID,
                 isClaudeOverflowRecovery: selfCompactDispatchID != nil && session.selfCompactState.active?.claudeOverflowHoldID != nil
             )
-            let recorder = AgentRunStartOutcomeRecorder()
+            let recorder = AgentRunStartOutcomeRecorder(
+                allowsStartup: mayDispatch,
+                allowsPostStartDispatch: postStartDispatchIsAllowed ?? { true }
+            )
             _ = await startAgentRun(
                 command: command,
                 initialMessage: providerCommand.providerText,
@@ -344,7 +358,8 @@ extension AgentSessionLinkExecutionRuntime {
                 startOutcome: recorder,
                 providerSwitchPreparation: nil
             )
-            return recorder.outcome.didStart ? .started : .startFailed
+            if recorder.outcome.didStart { return .started }
+            return !recorder.hasRecordedOutcome && !mayDispatch() ? .notStarted : .startFailed
         case .notSupported, .noProviderSession:
             return .notStarted
         }

@@ -89,19 +89,23 @@ package struct AgentSessionLinkManagedTurn {
     package let sink: AgentSessionLinkManagedSteerSink
     /// Narrow read-only liveness witness captured at admission (never re-invokes `commitAuthorization`).
     package let liveness: AgentSessionLinkSendLivenessProbe?
+    /// Immutable payment/policy release guard checked across async queue/proof awaits.
+    package let turnBudgetReleaseIsCurrent: (@Sendable () -> Bool)?
 
     package init(
         candidate: AgentSessionLinkEndpointCandidate,
         providerText: String,
         attribution: AgentCrossSessionAttribution,
         sink: AgentSessionLinkManagedSteerSink,
-        liveness: AgentSessionLinkSendLivenessProbe? = nil
+        liveness: AgentSessionLinkSendLivenessProbe? = nil,
+        turnBudgetReleaseIsCurrent: (@Sendable () -> Bool)? = nil
     ) {
         self.candidate = candidate
         self.providerText = providerText
         self.attribution = attribution
         self.sink = sink
         self.liveness = liveness
+        self.turnBudgetReleaseIsCurrent = turnBudgetReleaseIsCurrent
     }
 }
 
@@ -182,6 +186,7 @@ package struct AgentNoncomposerTurn {
     package let externalInputMetadata: AgentExternalInputMetadata?
     package let sink: AgentSessionLinkManagedSteerSink
     package let liveness: AgentSessionLinkSendLivenessProbe?
+    package let turnBudgetReleaseIsCurrent: (@Sendable () -> Bool)?
 
     package init(
         endpoint: DomainAgentSessionLinkEndpointIdentity,
@@ -189,7 +194,8 @@ package struct AgentNoncomposerTurn {
         attribution: AgentCrossSessionAttribution? = nil,
         externalInputMetadata: AgentExternalInputMetadata? = nil,
         sink: AgentSessionLinkManagedSteerSink,
-        liveness: AgentSessionLinkSendLivenessProbe? = nil
+        liveness: AgentSessionLinkSendLivenessProbe? = nil,
+        turnBudgetReleaseIsCurrent: (@Sendable () -> Bool)? = nil
     ) {
         self.endpoint = endpoint
         self.providerText = providerText
@@ -197,6 +203,7 @@ package struct AgentNoncomposerTurn {
         self.externalInputMetadata = externalInputMetadata
         self.sink = sink
         self.liveness = liveness
+        self.turnBudgetReleaseIsCurrent = turnBudgetReleaseIsCurrent
     }
 
     package init(managed turn: AgentSessionLinkManagedTurn) {
@@ -206,5 +213,6 @@ package struct AgentNoncomposerTurn {
         externalInputMetadata = nil
         sink = turn.sink
         liveness = turn.liveness
+        turnBudgetReleaseIsCurrent = turn.turnBudgetReleaseIsCurrent
     }
 }

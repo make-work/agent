@@ -101,6 +101,7 @@ struct AgentSessionRow: View {
     /// generation-bearing target immediately before writing and returns `false` when it went stale,
     /// so a stale row performs zero clipboard writes and shows no false success.
     var onCopySessionID: (() -> Bool)?
+    var resolveReconnect: (@MainActor () -> AgentReconnectAction?)?
     /// Bounded current row facts for rendering, never the full available choices.
     var resolveSidebarOversightSummary: (@MainActor () -> AgentSidebarOversightSummary?)?
     /// Fresh full choices at activation; action handlers revalidate captured exact identities.
@@ -490,6 +491,12 @@ struct AgentSessionRow: View {
                 ) { sessionIDCopyAction.perform() })
             }
 
+            if snapshot.isInteractionEnabled, let reconnect = resolveReconnect?() {
+                items.append(.action(
+                    AgentReconnectAction.title, isEnabled: reconnect.isEnabled,
+                    imageSystemName: "arrow.clockwise", accessibilityHint: AgentReconnectAction.help
+                ) { reconnect.perform() })
+            }
             if snapshot.isInteractionEnabled, snapshot.hasOnStash {
                 items.append(.action(stashActionLabel) { onStash?() })
             }

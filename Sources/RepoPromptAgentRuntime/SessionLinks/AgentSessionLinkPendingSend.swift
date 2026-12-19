@@ -63,6 +63,9 @@ package struct AgentSessionLinkPendingSend: Equatable {
         /// The authority-wide in-flight send ceiling is saturated. Any send settlement, on any link,
         /// may free a slot and therefore retriggers it.
         case ledgerSaturated
+        /// The linked pair reached its automatic turn limit before the cancellation cutoff.
+        /// Released only by user Resume, retained local-composer reset, or limit raise/disable.
+        case turnBudgetHold
     }
 
     /// Identifies this exact entry incarnation.
@@ -156,6 +159,10 @@ package struct AgentSessionLinkPendingSend: Equatable {
         .targetReadiness,
         .sendInProgress,
         .ledgerSaturated
+    ]
+
+    package static let parkReasonsReleasedByTurnBudget: Set<ParkReason> = [
+        .turnBudgetHold
     ]
 
     /// The park reasons one settled send releases for an entry on `reference`.

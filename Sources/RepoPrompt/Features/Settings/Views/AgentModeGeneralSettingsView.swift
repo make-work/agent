@@ -147,6 +147,10 @@ struct AgentModeGeneralSettingsView: View {
                             set: { globalSettings.setAutomaticWakesPaused($0) }
                         )
                     )
+                    AutomaticLinkTurnLimitSettingRow(
+                        globalSettings: globalSettings,
+                        fontPreset: fontPreset
+                    )
                     SettingToggle(
                         title: "Allow agents to change their own wake settings",
                         description: "Each agent can change only its own chat's Keep-alive; overseers can also change their Auto-wake settings. More frequent wakes can use more model turns and incur provider charges.",

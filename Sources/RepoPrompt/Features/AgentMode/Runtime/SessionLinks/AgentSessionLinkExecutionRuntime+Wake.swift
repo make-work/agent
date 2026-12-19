@@ -56,16 +56,15 @@ extension AgentSessionLinkExecutionRuntime {
         }
 
         let fingerprint = snapshot.wakeEligibilityFingerprint
-        // Manual permission belongs only to the attempt's original endpoint and queue epoch.
-        let reservationBasis = session.oversight.pendingAutoWake.flatMap { attempt in
+        // Manual permission and paid-cause identity belong only to the attempt's original endpoint
+        // and queue epoch.
+        let matchingAttempt = session.oversight.pendingAutoWake.flatMap { attempt in
             attempt.observerEndpoint == endpoint && attempt.queueEpoch == snapshot.queueEpoch
-                ? attempt.admissionBasis : nil
+                ? attempt : nil
         }
         let admission = agentSessionLinkAutoWakeAdmission(
-            snapshot,
-            session: session,
-            endpoint: endpoint,
-            basis: reservationBasis
+            snapshot, session: session, endpoint: endpoint,
+            basis: matchingAttempt?.admissionBasis, acquiredAttempt: matchingAttempt
         )
         let requiredOverseerMessageOccurrence = admission.requiredOverseerMessageOccurrence(
             fingerprint: fingerprint,
@@ -150,7 +149,7 @@ extension AgentSessionLinkExecutionRuntime {
                 // must leave it alone when another unsnoozed lane still admits. `cancel` owns the phase
                 // rules — `.preparingDispatch` becomes `.cancelledBeforeDispatch`, `.dispatching` is never
                 // touched.
-                guard admission.hasAdmissionBasis else {
+                guard AgentSessionLinkTurnBudgetWiring.admissionSupportsAttempt(admission, attempt: attempt) else {
                     // A tombstone is *already* cancelled, and cancelling it again is not idempotent:
                     // `cancel` only converts `.preparingDispatch` into a tombstone, so a second call
                     // falls through and clears the slot outright — which deletes the dispatch-ID rewrite
@@ -502,7 +501,10 @@ extension AgentSessionLinkExecutionRuntime {
                         return
                     }
                 #endif
-                guard linkedWakeStartIsCurrent(session, wakeID: wakeID) else {
+                guard await AgentSessionLinkTurnBudgetWiring.debitAndBindAutoWake(
+                    runtime: self, session: session, wakeID: wakeID, endpoint: endpoint, claim: reservedClaim
+                ) != nil else { return }
+                guard linkedWakeStartIsCurrent(session, wakeID: wakeID), command.isCurrent, !Task.isCancelled else {
                     abandonAgentSessionLinkPromptClaim(reservedClaim)
                     agentSessionLinkRecordPhysicalDispatchNotAttempted(for: session, dispatchID: dispatchID)
                     return
@@ -629,6 +631,11 @@ extension AgentSessionLinkExecutionRuntime {
             ?? requiredAttentionOccurrence
             .map(AgentSessionLinkWakeAdmissionDecision.Basis.purposefulAttention)
             ?? .routineStatusOrOverflow
+        guard AgentSessionLinkTurnBudgetWiring.applyPayingCauseSelection(
+            to: &attempt, snapshot: snapshot,
+            admittingRoutineStatusCauses: admission.admittingRoutineStatusCauses,
+            observerSessionID: endpoint.sessionID
+        ) else { return false }
         session.oversight.pendingAutoWake = attempt
         let basisLabel = if requiredOverseerMessageOccurrence != nil {
             "basis.overseerMessage"
@@ -658,6 +665,11 @@ extension AgentSessionLinkExecutionRuntime {
         else {
             return false
         }
+        if let payingCause = attempt.payingTurnBudgetCause,
+           !AgentSessionLinkTurnBudgetWiring.claimContainsPayingCause(
+               claim, cause: payingCause, observerEndpoint: attempt.observerEndpoint, queueEpoch: attempt.queueEpoch
+           )
+        { return false }
         if let requiredMessage = attempt.requiredOverseerMessageOccurrence {
             guard !session.isExcludedFromOverseerMessages,
                   claim.dispatchID == .autoWake(wakeID: wakeID),
@@ -876,6 +888,9 @@ extension AgentSessionLinkExecutionRuntime {
         guard let wakeID = claim.dispatchID.autoWakeID else {
             return false
         }
+        if isAcceptedReplay, !AgentSessionLinkTurnBudgetWiring.validateWakeAtLocalRelease(
+            claim: claim, attempt: session.oversight.pendingAutoWake, isAcceptedReplay: true
+        ) { return false }
         guard let attempt = session.oversight.pendingAutoWake,
               attempt.wakeID == wakeID
         else {
@@ -957,11 +972,10 @@ extension AgentSessionLinkExecutionRuntime {
         }
         let lanesByReference = agentSessionLinkAutoWakeLanesByReference(snapshot)
         let hasAttentionBasis = passive.receipt.deliveredAttentionOccurrences.contains { occurrence in
-            guard occurrence.queueEpoch == snapshot.queueEpoch,
+            guard AgentSessionLinkTurnBudgetWiring.basisMatchesPaidDebit(.wakeAttention(occurrence), attempt: nil, claim: claim),
+                  occurrence.queueEpoch == snapshot.queueEpoch,
                   let lane = lanesByReference[occurrence.reference]
-            else {
-                return false
-            }
+            else { return false }
             return context.inventory.items.contains {
                 $0.targetSessionID == lane.targetSessionID
                     && $0.reference == occurrence.reference
@@ -975,12 +989,13 @@ extension AgentSessionLinkExecutionRuntime {
             observerEndpoint: passive.observerEndpoint
         )
         for delivered in passive.receipt.deliveredStatuses {
-            guard delivered.isRoutineWakeEligible,
-                  selectedLanes[delivered.reference] != nil,
-                  !snoozedReferences.contains(delivered.reference)
-            else {
-                continue
-            }
+            guard claim.isManualAutoWake || (
+                AgentSessionLinkTurnBudgetWiring.basisMatchesPaidDebit(
+                    .wakeRoutineStatus(reference: delivered.reference, targetSessionID: delivered.targetEndpoint.sessionID),
+                    attempt: nil, claim: claim
+                ) && delivered.isRoutineWakeEligible && selectedLanes[delivered.reference] != nil
+                    && !snoozedReferences.contains(delivered.reference)
+            ) else { continue }
             if context.inventory.items.contains(where: {
                 $0.targetSessionID == delivered.targetEndpoint.sessionID
                     && ($0.reference == nil || $0.reference == delivered.reference)
@@ -990,10 +1005,15 @@ extension AgentSessionLinkExecutionRuntime {
         }
         return snapshot.linkSetRevision == context.inventory.linkSetRevision
             && passive.includesUnattributedOverflow
-            && agentSessionLinkAllLiveLanesAdmitUnattributedOverflow(
-                snapshot,
-                selectedLanes: selectedLanes,
-                snoozedReferences: snoozedReferences
+            && (
+                claim.isManualAutoWake
+                    ? !context.inventory.items.isEmpty
+                    : AgentSessionLinkRuntimeBridge.shared.turnBudget.effectiveLimit() == 0
+                    && agentSessionLinkAllLiveLanesAdmitUnattributedOverflow(
+                        snapshot,
+                        selectedLanes: selectedLanes,
+                        snoozedReferences: snoozedReferences
+                    )
             )
     }
 
@@ -1021,6 +1041,9 @@ extension AgentSessionLinkExecutionRuntime {
         else {
             return false
         }
+        guard AgentSessionLinkTurnBudgetWiring.validateWakeAtLocalRelease(
+            claim: claim, attempt: attempt, isAcceptedReplay: false
+        ) else { return false }
         let isWaitingContinuation = agentSessionLinkAutoWakeRoute(session, refusalPhase: attempt.phase) == .waitingContinuation
         if isWaitingContinuation, claim.overseerMessage?.kind == .peer {
             return false
@@ -1033,33 +1056,23 @@ extension AgentSessionLinkExecutionRuntime {
             session: session,
             endpoint: attempt.observerEndpoint,
             basis: attempt.admissionBasis,
-            acquiredAttempt: attempt.phase == .dispatching ? attempt : nil
+            acquiredAttempt: attempt
         )
         if let requiredMessage = attempt.requiredOverseerMessageOccurrence {
             if !session.isExcludedFromOverseerMessages,
+               AgentSessionLinkTurnBudgetWiring.basisMatchesPaidDebit(.wakeMessage(requiredMessage), attempt: attempt, claim: claim),
                passive.receipt.deliveredOverseerMessageOccurrences.contains(requiredMessage),
                agentSessionLinkOverseerMessageOccurrenceIsLive(
-                   requiredMessage,
-                   snapshot: snapshot,
-                   context: context,
-                   lanesByReference: lanesByReference,
-                   allowPeerMessages: !isWaitingContinuation
-               )
-            {
-                return true
-            }
+                   requiredMessage, snapshot: snapshot, context: context,
+                   lanesByReference: lanesByReference, allowPeerMessages: !isWaitingContinuation
+               ) { return true }
         }
         if context.epoch.allowsSupplement, let required = attempt.requiredAttentionOccurrence {
-            if passive.receipt.deliveredAttentionOccurrences.contains(required),
+            if AgentSessionLinkTurnBudgetWiring.basisMatchesPaidDebit(.wakeAttention(required), attempt: attempt, claim: claim),
+               passive.receipt.deliveredAttentionOccurrences.contains(required),
                agentSessionLinkAttentionOccurrenceIsLive(
-                   required,
-                   snapshot: snapshot,
-                   inventory: context.inventory,
-                   lanesByReference: lanesByReference
-               )
-            {
-                return true
-            }
+                   required, snapshot: snapshot, inventory: context.inventory, lanesByReference: lanesByReference
+               ) { return true }
         }
 
         // A rendered message is an independent basis only when Computer Use is not armed and it
@@ -1068,17 +1081,13 @@ extension AgentSessionLinkExecutionRuntime {
         if !session.isExcludedFromOverseerMessages {
             let unsuppressedMessageOccurrences = Set(currentAdmission.admittingOverseerMessageOccurrences)
             if passive.receipt.deliveredOverseerMessageOccurrences.contains(where: { occurrence in
-                unsuppressedMessageOccurrences.contains(occurrence)
+                AgentSessionLinkTurnBudgetWiring.basisMatchesPaidDebit(.wakeMessage(occurrence), attempt: attempt, claim: claim)
+                    && unsuppressedMessageOccurrences.contains(occurrence)
                     && agentSessionLinkOverseerMessageOccurrenceIsLive(
-                        occurrence,
-                        snapshot: snapshot,
-                        context: context,
-                        lanesByReference: lanesByReference,
-                        allowPeerMessages: !isWaitingContinuation
+                        occurrence, snapshot: snapshot, context: context,
+                        lanesByReference: lanesByReference, allowPeerMessages: !isWaitingContinuation
                     )
-            }) {
-                return true
-            }
+            }) { return true }
         }
 
         guard context.epoch.allowsSupplement else {
@@ -1095,16 +1104,12 @@ extension AgentSessionLinkExecutionRuntime {
             )
         )
         if passive.receipt.deliveredAttentionOccurrences.contains(where: { occurrence in
-            unsuppressedAttentionOccurrences.contains(occurrence)
+            AgentSessionLinkTurnBudgetWiring.basisMatchesPaidDebit(.wakeAttention(occurrence), attempt: attempt, claim: claim)
+                && unsuppressedAttentionOccurrences.contains(occurrence)
                 && agentSessionLinkAttentionOccurrenceIsLive(
-                    occurrence,
-                    snapshot: snapshot,
-                    inventory: context.inventory,
-                    lanesByReference: lanesByReference
+                    occurrence, snapshot: snapshot, inventory: context.inventory, lanesByReference: lanesByReference
                 )
-        }) {
-            return true
-        }
+        }) { return true }
 
         guard (attempt.requiredAttentionOccurrence == nil && attempt.requiredOverseerMessageOccurrence == nil)
             || !currentAdmission.ordinaryAdmissionBasisIsSuppressed(
@@ -1123,13 +1128,13 @@ extension AgentSessionLinkExecutionRuntime {
         // provider gets called.
         let hasRenderedStatusBasis = passive.receipt.deliveredStatuses.contains { delivered in
             guard let entry = snapshot.entries.first(where: {
-                $0.reference == delivered.reference
-                    && $0.toStatus == delivered.toStatus
+                $0.reference == delivered.reference && $0.toStatus == delivered.toStatus
             }),
-                currentAdmission.routineLaneAdmits(entry.reference), attempt.isManual || entry.isRoutineWakeEligible
-            else {
-                return false
-            }
+                AgentSessionLinkTurnBudgetWiring.basisMatchesPaidDebit(
+                    .wakeRoutineStatus(reference: entry.reference, targetSessionID: entry.targetSessionID),
+                    attempt: attempt, claim: claim
+                ), currentAdmission.routineLaneAdmits(entry.reference), attempt.isManual || entry.isRoutineWakeEligible
+            else { return false }
             // A same-status metadata refresh advances receipt sequencing but preserves the status
             // occurrence fingerprint. The purposeful-attention fence must not turn that pre-existing
             // status behavior into a definite no-call merely because the rendered line gained
@@ -1667,9 +1672,13 @@ extension AgentSessionLinkExecutionRuntime {
             agentSessionLinkRecordPhysicalDispatchNotAttempted(for: session, dispatchID: claim.dispatchID)
             return
         }
+        guard let activeClaim = await AgentSessionLinkTurnBudgetWiring.debitAndBindAutoWake(
+            runtime: self, session: session, wakeID: wakeID, endpoint: endpoint, claim: claim
+        ) else { return }
         guard ownsInstructionWait(command: command, waitID: waitID),
               agentSessionLinkAutoWakeSession(for: endpoint) === session,
-              session.oversight.pendingAutoWake?.wakeID == wakeID
+              session.oversight.pendingAutoWake?.wakeID == wakeID,
+              !Task.isCancelled
         else {
             cancelOriginalWake(.eligibilityLost)
             return
@@ -1677,12 +1686,12 @@ extension AgentSessionLinkExecutionRuntime {
         // This continuation carries the wake, not the handover already owned by its active run.
         // Preserve that bound handover proof while acquiring the wake through its own fence.
         let acquired = switchInFlightOnActiveRun
-            ? agentSessionLinkAcquireAutoWakePhysicalDispatch(for: session, dispatchID: claim.dispatchID)
-            : agentSessionLinkAcquirePhysicalDispatch(for: session, dispatchID: claim.dispatchID)
+            ? agentSessionLinkAcquireAutoWakePhysicalDispatch(for: session, dispatchID: activeClaim.dispatchID)
+            : agentSessionLinkAcquirePhysicalDispatch(for: session, dispatchID: activeClaim.dispatchID)
         guard acquired else { return }
         // The continuation is also a physical acceptance boundary. Carry the note first, just as
         // native/ACP provider sends do; never consume either receipt before the resume succeeds.
-        let carry = AgentSelfCompactParkedPrefix.prepare(claim.fragment, session: session) {}
+        let carry = AgentSelfCompactParkedPrefix.prepare(activeClaim.fragment, session: session) {}
         // markAttempted moves the note out of parked state; freeze its existing prefix first.
         let undecoratedPrefix = carry.dispatchID.flatMap { _ in session.selfCompactState.parkedNote?.frame } ?? ""
         if let noteID = carry.dispatchID {
@@ -1691,7 +1700,7 @@ extension AgentSessionLinkExecutionRuntime {
         let accepted = resumeWaitingInstructionContinuation(
             command: command, waitID: waitID,
             providerText: carry.text,
-            claim: claim,
+            claim: activeClaim,
             origin: .laneUpdateAutoWake(wakeID: wakeID),
             inputProof: proof,
             undecoratedProviderText: undecoratedPrefix

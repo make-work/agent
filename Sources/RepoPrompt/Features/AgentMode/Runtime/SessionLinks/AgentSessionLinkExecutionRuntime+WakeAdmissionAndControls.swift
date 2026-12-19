@@ -718,6 +718,8 @@ extension AgentSessionLinkExecutionRuntime {
         let routineDeferredUntil: ContinuousClock.Instant?
         /// Whether this calculation was made for the user's own `Wake now`.
         let isManual: Bool
+        var admittingRoutineStatusCauses: [(reference: DomainAgentSessionLinkReference, targetSessionID: UUID)] = []
+        var turnBudgetBlockedReason: AgentSessionLinkWakeAdmissionDecision.SuppressionReason?
 
         /// The lanes that may admit routine status *right now*.
         ///
@@ -784,6 +786,9 @@ extension AgentSessionLinkExecutionRuntime {
             promptEligible: () -> Bool
         ) -> AgentSessionLinkWakeAdmissionDecision {
             guard hasAdmissionBasis else {
+                if let turnBudgetBlockedReason {
+                    return .suppress(turnBudgetBlockedReason)
+                }
                 // Truthful only when the interval is the *sole* remaining delay; a suppressed or
                 // prompt-ineligible queue keeps reporting the gate that would have refused it anyway.
                 if routineDeferralOwingReevaluation(
@@ -938,11 +943,21 @@ extension AgentSessionLinkExecutionRuntime {
         acquiredAttempt: AgentSessionLinkAutoWakeAttempt? = nil
     ) -> AgentSessionLinkAutoWakeAdmission {
         let isManual = basis == .manual
+        let turnBudget = AgentSessionLinkRuntimeBridge.shared.turnBudget
+        let turnLimitEnabled = !isManual && turnBudget.effectiveLimit() > 0
         if !isManual, GlobalSettingsStore.shared.automaticWakesPaused() {
             return AgentSessionLinkAutoWakeAdmission(
                 routineLanesBeforeInterval: [:], hasConcreteEntryBeforeInterval: false,
                 overflowAloneMayWakeBeforeInterval: false, admittingAttentionOccurrences: [],
                 admittingOverseerMessageOccurrences: [], routineDeferredUntil: nil, isManual: false
+            )
+        }
+        if turnLimitEnabled, turnBudget.isStorageUnavailable {
+            return AgentSessionLinkAutoWakeAdmission(
+                routineLanesBeforeInterval: [:], hasConcreteEntryBeforeInterval: false,
+                overflowAloneMayWakeBeforeInterval: false, admittingAttentionOccurrences: [],
+                admittingOverseerMessageOccurrences: [], routineDeferredUntil: nil, isManual: false,
+                turnBudgetBlockedReason: .turnBudgetUnavailable
             )
         }
         let excludedReferences: Set<DomainAgentSessionLinkReference> =
@@ -978,50 +993,64 @@ extension AgentSessionLinkExecutionRuntime {
             session,
             refusalPhase: acquiredAttempt?.phase
         ) == .waitingContinuation
-        let admittingOverseerMessages: [AgentSessionLinkPassiveStatusNotices.OverseerMessageOccurrenceIdentity] =
+        let rawAdmittingOverseerMessages: [AgentSessionLinkPassiveStatusNotices.PendingOverseerMessage] =
             session.isExcludedFromOverseerMessages
                 ? []
-                : snapshot.overseerMessages.compactMap { message in
-                    guard !excludedReferences.contains(message.reference),
-                          isManual || !session.oversight.suppressedOverseerMessageOccurrences.contains(message.occurrence),
-                          !(isWaitingContinuation && message.kind == .peer),
-                          agentSessionLinkOverseerMessageMatchesExactCurrentLane(
-                              message,
-                              snapshot: snapshot,
-                              lanesByReference: lanesByReference
-                          )
-                    else {
-                        return nil
-                    }
-                    return message.occurrence
+                : snapshot.overseerMessages.filter { message in
+                    !excludedReferences.contains(message.reference)
+                        && (isManual || !session.oversight.suppressedOverseerMessageOccurrences.contains(message.occurrence))
+                        && !(isWaitingContinuation && message.kind == .peer)
+                        && agentSessionLinkOverseerMessageMatchesExactCurrentLane(
+                            message, snapshot: snapshot, lanesByReference: lanesByReference
+                        )
                 }
+        let admittingOverseerMessages = rawAdmittingOverseerMessages.compactMap { message -> AgentSessionLinkPassiveStatusNotices.OverseerMessageOccurrenceIdentity? in
+            if turnLimitEnabled,
+               !AgentSessionLinkTurnBudgetWiring.causeIsPaidByAttempt(.wakeMessage(message.occurrence), attempt: acquiredAttempt),
+               turnBudget.isKnownHeld(sessionA: endpoint.sessionID, sessionB: message.sourceSessionID) { return nil }
+            return message.occurrence
+        }
+        let rawRoutineEntries = snapshot.isDeliverable ? snapshot.entries.filter {
+            !excludedReferences.contains($0.reference)
+                && routineLanes[$0.reference] != nil
+                && (isManual || $0.isRoutineWakeEligible)
+        } : []
+        let routineCauses: [(reference: DomainAgentSessionLinkReference, targetSessionID: UUID)] = rawRoutineEntries.compactMap { entry in
+            if turnLimitEnabled,
+               !AgentSessionLinkTurnBudgetWiring.causeIsPaidByAttempt(.wakeRoutineStatus(reference: entry.reference, targetSessionID: entry.targetSessionID), attempt: acquiredAttempt),
+               turnBudget.isKnownHeld(sessionA: endpoint.sessionID, sessionB: entry.targetSessionID) { return nil }
+            return (entry.reference, entry.targetSessionID)
+        }
+        let rawAttentionRequests = snapshot.isDeliverable ? snapshot.attentionRequests.filter { request in
+            !excludedReferences.contains(request.reference)
+                && agentSessionLinkAttentionRequestMatchesExactCurrentLane(
+                    request, snapshot: snapshot, lanesByReference: lanesByReference
+                )
+        } : []
+        let admittingAttention = rawAttentionRequests.compactMap { request -> AgentSessionLinkPassiveStatusNotices.AttentionOccurrenceIdentity? in
+            if turnLimitEnabled,
+               !AgentSessionLinkTurnBudgetWiring.causeIsPaidByAttempt(.wakeAttention(request.occurrence), attempt: acquiredAttempt),
+               turnBudget.isKnownHeld(sessionA: endpoint.sessionID, sessionB: request.targetSessionID) { return nil }
+            return request.occurrence
+        }
+        let hadFilteredHeldCause = turnLimitEnabled
+            && (
+                rawAdmittingOverseerMessages.count > admittingOverseerMessages.count
+                    || rawRoutineEntries.count > routineCauses.count
+                    || rawAttentionRequests.count > admittingAttention.count
+            )
         return AgentSessionLinkAutoWakeAdmission(
             routineLanesBeforeInterval: snapshot.isDeliverable ? routineLanes : [:],
-            hasConcreteEntryBeforeInterval: snapshot.isDeliverable && snapshot.entries.contains {
-                !excludedReferences.contains($0.reference)
-                    && routineLanes[$0.reference] != nil
-                    && (isManual || $0.isRoutineWakeEligible)
-            },
-            overflowAloneMayWakeBeforeInterval: snapshot.isDeliverable && agentSessionLinkOverflowAloneMayWake(
-                snapshot,
-                selectedLanes: selectedLanes,
-                snoozedReferences: snoozedReferences
+            hasConcreteEntryBeforeInterval: !routineCauses.isEmpty,
+            overflowAloneMayWakeBeforeInterval: !turnLimitEnabled && snapshot.isDeliverable && agentSessionLinkOverflowAloneMayWake(
+                snapshot, selectedLanes: selectedLanes, snoozedReferences: snoozedReferences
             ),
-            admittingAttentionOccurrences: snapshot.isDeliverable ? snapshot.attentionRequests.compactMap { request in
-                guard !excludedReferences.contains(request.reference),
-                      agentSessionLinkAttentionRequestMatchesExactCurrentLane(
-                          request,
-                          snapshot: snapshot,
-                          lanesByReference: lanesByReference
-                      )
-                else {
-                    return nil
-                }
-                return request.occurrence
-            } : [],
+            admittingAttentionOccurrences: admittingAttention,
             admittingOverseerMessageOccurrences: admittingOverseerMessages,
             routineDeferredUntil: isManual ? nil : routineDeadline,
-            isManual: isManual
+            isManual: isManual,
+            admittingRoutineStatusCauses: routineCauses,
+            turnBudgetBlockedReason: hadFilteredHeldCause ? .turnBudgetHeld : nil
         )
     }
 
@@ -1089,12 +1118,10 @@ extension AgentSessionLinkExecutionRuntime {
               snapshot.hasDeliverableContent
         else { return false }
         let admission = agentSessionLinkAutoWakeAdmission(
-            snapshot,
-            session: session,
-            endpoint: attempt.observerEndpoint,
-            basis: attempt.admissionBasis
+            snapshot, session: session, endpoint: attempt.observerEndpoint,
+            basis: attempt.admissionBasis, acquiredAttempt: attempt
         )
-        return admission.hasAdmissionBasis
+        return AgentSessionLinkTurnBudgetWiring.admissionSupportsAttempt(admission, attempt: attempt)
     }
 
     /// Whether an undispatchable observer is merely busy rather than gone.

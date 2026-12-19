@@ -23,6 +23,7 @@ extension ACPAgentSessionController {
         replacementToken: SteeringReplacementToken? = nil,
         acknowledgeBeforeTerminal: (@MainActor @Sendable () async -> Void)? = nil
     ) async throws {
+        guard admitUnlessRetiring() else { throw ControllerError.transportClosed }
         let promptTurnID = UUID()
         if provider.providerID == .antigravity {
             antigravityIdleStartTurnID = !steeringActivePrompt && state == .sessionOpen
@@ -173,6 +174,7 @@ extension ACPAgentSessionController {
                 state = .failed
             }
             await cancelPrompt()
+            if state == .failed { retireProcess(stdinEOFGrace: 0.25) }
             throw error
         }
         diagnose(.phaseCompleted("prompt"))
@@ -895,6 +897,7 @@ extension ACPAgentSessionController {
             emitTerminal(state: .failed, errorText: message)
             if state != .closing, state != .closed {
                 state = .failed
+                retireProcess()
             }
         }
     }
@@ -1205,29 +1208,13 @@ extension ACPAgentSessionController {
         failAllPromptSettlementWaiters(with: ControllerError.transportClosed)
         failPendingRequests(with: ControllerError.transportClosed)
 
-        stdoutChannel?.finish()
-        stderrChannel?.finish()
-        stdoutConsumerTask?.cancel()
-        stderrConsumerTask?.cancel()
-        processWaitTask?.cancel()
-
-        if let process {
-            process.stdout.readabilityHandler = nil
-            process.stderr.readabilityHandler = nil
-            process.stdin?.closeFile()
-            _ = await ProcessTermination.terminateAndReap(pid: process.pid, processGroupID: process.processGroupID)
-        }
+        await retireProcess()?.value
 
         await clearExpectedAgentPIDIfNeeded()
         await cleanupLaunchArtifacts()
         await host.finishControllerResources()
 
-        stdoutChannel = nil
-        stderrChannel = nil
-        stdoutConsumerTask = nil
-        stderrConsumerTask = nil
-        processWaitTask = nil
-        process = nil
+        processRetirementTask = nil
         discoveredSessionModels = nil
         sessionModelConfigOptionID = nil
         antigravityAdvertisedModels = []

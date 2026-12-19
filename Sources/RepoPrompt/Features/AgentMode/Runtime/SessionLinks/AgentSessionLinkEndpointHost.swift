@@ -574,6 +574,12 @@ protocol AgentSessionLinkRuntimeHost: AnyObject {
         for candidate: AgentSessionLinkEndpointCandidate
     ) -> AgentSessionLinkPendingInteractionInspection
 
+    /// Resolves an exact pending interaction by ID, including non-head queued approvals.
+    func agentSessionLinkPendingInteraction(
+        for candidate: AgentSessionLinkEndpointCandidate,
+        matching interactionID: UUID
+    ) -> AgentRunMCPSnapshot.Interaction?
+
     /// Validates and submits one observer answer to the exact live target's current interaction.
     ///
     /// A conforming host compares `request.interactionID` against the current interaction, rejects
@@ -736,6 +742,14 @@ extension AgentSessionLinkEndpointHost {
         for _: AgentSessionLinkEndpointCandidate
     ) -> AgentSessionLinkPendingInteractionInspection {
         .none
+    }
+
+    func agentSessionLinkPendingInteraction(
+        for candidate: AgentSessionLinkEndpointCandidate,
+        matching interactionID: UUID
+    ) -> AgentRunMCPSnapshot.Interaction? {
+        let inspection = agentSessionLinkPendingInteraction(for: candidate)
+        return inspection.interaction?.id == interactionID ? inspection.interaction : nil
     }
 
     func agentSessionLinkRespondToPendingInteraction(

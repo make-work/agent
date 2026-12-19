@@ -28,6 +28,7 @@ final class ACPIntegratedAgentModeRunner {
     let terminalCommitBarrier: AgentRunTerminalCommitBarrier
     let toolTrackingHooks: AgentToolTrackingHooks
     let antigravityHostIsDrained: (UUID) -> Bool
+    let droppedTransport: (UUID) async -> ACPDeferredRouteRecovery.Evidence?
     let toolTrackingState = ToolTrackingState()
     /// Host-owned callbacks for ACP attempt steering readiness and exact terminal cut.
     var onACPSteeringAttemptReady: (@MainActor (AgentTabSession) -> Void)?
@@ -57,6 +58,7 @@ final class ACPIntegratedAgentModeRunner {
         terminalCommitBarrier: AgentRunTerminalCommitBarrier,
         toolTrackingHooks: AgentToolTrackingHooks,
         antigravityHostIsDrained: @escaping (UUID) -> Bool = { _ in false },
+        droppedTransport: @escaping (UUID) async -> ACPDeferredRouteRecovery.Evidence? = ACPDeferredRouteRecovery.droppedTransport(runID:),
         antigravityPermission: @escaping (AgentProviderPermissionProfile) -> AgentProviderRuntimePermissionBinding = { profile in
             let level = profile.antigravityPermissionLevel(loadUserConfigured: { AntigravityAgentToolPreferences.permissionLevel() })
             return .init(acpSessionModeID: level.rawValue, autoApproveAllACPToolPermissions: level == .yolo)
@@ -67,6 +69,7 @@ final class ACPIntegratedAgentModeRunner {
         self.terminalCommitBarrier = terminalCommitBarrier
         self.toolTrackingHooks = toolTrackingHooks
         self.antigravityHostIsDrained = antigravityHostIsDrained
+        self.droppedTransport = droppedTransport
     }
 
     typealias ExistingControllerProbe = ACPExistingControllerProbe
@@ -160,6 +163,10 @@ final class ACPIntegratedAgentModeRunner {
                 .antigravityFullAccessAuthority(for: session.permissionProfile) ?? { false }
             controller.updateAntigravityFullAccessAuthority(authority)
         }
+        // Keep the original process and Stop generation across every probe, including a
+        // negative transport lookup. Only our synchronous replacement clears the run ID.
+        let existingRunID = session.runID
+        let existingStopFence = stopFence ?? AgentRunStartStopFence(session: session)
         let admitExistingController: (ExistingControllerProbe, ACPAgentSessionController?) async -> Bool = { [self] probe, controller in
             #if DEBUG
                 testAfterExistingControllerProbe?(probe)
@@ -169,7 +176,11 @@ final class ACPIntegratedAgentModeRunner {
                 startOutcome?.recordStartFailure(message: nil)
                 return false
             }
+            let expectedRunID = probe == .replacementShutdown ? nil : existingRunID
             if resourcesCurrent, origin.isCurrent, providerLaunchInput?.isCurrent(for: session) != false,
+               startOutcome?.allowsPostStartDispatch() != false,
+               !Task.isCancelled, existingStopFence.permitsStart(of: session),
+               session.selectedAgent == runRequest.agentKind, session.runID == expectedRunID,
                session.acpController === controller { return true }
             startOutcome?.recordStartFailure(message: nil)
             // A lost claim cannot retire a controller or settle attachments now shared with a
@@ -193,7 +204,8 @@ final class ACPIntegratedAgentModeRunner {
                 attachmentReservationID: attachmentReservationID,
                 admitExistingController: admitExistingController,
                 receipt: receipt, providerLaunchInput: providerLaunchInput,
-                makeLease: makeLease
+                makeLease: makeLease,
+                startOutcome: startOutcome
             )
             return nil
         }
@@ -209,6 +221,19 @@ final class ACPIntegratedAgentModeRunner {
         if let existingController = session.acpController {
             let isCompatible = await existingController.isCompatibleWith(request: runRequest)
             guard await admitExistingController(.compatibility, existingController) else { return nil }
+            // A dropped, previously admitted transport cannot be adopted by the next lease.
+            // Probe before the existing reusability fence, even when no evidence is found.
+            var droppedRunID: UUID?
+            if isCompatible, dedicatedNoteID == nil, runRequest.agentKind == .antigravity,
+               let runID = session.runID, let resumeID = runRequest.resumeSessionID, !resumeID.isEmpty,
+               let evidence = await droppedTransport(runID),
+               let process = await existingController.routingProcessRegistration(includeCompletedTurn: true),
+               process.receipt.runID == runID, let route = origin.writer.scope.executableHost?.route,
+               process.receipt.routeOwner === route, evidence.matches(process, writer: origin.identity, tabID: tabID)
+            {
+                droppedRunID = runID
+            }
+            let retirement = droppedRunID == nil ? nil : await existingController.claimIdleRetirement()
             let hasReusableSession = isCompatible ? await existingController.hasReusableSession : false
             guard await admitExistingController(.reusability, existingController) else { return nil }
             if dedicatedNoteID != nil, !isCompatible || !hasReusableSession
@@ -222,8 +247,22 @@ final class ACPIntegratedAgentModeRunner {
                 )
                 return nil
             }
-            if isCompatible,
-               hasReusableSession,
+            if let runID = droppedRunID {
+                // Recheck the exact process after all probes. This turn has not sent anything;
+                // fall through to ordinary replacement with the original resume request, once.
+                guard hasReusableSession, session.runID == runID, session.providerSessionID == runRequest.resumeSessionID,
+                      let route = origin.writer.scope.executableHost?.route, !route.isClosing,
+                      route.runRouteBindings.connectionID(forRunID: runID) == nil,
+                      session.pendingACPSteeringInstructions.isEmpty, session.acpSteeringFlushTask == nil,
+                      antigravityHostIsDrained(runID), retirement?.commit() == true
+                else {
+                    await cancelExistingControllerStartupBeforeSend(
+                        session: session, ownership: ownership, attachmentReservationID: attachmentReservationID
+                    )
+                    return nil
+                }
+            }
+            if isCompatible, hasReusableSession, droppedRunID == nil,
                let runID = AgentModeProcessRunIdentity.existingProcessRunID(for: session)
             {
                 guard isStartupStillCurrent(session: session, runID: runID, runAttemptID: runAttemptID) else { return nil }
@@ -269,6 +308,7 @@ final class ACPIntegratedAgentModeRunner {
 
         let stillCurrent = { [self] in
             origin.isCurrent && providerLaunchInput?.isCurrent(for: session) != false
+                && startOutcome?.allowsPostStartDispatch() != false
                 && session.currentRestorationBindingToken == binding
                 && isStartupStillCurrent(session: session, runID: runID, runAttemptID: runAttemptID)
                 && (stopFence?.permitsStart(of: session) ?? true)
@@ -391,7 +431,8 @@ final class ACPIntegratedAgentModeRunner {
                                     controller: controller, receipt: receipt, providerLaunchInput: providerLaunchInput, attachmentReservationID: attachmentReservationID,
                                     retainsController: false,
                                     clientNameHint: runRequest.agentKind.mcpClientNameHint, localComposerCandidate: localComposerCandidate,
-                                    initialDelivery: startOutcome?.acpInitialDelivery
+                                    initialDelivery: startOutcome?.acpInitialDelivery,
+                                    allowsDispatch: startOutcome?.allowsPostStartDispatch
                                 ) { runner, session in
                                     await runner.startFreshRun(
                                         tabID: tabID,
@@ -435,6 +476,7 @@ final class ACPIntegratedAgentModeRunner {
         clientNameHint: String?,
         localComposerCandidate: UUID?,
         initialDelivery: AgentACPSteeringAttemptLedger.InitialDelivery?,
+        allowsDispatch: (() -> Bool)? = nil,
         operation: @escaping @MainActor (ACPIntegratedAgentModeRunner, AgentTabSession) async -> Void
     ) -> Task<Void, Never> {
         initialDelivery?.install()
@@ -451,7 +493,7 @@ final class ACPIntegratedAgentModeRunner {
             guard await admitStartupTask(
                 .taskEntry, session: session, runID: runID, runAttemptID: runAttemptID,
                 controller: controller, receipt: receipt, providerLaunchInput: providerLaunchInput, attachmentReservationID: attachmentReservationID,
-                retainsController: retainsController, dedicatedNoteID: dedicatedNoteID
+                retainsController: retainsController, dedicatedNoteID: dedicatedNoteID, allowsDispatch: allowsDispatch
             ) else { return }
             if let clientNameHint {
                 await startToolTracking(for: session, runID: runID, clientNameHint: clientNameHint)
@@ -459,7 +501,7 @@ final class ACPIntegratedAgentModeRunner {
             guard await admitStartupTask(
                 .toolTrackingCompleted, session: session, runID: runID, runAttemptID: runAttemptID,
                 controller: controller, receipt: receipt, providerLaunchInput: providerLaunchInput, attachmentReservationID: attachmentReservationID,
-                retainsController: retainsController, dedicatedNoteID: dedicatedNoteID
+                retainsController: retainsController, dedicatedNoteID: dedicatedNoteID, allowsDispatch: allowsDispatch
             ) else { return }
             await withTaskCancellationHandler {
                 await operation(self, session)
@@ -517,7 +559,8 @@ final class ACPIntegratedAgentModeRunner {
             controller: controller, receipt: receipt, providerLaunchInput: providerLaunchInput, attachmentReservationID: attachmentReservationID,
             retainsController: true, dedicatedNoteID: dedicatedNoteID,
             clientNameHint: runRequest.agentKind.mcpClientNameHint, localComposerCandidate: localComposerCandidate,
-            initialDelivery: startOutcome?.acpInitialDelivery
+            initialDelivery: startOutcome?.acpInitialDelivery,
+            allowsDispatch: startOutcome?.allowsPostStartDispatch
         ) { runner, session in
             await runner.continueRun(
                 tabID: tabID,
@@ -553,7 +596,8 @@ final class ACPIntegratedAgentModeRunner {
         admitExistingController: (ExistingControllerProbe, ACPAgentSessionController?) async -> Bool,
         receipt: AgentSessionRuntimeStore.WriterReceipt,
         providerLaunchInput: AgentProviderLaunchInput?,
-        makeLease: @escaping (_ runID: UUID) -> MCPBootstrapLease
+        makeLease: @escaping (_ runID: UUID) -> MCPBootstrapLease,
+        startOutcome: AgentRunStartOutcomeRecorder? = nil
     ) async {
         let runAttemptID = ownership.attemptID
         let displayName = runRequest.agentKind.displayName
@@ -629,7 +673,8 @@ final class ACPIntegratedAgentModeRunner {
             attachmentReservationID: attachmentReservationID,
             providerControlCommand: command,
             receipt: receipt, providerLaunchInput: providerLaunchInput,
-            makeLease: makeLease
+            makeLease: makeLease,
+            startOutcome: startOutcome
         )
     }
 
@@ -1025,7 +1070,8 @@ final class ACPIntegratedAgentModeRunner {
         providerLaunchInput: AgentProviderLaunchInput?,
         attachmentReservationID: UUID?,
         retainsController: Bool,
-        dedicatedNoteID: AgentSelfCompactionDispatchID? = nil
+        dedicatedNoteID: AgentSelfCompactionDispatchID? = nil,
+        allowsDispatch: (() -> Bool)? = nil
     ) async -> Bool {
         #if DEBUG
             testAtStartupBoundary?(boundary)
@@ -1037,7 +1083,9 @@ final class ACPIntegratedAgentModeRunner {
         guard isStartupStillCurrent(session: session, runID: runID, runAttemptID: runAttemptID),
               session.acpController === controller else { return false }
         switch receipt.disposition(for: session) {
-        case .current where resourcesCurrent && providerLaunchInput?.isCurrent(for: session) != false:
+        case .current where resourcesCurrent
+            && providerLaunchInput?.isCurrent(for: session) != false
+            && allowsDispatch?() != false:
             return true
         case .claimLost:
             return false
@@ -1123,11 +1171,12 @@ final class ACPIntegratedAgentModeRunner {
             return
         }
 
+        let allowsDispatch = startOutcome?.allowsPostStartDispatch
         let admitFresh: @MainActor (StartupBoundary) async -> Bool = { [self] boundary in
             await admitStartupTask(
                 boundary, session: session, runID: runID, runAttemptID: runAttemptID,
                 controller: controller, receipt: receipt, providerLaunchInput: providerLaunchInput, attachmentReservationID: attachmentReservationID,
-                retainsController: false
+                retainsController: false, allowsDispatch: allowsDispatch
             )
         }
         var providerInitializationCompleted = false
@@ -1200,6 +1249,7 @@ final class ACPIntegratedAgentModeRunner {
                         return receipt.disposition(for: session) == .current
                             && isStartupStillCurrent(session: session, runID: runID, runAttemptID: runAttemptID)
                             && session.acpController === controller
+                            && allowsDispatch?() != false
                     }
                 ) else {
                     // A temporary interruption must not resume a partially applied sequence.
@@ -1309,11 +1359,12 @@ final class ACPIntegratedAgentModeRunner {
         localComposerCandidate: UUID? = nil
     ) async {
         var phase = PromptPhase.setup
+        let allowsDispatch = startOutcome?.allowsPostStartDispatch
         let admitReused: (StartupBoundary) async -> Bool = { [self] boundary in
             await admitStartupTask(
                 boundary, session: session, runID: runID, runAttemptID: runAttemptID,
                 controller: controller, receipt: receipt, providerLaunchInput: providerLaunchInput, attachmentReservationID: attachmentReservationID,
-                retainsController: true, dedicatedNoteID: dedicatedNoteID
+                retainsController: true, dedicatedNoteID: dedicatedNoteID, allowsDispatch: allowsDispatch
             )
         }
         let classification = await Self.executeTransientOperation {
@@ -1363,6 +1414,7 @@ final class ACPIntegratedAgentModeRunner {
                             return isStartupStillCurrent(session: session, runID: runID, runAttemptID: runAttemptID)
                                 && session.acpController === controller
                                 && receipt.disposition(for: session) == .current
+                                && allowsDispatch?() != false
                         }
                     ) else {
                         guard await admitReused(.configuration) else { return .superseded }
@@ -1415,7 +1467,8 @@ final class ACPIntegratedAgentModeRunner {
                     return await runProviderControlCommandTurn(
                         session: session, runID: runID, runAttemptID: runAttemptID,
                         command: providerControlCommand, controller: controller, runRequest: runRequest,
-                        receipt: receipt, providerLaunchInput: providerLaunchInput, attachmentReservationID: attachmentReservationID, phase: &phase
+                        receipt: receipt, providerLaunchInput: providerLaunchInput, attachmentReservationID: attachmentReservationID,
+                        allowsDispatch: allowsDispatch, phase: &phase
                     )
                 }
                 let prepared = await controller.prepareForNextTurn()
@@ -1424,7 +1477,7 @@ final class ACPIntegratedAgentModeRunner {
                 guard await admitStartupTask(
                     .promptPrepared, session: session, runID: runID, runAttemptID: runAttemptID,
                     controller: controller, receipt: receipt, providerLaunchInput: providerLaunchInput, attachmentReservationID: attachmentReservationID,
-                    retainsController: prepared, dedicatedNoteID: dedicatedNoteID
+                    retainsController: prepared, dedicatedNoteID: dedicatedNoteID, allowsDispatch: allowsDispatch
                 ) else { return .superseded }
                 guard prepared else {
                     hooks.providerInput.recordPendingHandoffSendOutcome(session, false)

@@ -80,6 +80,7 @@ extension ClaudeAgentModeCoordinator {
         inputAttemptChanged: (@MainActor (Bool) -> Void)? = nil,
         providerLaunchInput: AgentProviderLaunchInput? = nil,
         routingLease: MCPBootstrapLease? = nil,
+        allowsDispatch: (@MainActor () -> Bool)? = nil,
         inputResourcesAreCurrent callerResourcesAreCurrent: @escaping @MainActor () -> Bool = { true },
         validateInputResources: (@MainActor () async -> Bool)? = nil,
         overflowEvidence: (writer: AgentSessionRuntimeStore.WriterReceipt, accept: (OverflowInputEvidence) -> Void)? = nil
@@ -88,7 +89,7 @@ extension ClaudeAgentModeCoordinator {
             callerResourcesAreCurrent() && providerLaunchInput?.isCurrent(for: session) != false
         }
         guard inputResourcesAreCurrent() else { return .failed(message: "The input resource generation changed before Claude dispatch.") }
-        guard intentIsCurrent(intent, for: session) else { return .superseded }
+        guard intentIsCurrent(intent, for: session), allowsDispatch?() != false else { return .superseded }
         let isSelfNote = selfCompactDispatchID?.stage == .note
         let proactiveCompact = providerControlCommand?.claudeWakeCompaction
         let isCooperativeSteering = cooperativeSteering != nil
@@ -290,7 +291,7 @@ extension ClaudeAgentModeCoordinator {
                 return recordSendFailure(ClaudeCoordinatorPolicy.inputNotSentMessage, session: session, intent: intent)
             }
             guard await retainRoutingCleanup(from: routingLease, on: controller, for: session),
-                  inputResourcesAreCurrent(), intentIsCurrent(intent, for: session),
+                  inputResourcesAreCurrent(), allowsDispatch?() != false, intentIsCurrent(intent, for: session),
                   sessionOwnsClaudeController(controller, for: session)
             else { return .superseded }
             let ensuredControllerID = ObjectIdentifier(controller as AnyObject)
@@ -618,6 +619,7 @@ extension ClaudeAgentModeCoordinator {
                 if let refusal = await controlCommandRefusal(providerControlCommand, controller: controller) {
                     return refusal
                 }
+                guard allowsDispatch?() != false else { return .superseded }
                 if providerControlCommand.selfCompactDispatchID != nil,
                    session.selfCompactDispatchIsCurrent?() == false
                 {
@@ -758,6 +760,7 @@ extension ClaudeAgentModeCoordinator {
                     return .failed(message: "The input resource generation changed before Claude dispatch.")
                 }
                 guard !Task.isCancelled, intentIsCurrent(intent, for: session),
+                      allowsDispatch?() != false,
                       sessionOwnsClaudeController(controller, for: session)
                 else {
                     hostCapabilities.recordAgentSessionLinkPhysicalDispatchNotAttempted(session, promptDispatchID)
@@ -788,7 +791,7 @@ extension ClaudeAgentModeCoordinator {
                 }
                 let released = announcing ? AgentSessionLinkProviderInputRelease.ReleasedDispatchContext.operatorAnnouncement
                     : hostCapabilities.handoffLocalInput(session, promptDispatchID, monitoring.claim, inputProof)
-                guard !released.mustAbortDispatch else { return .superseded }
+                guard !released.mustAbortDispatch, allowsDispatch?() != false else { return .superseded }
                 let oracle = announcing ? nil : session.oracleBackgroundAwareness.reserve(session: session, providerID: ObjectIdentifier(controller))
                 defer { session.oracleBackgroundAwareness.release(oracle) }
                 let ordinaryText = released.text(textWithNote)

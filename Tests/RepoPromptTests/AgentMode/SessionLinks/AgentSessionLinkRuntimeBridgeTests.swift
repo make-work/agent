@@ -751,7 +751,7 @@ final class AgentSessionLinkRuntimeBridgeTests: XCTestCase {
                 let commit = await commitAuthorization()
                 sendCommitOutcomes.append(commit)
                 guard commit == .committed else {
-                    return .blocked(commit == .shuttingDown ? .shuttingDown : .linkRevoked)
+                    return .blocked(commit.refusal)
                 }
             }
             return compactOutcome
@@ -865,13 +865,32 @@ final class AgentSessionLinkRuntimeBridgeTests: XCTestCase {
 
         /// Real target view model the interaction calls route to, standing in for the window host.
         var interactionRuntime: AgentSessionLinkExecutionRuntime?
+        var pendingInteractionOverrides: [UUID: AgentSessionLinkPendingInteractionInspection] = [:]
+        var respondOutcomeOverride: ((AgentSessionLinkInteractionResponseRequest) -> AgentSessionLinkInteractionResponseOutcome)?
         /// Runs just before the bridge's final authority fence, so a test can revoke exactly there.
         var beforeInteractionAuthorize: (@MainActor @Sendable () async -> Void)?
 
         func agentSessionLinkPendingInteraction(
             for candidate: AgentSessionLinkEndpointCandidate
         ) -> AgentSessionLinkPendingInteractionInspection {
-            interactionRuntime?.agentSessionLinkPendingInteraction(for: candidate) ?? .none
+            if let override = pendingInteractionOverrides[candidate.sessionID] {
+                return override
+            }
+            return interactionRuntime?.agentSessionLinkPendingInteraction(for: candidate) ?? .none
+        }
+
+        func agentSessionLinkPendingInteraction(
+            for candidate: AgentSessionLinkEndpointCandidate,
+            matching interactionID: UUID
+        ) -> AgentRunMCPSnapshot.Interaction? {
+            if let override = pendingInteractionOverrides[candidate.sessionID] {
+                return override.interaction?.id == interactionID ? override.interaction : nil
+            }
+            guard let runtime = interactionRuntime,
+                  let session = runtime.agentSessionLinkLiveSession(matching: candidate),
+                  let interactions = runtime.scope?.installedInteractions
+            else { return nil }
+            return interactions.pendingInteraction(for: session, matching: interactionID)
         }
 
         func agentSessionLinkRespondToPendingInteraction(
@@ -879,6 +898,11 @@ final class AgentSessionLinkRuntimeBridgeTests: XCTestCase {
             request: AgentSessionLinkInteractionResponseRequest,
             authorize: @escaping @MainActor @Sendable () async -> Bool
         ) async -> AgentSessionLinkInteractionResponseOutcome {
+            if let respondOutcomeOverride {
+                await beforeInteractionAuthorize?()
+                guard await authorize() else { return .unavailable }
+                return respondOutcomeOverride(request)
+            }
             guard let interactionRuntime else { return .unavailable }
             let beforeAuthorize = beforeInteractionAuthorize
             return await interactionRuntime.agentSessionLinkRespondToPendingInteraction(
@@ -15332,5 +15356,498 @@ extension AgentSessionLinkRuntimeBridgeTests {
             host.agentSessionLinkAutoWakeTargetSessionIDs(for: candidateA).isEmpty,
             "One parked slot (B -> A) must not suppress Auto-wake cleanup for unparked removed reverse observer (A -> B)"
         )
+    }
+
+    func testTurnBudgetDefaultOffNeverTouchesCounterSpyAndExceedsSixteenManagedInputs() async {
+        let settings = GlobalSettingsStore.shared
+        let previousLimit = settings.automaticLinkTurnLimit()
+        settings.setAutomaticLinkTurnLimit(0, commit: false)
+        defer { settings.setAutomaticLinkTurnLimit(previousLimit, commit: false) }
+
+        let fixture = makeFixture()
+        let host = fixture.host
+        let bridge = fixture.bridge
+        host.sendOutcome = delivered()
+        let spyLock = NSLock()
+        nonisolated(unsafe) var spyAccesses: [String] = []
+        let spy = InMemoryAgentSessionLinkTurnBudgetBacking { op in
+            spyLock.withLock { spyAccesses.append(op) }
+        }
+        bridge.turnBudget.test_installBacking(spy)
+        defer { bridge.freezeForTermination() }
+
+        let add = await bridge.addMonitorLink(
+            pair: AgentSessionOversightIntent(
+                observerSessionID: fixture.observer.sessionID,
+                targetSessionID: fixture.target.sessionID
+            )
+        )
+        guard case .added = add else { return XCTFail("Expected .added, got \(add)") }
+
+        guard case let .success(target) = await bridge.authorizeTarget(
+            operation: .monitorSend,
+            observerEndpoint: fixture.observer.domainEndpoint,
+            targetSessionID: fixture.target.sessionID
+        ) else {
+            return XCTFail("Expected authorized send target")
+        }
+
+        // Long unilateral managed task (> 16 inputs) must run with zero holds and zero counter access.
+        for index in 1 ... 18 {
+            let outcome = await bridge.send(
+                target: target,
+                message: "Step \(index)",
+                idempotencyKey: "off-step-\(index)",
+                workflowReference: nil
+            )
+            guard case .receipt = outcome else {
+                return XCTFail("Expected receipt for step \(index) while limit is off, got \(outcome)")
+            }
+        }
+        await bridge.requestProjectionRefresh()
+        await bridge.turnBudget.test_drainWriter()
+        let recorded = spyLock.withLock { spyAccesses }
+        XCTAssertTrue(recorded.isEmpty, "Default-off mode must never touch turn-budget storage, saw: \(recorded)")
+        XCTAssertFalse(spy.isTableCreated)
+    }
+
+    func testTurnBudgetEnabledDirectSendWhenSendableHoldReplaceCancelResumeAndStorageFailure() async throws {
+        let settings = GlobalSettingsStore.shared
+        let previousLimit = settings.automaticLinkTurnLimit()
+        settings.setAutomaticLinkTurnLimit(2, commit: false)
+        defer {
+            settings.setAutomaticLinkTurnLimit(previousLimit, commit: false)
+            AgentSessionLinkRuntimeBridge.shared.turnBudget.test_resetCachedState()
+        }
+
+        let fixture = makeFixture()
+        let host = fixture.host
+        let bridge = fixture.bridge
+        host.sendOutcome = delivered()
+        let backing = InMemoryAgentSessionLinkTurnBudgetBacking()
+        bridge.turnBudget.test_installBacking(backing)
+        defer { bridge.freezeForTermination() }
+
+        let add = await bridge.addMonitorLink(
+            pair: AgentSessionOversightIntent(
+                observerSessionID: fixture.observer.sessionID,
+                targetSessionID: fixture.target.sessionID
+            )
+        )
+        guard case .added = add else { return XCTFail("Expected .added, got \(add)") }
+        guard case let .success(target) = await bridge.authorizeTarget(
+            operation: .monitorSend,
+            observerEndpoint: fixture.observer.domainEndpoint,
+            targetSessionID: fixture.target.sessionID
+        ) else { return XCTFail("Expected authorized send target") }
+
+        // Spend 2 of 2 credits.
+        guard case .receipt = await bridge.send(target: target, message: "Turn 1", idempotencyKey: "k1", workflowReference: nil) else {
+            return XCTFail("Expected turn 1 to succeed")
+        }
+        guard case .receipt = await bridge.send(target: target, message: "Turn 2", idempotencyKey: "k2", workflowReference: nil) else {
+            return XCTFail("Expected turn 2 to succeed")
+        }
+
+        // Duplicate idempotency replay must still succeed without charging.
+        guard case .receipt = await bridge.send(target: target, message: "Turn 2", idempotencyKey: "k2", workflowReference: nil) else {
+            return XCTFail("Duplicate replay must remain free even when exhausted")
+        }
+
+        // Direct 3rd send fails with turn_budget_exhausted.
+        let blocked = await bridge.send(target: target, message: "Turn 3", idempotencyKey: "k3", workflowReference: nil)
+        XCTAssertEqual(blocked, .blocked(.turnBudgetExhausted))
+
+        // Both ends project On hold with revision 2 and used 2.
+        await bridge.requestProjectionRefresh()
+        let pair = try XCTUnwrap(DomainAgentSessionLinkPairKey(fixture.observer.sessionID, fixture.target.sessionID))
+        let expectedHold = AgentMonitorPillProps.TurnBudgetHold(pair: pair, used: 2, limit: 2, revision: 2)
+        XCTAssertEqual(
+            host.publishedProps[fixture.observer.sessionID]?.turnBudgetHoldsByPeerSessionID[fixture.target.sessionID],
+            expectedHold
+        )
+        XCTAssertEqual(
+            host.publishedProps[fixture.target.sessionID]?.turnBudgetHoldsByPeerSessionID[fixture.observer.sessionID],
+            expectedHold
+        )
+
+        // `when_sendable` checks capacity BEFORE cutoff and holds the same parked entry visibly (replaceable & cancellable).
+        let queued = await bridge.queueSend(
+            target: target, message: "Parked A", idempotencyKey: "q1", workflowReference: nil, replacePending: false
+        )
+        XCTAssertEqual(queued, .queued(replaced: false, duplicate: false))
+        XCTAssertEqual(bridge.pendingSendProjection(for: target.lease).pending?.parkReason, .turnBudgetHold)
+
+        let replaced = await bridge.queueSend(
+            target: target, message: "Parked B", idempotencyKey: "q2", workflowReference: nil, replacePending: true
+        )
+        XCTAssertEqual(replaced, .queued(replaced: true, duplicate: false))
+
+        let cancelled = await bridge.cancelPendingSend(target: target, idempotencyKey: "q2")
+        XCTAssertEqual(cancelled, .result(.cancelled))
+
+        // Re-park one entry, then click Resume with exact CAS -> drains automatically!
+        let reQueued = await bridge.queueSend(
+            target: target, message: "After resume", idempotencyKey: "q3", workflowReference: nil, replacePending: false
+        )
+        XCTAssertEqual(reQueued, .queued(replaced: false, duplicate: false))
+
+        let resumed = await bridge.resumeTurnBudget(pair: pair, expectedRevision: 2, expectedUsed: 2)
+        XCTAssertEqual(resumed, .resumed)
+        // Wait deterministically for the parked when_sendable entry to drain after Resume.
+        try await AsyncTestWait.waitUntil("parked when_sendable drains after Resume") {
+            await MainActor.run {
+                bridge.pendingSendProjection(for: target.lease).pending == nil
+            }
+        }
+        guard case .delivered = bridge.pendingSendProjection(for: target.lease).lastResult?.outcome else {
+            return XCTFail("Expected parked when_sendable entry to drain after Resume")
+        }
+
+        // Competing stale Resume with old revision must NOT reset newer usage (q3 just used 1 credit).
+        let staleResume = await bridge.resumeTurnBudget(pair: pair, expectedRevision: 2, expectedUsed: 2)
+        XCTAssertEqual(staleResume, .stale)
+
+        // Post-cutoff exhaustion on `when_sendable` (budget runs out AFTER `willCommit()` crossed
+        // the cancellation cutoff, right before `spendTurn` commits) must resolve as terminal
+        // `.turnBudgetExhausted`, never reparking.
+        var racedPostCutoff = false
+        var raceError: Error?
+        bridge.turnBudget.test_beforeSpend = { _ in
+            guard !racedPostCutoff else { return }
+            racedPostCutoff = true
+            do {
+                let raced = try backing.spendTurn(pair: pair, limit: 2)
+                guard case .debited = raced else {
+                    XCTFail("Expected competing post-cutoff spend to debit last credit, got \(raced)")
+                    return
+                }
+            } catch {
+                raceError = error
+            }
+        }
+        defer { bridge.turnBudget.test_beforeSpend = nil }
+        let postCutoffOutcome = await bridge.queueSend(
+            target: target, message: "Raced past cutoff", idempotencyKey: "q4", workflowReference: nil, replacePending: false
+        )
+        XCTAssertNil(raceError)
+        XCTAssertEqual(postCutoffOutcome, .send(.blocked(.turnBudgetExhausted)))
+        XCTAssertNil(bridge.pendingSendProjection(for: target.lease).pending)
+        bridge.turnBudget.test_beforeSpend = nil
+
+        // Compact must propagate exact `.turnBudgetExhausted` and `.turnBudgetUnavailable` refusals (never `.linkRevoked`).
+        guard case let .success(compactTarget) = await bridge.authorizeTarget(
+            operation: .monitorCompact,
+            observerEndpoint: fixture.observer.domainEndpoint,
+            targetSessionID: fixture.target.sessionID
+        ) else { return XCTFail("Expected authorized compact target") }
+        let compactExhausted = await bridge.compact(target: compactTarget, idempotencyKey: "c1")
+        XCTAssertEqual(compactExhausted, .blocked(.turnBudgetExhausted))
+
+        // Register a second unrelated pair with a pending passive notice so we can prove storage
+        // recovery wakes/republishes OTHER blocked sessions (not merely repainting the resumed pair).
+        let otherObserver = makeCandidate(windowID: 2, displayName: "Other Observer")
+        let otherTarget = makeCandidate(windowID: 2, displayName: "Other Target")
+        host.candidates.append(contentsOf: [otherObserver, otherTarget])
+        _ = await bridge.addMonitorLink(
+            pair: AgentSessionOversightIntent(
+                observerSessionID: otherObserver.sessionID,
+                targetSessionID: otherTarget.sessionID
+            )
+        )
+
+        // Storage failure blocks automatic input (send & compact) with turn_budget_unavailable and surfaces local warning.
+        backing.setInjectedError(OverseerTurnUsageError.incompatibleSchema)
+        let unavailable = await bridge.send(target: target, message: "Blocked on storage", idempotencyKey: "k4", workflowReference: nil)
+        XCTAssertEqual(unavailable, .blocked(.turnBudgetUnavailable))
+        let compactUnavailable = await bridge.compact(target: compactTarget, idempotencyKey: "c2")
+        XCTAssertEqual(compactUnavailable, .blocked(.turnBudgetUnavailable))
+        XCTAssertNotNil(bridge.turnBudget.storageUnavailableDiagnostic)
+
+        // Storage recovery clears global warning AND republishes passive queues for the exact other
+        // blocked observer session (not merely repainting the resumed pair).
+        host.publishedPassiveNoticesByEndpoint.removeAll()
+        let passivePubsBeforeRecovery = host.passiveNoticePublicationCount
+        backing.setInjectedError(nil)
+        let recoveredResume = await bridge.resumeTurnBudget(pair: pair, expectedRevision: 5, expectedUsed: 2)
+        XCTAssertEqual(recoveredResume, .resumed)
+        XCTAssertNil(bridge.turnBudget.storageUnavailableDiagnostic)
+        XCTAssertGreaterThan(
+            host.passiveNoticePublicationCount,
+            passivePubsBeforeRecovery,
+            "Storage recovery must republish passive queues for blocked sessions, not only repaint UI"
+        )
+        XCTAssertEqual(
+            host.publishedPassiveNoticesByEndpoint[otherObserver.domainEndpoint]?.observerEndpoint,
+            otherObserver.domainEndpoint,
+            "Storage recovery must republish the exact other blocked observer endpoint"
+        )
+
+        // Clearing a prior storage warning during a policy change MUST also republish blocked
+        // passive queues even when the limit is LOWERED (e.g. 3 -> 2). Drain any coalesced
+        // projection/policy work from the `3` setup FIRST so the final assertion strictly proves
+        // the lowered `3 -> 2` warning-clear recovery triggered the passive publication.
+        settings.setAutomaticLinkTurnLimit(3, commit: false)
+        await bridge.turnBudget.test_drainWriter()
+        await bridge.requestProjectionRefresh()
+        let otherPair = try XCTUnwrap(DomainAgentSessionLinkPairKey(otherObserver.sessionID, otherTarget.sessionID))
+        bridge.turnBudget.test_resetCachedState()
+        backing.setInjectedError(OverseerTurnUsageError.incompatibleSchema)
+        _ = await bridge.turnBudget.checkCapacityBeforeCutoff(pair: otherPair)
+        await bridge.turnBudget.test_drainWriter()
+        await bridge.requestProjectionRefresh()
+        XCTAssertNotNil(bridge.turnBudget.storageUnavailableDiagnostic)
+        host.publishedPassiveNoticesByEndpoint.removeAll()
+        let pubsBeforeLower = host.passiveNoticePublicationCount
+        XCTAssertNil(host.publishedPassiveNoticesByEndpoint[otherObserver.domainEndpoint])
+        backing.setInjectedError(nil)
+        settings.setAutomaticLinkTurnLimit(2, commit: false)
+        try await AsyncTestWait.waitUntil("lowered-limit storage recovery republishes other observer") {
+            await MainActor.run {
+                bridge.turnBudget.storageUnavailableDiagnostic == nil
+                    && host.publishedPassiveNoticesByEndpoint[otherObserver.domainEndpoint] != nil
+            }
+        }
+        XCTAssertGreaterThan(host.passiveNoticePublicationCount, pubsBeforeLower)
+        XCTAssertEqual(
+            host.publishedPassiveNoticesByEndpoint[otherObserver.domainEndpoint]?.observerEndpoint,
+            otherObserver.domainEndpoint
+        )
+
+        // Absent/uninitialized usage table under positive limit must NOT look healthy or clear warnings
+        // or permit `when_sendable` past its cutoff.
+        let freshUninitialized = InMemoryAgentSessionLinkTurnBudgetBacking()
+        bridge.turnBudget.test_installBacking(freshUninitialized, ensureIfEnabled: false)
+        let absentCapacity = await bridge.turnBudget.checkCapacityBeforeCutoff(pair: pair)
+        XCTAssertEqual(absentCapacity, .unavailable, "Absent storage must fail closed as .unavailable, never healthy")
+        XCTAssertNotNil(bridge.turnBudget.storageUnavailableDiagnostic)
+        XCTAssertFalse(freshUninitialized.isTableCreated, "Checking capacity on absent storage must not create the table")
+    }
+
+    func testTurnBudgetRespondChargesContinuationsNotCancelAndDisableDuringDebitPublishesNoHold() async throws {
+        let settings = GlobalSettingsStore.shared
+        let previousLimit = settings.automaticLinkTurnLimit()
+        settings.setAutomaticLinkTurnLimit(1, commit: false)
+        defer {
+            settings.setAutomaticLinkTurnLimit(previousLimit, commit: false)
+            AgentSessionLinkRuntimeBridge.shared.turnBudget.test_resetCachedState()
+        }
+
+        let fixture = makeFixture()
+        let host = fixture.host
+        let bridge = fixture.bridge
+        let backing = InMemoryAgentSessionLinkTurnBudgetBacking()
+        bridge.turnBudget.test_installBacking(backing)
+        defer { bridge.freezeForTermination() }
+        host.respondOutcomeOverride = { request in
+            if case let .scalar(decision) = request.payload.responseArgument {
+                return .submitted(kind: .approval, decision: decision)
+            }
+            return .submitted(kind: .approval, decision: "accept")
+        }
+
+        _ = await bridge.addMonitorLink(
+            pair: AgentSessionOversightIntent(
+                observerSessionID: fixture.observer.sessionID,
+                targetSessionID: fixture.target.sessionID
+            )
+        )
+        guard case let .success(target) = await bridge.authorizeTarget(
+            operation: .monitorRespond,
+            observerEndpoint: fixture.observer.domainEndpoint,
+            targetSessionID: fixture.target.sessionID
+        ) else { return XCTFail("Expected authorized respond target") }
+
+        let interaction1 = UUID()
+        host.pendingInteractionOverrides[fixture.target.sessionID] = AgentSessionLinkPendingInteractionInspection(
+            interaction: AgentRunMCPSnapshot.Interaction(
+                id: interaction1, kind: .approval, responseType: .decision,
+                title: "Approve", prompt: "Run command", context: nil,
+                allowsMultiple: false, options: [], fields: [], details: []
+            ),
+            manualOnlyReason: nil
+        )
+        let acceptReq1 = AgentSessionLinkInteractionResponseRequest(
+            interactionID: interaction1,
+            payload: .init(text: nil, skip: false, responseArgument: .scalar("accept"), amendment: nil, answersByQuestionID: [:])
+        )
+        let res1 = await bridge.respondToInteraction(target: target, request: acceptReq1)
+        guard case .responded(.submitted) = res1 else {
+            return XCTFail("Expected first accept respond to succeed, got \(res1)")
+        }
+
+        // Second accept hits turn_budget_exhausted and leaves the prompt untouched.
+        let interaction2 = UUID()
+        host.pendingInteractionOverrides[fixture.target.sessionID] = AgentSessionLinkPendingInteractionInspection(
+            interaction: AgentRunMCPSnapshot.Interaction(
+                id: interaction2, kind: .approval, responseType: .decision,
+                title: "Approve 2", prompt: "Run command 2", context: nil,
+                allowsMultiple: false, options: [], fields: [], details: []
+            ),
+            manualOnlyReason: nil
+        )
+        let acceptReq2 = AgentSessionLinkInteractionResponseRequest(
+            interactionID: interaction2,
+            payload: .init(text: nil, skip: false, responseArgument: .scalar("accept"), amendment: nil, answersByQuestionID: [:])
+        )
+        let res2 = await bridge.respondToInteraction(target: target, request: acceptReq2)
+        XCTAssertEqual(res2, .responded(.turnBudgetExhausted))
+
+        // Approval `cancel` does NOT continue provider work -> allowed even when exhausted!
+        let cancelReq = AgentSessionLinkInteractionResponseRequest(
+            interactionID: interaction2,
+            payload: .init(text: nil, skip: false, responseArgument: .scalar("cancel"), amendment: nil, answersByQuestionID: [:])
+        )
+        let resCancel = await bridge.respondToInteraction(target: target, request: cancelReq)
+        guard case .responded(.submitted) = resCancel else {
+            return XCTFail("Approval cancel must not require turn budget, got \(resCancel)")
+        }
+
+        // If a human already answered the interaction before authorize runs, do NOT debit or answer a successor.
+        settings.setAutomaticLinkTurnLimit(2, commit: false)
+        let humanAnsweredID = UUID()
+        host.pendingInteractionOverrides[fixture.target.sessionID] = .none
+        let staleHumanReq = AgentSessionLinkInteractionResponseRequest(
+            interactionID: humanAnsweredID,
+            payload: .init(text: nil, skip: false, responseArgument: .scalar("accept"), amendment: nil, answersByQuestionID: [:])
+        )
+        let humanRes = await bridge.respondToInteraction(target: target, request: staleHumanReq)
+        XCTAssertEqual(humanRes, .responded(.unavailable))
+        // Usage stays at 1 (from interaction1), NOT 2.
+        let pairCheck = try XCTUnwrap(DomainAgentSessionLinkPairKey(fixture.observer.sessionID, fixture.target.sessionID))
+        let rowsAfterHuman = try backing.readUsage(pairs: [pairCheck])
+        XCTAssertEqual(rowsAfterHuman.first?.used, 1)
+        settings.setAutomaticLinkTurnLimit(1, commit: false)
+
+        // Disabling the limit while a spend is in flight must never reinstate a hold.
+        let pair = try XCTUnwrap(DomainAgentSessionLinkPairKey(fixture.observer.sessionID, fixture.target.sessionID))
+        bridge.turnBudget.test_afterSpendBeforeReturn = { _ in
+            settings.setAutomaticLinkTurnLimit(0, commit: false)
+        }
+        defer { bridge.turnBudget.test_afterSpendBeforeReturn = nil }
+        let disabledMidDebit = await bridge.turnBudget.spendTurn(
+            pair: pair,
+            logicalDispatchID: "mid-disable",
+            cause: .directSend(idempotencyKey: "mid-disable")
+        )
+        XCTAssertEqual(disabledMidDebit, .unlimited)
+        XCTAssertFalse(bridge.turnBudget.isKnownHeld(pair: pair))
+
+        // Re-enabling compares against retained usage (1 >= 1) and derives the hold immediately.
+        settings.setAutomaticLinkTurnLimit(1, commit: false)
+        XCTAssertTrue(bridge.turnBudget.isKnownHeld(pair: pair))
+
+        // Raising the limit while a spend is in flight must NOT return a stale cached exhaustion:
+        // it retries immediately under the raised limit and debits credit 2/3.
+        var raisedLimitOnce = false
+        bridge.turnBudget.test_afterSpendBeforeReturn = { _ in
+            guard !raisedLimitOnce else { return }
+            raisedLimitOnce = true
+            settings.setAutomaticLinkTurnLimit(3, commit: false)
+        }
+        let raisedOutcome = await bridge.turnBudget.spendTurn(
+            pair: pair,
+            logicalDispatchID: "raised-mid-spend",
+            cause: .directSend(idempotencyKey: "raised-mid-spend")
+        )
+        bridge.turnBudget.test_afterSpendBeforeReturn = nil
+        guard case let .debited(raisedDebit) = raisedOutcome else {
+            return XCTFail("Expected spend to succeed immediately after raising limit from 1 to 3, got \(raisedOutcome)")
+        }
+        XCTAssertEqual(raisedDebit.usedAfterDebit, 2)
+        XCTAssertFalse(bridge.turnBudget.isKnownHeld(pair: pair))
+    }
+
+    func testTurnBudgetConcurrentRespondDebitsOnceAndDeletedSessionResumeNeverSetsGlobalStorageWarning() async throws {
+        let settings = GlobalSettingsStore.shared
+        let previousLimit = settings.automaticLinkTurnLimit()
+        settings.setAutomaticLinkTurnLimit(5, commit: false)
+        defer {
+            settings.setAutomaticLinkTurnLimit(previousLimit, commit: false)
+            AgentSessionLinkRuntimeBridge.shared.turnBudget.test_resetCachedState()
+        }
+
+        let fixture = makeFixture()
+        let host = fixture.host
+        let bridge = fixture.bridge
+        let backing = InMemoryAgentSessionLinkTurnBudgetBacking()
+        bridge.turnBudget.test_installBacking(backing)
+        defer { bridge.freezeForTermination() }
+
+        var submissions = 0
+        host.respondOutcomeOverride = { _ in
+            submissions += 1
+            return .submitted(kind: .approval, decision: "accept")
+        }
+
+        _ = await bridge.addMonitorLink(
+            pair: AgentSessionOversightIntent(
+                observerSessionID: fixture.observer.sessionID,
+                targetSessionID: fixture.target.sessionID
+            )
+        )
+        guard case let .success(target) = await bridge.authorizeTarget(
+            operation: .monitorRespond,
+            observerEndpoint: fixture.observer.domainEndpoint,
+            targetSessionID: fixture.target.sessionID
+        ) else { return XCTFail("Expected authorized respond target") }
+
+        let interactionID = UUID()
+        host.pendingInteractionOverrides[fixture.target.sessionID] = AgentSessionLinkPendingInteractionInspection(
+            interaction: AgentRunMCPSnapshot.Interaction(
+                id: interactionID, kind: .approval, responseType: .decision,
+                title: "Approve", prompt: "Run command", context: nil,
+                allowsMultiple: false, options: [], fields: [], details: []
+            ),
+            manualOnlyReason: nil
+        )
+        let req = AgentSessionLinkInteractionResponseRequest(
+            interactionID: interactionID,
+            payload: .init(text: nil, skip: false, responseArgument: .scalar("accept"), amendment: nil, answersByQuestionID: [:])
+        )
+
+        // Hold the first respond inside `test_beforeSpend` while a second concurrent respond races
+        // for the exact same `interaction_id`: only ONE may debit and submit!
+        var releaseFirstSpend: CheckedContinuation<Void, Never>?
+        var firstEnteredSpend = false
+        bridge.turnBudget.test_beforeSpend = { _ in
+            guard !firstEnteredSpend else { return }
+            firstEnteredSpend = true
+            await withCheckedContinuation { cont in
+                releaseFirstSpend = cont
+            }
+        }
+        defer { bridge.turnBudget.test_beforeSpend = nil }
+
+        let firstTask = Task { @MainActor in
+            await bridge.respondToInteraction(target: target, request: req)
+        }
+        try await AsyncTestWait.waitUntil("first respond enters spendTurn") {
+            await MainActor.run { firstEnteredSpend }
+        }
+        // Second concurrent respond arrives while first holds the single-winner reservation.
+        let secondOutcome = await bridge.respondToInteraction(target: target, request: req)
+        XCTAssertEqual(secondOutcome, .responded(.unavailable))
+
+        releaseFirstSpend?.resume()
+        let firstOutcome = await firstTask.value
+        guard case .responded(.submitted) = firstOutcome else {
+            return XCTFail("Expected first concurrent respond to submit, got \(firstOutcome)")
+        }
+        XCTAssertEqual(submissions, 1, "Only one concurrent respond may submit")
+        let pair = try XCTUnwrap(DomainAgentSessionLinkPairKey(fixture.observer.sessionID, fixture.target.sessionID))
+        let usage = try backing.readUsage(pairs: [pair])
+        XCTAssertEqual(usage.first?.used, 1, "Concurrent respond on one interaction must debit exactly once")
+
+        // Deleted-session Resume must clear cached state for the deleted pair and return `.stale`
+        // WITHOUT recording global `storageUnavailableDiagnostic` (which would block unrelated pairs).
+        settings.setAutomaticLinkTurnLimit(1, commit: false)
+        XCTAssertTrue(bridge.turnBudget.isKnownHeld(pair: pair))
+        backing.markSessionDeleted(fixture.target.sessionID)
+        let deletedResume = await bridge.resumeTurnBudget(pair: pair, expectedRevision: 1, expectedUsed: 1)
+        XCTAssertEqual(deletedResume, .stale)
+        XCTAssertFalse(bridge.turnBudget.isStorageUnavailable, "Deleted-session Resume must never set global storageUnavailable")
+        XCTAssertNil(bridge.turnBudget.storageUnavailableDiagnostic)
+        XCTAssertFalse(bridge.turnBudget.isKnownHeld(pair: pair))
     }
 }

@@ -4,6 +4,7 @@ import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 @testable import RepoPromptApp
 import RepoPromptDomainRuntime
+import RepoPromptSettingsCore
 @testable import RepoPromptWorkspaceContext
 import XCTest
 
@@ -43,7 +44,8 @@ final class AgentSessionLinkHeadlessRunnerPromptAdapterTests: XCTestCase {
         session: AgentModeViewModel.TabSession,
         message: String,
         localComposerCandidate: UUID? = nil,
-        providerLaunchInput: AgentProviderLaunchInput? = nil
+        providerLaunchInput: AgentProviderLaunchInput? = nil,
+        startOutcome: AgentRunStartOutcomeRecorder? = nil
     ) async {
         let runner = harness.makeHeadlessRunner()
         await harness.resources.fulfill(runner.prepareRun(
@@ -54,10 +56,50 @@ final class AgentSessionLinkHeadlessRunnerPromptAdapterTests: XCTestCase {
             initialMessageForRun: message,
             attachments: [],
             makeLease: { runID in harness.makeLease(runID: runID, tabID: session.tabID) },
+            startOutcome: startOutcome,
             stopFence: .init(session: session),
             localComposerCandidate: localComposerCandidate
         ))
         await session.agentTask?.value
+    }
+
+    func testHeadlessRunnerPostStartBudgetGuardBlocksProviderProofFlipAndAllowsPaidControl() async throws {
+        let settings = GlobalSettingsStore.shared
+        let previousLimit = settings.automaticLinkTurnLimit()
+        defer {
+            settings.setAutomaticLinkTurnLimit(previousLimit, commit: false)
+            AgentSessionLinkRuntimeBridge.shared.turnBudget.test_resetCachedState()
+        }
+
+        for isPaid in [false, true] {
+            settings.setAutomaticLinkTurnLimit(0, commit: false)
+            let provider = AgentSessionLinkCapturingHeadlessProvider()
+            let harness = makeHarness(provider: provider)
+            let session = try harness.makeBoundSession(agent: .claudeCode)
+            let dispatchID: String?
+            if isPaid {
+                let id = "headless:paid:\(UUID().uuidString)"
+                AgentSessionLinkTurnBudgetWiring.registerPaidDirectTransaction(id)
+                dispatchID = id
+            } else {
+                dispatchID = nil
+            }
+            let budgetGuard = AgentSessionLinkTurnBudgetWiring.immutableDirectReleaseGuard(dispatchID: dispatchID)
+            if let dispatchID {
+                AgentSessionLinkTurnBudgetWiring.unregisterPaidDirectTransaction(dispatchID)
+            }
+            let recorder = AgentRunStartOutcomeRecorder(allowsStartup: { true }, allowsPostStartDispatch: budgetGuard)
+            var proofReached = false
+            harness.beforeProviderInputProof = {
+                proofReached = true
+                settings.setAutomaticLinkTurnLimit(1, commit: false)
+            }
+            await startRun(harness, session: session, message: "Headless post-start check", startOutcome: recorder)
+            XCTAssertTrue(proofReached)
+            let messages = await provider.messages
+            XCTAssertEqual(messages.count, isPaid ? 1 : 0, "isPaid=\(isPaid)")
+            XCTAssertNil(session.agentTask)
+        }
     }
 
     func testHeadlessCanonicalResourcesRemainCurrentThroughFinalProviderProof() async throws {

@@ -2005,4 +2005,78 @@ final class AgentMonitorPillPropsTests: XCTestCase {
         XCTAssertTrue(confirmation.message.contains("Secondary → Primary: Manage (scope-owned)"))
         XCTAssertTrue(confirmation.message.contains("Independent delegation scopes are not revoked"))
     }
+
+    func testCounterpartTurnBudgetHoldProjectsAtBothEndsAndSurvivesOverlays() throws {
+        let sessionA = UUID()
+        let sessionB = UUID()
+        let pair = try XCTUnwrap(DomainAgentSessionLinkPairKey(sessionA, sessionB))
+        let endpointA = DomainAgentSessionLinkEndpointIdentity(
+            windowID: 1,
+            workspaceID: UUID(),
+            tabID: UUID(),
+            sessionID: sessionA,
+            persistentBindingGeneration: UUID(),
+            bindingTransitionGeneration: 1
+        )
+        let endpointB = DomainAgentSessionLinkEndpointIdentity(
+            windowID: 1,
+            workspaceID: UUID(),
+            tabID: UUID(),
+            sessionID: sessionB,
+            persistentBindingGeneration: UUID(),
+            bindingTransitionGeneration: 1
+        )
+        let hold = AgentMonitorPillProps.TurnBudgetHold(pair: pair, used: 3, limit: 3, revision: 5)
+
+        // End A (outbound observer) sees On hold and Resume metadata.
+        var propsA = AgentMonitorPillProps(
+            sessionID: sessionA,
+            endpoint: endpointA,
+            outbound: [
+                AgentMonitorPillProps.Outbound(
+                    linkID: UUID(), generation: 1,
+                    targetSessionID: sessionB, targetEndpoint: endpointB,
+                    displayName: "Worker", providerDisplayName: "Codex CLI",
+                    locationLabel: nil, status: .idle, level: .manage
+                )
+            ],
+            inbound: [],
+            recentNotices: [],
+            canAddReason: nil
+        )
+        propsA.turnBudgetHoldsByPeerSessionID = [sessionB: hold]
+        propsA.turnBudgetWarning = "Storage warning"
+
+        let overlaidA = propsA.withCanAddReason("Blocked")
+        XCTAssertTrue(overlaidA.hasHeldCounterparts)
+        XCTAssertEqual(overlaidA.heldCounterpartCount, 1)
+        XCTAssertEqual(overlaidA.turnBudgetWarning, "Storage warning")
+        let rowA = try XCTUnwrap(overlaidA.counterparts.first)
+        XCTAssertEqual(rowA.turnBudgetHold, hold)
+        XCTAssertEqual(rowA.resumeActionLabel, "Resume automatic turns with Worker")
+        XCTAssertTrue(rowA.accessibilityDescription(selfName: "Coordinator").contains("On hold"))
+        XCTAssertTrue(overlaidA.accessibilityValue.contains("1 on hold"))
+
+        // End B (inbound/messages counterpart) also sees On hold and Resume metadata.
+        var propsB = AgentMonitorPillProps(
+            sessionID: sessionB,
+            endpoint: endpointB,
+            outbound: [],
+            inbound: [],
+            recentNotices: [],
+            canAddReason: nil
+        )
+        propsB.messagesPeers = [
+            AgentMonitorPillProps.MessagesPeer(
+                linkID: UUID(), generation: 1,
+                peerSessionID: sessionA, peerEndpoint: endpointA,
+                displayName: "Coordinator", providerDisplayName: "Codex CLI"
+            )
+        ]
+        propsB.turnBudgetHoldsByPeerSessionID = [sessionA: hold]
+        let rowB = try XCTUnwrap(propsB.counterparts.first)
+        XCTAssertEqual(rowB.turnBudgetHold, hold)
+        XCTAssertEqual(rowB.resumeActionLabel, "Resume automatic turns with Coordinator")
+        XCTAssertTrue(propsB.accessibilityValue.contains("1 on hold"))
+    }
 }

@@ -152,10 +152,12 @@ extension AgentSessionLinkExecutionRuntime {
         claim: AgentSessionLinkOutboundPromptClaim?,
         origin: UserInstructionResponse.Origin,
         inputProof: AgentSessionLinkProviderInputRelease.Proof? = nil,
-        undecoratedProviderText: String? = nil
+        undecoratedProviderText: String? = nil,
+        releaseIsCurrent: (@Sendable () -> Bool)? = nil
     ) -> Bool {
         let session = command.writer.session
         guard let owner = scope, !owner.isRetiring, commands.isAvailable(),
+              releaseIsCurrent?() ?? true,
               ownsInstructionWait(command: command, waitID: waitID),
               let wait = session.instructionWait else { return false }
         defer { withExtendedLifetime(owner) {} }

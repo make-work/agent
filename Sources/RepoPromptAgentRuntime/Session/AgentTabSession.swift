@@ -123,6 +123,9 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
             finishIncrementalSourceItemsMutation(.structural)
         }
         isDirty = true
+        if let sessionID = candidate.fence.binding?.sessionID ?? activeAgentSessionID {
+            AgentSessionLinkTurnBudgetLocalResetSink.notifySettled(sessionID: sessionID, token: token)
+        }
         return true
     }
 
@@ -285,6 +288,7 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
     package var toolCorrelationIndexes = ToolCorrelationIndexes()
     package var onSourceItemsChanged: ((AgentTabSession, AgentSourceItemsMutation) -> Void)?
     var writerRunStateDidChange: (() -> Void)?
+    var withdrawStartupCatalog: (() -> Void)?
     package var onRunStateChanged: ((AgentTabSession) -> Void)?
     package var onTerminalCommitSettled: ((AgentTabSession) -> Void)?
     /// Activation went set → cleared/replaced. Fired synchronously from `oversight.didSet`; never
@@ -834,7 +838,10 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
     }
 
     /// Persisted logical-root to worktree bindings for this Agent session.
-    package var worktreeBindings: [AgentSessionWorktreeBinding] = []
+    package var worktreeBindings: [AgentSessionWorktreeBinding] = [] {
+        willSet { if newValue != worktreeBindings { withdrawStartupCatalog?() } }
+    }
+
     /// Persisted resumable worktree-merge operations for this Agent session.
     package var worktreeMergeOperations: [AgentSessionWorktreeMergeOperation] = []
     /// Permission profile for the current session. Set to `.mcpSafeDefaults`
@@ -1294,15 +1301,13 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
         runLifecycle.currentRunID
     }
 
-    /// Installs the provider process run identity for a starting or resumed
-    /// run. The installing path owns the identity until it is cleared.
+    /// Installs the owned process run identity for a starting or resumed run.
     package func installRunID(_ runID: UUID) {
         if self.runID != runID, let owner = activeRunOwnership { quietLedger.invalidateACPInput(owner: owner) }
         runLifecycle.installRunID(runID)
     }
 
-    /// Clears the run ID only when it still matches the caller's run, so a
-    /// stale cleanup cannot clear a successor run's identity.
+    /// Stale cleanup cannot clear a successor run's identity.
     @discardableResult
     package func clearRunID(ifCurrent runID: UUID) -> Bool {
         if self.runID == runID, let owner = activeRunOwnership { quietLedger.invalidateACPInput(owner: owner) }
@@ -1361,11 +1366,11 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
 
     package var selectedAgent: AgentProviderKind = .claudeCode {
         didSet {
-            // Usage recorded under another provider must never be reported as this provider's load.
             if selectedAgent != oldValue {
                 if let owner = activeRunOwnership, quietLedger.provider(owner: owner) == .antigravity {
                     quietLedger.noteOccurrence(owner: owner, reason: .provider)
                 }
+                withdrawStartupCatalog?()
                 selectedClaudeEffortRaw = nil
                 // The cap came from the previous provider's process; the next process reports its own.
                 claudeAutoCompactWindowTokens = nil
@@ -2011,8 +2016,7 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
         codexTurnState.onMonitorObservationInputsChanged = { [weak self] in
             self?.noteMonitorObservationInputsChanged()
         }
-        // The lifecycle facade owns terminal-commit phase state, so bridge it into the explicit
-        // oversight change channel from that authority.
+        runLifecycle.onIdentityChange = { [weak self] in self?.withdrawStartupCatalog?() }
         runLifecycle.onTerminalCommitPhaseChange = { [weak self] in
             guard let self else { return }
             noteMonitorObservationInputsChanged()

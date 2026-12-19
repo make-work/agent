@@ -873,6 +873,9 @@ extension AgentSessionLinkExecutionRuntime {
             else { return false }
             return agentSessionLinkAutoWakeRoute(session, refusalPhase: attempt.phase) == .waitingContinuation
         }()
+        let messagePolicy = AgentSessionLinkTurnBudgetWiring.messagePolicyForClaim(
+            session: session, effectiveID: effectiveID, periodicAttempt: periodicAttempt
+        )
         return agentSessionLinkPromptClaimStore.claimOutcome(
             dispatchID: effectiveID,
             epoch: context.epoch,
@@ -882,8 +885,10 @@ extension AgentSessionLinkExecutionRuntime {
             allowsClaimlessAutoWake: periodicAttempt != nil,
             routineQuietMode: routineQuietMode,
             requiredOverseerMessageOccurrence: requiredOverseerMessageOccurrence(for: session, autoWakeID: effectiveID.autoWakeID),
-            allowsOverseerMessages: !session.isExcludedFromOverseerMessages,
+            allowsOverseerMessages: messagePolicy.allowsOverseerMessages,
             allowsPeerMessages: !isWaitingContinuationWake,
+            allowedOverseerMessageSourceSessionID: messagePolicy.allowedSourceSessionID,
+            isManualAutoWake: messagePolicy.isManualAutoWake,
             decorateLocalInputs: { baseline in
                 #if DEBUG
                     if let decorate = self.test_agentSessionLinkLocalInputDecoration { return decorate(baseline) }
@@ -1203,24 +1208,18 @@ extension AgentSessionLinkExecutionRuntime {
         let supportHolds = offer != nil
         let qualifies = supportHolds && agentSessionLinkPromptClaimStore.isPending(claim)
         var finalized: AgentSessionLinkOutboundPromptClaim? = claim
-        let mayUpgrade = session.oversight.pendingAutoWake.map {
-            $0.wakeID == claim.dispatchID.autoWakeID && $0.phase == .preparingDispatch
-        } == true
+        let mayUpgrade = session.oversight.pendingAutoWake.map { $0.wakeID == claim.dispatchID.autoWakeID && $0.phase == .preparingDispatch } == true
         if agentSessionLinkPromptClaimStore.isPending(claim),
            !qualifies && claim.routineQuietMode != nil || qualifies && claim.routineQuietMode == nil && mayUpgrade
         {
-            finalized = agentSessionLinkPromptClaimOutcome(
-                for: session, dispatchID: claim.dispatchID, routineQuietMode: qualifies ? provider.quietMode : nil
-            ).claim
+            finalized = agentSessionLinkPromptClaimOutcome(for: session, dispatchID: claim.dispatchID, routineQuietMode: qualifies ? provider.quietMode : nil).claim
         }
         // Adding the hint cannot select different debt or membership from the reserved batch.
         // If its budget would change that receipt, keep the ordinary rendering instead.
         if finalized?.routineQuietMode != nil,
            finalized?.passive != claim.passive || finalized?.membership != claim.membership
         {
-            finalized = agentSessionLinkPromptClaimOutcome(
-                for: session, dispatchID: claim.dispatchID, routineQuietMode: nil
-            ).claim
+            finalized = agentSessionLinkPromptClaimOutcome(for: session, dispatchID: claim.dispatchID, routineQuietMode: nil).claim
         }
         if var current = session.oversight.pendingAutoWake,
            current.wakeID == claim.dispatchID.autoWakeID, current.phase == .preparingDispatch,
@@ -1296,31 +1295,32 @@ extension AgentSessionLinkExecutionRuntime {
         }
         let finalized = preparedClaim ?? claim
         let attempt = session.oversight.pendingAutoWake
-        let offer = proof.quietOffer.flatMap { offer -> AgentSessionLinkProviderInputRelease.QuietOffer? in
-            guard attempt?.phase == .dispatching, !isInstructionResult,
-                  offer.wakeID == agentSessionLinkEffectiveDispatchID(for: session, dispatchID: dispatchID).autoWakeID,
-                  offer.producer == nil || offer.producer == dispatchID,
-                  quietOfferIsCurrent(offer, for: session) else { return nil }
-            return offer
+        let effectiveReleaseID = agentSessionLinkEffectiveDispatchID(for: session, dispatchID: dispatchID)
+        let offer = proof.quietOffer.flatMap {
+            attempt?.phase == .dispatching && !isInstructionResult && $0.wakeID == effectiveReleaseID.autoWakeID
+                && ($0.producer == nil || $0.producer == dispatchID) && quietOfferIsCurrent($0, for: session) ? $0 : nil
         }
         let provenMode = offer == nil ? nil : preparedClaim?.routineQuietMode
+        let releaseMessagePolicy = AgentSessionLinkTurnBudgetWiring.messagePolicyForClaim(
+            session: session, effectiveID: effectiveReleaseID,
+            periodicAttempt: attempt.flatMap { $0.isPeriodic && $0.wakeID == effectiveReleaseID.autoWakeID ? $0 : nil }
+        )
         var released = AgentSessionLinkProviderInputRelease.handoff(
             original: finalized, proof: proof,
-            allowsOverseerMessages: sessions[session.tabID] === session && !session.isExcludedFromOverseerMessages,
+            allowsOverseerMessages: sessions[session.tabID] === session && releaseMessagePolicy.allowsOverseerMessages,
             isOverseerMessageStillAuthorized: { message in
-                session.oversight.overseerMessageOwners[message.occurrence] == nil
+                (
+                    releaseMessagePolicy.allowedSourceSessionID == nil
+                        || message.sourceEndpoint.sessionID == releaseMessagePolicy.allowedSourceSessionID
+                )
+                    && session.oversight.overseerMessageOwners[message.occurrence] == nil
                     && self.overseerMessageLinkStillAuthorized(
-                        message,
-                        for: session,
+                        message, for: session,
                         isWaitingContinuation: isInstructionResult || self.isWaitingContinuationDispatch(session, dispatchID: dispatchID)
                     )
             },
-            isMembershipStillAuthorized: { membership in
-                self.membershipStillAuthorized(membership, for: session)
-            },
-            wakeClaimSupportsAdmission: { candidate in
-                self.agentSessionLinkWakeClaimSupportsAdmission(candidate, for: session)
-            },
+            isMembershipStillAuthorized: { self.membershipStillAuthorized($0, for: session) },
+            wakeClaimSupportsAdmission: { self.agentSessionLinkWakeClaimSupportsAdmission($0, for: session) },
             current: {
                 let current = self.agentSessionLinkPromptClaimOutcome(for: session, dispatchID: dispatchID, routineQuietMode: provenMode)
                 if current.claim?.routineQuietMode != nil, current.claim != preparedClaim {
@@ -1368,7 +1368,7 @@ extension AgentSessionLinkExecutionRuntime {
             )
         }
         if let attempt, attempt.phase == .dispatching, !attempt.isManual,
-           attempt.wakeID == agentSessionLinkEffectiveDispatchID(for: session, dispatchID: dispatchID).autoWakeID
+           attempt.wakeID == effectiveReleaseID.autoWakeID
         {
             let projection = agentSessionLinkRunCatalogProjectionByEndpoint[attempt.observerEndpoint]
             let definition: AgentSessionLinkReturnedDefinition = if let matches = projection?.returnedSelfNoop {
@@ -1418,12 +1418,13 @@ extension AgentSessionLinkExecutionRuntime {
         else { throw CancellationError() }
         let context = agentSessionLinkPromptContext(for: session)
         let isWaitingContinuation = isWaitingContinuationDispatch(session, dispatchID: dispatchID)
+        let msgPolicy = AgentSessionLinkTurnBudgetWiring.messagePolicyForPendingClaim(session: session, claim: claim)
         let current = context.map {
             agentSessionLinkPromptClaimStore.canRetryPendingClaim(
-                claim,
-                context: $0,
-                allowsOverseerMessages: !session.isExcludedFromOverseerMessages,
-                allowsPeerMessages: !isWaitingContinuation
+                claim, context: $0,
+                allowsOverseerMessages: msgPolicy.allowsOverseerMessages,
+                allowsPeerMessages: !isWaitingContinuation,
+                allowedOverseerMessageSourceSessionID: msgPolicy.allowedSourceSessionID
             )
         } ?? false
         // Only an already acquired periodic turn has independent input after losing its lane batch.
@@ -1479,9 +1480,9 @@ extension AgentSessionLinkExecutionRuntime {
             allowsOverseerMessages: allowsOverseerMessages,
             isOverseerMessageStillAuthorized: { message in
                 guard self.overseerMessageLinkStillAuthorized(
-                    message,
-                    for: session,
-                    isWaitingContinuation: isWaitingContinuation
+                    message, for: session, isWaitingContinuation: isWaitingContinuation
+                ), AgentSessionLinkTurnBudgetWiring.allowsMessageAtBaselineHandoff(
+                    session: session, claim: claim, message: message, accepted: accepted
                 ) else { return false }
                 // An accepted replay has already removed this occurrence from the queue.
                 if accepted { return true }

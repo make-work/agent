@@ -291,6 +291,12 @@ extension CodexAgentModeCoordinator {
             reasoningEffort: initialSelection.reasoningEffort,
             serviceTier: initialSelection.serviceTier
         )
+        let baseExternalInputFence = fallbackContext?.externalInputFence ?? providerLaunchInput?.dispatchFence
+        let preservedExternalInputFence = AgentDispatchFence(
+            isOperatorAnnouncement: baseExternalInputFence?.isOperatorAnnouncement ?? false
+        ) {
+            (baseExternalInputFence?.isCurrent() ?? true) && callerResourcesAreCurrent()
+        }
         let priorAuthRetryTurn = session.codexPendingAuthRetryTurn
         if !isSelfNote, !announcing { session.codexPendingAuthRetryTurn = .init(
             text: text,
@@ -304,7 +310,7 @@ extension CodexAgentModeCoordinator {
                 : nil,
             auditTurnID: auditTurnID,
             autoEffortApplied: initialSelection.isAuto,
-            externalInputFence: fallbackContext?.externalInputFence ?? providerLaunchInput?.dispatchFence
+            externalInputFence: preservedExternalInputFence
         ) }
         let submissionID = isSelfNote || announcing ? nil : session.codexPendingAuthRetryTurn?.submissionID
         func ownsAuthRetryTurn() -> Bool {
@@ -487,7 +493,7 @@ extension CodexAgentModeCoordinator {
                 reason: decision,
                 controller: controller,
                 stopFence: effectiveStopFence,
-                launchFence: providerLaunchInput?.dispatchFence
+                launchFence: preservedExternalInputFence
             )
         }
 
@@ -778,7 +784,9 @@ extension CodexAgentModeCoordinator {
                     if let rejection = await prepareAgentSessionLinkPhysicalDispatch() {
                         return rejection
                     }
+                    guard inputResourcesAreCurrent() else { throw CancellationError() }
                     guard await computerUsePhysicalDispatchIsCurrent() else {
+                        if !inputResourcesAreCurrent() { throw CancellationError() }
                         return .preDispatchRejected(message: CodexComputerUseWorkflow.ineligibleMessage)
                     }
                     let parkedNote = isSelfNote || announcing ? nil : parkedNoteForCurrentBinding()
@@ -871,8 +879,9 @@ extension CodexAgentModeCoordinator {
                                 serviceTier: physicalSelection.serviceTier
                             ) {
                                 if announcing { throw CancellationError() }
+                                guard ownsPhysicalSendAfterProof(allowSelfNote: isSelfNote) else { throw CancellationError() }
                                 guard let released else { return nil } // Standalone self-compaction notes stay byte-exact.
-                                guard ownsPhysicalSendAfterProof(allowSelfNote: false), let linkExecutionRuntime else { throw CancellationError() }
+                                guard let linkExecutionRuntime else { throw CancellationError() }
                                 if let claim = releasedMonitoringClaim, claim.requiresProviderInputProof || released.disclosedLocalInputs {
                                     releasedMonitoringClaim = try linkExecutionRuntime.agentSessionLinkRetryPendingBaseline(
                                         for: session, dispatchID: promptDispatchID, claim: claim, proof: proof
@@ -921,7 +930,9 @@ extension CodexAgentModeCoordinator {
                 if let rejection = await prepareAgentSessionLinkPhysicalDispatch() {
                     return rejection
                 }
+                guard inputResourcesAreCurrent() else { throw CancellationError() }
                 guard await computerUsePhysicalDispatchIsCurrent() else {
+                    if !inputResourcesAreCurrent() { throw CancellationError() }
                     return .preDispatchRejected(message: CodexComputerUseWorkflow.ineligibleMessage)
                 }
                 let parkedNote = parkedNoteForCurrentBinding()
@@ -1227,7 +1238,7 @@ extension CodexAgentModeCoordinator {
                 reason: decision,
                 controller: controller,
                 stopFence: effectiveStopFence,
-                launchFence: providerLaunchInput?.dispatchFence
+                launchFence: preservedExternalInputFence
             )
         } catch {
             // A final input proof can suspend after this send's preparation. The same object,

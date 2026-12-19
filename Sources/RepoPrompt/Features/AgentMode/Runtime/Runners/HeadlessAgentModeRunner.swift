@@ -85,11 +85,13 @@ final class HeadlessAgentModeRunner {
             return nil
         }
 
+        let allowsDispatch = startOutcome?.allowsPostStartDispatch
         let stillCurrent = {
             session.currentRestorationBindingToken == binding && session.activeRunOwnership == ownership
                 && session.runID == runID && session.runState.isActive
                 && (stopFence?.permitsStart(of: session) ?? true)
                 && providerLaunchInput?.isCurrent(for: session) != false
+                && allowsDispatch?() != false
         }
         let refuse: () async -> Void = { [self] in
             session.settleLocalComposerOrigin(localComposerCandidate, disposition: .retained)
@@ -174,9 +176,16 @@ final class HeadlessAgentModeRunner {
             guard let self else { return }
             await withTaskCancellationHandler {
                 var acquired = await lease.acquire()
-                if acquired, await providerLaunchInput?.validate(for: session) == false {
-                    await lease.cancelAndCleanup()
-                    acquired = false
+                if acquired {
+                    let inputValid: Bool = if startupIsCurrent() {
+                        await providerLaunchInput?.validate(for: session) != false
+                    } else {
+                        false
+                    }
+                    if !inputValid || !startupIsCurrent() {
+                        await lease.cancelAndCleanup()
+                        acquired = false
+                    }
                 }
                 guard acquired else {
                     await self.handleAcquireFailure(

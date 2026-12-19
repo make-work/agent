@@ -406,6 +406,7 @@ package actor ACPAgentSessionController {
 
     var state: State = .idle {
         didSet {
+            _ = admitUnlessRetiring()
             // A controller that can no longer run turns advertises nothing, whichever path retired it
             // (prompt or protocol failure, process exit, shutdown).
             switch state {
@@ -430,12 +431,55 @@ package actor ACPAgentSessionController {
         }
     }
 
+    /// The app rechecks its writer and detaches synchronously on MainActor. Until that
+    /// commit, new provider work wins and invalidates the idle observation. After it,
+    /// no work may enter while the detached controller is waiting for shutdown.
+    package final class IdleRetirementClaim: Sendable {
+        private enum State { case pending, invalidated, committed }
+        private let state = OSAllocatedUnfairLock(initialState: State.pending)
+
+        package func commit() -> Bool {
+            state.withLock {
+                guard $0 == .pending else { return false }
+                $0 = .committed
+                return true
+            }
+        }
+
+        fileprivate func invalidate() -> Bool {
+            state.withLock {
+                guard $0 != .committed else { return false }
+                $0 = .invalidated
+                return true
+            }
+        }
+    }
+
+    private var idleRetirement: IdleRetirementClaim?
+
+    func admitUnlessRetiring() -> Bool {
+        guard let idleRetirement else { return true }
+        guard idleRetirement.invalidate() else { return false }
+        self.idleRetirement = nil
+        return true
+    }
+
+    package func claimIdleRetirement() -> IdleRetirementClaim? {
+        guard !hasExecutionInFlight, heldSteeringReplacement == nil, supersededPromptTurnID == nil,
+              pendingPermissionRequests.isEmpty, antigravityOpenToolIDs.isEmpty,
+              !antigravityToolInventoryUncertain, admitUnlessRetiring() else { return nil }
+        let claim = IdleRetirementClaim()
+        idleRetirement = claim
+        return claim
+    }
+
     var process: SpawnedProcess?
     var stdoutChannel: FileHandleChunkChannel?
     var stderrChannel: FileHandleChunkChannel?
     var stdoutConsumerTask: Task<Void, Never>?
     var stderrConsumerTask: Task<Void, Never>?
-    var processWaitTask: Task<Void, Never>?
+    var processExitObserver: ChildProcessExitObserver?
+    var processRetirementTask: Task<Void, Never>?
     var shutdownTask: Task<Void, Never>?
     var stdoutFramer = LineFramer()
     var stderrFramer = LineFramer()
@@ -626,6 +670,15 @@ package actor ACPAgentSessionController {
                 launchConfiguration: launchConfiguration
             )
         #endif
+    }
+
+    deinit {
+        guard let process, let observer = processExitObserver else { return }
+        stdoutChannel?.close()
+        stderrChannel?.close()
+        process.stdin?.closeFile()
+        let group = process.processGroupID
+        Task { await ProcessTermination.terminateObservedProcessFamily(observer: observer, processGroupID: group) }
     }
 
     package var hasReusableSession: Bool {
@@ -907,7 +960,7 @@ package actor ACPAgentSessionController {
                 return false
             }
         #endif
-        guard state == .sessionOpen, process != nil, sessionID != nil else { return false }
+        guard state == .sessionOpen, process != nil, sessionID != nil, admitUnlessRetiring() else { return false }
         heldSteeringReplacement = nil
         didEmitTerminal = false
         lastPromptFailurePreservedSession = false
@@ -922,7 +975,7 @@ package actor ACPAgentSessionController {
     }
 
     package func bootstrap(permitsLaunch: (@MainActor @Sendable () -> Bool)? = nil) async throws -> BootstrapResult {
-        guard state == .idle else {
+        guard state == .idle, admitUnlessRetiring() else {
             throw ControllerError.invalidState(expected: "idle", actual: state)
         }
         try ProviderProcessLaunchPolicy.check(allowsLaunchInTests: allowsProviderProcessLaunchForTesting)
@@ -1006,16 +1059,23 @@ package actor ACPAgentSessionController {
             throw error
         }
         process = spawned
+        let observer = ChildProcessExitObserver.observe(pid: spawned.pid)
+        processExitObserver = observer
         do {
             try startReaders(stdout: spawned.stdout, stderr: spawned.stderr)
         } catch {
-            spawned.stdout.readabilityHandler = nil
-            spawned.stderr.readabilityHandler = nil
-            spawned.stdin?.closeFile()
-            process = nil
-            _ = await ProcessTermination.terminateAndReap(pid: spawned.pid, processGroupID: spawned.processGroupID)
+            // Both descriptors are validated before either reader takes ownership.
+            try? spawned.stdout.close()
+            try? spawned.stderr.close()
             state = .failed
+            await retireProcess()?.value
             throw ControllerError.protocolViolation("Failed to start ACP process readers: \(error.localizedDescription)")
+        }
+        defer {
+            if state != .sessionOpen, state != .closing, state != .closed {
+                state = .failed
+                retireProcess()
+            }
         }
         await registerExpectedAgentPIDIfNeeded(spawned.pid)
         guard state == .launching, oracleRequestContext == nil || process != nil else {
@@ -1028,7 +1088,7 @@ package actor ACPAgentSessionController {
             }
             throw ControllerError.transportClosed
         }
-        startProcessWaitTask(for: spawned)
+        startProcessWaitTask(for: observer)
         oracleRequestContext?.heartbeat?.start()
         await recordRunLaunchContract(
             event: "acp_launch_contract_resolved",
