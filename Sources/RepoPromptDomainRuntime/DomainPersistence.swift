@@ -143,7 +143,7 @@ struct DomainPersistenceBootstrap {
         let fileMetadata: DomainFileMetadata
     }
 
-    struct UnavailableWorkspace {
+    struct UnavailableWorkspace: Equatable {
         let workspaceID: UUID
         let fileURL: URL
         let reason: String
@@ -1000,6 +1000,72 @@ package struct DomainPersistenceCoordinator {
         } catch {
             return nil
         }
+    }
+
+    /// Read-only probe shared by workspace creation and saved-target lookup.
+    /// Never acquire persistence locks: even opening a lock can recreate a directory.
+    func unavailableDocumentsAreProvenAbsent(_ candidates: [DomainPersistenceBootstrap.UnavailableWorkspace]) async -> Bool {
+        do {
+            return try await DomainBlockingIO.run { cancellation in
+                try validateMetadata(journalDirectory)
+                var directory = stat()
+                guard lstat(journalDirectory.path, &directory) == 0, directory.st_mode & S_IFMT == S_IFDIR else { return false }
+                // Reject an uncertain batch before reading any potentially large working journals.
+                for candidate in candidates {
+                    try cancellation.check()
+                    guard try hasMissingTemporaryParent(candidate.fileURL, device: directory.st_dev) else { return false }
+                }
+                for candidate in candidates {
+                    try cancellation.check()
+                    let url = journalURL(candidate.workspaceID)
+                    try validateMetadata(url)
+                    var info = stat()
+                    if lstat(url.path, &info) != 0 {
+                        guard errno == ENOENT else { return false }
+                        continue
+                    }
+                    guard info.st_mode & S_IFMT == S_IFREG,
+                          case let .success(journal?) = loadJournal(workspaceID: candidate.workspaceID),
+                          journal.version == DomainWorkingJournal.schemaVersion,
+                          journal.workspaceID == candidate.workspaceID,
+                          journal.fileURL.standardizedFileURL == candidate.fileURL.standardizedFileURL,
+                          journal.workingDocument == nil, journal.pendingSave == nil, journal.revisions.dirtyRevision == nil,
+                          journal.revisions.workingRevision == journal.revisions.savedRevision else { return false }
+                }
+                return true
+            }
+        } catch {
+            // Cancellation and metadata policy refusals are uncertainty, never evidence of absence.
+            return false
+        }
+    }
+
+    /// Only local macOS temporary storage qualifies. ENOENT elsewhere can mean an offline volume.
+    /// Resolve the system alias alone; walk descendants without following even a dangling link.
+    private func hasMissingTemporaryParent(_ url: URL, device: dev_t) throws -> Bool {
+        let path = url.path
+        guard url.isFileURL, url.baseURL == nil, path.hasPrefix("/"), !path.utf8.contains(0),
+              url == URL(fileURLWithPath: path, isDirectory: false), path.hasSuffix("/workspace.json"),
+              let root = ["/tmp", "/private/tmp", "/var/folders", "/private/var/folders"].first(where: { path.hasPrefix($0 + "/") })
+        else { return false }
+        let components = path.dropFirst(root.count + 1).split(separator: "/", omittingEmptySubsequences: false)
+        guard components.count >= 2, !components.contains(where: { $0.isEmpty || $0 == "." || $0 == ".." }) else { return false }
+        try validateMetadata(url)
+        guard let resolved = realpath(root, nil) else { return false }
+        defer { free(resolved) }
+        var ancestor = String(cString: resolved)
+        var info = stat()
+        guard ancestor == (root.hasPrefix("/private/") ? root : "/private" + root),
+              lstat(ancestor, &info) == 0, info.st_dev == device, info.st_mode & S_IFMT == S_IFDIR else { return false }
+        for component in components.dropLast() {
+            let child = ancestor + "/" + component
+            if lstat(child, &info) != 0 {
+                return errno == ENOENT && access(ancestor, R_OK | X_OK) == 0 && lstat(path, &info) != 0 && errno == ENOENT
+            }
+            guard info.st_dev == device, info.st_mode & S_IFMT == S_IFDIR else { return false }
+            ancestor = child
+        }
+        return false // An existing parent could be mid-save, even with no document.
     }
 
     func refreshWorkspace(
