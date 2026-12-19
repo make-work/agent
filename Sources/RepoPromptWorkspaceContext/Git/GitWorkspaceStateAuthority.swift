@@ -1220,8 +1220,8 @@ package actor GitWorkspaceStateAuthority {
               snapshot.compatibilityKey == WorkspaceRootSeedCompatibilityKey(authority: lease.snapshot),
               snapshot.estimatedByteCount <= reusableSnapshotCacheLimits.maximumEstimatedBytes
         else {
-            await metadataMonitor.release(observationToken)
-            await releaseIdleAliasCoverageIfNeeded(for: repositoryKey)
+            let idleTokens = detachIdleAliasCoverageAndRecordLapseIfNeeded(for: repositoryKey)
+            await releaseTokens([observationToken] + idleTokens, revalidating: [repositoryKey])
             return nil
         }
 
@@ -1235,8 +1235,8 @@ package actor GitWorkspaceStateAuthority {
               reservedTotal <= reusableSnapshotCacheLimits.maximumArtifactBytes
         else {
             reusableSnapshotArtifactBudgetRejectionCount &+= 1
-            await metadataMonitor.release(observationToken)
-            await releaseIdleAliasCoverageIfNeeded(for: repositoryKey)
+            let idleTokens = detachIdleAliasCoverageAndRecordLapseIfNeeded(for: repositoryKey)
+            await releaseTokens([observationToken] + idleTokens, revalidating: [repositoryKey])
             return nil
         }
 
@@ -1263,8 +1263,9 @@ package actor GitWorkspaceStateAuthority {
         _ prepared: PreparedReusableSnapshotAdmission
     ) async {
         guard let pending = takePendingReusableSnapshotAdmission(prepared) else { return }
-        await metadataMonitor.release(pending.observationToken)
-        await releaseIdleAliasCoverageIfNeeded(for: pending.observationToken.repositoryKey)
+        let repositoryKey = pending.observationToken.repositoryKey
+        let idleTokens = detachIdleAliasCoverageAndRecordLapseIfNeeded(for: repositoryKey)
+        await releaseTokens([pending.observationToken] + idleTokens, revalidating: [repositoryKey])
     }
 
     func admitPreparedReusableSnapshot(
@@ -1279,8 +1280,8 @@ package actor GitWorkspaceStateAuthority {
               snapshot.hasValidContentAddress(),
               snapshot.compatibilityKey == WorkspaceRootSeedCompatibilityKey(authority: lease.snapshot)
         else {
-            await metadataMonitor.release(observationToken)
-            await releaseIdleAliasCoverageIfNeeded(for: repositoryKey)
+            let idleTokens = detachIdleAliasCoverageAndRecordLapseIfNeeded(for: repositoryKey)
+            await releaseTokens([observationToken] + idleTokens, revalidating: [repositoryKey])
             return nil
         }
 
@@ -1292,8 +1293,8 @@ package actor GitWorkspaceStateAuthority {
                   existing.snapshot.inventoryManifest.footer == snapshot.inventoryManifest.footer,
                   existing.snapshot.hasValidContentAddress()
             else {
-                await metadataMonitor.release(observationToken)
-                await releaseIdleAliasCoverageIfNeeded(for: repositoryKey)
+                let idleTokens = detachIdleAliasCoverageAndRecordLapseIfNeeded(for: repositoryKey)
+                await releaseTokens([observationToken] + idleTokens, revalidating: [repositoryKey])
                 return nil
             }
             existing.lastAccessOrdinal = reusableSnapshotAccessOrdinal
@@ -1316,7 +1317,7 @@ package actor GitWorkspaceStateAuthority {
             ),
             for: lease.scopeKey
         )
-        let retained = await evictReusableSnapshotsIfNeeded()
+        let retained = evictReusableSnapshotsIfNeeded()
         guard retained,
               reusableSnapshotsByIdentity[snapshot.identity] != nil
         else {
@@ -1328,17 +1329,19 @@ package actor GitWorkspaceStateAuthority {
             if reusableSnapshotAliasesByScope.values.contains(where: { $0.snapshotIdentity == snapshot.identity }) == false {
                 removeUnaliasedReusableSnapshot(snapshot.identity)
             }
-            await metadataMonitor.release(observationToken)
-            await releaseIdleAliasCoverageIfNeeded(for: repositoryKey)
+            let idleTokens = detachIdleAliasCoverageAndRecordLapseIfNeeded(for: repositoryKey)
+            await releaseTokens([observationToken] + idleTokens, revalidating: [repositoryKey])
             return nil
         }
+        var tokensToRelease: [GitWorkspaceMetadataMonitor.RetainToken] = []
         if let previous {
-            await metadataMonitor.release(previous.observationToken)
+            tokensToRelease.append(previous.observationToken)
             if previous.snapshotIdentity != snapshot.identity {
                 removeUnaliasedReusableSnapshot(previous.snapshotIdentity)
             }
         }
-        await releaseIdleAliasCoverageIfNeeded(for: repositoryKey)
+        tokensToRelease.append(contentsOf: detachIdleAliasCoverageAndRecordLapseIfNeeded(for: repositoryKey))
+        await releaseTokens(tokensToRelease, revalidating: [repositoryKey])
         return ReusableSnapshotAdmissionReceipt(
             id: prepared.id,
             snapshotIdentity: snapshot.identity
@@ -1362,24 +1365,30 @@ package actor GitWorkspaceStateAuthority {
         }
         _ = removeReusableSnapshotAlias(for: scopeKey)
         removeUnaliasedReusableSnapshot(receipt.snapshotIdentity)
-        await metadataMonitor.release(alias.observationToken)
-        await releaseIdleAliasCoverageIfNeeded(for: alias.observationToken.repositoryKey)
+        let repositoryKey = alias.observationToken.repositoryKey
+        let idleTokens = detachIdleAliasCoverageAndRecordLapseIfNeeded(for: repositoryKey)
+        await releaseTokens([alias.observationToken] + idleTokens, revalidating: [repositoryKey])
     }
 
     func revokeReusableSnapshotAdmissions(
         snapshotIdentity: WorkspaceRootReusableSnapshotIdentity
     ) async {
-        let aliases = reusableSnapshotAliasesByScope.filter { $0.value.snapshotIdentity == snapshotIdentity }
+        let matchingScopes = reusableSnapshotAliasesByScope.compactMap { scopeKey, alias in
+            alias.snapshotIdentity == snapshotIdentity ? scopeKey : nil
+        }
+        var tokensToRelease: [GitWorkspaceMetadataMonitor.RetainToken] = []
         var affectedRepositories = Set<GitWorkspaceAuthorityRepositoryKey>()
-        for (scopeKey, alias) in aliases {
-            _ = removeReusableSnapshotAlias(for: scopeKey)
-            affectedRepositories.insert(alias.observationToken.repositoryKey)
-            await metadataMonitor.release(alias.observationToken)
+        for scopeKey in matchingScopes {
+            if let alias = removeReusableSnapshotAlias(for: scopeKey) {
+                tokensToRelease.append(alias.observationToken)
+                affectedRepositories.insert(alias.observationToken.repositoryKey)
+            }
         }
         removeUnaliasedReusableSnapshot(snapshotIdentity)
         for repositoryKey in affectedRepositories {
-            await releaseIdleAliasCoverageIfNeeded(for: repositoryKey)
+            tokensToRelease.append(contentsOf: detachIdleAliasCoverageAndRecordLapseIfNeeded(for: repositoryKey))
         }
+        await releaseTokens(tokensToRelease, revalidating: affectedRepositories)
     }
 
     package func currentReusableSnapshot(
@@ -1396,8 +1405,9 @@ package actor GitWorkspaceStateAuthority {
                alias.lease == lease
             {
                 _ = removeReusableSnapshotAlias(for: lease.scopeKey)
-                await metadataMonitor.release(alias.observationToken)
-                await releaseIdleAliasCoverageIfNeeded(for: alias.observationToken.repositoryKey)
+                let repositoryKey = alias.observationToken.repositoryKey
+                let idleTokens = detachIdleAliasCoverageAndRecordLapseIfNeeded(for: repositoryKey)
+                await releaseTokens([alias.observationToken] + idleTokens, revalidating: [repositoryKey])
             }
             return nil
         }
@@ -1434,7 +1444,7 @@ package actor GitWorkspaceStateAuthority {
         return entry.snapshot
     }
 
-    private func evictReusableSnapshotsIfNeeded() async -> Bool {
+    private func evictReusableSnapshotsIfNeeded() -> Bool {
         while reusableSnapshotsByIdentity.count > reusableSnapshotCacheLimits.maximumSnapshotCount
             || reusableSnapshotEstimatedBytes > reusableSnapshotCacheLimits.maximumEstimatedBytes
             || reusableSnapshotArtifactBytes > reusableSnapshotCacheLimits.maximumArtifactBytes
@@ -1477,11 +1487,21 @@ package actor GitWorkspaceStateAuthority {
         reusableSnapshotArtifactBytes = reusableSnapshotArtifactBytes >= removed.snapshot.artifactByteCount
             ? reusableSnapshotArtifactBytes - removed.snapshot.artifactByteCount
             : 0
-        let aliases = reusableSnapshotAliasesByScope.filter { $0.value.snapshotIdentity == identity }
-        for (scopeKey, alias) in aliases {
-            _ = removeReusableSnapshotAlias(for: scopeKey)
-            await metadataMonitor.release(alias.observationToken)
+        let matchingScopes = reusableSnapshotAliasesByScope.compactMap { scopeKey, alias in
+            alias.snapshotIdentity == identity ? scopeKey : nil
         }
+        var tokensToRelease: [GitWorkspaceMetadataMonitor.RetainToken] = []
+        var affectedRepositories = Set<GitWorkspaceAuthorityRepositoryKey>()
+        for scopeKey in matchingScopes {
+            if let alias = removeReusableSnapshotAlias(for: scopeKey) {
+                tokensToRelease.append(alias.observationToken)
+                affectedRepositories.insert(alias.observationToken.repositoryKey)
+            }
+        }
+        for repositoryKey in affectedRepositories {
+            tokensToRelease.append(contentsOf: detachIdleAliasCoverageAndRecordLapseIfNeeded(for: repositoryKey))
+        }
+        await releaseTokens(tokensToRelease, revalidating: affectedRepositories)
     }
 
     private func removeUnaliasedReusableSnapshot(
@@ -1596,17 +1616,7 @@ package actor GitWorkspaceStateAuthority {
     private func removeReusableSnapshotAliases(
         for repositoryKeys: Set<GitWorkspaceAuthorityRepositoryKey>
     ) async {
-        var tokensToRelease: [GitWorkspaceMetadataMonitor.RetainToken] = []
-        for repositoryKey in repositoryKeys {
-            guard let scopes = reusableSnapshotAliasScopesByRepository.removeValue(forKey: repositoryKey) else {
-                continue
-            }
-            for scopeKey in scopes {
-                if let alias = reusableSnapshotAliasesByScope.removeValue(forKey: scopeKey) {
-                    tokensToRelease.append(alias.observationToken)
-                }
-            }
-        }
+        let tokensToRelease = detachReusableSnapshotAliases(for: repositoryKeys)
         for token in tokensToRelease {
             await metadataMonitor.release(token)
         }
@@ -1679,11 +1689,13 @@ package actor GitWorkspaceStateAuthority {
     ) async {
         let key = observationToken.repositoryKey
         removeExternalObservationToken(observationToken)
-        await metadataMonitor.release(observationToken)
+        let retiredInstalledLease: Bool
+        var detachedAliasTokens: [GitWorkspaceMetadataMonitor.RetainToken] = []
         if var record = records[lease.repositoryKey],
            record.publicationGenerationByScope[lease.scopeKey] == lease.authorityGeneration,
            record.snapshotsByScope[lease.scopeKey] == lease.snapshot
         {
+            retiredInstalledLease = true
             record.monitorCoverageUnavailable = true
             record.invalidationGeneration &+= 1
             record.snapshotsByScope.removeAll(keepingCapacity: true)
@@ -1691,8 +1703,17 @@ package actor GitWorkspaceStateAuthority {
             record.hasUnlapsedFullCoverageState = false
             records[lease.repositoryKey] = record
             updateSynchronousState(repositoryKey: lease.repositoryKey, record: record)
+            detachedAliasTokens = detachReusableSnapshotAliases(for: [lease.repositoryKey])
+        } else {
+            retiredInstalledLease = false
+            detachedAliasTokens = detachIdleAliasCoverageAndRecordLapseIfNeeded(for: key)
+        }
+        await metadataMonitor.release(observationToken)
+        for aliasToken in detachedAliasTokens {
+            await metadataMonitor.release(aliasToken)
+        }
+        if retiredInstalledLease {
             await invalidatePrefixControlCache(for: [lease.repositoryKey])
-            await removeReusableSnapshotAliases(for: [lease.repositoryKey])
         }
         await releaseIdleAliasCoverageIfNeeded(for: key)
     }
@@ -1700,8 +1721,10 @@ package actor GitWorkspaceStateAuthority {
     package func releaseMetadataObservation(_ token: GitWorkspaceMetadataMonitor.RetainToken) async {
         let key = token.repositoryKey
         removeExternalObservationToken(token)
-        await metadataMonitor.release(token)
-        await releaseIdleAliasCoverageIfNeeded(for: key)
+        // Record any full-coverage lapse before suspending on monitor teardown so an
+        // overlapped reopen during directory close cannot inherit a pre-gap lease/fence.
+        let idleTokens = detachIdleAliasCoverageAndRecordLapseIfNeeded(for: key)
+        await releaseTokens([token] + idleTokens, revalidating: [key])
     }
 
     private func setReusableSnapshotAlias(
@@ -1750,21 +1773,54 @@ package actor GitWorkspaceStateAuthority {
             && pendingReusableSnapshotAdmissionCountByRepository[repositoryKey, default: 0] == 0
     }
 
+    private func detachReusableSnapshotAliases(
+        for repositoryKeys: Set<GitWorkspaceAuthorityRepositoryKey>
+    ) -> [GitWorkspaceMetadataMonitor.RetainToken] {
+        var tokensToRelease: [GitWorkspaceMetadataMonitor.RetainToken] = []
+        for repositoryKey in repositoryKeys {
+            guard let scopes = reusableSnapshotAliasScopesByRepository.removeValue(forKey: repositoryKey) else {
+                continue
+            }
+            for scopeKey in scopes {
+                if let alias = reusableSnapshotAliasesByScope.removeValue(forKey: scopeKey) {
+                    tokensToRelease.append(alias.observationToken)
+                }
+            }
+        }
+        return tokensToRelease
+    }
+
+    /// Synchronously detaches idle alias coverage and records a full-coverage lapse
+    /// before any suspension point when no real owner, in-flight retain, or pending
+    /// admission remains for this repository.
+    private func detachIdleAliasCoverageAndRecordLapseIfNeeded(
+        for repositoryKey: GitWorkspaceAuthorityRepositoryKey
+    ) -> [GitWorkspaceMetadataMonitor.RetainToken] {
+        guard isIdleForFullCoverage(repositoryKey: repositoryKey) else { return [] }
+        let tokensToRelease = detachReusableSnapshotAliases(for: [repositoryKey])
+        recordFullCoverageLapseIfNeeded(for: repositoryKey)
+        return tokensToRelease
+    }
+
+    private func releaseTokens(
+        _ tokens: [GitWorkspaceMetadataMonitor.RetainToken],
+        revalidating repositoryKeys: Set<GitWorkspaceAuthorityRepositoryKey>
+    ) async {
+        for token in tokens {
+            await metadataMonitor.release(token)
+        }
+        for repositoryKey in repositoryKeys {
+            await releaseIdleAliasCoverageIfNeeded(for: repositoryKey)
+        }
+    }
+
     /// Release alias-pinned full-coverage tokens once no real owner, in-flight
     /// retain, or pending admission remains for this repository. Immutable
     /// snapshots and prefix-control cache entries remain reusable.
     private func releaseIdleAliasCoverageIfNeeded(
         for repositoryKey: GitWorkspaceAuthorityRepositoryKey
     ) async {
-        guard isIdleForFullCoverage(repositoryKey: repositoryKey) else { return }
-        let idleScopes = reusableSnapshotAliasScopesByRepository.removeValue(forKey: repositoryKey) ?? []
-        var tokensToRelease: [GitWorkspaceMetadataMonitor.RetainToken] = []
-        for scopeKey in idleScopes {
-            if let alias = reusableSnapshotAliasesByScope.removeValue(forKey: scopeKey) {
-                tokensToRelease.append(alias.observationToken)
-            }
-        }
-        recordFullCoverageLapseIfNeeded(for: repositoryKey)
+        let tokensToRelease = detachIdleAliasCoverageAndRecordLapseIfNeeded(for: repositoryKey)
         for token in tokensToRelease {
             await metadataMonitor.release(token)
         }

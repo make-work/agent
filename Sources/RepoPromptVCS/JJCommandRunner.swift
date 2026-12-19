@@ -277,6 +277,7 @@ public actor JJCommandRunner {
         stdout.drain.finishReading()
         stderr.drain.finishReading()
         let (outData, errData) = await (output, diagnostic)
+        try Task.checkCancellation()
         return (
             String(data: outData, encoding: .utf8) ?? "",
             String(data: errData, encoding: .utf8) ?? "",

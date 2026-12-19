@@ -196,6 +196,11 @@ package actor GitWorkspaceMetadataMonitor {
     private let maximumRepositoryCount: Int
     private let maximumPathsPerRepository: Int
     private let maximumRetainsPerRepository: Int
+    #if DEBUG
+        private var beforeReleaseWaitForTesting: (
+            @Sendable (GitWorkspaceAuthorityRepositoryKey) async -> Void
+        )?
+    #endif
 
     init(
         maximumRepositoryCount: Int = defaultMaximumRepositoryCount,
@@ -446,6 +451,11 @@ package actor GitWorkspaceMetadataMonitor {
             }
             records[token.repositoryKey] = record
         }
+        #if DEBUG
+            if let hook = beforeReleaseWaitForTesting {
+                await hook(token.repositoryKey)
+            }
+        #endif
         for source in cancelledSources {
             await source.waitForDirectoryClose()
         }
@@ -557,6 +567,12 @@ package actor GitWorkspaceMetadataMonitor {
             for source in sources {
                 _ = await source.flush()
             }
+        }
+
+        func setBeforeReleaseWaitForTesting(
+            _ handler: (@Sendable (GitWorkspaceAuthorityRepositoryKey) async -> Void)?
+        ) {
+            beforeReleaseWaitForTesting = handler
         }
 
         func snapshotForTesting() -> Snapshot {

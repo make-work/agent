@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import os
 import RepoPromptDomainRuntime
 import RepoPromptFileSystem
 import RepoPromptTestSupport
@@ -292,6 +293,246 @@ import XCTest
             let authoritySnapshot = await authority.snapshotForTesting()
             XCTAssertEqual(authoritySnapshot.reusableSnapshotAliasCount, 0)
             XCTAssertEqual(authoritySnapshot.reusableSnapshotCount, 1)
+        }
+
+        func testOverlappedReopenDuringGitWatcherTeardownWithPrefixCacheInvalidatesPreGapLeaseAndFence() async throws {
+            let fixture = try ReviewGitRepositoryFixture(name: #function)
+            let repo = try fixture.makeRepository(
+                named: "repo",
+                files: ["Sources/Overlap.swift": "struct Overlap {}\n"]
+            )
+            let layout = try XCTUnwrap(GitRepositoryLayoutResolver.resolve(atWorkTreeRoot: repo))
+            let gitDirIdentities = Self.directoryIdentities(for: layout)
+            let repositoryKey = GitWorkspaceAuthorityRepositoryKey(layout: layout)
+            let prefix = try GitRepositoryRelativeRootPrefix("")
+            let captured = try await GitService(workspaceStateAuthority: GitWorkspaceStateAuthority())
+                .workspaceAuthoritySnapshot(in: layout, prefix: prefix, cacheMode: .bypassReadAndAdmission)
+
+            let authority = GitWorkspaceStateAuthority()
+            let monitor = await authority.metadataMonitorForTesting()
+            let ownerToken = try await authority.retainMetadataObservation(for: layout)
+            XCTAssertGreaterThan(Self.openDirectoryFDCount(matching: gitDirIdentities), 0)
+
+            let scopeKey = GitWorkspaceAuthorityScopeKey(
+                repositoryKey: repositoryKey,
+                repositoryRelativeRootPrefix: prefix
+            )
+            let initialLease = try await authority.install(captured.snapshot)
+            let staleFence = GitWorkspacePendingInitializationAuthorityFence(
+                snapshot: captured.snapshot,
+                lease: initialLease,
+                metadataObservationToken: ownerToken,
+                acceptedMetadataWatermark: initialLease.acceptedMetadataWatermark,
+                targetLayout: layout,
+                repositoryRelativeRootPrefix: prefix,
+                additionalAuthorityPaths: [],
+                revalidationUsed: false
+            )
+
+            // Keep a prefix-only watcher alive so monitor.acceptedWatermark does not advance when .git sources cancel.
+            let footer = GitPrefixControlEvidenceManifestFooter(
+                recordCount: 0,
+                recordPayloadByteCount: 0,
+                pathPayloadByteCount: 0,
+                ignoreControlDigest: Data(repeating: 0x44, count: 32),
+                attributeControlDigest: Data(repeating: 0x55, count: 32),
+                artifactDigest: Data(repeating: 0x66, count: 32)
+            )
+            _ = try await authority.prefixControlEvidence(
+                in: layout,
+                prefix: prefix,
+                cacheMode: .automatic
+            ) { footer }
+
+            let preGapCaptureToken: GitWorkspaceAuthorityCaptureToken
+            switch await authority.beginCollection(scopeKey: scopeKey) {
+            case let .success(token): preGapCaptureToken = token
+            case let .failure(reason): return XCTFail("Unexpected beginCollection failure: \(reason)")
+            }
+
+            let gate = ReleasePauseGate()
+            defer { gate.open() }
+            await monitor.setBeforeReleaseWaitForTesting { key in
+                await gate.pauseOnce(for: key)
+            }
+
+            let releaseTask = Task {
+                await authority.releaseMetadataObservation(ownerToken)
+            }
+            guard await XCTWaiter.fulfillment(of: [gate.entered], timeout: 5) == .completed else {
+                return XCTFail("Timed out waiting for monitor release suspension")
+            }
+
+            // While releaseMetadataObservation is suspended awaiting directory close, reopen full coverage.
+            await monitor.setBeforeReleaseWaitForTesting(nil)
+            let reopenedToken = try await authority.retainMetadataObservation(for: layout)
+            defer {
+                Task { await authority.releaseMetadataObservation(reopenedToken) }
+            }
+            gate.open()
+            await releaseTask.value
+
+            let initialStillCurrent = await authority.isCurrent(initialLease)
+            XCTAssertFalse(initialStillCurrent, "Pre-gap lease must not survive overlapped reopen during teardown")
+            XCTAssertFalse(authority.pendingInitializationAuthorityFenceIsSynchronouslyCurrent(staleFence))
+            XCTAssertNil(authority.withPendingInitializationAuthorityPublicationPermit([staleFence]) { true })
+            if case .success = await authority.currentLease(for: repositoryKey, prefix: prefix) {
+                XCTFail("Overlapped reopen must not resurrect pre-gap currentLease")
+            }
+            if case .success = await authority.install(captured.snapshot, capturedUsing: preGapCaptureToken) {
+                XCTFail("Pre-gap collection must not install after overlapped reopen")
+            }
+
+            let beforeHit = await authority.snapshotForTesting()
+            let cached = try await authority.prefixControlEvidence(
+                in: layout,
+                prefix: prefix,
+                cacheMode: .automatic
+            ) {
+                XCTFail("Prefix-control cache must remain reusable across overlapped teardown/reopen")
+                return footer
+            }
+            XCTAssertEqual(cached, footer)
+            let afterHit = await authority.snapshotForTesting()
+            XCTAssertEqual(afterHit.prefixControlCacheHitCount, beforeHit.prefixControlCacheHitCount + 1)
+            XCTAssertEqual(afterHit.prefixControlPhysicalScanCount, beforeHit.prefixControlPhysicalScanCount)
+
+            await authority.releaseMetadataObservation(reopenedToken)
+            XCTAssertEqual(Self.openDirectoryFDCount(matching: gitDirIdentities), 0)
+        }
+
+        func testRevokeReusableSnapshotAdmissionsDoesNotRemoveReplacementAliasInstalledDuringTeardown() async throws {
+            let fixture = try ReviewGitRepositoryFixture(name: #function)
+            let repoA = try fixture.makeRepository(
+                named: "repo-a",
+                files: ["Sources/Shared.swift": "struct Shared {}\n"]
+            )
+            let repoB = fixture.sandbox.appendingPathComponent("repo-b", isDirectory: true)
+            try fixture.runGit(["worktree", "add", "-b", "linked", repoB.path], at: repoA)
+
+            let layoutA = try XCTUnwrap(GitRepositoryLayoutResolver.resolve(atWorkTreeRoot: repoA))
+            let layoutB = try XCTUnwrap(GitRepositoryLayoutResolver.resolve(atWorkTreeRoot: repoB))
+            let keyA = GitWorkspaceAuthorityRepositoryKey(layout: layoutA)
+            let keyB = GitWorkspaceAuthorityRepositoryKey(layout: layoutB)
+            let gitDirIdentitiesA = Self.directoryIdentities(for: layoutA)
+            let gitDirIdentitiesB = Self.directoryIdentities(for: layoutB)
+            let prefix = try GitRepositoryRelativeRootPrefix("")
+
+            let authority = GitWorkspaceStateAuthority()
+            let monitor = await authority.metadataMonitorForTesting()
+            let store = makeGitStore(authority: authority)
+
+            let loadedA = try await store.loadRoot(path: repoA.path)
+            let loadedB = try await store.loadRoot(path: repoB.path)
+
+            let admissionA = try await store.admitReusableSnapshotForLoadedRoot(
+                rootID: loadedA.id,
+                expectedStandardizedPath: loadedA.standardizedFullPath
+            )
+            let admissionB = try await store.admitReusableSnapshotForLoadedRoot(
+                rootID: loadedB.id,
+                expectedStandardizedPath: loadedB.standardizedFullPath
+            )
+            guard case let .admitted(identityA) = admissionA,
+                  case let .admitted(identityB) = admissionB
+            else {
+                return XCTFail("Expected both worktrees to admit snapshots, got A=\(admissionA), B=\(admissionB)")
+            }
+            XCTAssertEqual(identityA, identityB, "Both worktrees at the same tree should share one snapshot identity")
+
+            let leaseA: GitWorkspaceAuthorityLease
+            switch await authority.currentLease(for: keyA, prefix: prefix) {
+            case let .success(lease): leaseA = lease
+            case let .failure(reason): return XCTFail("Expected lease for worktree A, got \(reason)")
+            }
+            let leaseB: GitWorkspaceAuthorityLease
+            switch await authority.currentLease(for: keyB, prefix: prefix) {
+            case let .success(lease): leaseB = lease
+            case let .failure(reason): return XCTFail("Expected lease for worktree B, got \(reason)")
+            }
+            let maybeSnapshot = await authority.currentReusableSnapshot(capturedUsing: leaseA)
+            let snapshot = try XCTUnwrap(maybeSnapshot)
+            let beforeRevoke = await authority.snapshotForTesting()
+            XCTAssertEqual(beforeRevoke.reusableSnapshotCount, 1)
+            XCTAssertEqual(beforeRevoke.reusableSnapshotAliasCount, 2)
+
+            let gate = ReleasePauseGate()
+            defer { gate.open() }
+            await monitor.setBeforeReleaseWaitForTesting { key in
+                await gate.pauseOnce(for: key)
+            }
+
+            let revokeTask = Task {
+                await authority.revokeReusableSnapshotAdmissions(snapshotIdentity: snapshot.identity)
+            }
+            guard await XCTWaiter.fulfillment(of: [gate.entered], timeout: 5) == .completed else {
+                return XCTFail("Timed out waiting for first alias token release")
+            }
+
+            // While revoking the first worktree's alias, install a brand-new replacement alias on the other worktree.
+            await monitor.setBeforeReleaseWaitForTesting(nil)
+            let pausedKey = try XCTUnwrap(gate.capturedKey())
+            let otherIsB = pausedKey == keyA
+            let otherLayout = otherIsB ? layoutB : layoutA
+            let otherAuthoritySnapshot = otherIsB ? leaseB.snapshot : leaseA.snapshot
+            let replacementLease = try await authority.install(otherAuthoritySnapshot)
+            let replacementToken = try await authority.retainMetadataObservation(for: otherLayout)
+            let admittedReplacement = await authority.admitReusableSnapshot(
+                snapshot,
+                capturedUsing: replacementLease,
+                observationToken: replacementToken
+            )
+            XCTAssertTrue(admittedReplacement)
+
+            gate.open()
+            await revokeTask.value
+
+            let afterRevoke = await authority.snapshotForTesting()
+            XCTAssertEqual(
+                afterRevoke.reusableSnapshotAliasCount,
+                1,
+                "Concurrent revocation must not remove or strand a replacement alias installed on another worktree"
+            )
+            let survivingReplacement = await authority.currentReusableSnapshot(capturedUsing: replacementLease)
+            XCTAssertNotNil(survivingReplacement)
+
+            // Unloading both worktrees must release every token and close all .git directory FDs (no stranded watcher).
+            await store.unloadRoot(id: loadedA.id)
+            await store.unloadRoot(id: loadedB.id)
+            XCTAssertEqual(Self.openDirectoryFDCount(matching: gitDirIdentitiesA), 0)
+            XCTAssertEqual(Self.openDirectoryFDCount(matching: gitDirIdentitiesB), 0)
+            let finalMonitor = await monitor.snapshotForTesting()
+            XCTAssertEqual(finalMonitor.retainTokenCount, 0)
+            XCTAssertEqual(finalMonitor.sourceCount, 0)
+            let finalAuthority = await authority.snapshotForTesting()
+            XCTAssertEqual(finalAuthority.reusableSnapshotAliasCount, 0)
+        }
+
+        private final class ReleasePauseGate: @unchecked Sendable {
+            let entered = XCTestExpectation(description: "Paused during monitor token release")
+            private let state = OSAllocatedUnfairLock(initialState: (paused: false, key: GitWorkspaceAuthorityRepositoryKey?.none))
+            private let barrier = AsyncStream<Void>.makeStream()
+
+            func pauseOnce(for key: GitWorkspaceAuthorityRepositoryKey) async {
+                let shouldPause = state.withLock { current -> Bool in
+                    guard !current.paused else { return false }
+                    current.paused = true
+                    current.key = key
+                    return true
+                }
+                guard shouldPause else { return }
+                entered.fulfill()
+                var iterator = barrier.stream.makeAsyncIterator()
+                _ = await iterator.next()
+            }
+
+            func capturedKey() -> GitWorkspaceAuthorityRepositoryKey? {
+                state.withLock { $0.key }
+            }
+
+            func open() {
+                barrier.continuation.finish()
+            }
         }
 
         private func makeGitStore(authority: GitWorkspaceStateAuthority) -> WorkspaceFileContextStore {
