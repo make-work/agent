@@ -536,6 +536,23 @@ final class AgentSidebarSearchFieldDeferralTests: XCTestCase {
         )
     }
 
+    func testUngroupedPinsLeadWithoutDuplicatingGroupedPinsDuringSearch() {
+        let viewModel = makeViewModel()
+        let tabs = [
+            ComposeTabState(id: id(1), name: "Ordinary"),
+            ComposeTabState(id: id(2), name: "Alpha", isPinned: true, sidebarGroup: "Team"),
+            ComposeTabState(id: id(3), name: "Beta", isPinned: true)
+        ]
+        let rows = projection(viewModel, tabs: tabs, snapshot: viewModel.ui.sessionSidebar.snapshot).pagedSessions
+        let rendered = AgentSidebarDateSectionBuilder.renderedActiveRowsWithGroups(
+            for: rows, collapsedGroups: ["Team"], searchText: "a", now: tabs[0].lastModified
+        )
+        XCTAssertEqual(rendered.map(\.session.tabID), [id(3), id(2), id(1)])
+        XCTAssertEqual(rendered.map(\.headerTitle), ["Pinned", "Team", "Today"])
+        XCTAssertEqual(rendered.map(\.isFirstHeader), [true, false, false])
+        XCTAssertEqual(AgentModeViewModel.sidebarDisplayOrder(rows, collapsedGroups: ["Team"]).map(\.tabID), [id(3), id(1)])
+    }
+
     func testSelectionOrderFollowsGroupedVisibleRowsAndSkipsCollapsedGroups() {
         let viewModel = makeViewModel()
         let tabs = [
@@ -703,12 +720,12 @@ final class AgentSidebarRunningTapTests: XCTestCase {
 
     func testRenderedRowIdentitySurvivesASectionOrdinalChange() throws {
         let yesterday = Self.now.addingTimeInterval(-86400)
-        let pinned = Self.session(index: 0, activity: yesterday, isPinned: true)
+        let earlier = Self.session(index: 0, activity: yesterday)
         let today = Self.session(index: 1, activity: Self.now)
         let pressed = Self.session(index: 2, activity: yesterday.addingTimeInterval(-60))
-        let rows = [pinned, today, pressed]
+        let rows = [earlier, today, pressed]
         let updated = [
-            Self.session(index: 0, activity: Self.now.addingTimeInterval(5), isPinned: true),
+            Self.session(index: 0, activity: Self.now.addingTimeInterval(5)),
             today,
             pressed
         ]
@@ -772,7 +789,7 @@ final class AgentSidebarRunningTapTests: XCTestCase {
         let now = Self.now
         let yesterday = try XCTUnwrap(Self.calendar.date(byAdding: .day, value: -1, to: now))
         let rows = [
-            Self.session(index: 0, activity: yesterday, isPinned: true),
+            Self.session(index: 0, activity: yesterday),
             Self.session(index: 1, activity: now),
             Self.session(index: 2, activity: yesterday.addingTimeInterval(-60))
         ]
@@ -839,7 +856,7 @@ final class AgentSidebarRunningTapTests: XCTestCase {
         )
         XCTAssertEqual(rendered.map(\.showsHeader), [true, true, false, true])
         XCTAssertEqual(rendered.map(\.isFirstHeader), [true, false, false, false])
-        XCTAssertEqual(rendered.map(\.headerTitle), ["Yesterday", "Today", "Today", "Previous"])
+        XCTAssertEqual(rendered.map(\.headerTitle), ["Pinned", "Today", "Today", "Previous"])
         XCTAssertEqual(rendered.map(\.session.depth), [0, 0, 1, 0])
         XCTAssertEqual(rendered.map(\.session.isPinned), [true, false, false, false])
     }

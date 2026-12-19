@@ -1080,7 +1080,7 @@ struct AgentSidebarActiveDateGroup: Identifiable {
 struct AgentSidebarActiveDateSection: Identifiable {
     let id: UUID
     let bucket: AgentSidebarDateSectionBucket
-    let groups: [AgentSidebarActiveDateGroup]
+    var groups: [AgentSidebarActiveDateGroup]
 }
 
 struct AgentSidebarArchivedDateRow: Identifiable {
@@ -1164,12 +1164,8 @@ enum AgentSidebarDateSectionBuilder {
         var sections: [AgentSidebarActiveDateSection] = []
         var ordinals: [AgentSidebarDateSectionBucket: Int] = [:]
         for group in groups {
-            if let lastSection = sections.last, lastSection.bucket == group.bucket {
-                sections[sections.count - 1] = AgentSidebarActiveDateSection(
-                    id: lastSection.id,
-                    bucket: lastSection.bucket,
-                    groups: lastSection.groups + [group]
-                )
+            if sections.last?.bucket == group.bucket {
+                sections[sections.count - 1].groups.append(group)
             } else {
                 let ordinal = ordinals[group.bucket, default: 0]
                 ordinals[group.bucket] = ordinal + 1
@@ -1202,8 +1198,8 @@ enum AgentSidebarDateSectionBuilder {
         var groups: [AgentSidebarActiveDateGroup] = []
         var currentRows: [AgentModeViewModel.SidebarSession] = []
 
-        func flushCurrentRows() {
-            guard let firstRow = currentRows.first else { return }
+        func bucket(for firstRow: AgentModeViewModel.SidebarSession) -> AgentSidebarDateSectionBucket {
+            if firstRow.isPinned { return .pinned }
             // Restoration rows carry captured buckets (freshest wins) so incremental live/index dates,
             // or a midnight/calendar change, cannot relabel headings before release (§5.4).
             let capturedBucket = currentRows
@@ -1212,16 +1208,20 @@ enum AgentSidebarDateSectionBuilder {
                     let order = AgentSidebarDateSectionBucket.allCases
                     return (order.firstIndex(of: lhs) ?? .max) < (order.firstIndex(of: rhs) ?? .max)
                 }
-            let bucket = capturedBucket ?? AgentSidebarDateSectionBucket.bucket(
+            return capturedBucket ?? AgentSidebarDateSectionBucket.bucket(
                 for: currentRows
                     .map { $0.threadActivityDate ?? $0.lastUserMessageAt ?? $0.activityDate }
                     .max() ?? firstRow.activityDate,
                 relativeTo: now,
                 calendar: calendar
             )
+        }
+
+        func flushCurrentRows() {
+            guard let firstRow = currentRows.first else { return }
             groups.append(AgentSidebarActiveDateGroup(
                 id: firstRow.id,
-                bucket: bucket,
+                bucket: bucket(for: firstRow),
                 rows: currentRows
             ))
             currentRows.removeAll(keepingCapacity: true)
@@ -1297,7 +1297,14 @@ enum AgentSidebarDateSectionBuilder {
         for sections: [AgentSidebarActiveDateSection]
     ) -> [AgentSidebarRenderedActiveRow] {
         var rendered: [AgentSidebarRenderedActiveRow] = []
-        var hasShownHeader = false
+        appendActiveRows(for: sections, to: &rendered)
+        return rendered
+    }
+
+    static func appendActiveRows(
+        for sections: [AgentSidebarActiveDateSection],
+        to rendered: inout [AgentSidebarRenderedActiveRow]
+    ) {
         for section in sections {
             var isFirstRowOfSection = true
             for group in section.groups {
@@ -1306,17 +1313,13 @@ enum AgentSidebarDateSectionBuilder {
                     rendered.append(AgentSidebarRenderedActiveRow(
                         session: session,
                         showsHeader: showsHeader,
-                        isFirstHeader: showsHeader && !hasShownHeader,
+                        isFirstHeader: rendered.isEmpty,
                         headerTitle: section.bucket.title
                     ))
-                    if showsHeader {
-                        hasShownHeader = true
-                        isFirstRowOfSection = false
-                    }
+                    isFirstRowOfSection = false
                 }
             }
         }
-        return rendered
     }
 
     static func renderedArchivedRows(
