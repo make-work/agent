@@ -34,6 +34,7 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
             // Reuse the existing UI refresh owner; never build from this callback.
             derivedTranscriptSyncState = nil
             uiState.quietTranscriptDisplayCacheStorage = nil
+            refreshStagedPeerAssistantPosition()
             onQuietDisplayMaskChanged?(self)
         }
     }
@@ -192,6 +193,7 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
 
     var peerAssistantPositions = IndexSet()
     var stampedPeerAssistantPositions: [UUID: IndexSet] = [:]
+    package internal(set) var stagedPeerAssistantPosition: (startKey: Int, position: Int?)?
 
     package var transcript: AgentTranscript = .empty {
         didSet {

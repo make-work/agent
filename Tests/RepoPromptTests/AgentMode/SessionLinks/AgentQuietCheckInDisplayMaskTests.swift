@@ -2372,5 +2372,29 @@ final class AgentQuietPeerPreviewTests: XCTestCase {
         XCTAssertEqual(session.sourceItemsRevision, revisionBefore)
         XCTAssertEqual(session.derivedTranscriptSyncState, syncStateBefore)
         XCTAssertEqual(session.quietLedger.facts, .zero)
+
+        // Stage a quiet wake after the 120 certified turns: staged predecessor stays cached at O(1) without getter mutation.
+        session.selectedAgent = .antigravity
+        session.derivedTranscriptSyncState = AgentSessionTranscriptRuntime.syncState(
+            for: session, projectionProtection: session.transcriptProjectionProtection
+        )
+        let owner = session.beginRunAttempt(source: "peer-preview-staged-o1")
+        session.runState = .running
+        let startKey = session.nextSequenceIndex
+        session.quietLedger.recordPhysicalDispatch(
+            owner: owner, wakeID: UUID(), routineQuietMode: .selfNoopTool,
+            alreadyAcquired: false, sourceRevision: session.sourceItemsRevision
+        )
+        session.appendItem(.assistant("Staged hidden draft", sequenceIndex: startKey))
+        XCTAssertEqual(session.stagedPeerAssistantPosition?.startKey, startKey)
+        XCTAssertEqual(session.stagedPeerAssistantPosition?.position, 1)
+        let stagedRevisionBefore = session.sourceItemsRevision
+        XCTAssertEqual(AgentModeViewModel.latestVisibleAssistantPreview(for: session), "Ordinary baseline")
+        XCTAssertEqual(session.sourceItemsRevision, stagedRevisionBefore)
+
+        // Dropping the staged candidate immediately clears the cached predecessor and exposes the assistant text.
+        session.quietLedger.noteOccurrence(owner: owner, reason: .stream)
+        XCTAssertNil(session.stagedPeerAssistantPosition)
+        XCTAssertEqual(AgentModeViewModel.latestVisibleAssistantPreview(for: session), "Staged hidden draft")
     }
 }

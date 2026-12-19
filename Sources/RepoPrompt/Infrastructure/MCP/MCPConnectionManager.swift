@@ -1660,6 +1660,7 @@ actor ServerNetworkManager: MCPServerConnectionHost {
 
         var debugAfterExpectedCatalogSurfaceForTesting: (@Sendable () async -> Void)?
         var debugBeforeCatalogResponseCommitForTesting: (@Sendable () async -> Void)?
+        var debugBeforeRoutelessCatalogListCompletionForTesting: (@Sendable () async -> Void)?
         var debugAfterBecomeOverseerProofRegistrationForTesting: (
             @Sendable (UUID, DomainAgentSessionLinkEndpointIdentity) async -> Void
         )?

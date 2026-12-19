@@ -298,6 +298,7 @@ extension ServerNetworkManager {
         let shapingRoute: AgentSessionLinkRunCatalogRouteToken?
         let advertisementRevision: UInt64
         let offerExpiresAt: Date?
+        let catalogStartProjectionRevision: UInt64
     }
 
     private static let runCatalogNotReadyDetail = "Tool catalog not ready. Please retry."
@@ -555,11 +556,22 @@ extension ServerNetworkManager {
             // Follow-up crosses actors. A new list may have installed evidence while this
             // response had no qualified commit of its own.
             let actualSelfNoop = completed.result.tools.filter { $0.name == MCPWindowToolName.selfNoop }
-            if let runID = completed.runID, let observation = runCatalogObservationByRunID[runID],
-               observation.routeToken == completed.shapingRoute,
-               let observed = observation.projection.returnedSelfNoop, observed != actualSelfNoop
-            {
-                throw MCPError.internalError(Self.runCatalogNotReadyDetail)
+            if let runID = completed.runID, let observation = runCatalogObservationByRunID[runID] {
+                if observation.routeToken == completed.shapingRoute,
+                   let observed = observation.projection.returnedSelfNoop, observed != actualSelfNoop
+                {
+                    throw MCPError.internalError(Self.runCatalogNotReadyDetail)
+                }
+                if completed.shapingRoute == nil,
+                   observation.origin != .deferredSelfNoop,
+                   observation.routeToken?.connectionID == incarnation.connectionID,
+                   observation.projectionRevision > completed.catalogStartProjectionRevision,
+                   isCurrentCatalogRouteToken(observation.routeToken),
+                   observation.origin == .completeList
+                   || (observation.projection.returnedSelfNoop != nil && observation.projection.returnedSelfNoop != actualSelfNoop)
+                {
+                    throw MCPError.internalError(Self.runCatalogNotReadyDetail)
+                }
             }
         }
         if let route = completed.shapingRoute {
@@ -567,6 +579,24 @@ extension ServerNetworkManager {
         } else {
             // Even a list returned in the route-less interval replaces the client's prior offer.
             runCatalogListSuccessByConnectionID.removeValue(forKey: incarnation.connectionID)
+            if let runID = completed.runID,
+               let observation = runCatalogObservationByRunID[runID],
+               observation.origin == .deferredSelfNoop,
+               observation.routeToken?.connectionID == incarnation.connectionID
+            {
+                let invalidation = prepareRunCatalogObservation(
+                    runID: runID,
+                    routeToken: observation.routeToken,
+                    hasAgentSessionLink: nil,
+                    hasAnyActiveLink: observation.hasAnyActiveLink,
+                    hasActiveOutboundLink: observation.hasActiveOutboundLink,
+                    origin: .invalidation
+                )
+                Task {
+                    await deliverRunCatalogObservation(invalidation)
+                    await finishCatalogList(incarnation: incarnation, runID: runID, needsRelist: isEnabledState)
+                }
+            }
         }
         return completed.result
     }
@@ -746,6 +776,14 @@ extension ServerNetworkManager {
         guard listOwnerIsCurrent() else { throw MCPError.internalError(Self.runCatalogNotReadyDetail) }
         let returnedSessionLinkPresence = tools.contains { $0.name == MCPWindowToolName.agentSessionLink }
         let qualifiedOfferExpiry = offerRoute == sessionLinkGrantSnapshot?.routeToken ? offerExpiresAt : nil
+        #if DEBUG
+            if sessionLinkGrantSnapshot?.routeToken == nil,
+               let beforeRoutelessCompletion = debugBeforeRoutelessCatalogListCompletionForTesting
+            {
+                debugBeforeRoutelessCatalogListCompletionForTesting = nil
+                await beforeRoutelessCompletion()
+            }
+        #endif
         let completion = try await completeRunCatalogObservation(
             connectionID: connectionID,
             incarnation: incarnation,
@@ -773,7 +811,8 @@ extension ServerNetworkManager {
             runID: offerRunID,
             shapingRoute: sessionLinkGrantSnapshot?.routeToken,
             advertisementRevision: advertisementRevision,
-            offerExpiresAt: qualifiedOfferExpiry
+            offerExpiresAt: qualifiedOfferExpiry,
+            catalogStartProjectionRevision: catalogStartProjectionRevision ?? 0
         )
     }
 

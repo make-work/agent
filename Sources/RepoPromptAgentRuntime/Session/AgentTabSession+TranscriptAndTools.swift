@@ -214,9 +214,28 @@ package extension AgentTabSession {
     /// Peer disclosure uses only live full-detail source, never the UI window or canonical preview.
     /// The staged suffix stays indexed: losing a candidate needs no edit or second invalidation.
     var latestPeerAssistantText: String? {
-        let end = quietDisplayCandidate.map { quietSourceSuffix(in: items, startKey: $0.startKey).startIndex } ?? items.endIndex
-        guard let position = peerAssistantPositions.integerLessThan(end) else { return nil }
+        let position: Int?
+        if let candidate = quietDisplayCandidate {
+            if let cached = stagedPeerAssistantPosition, cached.startKey == candidate.startKey {
+                position = cached.position
+            } else {
+                let end = quietSourceSuffix(in: items, startKey: candidate.startKey).startIndex
+                position = peerAssistantPositions.integerLessThan(end)
+            }
+        } else {
+            position = peerAssistantPositions.last
+        }
+        guard let position else { return nil }
         return items[position].text
+    }
+
+    func refreshStagedPeerAssistantPosition() {
+        guard let candidate = quietDisplayCandidate else {
+            stagedPeerAssistantPosition = nil
+            return
+        }
+        let end = quietSourceSuffix(in: items, startKey: candidate.startKey).startIndex
+        stagedPeerAssistantPosition = (candidate.startKey, peerAssistantPositions.integerLessThan(end))
     }
 
     nonisolated static func isFinishedPeerAssistant(_ item: AgentChatItem) -> Bool {
@@ -227,6 +246,11 @@ package extension AgentTabSession {
     private func updatePeerAssistantPosition(_ item: AgentChatItem, at index: Int) {
         if Self.isFinishedPeerAssistant(item) { peerAssistantPositions.insert(index) }
         else { peerAssistantPositions.remove(index) }
+        if let cached = stagedPeerAssistantPosition {
+            if item.sequenceIndex < cached.startKey { refreshStagedPeerAssistantPosition() }
+        } else if quietDisplayCandidate != nil {
+            refreshStagedPeerAssistantPosition()
+        }
     }
 
     /// Only structural source replacements and stamping carry quiet certificates. Group
@@ -234,7 +258,10 @@ package extension AgentTabSession {
     private func rebuildPeerAssistantPositions() {
         peerAssistantPositions.removeAll()
         stampedPeerAssistantPositions.removeAll()
-        guard var turnID = items.first?.id else { return }
+        guard var turnID = items.first?.id else {
+            refreshStagedPeerAssistantPosition()
+            return
+        }
         for (index, item) in items.enumerated() {
             if item.kind == .user { turnID = item.id }
             guard Self.isFinishedPeerAssistant(item) else { continue }
@@ -242,6 +269,7 @@ package extension AgentTabSession {
             if item.quietCheckInWakeID != nil { stampedPeerAssistantPositions[turnID, default: []].insert(index) }
         }
         reconcileStampedPeerAssistantPositions()
+        refreshStagedPeerAssistantPosition()
     }
 
     func reconcileStampedPeerAssistantPositions() {
@@ -261,6 +289,7 @@ package extension AgentTabSession {
         for positions in remaining.values {
             peerAssistantPositions.formUnion(positions)
         }
+        refreshStagedPeerAssistantPosition()
     }
 
     func rebuildSourceItemDerivedState(payloadUpdate: SourceItemPayloadUpdate = .rebuildFromSource) {
@@ -403,6 +432,7 @@ package extension AgentTabSession {
                 stampedPeerAssistantPositions[turnID, default: []].insert(index)
             }
         }
+        refreshStagedPeerAssistantPosition()
         transcript.turns[turnIndex].quietLocal = AgentTranscriptQuietLocalTurn(
             summary: nil, conclusionActivityID: baseline.conclusionActivityID, completedAt: baseline.completedAt
         )
