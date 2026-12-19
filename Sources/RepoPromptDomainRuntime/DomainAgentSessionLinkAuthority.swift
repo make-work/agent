@@ -1002,6 +1002,7 @@ package actor DomainAgentSessionLinkAuthority {
         package let communication: CommunicationEndpointSnapshot
         package let hasFullOutboundManageSurface: Bool
         package let messagesPeers: [DomainAgentSessionLinkMessagesPeer]
+        package let hasObservationOrNoticeProjection: Bool
     }
 
     /// Reads ONLY this exact endpoint's outbound links and bounded communication snapshot without
@@ -1036,11 +1037,15 @@ package actor DomainAgentSessionLinkAuthority {
             trackedPeerEndpoints: trackedPeerEndpoints,
             excludingReferences: excludingReferences
         )
+        let hasObservationOrNoticeProjection = !items.isEmpty
+            || targets[endpoint.sessionID] != nil
+            || !(recentRevocationNotices[endpoint]?.isEmpty ?? true)
         return PromptInventoryInputs(
             outbound: outbound,
             communication: comm,
             hasFullOutboundManageSurface: hasFullOutboundManageSurface,
-            messagesPeers: messagesPeers(for: endpoint)
+            messagesPeers: messagesPeers(for: endpoint),
+            hasObservationOrNoticeProjection: hasObservationOrNoticeProjection
         )
     }
 

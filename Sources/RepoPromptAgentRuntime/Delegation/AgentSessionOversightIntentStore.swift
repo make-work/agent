@@ -667,6 +667,50 @@ package actor AgentSessionOversightIntentStore {
         return enqueuePair(current, before: before, transitions: transitions, guards: guards, chainedAdd: true)
     }
 
+    /// Compensates a post-store-commit failure (such as a mid-save window close or deletion) in ONE
+    /// FIFO three-slot operation fenced on the exact minted tokens from the preceding commit.
+    /// Restores `targetSlots` (for ordinary captured closes preserving prior intent) or clears all
+    /// slots (when `targetSlots` is empty for non-parked closes, deletions, or empty starts).
+    package func compensatePairCommit(
+        canonical: AgentSessionOversightIntent,
+        expectedTokens: [AgentSessionOversightIntent: AgentSessionOversightIntentToken?],
+        targetSlots: [AgentSessionOversightIntent: AgentSessionOversightIntent]
+    ) -> AgentSessionOversightIntentMutationReceipt {
+        let before = storeRevision
+        guard let current = review(canonical) else {
+            return receipt(.blocked, before: before, transitions: [])
+        }
+        for slot in [current.forward, current.reverse, current.messages] {
+            let expected = expectedTokens[slot.key] ?? nil
+            guard slot.token == expected else {
+                return receipt(.tokenMismatch, before: before, transitions: [])
+            }
+        }
+        var transitions: [Transition] = []
+        var guards: [Intent] = []
+        for slot in [current.forward, current.reverse, current.messages] {
+            if let desired = targetSlots[slot.key] {
+                if slot.token?.pair.matchesValue(desired) == true { continue }
+                storeRevision &+= 1
+                let token = mint(desired)
+                removeToken(for: slot.key)
+                installToken(token)
+                assertions[desired, default: 0] &+= 1
+                transitions.append(.init(pair: desired, before: slot.token, after: token))
+            } else if let old = slot.token {
+                storeRevision &+= 1
+                removeToken(for: slot.key)
+                transitions.append(.init(pair: old.pair, before: old, after: nil))
+            } else if mode.performsProductionFileIO, slot.revision == nil, !slot.key.isMessages {
+                guards.append(slot.key)
+            }
+        }
+        guard !transitions.isEmpty else {
+            return receipt(.unchanged, before: before, transitions: [])
+        }
+        return enqueuePair(current, before: before, transitions: transitions, guards: guards, chainedAdd: true)
+    }
+
     private func enqueuePair(
         _ reviewed: AgentSessionLinkPairReview,
         before: UInt64,

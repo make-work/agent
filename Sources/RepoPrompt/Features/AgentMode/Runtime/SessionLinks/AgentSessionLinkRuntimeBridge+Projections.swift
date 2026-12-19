@@ -191,7 +191,8 @@ extension AgentSessionLinkRuntimeBridge {
         await enqueueProjectionRefresh(scope).value
     }
 
-    private func enqueueProjectionRefresh(_ scope: ProjectionRefreshScope) -> Task<Void, Never> {
+    @discardableResult
+    func enqueueProjectionRefresh(_ scope: ProjectionRefreshScope) -> Task<Void, Never> {
         pendingRefreshScope = pendingRefreshScope?.merged(with: scope) ?? scope
         if let refreshTask { return refreshTask }
         let task = Task { [weak self] in

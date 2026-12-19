@@ -534,8 +534,47 @@ enum AgentSessionLinkPeerCommunication {
         var task: Task<Void, Never>?
     }
 
+    private struct PublishedRevisionFloor: Equatable {
+        var communicationRevision: UInt64
+        var authorityRevision: UInt64
+    }
+
     private static var coalescedRefreshByBridge: [ObjectIdentifier: CoalescedRefreshState] = [:]
     private static var scopedConsentInstallTaskByBridge: [ObjectIdentifier: Task<Bool, Never>] = [:]
+    private static var publishedRevisionByBridge: [ObjectIdentifier: [DomainAgentSessionLinkEndpointIdentity: PublishedRevisionFloor]] = [:]
+
+    static func recordPublishedCommunicationRevision(
+        communicationRevision: UInt64,
+        authorityRevision: UInt64,
+        for endpoint: DomainAgentSessionLinkEndpointIdentity,
+        bridge: AgentSessionLinkRuntimeBridge
+    ) {
+        let key = ObjectIdentifier(bridge)
+        guard !bridge.isFrozenForTermination else {
+            publishedRevisionByBridge.removeValue(forKey: key)
+            return
+        }
+        var table = publishedRevisionByBridge[key] ?? [:]
+        if let existing = table[endpoint] {
+            table[endpoint] = PublishedRevisionFloor(
+                communicationRevision: max(existing.communicationRevision, communicationRevision),
+                authorityRevision: max(existing.authorityRevision, authorityRevision)
+            )
+        } else {
+            table[endpoint] = PublishedRevisionFloor(
+                communicationRevision: communicationRevision,
+                authorityRevision: authorityRevision
+            )
+        }
+        publishedRevisionByBridge[key] = table
+    }
+
+    private static func publishedCommunicationRevision(
+        for endpoint: DomainAgentSessionLinkEndpointIdentity,
+        bridge: AgentSessionLinkRuntimeBridge
+    ) -> PublishedRevisionFloor? {
+        publishedRevisionByBridge[ObjectIdentifier(bridge)]?[endpoint]
+    }
 
     /// Coalesces first-time scoped-consent + capability-elevation installation per bridge so a
     /// concurrent caller never observes `scopedLinkConsentInstalled == true` before elevation,
@@ -603,7 +642,8 @@ enum AgentSessionLinkPeerCommunication {
         endpoint: DomainAgentSessionLinkEndpointIdentity,
         snapshot: DomainAgentSessionLinkAuthority.CommunicationEndpointSnapshot?,
         queriedPeers: Set<DomainAgentSessionLinkEndpointIdentity>,
-        blockedBefore: Set<DomainAgentSessionLinkReference>
+        blockedBefore: Set<DomainAgentSessionLinkReference>,
+        authorityRevision: UInt64? = nil
     ) -> PostAwaitCommunicationCheck {
         let blockedNow = blockedRestoredReferences(for: endpoint.sessionID, bridge: bridge)
         let liveReducer = bridge.passiveNoticesByObserver[endpoint]
@@ -611,6 +651,12 @@ enum AgentSessionLinkPeerCommunication {
         let blockedDrifted = blockedNow != blockedBefore
         let revisionBehindReducer = if let liveReducer, let snapshot {
             snapshot.revision < liveReducer.communicationRevision
+        } else {
+            false
+        }
+        let revisionBehindPublished = if let floor = publishedCommunicationRevision(for: endpoint, bridge: bridge) {
+            (snapshot.map { $0.revision < floor.communicationRevision } ?? false)
+                || (authorityRevision.map { $0 < floor.authorityRevision } ?? false)
         } else {
             false
         }
@@ -626,7 +672,7 @@ enum AgentSessionLinkPeerCommunication {
         return PostAwaitCommunicationCheck(
             blockedNow: blockedNow,
             trackedNow: trackedNow,
-            isStale: blockedDrifted || revisionBehindReducer || unqueriedTrackedNeedsRequery
+            isStale: blockedDrifted || revisionBehindReducer || revisionBehindPublished || unqueriedTrackedNeedsRequery
         )
     }
 
@@ -643,6 +689,7 @@ enum AgentSessionLinkPeerCommunication {
         guard !endpoints.isEmpty else { return }
         let key = ObjectIdentifier(bridge)
         guard !bridge.isFrozenForTermination, bridge.host != nil else {
+            publishedRevisionByBridge.removeValue(forKey: key)
             if let existing = coalescedRefreshByBridge.removeValue(forKey: key) {
                 existing.pendingInvalidateByEndpoint.removeAll()
                 existing.remainingPassesByEndpoint.removeAll()
@@ -768,6 +815,14 @@ enum AgentSessionLinkPeerCommunication {
             blockedBefore: blockedBefore
         )
         guard initial.isStale else {
+            if let snapshot {
+                recordPublishedCommunicationRevision(
+                    communicationRevision: snapshot.revision,
+                    authorityRevision: bridge.menuCatalog?.authorityRevision ?? 0,
+                    for: endpoint,
+                    bridge: bridge
+                )
+            }
             return (snapshot, queriedBefore, blockedBefore)
         }
         let refreshed = await bridge.authority.communicationSnapshot(
@@ -793,6 +848,12 @@ enum AgentSessionLinkPeerCommunication {
             scheduleCoalescedCommunicationRefresh(bridge: bridge, for: [endpoint], invalidateCatalog: true)
             return nil
         }
+        recordPublishedCommunicationRevision(
+            communicationRevision: refreshed.revision,
+            authorityRevision: bridge.menuCatalog?.authorityRevision ?? 0,
+            for: endpoint,
+            bridge: bridge
+        )
         return (refreshed, initial.trackedNow, initial.blockedNow)
     }
 
@@ -826,8 +887,14 @@ enum AgentSessionLinkPeerCommunication {
         for endpoints: Set<DomainAgentSessionLinkEndpointIdentity>,
         invalidateCatalog: Bool
     ) async -> Set<DomainAgentSessionLinkEndpointIdentity> {
-        guard !endpoints.isEmpty, !bridge.isFrozenForTermination, let host = bridge.host else { return [] }
+        guard !endpoints.isEmpty, !bridge.isFrozenForTermination, let host = bridge.host else {
+            if bridge.isFrozenForTermination {
+                publishedRevisionByBridge.removeValue(forKey: ObjectIdentifier(bridge))
+            }
+            return []
+        }
         var needsFollowUp: Set<DomainAgentSessionLinkEndpointIdentity> = []
+        var mixedSessionIDsNeedingCatalogRefresh: Set<UUID> = []
         for endpoint in endpoints {
             guard !bridge.isFrozenForTermination, bridge.host === host else { return [] }
             var blocked = blockedRestoredReferences(for: endpoint.sessionID, bridge: bridge)
@@ -865,7 +932,8 @@ enum AgentSessionLinkPeerCommunication {
                     endpoint: endpoint,
                     snapshot: effectiveComm,
                     queriedPeers: queriedPeers,
-                    blockedBefore: blocked
+                    blockedBefore: blocked,
+                    authorityRevision: fetched.outbound.authorityRevision
                 )
                 if !check.isStale {
                     resolvedInputs = fetched
@@ -878,6 +946,20 @@ enum AgentSessionLinkPeerCommunication {
                 }
             }
             guard let inputs = resolvedInputs else { continue }
+            let effectiveComm = inputs.communication
+            if let floor = publishedCommunicationRevision(for: endpoint, bridge: bridge),
+               effectiveComm.revision < floor.communicationRevision
+               || inputs.outbound.authorityRevision < floor.authorityRevision
+            {
+                needsFollowUp.insert(endpoint)
+                continue
+            }
+            recordPublishedCommunicationRevision(
+                communicationRevision: effectiveComm.revision,
+                authorityRevision: inputs.outbound.authorityRevision,
+                for: endpoint,
+                bridge: bridge
+            )
             let previousMessagesPeers = bridge.cachedMessagesPeersByEndpoint[endpoint] ?? []
             let messagesPeersChanged = previousMessagesPeers != inputs.messagesPeers
             if inputs.messagesPeers.isEmpty {
@@ -885,7 +967,6 @@ enum AgentSessionLinkPeerCommunication {
             } else {
                 bridge.cachedMessagesPeersByEndpoint[endpoint] = inputs.messagesPeers
             }
-            let effectiveComm = inputs.communication
             guard let currentCandidate = host.agentSessionLinkCandidate(for: endpoint, includeLocation: false) else {
                 continue
             }
@@ -910,8 +991,12 @@ enum AgentSessionLinkPeerCommunication {
             )
             host.agentSessionLinkPublishPromptInventory(inventory, to: endpoint)
             if messagesPeersChanged {
-                if bridge.menuCatalog?.endpoints.contains(endpoint) == true {
-                    await bridge.requestProjectionRefresh(.sessions([endpoint.sessionID]))
+                let needsCatalogRefresh = inputs.hasObservationOrNoticeProjection
+                    || bridge.menuCatalog?.endpoints.contains(endpoint) == true
+                    || bridge.knownObserverEndpoints.contains(endpoint)
+                    || bridge.knownTargetEndpoints.contains(endpoint)
+                if needsCatalogRefresh {
+                    mixedSessionIDsNeedingCatalogRefresh.insert(endpoint.sessionID)
                 } else {
                     let candidatesByEndpoint = Dictionary(
                         flatCandidates.map { ($0.domainEndpoint, $0) },
@@ -986,6 +1071,9 @@ enum AgentSessionLinkPeerCommunication {
                     host.agentSessionLinkPublishPassiveStatusNotices(nextSnapshot, to: endpoint)
                 }
             }
+        }
+        if !mixedSessionIDsNeedingCatalogRefresh.isEmpty, !bridge.isFrozenForTermination {
+            _ = bridge.enqueueProjectionRefresh(.sessions(mixedSessionIDsNeedingCatalogRefresh))
         }
         return needsFollowUp
     }

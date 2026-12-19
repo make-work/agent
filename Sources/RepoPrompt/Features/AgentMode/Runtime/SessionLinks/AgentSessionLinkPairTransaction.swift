@@ -113,6 +113,10 @@ enum AgentSessionLinkPairTransaction {
         /// Deterministic test seam invoked immediately before live pair commit (after seeding)
         /// so tests can inject activation failures or endpoint drift and verify durable consistency.
         static var test_beforeLivePairActivation: (@MainActor () async -> Void)?
+        /// Deterministic test seam invoked immediately after Phase 4's `store.pairReview` await
+        /// and before the final `disclosuresStillMatch` check so tests can verify post-store-await
+        /// Full Access and independent scope drift is rejected before live commit.
+        static var test_afterPhase4StoreReviewBeforeDisclosureCheck: (@MainActor () async -> Void)?
         /// Deterministic test seam invoked immediately after live `commitPairEdit` and before
         /// `store.confirmPair` so tests can inject a mid-commit window close or store drift.
         static var test_afterLivePairCommitBeforeStore: (@MainActor () async -> Void)?
@@ -553,6 +557,7 @@ enum AgentSessionLinkPairTransaction {
     private enum StepOutcome<Value> {
         case ok(Value)
         case done(AgentSessionLinkPairMutationOutcome)
+        case compensatedAfterCommit(AgentSessionLinkPairMutationOutcome)
     }
 
     private struct EndpointPair: Hashable {
@@ -774,12 +779,31 @@ enum AgentSessionLinkPairTransaction {
                         return .done(.stale(refreshed: refreshed, message: AgentSessionLinkPairEditorCopy.staleEditMessage))
                     }
                 }
+                #if DEBUG
+                    await test_afterPhase4StoreReviewBeforeDisclosureCheck?()
+                #endif
                 // Revalidate Full Access and independent scope disclosures AFTER all pre-commit
                 // awaits so drift arriving across actor hops is rejected for fresh review.
                 guard disclosuresStillMatch(snapshot: snapshot, bridge: bridge) else {
                     await bridge.authority.abandonPairEdit(reservation)
                     let refreshed = try? await prepare(first: first, second: second, bridge: bridge).get()
                     return .done(.stale(refreshed: refreshed, message: AgentSessionLinkPairEditorCopy.staleEditMessage))
+                }
+
+                // Capture prior bookkeeping and saved slot targets BEFORE `commitPairEdit` so
+                // post-commit compensation can honor ordinary captured close, explicit deletion,
+                // non-parked close, and rejected-receipt preservation under exact token fences.
+                let priorBookkeepingByReference: [DomainAgentSessionLinkReference: AgentSessionLinkRuntimeBridge.ReferenceBookkeeping] =
+                    Dictionary(uniqueKeysWithValues: snapshot.pairState.grants.values.compactMap { grant in
+                        bridge.bookkeepingByReference[grant.reference].map { (grant.reference, $0) }
+                    })
+                var priorTargetSlots: [AgentSessionOversightIntent: AgentSessionOversightIntent] = [:]
+                if let reviewed = snapshot.pairReview {
+                    for slot in [reviewed.forward, reviewed.reverse, reviewed.messages] {
+                        if let pair = slot.token?.pair {
+                            priorTargetSlots[slot.key] = pair
+                        }
+                    }
                 }
 
                 // Register provisional bookkeeping BEFORE `commitPairEdit` so any concurrent
@@ -797,10 +821,11 @@ enum AgentSessionLinkPairTransaction {
                     )
                 }
                 for entry in provisionalAdditions {
+                    let provisionalAssertion = (snapshot.pairAssertions?.slots[entry.intent]?.assertion ?? 0) &+ 1
                     bridge.bookkeepingByReference[entry.reference] = AgentSessionLinkRuntimeBridge.ReferenceBookkeeping(
                         pair: entry.intent,
                         token: nil,
-                        assertionGeneration: nil,
+                        assertionGeneration: provisionalAssertion,
                         observerEndpoint: entry.observer,
                         targetEndpoint: entry.target,
                         restoration: nil
@@ -842,21 +867,222 @@ enum AgentSessionLinkPairTransaction {
                 }
 
                 @MainActor
-                func compensateLiveAdditions() async {
+                func priorPreservesOrdinaryClose() -> Bool {
+                    let deleted = AgentSessionDeletionRegistry.shared.blocksNewOversight(sessionID: first.sessionID)
+                        || AgentSessionDeletionRegistry.shared.blocksNewOversight(sessionID: second.sessionID)
+                    guard !deleted, !priorBookkeepingByReference.isEmpty else { return false }
+                    return priorBookkeepingByReference.contains { reference, bookkeeping in
+                        bridge.launchCoordinator?.preservesClosedReference(
+                            reference,
+                            pair: bookkeeping.pair,
+                            token: bookkeeping.token,
+                            assertedAt: bookkeeping.assertionGeneration
+                        ) == true
+                    }
+                }
+
+                @MainActor
+                func revokeProvisionalAndSettleRemovals(
+                    stillObserving: Set<EndpointPair> = []
+                ) async {
                     for entry in provisionalAdditions {
                         bridge.bookkeepingByReference.removeValue(forKey: entry.reference)
                         await bridge.revoke(reference: entry.reference, settlesDurableIntent: false)
                     }
-                    await bridge.invalidateToolAdvertisement(forObserverSession: first.sessionID)
-                    await bridge.invalidateToolAdvertisement(forObserverSession: second.sessionID)
-                    await bridge.requestProjectionRefresh(.sessions([first.sessionID, second.sessionID]))
+                    await settlePairRevocations(
+                        committed.revocations,
+                        stillObserving: stillObserving,
+                        bridge: bridge
+                    )
                 }
 
-                // If a window closed or endpoint retired across the `commitPairEdit` hop, do NOT
-                // persist stale rights to the durable store; compensate any surviving live grants.
+                @MainActor
+                func refreshPostCompensationSurfaces() async {
+                    await bridge.invalidateToolAdvertisement(forObserverSession: first.sessionID)
+                    await bridge.invalidateToolAdvertisement(forObserverSession: second.sessionID)
+                    await bridge.refreshCommunicationEligibility(for: [first.sessionID, second.sessionID])
+                    await bridge.requestProjectionRefresh(.sessions([first.sessionID, second.sessionID]))
+                    await pruneMessagesEndpoints([first, second], bridge: bridge)
+                    await bridge.refreshCommunicationProjection(for: [first, second], invalidateCatalog: false)
+                }
+
+                @MainActor
+                func restoreStillAuthorizedPriorGrantsIfLive() async {
+                    guard !bridge.isFrozenForTermination,
+                          bridge.host === host,
+                          !bridge.isRetiringEndpoint(in: canonical),
+                          host.agentSessionLinkCandidate(for: first, includeLocation: false) != nil,
+                          host.agentSessionLinkCandidate(for: second, includeLocation: false) != nil,
+                          let store = bridge.intentStore,
+                          let reviewed = snapshot.pairReview
+                    else {
+                        await revokeProvisionalAndSettleRemovals()
+                        return
+                    }
+                    let abKey = AgentSessionOversightIntent(observerSessionID: first.sessionID, targetSessionID: second.sessionID)
+                    let baKey = AgentSessionOversightIntent(observerSessionID: second.sessionID, targetSessionID: first.sessionID)
+                    let abSlot = reviewed.forward.key.observerSessionID == first.sessionID ? reviewed.forward : reviewed.reverse
+                    let baSlot = reviewed.forward.key.observerSessionID == second.sessionID ? reviewed.forward : reviewed.reverse
+                    let msgSlot = reviewed.messages
+
+                    var restoreFirst: DomainAgentSessionLinkLevel?
+                    var restoreSecond: DomainAgentSessionLinkLevel?
+                    var restoreMessages = false
+                    var verifiedTokens: [AgentSessionOversightIntent: (token: AgentSessionOversightIntentToken, assertion: UInt64)] = [:]
+
+                    for (key, slot, kind) in [
+                        (abKey, abSlot, 0),
+                        (baKey, baSlot, 1),
+                        (canonical.messagesKey, msgSlot, 2)
+                    ] {
+                        guard let expectedToken = slot.token else { continue }
+                        let expectedAssertion = snapshot.pairAssertions?.slots[key]?.assertion
+                        let currentToken = await store.token(for: key)
+                        let currentAssertion = await store.assertionGeneration(for: key)
+                        guard currentToken == expectedToken,
+                              expectedAssertion == nil || currentAssertion == expectedAssertion
+                        else { continue }
+                        verifiedTokens[key] = (expectedToken, currentAssertion)
+                        if kind == 0 {
+                            restoreFirst = expectedToken.pair.level
+                        } else if kind == 1 {
+                            restoreSecond = expectedToken.pair.level
+                        } else {
+                            restoreMessages = true
+                        }
+                    }
+
+                    var preservedObserving: Set<EndpointPair> = []
+                    if let level = restoreFirst, level == .observe || level == .manage {
+                        preservedObserving.insert(EndpointPair(observer: first, target: second))
+                    }
+                    if let level = restoreSecond, level == .observe || level == .manage {
+                        preservedObserving.insert(EndpointPair(observer: second, target: first))
+                    }
+                    await revokeProvisionalAndSettleRemovals(stillObserving: preservedObserving)
+
+                    guard restoreFirst != nil || restoreSecond != nil || restoreMessages else { return }
+                    await bridge.refreshCommunicationEligibility(for: [first.sessionID, second.sessionID])
+                    guard let currentState = await bridge.authority.pairState(between: first, and: second),
+                          bridge.communicationEndpointsMatch(currentState)
+                    else { return }
+                    let targetFirst = restoreFirst ?? .messages
+                    let targetSecond = restoreSecond ?? .messages
+                    guard let restoreRes = try? await bridge.authority.reservePairEdit(
+                        expected: currentState,
+                        edit: .confirm(first: targetFirst, second: targetSecond)
+                    ) else { return }
+
+                    var restoreSeeds: [UUID: DomainAgentSessionLinkObservationSeed] = [:]
+                    var restoreSeededTargets: [UUID: (candidate: AgentSessionLinkEndpointCandidate, seed: DomainAgentSessionObservationSnapshot, sequence: UInt64, runFacts: AgentRunQuietFacts?)] = [:]
+                    for addition in restoreRes.additions where addition.level == .observe || addition.level == .manage {
+                        guard let liveTarget = host.agentSessionLinkCandidate(for: addition.target, includeLocation: true),
+                              host.agentSessionLinkCandidate(for: addition.observer, includeLocation: true) != nil
+                        else {
+                            await bridge.authority.abandonPairEdit(restoreRes)
+                            return
+                        }
+                        let seed = host.agentSessionLinkObservationSnapshot(for: liveTarget)
+                        let runFacts = host.agentSessionLinkRunFacts(for: liveTarget, capturedStatus: seed.status)
+                        let sequence = bridge.allocateSourcePublicationSequence(for: addition.target.sessionID)
+                        restoreSeeds[addition.linkID] = DomainAgentSessionLinkObservationSeed(
+                            endpoint: addition.target,
+                            snapshot: seed,
+                            sourcePublicationSequence: sequence,
+                            runFacts: runFacts
+                        )
+                        restoreSeededTargets[addition.linkID] = (liveTarget, seed, sequence, runFacts)
+                    }
+
+                    guard let restoredCommit = try? await bridge.authority.commitPairEdit(
+                        restoreRes,
+                        seeds: restoreSeeds
+                    ) else {
+                        await bridge.authority.abandonPairEdit(restoreRes)
+                        return
+                    }
+                    for addition in restoreRes.additions {
+                        let ref = AgentSessionLinkRuntimeBridge.reference(for: addition)
+                        let intent = AgentSessionOversightIntent(
+                            observerSessionID: addition.observer.sessionID,
+                            targetSessionID: addition.target.sessionID,
+                            level: addition.level ?? .messages
+                        )
+                        let verified = verifiedTokens[intent]
+                        bridge.bookkeepingByReference[ref] = AgentSessionLinkRuntimeBridge.ReferenceBookkeeping(
+                            pair: intent,
+                            token: verified?.token,
+                            assertionGeneration: verified?.assertion,
+                            observerEndpoint: addition.observer,
+                            targetEndpoint: addition.target,
+                            restoration: nil
+                        )
+                    }
+                    for activation in restoredCommit.activations {
+                        bridge.knownObserverEndpoints.insert(activation.grant.observer)
+                        bridge.knownTargetEndpoints.insert(activation.grant.target)
+                        if let seeded = restoreSeededTargets[activation.grant.id] {
+                            if activation.installsTargetObservation {
+                                bridge.lastPublishedSnapshotBySession[activation.grant.target.sessionID] = seeded.seed
+                                let initialFrame = seeded.runFacts?.supplementalNeedsUser == nil
+                                    ? nil
+                                    : AgentSessionLinkRuntimeBridge.TargetPublicationFrame(
+                                        endpoint: activation.grant.target,
+                                        sourceSequence: seeded.sequence,
+                                        snapshot: seeded.seed,
+                                        runFacts: seeded.runFacts
+                                    )
+                                bridge.installObservation(
+                                    for: seeded.candidate,
+                                    initialActivity: seeded.seed.lastActivityAt,
+                                    initialFrame: initialFrame
+                                )
+                            } else if bridge.chains[activation.grant.target.sessionID] == nil {
+                                bridge.lastPublishedSnapshotBySession.removeValue(forKey: activation.grant.target.sessionID)
+                                bridge.installObservation(for: seeded.candidate, initialActivity: seeded.seed.lastActivityAt)
+                                bridge.publishTargetSnapshot(forTargetSession: activation.grant.target.sessionID)
+                            }
+                        }
+                    }
+                    if restoredCommit.state.grants[.messages(restoredCommit.state.key)] != nil {
+                        bridge.knownMessagesEndpoints.formUnion([first, second])
+                    }
+                }
+
+                // If a window closed, endpoint retired, or bridge froze across `commitPairEdit`,
+                // do NOT persist the new edit; settle all removals and apply the exact lifetime
+                // policy to detached prior grants (preserving ordinary captured close / quit,
+                // retiring on non-parked close or deletion).
                 guard await additionsRemainLive() else {
-                    await compensateLiveAdditions()
-                    return .done(.failed(message: AgentSessionLinkResolveFailure.closing.uiMessage))
+                    let isFrozen = bridge.isFrozenForTermination
+                    let preservesPrior = !isFrozen && priorPreservesOrdinaryClose()
+                    await revokeProvisionalAndSettleRemovals()
+                    if !isFrozen, !preservesPrior, let store = bridge.intentStore {
+                        for notice in committed.revocations {
+                            let ref = DomainAgentSessionLinkReference(linkID: notice.linkID, generation: notice.generation)
+                            guard let prior = priorBookkeepingByReference[ref], let token = prior.token else { continue }
+                            let removal = await store.remove(
+                                prior.pair,
+                                ifCurrent: token,
+                                assertedAt: prior.assertionGeneration
+                            )
+                            if removal.outcome == .applied {
+                                let assertion = await store.assertionGeneration(for: prior.pair)
+                                bridge.launchCoordinator?.noteRevocation(
+                                    pair: prior.pair,
+                                    assertedAt: assertion,
+                                    preservesIntent: false
+                                )
+                            }
+                        }
+                    }
+                    if !isFrozen {
+                        await refreshPostCompensationSurfaces()
+                    }
+                    let message = isFrozen
+                        ? AgentSessionOversightPersistenceCopy.shutdownBeforeInsert
+                        : AgentSessionLinkResolveFailure.closing.uiMessage
+                    return .compensatedAfterCommit(.failed(message: message))
                 }
 
                 // Live activation succeeded and endpoints are still live; now persist all three
@@ -886,28 +1112,22 @@ enum AgentSessionLinkPairTransaction {
                                 : .blocked(receipt.saveError ?? "Live link applied; continuity saving failed. It is not durable or shared.")
                             bridge.publishPersistencePresentation()
                         }
-                        for transition in receipt.transitions {
-                            let assertion = await store.assertionGeneration(for: transition.pair)
-                            bridge.launchCoordinator?.noteInteractiveTokenChange(
-                                pair: transition.pair,
-                                token: transition.after,
-                                assertedAt: assertion
-                            )
-                        }
                     case .tokenMismatch:
-                        await compensateLiveAdditions()
+                        await restoreStillAuthorizedPriorGrantsIfLive()
+                        await refreshPostCompensationSurfaces()
                         bridge.persistencePresentation.availability = .blocked(
                             receipt.saveError ?? AgentSessionOversightPersistenceCopy.addWriteFailed
                         )
                         bridge.publishPersistencePresentation()
                         let refreshed = try? await prepare(first: first, second: second, bridge: bridge).get()
-                        return .done(.stale(refreshed: refreshed, message: AgentSessionLinkPairEditorCopy.staleEditMessage))
+                        return .compensatedAfterCommit(.stale(refreshed: refreshed, message: AgentSessionLinkPairEditorCopy.staleEditMessage))
                     case .writeFailed, .blocked, .absent:
-                        await compensateLiveAdditions()
+                        await restoreStillAuthorizedPriorGrantsIfLive()
+                        await refreshPostCompensationSurfaces()
                         let errorMessage = receipt.saveError ?? AgentSessionOversightPersistenceCopy.addWriteFailed
                         bridge.persistencePresentation.availability = .blocked(errorMessage)
                         bridge.publishPersistencePresentation()
-                        return .done(.failed(message: errorMessage))
+                        return .compensatedAfterCommit(.failed(message: errorMessage))
                     }
                 }
 
@@ -930,15 +1150,46 @@ enum AgentSessionLinkPairTransaction {
                     )
                 }
 
-                // Recheck after the store/bookkeeping hops: if a window closed mid-save (while
-                // provisional bookkeeping still lacked the minted tokens), retire the newly minted
-                // durable tokens and live additions rather than returning `.applied` with stale rights.
+                // Recheck after the store/bookkeeping hops:
+                // - Frozen termination preserves the already-committed durable edit and succeeds honestly.
+                // - Non-frozen close/deletion runs ONE token-fenced three-slot compensation restoring
+                //   prior saved slots on ordinary captured close or clearing all slots on non-parked
+                //   close, explicit deletion, or empty start.
                 if await !additionsRemainLive() {
-                    if !bridge.isFrozenForTermination, let store, let receipt = storeReceipt {
+                    if bridge.isFrozenForTermination {
+                        await settlePairRevocations(
+                            committed.revocations,
+                            stillObserving: Set(committed.activations.map { EndpointPair(observer: $0.grant.observer, target: $0.grant.target) })
+                                .union(committed.state.grants.values.filter(\.isObservation).map { EndpointPair(observer: $0.observer, target: $0.target) }),
+                            bridge: bridge
+                        )
+                        return .compensatedAfterCommit(.applied)
+                    }
+                    let preservesPrior = priorPreservesOrdinaryClose()
+                    if let store, let receipt = storeReceipt {
+                        var expectedTokens: [AgentSessionOversightIntent: AgentSessionOversightIntentToken?] = [:]
+                        if let reviewed = snapshot.pairReview {
+                            expectedTokens[reviewed.forward.key] = reviewed.forward.token
+                            expectedTokens[reviewed.reverse.key] = reviewed.reverse.token
+                            expectedTokens[reviewed.messages.key] = reviewed.messages.token
+                        }
                         for transition in receipt.transitions {
-                            if let minted = transition.after {
-                                _ = await store.remove(transition.pair, ifCurrent: minted)
-                                let assertion = await store.assertionGeneration(for: transition.pair)
+                            expectedTokens[transition.pair] = transition.after
+                        }
+                        let compReceipt = await store.compensatePairCommit(
+                            canonical: canonical,
+                            expectedTokens: expectedTokens,
+                            targetSlots: preservesPrior ? priorTargetSlots : [:]
+                        )
+                        for transition in compReceipt.transitions {
+                            let assertion = await store.assertionGeneration(for: transition.pair)
+                            if let after = transition.after {
+                                bridge.launchCoordinator?.noteInteractiveTokenChange(
+                                    pair: transition.pair,
+                                    token: after,
+                                    assertedAt: assertion
+                                )
+                            } else {
                                 bridge.launchCoordinator?.noteRevocation(
                                     pair: transition.pair,
                                     assertedAt: assertion,
@@ -947,8 +1198,20 @@ enum AgentSessionLinkPairTransaction {
                             }
                         }
                     }
-                    await compensateLiveAdditions()
-                    return .done(.failed(message: AgentSessionLinkResolveFailure.closing.uiMessage))
+                    await revokeProvisionalAndSettleRemovals()
+                    await refreshPostCompensationSurfaces()
+                    return .compensatedAfterCommit(.failed(message: AgentSessionLinkResolveFailure.closing.uiMessage))
+                }
+
+                if let store, let receipt = storeReceipt {
+                    for transition in receipt.transitions {
+                        let assertion = await store.assertionGeneration(for: transition.pair)
+                        bridge.launchCoordinator?.noteInteractiveTokenChange(
+                            pair: transition.pair,
+                            token: transition.after,
+                            assertedAt: assertion
+                        )
+                    }
                 }
                 return .ok(committed)
             }
@@ -960,6 +1223,16 @@ enum AgentSessionLinkPairTransaction {
         case let .done(outcome):
             host.agentSessionLinkReleasePromptInventoryHold(firstHold, for: first, publishing: nil)
             host.agentSessionLinkReleasePromptInventoryHold(secondHold, for: second, publishing: nil)
+            return outcome
+        case let .compensatedAfterCommit(outcome):
+            if firstHold != nil {
+                let prompt = await bridge.buildPromptInventory(for: first)
+                host.agentSessionLinkReleasePromptInventoryHold(firstHold, for: first, publishing: prompt)
+            }
+            if secondHold != nil {
+                let prompt = await bridge.buildPromptInventory(for: second)
+                host.agentSessionLinkReleasePromptInventoryHold(secondHold, for: second, publishing: prompt)
+            }
             return outcome
         }
 
@@ -1186,7 +1459,7 @@ enum AgentSessionLinkPairTransaction {
         switch liveAndDurable {
         case let .ok(value):
             result = value
-        case let .done(outcome):
+        case let .done(outcome), let .compensatedAfterCommit(outcome):
             return outcome
         }
 
@@ -1260,6 +1533,12 @@ enum AgentSessionLinkPairTransaction {
     ) async {
         for endpoint in endpoints {
             let inputs = await bridge.authority.projectionInputs(forEndpoint: endpoint)
+            AgentSessionLinkPeerCommunication.recordPublishedCommunicationRevision(
+                communicationRevision: inputs.communication?.communicationRevision ?? 0,
+                authorityRevision: inputs.outbound.authorityRevision,
+                for: endpoint,
+                bridge: bridge
+            )
             if inputs.messagesPeers.isEmpty {
                 bridge.knownMessagesEndpoints.remove(endpoint)
                 bridge.cachedMessagesPeersByEndpoint.removeValue(forKey: endpoint)
