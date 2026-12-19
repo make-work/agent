@@ -420,15 +420,17 @@ extension ServerNetworkManager {
         // Reread the link authority and requalify the host inputs. A revocation, rebind or
         // activation change must not qualify an earlier sample.
         let finalSnapshot = await liveSessionLinkGrantSnapshot(connectionID: connectionID, startup: startup)
+        let computedSurface = await expectedSessionLinkCatalogSurface(connectionID: connectionID, snapshot: finalSnapshot, startup: startup)
+        #if DEBUG
+            await debugAfterExpectedCatalogSurfaceForTesting?()
+        #endif
+        // Check authority after shaping. MainActor publication can lag an unlink, and
+        // activation keeps the same oversight fingerprint even when self_noop disappears.
         let currentOfferInputs: MCPRunCatalogOfferInputs? = if let route = finalSnapshot?.routeToken {
             await runCatalogOfferInputs(route: route)
         } else {
             nil
         }
-        let computedSurface = await expectedSessionLinkCatalogSurface(connectionID: connectionID, snapshot: finalSnapshot, startup: startup)
-        #if DEBUG
-            await debugAfterExpectedCatalogSurfaceForTesting?()
-        #endif
         guard runCatalogSocketIsCurrent(incarnation) else { return .init(needsRelist: false) }
         guard runIDByConnectionID[connectionID] == runID else {
             return .init(needsRelist: false, requiresRetry: !synthetic)
@@ -483,8 +485,13 @@ extension ServerNetworkManager {
         // A relist can record late evidence and request repair. The first response must
         // already be current, since a client may never relist. Reject before staging
         // any publication so the existing admission-bounded retry reshapes the result.
-        if firstList, !catalogIsCurrent || !membershipAgrees || returnedSurface != computedSurface {
-            return .init(needsRelist: false, requiresRetry: true)
+        if firstList {
+            guard catalogIsCurrent, membershipAgrees, returnedSurface == computedSurface,
+                  let offerInputs, let currentOfferInputs,
+                  offerInputs.outboundRevision == currentOfferInputs.outboundRevision,
+                  offerInputs.inboundRevision == currentOfferInputs.inboundRevision,
+                  offerInputs.communicationRevision == currentOfferInputs.communicationRevision
+            else { return .init(needsRelist: false, requiresRetry: true) }
         }
         // The currently authoritative successor may replace a preserved unready predecessor.
         // A late predecessor completion still fails `routeIsCurrent` and cannot overwrite a

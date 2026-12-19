@@ -517,6 +517,58 @@ final class MCPToolCatalogReadinessTests: XCTestCase {
             }
         }
 
+        func testActivatedOverseerFirstListDropsSelfNoopBeforeUnlinkPublication() async throws {
+            try await withRestoredAgent(outbound: true, activateOverseer: true) { client, bindings, _, reference in
+                let grant = try XCTUnwrap(reference)
+                let sample = try XCTUnwrap(bindings.startupCatalogs.withLock { $0.values.first })
+                XCTAssertNotNil(sample.roles.bootstrapState?.activation)
+                let route = sample.route
+                let manager = ServerNetworkManager.shared
+                let gate = MCPReadinessTestGate()
+                await manager.debugSetReturnedCatalogToolsForTesting { tools, outbound in
+                    XCTAssertTrue(outbound)
+                    XCTAssertTrue(tools.contains { $0.name == MCPWindowToolName.selfNoop })
+                    return tools
+                }
+                await manager.debugSetAfterExpectedCatalogSurfaceForTesting { await gate.arriveAndWait() }
+                let request = Task.detached { try await client.request(method: "tools/list", params: [:], timeoutSeconds: 5) }
+                let entered = await gate.waitUntilEntered(timeout: .seconds(3))
+                await manager.debugSetReturnedCatalogToolsForTesting(nil)
+                await manager.debugSetAfterExpectedCatalogSurfaceForTesting(nil)
+                XCTAssertTrue(entered)
+
+                // Revoke at the authority while the MainActor change feed and bridge
+                // reconciliation cannot publish a new watermark until the wire reply.
+                let bridge = AgentSessionLinkRuntimeBridge.shared
+                let bookkeeping = bridge.bookkeepingByReference
+                let finished = DispatchSemaphore(value: 0)
+                let unlink = Task.detached {
+                    defer { finished.signal() }
+                    let watermark = await manager.debugRunCatalogCausalWatermark(for: route.runID)
+                    let disposition = await AgentSessionLinkRuntimeBridge.sharedLinkAuthority.revoke(
+                        linkID: grant.linkID, generation: grant.generation, reason: .userRequested
+                    )
+                    let current = await manager.debugRunCatalogCausalWatermark(for: route.runID)
+                    XCTAssertNotNil(watermark)
+                    XCTAssertEqual(current, watermark)
+                    await gate.release()
+                    _ = await request.result
+                    return disposition
+                }
+                XCTAssertTrue(Self.stallMainActorUntilFirstListCompletes(finished))
+                guard case let .revoked(notice) = await unlink.value else { return XCTFail("Expected a live outbound link") }
+                await bridge.reconcile(after: [notice], capturedBookkeeping: bookkeeping)
+                let response = try await request.value
+                let object = try MCPExportWatchdogIntegrationTests.responseObject(from: response)
+                let tools = try XCTUnwrap((object["result"] as? [String: Any])?["tools"] as? [[String: Any]])
+                let names = Set(tools.compactMap { $0["name"] as? String })
+                XCTAssertTrue(names.contains(MCPWindowToolName.agentSessionLink))
+                XCTAssertFalse(names.contains(MCPWindowToolName.selfNoop))
+                let success = await manager.runCatalogListSuccessByConnectionID[route.connectionID]
+                XCTAssertEqual(success, .init(socket: sample.socket, runID: route.runID))
+            }
+        }
+
         func testOnlyDisplacedStartupMappingIsWithdrawnEvenAfterRestoration() async throws {
             try await withRestoredAgent(outbound: false) { _, bindings, _, _ in
                 let sample = try XCTUnwrap(bindings.startupCatalogs.withLock { $0.values.first })
@@ -549,7 +601,7 @@ final class MCPToolCatalogReadinessTests: XCTestCase {
         private enum ProbeExit: Error { case completed }
 
         private func withRestoredAgent(
-            outbound: Bool,
+            outbound: Bool, activateOverseer: Bool = false,
             probe: @escaping @MainActor @Sendable (PersistentMCPTestSocketClient, MCPRunRouteBindings, AgentTabSession, DomainAgentSessionLinkReference?) async throws -> Void
         ) async throws {
             try await MCPSharedServerTestLease.shared.withLease { lease in
@@ -596,6 +648,10 @@ final class MCPToolCatalogReadinessTests: XCTestCase {
                     if outbound {
                         _ = await vm.ensureSessionReady(tabID: target.id, expectedWorkspaceID: workspace.id)
                         let observer = try AgentSessionLinkEndpointTestSupport.endpoint(vm, tabID: context.tabID)
+                        if activateOverseer {
+                            let state = try XCTUnwrap(vm.linkExecutionRuntime.agentSessionLinkBootstrapState(for: observer))
+                            XCTAssertTrue(vm.agentSessionLinkActivateOverseer(for: observer, expected: state))
+                        }
                         let monitored = try AgentSessionLinkEndpointTestSupport.endpoint(vm, tabID: target.id)
                         let outcome = await bridge.addMonitorLink(observerEndpoint: observer, targetEndpoint: monitored)
                         guard case .added = outcome else { throw MCPError.internalError("Startup grant failed: \(outcome)") }
