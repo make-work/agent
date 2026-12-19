@@ -41,8 +41,12 @@ final class AgentSessionLinkCommunicationRevisionStore {
 
     var byEndpoint: [DomainAgentSessionLinkEndpointIdentity: Floor] = [:]
     var pendingMixedRetryEndpoints: Set<DomainAgentSessionLinkEndpointIdentity> = []
+    /// Distinct from scheduled retry work: remains set across budget exhaustion whenever a mixed
+    /// endpoint's cached peer state has not yet been published to the UI pill, so a later stable
+    /// external communication refresh still repairs the pill.
+    var unpublishedDirtyEndpoints: Set<DomainAgentSessionLinkEndpointIdentity> = []
     /// Per-endpoint remaining retry budget carried across BOTH catalog drops and coalesced
-    /// communication follow-ups. Reset only on a genuine fresh mutation or successful publish.
+    /// communication follow-ups. Reset only on endpoint-local progress or successful publish.
     var remainingRetryPassesByEndpoint: [DomainAgentSessionLinkEndpointIdentity: Int] = [:]
 }
 
@@ -580,13 +584,15 @@ enum AgentSessionLinkPeerCommunication {
         guard !bridge.isFrozenForTermination else { return }
         let store = bridge.communicationRevisionStore
         if let existing = store.byEndpoint[endpoint] {
-            let advanced = communicationRevision > existing.communicationRevision
-                || authorityRevision > existing.authorityRevision
+            // Keep global authorityRevision in the staleness floor, but reset this endpoint's
+            // retry budget ONLY on endpoint-local communicationRevision progress so unrelated
+            // global authority traffic cannot keep renewing a drifting endpoint's budget.
+            let localProgress = communicationRevision > existing.communicationRevision
             store.byEndpoint[endpoint] = AgentSessionLinkCommunicationRevisionStore.Floor(
                 communicationRevision: max(existing.communicationRevision, communicationRevision),
                 authorityRevision: max(existing.authorityRevision, authorityRevision)
             )
-            if advanced {
+            if localProgress {
                 store.remainingRetryPassesByEndpoint.removeValue(forKey: endpoint)
             }
         } else {
@@ -639,6 +645,7 @@ enum AgentSessionLinkPeerCommunication {
         bridge: AgentSessionLinkRuntimeBridge
     ) {
         guard !bridge.isFrozenForTermination else { return }
+        bridge.communicationRevisionStore.unpublishedDirtyEndpoints.insert(endpoint)
         guard consumeCrossPathRetryBudget(for: endpoint, bridge: bridge) else { return }
         bridge.communicationRevisionStore.pendingMixedRetryEndpoints.insert(endpoint)
         _ = bridge.enqueueProjectionRefresh(.sessions([endpoint.sessionID]))
@@ -963,6 +970,7 @@ enum AgentSessionLinkPeerCommunication {
         )
         guard initial.isStale else {
             bridge.communicationRevisionStore.pendingMixedRetryEndpoints.remove(endpoint)
+            bridge.communicationRevisionStore.unpublishedDirtyEndpoints.remove(endpoint)
             resetCrossPathRetryBudget(for: endpoint, bridge: bridge)
             if let snapshot {
                 recordPublishedCommunicationRevision(
@@ -1004,6 +1012,7 @@ enum AgentSessionLinkPeerCommunication {
             authorityRevision: authorityRevision
         )
         guard !postRequery.isStale else {
+            bridge.communicationRevisionStore.unpublishedDirtyEndpoints.insert(endpoint)
             guard consumeCrossPathRetryBudget(for: endpoint, bridge: bridge) else { return nil }
             bridge.communicationRevisionStore.pendingMixedRetryEndpoints.insert(endpoint)
             scheduleCoalescedCommunicationRefresh(
@@ -1015,6 +1024,7 @@ enum AgentSessionLinkPeerCommunication {
             return nil
         }
         bridge.communicationRevisionStore.pendingMixedRetryEndpoints.remove(endpoint)
+        bridge.communicationRevisionStore.unpublishedDirtyEndpoints.remove(endpoint)
         resetCrossPathRetryBudget(for: endpoint, bridge: bridge)
         recordPublishedCommunicationRevision(
             communicationRevision: refreshed.revision,
@@ -1042,14 +1052,17 @@ enum AgentSessionLinkPeerCommunication {
         let unresolved = await refreshCommunicationProjectionReturningUnresolved(
             bridge: bridge,
             for: endpoints,
-            invalidateCatalog: invalidateCatalog
+            invalidateCatalog: invalidateCatalog,
+            isExternalRefresh: true
         )
         if !unresolved.isEmpty {
+            // Fresh external refresh must receive a fresh worker pass budget rather than inheriting
+            // depleted passes from an earlier retry run.
             scheduleCoalescedCommunicationRefresh(
                 bridge: bridge,
                 for: unresolved,
                 invalidateCatalog: invalidateCatalog,
-                isRetryContinuation: true
+                isRetryContinuation: false
             )
         }
     }
@@ -1057,7 +1070,8 @@ enum AgentSessionLinkPeerCommunication {
     private static func refreshCommunicationProjectionReturningUnresolved(
         bridge: AgentSessionLinkRuntimeBridge,
         for endpoints: Set<DomainAgentSessionLinkEndpointIdentity>,
-        invalidateCatalog: Bool
+        invalidateCatalog: Bool,
+        isExternalRefresh: Bool = false
     ) async -> Set<DomainAgentSessionLinkEndpointIdentity> {
         guard !endpoints.isEmpty, !bridge.isFrozenForTermination, let host = bridge.host else { return [] }
         var needsFollowUp: Set<DomainAgentSessionLinkEndpointIdentity> = []
@@ -1129,7 +1143,12 @@ enum AgentSessionLinkPeerCommunication {
             )
             let previousMessagesPeers = bridge.cachedMessagesPeersByEndpoint[endpoint] ?? []
             let messagesPeersChanged = previousMessagesPeers != inputs.messagesPeers
+            if messagesPeersChanged {
+                bridge.communicationRevisionStore.unpublishedDirtyEndpoints.insert(endpoint)
+            }
             let needsMixedRetry = bridge.communicationRevisionStore.pendingMixedRetryEndpoints.contains(endpoint)
+            let hasUnpublishedDirty = isExternalRefresh
+                && bridge.communicationRevisionStore.unpublishedDirtyEndpoints.contains(endpoint)
             if inputs.messagesPeers.isEmpty {
                 bridge.cachedMessagesPeersByEndpoint.removeValue(forKey: endpoint)
             } else {
@@ -1137,6 +1156,7 @@ enum AgentSessionLinkPeerCommunication {
             }
             guard let currentCandidate = host.agentSessionLinkCandidate(for: endpoint, includeLocation: false) else {
                 bridge.communicationRevisionStore.pendingMixedRetryEndpoints.remove(endpoint)
+                bridge.communicationRevisionStore.unpublishedDirtyEndpoints.remove(endpoint)
                 resetCrossPathRetryBudget(for: endpoint, bridge: bridge)
                 continue
             }
@@ -1144,7 +1164,7 @@ enum AgentSessionLinkPeerCommunication {
             if let page = effectiveComm.page {
                 lookupIDs.formUnion(page.items.map(\.endpoint.sessionID))
             }
-            if messagesPeersChanged || needsMixedRetry {
+            if messagesPeersChanged || needsMixedRetry || hasUnpublishedDirty {
                 lookupIDs.formUnion(inputs.messagesPeers.map(\.peerEndpoint.sessionID))
             }
             let candidatesByID = lookupIDs.isEmpty
@@ -1160,15 +1180,16 @@ enum AgentSessionLinkPeerCommunication {
                 excludedRestoredReferences: blocked
             )
             host.agentSessionLinkPublishPromptInventory(inventory, to: endpoint)
-            if messagesPeersChanged || needsMixedRetry {
+            if messagesPeersChanged || needsMixedRetry || hasUnpublishedDirty {
                 let needsCatalogRefresh = inputs.hasObservationOrNoticeProjection
                     || bridge.menuCatalog?.endpoints.contains(endpoint) == true
                     || bridge.knownObserverEndpoints.contains(endpoint)
                     || bridge.knownTargetEndpoints.contains(endpoint)
                 if needsCatalogRefresh {
                     // Carry the shared cross-path retry budget when bouncing back solely for a
-                    // dropped mixed retry; real Messages-peer changes always enqueue a refresh.
-                    if messagesPeersChanged || consumeCrossPathRetryBudget(for: endpoint, bridge: bridge) {
+                    // dropped mixed retry; real peer changes and stable external dirty repairs
+                    // always enqueue a catalog refresh.
+                    if messagesPeersChanged || hasUnpublishedDirty || consumeCrossPathRetryBudget(for: endpoint, bridge: bridge) {
                         mixedSessionIDsNeedingCatalogRefresh.insert(endpoint.sessionID)
                     }
                 } else {
@@ -1202,6 +1223,7 @@ enum AgentSessionLinkPeerCommunication {
                     )
                     host.agentSessionLinkPublishProjection(props, to: endpoint)
                     bridge.communicationRevisionStore.pendingMixedRetryEndpoints.remove(endpoint)
+                    bridge.communicationRevisionStore.unpublishedDirtyEndpoints.remove(endpoint)
                     resetCrossPathRetryBudget(for: endpoint, bridge: bridge)
                 }
             }

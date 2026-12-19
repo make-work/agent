@@ -499,7 +499,9 @@ package final class AgentSessionOversightLaunchCoordinator {
     }
 
     /// Requeues an exact `.active` launch entry after transient rollback failure (for example,
-    /// incomplete discovery at rollback time) without reviving already-terminal entries.
+    /// incomplete discovery at rollback time) without reviving already-terminal entries. Retains
+    /// both original exact endpoint identities so active duplicate and exact-binding checks are
+    /// enforced before any retry can establish.
     @discardableResult
     package func requeueActiveRestoredAfterTransientRollbackFailure(
         pair: AgentSessionOversightIntent,
@@ -512,13 +514,13 @@ package final class AgentSessionOversightLaunchCoordinator {
               entry.state == .active,
               entry.reference == previousReference,
               entry.token == token,
-              entry.assertionGeneration == generation
+              entry.assertionGeneration == generation,
+              entry.observerEndpoint != nil,
+              entry.targetEndpoint != nil
         else { return false }
         entry.state = .waiting
         entry.didStartReservation = false
         entry.reference = nil
-        entry.observerEndpoint = nil
-        entry.targetEndpoint = nil
         entries[pair] = entry
         markDirty()
         return true
@@ -920,6 +922,32 @@ package final class AgentSessionOversightLaunchCoordinator {
             let observer = pair.observerSessionID
             let target = pair.targetSessionID
             let ids = [observer, target]
+            // A formerly active entry requeued after transient rollback failure retains both exact
+            // original endpoints and must pass active duplicate & exact-binding checks before any
+            // retry can proceed (even while discovery is still settling).
+            if entry.state == .waiting,
+               entry.parkedReference == nil,
+               let pinnedObserver = entry.observerEndpoint,
+               let pinnedTarget = entry.targetEndpoint,
+               !discovery.isEmpty,
+               let reason = activeAuditFailure(
+                   pair: pair,
+                   observerEndpoint: pinnedObserver,
+                   targetEndpoint: pinnedTarget,
+                   descriptorCounts: placementCounts,
+                   candidatesBySession: candidatesBySession
+               )
+            {
+                loggedUnresolvedPairs.remove(pair)
+                restorePerfRecorder.oversightRestoreAttempt(
+                    observer: pair.observerSessionID,
+                    target: pair.targetSessionID,
+                    outcome: .terminal,
+                    reason: reason.rawValue
+                )
+                await retire(pair: pair, reason: reason)
+                continue
+            }
             if entry.state == .waiting || entry.parkedReference != nil {
                 let deleted = ids.contains { deletionStatus($0) == .deleted }
                 if !deleted {
@@ -1190,6 +1218,12 @@ package final class AgentSessionOversightLaunchCoordinator {
               let proof = AgentSessionOversightRestorationProof(observer: observer, target: target)
         else {
             return .wait
+        }
+        if let pinnedObserver = entries[pair]?.observerEndpoint,
+           let pinnedTarget = entries[pair]?.targetEndpoint,
+           observer.domainEndpoint != pinnedObserver || target.domainEndpoint != pinnedTarget
+        {
+            return .terminal(.bindingDrift)
         }
         // Directional dictionary keys ignore level; the current token owns the choice.
         let saved = entries[pair]?.token?.pair ?? pair

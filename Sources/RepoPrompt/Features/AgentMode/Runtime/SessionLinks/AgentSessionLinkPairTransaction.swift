@@ -884,19 +884,6 @@ enum AgentSessionLinkPairTransaction {
                 }
 
                 @MainActor
-                func priorPreservesOrdinaryClose() -> Bool {
-                    guard !isAnyEndpointPermanentlyDeleted(), !priorBookkeepingByReference.isEmpty else { return false }
-                    return priorBookkeepingByReference.contains { reference, bookkeeping in
-                        bridge.launchCoordinator?.preservesClosedReference(
-                            reference,
-                            pair: bookkeeping.pair,
-                            token: bookkeeping.token,
-                            assertedAt: bookkeeping.assertionGeneration
-                        ) == true
-                    }
-                }
-
-                @MainActor
                 func revokeProvisionalAndSettleRemovals(
                     stillObserving: Set<EndpointPair> = [],
                     clearsAutoWakeSelection: Bool = true
@@ -1122,12 +1109,37 @@ enum AgentSessionLinkPairTransaction {
                 // retiring on non-parked close or committed deletion).
                 guard await additionsRemainLive() else {
                     let isFrozen = bridge.isFrozenForTermination
-                    let preservesPrior = !isFrozen && priorPreservesOrdinaryClose()
-                    await revokeProvisionalAndSettleRemovals(clearsAutoWakeSelection: !isFrozen && !preservesPrior)
-                    if !isFrozen, !preservesPrior, let store = bridge.intentStore {
+                    let permanentlyDeleted = isAnyEndpointPermanentlyDeleted()
+                    var preservedAutoWakeDirections: Set<EndpointPair> = []
+                    if !isFrozen, !permanentlyDeleted {
+                        for (reference, bookkeeping) in priorBookkeepingByReference where !bookkeeping.pair.isMessages {
+                            guard bridge.launchCoordinator?.preservesClosedReference(
+                                reference,
+                                pair: bookkeeping.pair,
+                                token: bookkeeping.token,
+                                assertedAt: bookkeeping.assertionGeneration
+                            ) == true else { continue }
+                            preservedAutoWakeDirections.insert(
+                                EndpointPair(observer: bookkeeping.observerEndpoint, target: bookkeeping.targetEndpoint)
+                            )
+                        }
+                    }
+                    await revokeProvisionalAndSettleRemovals(
+                        stillObserving: preservedAutoWakeDirections,
+                        clearsAutoWakeSelection: !isFrozen
+                    )
+                    if !isFrozen, let store = bridge.intentStore {
                         for notice in committed.revocations {
                             let ref = DomainAgentSessionLinkReference(linkID: notice.linkID, generation: notice.generation)
                             guard let prior = priorBookkeepingByReference[ref], let token = prior.token else { continue }
+                            let preservesSlot = !permanentlyDeleted
+                                && bridge.launchCoordinator?.preservesClosedReference(
+                                    ref,
+                                    pair: prior.pair,
+                                    token: token,
+                                    assertedAt: prior.assertionGeneration
+                                ) == true
+                            guard !preservesSlot else { continue }
                             let removal = await store.remove(
                                 prior.pair,
                                 ifCurrent: token,
@@ -1332,7 +1344,19 @@ enum AgentSessionLinkPairTransaction {
                             bridge.publishPersistencePresentation()
                         }
                     }
-                    await revokeProvisionalAndSettleRemovals(clearsAutoWakeSelection: permanentlyDeleted || parkedPriorBySlot.isEmpty)
+                    // Preserve Auto-wake selection strictly per parked directional slot so one
+                    // parked slot never suppresses Auto-wake cleanup for an unparked removed reverse observer.
+                    var preservedAutoWakeDirections: Set<EndpointPair> = []
+                    for slotKey in parkedPriorBySlot.keys where !slotKey.isMessages {
+                        let pair = slotKey.observerSessionID == first.sessionID
+                            ? EndpointPair(observer: first, target: second)
+                            : EndpointPair(observer: second, target: first)
+                        preservedAutoWakeDirections.insert(pair)
+                    }
+                    await revokeProvisionalAndSettleRemovals(
+                        stillObserving: preservedAutoWakeDirections,
+                        clearsAutoWakeSelection: true
+                    )
                     return .compensatedAfterCommit(
                         .failed(message: AgentSessionLinkResolveFailure.closing.uiMessage),
                         refreshSurfaces: true
