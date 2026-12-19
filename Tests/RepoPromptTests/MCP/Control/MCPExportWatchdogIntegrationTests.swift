@@ -2035,7 +2035,10 @@ import XCTest
                     let token = await manager.registerToolEventObserver(for: agent.runID, observer: .init(
                         onCalled: { _, _, _ in },
                         onCompleted: nil,
-                        onOrdinaryActivity: { counts.withLock { $0[turn] += 1 } }
+                        onRawHostRequest: { kind in
+                            XCTAssertEqual(kind, .other)
+                            counts.withLock { $0[turn] += 1 }
+                        }
                     ))
                     _ = try await agent.endpoint.callTool(name: "unknown_quiet_probe", arguments: [:])
                     await manager.unregisterToolEventObserver(for: agent.runID, token: token)

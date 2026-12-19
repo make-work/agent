@@ -233,12 +233,12 @@ package extension AgentTabSession {
 
     func noteAcceptedStream(_ result: AIStreamResult, owner: AgentRunOwnership) {
         guard isCurrentRunAttemptForCurrentBinding(owner) else { return }
-        if result.type == "content" || result.type == "final_content" {
-            quietLedger.noteDeclarationAssistantText(owner: owner, text: result.text ?? "")
-        }
-        if quietLedger.quietMode(owner: owner) == .exactZeroToolToken {
+        if quietLedger.provider(owner: owner) == .antigravity {
             quietLedger.noteAcceptedStream(result, owner: owner)
             return
+        }
+        if result.type == "content" || result.type == "final_content" {
+            quietLedger.noteDeclarationAssistantText(owner: owner, text: result.text ?? "")
         }
         if result.type == "tool_call" || result.type == "tool_result",
            selectedAgent == .claudeCode,
@@ -265,7 +265,7 @@ package extension AgentTabSession {
             test_beforeQuietMetadataSeal?()
             test_observeQuietSealEligibility?(normal)
         #endif
-        guard isCurrentRunAttemptForCurrentBinding(owner) else { return }
+        guard isCurrentRunAttemptForCurrentBinding(owner), quietLedger.isOpen(owner: owner) else { return }
         if hasOwnPendingQuietInteraction { quietLedger.noteOccurrence(owner: owner, reason: .interaction) }
         // Only positively routine candidates need a range. No history materialization or stored
         // array offset: binary-search the already ordered live suffix. Missing retained rows fail open.
@@ -274,6 +274,7 @@ package extension AgentTabSession {
         let maskRevision = quietLedger.displayMaskRevision
         let revision = sourceItemsRevision
         var certified = false
+        var stampAttempted = false
         if let baseline = quietLedger.baseline(owner: owner), let wakeID = quietLedger.routineWakeID(owner: owner),
            quietLedger.canCertify(
                owner: owner,
@@ -286,6 +287,7 @@ package extension AgentTabSession {
            )
         {
             let members = rows.indices.filter { rows[$0].kind != .system || rows[$0].id == wakeID }
+            stampAttempted = true
             certified = stampQuietCheckInMembers(
                 members.map { (index: $0, id: rows[$0].id) }, wakeID: wakeID,
                 turnID: baseline.turnID, baseline: baseline.local, expectedSourceRevision: revision,
@@ -300,21 +302,14 @@ package extension AgentTabSession {
             )
         }
         if !certified {
-            // The saved canonical reply alone cannot distinguish a withheld hint from a failed seal.
-            if terminalState == .completed, selectedAgent == .antigravity,
-               let last = items.last, last.kind == .assistant,
-               let firstKey = quietLedger.startKey(owner: owner), last.sequenceIndex >= firstKey,
-               last.text == AgentQuietCheckInMode.exactToken,
-               let evidence = quietLedger.tokenEvidenceSummary(owner: owner)
-            {
-                let inventory = acpController?.antigravityToolInventory
-                quietWakeLogger.notice("Uncertified token \(evidence, privacy: .public) inventoryPresent=\(inventory != nil) inventoryEmpty=\(inventory == .empty) inventoryUncertain=\(inventory == .uncertain) normal=\(normal) successor=\(hasSuccessor)")
-            }
             quietLedger.settle(
                 owner: owner, terminalState: terminalState, classifiesQuietCheckIn: false,
                 hasSuccessor: hasSuccessor, endKey: nextSequenceIndex - 1,
                 rangeIsComplete: start != nil, rows: rows
             )
+        }
+        if let summary = quietLedger.acpSealSummary(owner: owner, normal: normal, successor: hasSuccessor, stampAttempted: stampAttempted) {
+            quietWakeLogger.notice("Antigravity quiet seal \(summary, privacy: .public)")
         }
         quietDisplayMaskDidChange(since: maskRevision)
     }

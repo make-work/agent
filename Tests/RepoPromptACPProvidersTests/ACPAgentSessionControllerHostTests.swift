@@ -101,6 +101,29 @@ final class ACPAgentSessionControllerHostTests: XCTestCase {
         await controller.shutdown()
     }
 
+    #if DEBUG
+        static func observationController(dropNormalizedEvents: Bool) throws -> ACPAgentSessionController {
+            let provider: any ACPAgentProvider = if dropNormalizedEvents {
+                FixtureProvider(providerID: .antigravity, script: "/dev/null", observations: "/dev/null")
+            } else {
+                AntigravityACPAgentProvider(
+                    executablePath: "/dev/null", harnessPath: nil, installedRuntime: { nil },
+                    prepareSessionHome: { URL(fileURLWithPath: "/dev/null") },
+                    toolNames: ACPToolNameResolution(
+                        isRepoPromptServerIdentifier: { $0 == "RepoPromptCE" },
+                        canonicalRepoPromptToolName: { $0 == "mcp__RepoPromptCE__self_noop" ? "self_noop" : nil },
+                        isRepoPromptToolNameWithServerPrefix: { $0.hasPrefix("mcp__RepoPromptCE__") }
+                    )
+                )
+            }
+            let request = ACPRunRequest(
+                agentKind: .antigravity, modelString: nil, workspacePath: nil,
+                resumeSessionID: nil, attachments: [], taskLabelKind: nil
+            )
+            return try ACPAgentSessionController(provider: provider, runRequest: request, host: RecordingHost())
+        }
+    #endif
+
     func testAntigravityLoadReplayPreservesOnlyCertainEmptyInventoryAcrossPrompts() async throws {
         for variant in [
             "balanced", "unclosed", "unicode", "malformed", "overflow", "foreign", "fallback", "missing-discriminator",

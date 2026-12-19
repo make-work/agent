@@ -774,6 +774,13 @@ import SwiftUI
             debugBeforeCatalogResponseCommitForTesting = hook
         }
 
+        func debugSetBeforeRoutelessCatalogListCompletionForTesting(
+            connectionID: UUID,
+            _ hook: (@Sendable () async -> Void)?
+        ) {
+            debugBeforeRoutelessCatalogListCompletionByConnectionIDForTesting[connectionID] = hook
+        }
+
         func debugSetBeforeSessionLinkCatalogRevalidationForTesting(_ hook: (@Sendable () async -> Void)?) {
             debugBeforeSessionLinkCatalogRevalidationForTesting = hook
         }

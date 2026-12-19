@@ -1,5 +1,6 @@
 import Foundation
 import MCP
+import RepoPromptDomainRuntime
 import RepoPromptMCPServer
 
 /// Observes MCP tool usage for a single agent session and emits uniform events.
@@ -23,7 +24,7 @@ actor AgentToolTracker {
         runID: UUID,
         onCalled: @escaping @Sendable (UUID, String, [String: Value]?) async -> Void,
         onCompleted: @escaping @Sendable (UUID, String, [String: Value]?, String, Bool) async -> Void,
-        onOrdinaryActivity: (@Sendable () -> Void)? = nil
+        onRawHostRequest: (@Sendable (AgentHostRawToolRequestKind) -> Void)? = nil
     ) async -> UUID {
         let manager = ServerNetworkManager.shared
 
@@ -33,7 +34,7 @@ actor AgentToolTracker {
         let observer = ServerNetworkManager.ToolEventObserver(
             onCalled: onCalled,
             onCompleted: onCompleted,
-            onOrdinaryActivity: onOrdinaryActivity
+            onRawHostRequest: onRawHostRequest
         )
         let token = await manager.registerToolEventObserver(for: runID, observer: observer)
         trackedRunID = runID
@@ -274,7 +275,7 @@ final class AgentToolTrackingController {
         clientNameHint: String?,
         onCalled: @escaping @MainActor (_ invocationID: UUID, _ toolName: String, _ args: [String: Value]?) -> Void,
         onCompleted: @escaping @MainActor (_ invocationID: UUID, _ toolName: String, _ args: [String: Value]?, _ resultJSON: String, _ isError: Bool) -> Void,
-        onOrdinaryActivity: (@MainActor @Sendable () -> Void)? = nil
+        onRawHostRequest: (@MainActor @Sendable (AgentHostRawToolRequestKind) -> Void)? = nil
     ) async {
         if trackedRunID == runID, trackingAttemptID == attemptID {
             if registrationRunID == runID, let registrationTask {
@@ -401,13 +402,13 @@ final class AgentToolTrackingController {
                         #endif
                     }
                 },
-                onOrdinaryActivity: onOrdinaryActivity.map { callback in
-                    let deliver: @MainActor @Sendable () -> Void = { [weak self] in
+                onRawHostRequest: onRawHostRequest.map { callback in
+                    let deliver: @MainActor @Sendable (AgentHostRawToolRequestKind) -> Void = { [weak self] kind in
                         guard let self, trackedRunID == runID, trackingGeneration == generation else { return }
-                        callback()
+                        callback(kind)
                     }
-                    return { @Sendable [eventDeliveryMailbox] in
-                        eventDeliveryMailbox.enqueue { await deliver() }
+                    return { @Sendable [eventDeliveryMailbox] kind in
+                        eventDeliveryMailbox.enqueue { await deliver(kind) }
                     }
                 }
             )

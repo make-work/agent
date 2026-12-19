@@ -922,7 +922,7 @@ actor ServerNetworkManager: MCPServerConnectionHost {
     struct ToolEventObserver: @unchecked Sendable {
         let onCalled: @Sendable (_ invocationID: UUID, _ toolName: String, _ args: [String: Value]?) async -> Void
         let onCompleted: (@Sendable (_ invocationID: UUID, _ toolName: String, _ args: [String: Value]?, _ resultJSON: String, _ isError: Bool) async -> Void)?
-        var onOrdinaryActivity: (@Sendable () -> Void)?
+        var onRawHostRequest: (@Sendable (AgentHostRawToolRequestKind) -> Void)?
         let deliveryBarrier = ToolEventObserverDeliveryBarrier()
     }
 
@@ -1149,7 +1149,7 @@ actor ServerNetworkManager: MCPServerConnectionHost {
     }
 
     enum RunCatalogObservationOrigin: Equatable {
-        case completeList, invalidation, syntheticDebug, retirement
+        case completeList, deferredSelfNoop, invalidation, syntheticDebug, retirement
     }
 
     var deferredTransports: [UUID: DeferredTransport] = [:]
@@ -1165,6 +1165,11 @@ actor ServerNetworkManager: MCPServerConnectionHost {
     struct RunCatalogListReceipt: Equatable {
         let socket: RunCatalogSocketIncarnation
         let runID: UUID
+        let responseID = UUID()
+
+        func matches(_ incarnation: RunCatalogSocketIncarnation, runID: UUID) -> Bool {
+            socket == incarnation && self.runID == runID
+        }
     }
 
     struct RunCatalogObservation: Equatable {
@@ -1180,6 +1185,8 @@ actor ServerNetworkManager: MCPServerConnectionHost {
         let expectedSurface: Data?
         let returnedSurface: Data?
         let returnedCatalog: [String: [MCP.Tool]]?
+        var deferredSelfNoop: MCP.Tool?
+        var selfNoopFence: SelfNoopOfferFence?
         let offerInputs: MCPRunCatalogOfferInputs?
         let offerExpiresAt: Date?
         let projectionRevision: UInt64
@@ -1210,6 +1217,8 @@ actor ServerNetworkManager: MCPServerConnectionHost {
                 expectedSurface: expectedSurface,
                 returnedSurface: returnedSurface,
                 returnedCatalog: returnedCatalog,
+                deferredSelfNoop: deferredSelfNoop,
+                selfNoopFence: selfNoopFence,
                 offerInputs: offerInputs,
                 offerExpiresAt: offerExpiresAt
             )
@@ -1651,6 +1660,7 @@ actor ServerNetworkManager: MCPServerConnectionHost {
 
         var debugAfterExpectedCatalogSurfaceForTesting: (@Sendable () async -> Void)?
         var debugBeforeCatalogResponseCommitForTesting: (@Sendable () async -> Void)?
+        var debugBeforeRoutelessCatalogListCompletionByConnectionIDForTesting: [UUID: @Sendable () async -> Void] = [:]
         var debugAfterBecomeOverseerProofRegistrationForTesting: (
             @Sendable (UUID, DomainAgentSessionLinkEndpointIdentity) async -> Void
         )?

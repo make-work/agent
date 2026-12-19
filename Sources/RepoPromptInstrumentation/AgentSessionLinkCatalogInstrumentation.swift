@@ -1,7 +1,7 @@
 import Foundation
 
 /// Closed diagnostic outcomes; callers cannot attach prompt, path, or provider payloads.
-package enum AgentSessionLinkCatalogOutcome: String, Equatable, Sendable {
+package enum AgentSessionLinkCatalogOutcome: String, Equatable {
     case accepted
     case rejectedEndpointMismatch = "rejected-endpoint-mismatch"
     case rejectedMissingSession = "rejected-missing-session"
@@ -18,13 +18,17 @@ package enum AgentSessionLinkCatalogOutcome: String, Equatable, Sendable {
     case spentStrandedRunRetired = "spent-stranded-run-retired"
 }
 
-package enum AgentSessionLinkReturnedDefinition: String, Sendable {
+package enum AgentSessionLinkQuietReleaseOutcome: String {
+    case aborted, unqualified, withdrawn, omitted, instructed
+}
+
+package enum AgentSessionLinkReturnedDefinition: String {
     case unknown, absent, exact, ambiguous, different
 }
 
 /// The sink receives only identifiers, bounded generations, and closed presence/outcome values.
 /// Hashing and local logging remain the app adapter's responsibility.
-package enum AgentSessionLinkCatalogEvent: Sendable {
+package enum AgentSessionLinkCatalogEvent {
     case catalogPublished(
         runID: UUID,
         tabID: UUID?,
@@ -46,10 +50,7 @@ package enum AgentSessionLinkCatalogEvent: Sendable {
     )
     case repairTransition(runID: UUID?, tabID: UUID, outcome: AgentSessionLinkCatalogOutcome)
     case toolCallReceived(runID: UUID?, tabID: UUID?, connectionID: UUID)
-    case quietQualification(
-        tabID: UUID, reserved: Bool, candidate: Bool, routingGeneration: UInt64?,
-        definition: AgentSessionLinkReturnedDefinition, serverProof: Bool, ordinary: Bool, qualified: Bool
-    )
+    case quietQualification(periodic: Bool, definition: AgentSessionLinkReturnedDefinition, outcome: AgentSessionLinkQuietReleaseOutcome)
 }
 
 package protocol AgentSessionLinkCatalogEventSink: Sendable {

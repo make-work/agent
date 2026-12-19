@@ -3083,7 +3083,6 @@ final class AgentSessionLinkCodexCatalogRepairIntegrationTests: XCTestCase {
                             mcpStrictMode: runtime.mcpStrictMode
                         ), for: session)
                         session.runState = .running
-                        XCTAssertTrue(vm.linkExecutionRuntime.agentSessionLinkAcquirePhysicalDispatch(for: session, dispatchID: claim.dispatchID))
                         let intent = try ClaudeNativeSessionIntent.runAttempt(ownership: owner, runID: XCTUnwrap(session.runID))
                         let outcome = await vm.test_claudeCoordinator.test_sendClaudeNativeMessage(session: session, text: "", attachments: [], intent: intent, allowsCatalogRouteControllerRecovery: false)
                         guard outcome == .sent else {
@@ -3314,7 +3313,6 @@ final class AgentSessionLinkCodexCatalogRepairIntegrationTests: XCTestCase {
             // catalog and attention, not the transport owner underneath the provider.
             let owner = try XCTUnwrap(session.activeRunOwnership)
             session.quietLedger.markRoutineWake(owner: owner, wakeID: wake)
-            if !ordinaryCandidate { session.oversight.pendingAutoWake?.phase = .dispatching }
             session.runState = .running
             return (owner, dispatch, claim)
         }
@@ -3344,6 +3342,7 @@ final class AgentSessionLinkCodexCatalogRepairIntegrationTests: XCTestCase {
                 entries: previous.entries, attentionRequests: [attention],
                 unacknowledgedOverflowCount: previous.unacknowledgedOverflowCount, overflowProduced: previous.overflowProduced
             ), to: endpoint)
+            session.oversight.pendingAutoWake?.phase = .dispatching
             let released = vm.linkExecutionRuntime.agentSessionLinkHandoffProviderInput(for: session, dispatchID: dispatch, claim: original, proof: proof)
             XCTAssertFalse(released.mustAbortDispatch)
             XCTAssertFalse(try XCTUnwrap(released.claim).routineQuietCheckIn)
@@ -3382,16 +3381,6 @@ final class AgentSessionLinkCodexCatalogRepairIntegrationTests: XCTestCase {
             }
             do {
                 guard await gate.waitUntilEntered() else { throw CancellationError() }
-                if withdraw {
-                    await manager.debugSetReturnedCatalogToolsForTesting(Self.w0fReturnedShape(copies: 0))
-                    await manager.debugSuspendNextRunCatalogPublicationBeforeMainActor()
-                    catalogTask = Task { try await provider.listTools() }
-                    try await AsyncTestWait.waitUntil("server catalog withdrawn before MainActor publication") { await manager.debugIsRunCatalogPublicationBeforeMainActorSuspended() }
-                    let latest = try await w0fProjection(manager, runID)
-                    XCTAssertEqual(latest.routeToken, route)
-                    XCTAssertFalse(latest.containsReturnedTool(Self.w0fTool()))
-                    XCTAssertEqual(vm.agentSessionLinkRunCatalogProjectionByEndpoint[endpoint], frozenProjection, "Mirror intentionally lags the authoritative observation")
-                }
                 if ordinaryCandidate {
                     XCTAssertTrue(session.oversight.pendingAutoWake?.routineQuietCandidate == true)
                     XCTAssertEqual(session.oversight.pendingAutoWake?.phase, .preparingDispatch)
@@ -3408,12 +3397,24 @@ final class AgentSessionLinkCodexCatalogRepairIntegrationTests: XCTestCase {
                         ), to: endpoint)
                     }
                     let successor = try XCTUnwrap(vm.linkExecutionRuntime.agentSessionLinkPromptClaimOutcome(for: session, dispatchID: dispatch).claim)
-                    XCTAssertTrue(successor.routineQuietCheckIn, "The mirror still advertises the withdrawn declaration")
+                    XCTAssertTrue(successor.routineQuietCheckIn, "The replacement captures the quiet hint before server catalog withdrawal")
                     XCTAssertNotEqual(successor, original)
                     XCTAssertFalse(vm.agentSessionLinkPromptClaimStore.isPending(original))
                 }
+                if withdraw {
+                    await manager.debugSetReturnedCatalogToolsForTesting(Self.w0fReturnedShape(copies: 0))
+                    await manager.debugSuspendNextRunCatalogPublicationBeforeMainActor()
+                    catalogTask = Task { try await provider.listTools() }
+                    try await AsyncTestWait.waitUntil("server catalog withdrawn before MainActor publication") { await manager.debugIsRunCatalogPublicationBeforeMainActorSuspended() }
+                    let latest = try await w0fProjection(manager, runID)
+                    XCTAssertEqual(latest.routeToken, route)
+                    XCTAssertFalse(latest.containsReturnedTool(Self.w0fTool()))
+                    XCTAssertEqual(vm.agentSessionLinkRunCatalogProjectionByEndpoint[endpoint], frozenProjection, "Mirror intentionally lags the authoritative observation")
+                    XCTAssertFalse(vm.linkExecutionRuntime.selfNoopHintIsCurrent(for: session), "The shared fence revokes self_noop synchronously before MainActor publication")
+                }
                 gate.release()
                 let proof = await proofTask.value
+                session.oversight.pendingAutoWake?.phase = .dispatching
                 let released = vm.linkExecutionRuntime.agentSessionLinkHandoffProviderInput(for: session, dispatchID: dispatch, claim: original, proof: proof)
                 XCTAssertFalse(released.mustAbortDispatch, "Missing optional noop support never blocks ordinary delivery")
                 let capturing = AgentSessionLinkCapturingHeadlessProvider()

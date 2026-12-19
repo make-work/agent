@@ -4,6 +4,22 @@ import MCP
 import XCTest
 
 final class AgentSelfToolCatalogPolicyTests: XCTestCase {
+    func testRawHostRequestRequiresExactSelfNoopAndNoArguments() throws {
+        func kind(_ json: String) throws -> AgentHostRawToolRequestKind {
+            try AgentHostRawToolRequestKind(JSONDecoder().decode(CallTool.Parameters.self, from: Data(json.utf8)))
+        }
+        XCTAssertEqual(try kind(#"{"name":"self_noop"}"#), .provisionalEmptySelfNoop)
+        XCTAssertEqual(try kind(#"{"name":"self_noop","arguments":{}}"#), .provisionalEmptySelfNoop)
+        for other in [
+            #"{"name":"self_noop","arguments":{"toolSummary":"metadata"}}"#,
+            #"{"name":"self_noop","arguments":{"extra":null}}"#,
+            #"{"name":"mcp_RepoPromptCE_self_noop"}"#, #"{"name":"self_noop "}"#,
+            #"{"name":"SELF_NOOP"}"#, #"{"name":"unknown_quiet_probe"}"#
+        ] {
+            XCTAssertEqual(try kind(other), .other)
+        }
+    }
+
     func testWakeConfigurationIsAnExactGrantOnlyStrictPatch() throws {
         let name = "self_configure_wake"
         let definition = try XCTUnwrap(MCPDomainCanonicalToolDefinitions.definition(named: name))

@@ -319,9 +319,12 @@ struct MCPRunCatalogOfferInputs: Equatable {
     let clientIdentifier: String?
 
     func matchesExceptRegistryAndLinks(_ other: Self) -> Bool {
+        matchesSelfNoopClient(other) && policyRevision == other.policyRevision && connectionPolicyRevision == other.connectionPolicyRevision
+    }
+
+    func matchesSelfNoopClient(_ other: Self) -> Bool {
         advertisementRevision == other.advertisementRevision && registryID == other.registryID
             && selfNoopRegistration != nil && selfNoopRegistration == other.selfNoopRegistration
-            && policyRevision == other.policyRevision && connectionPolicyRevision == other.connectionPolicyRevision
             && connectionIdentity == other.connectionIdentity && clientIdentifier == other.clientIdentifier
     }
 }

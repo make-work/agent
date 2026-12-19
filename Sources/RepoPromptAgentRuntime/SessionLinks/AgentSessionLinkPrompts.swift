@@ -41,7 +41,7 @@ package enum AgentSessionLinkPrompts {
     package static func routineQuietWakeInstruction(for provider: AgentSessionLinkPromptProviderContext) -> String {
         switch provider {
         case .antigravity:
-            "If this routine wake needs no action or substantive reply, reply with exactly \(AgentQuietCheckInMode.exactToken) and nothing else, without calling any tools (including self_noop). This supersedes any earlier routine-wake instruction."
+            "This replaces earlier routine wake instructions. If no action or reply is needed, call self_noop once and end without text."
         case .claudeCode:
             "Nothing needed? Call self_noop, then reply briefly."
         case .codexExec:
@@ -425,7 +425,9 @@ package enum AgentSessionLinkPrompts {
 
         // Withhold every quiet-wake instruction whenever a message is rendered.
         let requestedMode = deliveredOverseerMessage == nil && request.routineQuietMode == request.providerContext.quietMode ? request.routineQuietMode : nil
-        let quietReplyGuidance = requestedMode == .selfNoopTool ? routineQuietWakeInstruction(for: request.providerContext) : nil
+        // Antigravity spends only spare bytes after selecting the ordinary membership and debt.
+        let batchFirst = request.providerContext == .antigravity
+        let quietReplyGuidance = requestedMode != nil && !batchFirst ? routineQuietWakeInstruction(for: request.providerContext) : nil
         let omitsDuplicateAutonomy = request.membershipKind == .inventory
             && !request.inventory.isEmpty
             && request.laneGuidanceMode == .full
@@ -488,9 +490,9 @@ package enum AgentSessionLinkPrompts {
                 includesAutonomyContract: !omitsDuplicateAutonomy,
                 quietReplyGuidance: quietReplyGuidance
             ) {
-                effectiveMode = renderedPassive.attentionRequests.isEmpty && requestedMode == .selfNoopTool ? .selfNoopTool : nil
+                effectiveMode = renderedPassive.attentionRequests.isEmpty && !batchFirst ? requestedMode : nil
                 var passiveText = renderedPassive.fragment
-                if requestedMode == .exactZeroToolToken, renderedPassive.attentionRequests.isEmpty {
+                if batchFirst, let requestedMode, renderedPassive.attentionRequests.isEmpty {
                     let candidate = passiveFragment(
                         passive,
                         entries: renderedPassive.entries,
@@ -501,7 +503,7 @@ package enum AgentSessionLinkPrompts {
                     )
                     if candidate.utf8.count <= passiveBudget {
                         passiveText = candidate
-                        effectiveMode = .exactZeroToolToken
+                        effectiveMode = requestedMode
                     }
                 }
                 fragments.append(passiveText)

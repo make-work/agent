@@ -411,6 +411,8 @@ package actor ACPAgentSessionController {
             // (prompt or protocol failure, process exit, shutdown).
             switch state {
             case .failed, .closing, .closed:
+                // An end_turn buffered before retirement cannot attest a live controller at the host cut.
+                if providerID == .antigravity { antigravityToolInventoryUncertain = true }
                 clearAdvertisedCommands()
             case .idle, .launching, .initialized, .openingSession, .sessionOpen, .promptRunning:
                 break
@@ -911,9 +913,14 @@ package actor ACPAgentSessionController {
         package func test_replayQuietNotifications(
             _ packets: [(String, [String: Any])], sessionID: String, loadReplay: Bool, activePrompt: Bool = true
         ) async -> [NormalizedAgentRuntimeEvent] {
+            if eventStreamFinished {
+                eventStreamFinished = false
+                resetEventsStreamForNextTurn()
+            }
             self.sessionID = sessionID
             suppressSessionLoadReplayUpdates = loadReplay
             activePromptTurnID = activePrompt ? UUID() : nil
+            activePromptRequestKey = activePrompt && !loadReplay ? "fixture-prompt" : nil
             for (method, params) in packets {
                 handleNotification(method: method, params: params, inboundSequence: 1)
             }

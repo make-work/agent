@@ -848,6 +848,12 @@ final class AgentSessionLinkACPPromptScheduler {
         send("chunk \(ordinal) \(text)")
     }
 
+    func emitUpdate(_ ordinal: Int, update: [String: Any]) throws {
+        let data = try JSONSerialization.data(withJSONObject: update, options: [.sortedKeys])
+        let json = try XCTUnwrap(String(data: data, encoding: .utf8))
+        send("update \(ordinal) \(json)")
+    }
+
     func requestPermission(_ ordinal: Int, requestID: Int = 9001, title: String = "Approve tool") {
         send("permission \(ordinal) \(requestID) \(title)")
     }
@@ -876,7 +882,8 @@ enum AgentSessionLinkACPServerScript {
     ///   receiving a partial (>= 16 KiB) newline-free frame, triggering a mid-write `EPIPE`.
     /// - `ACP_ADVERTISE_AFTER_PROMPT` (comma list, may be empty): a replacement list during each prompt.
     /// - `ACP_PROMPT_LOG` (path): each `session/prompt` `prompt` array, one JSON line per prompt.
-    /// - `ACP_REPLY_TO_QUIET_TOKEN` (`1`): reply with the token only when the prompt invites it.
+    /// - `ACP_QUIET_SELF_NOOP` (`1`): emit measured ACP `self_noop` tool lifecycle updates when the prompt
+    ///   invites `self_noop`, or `"Ordinary check-in"` text otherwise (never supplies host proof by itself).
     /// - `ACP_RPC_LOG` (path): actual JSON-RPC requests and successful responses.
     /// - `ACP_FAIL_METHOD`: rejects the named RPC after any response gate has released.
     /// - `ACP_DEVIN_FIXTURE` (`1`): advertises SWE-2 with medium/high/max thinking choices.
@@ -1028,6 +1035,9 @@ enum AgentSessionLinkACPServerScript {
                     "sessionUpdate": "agent_message_chunk",
                     "content": {"type": "text", "text": text}
                 })
+            elif cmd == "update":
+                raw_update = parts[2] if len(parts) > 2 else "{}"
+                notify_update(sess_id, json.loads(raw_update))
             elif cmd == "permission":
                 rest = parts[2] if len(parts) > 2 else "9001 Approve tool"
                 perm_parts = rest.split(" ", 1)
@@ -1161,9 +1171,30 @@ enum AgentSessionLinkACPServerScript {
                         "size": int(size)
                     })
                 text = json.dumps(params)
-                if os.environ.get("ACP_REPLY_TO_QUIET_TOKEN") == "1":
-                    reply = "[rp:noop]" if "reply with exactly [rp:noop]" in text else "Ordinary check-in"
-                    notify_update(params.get("sessionId"), {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": reply}})
+                if os.environ.get("ACP_QUIET_SELF_NOOP") == "1":
+                    if "call self_noop once and end without text." in text:
+                        notify_update(params.get("sessionId"), {
+                            "sessionUpdate": "tool_call",
+                            "toolCallId": f"quiet-self-noop-{prompt_count}",
+                            "status": "pending",
+                            "name": "mcp_RepoPromptCE_self_noop",
+                            "rawInput": {}
+                        })
+                        notify_update(params.get("sessionId"), {
+                            "sessionUpdate": "tool_call_update",
+                            "toolCallId": f"quiet-self-noop-{prompt_count}",
+                            "status": "in_progress"
+                        })
+                        notify_update(params.get("sessionId"), {
+                            "sessionUpdate": "tool_call_update",
+                            "toolCallId": f"quiet-self-noop-{prompt_count}",
+                            "status": "completed"
+                        })
+                    else:
+                        notify_update(params.get("sessionId"), {
+                            "sessionUpdate": "agent_message_chunk",
+                            "content": {"type": "text", "text": "Ordinary check-in"}
+                        })
                 if defer_prompts:
                     prompt_ordinal += 1
                     pending_prompts[prompt_ordinal] = (request.get("id"), params.get("sessionId"), params)

@@ -472,7 +472,7 @@ final class MCPToolCatalogReadinessTests: XCTestCase {
                 XCTAssertNil(bindings.startupCatalogs.withLock { $0[route.connectionID] })
                 let verified = await ServerNetworkManager.shared.debugIsVerifiedAntigravityListConnection(route.connectionID)
                 XCTAssertTrue(verified)
-                XCTAssertEqual(receipt, ServerNetworkManager.RunCatalogListReceipt(socket: sample.socket, runID: route.runID))
+                XCTAssertEqual(receipt?.matches(sample.socket, runID: route.runID), true)
                 let projection = try XCTUnwrap(observed)
                 XCTAssertEqual(projection.routeToken, route)
                 XCTAssertTrue(projection.isReady, "This observer has a live outbound grant")
@@ -513,7 +513,7 @@ final class MCPToolCatalogReadinessTests: XCTestCase {
                 let decoded = try JSONDecoder().decode([MCP.Tool].self, from: JSONSerialization.data(withJSONObject: tools))
                 XCTAssertEqual(try AgentSessionLinkCatalogSurface.fingerprint(decoded), revoked?.expectedSurface)
                 let success = await manager.runCatalogListSuccessByConnectionID[route.connectionID]
-                XCTAssertEqual(success, .init(socket: sample.socket, runID: route.runID))
+                XCTAssertEqual(success?.matches(sample.socket, runID: route.runID), true)
             }
         }
 
@@ -565,7 +565,7 @@ final class MCPToolCatalogReadinessTests: XCTestCase {
                 XCTAssertTrue(names.contains(MCPWindowToolName.agentSessionLink))
                 XCTAssertFalse(names.contains(MCPWindowToolName.selfNoop))
                 let success = await manager.runCatalogListSuccessByConnectionID[route.connectionID]
-                XCTAssertEqual(success, .init(socket: sample.socket, runID: route.runID))
+                XCTAssertEqual(success?.matches(sample.socket, runID: route.runID), true)
             }
         }
 

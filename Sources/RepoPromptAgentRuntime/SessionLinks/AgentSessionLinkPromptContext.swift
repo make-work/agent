@@ -246,13 +246,6 @@ package struct AgentSessionLinkPromptEpochToken: Hashable {
 
 package enum AgentQuietCheckInMode: Hashable {
     case selfNoopTool
-    case exactZeroToolToken
-
-    package static let exactToken = "[rp:noop]"
-
-    package static func isTokenBoundaryWhitespace(_ byte: UInt8) -> Bool {
-        byte == 32 || byte == 9 || byte == 13 || byte == 10
-    }
 }
 
 /// Exhaustive, nonlocalized identity of the **provider context** a supplement is rendered for.
@@ -266,8 +259,7 @@ package enum AgentQuietCheckInMode: Hashable {
 package enum AgentSessionLinkPromptProviderContext: String, Hashable, CaseIterable {
     package var quietMode: AgentQuietCheckInMode? {
         switch self {
-        case .antigravity: .exactZeroToolToken
-        case .claudeCode, .codexExec: .selfNoopTool
+        case .antigravity, .claudeCode, .codexExec: .selfNoopTool
         // Devin remains unsupported until its raw negative-evidence qualification closes.
         case .unselected, .claudeCodeGLM, .kimiCode, .customClaudeCompatible, .openCode, .cursor, .grokBuild, .devin: nil
         }

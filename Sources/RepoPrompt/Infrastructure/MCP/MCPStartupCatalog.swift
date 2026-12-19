@@ -115,7 +115,7 @@ extension ServerNetworkManager {
     func startupCatalog(for socket: RunCatalogSocketIncarnation) -> MCPStartupCatalog? {
         let connectionID = socket.connectionID
         guard let current = cachedModelRunRoute(connectionID: connectionID),
-              runCatalogListSuccessByConnectionID[connectionID] != .init(socket: socket, runID: current.runID),
+              runCatalogListSuccessByConnectionID[connectionID]?.matches(socket, runID: current.runID) != true,
               let state = runPolicyStateByRunID[current.runID],
               let receipt = state.cleanupReceipt, let owner = receipt.routeOwner,
               let sample = owner.runRouteBindings.startupCatalogs.withLock({ $0[connectionID] }),

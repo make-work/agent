@@ -4,6 +4,7 @@ import Foundation
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptDomainRuntime
+import RepoPromptMCPServer
 import XCTest
 @_spi(TestSupport) @testable import RepoPromptApp
 
@@ -408,11 +409,8 @@ final class AgentQuietCheckInDisplayMaskTests: XCTestCase {
         let f = try await AgentSelfNoopTests.Fixture.assembled(agent: .antigravity)
         let vm = f.window.agentModeViewModel, session = f.session
         session.quietLedger.retireUnmaterializedWake(f.wakeID)
-        session.appendItem(.assistant("[rp:noop]", sequenceIndex: session.nextSequenceIndex))
-        var stop = AIStreamResult(type: "message_stop", text: nil)
-        stop.antigravityQuietEvidence = .idleStartEndTurn
-        session.noteAcceptedStream(stop, owner: f.owner)
-        XCTAssertNil(session.quietDisplayCandidate)
+        let declaration = try await f.appendProvedACPDeclaration()
+        XCTAssertNotNil(session.quietDisplayCandidate)
         XCTAssertTrue(session.quietLedger.hiddenSourceIDs.isEmpty)
         XCTAssertTrue(session.runLifecycle.beginTerminalCommit())
         XCTAssertFalse(vm.prepareQuietTranscriptDisplay())
@@ -435,8 +433,8 @@ final class AgentQuietCheckInDisplayMaskTests: XCTestCase {
         session.runLifecycle.completeTerminalCommit()
         XCTAssertEqual(phaseEndRefreshes, 1)
         XCTAssertNotNil(session.quietTranscriptDisplayCache)
-        XCTAssertFalse(vm.ui.transcript.snapshot.presentation.visibleRows.contains { $0.text == "[rp:noop]" })
-        XCTAssertTrue(session.items.contains { $0.text == "[rp:noop]" && $0.quietCheckInWakeID == f.wakeID })
+        XCTAssertFalse(vm.ui.transcript.snapshot.presentation.visibleRows.contains { $0.id == declaration })
+        XCTAssertTrue(session.items.contains { $0.id == declaration && $0.quietCheckInWakeID == f.wakeID })
         session.onQuietDisplayMaskChanged = original
         await vm.test_retireAndCancelFixture()
     }
@@ -1106,7 +1104,7 @@ final class AgentQuietRetainedViewFeasibilityTests: XCTestCase {
             // Flush the declaration's tool result while its own attempt is active.
             // A later wake cannot certify a range rewritten by deferred compaction.
             f.window.agentModeViewModel.refreshDerivedTranscriptState(for: session, publishActivePresentation: false)
-            let legacyWakeID = f.wakeID
+            let firstWakeID = f.wakeID
             XCTAssertEqual(f.seal()?.ordinaryThrough, 0)
             session.runState = .completed
             XCTAssertTrue(session.endRunAttempt(ifCurrent: f.owner, source: "W4.fixed-retention"))
@@ -1116,27 +1114,23 @@ final class AgentQuietRetainedViewFeasibilityTests: XCTestCase {
             f.window.agentModeViewModel.refreshDerivedTranscriptState(for: session, publishActivePresentation: false)
             let preparedRevision = session.sourceItemsRevision
             try f.beginNextAttempt()
-            XCTAssertEqual(session.sourceItemsRevision, preparedRevision, "A prior result must not be compacted during the token wake")
+            XCTAssertEqual(session.sourceItemsRevision, preparedRevision, "A prior result must not be compacted during the ACP wake")
             XCTAssertNotNil(session.quietLedger.baseline(owner: f.owner))
             session.quietLedger.recordPhysicalDispatch(
-                owner: f.owner, wakeID: f.wakeID, routineQuietMode: .exactZeroToolToken,
+                owner: f.owner, wakeID: f.wakeID, routineQuietMode: .selfNoopTool,
                 alreadyAcquired: false, sourceRevision: session.sourceItemsRevision
             )
             XCTAssertNotNil(session.quietLedger.candidateStartKey(owner: f.owner))
-            let token = AgentChatItem.assistant("[rp:noop]", sequenceIndex: session.nextSequenceIndex)
-            session.noteAcceptedStream(.init(type: "content", text: token.text), owner: f.owner)
-            session.appendItem(token)
-            var stop = AIStreamResult(type: "message_stop", text: nil)
-            stop.antigravityQuietEvidence = .idleStartEndTurn
-            session.noteAcceptedStream(stop, owner: f.owner)
-            XCTAssertNil(session.quietDisplayCandidate)
+            let marker = AgentChatItem.laneUpdateAutoWake(wakeID: f.wakeID, acceptedAt: Date(), sequenceIndex: session.nextSequenceIndex)
+            XCTAssertTrue(session.appendAcceptedHostMarker(marker))
+            members.insert(marker.id)
+            try await members.insert(f.appendProvedACPDeclaration())
             XCTAssertEqual(f.seal()?.ordinaryThrough, 0)
-            members.insert(token.id)
             session.runState = .completed
-            XCTAssertTrue(session.endRunAttempt(ifCurrent: f.owner, source: "token.fixed-retention"))
+            XCTAssertTrue(session.endRunAttempt(ifCurrent: f.owner, source: "acp.fixed-retention"))
             f.window.agentModeViewModel.refreshDerivedTranscriptState(for: session, publishActivePresentation: false)
             let canonical = session.transcript
-            let wakeIDs = Set([legacyWakeID, f.wakeID])
+            let wakeIDs = Set([firstWakeID, f.wakeID])
             XCTAssertEqual(Set(canonical.allActivities.filter { $0.quietCheckInWakeID.map(wakeIDs.contains) == true }.map(\.id)), members)
             XCTAssertEqual(canonical.turns[0].allActivities.filter { !members.contains($0.id) }, ordinaryOrigin.allActivities)
             let expectedFull = fixedRetentionReference(canonical, origin: ordinaryOrigin, members: members)
@@ -1144,7 +1138,15 @@ final class AgentQuietRetainedViewFeasibilityTests: XCTestCase {
             let full = AgentTranscriptIO.rebuiltTranscriptPreservingCompactedPrefix(existingTranscript: canonical, workingItems: session.items, terminalState: .completed)
             assertFixedProjection(full, expected: fixedRetentionReference(full, origin: ordinaryOrigin, members: members), members: members, label: "full fallback tools=\(tools)")
             let successor = AgentTranscriptIO.buildTranscript(from: ordinaryRows(base: 2000, toolCount: 9), terminalState: .completed, compact: false)
-            let immutable = AgentTranscript(turns: canonical.turns + successor.turns, nextSequenceIndex: 2073)
+            // A saved Build 7 token is a certified input to hydration, never a new declaration.
+            var token = AgentChatItem.assistant("[rp:noop]", sequenceIndex: session.nextSequenceIndex)
+            token.quietCheckInWakeID = UUID()
+            members.insert(token.id)
+            let legacy = AgentTranscriptIO.rebuiltTranscriptPreservingCompactedPrefix(
+                existingTranscript: canonical, workingItems: session.items + [token], terminalState: .completed
+            )
+            XCTAssertEqual(legacy.allActivities.last?.quietCheckInWakeID, token.quietCheckInWakeID)
+            let immutable = AgentTranscript(turns: legacy.turns + successor.turns, nextSequenceIndex: 2073)
             for tier in [AgentTranscriptRetentionTier.full, .condensed, .summary, .archived] {
                 var seed = immutable
                 seed.turns[0].retentionTier = tier
@@ -1164,6 +1166,7 @@ final class AgentQuietRetainedViewFeasibilityTests: XCTestCase {
                 workspace.composeTabs[0].activeAgentSessionID = sessionID
                 manager.workspaces = [workspace]
                 manager.activeWorkspace = workspace
+                let frames = QuietPublishedFrames(vm)
                 let payload = AgentSession(id: sessionID, workspaceID: workspace.id, composeTabID: tabID, name: "W4 retained", transcript: retained)
                 _ = try await AgentSessionDataService.shared.saveAgentSession(payload, for: workspace)
                 window.promptManager.loadComposeTabsFromWorkspace(workspace, syncPromptText: false)
@@ -1181,6 +1184,10 @@ final class AgentQuietRetainedViewFeasibilityTests: XCTestCase {
                 XCTAssertEqual(fresh.quietLedger.facts, .zero)
                 XCTAssertTrue(fresh.quietLedger.hiddenSourceIDs.isEmpty)
                 XCTAssertNil(fresh.quietDisplayCandidate)
+                _ = vm.test_publishTranscriptPresentation(tabID: tabID, forceRevision: true)
+                vm.syncTranscriptUIState()
+                frames.assertHidden(members)
+                XCTAssertTrue(frames.text.contains { $0.contains("Ordinary conclusion") })
                 assertFixedProjection(fresh.transcript, expected: fixedRetentionReference(fresh.transcript, origin: ordinaryOrigin, members: members), members: members, label: "fresh saved hydration \(tier) tools=\(tools)")
                 await vm.test_retireAndCancelFixture()
             }
@@ -2019,5 +2026,417 @@ final class AgentQuietRetainedViewFeasibilityTests: XCTestCase {
 
     private func id(_ value: Int) -> UUID {
         UUID(uuidString: String(format: "00000000-0000-0000-0000-%012d", value))!
+    }
+}
+
+extension AgentSelfNoopTests.Fixture {
+    /// Display tests start at the ordered session ingress. The runner suite owns the two drains.
+    @discardableResult
+    func appendProvedACPDeclaration(afterCall: () -> Void = {}) async throws -> UUID {
+        let run = try XCTUnwrap(session.runID), connection = try XCTUnwrap(context.metadata.connectionID)
+        let native = UUID(), host = context.invocationID
+        session.quietLedger.bindACPCatalogRoute(owner: owner, wakeID: wakeID, runID: run, endpoint: endpoint, connectionID: connection)
+        session.quietLedger.noteACPProviderInputHandoff(
+            owner: owner, runID: run, tracker: ObjectIdentifier(self), controller: ObjectIdentifier(session), drainGeneration: 0
+        )
+        session.quietLedger.observeACPRequest(owner: owner, kind: .provisionalEmptySelfNoop)
+        func tracker(_ result: String?) {
+            session.quietLedger.observeACPHost(
+                owner: owner, invocationID: host, windowID: endpoint.windowID, connectionID: connection, exact: true, result: result
+            )
+        }
+        tracker(nil)
+        let acknowledgement = try await body()
+        XCTAssertEqual(acknowledgement, AgentSelfNoopTool.acknowledgement)
+        let output = ToolOutputFormatter.rawJSONString(acknowledgement)
+        tracker(output)
+        let raw = Data("display-tool".utf8)
+        var start = AIStreamResult(type: "tool_call", text: nil, toolName: "mcp__RepoPromptCE__self_noop", toolInvocationID: native)
+        start.antigravityToolEvidence = .selfNoop(rawID: raw, invocationID: native, phase: .start(.pending), hasQualifiedName: true)
+        session.noteAcceptedStream(start, owner: owner)
+        let call = AgentChatItem.toolCall(name: "self_noop", invocationID: native, argsJSON: nil, sequenceIndex: session.nextSequenceIndex)
+        session.appendItem(call)
+        session.quietLedger.bindACPRow(owner: owner, item: call)
+        afterCall()
+        var finish = AIStreamResult(type: "tool_result", text: nil, toolName: "tool", toolInvocationID: native)
+        finish.antigravityToolEvidence = .selfNoop(rawID: raw, invocationID: native, phase: .completed(hasAcknowledgement: false), hasQualifiedName: false)
+        session.noteAcceptedStream(finish, owner: owner)
+        let index = try XCTUnwrap(session.items.lastIndex { $0.id == call.id })
+        session.mutateItem(at: index) {
+            $0.kind = .toolResult
+            $0.toolIsError = false
+            $0.text = output
+            $0.toolResultJSON = output
+        }
+        var stop = AIStreamResult(type: "message_stop", text: nil, stopReason: "end_turn")
+        stop.antigravityQuietEvidence = .idleStartEndTurn
+        session.noteAcceptedStream(stop, owner: owner)
+        XCTAssertNotNil(session.quietDisplayCandidate)
+        return call.id
+    }
+}
+
+/// Accumulate only disclosure evidence, including children not present in the flat row window.
+@MainActor
+final class QuietPublishedFrames {
+    private var subscription: AnyCancellable?
+    private(set) var count = 0
+    private(set) var ids = Set<UUID>()
+    private(set) var text = Set<String>()
+    private(set) var tools = Set<String>()
+
+    init(_ vm: AgentModeViewModel) {
+        subscription = vm.ui.transcript.$snapshot.sink { [weak self] snapshot in
+            guard let self else { return }
+            count += 1
+            record(snapshot.presentation.visibleRows)
+            record(snapshot.presentation.visibleBlocks + snapshot.archivedBlocks)
+        }
+    }
+
+    private func record(_ rows: [AgentChatItem]) {
+        for row in rows {
+            ids.insert(row.id)
+            text.insert(row.text)
+            if let name = row.toolName { tools.insert(name) }
+            if let wake = row.quietCheckInWakeID { ids.insert(wake) }
+        }
+    }
+
+    private func record(_ blocks: [AgentTranscriptRenderBlock]) {
+        for block in blocks {
+            ids.formUnion(block.activityIDs)
+            record(block.rows)
+            let sections = block.groupedHistory?.sections ?? []
+            let summaries = [block.clusterSummary, block.groupedHistory?.summary.toolSummary] + sections.map(\.clusterSummary)
+            for case let summary? in summaries {
+                tools.formUnion(summary.toolNames)
+                if let narration = summary.shortNarration { text.insert(narration) }
+            }
+            for section in sections {
+                record(section.childBlocks)
+            }
+        }
+    }
+
+    func assertHidden(_ members: Set<UUID>, file: StaticString = #filePath, line: UInt = #line) {
+        XCTAssertGreaterThan(count, 1, file: file, line: line)
+        XCTAssertTrue(ids.isDisjoint(with: members), file: file, line: line)
+        XCTAssertFalse(tools.contains("self_noop"), file: file, line: line)
+        XCTAssertFalse(text.contains { $0.contains("Private reasoning") || $0.contains("Allowed non-keyword closing output") || $0.contains("[rp:noop]") }, file: file, line: line)
+    }
+}
+
+@MainActor
+final class AgentQuietPublishedFrameTests: XCTestCase {
+    func testStagedMarkerAndToolReleaseOnlyOnVetoWithoutSourceEdit() async throws {
+        for veto in [false, true] {
+            let f = try await AgentSelfNoopTests.Fixture.assembled(agent: .antigravity)
+            let vm = f.window.agentModeViewModel, session = f.session
+            let frames = QuietPublishedFrames(vm)
+            func publish() {
+                vm.refreshDerivedTranscriptState(for: session, publishActivePresentation: false)
+                _ = vm.test_publishTranscriptPresentation(tabID: session.tabID, forceRevision: true)
+                vm.syncTranscriptUIState()
+            }
+            let marker = AgentChatItem.laneUpdateAutoWake(wakeID: f.wakeID, acceptedAt: Date(), sequenceIndex: session.nextSequenceIndex)
+            XCTAssertTrue(session.appendAcceptedHostMarker(marker))
+            publish()
+            let thought = AgentChatItem.thinking("Private reasoning", sequenceIndex: session.nextSequenceIndex)
+            session.appendItem(thought)
+            publish()
+            let tool = try await f.appendProvedACPDeclaration(afterCall: publish)
+            publish()
+            vm.test_flushPendingUIRefresh()
+            let members: Set<UUID> = [marker.id, thought.id, tool]
+            frames.assertHidden(members)
+            XCTAssertTrue(frames.text.contains("Existing ordinary conclusion"))
+            XCTAssertTrue(members.isSubset(of: Set(session.transcript.allActivities.map(\.id))))
+            let revision = session.sourceItemsRevision, count = frames.count
+            if veto {
+                session.noteAcceptedStream(.init(type: "system", text: "Agent cancelled"), owner: f.owner)
+                XCTAssertNil(session.quietDisplayCandidate)
+                // Only the existing candidate-change callback may schedule this publication.
+                vm.test_flushPendingUIRefresh()
+                XCTAssertEqual(session.sourceItemsRevision, revision)
+                XCTAssertGreaterThan(frames.count, count)
+                XCTAssertTrue(members.isSubset(of: frames.ids))
+                XCTAssertTrue(frames.tools.contains("self_noop"))
+                XCTAssertEqual(f.seal()?.ordinaryThrough, 1)
+            } else {
+                XCTAssertTrue(session.runLifecycle.beginTerminalCommit())
+                XCTAssertEqual(f.seal()?.ordinaryThrough, 0)
+                session.runState = .completed
+                XCTAssertTrue(session.endRunAttempt(ifCurrent: f.owner, source: "display.sealed"))
+                publish()
+                session.runLifecycle.completeTerminalCommit()
+                vm.test_flushPendingUIRefresh()
+                XCTAssertGreaterThan(frames.count, count)
+                let facts = session.quietLedger.facts
+                session.noteAcceptedStream(.init(type: "content", text: "late"), owner: f.owner)
+                XCTAssertFalse(session.appendAcceptedHostMarker(marker))
+                publish()
+                XCTAssertEqual(session.quietLedger.facts, facts)
+                XCTAssertEqual(Set(session.items.filter { $0.quietCheckInWakeID == f.wakeID }.map(\.id)), members)
+                frames.assertHidden(members)
+            }
+            await vm.test_retireAndCancelFixture()
+        }
+    }
+
+    func testDetachedViewerHidesStagedCandidateAndRevealsImmediatelyOnVetoWithoutSourceEdit() async throws {
+        for veto in [false, true] {
+            let f = try await AgentSelfNoopTests.Fixture.assembled(agent: .antigravity)
+            let vm = f.window.agentModeViewModel, session = f.session
+            // Present a different tab so this session has no active presenter (detached/inactive viewer path).
+            vm.test_setCurrentTabIDOverride(UUID())
+            guard case let .unique(writer) = vm.runtimeSessionStore.resolveWriter(
+                workspaceID: f.endpoint.workspaceID, sessionID: f.endpoint.sessionID
+            ) else {
+                XCTFail("Expected unique runtime writer for assembled Antigravity fixture")
+                await vm.test_retireAndCancelFixture()
+                return
+            }
+            let viewer = AgentRunningSessionTranscript(writer: writer, title: "Detached Antigravity")
+            let marker = AgentChatItem.laneUpdateAutoWake(wakeID: f.wakeID, acceptedAt: Date(), sequenceIndex: session.nextSequenceIndex)
+            XCTAssertTrue(session.appendAcceptedHostMarker(marker))
+            let thought = AgentChatItem.thinking("Private reasoning", sequenceIndex: session.nextSequenceIndex)
+            session.appendItem(thought)
+            let tool = try await f.appendProvedACPDeclaration()
+            vm.refreshDerivedTranscriptState(for: session, publishActivePresentation: false)
+            let members: Set<UUID> = [marker.id, thought.id, tool]
+            try await AsyncTestWait.waitUntil("detached viewer observes staged candidate without revealing quiet members") {
+                await MainActor.run {
+                    guard let rows = viewer.snapshot?.workingRows else { return false }
+                    let rowIDs = Set(rows.map(\.id))
+                    return rows.contains { $0.text == "Existing ordinary conclusion" } && rowIDs.isDisjoint(with: members)
+                }
+            }
+            let revisionBefore = session.sourceItemsRevision
+            if veto {
+                session.noteAcceptedStream(.init(type: "system", text: "Agent cancelled"), owner: f.owner)
+                XCTAssertNil(session.quietDisplayCandidate)
+                XCTAssertEqual(session.sourceItemsRevision, revisionBefore)
+                try await AsyncTestWait.waitUntil("detached viewer reveals staged rows on veto without source edit") {
+                    await MainActor.run {
+                        guard let rows = viewer.snapshot?.workingRows else { return false }
+                        return members.isSubset(of: Set(rows.map(\.id)))
+                    }
+                }
+                XCTAssertEqual(f.seal()?.ordinaryThrough, 1)
+            } else {
+                XCTAssertTrue(session.runLifecycle.beginTerminalCommit())
+                XCTAssertEqual(f.seal()?.ordinaryThrough, 0)
+                session.runState = .completed
+                XCTAssertTrue(session.endRunAttempt(ifCurrent: f.owner, source: "detached.sealed"))
+                vm.refreshDerivedTranscriptState(for: session, publishActivePresentation: false)
+                session.runLifecycle.completeTerminalCommit()
+                try await AsyncTestWait.waitUntil("detached viewer observes completed quiet seal") {
+                    await MainActor.run { viewer.snapshot?.runState == .completed }
+                }
+                let finalRows = try XCTUnwrap(viewer.snapshot?.workingRows)
+                XCTAssertTrue(Set(finalRows.map(\.id)).isDisjoint(with: members))
+                XCTAssertTrue(finalRows.contains { $0.text == "Existing ordinary conclusion" })
+            }
+            await vm.test_retireAndCancelFixture()
+        }
+    }
+
+    func testUnobservedInactiveTabSkipsEagerMaskRebuildAndRefreshesWhenDetachedViewerAttaches() async throws {
+        let f = try await AgentSelfNoopTests.Fixture.assembled(agent: .antigravity)
+        let vm = f.window.agentModeViewModel, session = f.session
+        vm.test_setCurrentTabIDOverride(UUID())
+        let marker = AgentChatItem.laneUpdateAutoWake(wakeID: f.wakeID, acceptedAt: Date(), sequenceIndex: session.nextSequenceIndex)
+        XCTAssertTrue(session.appendAcceptedHostMarker(marker))
+        let thought = AgentChatItem.thinking("Private reasoning", sequenceIndex: session.nextSequenceIndex)
+        session.appendItem(thought)
+        let tool = try await f.appendProvedACPDeclaration()
+        vm.refreshDerivedTranscriptState(for: session, publishActivePresentation: false)
+        let members: Set<UUID> = [marker.id, thought.id, tool]
+        XCTAssertTrue(Set(session.workingTranscriptProjection.workingRows.map(\.id)).isDisjoint(with: members))
+
+        var rebuilds = 0
+        AgentTranscriptDebugInstrumentation.configure(.init(rebuildHandler: { _ in rebuilds += 1 }))
+        defer { AgentTranscriptDebugInstrumentation.reset() }
+        // Vetoing an unobserved inactive tab clears sync state without triggering an eager rebuild.
+        session.noteAcceptedStream(.init(type: "system", text: "Agent cancelled"), owner: f.owner)
+        XCTAssertNil(session.quietDisplayCandidate)
+        XCTAssertNil(session.derivedTranscriptSyncState)
+        await Task.yield()
+        await Task.yield()
+        XCTAssertEqual(rebuilds, 0, "Unobserved inactive tabs must not rebuild eagerly on mask change")
+
+        guard case let .unique(writer) = vm.runtimeSessionStore.resolveWriter(
+            workspaceID: f.endpoint.workspaceID, sessionID: f.endpoint.sessionID
+        ) else {
+            XCTFail("Expected unique runtime writer for assembled Antigravity fixture")
+            await vm.test_retireAndCancelFixture()
+            return
+        }
+        let viewer = AgentRunningSessionTranscript(writer: writer, title: "Late Detached Antigravity")
+        try await AsyncTestWait.waitUntil("late-attaching detached viewer refreshes stale inactive mask") {
+            await MainActor.run {
+                guard let rows = viewer.snapshot?.workingRows else { return false }
+                return members.isSubset(of: Set(rows.map(\.id)))
+            }
+        }
+        XCTAssertGreaterThan(rebuilds, 0)
+        await vm.test_retireAndCancelFixture()
+    }
+}
+
+@MainActor
+final class AgentQuietPeerPreviewTests: XCTestCase {
+    func testPeerPreviewExcludesStagedCandidateAndCertifiedRowsAcrossLiveAndColdRestore() async throws {
+        let f = try await AgentSelfNoopTests.Fixture.assembled(agent: .claudeCode)
+        let vm = f.window.agentModeViewModel
+        let session = f.session
+        XCTAssertEqual(AgentModeViewModel.latestVisibleAssistantPreview(for: session), "Existing ordinary conclusion")
+
+        // While an unsealed quiet display candidate is active, a new finished assistant row
+        // inside its range must not leak into peer previews, and must appear immediately on veto.
+        let staged = AgentChatItem.assistant("Staged candidate reply", sequenceIndex: session.nextSequenceIndex)
+        session.appendItem(staged)
+        XCTAssertNotNil(session.quietDisplayCandidate)
+        XCTAssertEqual(AgentModeViewModel.latestVisibleAssistantPreview(for: session), "Existing ordinary conclusion")
+        let revisionBeforeVeto = session.sourceItemsRevision
+        session.noteAcceptedTaskInput()
+        XCTAssertNil(session.quietDisplayCandidate)
+        XCTAssertEqual(session.sourceItemsRevision, revisionBeforeVeto)
+        XCTAssertEqual(AgentModeViewModel.latestVisibleAssistantPreview(for: session), "Staged candidate reply")
+        await vm.test_retireAndCancelFixture()
+
+        // Certified Claude closing text is excluded live AND across cold restore in both install orders.
+        let claude = try await AgentSelfNoopTests.Fixture.assembled(agent: .claudeCode)
+        let claudeSession = claude.session
+        _ = try await claude.body()
+        let tool = AgentChatItem.toolResult(
+            name: MCPWindowToolName.selfNoop,
+            invocationID: claude.context.invocationID,
+            resultJSON: #"{"result":"done"}"#,
+            isError: false,
+            sequenceIndex: claudeSession.nextSequenceIndex
+        )
+        claudeSession.appendItem(tool)
+        let closing = AgentChatItem.assistant("Done quietly", sequenceIndex: claudeSession.nextSequenceIndex)
+        claudeSession.appendItem(closing)
+        XCTAssertEqual(claude.seal()?.ordinaryThrough, 0)
+        claudeSession.runState = .completed
+        XCTAssertTrue(claudeSession.endRunAttempt(ifCurrent: claude.owner, source: "preview.claude.sealed"))
+        XCTAssertEqual(AgentModeViewModel.latestVisibleAssistantPreview(for: claudeSession), "Existing ordinary conclusion")
+
+        // Build 7 certified [rp:noop] row + valid quietLocal carrier, restored with an empty ledger.
+        claude.window.agentModeViewModel.refreshDerivedTranscriptState(for: claudeSession, publishActivePresentation: false)
+        var legacyToken = AgentChatItem.assistant("[rp:noop]", sequenceIndex: claudeSession.nextSequenceIndex)
+        legacyToken.quietCheckInWakeID = UUID()
+        let savedTranscript = AgentTranscriptIO.rebuiltTranscriptPreservingCompactedPrefix(
+            existingTranscript: claudeSession.transcript,
+            workingItems: claudeSession.items + [legacyToken],
+            terminalState: .completed
+        )
+        let workingItems = AgentTranscriptIO.workingSourceItems(from: savedTranscript)
+        XCTAssertEqual(workingItems.last?.text, "[rp:noop]")
+        XCTAssertNotNil(workingItems.last?.quietCheckInWakeID)
+
+        for itemsFirst in [true, false] {
+            let restored = AgentTabSession(tabID: UUID())
+            if itemsFirst {
+                restored.setItemsSilently(workingItems, reason: .persistedSessionHydration)
+                restored.transcript = savedTranscript
+            } else {
+                restored.transcript = savedTranscript
+                restored.setItemsSilently(workingItems, reason: .persistedSessionHydration)
+            }
+            XCTAssertEqual(restored.quietLedger.facts, .zero)
+            XCTAssertEqual(
+                AgentModeViewModel.latestVisibleAssistantPreview(for: restored),
+                "Existing ordinary conclusion",
+                "Certified quiet rows must stay hidden regardless of hydration order (itemsFirst=\(itemsFirst))"
+            )
+
+            // Revoking the turn's quietLocal carrier exposes the certified row immediately.
+            var revokedTranscript = savedTranscript
+            revokedTranscript.turns[0].quietLocal = nil
+            restored.transcript = revokedTranscript
+            XCTAssertEqual(AgentModeViewModel.latestVisibleAssistantPreview(for: restored), "[rp:noop]")
+
+            // Malformed quietLocal (missing completedAt) also fails open and exposes the row.
+            var malformedTranscript = savedTranscript
+            malformedTranscript.turns[0].quietLocal = AgentTranscriptQuietLocalTurn(
+                summary: nil, conclusionActivityID: nil, completedAt: nil
+            )
+            restored.transcript = malformedTranscript
+            XCTAssertEqual(AgentModeViewModel.latestVisibleAssistantPreview(for: restored), "[rp:noop]")
+
+            // Restoring valid quietLocal hides it again; editing the row revokes its stamp and exposes it.
+            restored.transcript = savedTranscript
+            XCTAssertEqual(AgentModeViewModel.latestVisibleAssistantPreview(for: restored), "Existing ordinary conclusion")
+            let lastIndex = restored.items.count - 1
+            var edited = restored.items[lastIndex]
+            edited.text = "[rp:noop] edited"
+            restored.replaceItem(at: lastIndex, with: edited)
+            XCTAssertNil(restored.items[lastIndex].quietCheckInWakeID)
+            XCTAssertEqual(AgentModeViewModel.latestVisibleAssistantPreview(for: restored), "[rp:noop] edited")
+        }
+        await claude.window.agentModeViewModel.test_retireAndCancelFixture()
+    }
+
+    func testPeerPreviewPreservesUncertifiedWarningAndRedactsHomePath() {
+        let session = AgentTabSession(tabID: UUID())
+        let home = NSHomeDirectory()
+        session.appendItem(.user("Check the build", sequenceIndex: 0))
+        session.appendItem(.assistant("Warning: saw [rp:noop] in \(home)/private/build.log", sequenceIndex: 1))
+        let preview = AgentModeViewModel.latestVisibleAssistantPreview(for: session)
+        XCTAssertNotNil(preview)
+        XCTAssertTrue(preview?.contains("Warning: saw [rp:noop]") == true)
+        XCTAssertFalse(preview?.contains(home) == true)
+    }
+
+    func testPeerPreviewRemainsO1WithoutGetterMutationAcrossManyCertifiedQuietCheckIns() {
+        let session = AgentTabSession(tabID: UUID())
+        let user = AgentChatItem.user("Long running task", sequenceIndex: 0)
+        let baseline = AgentChatItem.assistant("Ordinary baseline", sequenceIndex: 1)
+        var items: [AgentChatItem] = [user, baseline]
+        for offset in 0 ..< 120 {
+            var quiet = AgentChatItem.assistant("[rp:noop]", sequenceIndex: offset + 2)
+            quiet.quietCheckInWakeID = UUID()
+            items.append(quiet)
+        }
+        var transcript = AgentTranscriptIO.buildTranscript(from: items, terminalState: .completed, compact: false)
+        transcript.turns[0].quietLocal = AgentTranscriptQuietLocalTurn(
+            summary: nil, conclusionActivityID: baseline.id, completedAt: baseline.timestamp
+        )
+        session.setItemsSilently(items, reason: .persistedSessionHydration)
+        session.transcript = transcript
+        let revisionBefore = session.sourceItemsRevision
+        let syncStateBefore = session.derivedTranscriptSyncState
+        XCTAssertEqual(AgentModeViewModel.latestVisibleAssistantPreview(for: session), "Ordinary baseline")
+        XCTAssertEqual(session.sourceItemsRevision, revisionBefore)
+        XCTAssertEqual(session.derivedTranscriptSyncState, syncStateBefore)
+        XCTAssertEqual(session.quietLedger.facts, .zero)
+
+        // Stage a quiet wake after the 120 certified turns: staged predecessor stays cached at O(1) without getter mutation.
+        session.selectedAgent = .antigravity
+        session.derivedTranscriptSyncState = AgentSessionTranscriptRuntime.syncState(
+            for: session, projectionProtection: session.transcriptProjectionProtection
+        )
+        let owner = session.beginRunAttempt(source: "peer-preview-staged-o1")
+        session.runState = .running
+        let startKey = session.nextSequenceIndex
+        session.quietLedger.recordPhysicalDispatch(
+            owner: owner, wakeID: UUID(), routineQuietMode: .selfNoopTool,
+            alreadyAcquired: false, sourceRevision: session.sourceItemsRevision
+        )
+        session.appendItem(.assistant("Staged hidden draft", sequenceIndex: startKey))
+        XCTAssertEqual(session.stagedPeerAssistantPosition?.startKey, startKey)
+        XCTAssertEqual(session.stagedPeerAssistantPosition?.position, 1)
+        let stagedRevisionBefore = session.sourceItemsRevision
+        XCTAssertEqual(AgentModeViewModel.latestVisibleAssistantPreview(for: session), "Ordinary baseline")
+        XCTAssertEqual(session.sourceItemsRevision, stagedRevisionBefore)
+
+        // Dropping the staged candidate immediately clears the cached predecessor and exposes the assistant text.
+        session.quietLedger.noteOccurrence(owner: owner, reason: .stream)
+        XCTAssertNil(session.stagedPeerAssistantPosition)
+        XCTAssertEqual(AgentModeViewModel.latestVisibleAssistantPreview(for: session), "Staged hidden draft")
     }
 }

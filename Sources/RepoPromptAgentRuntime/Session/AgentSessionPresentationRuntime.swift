@@ -1,5 +1,6 @@
 import Combine
 import Foundation
+import os
 import RepoPromptDomainRuntime
 
 /// In-memory projection scope; no persisted or reflected type identity is changed.
@@ -168,12 +169,60 @@ package final class AgentSessionPresentationRuntime {
     }
 
     package var detachedSink: DetachedSink?
+    package var onTranscriptObserverAttached: ((AgentTabSession) -> Void)?
     private let transcriptChanges = PassthroughSubject<ObjectIdentifier?, Never>()
+    private let transcriptObserverCounts = OSAllocatedUnfairLock<[ObjectIdentifier: Int]>(initialState: [:])
+
+    package func hasTranscriptObserver(for session: AgentTabSession) -> Bool {
+        let identity = ObjectIdentifier(session)
+        return transcriptObserverCounts.withLock { ($0[identity] ?? 0) > 0 }
+    }
 
     /// A transcript reader observes values without becoming an interactive presenter.
     package func transcriptChanges(for session: AgentTabSession) -> AnyPublisher<Void, Never> {
         let identity = ObjectIdentifier(session)
-        return transcriptChanges.filter { $0 == nil || $0 == identity }.map { _ in () }.eraseToAnyPublisher()
+        let counts = transcriptObserverCounts
+        let subject = transcriptChanges
+        return Deferred { [weak self, weak session] in
+            let active = OSAllocatedUnfairLock<Bool>(initialState: false)
+            let release: @Sendable () -> Void = {
+                let shouldDecrement = active.withLock { isActive -> Bool in
+                    guard isActive else { return false }
+                    isActive = false
+                    return true
+                }
+                guard shouldDecrement else { return }
+                counts.withLock {
+                    let next = ($0[identity] ?? 1) - 1
+                    if next > 0 { $0[identity] = next } else { $0.removeValue(forKey: identity) }
+                }
+            }
+            return subject
+                .filter { $0 == nil || $0 == identity }
+                .map { _ in () }
+                .handleEvents(
+                    receiveSubscription: { _ in
+                        let shouldIncrement = active.withLock { isActive -> Bool in
+                            guard !isActive else { return false }
+                            isActive = true
+                            return true
+                        }
+                        guard shouldIncrement else { return }
+                        counts.withLock { $0[identity, default: 0] += 1 }
+                        Task { [weak self, weak session] in
+                            guard let self, let session else { return }
+                            await notifyTranscriptObserverAttached(session)
+                        }
+                    },
+                    receiveCompletion: { _ in release() },
+                    receiveCancel: { release() }
+                )
+        }
+        .eraseToAnyPublisher()
+    }
+
+    private func notifyTranscriptObserverAttached(_ session: AgentTabSession) {
+        onTranscriptObserverAttached?(session)
     }
 
     package func transcriptSnapshotChanged(_ session: AgentTabSession) {

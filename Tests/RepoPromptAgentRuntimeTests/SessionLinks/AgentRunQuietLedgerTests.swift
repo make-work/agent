@@ -62,68 +62,166 @@ private struct AgentQuietCheckInFixture {
 
 final class AgentRunQuietLedgerTests: XCTestCase {
     @MainActor
-    func testAntigravityRequiresExactTokenAndZeroToolActivity() {
-        let accepted = [["[rp:noop]"], [" \t[rp:", "noop]\r\n"]]
-        let rejected = [[], [""], ["[rp:noop]."], ["`[rp:noop]`"], ["[RP:NOOP]"], ["\u{00A0}[rp:noop]"], ["[rp:noop]\u{200B}"], ["[rp: noop]"], ["[rp:noop][rp:noop]"], ["Done. [rp:noop]"], ["[rp:noop] Done"], ["［rp:noop］"]]
-        for (index, chunks) in (accepted + rejected).enumerated() {
-            var fixture = AgentQuietCheckInFixture()
-            fixture.begin(provider: .antigravity)
-            for chunk in chunks {
-                fixture.ledger.noteDeclarationAssistantText(owner: fixture.owner, text: chunk)
-            }
-            XCTAssertNil(fixture.ledger.displayCandidate)
-            var stop = AIStreamResult(type: "message_stop", text: nil)
-            stop.antigravityQuietEvidence = .idleStartEndTurn
-            fixture.ledger.noteAcceptedStream(stop, owner: fixture.owner)
-            let quiet = index < accepted.count
-            let seal = fixture.seal(fixture.rows(chunks))
-            XCTAssertEqual(seal?.isQuiet, quiet, String(describing: chunks))
-            XCTAssertEqual(seal?.facts, .init(settledThrough: 1, ordinaryThrough: quiet ? 0 : 1))
+    private func declaration(_ fault: String = "") throws -> (AgentQuietCheckInFixture, AgentChatItem) {
+        var f = AgentQuietCheckInFixture()
+        let owner = f.owner, run = UUID(), host = UUID(), native = UUID(), connection = UUID()
+        let endpoint = try DomainAgentSessionLinkEndpointIdentity(
+            windowID: 1, workspaceID: UUID(), tabID: owner.binding.tabID,
+            sessionID: XCTUnwrap(owner.binding.persistentSessionID), persistentBindingGeneration: owner.binding.persistentBindingGeneration,
+            bindingTransitionGeneration: owner.binding.bindingTransitionGeneration
+        )
+        let baseline = AgentRunQuietLedger.Baseline(turnID: UUID(), local: .init(completedAt: Date()), sourceRevision: 3)
+        f.ledger.begin(owner: owner, startKey: f.startKey, provider: .antigravity, baseline: baseline)
+        f.ledger.recordPhysicalDispatch(
+            owner: owner, wakeID: f.wakeID, routineQuietMode: .selfNoopTool,
+            alreadyAcquired: false, sourceRevision: fault == "revision" ? 4 : 3
+        )
+        if fault != "no-route" {
+            f.ledger.bindACPCatalogRoute(owner: owner, wakeID: f.wakeID, runID: run, endpoint: endpoint, connectionID: connection)
         }
-        for type in ["tool_call", "tool_result", "event", "error"] {
-            var fixture = AgentQuietCheckInFixture()
-            fixture.begin(provider: .antigravity)
-            fixture.ledger.noteAcceptedStream(.init(type: type, text: nil), owner: fixture.owner)
-            var stop = AIStreamResult(type: "message_stop", text: nil)
-            stop.antigravityQuietEvidence = .idleStartEndTurn
-            fixture.ledger.noteAcceptedStream(stop, owner: fixture.owner)
-            XCTAssertEqual(fixture.seal(fixture.rows(["[rp:noop]"]))?.isQuiet, false, type)
+        let identity = ObjectIdentifier(self)
+        func input() {
+            f.ledger.noteACPProviderInputHandoff(owner: owner, runID: run, tracker: identity, controller: identity, drainGeneration: 0)
+        }
+        input()
+        if fault == "repeat" { input() }
+        let output = #"{"result":"done"}"#
+        func tracker(_ result: String?) {
+            f.ledger.observeACPHost(
+                owner: owner, invocationID: result != nil && fault == "other-host" ? UUID() : host,
+                windowID: fault == "route" ? 2 : 1, connectionID: fault == "connection" ? run : connection,
+                exact: result == nil || result == output, result: result
+            )
+        }
+        if fault != "missing-request", fault != "lag" { f.ledger.observeACPRequest(owner: owner, kind: .provisionalEmptySelfNoop) }
+        if fault == "duplicate-request" { f.ledger.observeACPRequest(owner: owner, kind: .provisionalEmptySelfNoop) }
+        if fault != "orphan", fault != "lag" { tracker(nil) }
+        if fault != "missing-body" {
+            let body = fault == "other-body" ? UUID() : host
+            f.ledger.enterDeclarationBody(owner: owner, hostInvocationID: body)
+            f.ledger.acceptDeclarationBody(
+                owner: owner, hostInvocationID: body, wakeID: f.wakeID,
+                origin: .init(endpoint: endpoint, runID: run, runAttemptID: owner.attemptID), currentEndpoint: endpoint, currentRunID: run
+            )
+            if fault == "duplicate-body" { f.ledger.enterDeclarationBody(owner: owner, hostInvocationID: body) }
+        }
+        if fault == "lag" {
+            XCTAssertEqual(f.ledger.acceptedDeclarationInvocationID(owner: owner), host)
+            f.ledger.observeACPRequest(owner: owner, kind: .provisionalEmptySelfNoop)
+            tracker(nil)
+        }
+        if fault != "missing-result" { tracker(fault == "conflict" ? "{}" : output) }
+        if fault == "duplicate-result" { tracker(output) }
+        func send(_ phase: AIStreamResult.AntigravityToolEvidence.Phase, start: Bool = false, raw: String = "\u{e9}") {
+            var result = AIStreamResult(
+                type: start ? "tool_call" : "tool_result", text: nil,
+                toolName: start ? "mcp__RepoPromptCE__self_noop" : "tool", toolInvocationID: native
+            )
+            result.antigravityToolEvidence = .selfNoop(rawID: Data(raw.utf8), invocationID: native, phase: phase, hasQualifiedName: start)
+            f.ledger.noteAcceptedStream(result, owner: owner)
+        }
+        if fault != "orphan-native" { send(.start(.pending), start: true) }
+        if fault == "duplicate-start" { send(.start(.pending), start: true) }
+        var row = AgentChatItem.toolCall(name: "self_noop", invocationID: native, argsJSON: nil, sequenceIndex: f.startKey)
+        if fault != "unbound", fault != "orphan-native" { f.ledger.bindACPRow(owner: owner, item: row) }
+        send(.update(.inProgress))
+        if fault == "regression" { send(.update(.pending)) }
+        if fault != "no-finish" { send(.completed(hasAcknowledgement: false), raw: fault == "bytes" ? "e\u{301}" : "\u{e9}") }
+        if fault == "duplicate-finish" { send(.completed(hasAcknowledgement: false)) }
+        var stop = AIStreamResult(type: "message_stop", text: nil, stopReason: fault == "bad-stop" ? "cancelled" : "end_turn")
+        stop.antigravityQuietEvidence = .idleStartEndTurn
+        if fault != "no-stop" { f.ledger.noteAcceptedStream(stop, owner: owner) }
+        row.kind = .toolResult
+        row.toolIsError = false
+        row.text = output
+        row.toolResultJSON = output
+        return (f, row)
+    }
+
+    @MainActor
+    func testAntigravityRequiresBothClosedStreamsOnOneInput() throws {
+        let cases: [(String, AgentRunQuietLedger.Veto?)] = [
+            ("", nil), ("lag", nil), ("no-route", .dispatch), ("connection", .hostTool), ("revision", .dispatch), ("repeat", .repeatedInput), ("duplicate-request", .hostRequest),
+            ("missing-request", .hostTool), ("missing-body", .hostTool), ("other-body", .declaration), ("route", .hostTool),
+            ("duplicate-body", .declaration), ("other-host", .hostTool), ("orphan", .hostTool), ("duplicate-result", .hostTool),
+            ("conflict", .hostTool), ("bad-stop", .nativeSequence), ("missing-result", nil), ("no-stop", nil), ("unbound", nil),
+            ("orphan-native", .nativeSequence), ("duplicate-start", .nativeSequence), ("bytes", .nativeSequence),
+            ("regression", .nativeSequence), ("no-finish", .nativeSequence), ("duplicate-finish", .tool)
+        ]
+        for (fault, veto) in cases {
+            let (proved, row) = try declaration(fault)
+            var f = proved
+            XCTAssertEqual(f.ledger.firstVeto(owner: f.owner), veto, fault)
+            XCTAssertEqual(f.seal([row])?.isQuiet, fault.isEmpty || fault == "lag", fault)
+            XCTAssertEqual(f.ledger.facts, .init(settledThrough: 1, ordinaryThrough: fault.isEmpty || fault == "lag" ? 0 : 1), fault)
         }
     }
 
     @MainActor
-    func testAntigravityTokenRangeRejectsCorruptionAndHandlesLargeSuffix() {
-        for variant in ["large", "first-input", "streaming", "gap", "duplicate", "unregistered-marker", "tool-row", "host", "body", "no-idle", "repeat"] {
-            var fixture = AgentQuietCheckInFixture()
-            fixture.begin(provider: .antigravity)
-            var stop = AIStreamResult(type: "message_stop", text: nil)
-            stop.antigravityQuietEvidence = .idleStartEndTurn
-            if variant != "no-idle" {
-                fixture.ledger.noteAcceptedStream(stop, owner: fixture.owner)
+    func testAntigravityEvenDiscardedOrReplacedContentVetoes() throws {
+        let (proved, row) = try declaration()
+        for type in ["content", "final_content"] {
+            for text in ["", " ", "\u{200B}", "[rp:noop]", "[rp:", "noop]", "\"[rp:noop]\"", "[rp:noop][rp:noop]", "[rp:noop] Warning"] {
+                var f = proved
+                f.ledger.noteAcceptedStream(.init(type: type, text: text), owner: f.owner)
+                f.ledger.noteAcceptedStream(.init(type: "final_content", text: ""), owner: f.owner)
+                XCTAssertEqual(f.seal([row])?.isQuiet, text.isEmpty, type)
             }
-            var rows = fixture.rows(["[rp:", "noop]"])
+        }
+        for type in ["tool_call", "tool_result", "tool_progress", "event", "error", "system"] {
+            var f = proved
+            f.ledger.noteAcceptedStream(.init(type: type, text: "Agent cancelled"), owner: f.owner)
+            XCTAssertEqual(f.seal([row])?.isQuiet, false, type)
+        }
+    }
+
+    @MainActor
+    func testAntigravityRangeRejectsCorruptionAndHandlesLargeSuffix() throws {
+        let (proved, row) = try declaration()
+        for variant in [
+            "large",
+            "valid",
+            "streaming",
+            "gap",
+            "duplicate",
+            "marker",
+            "tool",
+            "metadata",
+            "stamp",
+            "args",
+            "result",
+            "error",
+            "stray",
+            "assistant",
+            "inline",
+            "wrong-id",
+            "successor"
+        ] {
+            var f = proved
+            var rows = [row, AgentChatItem(kind: .thinking, text: "thought", sequenceIndex: 11)]
             switch variant {
             case "large":
-                rows = fixture.rows(Array(repeating: "thought", count: 10000), kind: .thinking)
-                rows.append(.init(kind: .assistant, text: String(repeating: " ", count: 1_000_000) + "[rp:noop]", sequenceIndex: fixture.startKey + rows.count))
+                rows += (12 ... 10012).map { AgentChatItem(kind: .thinking, text: "thought", sequenceIndex: $0) }
             case "streaming": rows[0].isStreaming = true
             case "gap": rows[1].sequenceIndex += 1
-            case "duplicate": rows[1] = .init(id: rows[0].id, kind: .assistantInline, text: "noop]", sequenceIndex: rows[1].sequenceIndex)
-            case "unregistered-marker": rows.append(.laneUpdateAutoWake(wakeID: fixture.wakeID, acceptedAt: Date(), sequenceIndex: rows[1].sequenceIndex + 1))
-            case "tool-row": rows.append(.toolCall(name: "self_noop", invocationID: UUID(), argsJSON: "{}", sequenceIndex: rows[1].sequenceIndex + 1))
-            case "host": fixture.ledger.noteOccurrence(owner: fixture.owner)
-            case "first-input", "repeat":
-                fixture.ledger.noteTokenProviderInputHandoff(owner: fixture.owner)
-                if variant == "repeat" {
-                    fixture.ledger.noteTokenProviderInputHandoff(owner: fixture.owner)
-                }
-            case "body":
-                XCTAssertFalse(fixture.ledger.enterDeclarationBody(owner: fixture.owner, hostInvocationID: UUID()))
-                XCTAssertEqual(fixture.ledger.declarationBodyEntryCardinality(owner: fixture.owner), 1)
-                XCTAssertNil(fixture.ledger.acceptedDeclarationInvocationID(owner: fixture.owner))
+            case "duplicate": rows[1] = .init(id: row.id, kind: .thinking, text: "", sequenceIndex: 11)
+            case "marker":
+                let marker = AgentChatItem.laneUpdateAutoWake(wakeID: UUID(), acceptedAt: Date(), sequenceIndex: 12)
+                XCTAssertTrue(f.ledger.registerHostMarker(marker))
+                rows.append(marker)
+            case "tool": rows.append(.toolCall(name: "self_noop", invocationID: row.toolInvocationID, argsJSON: "{}", sequenceIndex: 12))
+            case "metadata": rows[0].dispatchedProviderText = "foreign"
+            case "stamp": rows[0].quietCheckInWakeID = UUID()
+            case "args": rows[0].toolArgsJSON = #"{"extra":1}"#
+            case "result": rows[0].toolResultJSON = "{}"
+            case "error": rows[0].toolIsError = true
+            case "stray": rows[1].toolInvocationID = UUID()
+            case "assistant": rows[1].kind = .assistant
+            case "inline": rows[1].kind = .assistantInline
+            case "wrong-id": rows[0].toolInvocationID = UUID()
             default: break
             }
-            XCTAssertEqual(fixture.seal(rows)?.isQuiet, variant == "large" || variant == "first-input", variant)
+            XCTAssertEqual(f.seal(rows, successor: variant == "successor")?.isQuiet, ["large", "valid"].contains(variant), variant)
         }
     }
 

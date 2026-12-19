@@ -180,19 +180,7 @@ extension ACPIntegratedAgentModeRunner {
             hooks.persistence.scheduleSave(session)
         }
 
-        if let owner = session.activeRunOwnership, session.isCurrentRunAttemptForCurrentBinding(owner),
-           session.quietLedger.quietMode(owner: owner) == .exactZeroToolToken
-        {
-            if !antigravityHostIsDrained(runID) {
-                session.quietLedger.noteOccurrence(owner: owner, reason: .hostBusy)
-            } else if toolTrackingState.tracker(for: session.tabID, ownership: owner, runID: runID)?.isTracking(runID: runID, attemptID: owner.attemptID) != true {
-                session.quietLedger.noteOccurrence(owner: owner, reason: .tracker)
-            }
-        }
         validateQuietProvider()
-        if let owner = session.activeRunOwnership, owner.attemptID == runAttemptID {
-            session.quietLedger.noteTokenProviderInputHandoff(owner: owner)
-        }
         log("controller.prompt begin", runID: runID)
         let released = inputProof.map {
             announcing ? AgentSessionLinkProviderInputRelease.ReleasedDispatchContext.operatorAnnouncement
@@ -203,6 +191,9 @@ extension ACPIntegratedAgentModeRunner {
         else {
             recordUnwrittenPrompt(session: session, carry: carry, oversightDispatch: oversightDispatch)
             return .cancelled
+        }
+        if let owner = session.activeRunOwnership, owner.attemptID == runAttemptID {
+            noteACPInput(session: session, owner: owner, runID: runID, controller: controller)
         }
         // The stream buffers bootstrap/preparation events. Start its consumer only after every
         // pre-dispatch refusal, so an unsent turn cannot leave a task awaiting a terminal event.
@@ -876,6 +867,9 @@ extension ACPIntegratedAgentModeRunner {
                     hooks.bindingObservation.updateBindings(session)
                 }
             case let .terminal(state, errorText):
+                if errorText != nil, session.quietLedger.provider(owner: ingressOwner) == .antigravity {
+                    session.quietLedger.noteOccurrence(owner: ingressOwner, reason: .stream)
+                }
                 switch state {
                 case .completed:
                     return .completed
@@ -960,6 +954,29 @@ extension ACPIntegratedAgentModeRunner {
         )
     }
 
+    func noteACPInput(session: AgentTabSession, owner: AgentRunOwnership, runID: UUID, controller: ACPAgentSessionController) {
+        guard session.isCurrentRunAttemptForCurrentBinding(owner, expectedRunID: runID),
+              session.quietLedger.provider(owner: owner) == .antigravity else { return }
+        guard session.selectedAgent == .antigravity, session.acpController === controller, controller.providerID == .antigravity,
+              let tracker = toolTrackingState.tracker(for: session.tabID, ownership: owner, runID: runID),
+              tracker.isTracking(runID: runID, attemptID: owner.attemptID)
+        else {
+            session.quietLedger.noteOccurrence(owner: owner, reason: .tracker)
+            return
+        }
+        if !antigravityHostIsDrained(runID) || !tracker.eventDeliveriesAreDrained {
+            session.quietLedger.noteOccurrence(owner: owner, reason: .hostBusy)
+        } else if controller.antigravityToolInventory != .empty {
+            session.quietLedger.noteOccurrence(owner: owner, reason: .inventory)
+        } else if session.hasOwnPendingQuietInteraction {
+            session.quietLedger.noteOccurrence(owner: owner, reason: .interaction)
+        }
+        session.quietLedger.noteACPProviderInputHandoff(
+            owner: owner, runID: runID, tracker: ObjectIdentifier(tracker), controller: ObjectIdentifier(controller),
+            drainGeneration: session.providerTerminalDrainGeneration
+        )
+    }
+
     func finalize(
         session: AgentTabSession,
         runID: UUID,
@@ -983,9 +1000,20 @@ extension ACPIntegratedAgentModeRunner {
         }
         // Drain already-enqueued MCP tool result callbacks while this attempt's tracker is still
         // current so retiring the tracker at terminal commit does not drop final tool results.
-        if terminalState == .completed,
-           let tracker = toolTrackingState.tracker(for: session.tabID, ownership: ownership, runID: runID)
-        {
+        let tracker = toolTrackingState.tracker(for: session.tabID, ownership: ownership, runID: runID)
+        let ownsInput: @MainActor () -> Bool = { [weak self, weak session] in
+            guard !Task.isCancelled, let self, let session, let controller, let tracker,
+                  session.isCurrentRunAttemptForCurrentBinding(ownership, expectedRunID: runID),
+                  session.acpController === controller, session.selectedAgent == .antigravity,
+                  toolTrackingState.tracker(for: session.tabID, ownership: ownership, runID: runID) === tracker,
+                  tracker.isTracking(runID: runID, attemptID: ownership.attemptID) else { return false }
+            return session.quietLedger.ownsACPInput(
+                owner: ownership, runID: runID, tracker: ObjectIdentifier(tracker), controller: ObjectIdentifier(controller),
+                drainGeneration: session.providerTerminalDrainGeneration
+            )
+        }
+        let admitted = terminalState == .completed && errorText == nil && !shouldShutdownController && ownsInput()
+        if terminalState == .completed, let tracker {
             await tracker.waitForPendingEventDeliveries()
             guard session.activeRunOwnership == ownership else {
                 log("finalize ignored after tracker drain; session no longer owns run", runID: runID)
@@ -997,21 +1025,30 @@ extension ACPIntegratedAgentModeRunner {
         onACPSteeringTerminalCut?(session, ownership, controller, terminalState)
         let supportsSessionResume = terminalState == .completed && controller != nil
         var binding = hooks.bindTerminalSession(session)
-        let classifiesQuiet = supportsSessionResume && errorText == nil && session.quietLedger.quietMode(owner: ownership) == .exactZeroToolToken
-            && session.quietLedger.candidateStartKey(owner: ownership) != nil
-        if classifiesQuiet {
-            let tracker = toolTrackingState.tracker(for: session.tabID, ownership: ownership, runID: runID)
-            binding.hooks.flushQuietToolObservations = { [weak session] in
-                guard let session, let tracker, session.activeRunOwnership == ownership,
-                      tracker.isTracking(runID: runID, attemptID: ownership.attemptID) else { return false }
+        let classifiesQuiet = admitted && ownsInput() && session.quietLedger.candidateStartKey(owner: ownership) != nil
+        if classifiesQuiet, let tracker, let controller {
+            let hasIndexedResult: @MainActor () -> Bool = {
+                guard let row = session.quietLedger.acpRow(owner: ownership), let native = row.native,
+                      let index = session.indexedToolItemIndices(invocationID: native).last else { return false }
+                return session.items[index].id == row.id && session.items[index].kind == .toolResult
+            }
+            binding.hooks.flushQuietToolObservations = {
+                guard ownsInput() else { return false }
                 await tracker.waitForPendingEventDeliveries()
-                return true
+                // The row must already be terminal before generic pending-card repair runs.
+                return ownsInput() && hasIndexedResult()
             }
             binding.hooks.quietToolObservationsAreComplete = { [weak self, weak session] in
-                guard let self, let session, let tracker, antigravityHostIsDrained(runID),
-                      session.activeRunOwnership == ownership, toolTrackingState.tracker(for: session.tabID, ownership: ownership, runID: runID) === tracker,
-                      tracker.isTracking(runID: runID, attemptID: ownership.attemptID) else { return false }
-                return tracker.eventDeliveriesAreDrained
+                guard let self, let session, ownsInput() else { return false }
+                guard antigravityHostIsDrained(runID), tracker.eventDeliveriesAreDrained else {
+                    session.quietLedger.noteOccurrence(owner: ownership, reason: .drain)
+                    return false
+                }
+                guard controller.antigravityToolInventory == .empty else {
+                    session.quietLedger.noteOccurrence(owner: ownership, reason: .inventory)
+                    return false
+                }
+                return hasIndexedResult()
             }
         }
         await terminalCommitBarrier.commit(.init(

@@ -1530,7 +1530,7 @@ extension AgentModeViewModel {
     }
 
     static func latestVisibleAssistantPreview(for session: TabSession) -> String? {
-        latestVisibleAssistantPreview(items: session.items)
+        session.latestPeerAssistantText.flatMap { redactedPeerPreview($0, homeDirectory: NSHomeDirectory()) }
     }
 
     /// Redacted preview of the newest finished assistant message.
@@ -1544,23 +1544,18 @@ extension AgentModeViewModel {
     /// cap. Capping first would let a secret straddling the boundary survive as a truncated fragment
     /// that the redactor never sees.
     ///
-    /// `nonisolated` and item-based so the redaction contract is testable without a view model.
-    nonisolated static func latestVisibleAssistantPreview(
-        items: [AgentChatItem],
-        homeDirectory: String = NSHomeDirectory()
-    ) -> String? {
-        for item in items.reversed() {
-            guard item.kind == .assistant || item.kind == .assistantInline else { continue }
-            guard !item.isStreaming else { continue }
-            let trimmed = item.text.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trimmed.isEmpty else { continue }
-            let redacted = AgentSessionLinkTextRedactor
-                .redact(trimmed, homeDirectory: homeDirectory)
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            return redacted.isEmpty ? nil : redacted
-        }
-        return nil
+    private nonisolated static func redactedPeerPreview(_ text: String, homeDirectory: String) -> String? {
+        let redacted = AgentSessionLinkTextRedactor
+            .redact(text.trimmingCharacters(in: .whitespacesAndNewlines), homeDirectory: homeDirectory)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return redacted.isEmpty ? nil : redacted
     }
+
+    #if DEBUG
+        nonisolated static func latestVisibleAssistantPreview(items: [AgentChatItem], homeDirectory: String) -> String? {
+            items.last(where: AgentTabSession.isFinishedPeerAssistant).flatMap { redactedPeerPreview($0.text, homeDirectory: homeDirectory) }
+        }
+    #endif
 
     /// Never overlays a captured endpoint onto a replacement: recomputes only the live current
     /// owner, with its current generation, eligibility and activation.

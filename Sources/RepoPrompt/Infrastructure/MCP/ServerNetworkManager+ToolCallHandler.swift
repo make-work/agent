@@ -23,12 +23,12 @@ import SwiftUI
 private let log = mcpConnectionManagerLog
 
 extension ServerNetworkManager {
-    /// A refused request may never produce a tool card. Enqueue its veto on the current
-    /// attempt's mailbox before any suspension can replace that run's observers.
-    private func observeToolRequest(connectionID: UUID) {
+    /// A refused request may never produce a tool card. Capture the current run's
+    /// observers and enqueue the raw classification without suspending on this actor.
+    private func observeToolRequest(_ kind: AgentHostRawToolRequestKind, connectionID: UUID) {
         guard let runID = runIDByConnectionID[connectionID], let observers = toolEventObservers[runID] else { return }
         for observer in observers.values {
-            observer.onOrdinaryActivity?()
+            observer.onRawHostRequest?(kind)
         }
     }
 
@@ -36,7 +36,7 @@ extension ServerNetworkManager {
         _ params: CallTool.Parameters,
         connectionID: UUID
     ) async -> CallTool.Result {
-        await observeToolRequest(connectionID: connectionID)
+        await observeToolRequest(AgentHostRawToolRequestKind(params), connectionID: connectionID)
         let originalName = params.name
         let toolName = Self.canonicalToolName(for: originalName)
         connectionLog("tools/call received original=\(originalName) canonical=\(toolName) connection=\(connectionID)")

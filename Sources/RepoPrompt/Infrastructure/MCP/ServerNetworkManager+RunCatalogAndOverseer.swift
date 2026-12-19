@@ -502,7 +502,7 @@ extension ServerNetworkManager {
             && offerInputs != nil && offerInputs == currentOfferInputs
             && offerInputs?.advertisementRevision == Self.catalogAdvertisementRevision
             && (offerExpiresAt.map { Date() < $0 } ?? true)
-        let observedSelfNoop = currentObservation?.returnedCatalog?[MCPWindowToolName.selfNoop]
+        let observedSelfNoop = currentObservation?.projection.returnedSelfNoop
         let contradictsObservedSelfNoop = !offerIsCurrent && observedSelfNoop != nil && observedSelfNoop != actualSelfNoop
         if !synthetic, !mergesLateSurface, let observation = currentObservation, currentRouteToken == initialRouteToken,
            routeIsCurrent, let initialRouteToken, contradictsObservedSelfNoop
@@ -610,7 +610,7 @@ extension ServerNetworkManager {
         let inputs = await runCatalogOfferInputs(route: currentRoute)
         guard enabled, isEnabledState, isCurrentCatalogRouteToken(currentRoute),
               let observation = runCatalogObservationByRunID[routeToken.runID],
-              observation.origin == .completeList,
+              observation.origin == .completeList || (observation.origin == .deferredSelfNoop && definition.name == MCPWindowToolName.selfNoop),
               case let projection = observation.projection,
               projection.projectionRevision == projectionRevision,
               projection.routeToken == routeToken,
@@ -630,10 +630,11 @@ extension ServerNetworkManager {
               runCatalogObservationByRunID[routeToken.runID]?.projectionRevision == projection.projectionRevision
         else { return false }
         let now = Date()
-        return projection.hasUnchangedOffer(at: now) && (current.expiresAt.map { now < $0 } ?? true)
+        observation.selfNoopFence?.shorten(to: current.expiresAt)
+        return projection.hasUnchangedOffer(at: now) && observation.selfNoopFence?.live(at: now) == true
     }
 
-    private func liveSelfNoopDefinition(route: AgentSessionLinkRunCatalogRouteToken) async -> (tool: MCP.Tool, expiresAt: Date?)? {
+    func liveSelfNoopDefinition(route: AgentSessionLinkRunCatalogRouteToken) async -> (tool: MCP.Tool, expiresAt: Date?)? {
         let connectionID = route.connectionID
         let linkExpiry = await AppDomainRuntimeComposition.shared.runtime.agentSessionLinkAuthority.catalogConsentExpiresAt(endpoint: route.observerEndpoint)
         let scopeExpiry = await Self.runCatalogScopeOfferExpiry(grantedTo: route.observerEndpoint.sessionID)
@@ -772,6 +773,7 @@ extension ServerNetworkManager {
         expectedSurface: Data? = nil,
         returnedSurface: Data? = nil,
         returnedCatalog: [String: [MCP.Tool]]? = nil,
+        deferredSelfNoop: MCP.Tool? = nil,
         offerInputs: MCPRunCatalogOfferInputs? = nil,
         offerExpiresAt: Date? = nil,
         supersedesWaiters: Bool = false,
@@ -792,10 +794,13 @@ extension ServerNetworkManager {
             expectedSurface: expectedSurface,
             returnedSurface: returnedSurface,
             returnedCatalog: returnedCatalog,
+            deferredSelfNoop: deferredSelfNoop,
+            selfNoopFence: offerInputs == nil ? nil : SelfNoopOfferFence(expiry: offerExpiresAt),
             offerInputs: offerInputs,
             offerExpiresAt: offerExpiresAt,
             projectionRevision: runCatalogProjectionRevision
         )
+        runCatalogObservationByRunID[runID]?.selfNoopFence?.shorten(to: .distantPast)
         runCatalogObservationByRunID[runID] = observation
         catalogDiagnosticsSink.record(.catalogPublished(
             runID: runID,

@@ -5,6 +5,7 @@ import RepoPromptAIContracts
 @testable import RepoPromptApp
 import RepoPromptClaudeProvider
 import RepoPromptDomainRuntime
+import RepoPromptMCPServer
 import RepoPromptShared
 import XCTest
 
@@ -59,8 +60,12 @@ import XCTest
             try await exerciseRetainedOffer(.failedDeletion)
         }
 
+        func testBenignTransferRoutelessListInvalidatesCompleteListUntilFreshPositiveList() async throws {
+            try await exerciseRetainedOffer(.benignTransferList)
+        }
+
         private enum RetainedOfferCase {
-            case benign, absentThenFresh, reconnect, ambiguous, mismatchedIngress, availabilityABA, expiry, committedDeletion, failedDeletion, registrationReplacement
+            case benign, benignTransferList, absentThenFresh, reconnect, ambiguous, mismatchedIngress, availabilityABA, expiry, committedDeletion, failedDeletion, registrationReplacement
 
             var qualifies: Bool {
                 self == .benign || self == .absentThenFresh || self == .expiry
@@ -384,6 +389,22 @@ import XCTest
                 // The real socket peer is XCTest, while the controlled Claude transport writes
                 // to a frame recorder. Supply the already committed process proof to the lease;
                 // ordinary transfer still validates PID, policy, connection and new attempt.
+                @MainActor
+                final class TransferListFlag {
+                    var observed = false
+                }
+                let transferListFlag = TransferListFlag()
+                if retainedOffer == .benignTransferList {
+                    origin.route.test_afterProcessConnectionTransfer = { [weak route = origin.route] _ in
+                        route?.test_afterProcessConnectionTransfer = nil
+                        // MainActor transferred route ownership to successor before ServerNetworkManager
+                        // updates actor registration, so this same-socket list sees shapingRoute == nil.
+                        let tools = try? await provider.listTools()
+                        XCTAssertNotNil(tools, "Route-less list during benign process transfer must succeed")
+                        XCTAssertFalse(tools?.contains(MCPWindowToolName.selfNoop) == true)
+                        transferListFlag.observed = true
+                    }
+                }
                 if reusesConnection, retainedOffer != .reconnect {
                     origin.route.test_existingProcessForBootstrap = { spec in
                         guard spec.runID == runID, spec.windowID == exactRouteID, spec.tabID == observerTab,
@@ -467,6 +488,11 @@ import XCTest
                                 let oldSupport = await manager.hasCurrentReturnedTool(AgentSessionLinkExecutionRuntime.selfNoopCatalogDefinition, routeToken: token, projectionRevision: prior.projectionRevision)
                                 XCTAssertFalse(oldSupport, "A later absent/ambiguous list, reconnect or producer ABA cannot reuse a positive predecessor")
                             }
+                            if retainedOffer == .benignTransferList {
+                                XCTAssertTrue(transferListFlag.observed, "Expected route-less list during process transfer window")
+                                XCTAssertEqual(prior?.selfNoopFence?.live(at: Date()), false)
+                                XCTAssertFalse(vm.linkExecutionRuntime.selfNoopHintIsCurrent(for: observer))
+                            }
                             if retainedOffer == .absentThenFresh {
                                 await manager.debugSetReturnedCatalogToolsForTesting(nil)
                                 let absentProjection = await manager.debugRunCatalogProjection(for: runID)
@@ -502,6 +528,7 @@ import XCTest
                 defer {
                     origin.route.test_existingProcessForBootstrap = nil
                     origin.route.test_afterExpectedPIDPolicyArmed = nil
+                    origin.route.test_afterProcessConnectionTransfer = nil
                 }
                 if kind == .claudeCode {
                     window.apiSettingsViewModel.isClaudeCodeConnected = true
@@ -553,6 +580,16 @@ import XCTest
                     await manager.debugSetReturnedCatalogToolsForTesting(nil)
                     let afterSendTools = try await provider.listTools()
                     XCTAssertTrue(afterSendTools.contains(MCPWindowToolName.selfNoop))
+                    if retainedOffer == .benignTransferList {
+                        let resolvedFresh = await manager.debugRunCatalogProjection(for: runID)
+                        let fresh = try XCTUnwrap(resolvedFresh)
+                        let freshRoute = try XCTUnwrap(fresh.routeToken)
+                        let freshValid = await manager.hasCurrentReturnedTool(
+                            AgentSessionLinkExecutionRuntime.selfNoopCatalogDefinition,
+                            routeToken: freshRoute, projectionRevision: fresh.projectionRevision
+                        )
+                        XCTAssertTrue(freshValid, "A fresh positive list after transfer must restore self_noop proof")
+                    }
                     XCTAssertNil(observer.quietLedger.routineWakeID(owner: owner), "Post-send evidence never upgrades the attempt")
                     XCTAssertTrue(observer.quietLedger.hasOrdinaryOccurrence(owner: owner))
                 }
@@ -630,6 +667,412 @@ import XCTest
                     guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any], object["type"] as? String == "user", let message = object["message"] as? [String: Any] else { return nil }
                     let content = message["content"] as? [[String: Any]]
                     return content?.compactMap { $0["text"] as? String }.joined()
+                }
+            }
+        }
+    }
+
+    @MainActor
+    final class MCPDeferredSelfNoopOfferTests: XCTestCase {
+        private func withVerifiedAntigravityWarmRun(
+            _ body: (
+                ServerNetworkManager,
+                AgentTabSession,
+                AgentSessionRuntimeHost,
+                PersistentMCPTestEndpoint,
+                MCPRunRoutingCleanupReceipt,
+                AgentSessionLinkRunCatalogRouteToken
+            ) async throws -> Void
+        ) async throws {
+            try await MCPSharedServerTestLease.shared.withLease { lease in
+                let mcpFixture = try await PersistentMCPTestFixture.make(
+                    lease: lease,
+                    domainRuntime: AppDomainRuntimeComposition.shared.runtime
+                )
+                let manager = mcpFixture.networkManager
+                let wasEnabled = await manager.isEnabledState
+                await manager.setEnabled(true)
+                var preparedEndpoint: PersistentMCPTestEndpoint?
+                var preparedReceipt: MCPRunRoutingCleanupReceipt?
+                let cleanup: @MainActor () async -> Void = {
+                    await manager.debugSetSessionLinkCatalogEndpointsForTesting(anyActive: nil, outbound: nil)
+                    if let preparedReceipt {
+                        await manager.cleanupRunRoutingState(ownedBy: preparedReceipt)
+                    }
+                    if let preparedEndpoint {
+                        preparedEndpoint.client.close()
+                        await preparedEndpoint.connectionManager.stop()
+                        await manager.debugRemoveConnection(preparedEndpoint.connectionID)
+                        await manager.debugClearPersistedRoutingState(for: preparedEndpoint.clientName)
+                    }
+                    await manager.setEnabled(wasEnabled)
+                    await mcpFixture.cleanup()
+                }
+                do {
+                    let context = mcpFixture.contextA
+                    let window = context.window
+                    var configured = try XCTUnwrap(window.workspaceManager.workspace(withID: context.workspaceID))
+                    let tabIndex = try XCTUnwrap(configured.composeTabs.firstIndex { $0.id == context.tabID })
+                    let sessionID = UUID()
+                    configured.composeTabs[tabIndex].activeAgentSessionID = sessionID
+                    let name = configured.composeTabs[tabIndex].name
+                    let workspace = try await mcpFixture.commitCanonicalAgentWorkspace(configured, in: context)
+                    _ = try await AgentSessionDataService.shared.saveAgentSession(AgentSession(
+                        id: sessionID, workspaceID: workspace.id, composeTabID: context.tabID,
+                        name: name, agentKind: AgentProviderKind.antigravity.rawValue,
+                        autoEditEnabled: false, autoWakeOnOversightUpdates: false
+                    ), for: workspace)
+                    await window.workspaceManager.switchWorkspace(to: workspace, saveState: false, reason: "MCPDeferredSelfNoopOfferTests")
+                    window.promptManager.loadComposeTabsFromWorkspace(workspace, syncPromptText: true)
+                    let vm = window.agentModeViewModel
+                    let session = await vm.ensureSessionReady(tabID: context.tabID, expectedWorkspaceID: workspace.id)
+                    let host = vm.runtimeHost
+                    let runID = UUID()
+                    session.installRunID(runID)
+                    _ = session.beginRunAttempt(source: "deferred self_noop origin")
+                    session.runState = .running
+                    WindowStatesManager.shared.attachAgentSessionLinkBridge()
+                    let clientName = "antigravity-client"
+                    let installed = await manager.installClientConnectionPolicy(
+                        for: clientName, windowID: host.routeID, restrictedTools: [],
+                        reason: "Deferred self_noop fixture", ttl: 60,
+                        tabID: context.tabID, runID: runID, additionalTools: [], purpose: .agentModeRun,
+                        allowsAgentExternalControlTools: true, requiresExpectedAgentPID: true,
+                        routingOwner: host.route, originatingContextSource: host.originatingContextSource
+                    )
+                    let receipt = try XCTUnwrap(installed)
+                    preparedReceipt = receipt
+                    await manager.registerExpectedAgentPID(getpid(), for: clientName, runID: runID, registration: receipt)
+                    let endpoint = try await PersistentMCPTestEndpoint.make(
+                        label: "deferred-self-noop", networkManager: manager, clientName: clientName,
+                        useProductionAgentAdmission: true, verifyHelper: true,
+                        requiredToolNames: [MCPWindowToolName.sessionAdmin, MCPWindowToolName.readFile]
+                    )
+                    preparedEndpoint = endpoint
+                    let resolvedRoute = await manager.authoritativeRunCatalogRouteToken(for: runID)
+                    let route = try XCTUnwrap(resolvedRoute)
+                    await manager.debugSetSessionLinkCatalogEndpointsForTesting(
+                        anyActive: [route.observerEndpoint], outbound: [route.observerEndpoint]
+                    )
+                    _ = try await endpoint.client.request(method: "tools/list", params: [:], timeoutSeconds: 5)
+                    try await body(manager, session, host, endpoint, receipt, route)
+                    await cleanup()
+                } catch {
+                    await cleanup()
+                    throw error
+                }
+            }
+        }
+
+        func testDeferredSelfNoopSurvivesConsecutiveWarmRenewalsWithoutSynthesizingFamilyReadiness() async throws {
+            try await withVerifiedAntigravityWarmRun { manager, session, host, endpoint, initialReceipt, initialRoute in
+                let runID = try XCTUnwrap(session.runID)
+                let definition = AgentSessionLinkExecutionRuntime.selfNoopCatalogDefinition
+                let firstProjection = await manager.debugRunCatalogProjection(for: runID)
+                let p1 = try XCTUnwrap(firstProjection)
+                let firstValid = await manager.hasCurrentReturnedTool(definition, routeToken: initialRoute, projectionRevision: p1.projectionRevision)
+                XCTAssertTrue(firstValid)
+
+                // Complete Turn 1 and capture deferred transport + self_noop offer.
+                session.runState = .completed
+                XCTAssertTrue(session.endCurrentRunAttempt(source: "deferred turn 1 complete"))
+                await manager.cleanupRunRoutingState(ownedBy: initialReceipt, completedDeferredTurn: true)
+
+                // Turn 2 and Turn 3: consecutive warm renewals without any client tools/list.
+                var previousReceipt = initialReceipt
+                for turn in 2 ... 3 {
+                    _ = session.beginRunAttempt(source: "deferred turn \(turn)")
+                    session.runState = .running
+                    let capturedPrevious = previousReceipt
+                    let lease = MCPBootstrapLease(
+                        spec: .init(
+                            runID: runID, gateID: UUID(), windowID: host.routeID,
+                            tabID: session.tabID, clientName: endpoint.clientName,
+                            restrictedTools: [], additionalTools: [], oneShot: true, reason: nil, ttl: 60,
+                            purpose: .agentModeRun, taskLabelKind: nil, allowsAgentExternalControlTools: true,
+                            requiresExpectedAgentPID: true
+                        ),
+                        routingOwner: host.route, originatingContextSource: host.originatingContextSource,
+                        processRegistrationProvider: { .init(receipt: capturedPrevious, pid: getpid()) }
+                    )
+                    let acquired = await lease.acquire()
+                    XCTAssertTrue(acquired, "turn \(turn) should reuse warm socket")
+                    let currentRoute = await manager.authoritativeRunCatalogRouteToken(for: runID)
+                    let route = try XCTUnwrap(currentRoute)
+                    XCTAssertTrue(route.hasSameClientIncarnation(as: initialRoute), "turn \(turn)")
+                    let currentProjection = await manager.debugRunCatalogProjection(for: runID)
+                    let projection = try XCTUnwrap(currentProjection, "turn \(turn) should restore deferred self_noop offer")
+                    XCTAssertNil(projection.hasAgentSessionLink, "deferred self_noop must never synthesize family readiness")
+                    let hasSelfNoop = await manager.hasCurrentReturnedTool(definition, routeToken: route, projectionRevision: projection.projectionRevision)
+                    XCTAssertTrue(hasSelfNoop, "turn \(turn) must prove deferred self_noop offer")
+                    let currentReceipt = await manager.runPolicyStateByRunID[runID]?.cleanupReceipt
+                    previousReceipt = try XCTUnwrap(currentReceipt)
+                    session.runState = .completed
+                    XCTAssertTrue(session.endCurrentRunAttempt(source: "deferred turn \(turn) complete"))
+                    if turn == 2 {
+                        await lease.cleanupDeferredRouting(completedTurn: true)
+                    } else {
+                        await lease.cancelAndCleanup()
+                    }
+                }
+            }
+        }
+
+        func testDeferredSelfNoopRejectsRoutelessListRestrictionChangeAndFailedTurn() async throws {
+            for variant in ["routeless-list", "restricted", "failed-turn"] {
+                try await withVerifiedAntigravityWarmRun { manager, session, host, endpoint, initialReceipt, _ in
+                    let runID = try XCTUnwrap(session.runID)
+                    let definition = AgentSessionLinkExecutionRuntime.selfNoopCatalogDefinition
+                    session.runState = .completed
+                    XCTAssertTrue(session.endCurrentRunAttempt(source: "deferred negative origin \(variant)"))
+                    await manager.cleanupRunRoutingState(
+                        ownedBy: initialReceipt,
+                        completedDeferredTurn: variant != "failed-turn"
+                    )
+                    if variant == "routeless-list" {
+                        // A tools/list during the route-less gap replaces the client's prior list receipt.
+                        _ = try await endpoint.client.request(method: "tools/list", params: [:], timeoutSeconds: 5)
+                    }
+                    _ = session.beginRunAttempt(source: "deferred negative successor \(variant)")
+                    session.runState = .running
+                    let lease = MCPBootstrapLease(
+                        spec: .init(
+                            runID: runID, gateID: UUID(), windowID: host.routeID,
+                            tabID: session.tabID, clientName: endpoint.clientName,
+                            restrictedTools: variant == "restricted" ? [MCPWindowToolName.selfNoop] : [],
+                            additionalTools: [], oneShot: true, reason: nil, ttl: 60,
+                            purpose: .agentModeRun, taskLabelKind: nil, allowsAgentExternalControlTools: true,
+                            requiresExpectedAgentPID: true
+                        ),
+                        routingOwner: host.route, originatingContextSource: host.originatingContextSource,
+                        processRegistrationProvider: { .init(receipt: initialReceipt, pid: getpid()) }
+                    )
+                    if variant == "failed-turn" {
+                        let retained = await manager.deferredTransports[runID] != nil
+                        XCTAssertFalse(retained, "Failed turn must discard deferred transport immediately")
+                        await lease.cancelAndCleanup()
+                        return
+                    }
+                    let acquired = await lease.acquire()
+                    XCTAssertTrue(acquired, variant)
+                    let currentProjection = await manager.debugRunCatalogProjection(for: runID)
+                    if let projection = currentProjection, let route = projection.routeToken {
+                        let valid = await manager.hasCurrentReturnedTool(definition, routeToken: route, projectionRevision: projection.projectionRevision)
+                        XCTAssertFalse(valid, "Deferred self_noop must not survive \(variant)")
+                    }
+                    await lease.cancelAndCleanup()
+                }
+            }
+        }
+
+        private final class ListChangedRecorder: @unchecked Sendable {
+            private let lock = NSLock()
+            private var count = 0
+            private let expectations: [XCTestExpectation]
+
+            init(expectations: [XCTestExpectation]) {
+                self.expectations = expectations
+            }
+
+            func record(_ data: Data) {
+                guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                      object["method"] as? String == "notifications/tools/list_changed",
+                      object["id"] == nil
+                else { return }
+                let index: Int? = lock.withLock {
+                    let current = count
+                    count += 1
+                    return current < expectations.count ? current : nil
+                }
+                if let index { expectations[index].fulfill() }
+            }
+        }
+
+        func testDeferredSelfNoopInvalidatedByOverlappingRoutelessListDuringWarmRenewal() async throws {
+            try await withVerifiedAntigravityWarmRun { manager, session, host, endpoint, initialReceipt, initialRoute in
+                let runID = try XCTUnwrap(session.runID)
+                let definition = AgentSessionLinkExecutionRuntime.selfNoopCatalogDefinition
+                session.runState = .completed
+                XCTAssertTrue(session.endCurrentRunAttempt(source: "deferred overlapping origin"))
+                await manager.cleanupRunRoutingState(ownedBy: initialReceipt, completedDeferredTurn: true)
+
+                _ = session.beginRunAttempt(source: "deferred overlapping successor")
+                session.runState = .running
+                let lease = MCPBootstrapLease(
+                    spec: .init(
+                        runID: runID, gateID: UUID(), windowID: host.routeID,
+                        tabID: session.tabID, clientName: endpoint.clientName,
+                        restrictedTools: [], additionalTools: [], oneShot: true, reason: nil, ttl: 60,
+                        purpose: .agentModeRun, taskLabelKind: nil, allowsAgentExternalControlTools: true,
+                        requiresExpectedAgentPID: true
+                    ),
+                    routingOwner: host.route, originatingContextSource: host.originatingContextSource,
+                    processRegistrationProvider: { .init(receipt: initialReceipt, pid: getpid()) }
+                )
+
+                let routelessGate = MCPExecutionIgnoringCancellationGate()
+                let enteredRouteless = expectation(description: "route-less tools/list sampled nil route before completion")
+                let acquireRelist = expectation(description: "warm renewal emitted tools/list_changed")
+                let invalidationRelist = expectation(description: "invalidation emitted follow-up tools/list_changed")
+                let recorder = ListChangedRecorder(expectations: [acquireRelist, invalidationRelist])
+                endpoint.client.observeNotifications { recorder.record($0) }
+                await manager.debugSuspendNextPendingPolicyRouteInstallation()
+                await manager.debugSetBeforeRoutelessCatalogListCompletionForTesting(connectionID: endpoint.connectionID) {
+                    enteredRouteless.fulfill()
+                    await routelessGate.enterAndWait()
+                }
+                let acquireTask = Task { await lease.acquire() }
+                var listTask: Task<PersistentMCPTestRPCResponse, Error>?
+                do {
+                    // Pause warm renewal after runID is bound on the socket, before route installation commits.
+                    try await AsyncTestWait.waitUntil("pending policy route installation suspended") {
+                        await manager.debugIsPendingPolicyRouteInstallationSuspended()
+                    }
+                    // Start a tools/list in the pre-route window; it shapes without self_noop and parks at routelessGate.
+                    let client = endpoint.client
+                    listTask = Task { try await client.request(method: "tools/list", params: [:], timeoutSeconds: 5) }
+                    await fulfillment(of: [enteredRouteless], timeout: 5)
+
+                    // Resume warm renewal: it installs the route and restores the Turn-1 receipt-backed self_noop offer.
+                    await manager.debugResumePendingPolicyRouteInstallation()
+                    let acquired = await acquireTask.value
+                    XCTAssertTrue(acquired)
+                    await fulfillment(of: [acquireRelist], timeout: 5)
+
+                    let resolvedRestoredRoute = await manager.authoritativeRunCatalogRouteToken(for: runID)
+                    let restoredRoute = try XCTUnwrap(resolvedRestoredRoute)
+                    XCTAssertTrue(restoredRoute.hasSameClientIncarnation(as: initialRoute))
+                    let resolvedRestoredProjection = await manager.debugRunCatalogProjection(for: runID)
+                    let restoredProjection = try XCTUnwrap(resolvedRestoredProjection)
+                    let validBeforeLateList = await manager.hasCurrentReturnedTool(
+                        definition, routeToken: restoredRoute, projectionRevision: restoredProjection.projectionRevision
+                    )
+                    XCTAssertTrue(validBeforeLateList, "Restored deferred self_noop should be live before late route-less list finishes")
+                    XCTAssertEqual(restoredProjection.selfNoopFence?.live(at: Date()), true)
+
+                    // Release the late pre-route tools/list: its completion must synchronously invalidate the restored offer and fence.
+                    await routelessGate.release()
+                    let pendingListTask = try XCTUnwrap(listTask)
+                    let listResponse = try await pendingListTask.value
+                    let rpcObject = try MCPExportWatchdogIntegrationTests.responseObject(from: listResponse)
+                    let rpcResult = try XCTUnwrap(rpcObject["result"] as? [String: Any])
+                    let rpcTools = try XCTUnwrap(rpcResult["tools"] as? [[String: Any]])
+                    XCTAssertFalse(rpcTools.contains { ($0["name"] as? String) == MCPWindowToolName.selfNoop })
+                    await fulfillment(of: [invalidationRelist], timeout: 5)
+
+                    XCTAssertEqual(restoredProjection.selfNoopFence?.live(at: Date()), false)
+                    let validForRestored = await manager.hasCurrentReturnedTool(
+                        definition, routeToken: restoredRoute, projectionRevision: restoredProjection.projectionRevision
+                    )
+                    XCTAssertFalse(validForRestored, "Restored deferred self_noop offer must not survive late route-less tools/list")
+
+                    let resolvedAfterProjection = await manager.debugRunCatalogProjection(for: runID)
+                    let afterProjection = try XCTUnwrap(resolvedAfterProjection)
+                    XCTAssertGreaterThan(afterProjection.projectionRevision, restoredProjection.projectionRevision)
+                    XCTAssertNil(afterProjection.returnedSelfNoop)
+                    let validAfter = await manager.hasCurrentReturnedTool(
+                        definition, routeToken: restoredRoute, projectionRevision: afterProjection.projectionRevision
+                    )
+                    XCTAssertFalse(validAfter)
+                    try await AsyncTestWait.waitUntil("MainActor mirror observes invalidated deferred self_noop") {
+                        await MainActor.run {
+                            host.scope.linkExecution?.selfNoopHintIsCurrent(for: session) == false
+                        }
+                    }
+                    await manager.debugSetBeforeRoutelessCatalogListCompletionForTesting(connectionID: endpoint.connectionID, nil)
+                    await lease.cancelAndCleanup()
+                } catch {
+                    await manager.debugSetBeforeRoutelessCatalogListCompletionForTesting(connectionID: endpoint.connectionID, nil)
+                    await manager.debugResumePendingPolicyRouteInstallation()
+                    await routelessGate.release()
+                    _ = await acquireTask.value
+                    _ = try? await listTask?.value
+                    await lease.cancelAndCleanup()
+                    throw error
+                }
+            }
+        }
+
+        func testPreRouteListRejectedWhenNewerCompleteListLandedOnSameSocket() async throws {
+            try await withVerifiedAntigravityWarmRun { manager, session, host, endpoint, initialReceipt, _ in
+                let runID = try XCTUnwrap(session.runID)
+                let definition = AgentSessionLinkExecutionRuntime.selfNoopCatalogDefinition
+                session.runState = .completed
+                XCTAssertTrue(session.endCurrentRunAttempt(source: "newer completeList origin"))
+                await manager.cleanupRunRoutingState(ownedBy: initialReceipt, completedDeferredTurn: true)
+
+                _ = session.beginRunAttempt(source: "newer completeList successor")
+                session.runState = .running
+                let lease = MCPBootstrapLease(
+                    spec: .init(
+                        runID: runID, gateID: UUID(), windowID: host.routeID,
+                        tabID: session.tabID, clientName: endpoint.clientName,
+                        restrictedTools: [], additionalTools: [], oneShot: true, reason: nil, ttl: 60,
+                        purpose: .agentModeRun, taskLabelKind: nil, allowsAgentExternalControlTools: true,
+                        requiresExpectedAgentPID: true
+                    ),
+                    routingOwner: host.route, originatingContextSource: host.originatingContextSource,
+                    processRegistrationProvider: { .init(receipt: initialReceipt, pid: getpid()) }
+                )
+
+                let routelessGate = MCPExecutionIgnoringCancellationGate()
+                let enteredRouteless = expectation(description: "stale pre-route list parked before completion")
+                await manager.debugSuspendNextPendingPolicyRouteInstallation()
+                await manager.debugSetBeforeRoutelessCatalogListCompletionForTesting(connectionID: endpoint.connectionID) {
+                    enteredRouteless.fulfill()
+                    await routelessGate.enterAndWait()
+                }
+                let acquireTask = Task { await lease.acquire() }
+                var staleListTask: Task<PersistentMCPTestRPCResponse, Error>?
+                do {
+                    try await AsyncTestWait.waitUntil("pending policy route installation suspended") {
+                        await manager.debugIsPendingPolicyRouteInstallationSuspended()
+                    }
+                    let client = endpoint.client
+                    staleListTask = Task { try await client.request(method: "tools/list", params: [:], timeoutSeconds: 5) }
+                    await fulfillment(of: [enteredRouteless], timeout: 5)
+
+                    await manager.debugResumePendingPolicyRouteInstallation()
+                    let acquired = await acquireTask.value
+                    XCTAssertTrue(acquired)
+
+                    // A fresh routed tools/list now commits a newer .completeList with self_noop on the same socket.
+                    let freshResponse = try await client.request(method: "tools/list", params: [:], timeoutSeconds: 5)
+                    let freshObject = try MCPExportWatchdogIntegrationTests.responseObject(from: freshResponse)
+                    let freshResult = try XCTUnwrap(freshObject["result"] as? [String: Any])
+                    let freshTools = try XCTUnwrap(freshResult["tools"] as? [[String: Any]])
+                    XCTAssertTrue(freshTools.contains { ($0["name"] as? String) == MCPWindowToolName.selfNoop })
+
+                    let resolvedFreshRoute = await manager.authoritativeRunCatalogRouteToken(for: runID)
+                    let freshRoute = try XCTUnwrap(resolvedFreshRoute)
+                    let resolvedFreshProjection = await manager.debugRunCatalogProjection(for: runID)
+                    let freshProjection = try XCTUnwrap(resolvedFreshProjection)
+
+                    // Releasing the stale pre-route list must reject it without clobbering the newer .completeList offer.
+                    await routelessGate.release()
+                    let pendingStaleTask = try XCTUnwrap(staleListTask)
+                    let staleResponse = try await pendingStaleTask.value
+                    let staleObject = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(staleResponse.rawJSON.utf8)) as? [String: Any])
+                    XCTAssertNil(staleObject["result"])
+                    let staleError = try XCTUnwrap(staleObject["error"] as? [String: Any])
+                    XCTAssertTrue((staleError["message"] as? String)?.contains("Tool catalog not ready. Please retry.") == true)
+
+                    XCTAssertEqual(freshProjection.selfNoopFence?.live(at: Date()), true)
+                    let freshStillValid = await manager.hasCurrentReturnedTool(
+                        definition, routeToken: freshRoute, projectionRevision: freshProjection.projectionRevision
+                    )
+                    XCTAssertTrue(freshStillValid, "Rejected pre-route list must preserve newer .completeList offer")
+
+                    await manager.debugSetBeforeRoutelessCatalogListCompletionForTesting(connectionID: endpoint.connectionID, nil)
+                    await lease.cancelAndCleanup()
+                } catch {
+                    await manager.debugSetBeforeRoutelessCatalogListCompletionForTesting(connectionID: endpoint.connectionID, nil)
+                    await manager.debugResumePendingPolicyRouteInstallation()
+                    await routelessGate.release()
+                    _ = await acquireTask.value
+                    _ = try? await staleListTask?.value
+                    await lease.cancelAndCleanup()
+                    throw error
                 }
             }
         }
