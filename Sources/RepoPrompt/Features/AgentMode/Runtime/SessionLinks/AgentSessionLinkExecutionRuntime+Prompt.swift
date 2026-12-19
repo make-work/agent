@@ -974,11 +974,9 @@ extension AgentSessionLinkExecutionRuntime {
         agentSessionLinkPromptClaimStore.invalidateAcknowledgedContext(observerSessionID: sessionID)
     }
 
-    /// Composes the final provider-bound string for one logical dispatch.
-    ///
-    /// Returns the (possibly unchanged) text plus the claim the caller must acknowledge at its
-    /// provider's acceptance signal. When the dispatch fails or its outcome is unknown, the caller
-    /// simply does not acknowledge and the still-current claim stays pending for the retry.
+    /// Compose the provider text and claim for one logical dispatch.
+    /// Acknowledge only on provider acceptance. A failed or uncertain dispatch leaves
+    /// the current claim pending for retry.
     func agentSessionLinkDecoratedProviderText(
         _ providerText: String,
         session: TabSession,
@@ -986,20 +984,12 @@ extension AgentSessionLinkExecutionRuntime {
     ) -> AgentSessionLinkDecoratedProviderText {
         let captured = AgentSessionLinkDispatchContext(session: session, dispatchID: dispatchID)
         let outcome = agentSessionLinkPromptClaimOutcome(for: session, dispatchID: dispatchID)
-        guard let claim = outcome.claim else {
-            return AgentSessionLinkDecoratedProviderText(
-                dispatchContext: captured,
-                text: providerText,
-                claim: nil,
-                mustAbortDispatch: outcome.mustAbortDispatch
-            )
-        }
+        let claim = outcome.claim
         return AgentSessionLinkDecoratedProviderText(
             quietMarkerProducerLifetime: session.retainQuietMarkerProducer(for: claim),
             dispatchContext: captured,
             text: AgentSessionLinkPromptComposer.decorated(providerText, with: claim),
-            claim: claim,
-            mustAbortDispatch: false
+            claim: claim, mustAbortDispatch: outcome.mustAbortDispatch
         )
     }
 
@@ -1384,8 +1374,25 @@ extension AgentSessionLinkExecutionRuntime {
             catalogDiagnosticsSink.record(.quietQualification(periodic: attempt.isPeriodic, definition: definition, outcome: outcome))
         }
         // An auto-wake can own the claim even when the delivery is an MCP tool result.
-        guard !isInstructionResult, !released.mustAbortDispatch, operatorIsHere(for: session, dispatchID: dispatchID) else { return released }
-        return released.withOperatorHere()
+        guard !isInstructionResult, !released.mustAbortDispatch else { return released }
+        if operatorIsHere(for: session, dispatchID: dispatchID) { released = released.withOperatorHere() }
+        return released.withTabNamingCue(tabNamingCue(for: session, dispatchID: dispatchID))
+    }
+
+    /// Sample the live title and returned tool list at handoff. A missing catalog skips the cue.
+    func tabNamingCue(for session: TabSession, dispatchID: AgentSessionLinkPromptDispatchID) -> String? {
+        guard commands.isAvailable(), !Self.dispatchRequiresLaneBatch(session, dispatchID),
+              sessions[session.tabID] === session,
+              let endpoint = agentSessionLinkObserverEndpoint(tabID: session.tabID),
+              let title = scope?.executableHost?.workspaceActivation?.executionSessionTitle(for: endpoint),
+              ComposeTabState.isDefaultName(title),
+              ToolAvailabilityStore.shared.isEnabled(MCPWindowToolName.setStatus),
+              let projection = agentSessionLinkRunCatalogProjectionByEndpoint[endpoint],
+              let route = projection.routeToken, route.runID == session.runID, route.observerEndpoint == endpoint,
+              projection.hasUnchangedOffer, projection.returnedCatalog?[MCPWindowToolName.setStatus]?.count == 1,
+              hasCurrentRunCatalogRouteTokenInCurrentMCPServer(route, tabID: session.tabID)
+        else { return nil }
+        return AgentSessionLinkProviderInputRelease.defaultTabNamingCue(forTitle: title)
     }
 
     /// Shared physical boundary used by native Codex (including fallback/auth replay), Claude,
