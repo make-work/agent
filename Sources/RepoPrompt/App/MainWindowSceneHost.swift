@@ -54,6 +54,7 @@ final class MainWindowSceneHost: ObservableObject {
     private(set) var discardedStateTeardown: Task<Void, Never>?
     #if DEBUG
         private(set) var materializationCount = 0
+        var automaticProviderModelDiscoveryEnabledForTesting = true
     #endif
     private struct Demand {
         let reveal: Bool
@@ -149,8 +150,14 @@ final class MainWindowSceneHost: ObservableObject {
 
     func materialize(_ manager: WindowStatesManager, alreadyClaimed: Bool = false) {
         guard state == nil, !isClosing, !manager.isTerminating else { return }
+        #if DEBUG
+            let automaticDiscovery = automaticProviderModelDiscoveryEnabledForTesting
+        #else
+            let automaticDiscovery = true
+        #endif
         let state = WindowState(
             domainRuntime: AppDomainRuntimeComposition.shared.runtime,
+            automaticProviderModelDiscoveryEnabled: automaticDiscovery,
             openRequestID: sceneID,
             sceneHost: self
         )

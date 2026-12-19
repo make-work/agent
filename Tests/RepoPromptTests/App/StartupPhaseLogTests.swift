@@ -371,3 +371,109 @@ final class StartupPhaseLogTests: XCTestCase {
         )
     }
 }
+
+#if DEBUG
+    final class WindowActivationBenchmarkSupportTests: XCTestCase {
+        private let start = WindowActivationClock(uptime: 100_000_000, absolute: 50_000_000, continuous: 60_000_000, numer: 2, denom: 1)
+        private let end = WindowActivationClock(uptime: 120_000_000, absolute: 60_000_000, continuous: 70_000_000, numer: 2, denom: 1)
+
+        func testOrdinaryScaleAndCIRunsAreInertAndUnknownLabCellsFailClosed() throws {
+            let key = "RPCE_RUN_SCALE_TESTS"
+            for environment in [
+                [:],
+                [key: "1"],
+                [key: "another"],
+                [key: "window57-bare-reveal"],
+                [key: "window57-eager", "CI": "true"],
+                [key: "window57-fresh", "GITHUB_ACTIONS": "true"]
+            ] {
+                XCTAssertNil(try WindowActivationCell.admitted(environment))
+            }
+            for invalid in ["", "park-reveal", "floor-visited", "fresh-reveal-visited", "fresh-both-toolbar", "eager ", "preflight-fresh-both"] {
+                XCTAssertThrowsError(try WindowActivationCell.admitted([key: "window57-" + invalid])) {
+                    XCTAssertEqual($0 as? WindowActivationFailure, .cell)
+                }
+            }
+            let fresh = try XCTUnwrap(WindowActivationCell.admitted([key: "window57-fresh-reveal-accessory"]))
+            XCTAssertTrue(fresh.reveal)
+            XCTAssertEqual(fresh.targetIndex, 1)
+            XCTAssertEqual(fresh.deferredCount, 55)
+            XCTAssertEqual(fresh.contrast, "accessory")
+            XCTAssertEqual(try WindowActivationCell.admitted([key: "window57-fresh-visited-both"])?.deferredCount, 0)
+            XCTAssertEqual(try WindowActivationCell.admitted([key: "window57-floor"])?.count, 1)
+        }
+
+        func testPreflightsUseThreeWindowsWithoutVisitingADeferredDetail() throws {
+            for (arm, deferred) in [("preflight-eager", 0), ("preflight-fresh", 2)] {
+                let cell = try XCTUnwrap(WindowActivationCell.admitted(["RPCE_RUN_SCALE_TESTS": "window57-" + arm]))
+                XCTAssertTrue(cell.preflight)
+                XCTAssertFalse(cell.visited || cell.reveal)
+                XCTAssertEqual(cell.targetIndex, 0)
+                XCTAssertEqual(cell.count, 3)
+                XCTAssertEqual(cell.deferredCount, deferred)
+            }
+        }
+
+        func testMachConversionPreservesPrecisionAndRejectsOverflowMixedClocksAndSleep() {
+            let scale = WindowActivationClock(uptime: 1, absolute: 1, continuous: 1, numer: 125, denom: 3)
+            XCTAssertEqual(scale.nanos(240_000_000_000_000_000), 10_000_000_000_000_000_000)
+            XCTAssertNil(scale.nanos(.max))
+            XCTAssertNil(WindowActivationClock(uptime: 1, absolute: 1, continuous: 1, numer: 1, denom: 0).nanos(1))
+            XCTAssertTrue(start.agrees(with: end))
+            XCTAssertFalse(end.agrees(with: start))
+            XCTAssertFalse(start.agrees(with: .init(uptime: end.uptime, absolute: end.absolute, continuous: 72_000_000, numer: 2, denom: 1)))
+            XCTAssertFalse(start.agrees(with: .init(uptime: end.uptime, absolute: end.absolute, continuous: end.continuous, numer: 1, denom: 1)))
+            XCTAssertFalse(start.agrees(with: .init(uptime: end.uptime, absolute: 58_000_000, continuous: end.continuous, numer: 2, denom: 1)))
+        }
+
+        private var sample: WindowActivationSample {
+            WindowActivationSample(activated: 103_000_000, waiting: 106_000_000, dispatched: 104_000_000, accepted: 105_000_000)
+        }
+
+        private func reply(glyph: UInt64? = 108_000_000, expose: UInt64? = nil) -> WindowActivationReply {
+            WindowActivationReply(
+                nonce: "private-nonce",
+                phase: "go",
+                start: 101_000_000,
+                posted: 102_000_000,
+                expose: expose,
+                visible: 103_000_000,
+                glyph: glyph,
+                ok: true
+            )
+        }
+
+        func testEarlyKeyPostCanSucceedButNestedActivationAndStaleOrMissingObservationsCannot() {
+            XCTAssertNil(sample.validate(reply(), from: start, to: end))
+            XCTAssertNil(sample.validate(reply(expose: 102_000_000), from: start, to: end))
+            XCTAssertEqual(sample.validate(reply(expose: 103_000_001), from: start, to: end), .frame)
+            var nested = sample
+            nested.didActivate(at: 104_000_000)
+            XCTAssertEqual(nested.activated, sample.activated)
+            XCTAssertEqual(nested.validate(reply(), from: start, to: end), .activation)
+            var invalid = sample
+            invalid.waiting = nil
+            XCTAssertEqual(invalid.validate(reply(), from: start, to: end), .activation)
+            invalid = sample
+            invalid.dispatched = 101_500_000
+            XCTAssertEqual(invalid.validate(reply(), from: start, to: end), .input)
+            invalid = sample
+            invalid.accepted = nil
+            XCTAssertEqual(invalid.validate(reply(), from: start, to: end), .input)
+            for frame in [nil, 104_999_999, 120_000_001] as [UInt64?] {
+                XCTAssertEqual(sample.validate(reply(glyph: frame), from: start, to: end), .frame)
+            }
+        }
+
+        func testTrialRecordKeepsMissingFrameAndDisabledLayoutsNullAndRedactsHandshake() throws {
+            let line = try sample.result(trial: 1, reply: reply(glyph: nil), from: start, to: end, layouts: nil)
+            XCTAssertFalse(line.contains("private-nonce"))
+            let data = Data(line.dropFirst("RPCE_WINDOW57 ".count).utf8)
+            let result = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+            XCTAssertTrue(result["glyph"] is NSNull)
+            XCTAssertTrue(result["layouts"] is NSNull)
+            XCTAssertEqual(result["failure"] as? Int, WindowActivationFailure.frame.rawValue)
+            XCTAssertEqual(result["accepted"] as? Int, 105_000_000)
+        }
+    }
+#endif
