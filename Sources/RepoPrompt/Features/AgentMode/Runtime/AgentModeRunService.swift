@@ -68,6 +68,11 @@ final class AgentModeRunService {
             set { acpRunner.testAtStartupBoundary = newValue }
         }
 
+        var testAtClaudeStartupBoundary: ((ClaudeIntegratedAgentModeRunner.StartupBoundary) -> Void)? {
+            get { claudeRunner.testAtClaudeStartupBoundary }
+            set { claudeRunner.testAtClaudeStartupBoundary = newValue }
+        }
+
         func test_consumeClaudeTerminalEvents(
             _ events: AsyncStream<NativeAgentRuntimeEvent>, session: AgentTabSession,
             runID: UUID, owner: AgentRunOwnership

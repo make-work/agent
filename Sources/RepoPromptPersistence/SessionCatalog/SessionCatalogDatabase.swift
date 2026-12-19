@@ -14,7 +14,7 @@ final class SessionCatalogDatabase {
     private let connection: OpaquePointer
     private(set) var counters = SessionCatalogReadCounters()
 
-    init(url: URL, readOnly: Bool = false) throws {
+    init(url: URL, readOnly: Bool = false, createIfMissing: Bool = true) throws {
         guard url.isFileURL else { throw SessionCatalogError.invalidRecord }
         // macOS temporary roots use /var -> /private/var. Resolve only the existing parent:
         // SQLite's NOFOLLOW must still reject a symlink at the database file itself.
@@ -22,12 +22,18 @@ final class SessionCatalogDatabase {
         let resolved = url.deletingLastPathComponent().path.withCString { rpce_catalog_resolve_directory($0, &resolvedParent) }
         guard resolved == 0 else { throw SessionCatalogError.filesystem(resolved) }
         let path = String(cString: resolvedParent) + "/" + url.lastPathComponent
-        if !readOnly {
+        if !readOnly, createIfMissing {
             let created = path.withCString { rpce_catalog_create_private($0) }
             guard created == 0 else { throw SessionCatalogError.filesystem(created) }
         }
         var pointer: OpaquePointer?
-        let access = readOnly ? SQLITE_OPEN_READONLY : SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE
+        let access: Int32 = if readOnly {
+            SQLITE_OPEN_READONLY
+        } else if createIfMissing {
+            SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE
+        } else {
+            SQLITE_OPEN_READWRITE
+        }
         let result = sqlite3_open_v2(path, &pointer, access | SQLITE_OPEN_FULLMUTEX | SQLITE_OPEN_NOFOLLOW, nil)
         guard result == SQLITE_OK, let pointer else {
             if let pointer { sqlite3_close_v2(pointer) }

@@ -122,6 +122,9 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
             finishIncrementalSourceItemsMutation(.structural)
         }
         isDirty = true
+        if let sessionID = candidate.fence.binding?.sessionID ?? activeAgentSessionID {
+            AgentSessionLinkTurnBudgetLocalResetSink.notifySettled(sessionID: sessionID, token: token)
+        }
         return true
     }
 

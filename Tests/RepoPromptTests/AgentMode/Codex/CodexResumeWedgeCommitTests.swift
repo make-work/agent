@@ -236,6 +236,201 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
         XCTAssertTrue(fixture.session.codexFallbackQueue.isEmpty)
     }
 
+    func testCodexPostStartBudgetGuardBlocksMCPStartupFlipAndAllowsPaidControl() async throws {
+        let settings = GlobalSettingsStore.shared
+        let previousLimit = settings.automaticLinkTurnLimit()
+        defer {
+            settings.setAutomaticLinkTurnLimit(previousLimit, commit: false)
+            AgentSessionLinkRuntimeBridge.shared.turnBudget.test_resetCachedState()
+        }
+
+        // 1. Unpaid Codex start admitted while limit == 0, then limit flips `0 -> 1` inside
+        //    `mcpServerEnabler` (after AgentModeRunService pre-start check) -> cancelled with zero controllers.
+        settings.setAutomaticLinkTurnLimit(0, commit: false)
+        var mcpRan = false
+        let unpaidFixture = makeFixture(
+            restored: true, [[.success("fresh-thread")]],
+            mcpServerEnabler: {
+                mcpRan = true
+                settings.setAutomaticLinkTurnLimit(1, commit: false)
+                return true
+            }, freshSession: true, shouldManageCodexTooling: false
+        )
+        try await enableStartupWithFakeCodex(unpaidFixture)
+        let unpaidGuard = AgentSessionLinkTurnBudgetWiring.immutableDirectReleaseGuard(dispatchID: nil)
+        let unpaidRecorder = AgentRunStartOutcomeRecorder(allowsStartup: { true }, allowsPostStartDispatch: unpaidGuard)
+        let unpaidOutcome = await unpaidFixture.viewModel.startAgentRun(
+            tabID: unpaidFixture.session.tabID,
+            initialMessage: "unpaid codex turn",
+            startOutcome: unpaidRecorder
+        )
+        XCTAssertTrue(mcpRan)
+        XCTAssertEqual(unpaidOutcome, .cancelled)
+        XCTAssertTrue(unpaidFixture.factory.controllers.isEmpty, "Unpaid Codex turn must not launch controller after limit flips in MCP startup")
+
+        // 2. Paid control: even after outer bridge unregisters `dispatchID` and limit flips `0 -> 1`
+        //    in `mcpServerEnabler`, the immutable guard lets the paid Codex turn start cleanly.
+        settings.setAutomaticLinkTurnLimit(0, commit: false)
+        let paidFixture = makeFixture(
+            restored: true, [[.success("fresh-thread")]],
+            mcpServerEnabler: {
+                settings.setAutomaticLinkTurnLimit(1, commit: false)
+                return true
+            }, freshSession: true, shouldManageCodexTooling: false
+        )
+        addTeardownBlock { @MainActor in
+            await paidFixture.coordinator.shutdownCodexSession(paidFixture.session)
+        }
+        try await enableStartupWithFakeCodex(paidFixture)
+        let paidDispatchID = "send:codex-paid-\(UUID().uuidString)"
+        AgentSessionLinkTurnBudgetWiring.registerPaidDirectTransaction(paidDispatchID)
+        let paidGuard = AgentSessionLinkTurnBudgetWiring.immutableDirectReleaseGuard(dispatchID: paidDispatchID)
+        AgentSessionLinkTurnBudgetWiring.unregisterPaidDirectTransaction(paidDispatchID)
+        let paidRecorder = AgentRunStartOutcomeRecorder(allowsStartup: { true }, allowsPostStartDispatch: paidGuard)
+        let paidOutcome = await paidFixture.viewModel.startAgentRun(
+            tabID: paidFixture.session.tabID,
+            initialMessage: "paid codex turn",
+            startOutcome: paidRecorder
+        )
+        XCTAssertEqual(paidOutcome, .sent)
+        XCTAssertEqual(paidFixture.factory.controllers.first?.startedTurnCount, 1)
+    }
+
+    func testCodexPostStartBudgetFlipAfterSessionActivationSettlesViaCancellationAndNextSendSucceeds() async throws {
+        let settings = GlobalSettingsStore.shared
+        let previousLimit = settings.automaticLinkTurnLimit()
+        defer {
+            settings.setAutomaticLinkTurnLimit(previousLimit, commit: false)
+            AgentSessionLinkRuntimeBridge.shared.turnBudget.test_resetCachedState()
+        }
+
+        // Flip limit `0 -> 1` AFTER `sendCodexNativeMessage` activates `session.runState == .running`
+        // (while suspended inside `ensureCodexNativeSession`). The denial at `computerUsePhysicalDispatchIsCurrent`
+        // must route through cancellation settlement — NOT `.preDispatchRejected` leaving an orphaned `.running` session.
+        settings.setAutomaticLinkTurnLimit(0, commit: false)
+        let startGate = TestReleaseFence(name: "codex-budget-flip-after-activation")
+        let fixture = makeFixture(
+            restored: true,
+            [[.suspendedSuccess("fresh-thread", startGate)]],
+            freshSession: true,
+            shouldManageCodexTooling: false
+        )
+        addTeardownBlock { @MainActor in
+            await fixture.coordinator.shutdownCodexSession(fixture.session)
+        }
+        try await enableStartupWithFakeCodex(fixture)
+        let unpaidGuard = AgentSessionLinkTurnBudgetWiring.immutableDirectReleaseGuard(dispatchID: nil)
+        let unpaidRecorder = AgentRunStartOutcomeRecorder(allowsStartup: { true }, allowsPostStartDispatch: unpaidGuard)
+        let runTask = Task { @MainActor in
+            await fixture.viewModel.startAgentRun(
+                tabID: fixture.session.tabID,
+                initialMessage: "unpaid turn flipped after activation",
+                startOutcome: unpaidRecorder
+            )
+        }
+        let entered = await startGate.waitUntilEntered(timeout: 4)
+        XCTAssertTrue(entered, "Must suspend inside ensureCodexNativeSession after coordinator activates runState")
+        XCTAssertEqual(fixture.session.runState, .running)
+
+        settings.setAutomaticLinkTurnLimit(1, commit: false)
+        startGate.release()
+        let outcome = await runTask.value
+
+        XCTAssertEqual(outcome, .cancelled, "Newly limited input after coordinator entry must settle as .cancelled, not .preDispatchRejected")
+        XCTAssertFalse(fixture.session.runState.isActive, "Cancelled start must not leave the session .running without an owner")
+        XCTAssertNil(fixture.session.activeRunOwnership)
+        XCTAssertNil(fixture.session.codexPendingAuthRetryTurn)
+        XCTAssertEqual(fixture.factory.controllers.first?.startedTurnCount, 0)
+        XCTAssertFalse(
+            fixture.session.items.contains { $0.kind == .error && $0.text == CodexComputerUseWorkflow.ineligibleMessage },
+            "Budget denial must never report the Computer Use ineligibility message"
+        )
+
+        // Next send on the cleanly settled session must succeed.
+        settings.setAutomaticLinkTurnLimit(0, commit: false)
+        let nextOutcome = await fixture.viewModel.startAgentRun(
+            tabID: fixture.session.tabID,
+            initialMessage: "next turn after clean settlement"
+        )
+        XCTAssertEqual(nextOutcome, .sent)
+        XCTAssertEqual(fixture.factory.controllers.first?.startedTurnCount, 1)
+    }
+
+    func testCodexFallbackQueueComposedBudgetFenceBlocksDrainFlipAndAllowsPaidControl() async throws {
+        let settings = GlobalSettingsStore.shared
+        let previousLimit = settings.automaticLinkTurnLimit()
+        defer {
+            settings.setAutomaticLinkTurnLimit(previousLimit, commit: false)
+            AgentSessionLinkRuntimeBridge.shared.turnBudget.test_resetCachedState()
+        }
+
+        // 1. Unpaid queued fallback: enqueued while limit == 0, then limit flips `0 -> 1` before
+        //    fallback drain -> composed externalInputFence refuses drain with zero started turns.
+        settings.setAutomaticLinkTurnLimit(0, commit: false)
+        let unpaidFixture = makeFixture(restored: true, [[.success(Self.oldThreadID)]], shouldManageCodexTooling: false)
+        let unpaidSession = unpaidFixture.session
+        await unpaidFixture.coordinator.ensureCodexNativeSession(session: unpaidSession)
+        try await enableStartupWithFakeCodex(unpaidFixture)
+        let unpaidController = try XCTUnwrap(unpaidFixture.factory.controllers.first)
+        addTeardownBlock { @MainActor in
+            await unpaidFixture.coordinator.shutdownCodexSession(unpaidSession)
+        }
+        let unpaidFence = AgentSessionLinkTurnBudgetWiring.composedFallbackExternalInputFence(
+            base: nil,
+            budgetIsCurrent: AgentSessionLinkTurnBudgetWiring.immutableDirectReleaseGuard(dispatchID: nil)
+        )
+        let unpaidContext = AgentTabSession.CodexFallbackSubmissionContext(
+            queueID: UUID(), providerText: "unpaid queued steer", attachments: [], taggedFileAttachments: [],
+            draftText: "", optimisticUserItemID: nil, origin: .manual, dispatchTicket: nil,
+            isLocalUserInput: false, externalInputFence: unpaidFence
+        )
+        guard case let .queuedFallback(unpaidQueueID, _) = await unpaidFixture.viewModel.startAgentRun(
+            tabID: unpaidSession.tabID, initialMessage: unpaidContext.providerText, codexFallbackContext: unpaidContext
+        ) else {
+            return XCTFail("Expected unpaid Codex steer to queue fallback")
+        }
+        settings.setAutomaticLinkTurnLimit(1, commit: false)
+        let unpaidClaimed = await unpaidFixture.coordinator.test_dispatchCodexFallbackHead(
+            session: unpaidSession, expectedQueueID: unpaidQueueID, beginsSuccessorAttempt: false
+        )
+        XCTAssertFalse(unpaidClaimed, "Queued fallback must not drain unpaid after turn limit flips 0 -> 1")
+        XCTAssertTrue(unpaidSession.codexFallbackQueue.isEmpty)
+        XCTAssertEqual(unpaidController.startedTurnCount, 0)
+
+        // 2. Paid control: paid queued fallback drains cleanly even under limit = 1 after `unregister`.
+        settings.setAutomaticLinkTurnLimit(1, commit: false)
+        let paidFixture = makeFixture(restored: true, [[.success(Self.oldThreadID)]], shouldManageCodexTooling: false)
+        let paidSession = paidFixture.session
+        await paidFixture.coordinator.ensureCodexNativeSession(session: paidSession)
+        try await enableStartupWithFakeCodex(paidFixture)
+        let paidController = try XCTUnwrap(paidFixture.factory.controllers.first)
+        addTeardownBlock { @MainActor in
+            await paidFixture.coordinator.shutdownCodexSession(paidSession)
+        }
+        let paidDispatchID = "steer:codex-fallback-paid-\(UUID().uuidString)"
+        AgentSessionLinkTurnBudgetWiring.registerPaidDirectTransaction(paidDispatchID)
+        let paidGuard = AgentSessionLinkTurnBudgetWiring.immutableDirectReleaseGuard(dispatchID: paidDispatchID)
+        AgentSessionLinkTurnBudgetWiring.unregisterPaidDirectTransaction(paidDispatchID)
+        let paidFence = AgentSessionLinkTurnBudgetWiring.composedFallbackExternalInputFence(
+            base: nil, budgetIsCurrent: paidGuard
+        )
+        let paidContext = AgentTabSession.CodexFallbackSubmissionContext(
+            queueID: UUID(), providerText: "paid queued steer", attachments: [], taggedFileAttachments: [],
+            draftText: "", optimisticUserItemID: nil, origin: .manual, dispatchTicket: nil,
+            isLocalUserInput: false, externalInputFence: paidFence
+        )
+        guard case let .queuedFallback(paidQueueID, _) = await paidFixture.viewModel.startAgentRun(
+            tabID: paidSession.tabID, initialMessage: paidContext.providerText, codexFallbackContext: paidContext
+        ) else {
+            return XCTFail("Expected paid Codex steer to queue fallback")
+        }
+        let paidClaimed = await paidFixture.coordinator.test_dispatchCodexFallbackHead(
+            session: paidSession, expectedQueueID: paidQueueID, beginsSuccessorAttempt: false
+        )
+        XCTAssertTrue(paidClaimed, "Paid queued Codex fallback must drain cleanly under limit = 1")
+        XCTAssertEqual(paidController.startedTurnCount, 1)
+    }
+
     private func enableStartupWithFakeCodex(_ fixture: Fixture) async throws {
         let prompt = fixture.workspaceManager.promptViewModel
         await prompt.awaitInitialModelRefreshCompletion()

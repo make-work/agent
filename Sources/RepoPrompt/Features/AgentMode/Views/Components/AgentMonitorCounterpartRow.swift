@@ -27,6 +27,7 @@ struct AgentMonitorCounterpartRow: View {
     let onMarkSeen: ((AgentMonitorPillProps.Outbound) -> Void)?
     let onSetLaneAutoWake: ((AgentMonitorPillProps.Outbound, Bool) -> Void)?
     let onMutateSnooze: ((AgentMonitorPillProps.Outbound, AgentSessionLinkAutoWakeSnoozeCommand) -> Void)?
+    var onResumeTurnBudget: ((AgentMonitorPillProps.Counterpart, AgentMonitorPillProps.TurnBudgetHold) -> Void)?
 
     var body: some View {
         let directionSummary = counterpart.compactDirectionSummary(selfName: selfDisplayName)
@@ -172,6 +173,37 @@ struct AgentMonitorCounterpartRow: View {
                 }
             }
 
+            if let hold = counterpart.turnBudgetHold {
+                HStack(spacing: 6) {
+                    Label(hold.statusBadgeText, systemImage: "pause.circle.fill")
+                        .font(fontPreset.swiftUIFont(sizeAtNormal: 10, weight: .semibold))
+                        .foregroundStyle(.orange)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1)
+                        .background(Color.orange.opacity(0.14), in: Capsule())
+                        .hoverTooltip(hold.detailLabel, .top)
+
+                    Text(hold.detailLabel)
+                        .font(fontPreset.swiftUIFont(sizeAtNormal: 10))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+
+                    Spacer(minLength: 4)
+
+                    if let onResumeTurnBudget {
+                        Button("Resume") {
+                            onResumeTurnBudget(counterpart, hold)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+                        .font(fontPreset.swiftUIFont(sizeAtNormal: 10, weight: .medium))
+                        .disabled(isBusy)
+                        .hoverTooltip("Reset this pair's automatic turn count and reevaluate pending work once.", .top)
+                        .accessibilityLabel(counterpart.resumeActionLabel)
+                    }
+                }
+            }
             if counterpart.isUnavailable {
                 Label(AgentSessionLinkPairEditorCopy.unavailablePeerWarning, systemImage: "exclamationmark.triangle")
                     .font(fontPreset.swiftUIFont(sizeAtNormal: 10))

@@ -1356,6 +1356,10 @@ struct AgentMonitorPillProps: Equatable {
     /// receives one, and that is exactly the tab whose Add button has to explain why saving is
     /// unavailable.
     var persistence: AgentSessionOversightPersistencePresentation
+    /// Derived per-pair automatic turn holds keyed by counterpart session UUID. Empty when limit is off.
+    var turnBudgetHoldsByPeerSessionID: [UUID: TurnBudgetHold] = [:]
+    /// Local warning shown when automatic turn-limit storage is unavailable under an enabled limit.
+    var turnBudgetWarning: String?
 
     init(
         sessionID: UUID?,
@@ -1450,6 +1454,8 @@ struct AgentMonitorPillProps: Equatable {
         copy.readOnlyAutoApprovalEnabled = readOnlyAutoApprovalEnabled
         copy.selfDisplayName = selfDisplayName
         copy.messagesPeers = messagesPeers
+        copy.turnBudgetHoldsByPeerSessionID = turnBudgetHoldsByPeerSessionID
+        copy.turnBudgetWarning = turnBudgetWarning
         return copy
     }
 
@@ -1493,6 +1499,10 @@ struct AgentMonitorPillProps: Equatable {
         if !messagesPeers.isEmpty {
             let count = messagesPeers.count
             parts.append("linked for messages with \(count) \(count == 1 ? "session" : "sessions")")
+        }
+        let heldCount = heldCounterpartCount
+        if heldCount > 0 {
+            parts.append("\(heldCount) on hold")
         }
         return parts.joined(separator: "; ") + "."
     }

@@ -1630,6 +1630,7 @@ extension CodexAgentModeCoordinator {
             }
             func ownsReplayInput() -> Bool {
                 !Task.isCancelled && session.runState.isActive
+                    && replayTurn.externalInputFence?.isCurrent() != false
                     && computerUseRecoveryStopFence.permitsStart(of: session)
                     && session.runID == runID && session.activeRunAttemptID == replayAttemptID
                     && session.codexController.map(ObjectIdentifier.init) == ObjectIdentifier(controller)
@@ -1788,8 +1789,9 @@ extension CodexAgentModeCoordinator {
                     reasoningEffort: replayTurn.reasoningEffort,
                     serviceTier: replayTurn.serviceTier
                 ) {
+                    guard replayTurn.externalInputFence?.isCurrent() != false else { throw CancellationError() }
                     guard let claim = releasedReplayClaim, claim.requiresProviderInputProof else { return nil }
-                    guard ownsReplayInput(), replayTurn.externalInputFence?.isCurrent() != false,
+                    guard ownsReplayInput(),
                           session.activeRunAttemptID == computerUseRecoveryAttemptID,
                           let retry = linkExecutionRuntime?.agentSessionLinkHandoffAcceptedReplay(
                               for: session, claim: claim, proof: replayProof, requiresLaneBatch: requiresLaneBatch
