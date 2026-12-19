@@ -2124,6 +2124,115 @@ final class AgentSidebarOversightStableMenuTests: XCTestCase {
         fire(creatorActionItem)
         XCTAssertEqual(openedCreator, 1)
     }
+
+    func testOffscreenMenuBuilderMatchesUnifiedLinkedSessionsHeaderAndDirectionalCounterparts() throws {
+        // 1. Eight outbound targets + one inbound observer: single "Linked sessions" header
+        // (never legacy "Overseeing" / "Overseen by"), with directional counterpart rows for all 9 peers.
+        let targets = (1 ... 8).map { index in
+            peer(
+                "Hosted peer \(index)",
+                seed: index,
+                relationship: .linked(reference: link(index), peerCurrentlyEligible: true)
+            )
+        }
+        let inboundPeer = peer(
+            "Hosted peer 9",
+            seed: 9,
+            relationship: .linked(reference: link(9), peerCurrentlyEligible: true)
+        )
+        let mixedMenu = NSMenu.stableMenu(from: AgentSessionRow.sidebarOversightMenuItems(
+            props(observerOptions: [inboundPeer], targetOptions: targets),
+            busyKeys: [],
+            actions: .init()
+        ))
+        let mixedTitles = mixedMenu.items.map(\.title)
+        XCTAssertTrue(mixedTitles.contains(AgentSessionLinkPairEditorCopy.linkedSessionsSectionHeader))
+        XCTAssertFalse(mixedTitles.contains(AgentOversightUICopy.overseeingSectionLabel))
+        XCTAssertFalse(mixedTitles.contains(AgentOversightUICopy.overseenBySectionLabel))
+        for index in 1 ... 8 {
+            XCTAssertTrue(
+                mixedTitles.contains {
+                    $0.contains("Hosted peer \(index)") && $0.contains("Manages Hosted peer \(index)")
+                },
+                "Missing outbound directional counterpart for Hosted peer \(index)"
+            )
+        }
+        XCTAssertTrue(
+            mixedTitles.contains {
+                $0.contains("Hosted peer 9") && $0.contains("Hosted peer 9 manages")
+            },
+            "Missing inbound directional counterpart for Hosted peer 9"
+        )
+        let unlinkIndex = try XCTUnwrap(mixedTitles.firstIndex(of: AgentOversightUICopy.unlinkTitle))
+        XCTAssertEqual(mixedTitles[unlinkIndex - 1], AgentOversightUICopy.overseeNewTitle)
+
+        // 2. Inbound-only link: unified "Linked sessions" header + inbound directional counterpart.
+        let inboundOnlyPeer = peer(
+            "Hosted peer 1",
+            seed: 1,
+            relationship: .linked(reference: link(10), peerCurrentlyEligible: true)
+        )
+        let inboundMenu = NSMenu.stableMenu(from: AgentSessionRow.sidebarOversightMenuItems(
+            props(observerOptions: [inboundOnlyPeer], targetOptions: []),
+            busyKeys: [],
+            actions: .init()
+        ))
+        let inboundTitles = inboundMenu.items.map(\.title)
+        XCTAssertTrue(inboundTitles.contains(AgentSessionLinkPairEditorCopy.linkedSessionsSectionHeader))
+        XCTAssertFalse(inboundTitles.contains(AgentOversightUICopy.overseenBySectionLabel))
+        XCTAssertFalse(inboundTitles.contains(AgentOversightUICopy.overseeingSectionLabel))
+        XCTAssertTrue(
+            inboundTitles.contains {
+                $0.contains("Hosted peer 1") && $0.contains("Hosted peer 1 manages")
+            }
+        )
+
+        // 3. Linkless live choices -> linked -> unlinked value-snapshot transition.
+        let availablePeer = peer("Hosted peer 1", seed: 1, relationship: .available)
+        let beforeMenu = NSMenu.stableMenu(from: AgentSessionRow.sidebarOversightMenuItems(
+            props(observerOptions: [availablePeer], targetOptions: [availablePeer]),
+            busyKeys: [],
+            actions: .init()
+        ))
+        let beforeTitles = beforeMenu.items.map(\.title)
+        XCTAssertFalse(beforeTitles.contains(AgentSessionLinkPairEditorCopy.linkedSessionsSectionHeader))
+        XCTAssertFalse(beforeTitles.contains(AgentOversightUICopy.overseeingSectionLabel))
+        XCTAssertFalse(beforeTitles.contains(AgentOversightUICopy.overseenBySectionLabel))
+        let overseeSubmenu = try submenu(AgentOversightUICopy.overseeNewTitle, in: beforeMenu)
+        XCTAssertTrue(overseeSubmenu.items.contains { $0.title.contains("Hosted peer 1") && $0.isEnabled })
+
+        let linkedPeer = peer(
+            "Hosted peer 1",
+            seed: 1,
+            relationship: .linked(reference: link(11), peerCurrentlyEligible: true)
+        )
+        let linkedMenu = NSMenu.stableMenu(from: AgentSessionRow.sidebarOversightMenuItems(
+            props(observerOptions: [], targetOptions: [linkedPeer]),
+            busyKeys: [],
+            actions: .init()
+        ))
+        let linkedTitles = linkedMenu.items.map(\.title)
+        XCTAssertTrue(linkedTitles.contains(AgentSessionLinkPairEditorCopy.linkedSessionsSectionHeader))
+        XCTAssertFalse(linkedTitles.contains(AgentOversightUICopy.overseeingSectionLabel))
+        XCTAssertTrue(
+            linkedTitles.contains {
+                $0.contains("Hosted peer 1") && $0.contains("Manages Hosted peer 1")
+            }
+        )
+
+        let stoppedMenu = NSMenu.stableMenu(from: AgentSessionRow.sidebarOversightMenuItems(
+            props(observerOptions: [availablePeer], targetOptions: [availablePeer]),
+            busyKeys: [],
+            actions: .init()
+        ))
+        let stoppedTitles = stoppedMenu.items.map(\.title)
+        XCTAssertFalse(stoppedTitles.contains(AgentSessionLinkPairEditorCopy.linkedSessionsSectionHeader))
+        XCTAssertFalse(stoppedTitles.contains(AgentOversightUICopy.overseeingSectionLabel))
+        XCTAssertTrue(
+            linkedMenu.items.contains { $0.title == AgentSessionLinkPairEditorCopy.linkedSessionsSectionHeader },
+            "Previous menu remains a value snapshot"
+        )
+    }
 }
 
 /// Records entry into the forbidden hydration boundary, separately from provider factories.
@@ -2227,11 +2336,19 @@ final class AgentSidebarHostedContextMenuTests: XCTestCase {
 
         let menu = try await open(in: fixture)
         let titles = menu.items.map(\.title)
-        XCTAssertTrue(titles.contains(AgentOversightUICopy.overseeingSectionLabel))
-        XCTAssertTrue(titles.contains(AgentOversightUICopy.overseenBySectionLabel))
-        for index in 1 ... 9 {
-            XCTAssertTrue(titles.contains { $0.contains("Hosted peer \(index)") }, "Missing peer \(index)")
+        XCTAssertTrue(titles.contains(AgentSessionLinkPairEditorCopy.linkedSessionsSectionHeader))
+        XCTAssertFalse(titles.contains(AgentOversightUICopy.overseeingSectionLabel))
+        XCTAssertFalse(titles.contains(AgentOversightUICopy.overseenBySectionLabel))
+        for index in 1 ... 8 {
+            XCTAssertTrue(
+                titles.contains { $0.contains("Hosted peer \(index)") && $0.contains("Manages Hosted peer \(index)") },
+                "Missing outbound directional counterpart for Hosted peer \(index)"
+            )
         }
+        XCTAssertTrue(
+            titles.contains { $0.contains("Hosted peer 9") && $0.contains("Hosted peer 9 manages") },
+            "Missing inbound directional counterpart for Hosted peer 9"
+        )
         let unlinkIndex = try XCTUnwrap(titles.firstIndex(of: AgentOversightUICopy.unlinkTitle))
         XCTAssertEqual(titles[unlinkIndex - 1], AgentOversightUICopy.overseeNewTitle)
         XCTAssertTrue(menu.items[unlinkIndex + 1].isSeparatorItem)
@@ -2286,9 +2403,10 @@ final class AgentSidebarHostedContextMenuTests: XCTestCase {
         try await add(from: 1, to: 0, in: fixture)
         let menu = try await open(in: fixture, via: .controlClick)
         let titles = menu.items.map(\.title)
-        XCTAssertTrue(titles.contains(AgentOversightUICopy.overseenBySectionLabel))
+        XCTAssertTrue(titles.contains(AgentSessionLinkPairEditorCopy.linkedSessionsSectionHeader))
+        XCTAssertFalse(titles.contains(AgentOversightUICopy.overseenBySectionLabel))
         XCTAssertFalse(titles.contains(AgentOversightUICopy.overseeingSectionLabel))
-        XCTAssertTrue(titles.contains { $0.contains("Hosted peer 1") })
+        XCTAssertTrue(titles.contains { $0.contains("Hosted peer 1") && $0.contains("Hosted peer 1 manages") })
         XCTAssertNotNil(menu.items.first { $0.title == AgentOversightUICopy.overseeNewTitle }?.submenu)
         XCTAssertNotNil(menu.items.first { $0.title == AgentOversightUICopy.overseeByTitle }?.submenu)
     }
@@ -2303,6 +2421,7 @@ final class AgentSidebarHostedContextMenuTests: XCTestCase {
         XCTAssertTrue(targets.items.contains { $0.title.contains("Hosted peer 1") && $0.isEnabled })
         XCTAssertFalse(targets.items.contains { $0.title == "Loading…" })
         XCTAssertNotNil(menu.items.first { $0.title == AgentOversightUICopy.overseeByTitle }?.submenu)
+        XCTAssertFalse(menu.items.contains { $0.title == AgentSessionLinkPairEditorCopy.linkedSessionsSectionHeader })
         XCTAssertFalse(menu.items.contains { $0.title == AgentOversightUICopy.overseeingSectionLabel })
         XCTAssertFalse(menu.items.contains { $0.title == AgentOversightUICopy.overseenBySectionLabel })
     }
@@ -2419,10 +2538,13 @@ final class AgentSidebarHostedContextMenuTests: XCTestCase {
     func testReopeningWithoutHoverReadsChangedRelationships() async throws {
         let fixture = try await makeFixture(peerCount: 2)
         let before = try await open(in: fixture)
+        XCTAssertFalse(before.items.contains { $0.title == AgentSessionLinkPairEditorCopy.linkedSessionsSectionHeader })
         XCTAssertFalse(before.items.contains { $0.title == AgentOversightUICopy.overseeingSectionLabel })
         try await add(from: 0, to: 1, in: fixture)
         let linked = try await open(in: fixture)
-        XCTAssertTrue(linked.items.contains { $0.title == AgentOversightUICopy.overseeingSectionLabel })
+        XCTAssertTrue(linked.items.contains { $0.title == AgentSessionLinkPairEditorCopy.linkedSessionsSectionHeader })
+        XCTAssertFalse(linked.items.contains { $0.title == AgentOversightUICopy.overseeingSectionLabel })
+        XCTAssertTrue(linked.items.contains { $0.title.contains("Hosted peer 1") && $0.title.contains("Manages Hosted peer 1") })
         let props = try menuProps(in: fixture)
         let peer = try XCTUnwrap(props.linkedTargets.first)
         guard case let .linked(reference, _) = peer.relationship else { return XCTFail("Expected linked target") }
@@ -2433,8 +2555,16 @@ final class AgentSidebarHostedContextMenuTests: XCTestCase {
         )
         await AgentSessionLinkRuntimeBridge.shared.test_settleProjections()
         let stopped = try await open(in: fixture)
+        XCTAssertFalse(stopped.items.contains { $0.title == AgentSessionLinkPairEditorCopy.linkedSessionsSectionHeader })
         XCTAssertFalse(stopped.items.contains { $0.title == AgentOversightUICopy.overseeingSectionLabel })
-        XCTAssertTrue(linked.items.contains { $0.title == AgentOversightUICopy.overseeingSectionLabel }, "Previous menu remains a value snapshot")
+        XCTAssertTrue(
+            linked.items.contains { $0.title == AgentSessionLinkPairEditorCopy.linkedSessionsSectionHeader },
+            "Previous menu remains a value snapshot"
+        )
+        XCTAssertTrue(
+            linked.items.contains { $0.title.contains("Hosted peer 1") && $0.title.contains("Manages Hosted peer 1") },
+            "Previous menu snapshot retains directional counterpart row"
+        )
     }
 
     func testMenuOpeningLeavesColdPersistedRowUnloaded() async throws {
@@ -2889,7 +3019,9 @@ final class AgentSidebarHostedContextMenuTests: XCTestCase {
             ))
             XCTAssertTrue(fixture.window.stableMenuPresenter.openMenu === menu)
             XCTAssertEqual(menu.items.map(\.title), originalTitles)
-            XCTAssertTrue(originalTitles.contains(AgentOversightUICopy.overseeingSectionLabel))
+            XCTAssertTrue(originalTitles.contains(AgentSessionLinkPairEditorCopy.linkedSessionsSectionHeader))
+            XCTAssertFalse(originalTitles.contains(AgentOversightUICopy.overseeingSectionLabel))
+            XCTAssertTrue(originalTitles.contains { $0.contains("Hosted peer 1") && $0.contains("Manages Hosted peer 1") })
             observedWhileTracking = true
         })
         XCTAssertTrue(observedWhileTracking, "Must observe the same retained menu before intentional cancellation")
