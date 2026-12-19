@@ -26,9 +26,24 @@ extension AgentModeViewModel {
             activeAgentSessionID: session?.activeAgentSessionID,
             activeRunID: session?.runID,
             monitor: monitor,
+            codexWindow: current && selectedAgent == .codexExec ? session.flatMap { AgentCodexWindowProps($0) } : nil,
             keepAlive: keepAlivePillProps(session: session, endpoint: monitor.endpoint),
             reprompt: current ? repromptPillProps() : .init(unavailableReason: "Open this session in its workspace to configure reprompt.")
         )
+    }
+
+    func setCodexContextWindow(_ selection: CodexContextWindowPreferences.Selection?, for target: AgentCodexWindowProps) {
+        // A menu can outlive a tab switch or the start of a turn.
+        guard let session = activeSession, !runtimeSessionStore.isRetiring,
+              !target.isBusy, AgentCodexWindowProps(session) == target,
+              !session.terminalCommitInProgress, !session.isComposerSubmissionInFlight,
+              !codexCoordinator.hasCodexStartupClaim(for: session),
+              session.codexContextWindowSelectionRaw != selection?.rawValue else { return }
+        session.codexContextWindowSelection = selection
+        codexCoordinator.retireIdleControllerForWindowChange(session)
+        session.isDirty = true
+        persistenceRuntime.scheduleSave(for: session)
+        ui.statusPills.update(makeStatusPillsSnapshot())
     }
 
     private func keepAlivePillProps(

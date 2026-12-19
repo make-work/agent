@@ -60,6 +60,8 @@ package extension AgentSessionDataService {
         let codexInstructionMode: LenientCodexInstructionMode?
         let codexModel: String?
         let codexReasoningEffort: String?
+        let codexContextWindowSelection: String?
+        let codexWindowResumeThreadID: String?
         let codexContextWindow: Int?
         let codexLastTotalTokens: Int?
         let codexTotalTotalTokens: Int?

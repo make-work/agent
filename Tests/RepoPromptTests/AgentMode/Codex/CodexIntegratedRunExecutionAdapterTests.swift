@@ -973,12 +973,17 @@ final class CodexContextWindowConfigurationTests: XCTestCase {
     }
 
     @MainActor
-    func testBindingKeepsSelectionAcrossControllerReplacementButColdSessionUsesCurrent() {
+    func testBindingFollowsGlobalUnlessExplicitlyOverridden() {
         let session = AgentTabSession(tabID: UUID())
         XCTAssertEqual(session.codexContextWindowForBinding(current: .tokens500K), .tokens500K)
-        XCTAssertEqual(session.codexContextWindowForBinding(current: .tokens1M), .tokens500K)
-        let coldSession = AgentTabSession(tabID: UUID())
-        XCTAssertEqual(coldSession.codexContextWindowForBinding(current: .tokens1M), .tokens1M)
+        XCTAssertEqual(session.codexContextWindowForBinding(current: .tokens1M), .tokens1M)
+        XCTAssertNil(session.codexContextWindowSelection)
+        session.codexContextWindowSelection = .tokens600K
+        XCTAssertEqual(session.codexContextWindowForBinding(current: .tokens1M), .tokens600K)
+        session.codexContextWindowSelection = .codexDefault
+        XCTAssertEqual(session.codexContextWindowForBinding(current: .tokens1M), .codexDefault)
+        session.codexContextWindowSelection = nil
+        XCTAssertEqual(session.codexContextWindowForBinding(current: .tokens800K), .tokens800K)
     }
 
     func testSelectionPersistence() throws {

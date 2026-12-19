@@ -49,8 +49,8 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
             testWorkspacePath: FileManager.default.temporaryDirectory.path,
             shouldManageCodexTooling: shouldManageCodexTooling,
             codexControllerFactory: { runID, _, _, _, _, _ in factory.make(runID: runID) },
-            codexControllerFactoryWithComputerUse: { runID, _, _, _, _, _, enabled, _, _ in
-                factory.make(runID: runID, computerUseEnabled: enabled)
+            codexControllerFactoryWithComputerUse: { runID, _, _, _, _, _, enabled, _, selection in
+                factory.make(runID: runID, computerUseEnabled: enabled, window: selection)
             },
             mcpServerEnabler: mcpServerEnabler,
             testCodexManagedAuthRecovery: authRecovery,
@@ -243,20 +243,85 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
         try XCTUnwrap(prompt.apiSettingsViewModel).isCodexConnected = true
     }
 
-    func testContextWindowSnapshotSurvivesReconnectAndResetsWithConversation() async throws {
+    func testContextWindowIdleChangeRetiresControllerAndResumesSameThread() async throws {
+        let fixture = makeFixture(
+            restored: true, [[.success(Self.oldThreadID)], [.success(Self.oldThreadID)]],
+            freshSession: true, shouldManageCodexTooling: false
+        )
+        let session = fixture.session
+        let sessionID = try XCTUnwrap(session.activeAgentSessionID)
+        session.codexContextWindowSelection = .tokens500K
+        await fixture.coordinator.ensureCodexNativeSession(session: session)
+        let old = try XCTUnwrap(fixture.factory.controllers.first)
+        session.appendItem(.user("First question", sequenceIndex: session.nextSequenceIndex))
+        session.appendItem(.assistant("Prior answer", sequenceIndex: session.nextSequenceIndex))
+        let history = session.items.map(\.id)
+        let saveGeneration = session.saveRequestGeneration
+        try fixture.viewModel.setCodexContextWindow(.tokens1M, for: XCTUnwrap(AgentCodexWindowProps(session)))
+        XCTAssertGreaterThan(session.saveRequestGeneration, saveGeneration)
+        XCTAssertNil(session.codexController)
+        XCTAssertEqual(session.codexConversationID, Self.oldThreadID)
+        let outcome = await fixture.coordinator.test_sendCodexNativeMessage(
+            session: session, ownership: session.beginRunAttempt(source: "window-change"),
+            text: "Continue", attachments: []
+        )
+        XCTAssertTrue(outcome.didSend)
+        XCTAssertEqual(old.shutdownCount, 1)
+        XCTAssertEqual(fixture.factory.windows, [.tokens500K, .tokens1M])
+        let replacement = try XCTUnwrap(fixture.factory.controllers.last)
+        XCTAssertEqual(replacement.receivedExistingIDs, [Self.oldThreadID])
+        XCTAssertEqual(replacement.startedTexts, ["Continue"])
+        XCTAssertNil(session.codexWindowResumeThreadID)
+        XCTAssertEqual(session.activeAgentSessionID, sessionID)
+        XCTAssertEqual(session.items.prefix(history.count).map(\.id), history)
+        await fixture.coordinator.shutdownCodexSession(session)
+    }
+
+    func testContextWindowChangeDoesNotStartFreshWhenRolloutIsMissing() async throws {
+        let fixture = makeFixture(
+            [[.success(Self.oldThreadID)], [.missingRollout, .success("unexpected-fresh-thread")]],
+            freshSession: true, shouldManageCodexTooling: false
+        )
+        let session = fixture.session
+        session.codexContextWindowSelection = .tokens500K
+        await fixture.coordinator.ensureCodexNativeSession(session: session)
+        session.codexRolloutPath = Self.oldRolloutPath
+        try fixture.viewModel.setCodexContextWindow(.tokens1M, for: XCTUnwrap(AgentCodexWindowProps(session)))
+        await fixture.coordinator.ensureCodexNativeSession(session: session, skipResumeWhenNoPriorCodexHistory: true)
+        XCTAssertEqual(fixture.factory.controllers.count, 2)
+        XCTAssertEqual(fixture.factory.controllers.last?.receivedExistingIDs, [Self.oldThreadID])
+        XCTAssertEqual(session.codexConversationID, Self.oldThreadID)
+        await fixture.coordinator.shutdownCodexSession(session)
+    }
+
+    func testContextWindowRejectsStaleMenuWhileTurnActive() async throws {
+        let fixture = makeFixture([[.success(Self.oldThreadID)]], freshSession: true, shouldManageCodexTooling: false)
+        let session = fixture.session
+        session.codexContextWindowSelection = .tokens500K
+        await fixture.coordinator.ensureCodexNativeSession(session: session)
+        let menu = try XCTUnwrap(AgentCodexWindowProps(session))
+        let generation = session.codexControllerGeneration
+        session.runState = .waitingForApproval
+        XCTAssertTrue(try XCTUnwrap(AgentCodexWindowProps(session)).isBusy)
+        fixture.viewModel.setCodexContextWindow(.tokens1M, for: menu)
+        XCTAssertEqual(session.codexContextWindowSelection, .tokens500K)
+        XCTAssertEqual(session.codexControllerGeneration, generation)
+        XCTAssertEqual(fixture.factory.controllers.first?.shutdownCount, 0)
+        await fixture.coordinator.shutdownCodexSession(session)
+    }
+
+    func testContextWindowGlobalChangeWaitsForNextTurnAndSkipsExplicitOverrides() async throws {
         let suite = "codex-window-reconnect-\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
         CodexContextWindowPreferences.setSelection(.tokens500K, defaults: defaults)
         let fixture = makeFixture([], shouldManageCodexTooling: false)
-        let factory = WedgeControllerFactory(plans: [[.timeout], [.success(Self.oldThreadID)], [.success("new-thread")]])
-        var received: [CodexContextWindowPreferences.Selection] = []
+        let factory = WedgeControllerFactory(plans: [[.success(Self.oldThreadID)], [.success(Self.oldThreadID)]])
         let coordinator = CodexAgentModeCoordinator(
             windowID: 1,
             runtimeWorkspacePathsProvider: { _ in .uniform(nil) },
             codexControllerFactory: { runID, _, _, _, _, _, enabled, _, selection in
-                received.append(selection)
-                return factory.make(runID: runID, computerUseEnabled: enabled)
+                factory.make(runID: runID, computerUseEnabled: enabled, window: selection)
             },
             connectionPolicyInstaller: { _, _, _, _, _, _, _, _, _, _, _, _, _ in },
             routeOwnerValidator: { _, _, _, _ in true },
@@ -266,48 +331,34 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
         )
         fixture.viewModel.configureCodexRuntime(coordinator)
         await coordinator.ensureCodexNativeSession(session: fixture.session)
-        XCTAssertEqual(received, [.tokens500K])
+        XCTAssertEqual(factory.windows, [.tokens500K])
         CodexContextWindowPreferences.setSelection(.tokens1M, defaults: defaults)
         await coordinator.ensureCodexNativeSession(session: fixture.session)
-        XCTAssertEqual(received, [.tokens500K, .tokens500K])
-        coordinator.clearCodexSessionState(fixture.session)
-        await coordinator.ensureCodexNativeSession(session: fixture.session)
-        XCTAssertEqual(received, [.tokens500K, .tokens500K, .tokens1M])
+        XCTAssertEqual(factory.windows, [.tokens500K], "Reattaching to a running tab must leave the controller intact")
+        XCTAssertEqual(factory.controllers.first?.shutdownCount, 0)
+        await coordinator.ensureCodexNativeSession(session: fixture.session, startingNewTurn: true)
+        XCTAssertEqual(factory.windows, [.tokens500K, .tokens1M])
+        XCTAssertEqual(factory.controllers.last?.receivedExistingIDs, [Self.oldThreadID])
+        fixture.session.codexContextWindowSelection = .tokens1M
+        CodexContextWindowPreferences.setSelection(.tokens600K, defaults: defaults)
+        await coordinator.ensureCodexNativeSession(session: fixture.session, startingNewTurn: true)
+        XCTAssertEqual(factory.windows, [.tokens500K, .tokens1M], "A pinned window must not recycle on global changes")
         await coordinator.shutdownCodexSession(fixture.session)
     }
 
-    func testProviderSwitchClearsContextWindowSnapshotForNewConversation() async throws {
-        let suite = "codex-window-provider-switch-\(UUID().uuidString)"
-        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
-        defer { defaults.removePersistentDomain(forName: suite) }
-        CodexContextWindowPreferences.setSelection(.tokens500K, defaults: defaults)
+    func testContextWindowProviderSwitchClearsOverrideForNewConversation() throws {
         let fixture = makeFixture([], freshSession: true, shouldManageCodexTooling: false)
-        let factory = WedgeControllerFactory(plans: [[.success("first-thread")], [.success("new-thread")]])
-        var received: [CodexContextWindowPreferences.Selection] = []
-        let coordinator = CodexAgentModeCoordinator(
-            windowID: 1,
-            runtimeWorkspacePathsProvider: { _ in .uniform(nil) },
-            codexControllerFactory: { runID, _, _, _, _, _, enabled, _, selection in
-                received.append(selection)
-                return factory.make(runID: runID, computerUseEnabled: enabled)
-            },
-            connectionPolicyInstaller: { _, _, _, _, _, _, _, _, _, _, _, _, _ in },
-            routeOwnerValidator: { _, _, _, _ in true },
-            shouldManageCodexTooling: false,
-            codexHookApprovalSettings: GlobalSettingsStore.shared,
-            preferenceDefaults: defaults
-        )
-        fixture.viewModel.configureCodexRuntime(coordinator)
-        await coordinator.ensureCodexNativeSession(session: fixture.session)
-        XCTAssertEqual(received, [.tokens500K])
-        CodexContextWindowPreferences.setSelection(.tokens1M, defaults: defaults)
-        coordinator.handleProviderSwitch(from: .codexExec, to: .claudeCode, session: fixture.session)
-        fixture.session.selectedAgent = .claudeCode
-        coordinator.handleProviderSwitch(from: .claudeCode, to: .codexExec, session: fixture.session)
-        fixture.session.selectedAgent = .codexExec
-        await coordinator.ensureCodexNativeSession(session: fixture.session)
-        XCTAssertEqual(received, [.tokens500K, .tokens1M])
-        await coordinator.shutdownCodexSession(fixture.session)
+        let session = fixture.session
+        session.codexContextWindowSelection = .tokens500K
+        let menu = try XCTUnwrap(AgentCodexWindowProps(session))
+        fixture.coordinator.handleProviderSwitch(from: .codexExec, to: .claudeCode, session: session)
+        session.selectedAgent = .claudeCode
+        XCTAssertNil(AgentCodexWindowProps(session))
+        fixture.viewModel.setCodexContextWindow(.tokens600K, for: menu)
+        fixture.coordinator.handleProviderSwitch(from: .claudeCode, to: .codexExec, session: session)
+        session.selectedAgent = .codexExec
+        XCTAssertNil(session.codexContextWindowSelection)
+        XCTAssertEqual(session.codexContextWindowForBinding(current: .tokens1M), .tokens1M)
     }
 
     private final class RuntimeHookSettings: CodexHookApprovalSettingsProviding {
@@ -2162,26 +2213,27 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
         XCTAssertFalse(session.isCodexComputerUseArmed)
     }
 
-    func testRestoringDifferentCodexConversationClearsOnlyItsWindowSnapshot() {
-        let fixture = makeFixture([])
-        fixture.session.codexContextWindowSelection = .tokens500K
-        var persisted = AgentSession(id: UUID(), name: "Hydration")
-        persisted.codexConversationID = Self.oldThreadID
-        persisted.codexRolloutPath = Self.oldRolloutPath
-        fixture.coordinator.restoreCodexMetadata(from: persisted, session: fixture.session)
-        XCTAssertEqual(fixture.session.codexContextWindowSelection, .tokens500K)
-        persisted.codexConversationID = "another-thread"
-        persisted.codexRolloutPath = "/tmp/another-rollout.jsonl"
-        fixture.coordinator.restoreCodexMetadata(from: persisted, session: fixture.session)
-        XCTAssertEqual(fixture.session.codexConversationID, "another-thread")
-        XCTAssertNil(fixture.session.codexContextWindowSelection)
-        XCTAssertEqual(fixture.session.codexContextWindowForBinding(current: .tokens1M), .tokens1M)
-        persisted.codexConversationID = nil
-        persisted.codexRolloutPath = nil
-        fixture.session.codexConversationID = nil
-        fixture.session.codexRolloutPath = nil
-        fixture.coordinator.restoreCodexMetadata(from: persisted, session: fixture.session)
-        XCTAssertNil(fixture.session.codexContextWindowSelection)
+    func testContextWindowRestoreKeepsOverrideSeparateFromReportAndReset() throws {
+        let source = makeFixture([])
+        source.session.codexContextWindowSelection = .tokens1M
+        source.session.codexContextUsage = .init(modelContextWindow: 400_000, lastTotalTokens: 25000)
+        var saved = AgentSession(id: UUID(), name: "Hydration")
+        source.coordinator.applyCodexPersistence(from: source.session, to: &saved)
+        let restored = makeFixture([], freshSession: true)
+        let decoded = try JSONDecoder().decode(AgentSession.self, from: JSONEncoder().encode(saved))
+        restored.coordinator.restoreCodexMetadata(from: decoded, session: restored.session)
+        XCTAssertEqual(restored.session.codexConversationID, Self.oldThreadID)
+        XCTAssertEqual(restored.session.codexContextWindowSelection, .tokens1M)
+        XCTAssertEqual(restored.session.codexContextUsage?.modelContextWindow, 400_000)
+
+        try restored.viewModel.setCodexContextWindow(nil, for: XCTUnwrap(AgentCodexWindowProps(restored.session)))
+        restored.coordinator.applyCodexPersistence(from: restored.session, to: &saved)
+        let reset = try JSONDecoder().decode(AgentSession.self, from: JSONEncoder().encode(saved))
+        source.coordinator.restoreCodexMetadata(from: reset, session: source.session)
+        XCTAssertNil(source.session.codexContextWindowSelection)
+        XCTAssertEqual(source.session.codexWindowResumeThreadID, Self.oldThreadID)
+        XCTAssertEqual(source.session.codexContextWindowForBinding(current: .tokens600K), .tokens600K)
+        XCTAssertEqual(source.session.codexContextUsage?.modelContextWindow, 400_000)
     }
 
     func testComputerUseSessionShutdownAndPersistedRestoreDoNotRearm() async throws {
@@ -3397,7 +3449,12 @@ private final class WedgeControllerFactory {
         self.plans = plans
     }
 
-    func make(runID: UUID, computerUseEnabled: Bool = false) -> WedgeFakeCodexController {
+    private(set) var windows: [CodexContextWindowPreferences.Selection] = []
+
+    func make(
+        runID: UUID, computerUseEnabled: Bool = false, window: CodexContextWindowPreferences.Selection? = nil
+    ) -> WedgeFakeCodexController {
+        if let window { windows.append(window) }
         computerUseEnabledFlags.append(computerUseEnabled)
         let controller = WedgeFakeCodexController(
             runID: runID,

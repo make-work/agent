@@ -434,7 +434,7 @@ extension CLIProvidersSettingsView {
                             Text(selection.label).tag(selection)
                         }
                     }
-                    Text("Larger windows use more of your plan’s usage per turn. Applies to new sessions.")
+                    Text("Larger windows use more of your plan’s usage per turn. Chats using the global default pick up changes on their next turn.")
                         .font(.caption)
                         .foregroundColor(.secondary)
                 }

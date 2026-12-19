@@ -227,6 +227,8 @@ enum AgentSessionHydrationRuntime {
         session.codexConversationID = persisted.codexConversationID
         session.codexRolloutPath = persisted.codexRolloutPath
         session.codexInstructionMode = persisted.codexInstructionMode
+        session.codexContextWindowSelectionRaw = persisted.codexContextWindowSelection
+        session.codexWindowResumeThreadID = persisted.codexWindowResumeThreadID
         session.subscriptionAccountBinding = persisted.subscriptionAccountBinding
         session.providerCleanupHandle = persisted.resolvedProviderCleanupHandle
         session.codexModel = persisted.codexModel

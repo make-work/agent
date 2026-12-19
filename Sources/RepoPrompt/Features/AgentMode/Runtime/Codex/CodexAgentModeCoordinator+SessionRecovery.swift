@@ -712,6 +712,7 @@ extension CodexAgentModeCoordinator {
             if startResult.disposition == .resumed, session.codexTurnState.compactionReconnect?.threadID == ref.conversationID {
                 session.codexTurnState.compactionReconnect = nil
             }
+            session.codexWindowResumeThreadID = nil
             session.codexConversationID = ref.conversationID
             session.codexRolloutPath = ref.rolloutPath
             session.codexInstructionMode = ref.instructionMode

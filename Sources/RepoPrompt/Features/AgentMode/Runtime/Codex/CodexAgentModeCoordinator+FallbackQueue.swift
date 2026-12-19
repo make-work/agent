@@ -386,7 +386,7 @@ extension CodexAgentModeCoordinator {
                 && session.codexControllerGeneration == head.originControllerGeneration
                 && session.codexConversationID == head.originThreadID
         }
-        if session.codexNeedsReconnect || compactedCodexThread(for: session) != nil {
+        if session.codexNeedsReconnect || compactedCodexThread(for: session) != nil || contextWindowRequiresReconnect(session) {
             guard ownsFallbackDispatch() else {
                 linkExecutionRuntime?.agentSessionLinkRecordPhysicalDispatchNotAttempted(
                     for: session,
