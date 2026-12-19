@@ -333,6 +333,7 @@ extension CodexAgentModeCoordinator {
             policyAlreadyInstalled: policyAlreadyInstalled,
             allowMissingRolloutFallback: !isSelfNote && !announcing,
             deferReconnectForCurrentActiveTurn: wasRunAlreadyActive,
+            startingNewTurn: !wasRunAlreadyActive,
             skipResumeWhenNoPriorCodexHistory: !isSelfNote && !wasRunAlreadyActive && !hadResumeEligibleCodexHistoryBeforeSend,
             providerLaunchInput: providerLaunchInput,
             handoverStartup: handoverStartup

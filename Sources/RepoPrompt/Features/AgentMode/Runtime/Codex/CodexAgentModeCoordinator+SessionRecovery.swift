@@ -165,20 +165,12 @@ extension CodexAgentModeCoordinator {
 
     static func codexResumeCandidate(
         for session: AgentTabSession,
-        skipResumeWhenNoPriorCodexHistory: Bool,
-        isLocalHandover: Bool = false
+        skipResumeWhenNoPriorCodexHistory: Bool
     ) -> CodexNativeSessionController.SessionRef? {
-        // A rejected fresh handover can require transport reconnection without a thread to resume.
-        // A saved rollout still needs the controller's normal reference validation.
-        if isLocalHandover, session.codexRolloutPath == nil,
-           (session.codexConversationID ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return nil }
-        // A failed pre-turn start deliberately clears the transient reconnect flag,
-        // but its previously committed reference remains the next send's candidate.
-        guard session.codexNeedsReconnect
-            || (
-                session.codexController?.hasActiveThread != true
-                    && (session.codexConversationID != nil || session.codexRolloutPath != nil)
-            )
+        // Transport recovery alone cannot supply a thread ID. A saved rollout still needs
+        // the controller's normal reference validation, even after a failed pre-turn start.
+        guard session.codexRolloutPath != nil || session.codexConversationID?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false,
+              session.codexNeedsReconnect || session.codexController?.hasActiveThread != true
         else { return nil }
         if skipResumeWhenNoPriorCodexHistory,
            !hasResumeEligibleCodexHistory(session.items)
@@ -712,6 +704,7 @@ extension CodexAgentModeCoordinator {
             if startResult.disposition == .resumed, session.codexTurnState.compactionReconnect?.threadID == ref.conversationID {
                 session.codexTurnState.compactionReconnect = nil
             }
+            session.codexWindowResumeThreadID = nil
             session.codexConversationID = ref.conversationID
             session.codexRolloutPath = ref.rolloutPath
             session.codexInstructionMode = ref.instructionMode

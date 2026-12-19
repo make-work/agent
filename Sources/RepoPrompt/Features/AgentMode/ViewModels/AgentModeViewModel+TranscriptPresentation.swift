@@ -1177,6 +1177,11 @@ extension AgentModeViewModel {
         {
             invalidation.insert(.runtimeMetrics)
         }
+        if !invalidation.contains(.statusPills),
+           ui.statusPills.snapshot.codexWindow != (selectedAgent == .codexExec ? AgentCodexWindowProps(session) : nil)
+        {
+            invalidation.insert(.statusPills)
+        }
         if !invalidation.contains(.composer), ui.composer.props != makeComposerProps(tabID: session.tabID) {
             invalidation.insert(.composer)
         }

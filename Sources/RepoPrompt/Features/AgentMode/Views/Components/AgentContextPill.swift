@@ -19,6 +19,8 @@ struct AgentContextPill: View {
     @ObservedObject var runtimeVM: AgentRuntimeSidebarViewModel
     let currentTabID: UUID?
     let activeAgentSessionID: UUID?
+    let codexWindow: AgentCodexWindowProps?
+    let setCodexWindow: (CodexContextWindowPreferences.Selection?, AgentCodexWindowProps) -> Void
     let worktreeBindingsProvider: @MainActor (UUID, UUID?) -> [AgentSessionWorktreeBinding]
 
     @ObservedObject private var fontScale = FontScaleManager.shared
@@ -126,12 +128,27 @@ struct AgentContextPill: View {
         #if DEBUG
             let _ = perfRecorder.increment("ui.body.statusPills.context")
         #endif
-        let cornerRadius = AgentPillMetrics.cornerRadius()
+        HStack(spacing: 0) {
+            contextButton
+            if let codexWindow {
+                CodexWindowMenu(
+                    target: codexWindow,
+                    reported: runtimeVM.snapshot.contextWindowTokens,
+                    select: setCodexWindow
+                )
+                .font(fontPreset.swiftUIFont(sizeAtNormal: 12, weight: .medium))
+                .padding(.trailing, AgentPillMetrics.horizontalPadding())
+            }
+        }
+        .agentPillSurface(cornerRadius: AgentPillMetrics.cornerRadius(), strokeColor: Color.secondary.opacity(0.15), lineWidth: 0.5)
+    }
+
+    private var contextButton: some View {
         let displayText = selectionDisplayText
         let compactFileSummaryText = displayText.compact
         let detailedFileSummaryText = displayText.detailed
 
-        Button {
+        return Button {
             openContextDrawerFiles()
         } label: {
             HStack(spacing: 6) {
@@ -161,7 +178,7 @@ struct AgentContextPill: View {
             }
             .padding(.horizontal, AgentPillMetrics.horizontalPadding())
             .frame(height: AgentPillMetrics.height())
-            .agentPillSurface(cornerRadius: cornerRadius, strokeColor: Color.secondary.opacity(0.15), lineWidth: 0.5)
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .hoverTooltip(contextUsageTooltip(detailedFileSummaryText: detailedFileSummaryText), .top)
@@ -170,5 +187,56 @@ struct AgentContextPill: View {
         .onReceive(NotificationCenter.default.publisher(for: UserDefaults.didChangeNotification)) { _ in
             contextComposerShortcut = KeyboardShortcuts.getShortcut(for: .toggleContextComposer)
         }
+    }
+}
+
+private struct CodexWindowMenu: View {
+    typealias Selection = CodexContextWindowPreferences.Selection
+
+    let target: AgentCodexWindowProps
+    let reported: Int?
+    let select: (Selection?, AgentCodexWindowProps) -> Void
+    @AppStorage(CodexContextWindowPreferences.key) private var globalRaw: String?
+
+    private func windowTitle(_ effective: Selection) -> String {
+        let label = target.selection == nil ? "Default" : effective.compactLabel
+        if effective == .codexDefault, let reported {
+            return "\(label) (\(reported.formatted(.number.notation(.compactName))))"
+        }
+        return target.selection == nil && effective.tokens != nil ? "Default (\(effective.compactLabel))" : label
+    }
+
+    var body: some View {
+        let global = CodexContextWindowPreferences.selection(raw: globalRaw)
+        let effective = target.selection ?? global
+        let title = windowTitle(effective)
+        let report = reported.map { "Last reported: \($0.formatted()) tokens" } ?? "No window reported yet"
+        let hint = target.isBusy
+            ? "Wait for the current turn to finish to change context window."
+            : "Changes apply on the next turn."
+
+        Menu {
+            Text("Configured: \(effective.label)")
+            Text(report)
+            Divider()
+            Picker("Context window", selection: Binding(
+                get: { target.selection },
+                set: { select($0, target) }
+            )) {
+                Text("Use Global Default (\(global.label))").tag(Selection?.none)
+                ForEach(Selection.allCases, id: \.self) { selection in
+                    Text(selection.label).tag(Optional(selection))
+                }
+            }
+            .pickerStyle(.inline)
+        } label: {
+            Text(title).lineLimit(1)
+        }
+        .menuStyle(.borderlessButton)
+        .fixedSize()
+        .disabled(target.isBusy)
+        .accessibilityLabel("Codex context window")
+        .accessibilityValue("\(title). \(report)")
+        .hoverTooltip("Configured: \(effective.label)\n\(report)\n\(hint)", .top)
     }
 }

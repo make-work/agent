@@ -1687,8 +1687,13 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
     ///
     /// Never persisted: it describes a live process-local controller generation.
     package var codexSessionLinkCatalogRepairCycle: AgentSessionLinkCodexCatalogRepair.Cycle?
-    /// Retained across controller replacements, but not persisted across cold restoration.
-    package var codexContextWindowSelection: CodexContextWindowPreferences.Selection?
+    /// Nil follows Settings. Keep unknown future presets intact through a load/save cycle.
+    package var codexContextWindowSelectionRaw: String?
+    package var codexContextWindowSelection: CodexContextWindowPreferences.Selection? {
+        get { codexContextWindowSelectionRaw.flatMap(CodexContextWindowPreferences.Selection.init(rawValue:)) }
+        set { codexContextWindowSelectionRaw = newValue?.rawValue }
+    }
+
     /// How the current Codex conversation's base instructions were chosen; persisted with the
     /// conversation identity and nil for conversations saved before it was recorded.
     package var codexInstructionMode: CodexThreadInstructionMode?
@@ -1696,13 +1701,12 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
     package func clearCodexConversationIdentity() {
         codexConversationID = nil
         codexContextWindowSelection = nil
+        codexWindowResumeThreadID = nil
         codexInstructionMode = nil
     }
 
     package func codexContextWindowForBinding(current: CodexContextWindowPreferences.Selection) -> CodexContextWindowPreferences.Selection {
-        if let selection = codexContextWindowSelection { return selection }
-        codexContextWindowSelection = current
-        return current
+        codexContextWindowSelection ?? current
     }
 
     /// The permission profile the current Codex controller was created with.
@@ -1715,6 +1719,17 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
     /// Controller replacement key: the provider is recycled when either directory changes,
     /// e.g. when a session worktree binding moves the execution cwd.
     package var codexControllerWorkspacePaths: CodexRuntimeWorkspacePaths?
+    /// Launch configuration, independent of the window later reported by the model.
+    package var codexControllerContextWindow: CodexContextWindowPreferences.Selection?
+    /// A window change must resume this thread even if the local transcript has no assistant rows.
+    package var codexWindowResumeThreadID: String?
+
+    package func matchingCodexWindowResumeThreadID(_ candidate: String?) -> String? {
+        guard let candidate, candidate == codexConversationID,
+              !candidate.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        return candidate
+    }
+
     package struct CodexControllerFeatureState: Equatable {
         package var computerUseEnabled: Bool
         package var goalSupportEnabled: Bool
