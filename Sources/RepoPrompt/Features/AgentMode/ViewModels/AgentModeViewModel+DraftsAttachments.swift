@@ -100,12 +100,17 @@ extension AgentModeViewModel {
 
     func publishDraftTextChange(tabID: UUID, previousText: String, session: TabSession?) {
         let text = draftRuntime.text(for: tabID)
-        let previousStagedSlashCommand = stagedSlashCommandProps(tabID: tabID, draftTextOverride: previousText)
         if !repromptUIStore.hasCancelledDraft(tabID: tabID, text: text) {
             repromptUIStore.clearCancelledDraft(tabID: tabID)
         }
+        // Live writes already preserve equal Strings; pending storage can replace the bytes.
+        let unchanged = session == nil ? previousText.utf8.elementsEqual(text.utf8) : previousText == text
+        guard !unchanged else {
+            if session == nil { invalidateRepromptIfNeeded() }
+            return
+        }
+        let previousStagedSlashCommand = stagedSlashCommandProps(tabID: tabID, draftTextOverride: previousText)
         if let session {
-            guard previousText != text else { return }
             if let operation = repromptOperations[tabID] {
                 operation.noteUserMutation(text: text, generation: session.draftMutationGeneration)
             } else if var recovery = repromptUIStore.recoveries[tabID], recovery.bypassesPreparation,
@@ -130,6 +135,9 @@ extension AgentModeViewModel {
         tabID: UUID?,
         draftTextOverride: String? = nil
     ) -> AgentStagedSlashCommandProps? {
+        #if DEBUG
+            test_stagedSlashCommandPropsCallCount += 1
+        #endif
         guard let tabID,
               CodexGoalSupport.isEnabled
         else { return nil }
