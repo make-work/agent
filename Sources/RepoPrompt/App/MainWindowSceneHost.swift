@@ -13,6 +13,10 @@ final class MainWindowSceneHost: ObservableObject {
     private(set) var openIntent: MainWindowOpenIntent?
     private(set) var state: WindowState?
     @Published private(set) var presented: WindowState?
+    @Published private(set) var isAgentDetailDeferred = false
+    private let defersMinimizedAgentDetail: Bool
+    private var detailRequested = false
+    private var detailEvents: AnyCancellable?
     @Published private(set) var title = WindowTitleFormatter.defaultTitle
     private var titleObservation: AnyCancellable?
     private var proxy: InterceptingWindowDelegateProxy?
@@ -31,7 +35,9 @@ final class MainWindowSceneHost: ObservableObject {
     weak var retiringWindow: NSWindow?
     var retirementKey: UUID?
     var retirementCommitted = false
-    var sceneInteracted = false
+    var sceneInteracted = false {
+        didSet { if sceneInteracted, isAgentDetailDeferred { requestAgentDetail() } }
+    }
 
     let allowsDormancy: Bool
     private(set) var readyState: WindowState?
@@ -39,6 +45,9 @@ final class MainWindowSceneHost: ObservableObject {
     private var tabAssembly: AnyCancellable?
     private(set) var awaitingNativeTabs = false
     private var nativeEvents: AnyCancellable?
+    private var placementTrace: AnyCancellable?
+    private var settlementTrace: AnyCancellable?
+    private var transcriptTrace: AnyCancellable?
     private var revealed = false
     private var waking = false
     private var factory: Task<Void, Never>?
@@ -57,8 +66,12 @@ final class MainWindowSceneHost: ObservableObject {
     @Published private(set) var wakeDelayed = false
     private var demands: [UUID: Demand] = [:]
 
-    init(sceneSample: WindowRestoreCoordinator.SceneSample, windowStatesManager: WindowStatesManager? = nil, allowsDormancy: Bool = false) {
+    init(
+        sceneSample: WindowRestoreCoordinator.SceneSample, windowStatesManager: WindowStatesManager? = nil,
+        allowsDormancy: Bool = false, defersMinimizedAgentDetail: Bool = false
+    ) {
         self.allowsDormancy = allowsDormancy
+        self.defersMinimizedAgentDetail = defersMinimizedAgentDetail
         windowID = WindowState.allocateWindowID()
         self.sceneSample = sceneSample
         self.windowStatesManager = windowStatesManager ?? .shared
@@ -66,6 +79,7 @@ final class MainWindowSceneHost: ObservableObject {
     }
 
     init(state: WindowState) {
+        defersMinimizedAgentDetail = false
         allowsDormancy = false
         readyState = state
         windowID = state.windowID
@@ -76,6 +90,7 @@ final class MainWindowSceneHost: ObservableObject {
         nsWindow = state.nsWindow
         self.state = state
         sceneReady = true
+        tracePresentation(state)
         presented = state
     }
 
@@ -88,6 +103,12 @@ final class MainWindowSceneHost: ObservableObject {
 
     func attachWindow(_ window: NSWindow?) {
         guard window == nil || !isClosing else { return }
+        let attachmentChanged = window == nil || window !== nsWindow
+        if attachmentChanged { placementTrace = nil }
+        if isAgentDetailDeferred, attachmentChanged || window?.delegate !== proxy {
+            requestAgentDetail()
+            if attachmentChanged { detailEvents = nil }
+        }
         nativeEvents = nil
         tabAssembly = nil
         nsWindow = window
@@ -103,6 +124,9 @@ final class MainWindowSceneHost: ObservableObject {
             configureWindowChrome(for: window)
         }
         state?.attachWindow(window)
+        if attachmentChanged, let window, nsWindow === window, let presented, StartupPhaseLog.tracesWindowLifecycle {
+            observePlacement(presented, at: .reattach)
+        }
     }
 
     func shouldClose(_ sender: NSWindow, forwarding: () -> Bool) -> Bool {
@@ -151,7 +175,10 @@ final class MainWindowSceneHost: ObservableObject {
         sceneID = state.sceneID
         guard !isClosing, !manager.isTerminating else { return }
         // Never unmount the Agent route on hide, tab switches or re-minimization.
-        if reveal { present(state) }
+        if reveal {
+            if defersMinimizedAgentDetail { deferInitialAgentDetailIfEligible(state) }
+            present(state)
+        }
         titleObservation = state.$displayedWindowTitle.removeDuplicates().sink { [weak self] in self?.title = $0 }
         #if DEBUG
             if AppLaunchConfiguration.current.forcesMCPAutoStart, (savedEntry ?? state.restoreLifetime.protectedEntry)?.mcpToolsEnabled != false {
@@ -343,7 +370,10 @@ final class MainWindowSceneHost: ObservableObject {
 
     func restoreNativeTabs(_ entry: WindowSessionEntry, placement: WindowRestorePlacementPlanner.Placement) {
         placementOwner.restoredTabOrderIndex = placement.tabOrderIndex
-        if entry.tabGroup != nil { observeTabAssembly() }
+        if entry.tabGroup != nil {
+            requestAgentDetail()
+            observeTabAssembly()
+        }
     }
 
     /// After the first real group, a missing sibling means detachment, not pending restoration.
@@ -380,9 +410,84 @@ final class MainWindowSceneHost: ObservableObject {
             }
     }
 
+    // MARK: - First Agent detail only. Never defer an already presented scene.
+
+    private func canDeferDetail(_ state: WindowState, in window: NSWindow) -> Bool {
+        guard !allowsDormancy, !detailRequested, presented == nil, !isClosing, windowStatesManager?.isTerminating == false,
+              nsWindow === window, state.nsWindow === window, let proxy, window.delegate === proxy,
+              !sceneInteracted, !revealed, !awaitingNativeTabs, savedEntry?.tabGroup == nil,
+              pendingRestorePlacement == nil, state.pendingRestorePlacement == nil,
+              window.isMiniaturized, !window.isKeyWindow, !window.isMainWindow, !window.isVisible,
+              !window.occlusionState.contains(.visible), window.attachedSheet == nil else { return false }
+        // A recovery slot may still apply placement after registration. Programmatic
+        // requests may already have a foreground waiter.
+        switch state.openIntent {
+        case .restore, .mcp, .expiredProgrammatic: return false
+        default: break
+        }
+        if let tabs = window.tabbedWindows, tabs.count != 1 || tabs.first !== window { return false }
+        guard let group = window.tabGroup else { return true }
+        return group.windows.count == 1 && group.windows.first === window
+            && group.selectedWindow === window && !group.isOverviewVisible
+    }
+
+    private func deferInitialAgentDetailIfEligible(_ state: WindowState) {
+        guard let window = nsWindow, canDeferDetail(state, in: window) else { return }
+        let center = NotificationCenter.default
+        let native = [
+            NSWindow.didDeminiaturizeNotification, NSWindow.didBecomeMainNotification,
+            NSWindow.didChangeOcclusionStateNotification
+        ]
+        let events = Publishers.MergeMany(native.map { center.publisher(for: $0, object: window) })
+            .filter { [weak window] note in
+                note.name != NSWindow.didChangeOcclusionStateNotification || window?.isVisible == true
+                    || window?.occlusionState.contains(.visible) == true
+            }
+            .map { _ in () }
+        // Explicit activation is transient. Ask for this tab's first build now;
+        // never replay its override against a later responder. Appearance derives
+        // polite question-first focus and live-bottom position from current state.
+        let activation = center.publisher(for: .composerActivationRequested)
+            .filter { [weak state] note in
+                guard let state, note.userInfo?["windowID"] as? Int == state.windowID,
+                      let tab = note.userInfo?["tabID"] as? UUID else { return false }
+                return tab == state.promptManager.activeComposeTabID
+            }
+            .map { _ in () }
+        let visible = window.publisher(for: \.isVisible, options: [.new]).filter(\.self).map { _ in () }
+        let ownershipChanged = window.publisher(for: \.delegate, options: [.new])
+            .filter { [weak proxy] in $0 !== proxy }.map { _ in () }
+        let membership = window.publisher(for: \.tabbedWindows, options: [.new]).map { _ in () }
+            .merge(with: window.publisher(for: \.tabGroup?.windows, options: [.new]).map { _ in () })
+            .merge(with: window.publisher(for: \.tabGroup?.selectedWindow, options: [.new]).map { _ in () })
+            .merge(with: window.publisher(for: \.tabGroup?.isOverviewVisible, options: [.new]).map { _ in () })
+        detailEvents = events.merge(with: activation, visible, ownershipChanged, membership)
+            .sink { [weak self, weak window] _ in
+                guard let self, let window, window === nsWindow else { return }
+                requestAgentDetail()
+            }
+        guard canDeferDetail(state, in: window) else {
+            detailEvents = nil
+            return
+        }
+        isAgentDetailDeferred = true
+        if detailRequested { requestAgentDetail() }
+    }
+
+    func requestAgentDetail() {
+        guard !isClosing, windowStatesManager?.isTerminating == false else { return }
+        detailRequested = true
+        guard isAgentDetailDeferred, detailEvents != nil else { return }
+        let requestedAt = DispatchTime.now()
+        detailEvents = nil
+        WorkspaceRevealTrace.record(.detailRequested, window: windowID, fields: [:], at: requestedAt)
+        isAgentDetailDeferred = false
+    }
+
     private func present(_ state: WindowState) {
         guard presented == nil, !isClosing, windowStatesManager?.isTerminating == false else { return }
         nativeEvents = nil
+        tracePresentation(state)
         presented = state
     }
 
@@ -411,7 +516,10 @@ final class MainWindowSceneHost: ObservableObject {
         guard let manager = windowStatesManager, !manager.isTerminating, !isClosing,
               !Task.isCancelled, authorized(), nsWindow != nil else { return nil }
         if let readyState {
-            if reveal { present(readyState) }
+            if reveal {
+                requestAgentDetail()
+                present(readyState)
+            }
             return readyState
         }
         let budget = timeout ?? manager.restoreCoordinator.wakeTimeout
@@ -516,6 +624,11 @@ final class MainWindowSceneHost: ObservableObject {
     }
 
     func terminate() {
+        detailRequested = true
+        detailEvents = nil
+        placementTrace = nil
+        settlementTrace = nil
+        transcriptTrace = nil
         tabAssembly = nil
         initialToolsRegistration?.cancel()
         initialToolsRegistration = nil
@@ -524,6 +637,58 @@ final class MainWindowSceneHost: ObservableObject {
         factory?.cancel()
         factory = nil
         finish(nil)
+    }
+
+    // MARK: - Passive lifecycle observations
+
+    private func tracePresentation(_ state: WindowState) {
+        guard StartupPhaseLog.tracesWindowLifecycle else { return }
+        observePlacement(state, at: .present)
+        settlementTrace = NotificationCenter.default.publisher(for: StartupPhaseLog.restoreSettled)
+            .sink { [weak self] _ in
+                guard let self, !isClosing, let presented,
+                      case .settled = windowStatesManager?.restoreCoordinator.phase else { return }
+                samplePlacement(presented, at: .settled)
+                settlementTrace = nil
+            }
+        // Observe the existing publication even before a detail exists. Never load
+        // a session, flush the UI or retain rows in the deduplication key.
+        transcriptTrace = state.agentModeViewModel.ui.transcript.$snapshot
+            .map { WorkspaceRevealTrace.Transcript($0) }
+            .removeDuplicates()
+            .sink { [windowID] sample in
+                WorkspaceRevealTrace.record(.transcript, window: windowID, fields: sample.fields)
+            }
+    }
+
+    private func observePlacement(_ state: WindowState, at milestone: WorkspaceRevealTrace.Milestone) {
+        placementTrace = nil
+        guard !isClosing, windowStatesManager?.isTerminating == false else { return }
+        samplePlacement(state, at: milestone)
+        guard let window = nsWindow else { return }
+        let signals: [Notification.Name: WorkspaceRevealTrace.Milestone] = [
+            NSWindow.didMiniaturizeNotification: .miniaturized,
+            NSWindow.didDeminiaturizeNotification: .deminiaturized,
+            NSWindow.didBecomeKeyNotification: .becameKey
+        ]
+        placementTrace = Publishers.MergeMany(signals.keys.map { NotificationCenter.default.publisher(for: $0, object: window) })
+            .sink { [weak self, weak window] note in
+                guard let self, let window, window === nsWindow, !isClosing, let presented,
+                      windowStatesManager?.isTerminating == false, let point = signals[note.name] else { return }
+                samplePlacement(presented, at: point)
+                if point == .deminiaturized { WorkspaceRevealTrace.armInput() }
+            }
+    }
+
+    private func samplePlacement(_ state: WindowState, at point: WorkspaceRevealTrace.Milestone) {
+        var fields = WorkspaceRevealTrace.nativeFields(state)
+        if point == .present {
+            fields["eligible"] = nsWindow.map { canDeferDetail(state, in: $0) } == true ? 1 : 0
+        }
+        fields["deferred"] = isAgentDetailDeferred ? 1 : 0
+        fields["assembling"] = awaitingNativeTabs ? 1 : 0
+        fields["decoded"] = nsWindow != nil && decodedWindow === nsWindow ? 1 : 0
+        WorkspaceRevealTrace.record(point, window: windowID, fields: fields)
     }
 
     var allowsMCPTools: Bool {

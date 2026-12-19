@@ -522,6 +522,69 @@ final class BindContextRoutingAuthorityTests: XCTestCase {
     #endif
 
     @MainActor
+    func testDeferredAgentDetailsKeepLiveInventoryAndPassiveBindingWithoutFronting() async throws {
+        let owner = WindowStatesManager.makeForTesting(
+            windowSessionFileURL: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        )
+        owner.restoreCoordinator.disable()
+        let routing = WindowRoutingService(windowStates: owner, networkMgr: ServerNetworkManager.shared)
+        let a = try agentDetailScene(in: owner)
+        let b = try agentDetailScene(in: owner)
+        let context = UUID()
+        let enabled = workspace(name: "Enabled", root: "/fixture/enabled", contextID: context)
+        let disabled = workspace(name: "Disabled", root: "/fixture/disabled", contextID: UUID())
+        await seedAgentDetailWorkspace(enabled, in: a.state)
+        await seedAgentDetailWorkspace(disabled, in: b.state)
+        a.state.mcpServer.updateWindowToolsEnabled(true)
+        defer { a.state.mcpServer.updateWindowToolsEnabled(false) }
+        b.state.mcpServer.updateWindowToolsEnabled(false)
+        XCTAssertEqual(owner.mcpEnabledWindowIDs(), [a.host.windowID])
+        XCTAssertTrue(owner.routingInventoryComplete)
+        XCTAssertTrue(owner.dormantHosts.isEmpty)
+        XCTAssertThrowsError(try routing.resolveWindowForBinding(windowID: nil))
+        XCTAssertTrue(try routing.resolveWindowForBinding(windowID: a.host.windowID) === a.state)
+        let resolved = try routing.resolveContextIDBindTarget(
+            contextID: context, windowID: a.host.windowID, connectionPreferredWindowID: nil
+        )
+        XCTAssertEqual(resolved.repoPaths, enabled.repoPaths)
+        let binding = MCPBindContextBindingSummary(
+            bindingKind: "tab_context", windowID: resolved.windowID, contextID: resolved.tabID,
+            workspaceID: resolved.workspaceID, workspaceName: enabled.name, tabName: "Context",
+            repoPaths: resolved.repoPaths, explicit: true, runScoped: false
+        )
+        func inventory() throws -> [MCPBindContextWindowSummary] {
+            try routing.listBindContextWindows(filterWindowID: nil, currentWindowID: a.host.windowID, bindingSummary: binding) { id, _, _ in
+                XCTAssertEqual(id, a.host.windowID)
+                return "away"
+            }
+        }
+        let rows = try inventory()
+        XCTAssertEqual(rows.map(\.windowID), [a.host.windowID, b.host.windowID])
+        XCTAssertEqual(rows.map(\.operatorPresence), [["state": "away"], nil])
+        for (scene, workspace) in [(a, enabled), (b, disabled)] {
+            let row = try XCTUnwrap(rows.first { $0.windowID == scene.host.windowID })
+            XCTAssertNotEqual(row.dormant, true)
+            XCTAssertEqual(row.isCurrentWindow, scene.state === a.state)
+            XCTAssertEqual(row.workspace?.id, workspace.id)
+            XCTAssertEqual(row.activeContextID, workspace.activeComposeTabID)
+            XCTAssertEqual(row.tabs.map(\.contextID), workspace.composeTabs.map(\.id))
+            XCTAssertEqual(row.tabs.first?.repoPaths, workspace.repoPaths)
+            XCTAssertEqual(row.tabs.first?.isActive, true)
+            XCTAssertEqual(row.tabs.first?.isBound, scene.state === a.state)
+            let live = await scene.host.wake(reveal: false)
+            XCTAssertTrue(live === scene.state && scene.host.presented === live)
+            XCTAssertTrue(scene.host.isAgentDetailDeferred)
+            XCTAssertEqual(scene.host.materializationCount, 1)
+            XCTAssertEqual(scene.window.fronts + scene.window.restores, 0)
+        }
+        _ = await a.host.wake(reveal: true)
+        XCTAssertFalse(a.host.isAgentDetailDeferred)
+        XCTAssertTrue(b.host.isAgentDetailDeferred)
+        XCTAssertEqual(try inventory(), rows)
+        XCTAssertEqual(owner.mcpEnabledWindowIDs(), [a.host.windowID])
+    }
+
+    @MainActor
     func testDormantDiscoveryAndTargetSelectionDoNotMaterializeShells() async throws {
         _ = NSApplication.shared
         for liveCount in [0, 1] {

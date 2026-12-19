@@ -7,6 +7,7 @@ import RepoPromptWorkspaceContext
 import SwiftUI
 
 extension EnvironmentValues {
+    @Entry var isAgentDetailDeferred = false
     @Entry var handoffOmittedImageCount: Binding<Int> = .constant(0)
 }
 
@@ -18,6 +19,7 @@ struct AgentModeView: View {
     @ObservedObject var promptManager: PromptViewModel
     @ObservedObject private var workspaceManager: WorkspaceManagerViewModel
 
+    @Environment(\.isAgentDetailDeferred) private var isAgentDetailDeferred
     @ObservedObject private var sharedSession: AgentWindowSessionStore
     @StateObject private var navigationController: AgentModeNavigationController
     @StateObject private var rootsSidebarStore: AgentWorkspaceRootsSidebarStore
@@ -109,23 +111,29 @@ struct AgentModeView: View {
                         navigationController.requestNewSession(agentModeVM: agentModeVM)
                     }
                 )
+                .tracingAgentColumn(.sidebar, in: windowState)
                 .navigationSplitViewColumnWidth(
                     min: sidebarMinWidth,
                     ideal: sidebarIdealWidth,
                     max: sidebarMaxWidth
                 )
             } detail: {
-                if let selection = sharedSession.readOnly, selection.tabID == currentTabID {
+                if isAgentDetailDeferred {
+                    Color.clear.allowsHitTesting(false).accessibilityHidden(true)
+                } else if let selection = sharedSession.readOnly, selection.tabID == currentTabID {
                     if let transcript = selection.transcript {
                         AgentRunningSessionTranscriptView(transcript: transcript, windowID: windowState.windowID, isSheet: false)
+                            .tracingAgentColumn(.reader, in: windowState)
                             .id(transcript.id)
                     } else {
                         ContentUnavailableView("Session unavailable", systemImage: "text.bubble")
+                            .tracingAgentColumn(.unavailable, in: windowState)
                     }
                 } else if let projection = sharedSession.current, projection.tabID == currentTabID {
                     AgentSharedSessionView(
                         projection: projection, transcript: projection.transcript, windowID: windowState.windowID, draft: projection.draft
                     )
+                    .tracingAgentColumn(.sharedReader, in: windowState)
                     .id(projection.id)
                 } else {
                     #if DEBUG
@@ -143,6 +151,7 @@ struct AgentModeView: View {
                             currentTabID: currentTabID,
                             codexManagedLoginAction: codexManagedLoginAction
                         )
+                        .tracingAgentColumn(.detail, in: windowState)
                         .environment(\.agentWindowIsFocused, windowState.isCurrentlyFocused)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                     #else
@@ -159,6 +168,7 @@ struct AgentModeView: View {
                             currentTabID: currentTabID,
                             codexManagedLoginAction: codexManagedLoginAction
                         )
+                        .tracingAgentColumn(.detail, in: windowState)
                         .environment(\.agentWindowIsFocused, windowState.isCurrentlyFocused)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                     #endif
@@ -220,6 +230,98 @@ struct AgentModeView: View {
                 )
             }
         )
+    }
+}
+
+extension View {
+    @MainActor
+    @ViewBuilder
+    func tracingAgentColumn(_ branch: AgentColumnWitness.Branch, in state: WindowState) -> some View {
+        if StartupPhaseLog.tracesWindowLifecycle {
+            background {
+                AgentColumnWitness(branch: branch, state: state)
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+            }
+        } else {
+            self
+        }
+    }
+}
+
+/// Native lifetime, not SwiftUI value creation or appearance. Layout counts
+/// measure this witness only; they do not attribute a hosting transaction.
+struct AgentColumnWitness: NSViewRepresentable {
+    enum Branch: Int { case sidebar = 1, detail, reader, unavailable, sharedReader }
+
+    let branch: Branch
+    let state: WindowState
+
+    func makeNSView(context: Context) -> Probe {
+        Probe(branch: branch, state: state)
+    }
+
+    func updateNSView(_ nsView: Probe, context: Context) {}
+
+    static func dismantleNSView(_ nsView: Probe, coordinator: ()) {
+        nsView.finish()
+    }
+
+    @MainActor
+    final class Probe: NSView {
+        private static var sequence = 0
+        private let windowID: Int
+        private let column: WorkspaceRevealTrace.Column
+        private let identity: [String: Int]
+        private var layouts = 0
+        private var finished = false
+
+        init(branch: Branch, state: WindowState) {
+            let start = DispatchTime.now()
+            Self.sequence += 1
+            windowID = state.windowID
+            column = branch == .sidebar ? .sidebar : .detail
+            identity = ["column": column.rawValue, "branch": branch.rawValue, "mount": Self.sequence]
+            super.init(frame: .zero)
+            var fields = WorkspaceRevealTrace.nativeFields(state)
+            if branch == .detail {
+                let snapshot = state.agentModeViewModel.ui.transcript.snapshot
+                fields.merge(WorkspaceRevealTrace.Transcript(snapshot).fields) { _, new in new }
+            }
+            emit(.created, fields, at: start)
+        }
+
+        required init?(coder: NSCoder) {
+            nil
+        }
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            if let window {
+                emit(.attached, ["native": window.windowNumber])
+            } else {
+                emit(.detached)
+            }
+        }
+
+        override func layout() {
+            super.layout()
+            guard !finished else { return }
+            let time = DispatchTime.now()
+            layouts += 1
+            WorkspaceRevealTrace.layout(window: windowID, column: column, at: time)
+            if layouts == 1 { emit(.firstLayout, at: time) }
+        }
+
+        func finish() {
+            emit(.dismantled, ["count": layouts])
+            finished = true
+        }
+
+        private func emit(_ point: WorkspaceRevealTrace.Milestone, _ fields: [String: Int] = [:], at time: DispatchTime = .now()) {
+            guard !finished else { return }
+            WorkspaceRevealTrace.record(point, window: windowID, fields: identity.merging(fields) { old, _ in old }, at: time)
+        }
     }
 }
 

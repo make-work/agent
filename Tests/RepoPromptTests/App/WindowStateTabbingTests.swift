@@ -130,6 +130,78 @@ final class WindowStateTabbingTests: XCTestCase {
         }
     }
 
+    func testSpotlightAndWorkspaceURLRevealOnlyTheirAlreadyPresentedScene() async throws {
+        let manager = SpotlightTestHelpers.makeManager()
+        manager.restoreCoordinator.disable()
+        let router = AppDeepLinkRouter(windowStatesManager: manager)
+        let spotlight = try agentDetailScene(in: manager)
+        let url = try agentDetailScene(in: manager)
+        let sibling = try agentDetailScene(in: manager)
+        for scene in [spotlight, url] {
+            let tab = ComposeTabState(name: "Keep this tab")
+            let model = WorkspaceModel(name: "Target", repoPaths: [], composeTabs: [tab], activeComposeTabID: tab.id)
+            await seedAgentDetailWorkspace(model, in: scene.state)
+            XCTAssertTrue(scene.state.workspaceManager.isWorkspaceAvailableForWindowRestoration(model.id))
+            XCTAssertTrue(scene.host.isAgentDetailDeferred)
+        }
+        let before = spotlight.state.promptManager.activeComposeTabID
+        let hit = try SpotlightWindowItemID.window(
+            sceneID: spotlight.host.sceneID, workspaceID: XCTUnwrap(spotlight.state.workspaceManager.activeWorkspaceID)
+        )
+        let result = await router.routeSpotlightItem(hit)
+        XCTAssertEqual(result, .revealed)
+        XCTAssertEqual(spotlight.state.promptManager.activeComposeTabID, before)
+        XCTAssertFalse(spotlight.host.isAgentDetailDeferred)
+        XCTAssertTrue(url.host.isAgentDetailDeferred)
+        let id = try XCTUnwrap(url.state.workspaceManager.activeWorkspaceID)
+        let link = try XCTUnwrap(URL(string: "repoprompt-ce://workspace/open?workspace_id=\(id)"))
+        let target = router.receiveOpenURLs([link], trace: .init())
+        if target != nil { manager.workspaceNavigation.end(id) }
+        XCTAssertTrue(target === url.state)
+        XCTAssertFalse(url.host.isAgentDetailDeferred)
+        for scene in [spotlight, url] {
+            XCTAssertEqual(scene.window.restores, 1)
+            XCTAssertEqual(scene.window.fronts, 1)
+            XCTAssertTrue(scene.host.readyState === scene.state && scene.host.presented === scene.state)
+            XCTAssertEqual(scene.host.materializationCount, 1)
+        }
+        XCTAssertTrue(sibling.host.isAgentDetailDeferred)
+        XCTAssertEqual(sibling.window.restores + sibling.window.fronts, 0)
+        XCTAssertEqual(manager.allWindows.count, 3)
+    }
+
+    func testTargetedWorkspaceApprovalRevealsOnlyLiveDestinationAndRemainsPending() async throws {
+        let broker = WorkspaceApprovalManager.shared
+        let client = "deferred-\(UUID())"
+        try XCTSkipIf(broker.settings.shouldAutoApprove(operation: .addFolder, clientID: client))
+        let target = try agentDetailScene(in: .shared)
+        let sibling = try agentDetailScene(in: .shared)
+        XCTAssertTrue(target.host.isAgentDetailDeferred)
+        let request = WorkspaceApprovalRequest(
+            clientID: client, operation: .addFolder, workspaceName: "Target", workspaceID: UUID(),
+            folderPath: "/fixture/folder", windowID: target.host.windowID
+        )
+        let presented = expectation(description: "Target received approval")
+        let token = broker.$pendingRequest.first { $0?.id == request.id }.sink { _ in presented.fulfill() }
+        defer {
+            token.cancel()
+            broker.cancelPending(requestID: request.id)
+        }
+        let pending = Task { await broker.requestApproval(for: request) }
+        await fulfillment(of: [presented], timeout: 5)
+        XCTAssertEqual(broker.presentedTargetWindowID, target.host.windowID)
+        XCTAssertEqual(broker.pendingRequest?.id, request.id)
+        XCTAssertFalse(target.host.isAgentDetailDeferred)
+        XCTAssertEqual(target.window.restores, 1)
+        XCTAssertEqual(target.window.fronts, 1)
+        XCTAssertTrue(sibling.host.isAgentDetailDeferred)
+        XCTAssertEqual(sibling.window.restores + sibling.window.fronts, 0)
+        guard broker.pendingRequest?.id == request.id else { return }
+        broker.resolveApproval(requestID: request.id, respondingWindowID: target.host.windowID, allow: false)
+        let result = await pending.value
+        XCTAssertFalse(result.isApproved)
+    }
+
     private func makeTestWindow() -> NSWindow {
         NSWindow(
             contentRect: NSRect(x: 0, y: 0, width: 640, height: 420),
