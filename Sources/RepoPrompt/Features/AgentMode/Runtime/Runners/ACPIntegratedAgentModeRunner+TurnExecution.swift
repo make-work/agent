@@ -144,6 +144,7 @@ extension ACPIntegratedAgentModeRunner {
                 intent.managed.map { session.admitsManagedACPSteering($0) } != false && intent.runtimeInputAdmission?.isCurrent() != false
             }
             guard disposition == .current, providerLaunchInput?.isCurrent(for: session) != false,
+                  startOutcome?.allowsPostStartDispatch() != false,
                   currentInput != false, antigravityPermissionIsCurrent()
             else {
                 hooks.providerInput.recordAgentSessionLinkPhysicalDispatchNotAttempted(session, oversightDispatch)
@@ -197,7 +198,9 @@ extension ACPIntegratedAgentModeRunner {
             announcing ? AgentSessionLinkProviderInputRelease.ReleasedDispatchContext.operatorAnnouncement
                 : hooks.providerInput.handoffAgentSessionLinkProviderInput(session, oversightDispatch, monitoring?.claim, $0)
         }
-        guard released?.mustAbortDispatch != true else {
+        guard released?.mustAbortDispatch != true,
+              startOutcome?.allowsPostStartDispatch() != false
+        else {
             recordUnwrittenPrompt(session: session, carry: carry, oversightDispatch: oversightDispatch)
             return .cancelled
         }
@@ -398,6 +401,7 @@ extension ACPIntegratedAgentModeRunner {
         receipt: AgentSessionRuntimeStore.WriterReceipt,
         providerLaunchInput: AgentProviderLaunchInput?,
         attachmentReservationID: UUID?,
+        allowsDispatch: (() -> Bool)? = nil,
         phase: inout PromptPhase
     ) async -> TransientOperationResult {
         let displayName = runRequest.agentKind.displayName
@@ -412,7 +416,7 @@ extension ACPIntegratedAgentModeRunner {
         guard await admitStartupTask(
             .controlPromptPrepared, session: session, runID: runID, runAttemptID: runAttemptID,
             controller: controller, receipt: receipt, providerLaunchInput: providerLaunchInput, attachmentReservationID: attachmentReservationID,
-            retainsController: !retired
+            retainsController: !retired, allowsDispatch: allowsDispatch
         ) else {
             return await controlPromptAdmissionRefusal(session: session, runID: runID, runAttemptID: runAttemptID, controller: controller, receipt: receipt, displayName: displayName)
         }
@@ -423,7 +427,7 @@ extension ACPIntegratedAgentModeRunner {
         guard await admitStartupTask(
             .controlPromptAdmission, session: session, runID: runID, runAttemptID: runAttemptID,
             controller: controller, receipt: receipt, providerLaunchInput: providerLaunchInput, attachmentReservationID: attachmentReservationID,
-            retainsController: true
+            retainsController: true, allowsDispatch: allowsDispatch
         ) else {
             return await controlPromptAdmissionRefusal(session: session, runID: runID, runAttemptID: runAttemptID, controller: controller, receipt: receipt, displayName: displayName)
         }
@@ -433,7 +437,7 @@ extension ACPIntegratedAgentModeRunner {
         guard isStartupStillCurrent(session: session, runID: runID, runAttemptID: runAttemptID) else {
             return .superseded
         }
-        guard !Task.isCancelled else {
+        guard !Task.isCancelled, allowsDispatch?() != false else {
             return .cancelled
         }
         guard session.persistentSessionBindingIdentity == command.expectedBinding,

@@ -167,6 +167,22 @@ enum AgentSessionLinkTurnBudgetWiring {
         }
     }
 
+    /// Composes an existing `AgentDispatchFence` with the immutable turn-budget release guard and
+    /// originating route check so queued Codex fallback entries re-validate both before enqueue
+    /// and before every drain or retry attempt.
+    static func composedFallbackExternalInputFence(
+        base: AgentDispatchFence?,
+        budgetIsCurrent: (@Sendable () -> Bool)?,
+        routeIsCurrent: (@MainActor () -> Bool)? = nil
+    ) -> AgentDispatchFence? {
+        guard budgetIsCurrent != nil || routeIsCurrent != nil else { return base }
+        return AgentDispatchFence(isOperatorAnnouncement: base?.isOperatorAnnouncement ?? false) {
+            (base?.isCurrent() ?? true)
+                && (budgetIsCurrent?() ?? true)
+                && (routeIsCurrent?() ?? true)
+        }
+    }
+
     static func populateMonitorTurnBudget(
         _ props: inout AgentMonitorPillProps,
         bridge: AgentSessionLinkRuntimeBridge

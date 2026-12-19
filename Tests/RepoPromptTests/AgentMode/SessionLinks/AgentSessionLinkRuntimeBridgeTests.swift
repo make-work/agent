@@ -15584,19 +15584,23 @@ extension AgentSessionLinkRuntimeBridgeTests {
         )
 
         // Clearing a prior storage warning during a policy change MUST also republish blocked
-        // passive queues even when the limit is LOWERED (e.g. 3 -> 2).
+        // passive queues even when the limit is LOWERED (e.g. 3 -> 2). Drain any coalesced
+        // projection/policy work from the `3` setup FIRST so the final assertion strictly proves
+        // the lowered `3 -> 2` warning-clear recovery triggered the passive publication.
         settings.setAutomaticLinkTurnLimit(3, commit: false)
-        backing.setInjectedError(OverseerTurnUsageError.incompatibleSchema)
+        await bridge.turnBudget.test_drainWriter()
+        await bridge.requestProjectionRefresh()
         let otherPair = try XCTUnwrap(DomainAgentSessionLinkPairKey(otherObserver.sessionID, otherTarget.sessionID))
-        _ = await bridge.turnBudget.checkCapacityBeforeCutoff(pair: otherPair)
-        XCTAssertNotNil(bridge.turnBudget.storageUnavailableDiagnostic)
-        // Clear cached loadedPairs so lowering 3 -> 2 reads from storage and clears the warning.
         bridge.turnBudget.test_resetCachedState()
         backing.setInjectedError(OverseerTurnUsageError.incompatibleSchema)
         _ = await bridge.turnBudget.checkCapacityBeforeCutoff(pair: otherPair)
+        await bridge.turnBudget.test_drainWriter()
+        await bridge.requestProjectionRefresh()
         XCTAssertNotNil(bridge.turnBudget.storageUnavailableDiagnostic)
-        backing.setInjectedError(nil)
         host.publishedPassiveNoticesByEndpoint.removeAll()
+        let pubsBeforeLower = host.passiveNoticePublicationCount
+        XCTAssertNil(host.publishedPassiveNoticesByEndpoint[otherObserver.domainEndpoint])
+        backing.setInjectedError(nil)
         settings.setAutomaticLinkTurnLimit(2, commit: false)
         try await AsyncTestWait.waitUntil("lowered-limit storage recovery republishes other observer") {
             await MainActor.run {
@@ -15604,6 +15608,7 @@ extension AgentSessionLinkRuntimeBridgeTests {
                     && host.publishedPassiveNoticesByEndpoint[otherObserver.domainEndpoint] != nil
             }
         }
+        XCTAssertGreaterThan(host.passiveNoticePublicationCount, pubsBeforeLower)
         XCTAssertEqual(
             host.publishedPassiveNoticesByEndpoint[otherObserver.domainEndpoint]?.observerEndpoint,
             otherObserver.domainEndpoint

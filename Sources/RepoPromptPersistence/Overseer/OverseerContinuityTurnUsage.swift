@@ -473,6 +473,13 @@ extension OverseerContinuityStore {
         else {
             return .incompatible
         }
+        let triggerCount = try db.integer(
+            "SELECT count(*) FROM sqlite_master WHERE type = 'trigger' AND lower(tbl_name) = ?",
+            [.text(Self.turnUsageTableName)]
+        ) ?? 0
+        guard triggerCount == 0 else {
+            return .incompatible
+        }
         struct ColumnSpec: Equatable {
             let name: String
             let type: String

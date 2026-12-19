@@ -498,7 +498,8 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
         saverBehavior: LiveSendEventLog.SaverBehavior = .succeed,
         acpProvider: AgentSessionLinkCapturingACPProvider? = nil,
         claudeSendFailure: NativeAgentRuntimeControllerError? = nil,
-        claudeSupportsPhysicalSend: Bool = false
+        claudeSupportsPhysicalSend: Bool = false,
+        claudeOnStartOrResume: @escaping @Sendable () async -> Void = {}
     ) throws -> Fixture {
         let events = LiveSendEventLog()
         let codexEvents = LifecycleRecorder()
@@ -546,7 +547,8 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
                 events.record(.providerControllerCreated)
                 return LiveSendStubNativeController(
                     supportsPhysicalSend: claudeSupportsPhysicalSend, sendFailure: claudeSendFailure,
-                    onSendEntry: { events.record(.providerSendEntered) }, onSend: { events.record(.providerMessageSent) }
+                    onSendEntry: { events.record(.providerSendEntered) }, onSend: { events.record(.providerMessageSent) },
+                    onStartOrResume: claudeOnStartOrResume
                 )
             },
             acpProviderFactory: { _, _ in acpProvider },
@@ -1929,17 +1931,22 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
             }
         }
 
-        let asyncCompactFixture = try makeFixture(claudeSupportsPhysicalSend: true)
-        installRoutedClaudeRunService(asyncCompactFixture)
-        asyncCompactFixture.session.providerSessionID = "claude-live-session"
-        var compactBoundaryHit = false
-        asyncCompactFixture.viewModel.runService.testAtClaudeStartupBoundary = { boundary in
-            if boundary == .providerInitializationStarted {
-                compactBoundaryHit = true
-                settings.setAutomaticLinkTurnLimit(1, commit: false)
+        // 2. Enabling turn limit POST-flush inside `sendClaudeNativeMessage` during controller
+        //    startup (`startOrResume`, with matching `live-send-stub` session ID so refusal is
+        //    strictly the budget guard, not a session-ID mismatch!) withholds `/compact` silently
+        //    with zero error rows.
+        var controlCheckHit = false
+        let asyncCompactFixture = try makeFixture(
+            claudeSupportsPhysicalSend: true,
+            claudeOnStartOrResume: {
+                await MainActor.run {
+                    controlCheckHit = true
+                    settings.setAutomaticLinkTurnLimit(1, commit: false)
+                }
             }
-        }
-        defer { asyncCompactFixture.viewModel.runService.testAtClaudeStartupBoundary = nil }
+        )
+        installRoutedClaudeRunService(asyncCompactFixture)
+        asyncCompactFixture.session.providerSessionID = "live-send-stub"
         let asyncCompactOutcome = await asyncCompactFixture.viewModel.linkExecutionRuntime.agentSessionLinkPerformCompact(
             to: asyncCompactFixture.candidate,
             request: compactRequest,
@@ -1947,11 +1954,15 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
             commitAuthorization: { .committed }
         )
         await asyncCompactFixture.session.agentTask?.value
-        XCTAssertTrue(compactBoundaryHit, "Expected Claude compact startup task to reach providerInitializationStarted")
+        XCTAssertTrue(controlCheckHit, "Expected Claude compact to reach final controlCommandRefusal check")
         if case .delivered = asyncCompactOutcome {
             XCTAssertFalse(
                 asyncCompactFixture.events.contains(.providerMessageSent),
-                "Unchecked Claude compact must abort before controller.sendUserMessage when limit is enabled during async startup"
+                "Unchecked Claude compact must abort before controller.sendUserMessage when limit flips during controlCommandRefusal"
+            )
+            XCTAssertTrue(
+                asyncCompactFixture.session.items.filter { $0.kind == .error }.isEmpty,
+                "Budget withdrawal must abort silently as .superseded, never via a session-ID mismatch error row"
             )
         } else {
             XCTFail("Expected durable delivery for post-flush compact, got \(asyncCompactOutcome)")
@@ -2109,6 +2120,7 @@ private actor LiveSendStubNativeController: NativeAgentRuntimeControlling {
 
     private let onSend: @Sendable () -> Void
     private let onSendEntry: @Sendable () -> Void
+    private let onStartOrResume: @Sendable () async -> Void
     private let sendFailure: NativeAgentRuntimeControllerError?
     private let supportsPhysicalSend: Bool
     private let continuation: AsyncStream<NativeAgentRuntimeEvent>.Continuation
@@ -2116,12 +2128,14 @@ private actor LiveSendStubNativeController: NativeAgentRuntimeControlling {
 
     init(
         supportsPhysicalSend: Bool = false, sendFailure: NativeAgentRuntimeControllerError? = nil,
-        onSendEntry: @escaping @Sendable () -> Void = {}, onSend: @escaping @Sendable () -> Void = {}
+        onSendEntry: @escaping @Sendable () -> Void = {}, onSend: @escaping @Sendable () -> Void = {},
+        onStartOrResume: @escaping @Sendable () async -> Void = {}
     ) {
         self.supportsPhysicalSend = supportsPhysicalSend
         self.sendFailure = sendFailure
         self.onSendEntry = onSendEntry
         self.onSend = onSend
+        self.onStartOrResume = onStartOrResume
         (stream, continuation) = AsyncStream.makeStream()
         if !supportsPhysicalSend { continuation.finish() }
     }
@@ -2147,6 +2161,7 @@ private actor LiveSendStubNativeController: NativeAgentRuntimeControlling {
         effortLevel _: NativeAgentRuntimeEffortLevel?,
         systemPromptOverride _: String?
     ) async throws -> NativeAgentRuntimeSessionRef {
+        await onStartOrResume()
         configuration.replaceProcess()
         active = supportsPhysicalSend
         return NativeAgentRuntimeSessionRef(sessionID: "live-send-stub")

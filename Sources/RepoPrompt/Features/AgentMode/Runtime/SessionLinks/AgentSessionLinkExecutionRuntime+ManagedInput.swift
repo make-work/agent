@@ -352,10 +352,16 @@ extension AgentSessionLinkExecutionRuntime {
                 withdrawManagedInput(command: command, session: session, row: row, rollback: rollback, turn: turn)
                 return
             }
+            let fallbackFence = AgentSessionLinkTurnBudgetWiring.composedFallbackExternalInputFence(
+                base: environment.externalInputFence, budgetIsCurrent: turn.turnBudgetReleaseIsCurrent,
+                routeIsCurrent: { [weak self, tabID = session.tabID] in
+                    self?.agentSessionLinkObserverEndpoint(tabID: tabID) == turn.endpoint && environment.resourcesAreCurrent()
+                }
+            )
             let fallback = TabSession.CodexFallbackSubmissionContext(
                 queueID: UUID(), providerText: augmented, attachments: [], taggedFileAttachments: [], draftText: "",
                 optimisticUserItemID: row.id, origin: .mcp(attemptID: attemptID), dispatchTicket: ticket,
-                stopFence: stopFence, isLocalUserInput: false, externalInputFence: environment.externalInputFence
+                stopFence: stopFence, isLocalUserInput: false, externalInputFence: fallbackFence
             )
             var inputWasAttempted = false
             let outcome: CodexAgentModeCoordinator.NativeSendOutcome

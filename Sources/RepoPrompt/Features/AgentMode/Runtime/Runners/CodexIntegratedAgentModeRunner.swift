@@ -79,6 +79,7 @@ final class CodexIntegratedAgentModeRunner {
 
         var coordinatorEntered = false
         var attemptedPhysicalSend = false
+        let allowsDispatch = startOutcome?.allowsPostStartDispatch
         let sendTask = Task<CodexAgentModeCoordinator.NativeSendOutcome, Never> { [weak self, weak session, hooks] in
             guard let session else { return .cancelled }
             defer {
@@ -96,6 +97,7 @@ final class CodexIntegratedAgentModeRunner {
             #endif
             let mayPrepare = receipt.disposition(for: session) == .current
                 && providerLaunchInput?.isCurrent(for: session) != false
+                && allowsDispatch?() != false
                 && session.activeRunOwnership == ownership && !Task.isCancelled
                 && (stopFence?.permitsStart(of: session) ?? true)
             var mcpServerReady = false
@@ -118,7 +120,8 @@ final class CodexIntegratedAgentModeRunner {
                 guard receipt.disposition(for: session) != .claimLost,
                       session.activeRunOwnership == ownership else { return .stale(reason: "The originating Codex startup writer or attempt changed.") }
                 guard receipt.disposition(for: session) == .current,
-                      providerLaunchInput?.isCurrent(for: session) != false else { return .cancelled }
+                      providerLaunchInput?.isCurrent(for: session) != false,
+                      allowsDispatch?() != false else { return .cancelled }
                 guard mcpServerReady else {
                     let message = "MCP catalog registration failed before Agent launch."
                     // A serial file submission may have no reservation of its own to unwind.
@@ -143,6 +146,7 @@ final class CodexIntegratedAgentModeRunner {
                     selfCompactDispatchID: selfCompactDispatchID,
                     providerLaunchInput: providerLaunchInput,
                     recoverRejectedCodexStart: createdOwnership ? startOutcome?.recoverRejectedCodexStart : nil,
+                    inputResourcesAreCurrent: { allowsDispatch?() != false },
                     inputAttemptChanged: { if $0 { attemptedPhysicalSend = true } }
                 )
                 // Explicit cancellation can terminalize the original run before its

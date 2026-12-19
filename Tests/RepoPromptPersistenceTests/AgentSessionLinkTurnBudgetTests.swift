@@ -449,6 +449,14 @@ final class AgentSessionLinkTurnBudgetTests: XCTestCase {
                 ]
             ),
             (
+                "trigger attached to link_turn_usage_v1",
+                [
+                    "CREATE TABLE link_turn_usage_v1 (session_a TEXT NOT NULL, session_b TEXT NOT NULL, used INTEGER NOT NULL CHECK(used >= 0), revision INTEGER NOT NULL CHECK(revision >= 0), PRIMARY KEY(session_a, session_b), CHECK(session_a < session_b)) STRICT",
+                    "CREATE INDEX link_turn_usage_v1_session_b ON link_turn_usage_v1(session_b)",
+                    "CREATE TRIGGER link_turn_usage_v1_tamper AFTER UPDATE ON link_turn_usage_v1 BEGIN UPDATE link_turn_usage_v1 SET used = 0; END"
+                ]
+            ),
+            (
                 "missing session_b secondary index",
                 [
                     "CREATE TABLE link_turn_usage_v1 (session_a TEXT NOT NULL, session_b TEXT NOT NULL, used INTEGER NOT NULL CHECK(used >= 0), revision INTEGER NOT NULL CHECK(revision >= 0), PRIMARY KEY(session_a, session_b), CHECK(session_a < session_b)) STRICT"
