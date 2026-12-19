@@ -138,7 +138,7 @@ extension AgentSessionLinkExecutionRuntime {
         let commit = await commitAuthorization()
         guard commit == .committed else {
             releaseComposerSubmitClaim(claim)
-            return .blocked(commit == .shuttingDown ? .shuttingDown : .linkRevoked)
+            return .blocked(commit.refusal)
         }
 
         // 5. Re-prove everything the commit await could have changed, including provider support: a
@@ -182,7 +182,7 @@ extension AgentSessionLinkExecutionRuntime {
         }
 
         guard AgentSessionLinkTurnBudgetWiring.permitsDirectLocalRelease(
-            reference: .init(linkID: request.linkID, generation: request.linkGeneration)
+            dispatchID: request.turnBudgetDispatchID
         ) else {
             releaseComposerSubmitClaim(claim)
             return .blocked(.turnBudgetExhausted)
@@ -236,7 +236,8 @@ extension AgentSessionLinkExecutionRuntime {
               command.isCurrent,
               dispatchLiveness.permitsDelivery,
               composerSubmitClaimIsCurrent(claim),
-              dispatchSupport == support
+              dispatchSupport == support,
+              AgentSessionLinkTurnBudgetWiring.permitsDirectLocalRelease(dispatchID: request.turnBudgetDispatchID)
         else {
             releaseComposerSubmitClaim(claim)
             return .delivered(persistedOnly)

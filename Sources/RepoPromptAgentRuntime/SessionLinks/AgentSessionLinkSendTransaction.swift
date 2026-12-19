@@ -50,6 +50,8 @@ package struct AgentSessionLinkSendRequest: Equatable {
     package var framing: AgentSessionLinkMessageFraming = .coordination
     /// Queued sends retain their admission-time Stop fence across every drain suspension.
     package var startStopFence: AgentRunStartStopFence?
+    /// Exact reservation-bound turn-budget logical dispatch ID, set by the bridge when authorizing.
+    package var turnBudgetDispatchID: String?
 
     /// Canonical session UUID of the granted observer incarnation. Attribution and the provider
     /// envelope are session-scoped by design; only the fences need the full identity.
@@ -73,7 +75,8 @@ package struct AgentSessionLinkSendRequest: Equatable {
         message: String,
         workflow: AgentWorkflowDefinition?,
         framing: AgentSessionLinkMessageFraming = .coordination,
-        startStopFence: AgentRunStartStopFence? = nil
+        startStopFence: AgentRunStartStopFence? = nil,
+        turnBudgetDispatchID: String? = nil
     ) {
         self.linkID = linkID
         self.linkGeneration = linkGeneration
@@ -83,6 +86,7 @@ package struct AgentSessionLinkSendRequest: Equatable {
         self.workflow = workflow
         self.framing = framing
         self.startStopFence = startStopFence
+        self.turnBudgetDispatchID = turnBudgetDispatchID
     }
 }
 
@@ -97,6 +101,8 @@ package struct AgentSessionLinkCompactRequest: Equatable {
     package let observerEndpoint: DomainAgentSessionLinkEndpointIdentity
     /// Observer name captured at request time, persisted with the attribution row.
     package let observerDisplayName: String?
+    /// Exact reservation-bound turn-budget logical dispatch ID, set by the bridge when authorizing.
+    package var turnBudgetDispatchID: String?
 
     package var observerSessionID: UUID {
         observerEndpoint.sessionID
@@ -114,12 +120,14 @@ package struct AgentSessionLinkCompactRequest: Equatable {
         linkID: UUID,
         linkGeneration: UInt64,
         observerEndpoint: DomainAgentSessionLinkEndpointIdentity,
-        observerDisplayName: String?
+        observerDisplayName: String?,
+        turnBudgetDispatchID: String? = nil
     ) {
         self.linkID = linkID
         self.linkGeneration = linkGeneration
         self.observerEndpoint = observerEndpoint
         self.observerDisplayName = observerDisplayName
+        self.turnBudgetDispatchID = turnBudgetDispatchID
     }
 }
 

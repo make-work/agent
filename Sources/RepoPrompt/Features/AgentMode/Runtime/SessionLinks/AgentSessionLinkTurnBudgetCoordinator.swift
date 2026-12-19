@@ -185,11 +185,12 @@ final class AgentSessionLinkTurnBudgetCoordinator {
         }
         if !missingPairs.isEmpty {
             let capturedGeneration = policyGeneration
-            let result = await writer.readUsage(pairs: missingPairs)
+            let pendingRead = writer.submitReadUsage(pairs: missingPairs)
+            let result = await pendingRead.value()
             guard effectiveLimit() > 0 else { return [:] }
             switch result {
             case let .success(records):
-                clearStorageWarning()
+                clearStorageWarning(reevaluateIfRecovered: true)
                 if policyGeneration == capturedGeneration || effectiveLimit() > 0 {
                     for pair in missingPairs {
                         loadedPairs.insert(pair)
@@ -223,14 +224,22 @@ final class AgentSessionLinkTurnBudgetCoordinator {
     func checkCapacityBeforeCutoff(pair: DomainAgentSessionLinkPairKey) async -> PreCutoffCapacityOutcome {
         let initialLimit = effectiveLimit()
         guard initialLimit > 0 else { return .available }
-        let result = await writer.readUsage(pairs: [pair])
+        let priorRevision = usageByPair[pair]?.revision
+        let pendingRead = writer.submitReadUsage(pairs: [pair])
+        let result = await pendingRead.value()
         let currentLimit = effectiveLimit()
         guard currentLimit > 0 else { return .available }
         switch result {
         case let .success(records):
-            clearStorageWarning()
+            clearStorageWarning(reevaluateIfRecovered: true)
             loadedPairs.insert(pair)
-            mergeRecordsMonotonically(records)
+            if records.isEmpty {
+                if usageByPair[pair]?.revision == priorRevision {
+                    usageByPair.removeValue(forKey: pair)
+                }
+            } else {
+                mergeRecordsMonotonically(records)
+            }
             let used = usageByPair[pair]?.used ?? 0
             if used >= currentLimit {
                 notifyPairHoldStateChanged(pair)
@@ -257,61 +266,74 @@ final class AgentSessionLinkTurnBudgetCoordinator {
             if let hook = test_beforeSpend {
                 await hook(pair)
             }
-            let recheckedLimit = effectiveLimit()
-            guard recheckedLimit > 0 else { return .unlimited }
+            var attemptLimit = effectiveLimit()
+            guard attemptLimit > 0 else { return .unlimited }
         #else
-            let recheckedLimit = limit
+            var attemptLimit = limit
         #endif
-        let result = await writer.spendTurn(pair: pair, limit: recheckedLimit)
-        #if DEBUG
-            if let hook = test_afterSpendBeforeReturn {
-                await hook(pair)
-            }
-        #endif
-        let postLimit = effectiveLimit()
-        switch result {
-        case let .success(.debited(record)):
-            loadedPairs.insert(pair)
-            mergeRecordsMonotonically([record])
-            if postLimit > 0 {
-                clearStorageWarning()
+        // Retry if the user raised the limit while this spend was in flight so a stale cached
+        // exhaustion under the lower limit is never returned when the raised limit permits it.
+        while true {
+            // Enqueue synchronously onto the serial writer BEFORE yielding so any subsequent
+            // synchronous local-composer reset on MainActor is strictly ordered after this spend.
+            let pendingSpend = writer.submitSpendTurn(pair: pair, limit: attemptLimit)
+            let result = await pendingSpend.value()
+            #if DEBUG
+                if let hook = test_afterSpendBeforeReturn {
+                    await hook(pair)
+                }
+            #endif
+            let postLimit = effectiveLimit()
+            switch result {
+            case let .success(.debited(record)):
+                loadedPairs.insert(pair)
+                mergeRecordsMonotonically([record])
+                if postLimit > 0 {
+                    clearStorageWarning(reevaluateIfRecovered: true)
+                    if record.used >= postLimit {
+                        notifyPairHoldStateChanged(pair)
+                    }
+                }
+                return .debited(AgentSessionLinkTurnBudgetDebit(
+                    pair: pair,
+                    logicalDispatchID: logicalDispatchID,
+                    cause: cause,
+                    committedRevision: record.revision,
+                    usedAfterDebit: record.used,
+                    effectiveLimitAtDebit: attemptLimit
+                ))
+            case let .success(.exhausted(record)):
+                loadedPairs.insert(pair)
+                mergeRecordsMonotonically([record])
+                // If the user disabled the limit while this spend was in flight, never publish a hold
+                // or block the turn.
+                guard postLimit > 0 else {
+                    clearStorageWarning()
+                    return .unlimited
+                }
+                clearStorageWarning(reevaluateIfRecovered: true)
+                if postLimit > attemptLimit, record.used < postLimit {
+                    attemptLimit = postLimit
+                    continue
+                }
                 if record.used >= postLimit {
                     notifyPairHoldStateChanged(pair)
                 }
-            }
-            return .debited(AgentSessionLinkTurnBudgetDebit(
-                pair: pair,
-                logicalDispatchID: logicalDispatchID,
-                cause: cause,
-                committedRevision: record.revision,
-                usedAfterDebit: record.used,
-                effectiveLimitAtDebit: recheckedLimit
-            ))
-        case let .success(.exhausted(record)):
-            loadedPairs.insert(pair)
-            mergeRecordsMonotonically([record])
-            // If the user disabled the limit while this spend was in flight, never publish a hold
-            // or block the turn.
-            guard postLimit > 0 else {
-                clearStorageWarning()
-                return .unlimited
-            }
-            clearStorageWarning()
-            if record.used >= postLimit {
+                return .exhausted
+            case let .failure(error):
+                if let usageError = error as? OverseerTurnUsageError, usageError == .deletedSession {
+                    usageByPair.removeValue(forKey: pair)
+                    loadedPairs.remove(pair)
+                    return .deletedSession
+                }
+                guard postLimit > 0 else {
+                    clearStorageWarning()
+                    return .unlimited
+                }
+                recordStorageUnavailable(Self.warningMessage)
                 notifyPairHoldStateChanged(pair)
+                return .unavailable
             }
-            return .exhausted
-        case let .failure(error):
-            if let usageError = error as? OverseerTurnUsageError, usageError == .deletedSession {
-                return .deletedSession
-            }
-            guard postLimit > 0 else {
-                clearStorageWarning()
-                return .unlimited
-            }
-            recordStorageUnavailable(Self.warningMessage)
-            notifyPairHoldStateChanged(pair)
-            return .unavailable
         }
     }
 
@@ -334,16 +356,19 @@ final class AgentSessionLinkTurnBudgetCoordinator {
                 case let .success(updatedRecords):
                     guard !updatedRecords.isEmpty else {
                         if effectiveLimit() > 0 {
-                            clearStorageWarning()
+                            clearStorageWarning(reevaluateIfRecovered: true)
                         }
                         return
                     }
                     mergeRecordsMonotonically(updatedRecords)
                     guard effectiveLimit() > 0 else { return }
-                    clearStorageWarning()
+                    let recoveredStorage = clearStorageWarning()
                     let affectedPairs = updatedRecords.compactMap(\.pair.domainPairKey)
                     let affectedSessions = Set(affectedPairs.flatMap { [$0.lowID, $0.highID] })
                     reevaluateAfterCapacityRestored(pairs: Set(affectedPairs), sessions: affectedSessions)
+                    if recoveredStorage {
+                        reevaluateLiveSessionsAfterPolicyChange(newLimit: effectiveLimit(), previousLimit: effectiveLimit())
+                    }
                 case .failure:
                     guard effectiveLimit() > 0 else { return }
                     recordStorageUnavailable(Self.resetFailedWarningMessage)
@@ -364,31 +389,44 @@ final class AgentSessionLinkTurnBudgetCoordinator {
             notifyPairHoldStateChanged(pair)
             return .disabled
         }
-        let result = await writer.resumePair(
+        let pendingResume = writer.submitResumePair(
             pair: pair,
             expectedRevision: expectedRevision,
             expectedUsed: expectedUsed,
             limit: limit
         )
+        let result = await pendingResume.value()
         let postLimit = effectiveLimit()
         switch result {
         case let .success(.resumed(record)):
             loadedPairs.insert(pair)
             mergeRecordsMonotonically([record])
-            clearStorageWarning()
+            let recoveredStorage = clearStorageWarning()
             reevaluateAfterCapacityRestored(pairs: [pair], sessions: [pair.lowID, pair.highID])
+            if recoveredStorage, postLimit > 0 {
+                reevaluateLiveSessionsAfterPolicyChange(newLimit: postLimit, previousLimit: postLimit)
+            }
             return .resumed
         case let .success(.stale(current)):
             loadedPairs.insert(pair)
             if let current {
                 mergeRecordsMonotonically([current])
+            } else {
+                usageByPair.removeValue(forKey: pair)
             }
             if postLimit > 0 {
-                clearStorageWarning()
+                clearStorageWarning(reevaluateIfRecovered: true)
             }
             notifyPairHoldStateChanged(pair)
             return .stale
-        case .failure:
+        case let .failure(error):
+            // Deleted-session refusal is pair-local, NEVER a global storage outage.
+            if let usageError = error as? OverseerTurnUsageError, usageError == .deletedSession {
+                usageByPair.removeValue(forKey: pair)
+                loadedPairs.remove(pair)
+                notifyPairHoldStateChanged(pair)
+                return .stale
+            }
             if postLimit > 0 {
                 recordStorageUnavailable(Self.warningMessage)
                 notifyPairHoldStateChanged(pair)
@@ -462,7 +500,8 @@ final class AgentSessionLinkTurnBudgetCoordinator {
         }
         Task { @MainActor [weak self] in
             guard let self else { return }
-            let result = await writer.readUsage(pairs: Array(missing))
+            let pendingRead = writer.submitReadUsage(pairs: Array(missing))
+            let result = await pendingRead.value()
             guard policyGeneration == capturedGeneration, effectiveLimit() == newLimit else { return }
             switch result {
             case let .success(records):
@@ -510,10 +549,18 @@ final class AgentSessionLinkTurnBudgetCoordinator {
         bridge?.reportPersistenceWarning(id: Self.warningID, message: message)
     }
 
-    private func clearStorageWarning() {
-        guard storageUnavailableDiagnostic != nil else { return }
+    @discardableResult
+    private func clearStorageWarning(reevaluateIfRecovered: Bool = false) -> Bool {
+        guard storageUnavailableDiagnostic != nil else { return false }
         storageUnavailableDiagnostic = nil
         bridge?.dismissPersistenceWarnings(ids: [Self.warningID])
+        if reevaluateIfRecovered {
+            let current = effectiveLimit()
+            if current > 0 {
+                reevaluateLiveSessionsAfterPolicyChange(newLimit: current, previousLimit: current)
+            }
+        }
+        return true
     }
 
     // MARK: - Testing Seams
@@ -525,6 +572,9 @@ final class AgentSessionLinkTurnBudgetCoordinator {
             loadedPairs.removeAll()
             consumedLocalResetTokens.removeAll()
             storageUnavailableDiagnostic = nil
+            if effectiveLimit() > 0 {
+                writer.submitEnsureTable()
+            }
         }
 
         func test_drainWriter() async {

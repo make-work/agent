@@ -202,7 +202,9 @@ package final class InMemoryAgentSessionLinkTurnBudgetBacking: AgentSessionLinkT
         }
         return try lock.withLock {
             if let injectedError { throw injectedError }
-            tableCreated = true
+            guard tableCreated else {
+                throw OverseerTurnUsageError.incompatibleSchema
+            }
             guard !deletedSessions.contains(usagePair.sessionA), !deletedSessions.contains(usagePair.sessionB) else {
                 throw OverseerTurnUsageError.deletedSession
             }
@@ -263,9 +265,42 @@ package final class InMemoryAgentSessionLinkTurnBudgetBacking: AgentSessionLinkT
     }
 }
 
+/// Async handle for a turn-budget operation that was already enqueued synchronously onto
+/// `AgentSessionLinkTurnBudgetWriter`'s serial FIFO queue before returning to the caller.
+package final class AgentSessionLinkTurnBudgetPendingOp<Value: Sendable>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var completedValue: Value?
+    private var continuation: CheckedContinuation<Value, Never>?
+
+    fileprivate init() {}
+
+    fileprivate func complete(_ value: Value) {
+        let waiter: CheckedContinuation<Value, Never>? = lock.withLock {
+            completedValue = value
+            let existing = continuation
+            continuation = nil
+            return existing
+        }
+        waiter?.resume(returning: value)
+    }
+
+    package func value() async -> Value {
+        await withCheckedContinuation { cont in
+            let immediate: Value? = lock.withLock {
+                if let completedValue { return completedValue }
+                continuation = cont
+                return nil
+            }
+            if let immediate {
+                cont.resume(returning: immediate)
+            }
+        }
+    }
+}
+
 /// Strictly ordered FIFO off-main writer. Callers submit debits, resets, resumes, and reads
 /// synchronously onto the serial queue before yielding, so `reset X, reset Y, debit, late X`
-/// always linearize in exact submission order.
+/// always linearize in exact submission order without async executor-hop reordering.
 package final class AgentSessionLinkTurnBudgetWriter: @unchecked Sendable {
     private let queue = DispatchQueue(label: "com.repoprompt.agent-session-link.turn-budget", qos: .userInitiated)
     private let backingLock = NSLock()
@@ -292,30 +327,46 @@ package final class AgentSessionLinkTurnBudgetWriter: @unchecked Sendable {
     }
 
     package func ensureTable() async -> Result<Void, Error> {
+        let op = AgentSessionLinkTurnBudgetPendingOp<Result<Void, Error>>()
         let current = currentBacking()
-        return await withCheckedContinuation { continuation in
-            queue.async {
-                continuation.resume(returning: Result { try current.ensureTable() })
-            }
+        queue.async {
+            op.complete(Result { try current.ensureTable() })
         }
+        return await op.value()
+    }
+
+    /// Synchronously enqueues the indexed read before returning so ordering against writes is exact.
+    package func submitReadUsage(
+        pairs: [DomainAgentSessionLinkPairKey]
+    ) -> AgentSessionLinkTurnBudgetPendingOp<Result<[OverseerTurnUsageRecord], Error>> {
+        let op = AgentSessionLinkTurnBudgetPendingOp<Result<[OverseerTurnUsageRecord], Error>>()
+        let current = currentBacking()
+        queue.async {
+            op.complete(Result { try current.readUsage(pairs: pairs) })
+        }
+        return op
     }
 
     package func readUsage(pairs: [DomainAgentSessionLinkPairKey]) async -> Result<[OverseerTurnUsageRecord], Error> {
+        await submitReadUsage(pairs: pairs).value()
+    }
+
+    /// Synchronously enqueues the spend before returning so a subsequent synchronous local reset
+    /// on the same actor can never cut ahead of an already-submitted spend.
+    package func submitSpendTurn(
+        pair: DomainAgentSessionLinkPairKey,
+        limit: Int
+    ) -> AgentSessionLinkTurnBudgetPendingOp<Result<OverseerTurnSpendOutcome, Error>> {
+        let op = AgentSessionLinkTurnBudgetPendingOp<Result<OverseerTurnSpendOutcome, Error>>()
         let current = currentBacking()
-        return await withCheckedContinuation { continuation in
-            queue.async {
-                continuation.resume(returning: Result { try current.readUsage(pairs: pairs) })
-            }
+        queue.async {
+            op.complete(Result { try current.spendTurn(pair: pair, limit: limit) })
         }
+        return op
     }
 
     package func spendTurn(pair: DomainAgentSessionLinkPairKey, limit: Int) async -> Result<OverseerTurnSpendOutcome, Error> {
-        let current = currentBacking()
-        return await withCheckedContinuation { continuation in
-            queue.async {
-                continuation.resume(returning: Result { try current.spendTurn(pair: pair, limit: limit) })
-            }
-        }
+        await submitSpendTurn(pair: pair, limit: limit).value()
     }
 
     /// Synchronously enqueues the reset before returning so any subsequent debit submitted on the
@@ -332,12 +383,34 @@ package final class AgentSessionLinkTurnBudgetWriter: @unchecked Sendable {
     }
 
     package func resetSession(_ sessionID: UUID) async -> Result<[OverseerTurnUsageRecord], Error> {
+        let op = AgentSessionLinkTurnBudgetPendingOp<Result<[OverseerTurnUsageRecord], Error>>()
         let current = currentBacking()
-        return await withCheckedContinuation { continuation in
-            queue.async {
-                continuation.resume(returning: Result { try current.resetUsage(forSession: sessionID) })
-            }
+        queue.async {
+            op.complete(Result { try current.resetUsage(forSession: sessionID) })
         }
+        return await op.value()
+    }
+
+    /// Synchronously enqueues the CAS Resume before returning.
+    package func submitResumePair(
+        pair: DomainAgentSessionLinkPairKey,
+        expectedRevision: Int64,
+        expectedUsed: Int,
+        limit: Int
+    ) -> AgentSessionLinkTurnBudgetPendingOp<Result<OverseerTurnResumeOutcome, Error>> {
+        let op = AgentSessionLinkTurnBudgetPendingOp<Result<OverseerTurnResumeOutcome, Error>>()
+        let current = currentBacking()
+        queue.async {
+            op.complete(Result {
+                try current.resumeUsage(
+                    pair: pair,
+                    expectedRevision: expectedRevision,
+                    expectedUsed: expectedUsed,
+                    limit: limit
+                )
+            })
+        }
+        return op
     }
 
     package func resumePair(
@@ -346,19 +419,12 @@ package final class AgentSessionLinkTurnBudgetWriter: @unchecked Sendable {
         expectedUsed: Int,
         limit: Int
     ) async -> Result<OverseerTurnResumeOutcome, Error> {
-        let current = currentBacking()
-        return await withCheckedContinuation { continuation in
-            queue.async {
-                continuation.resume(returning: Result {
-                    try current.resumeUsage(
-                        pair: pair,
-                        expectedRevision: expectedRevision,
-                        expectedUsed: expectedUsed,
-                        limit: limit
-                    )
-                })
-            }
-        }
+        await submitResumePair(
+            pair: pair,
+            expectedRevision: expectedRevision,
+            expectedUsed: expectedUsed,
+            limit: limit
+        ).value()
     }
 
     /// Barrier that waits until all previously submitted operations have executed.

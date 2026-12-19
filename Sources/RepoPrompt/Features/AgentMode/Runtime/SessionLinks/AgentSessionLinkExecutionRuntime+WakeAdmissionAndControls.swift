@@ -1005,9 +1005,9 @@ extension AgentSessionLinkExecutionRuntime {
                         )
                 }
         let admittingOverseerMessages = rawAdmittingOverseerMessages.compactMap { message -> AgentSessionLinkPassiveStatusNotices.OverseerMessageOccurrenceIdentity? in
-            if turnLimitEnabled, turnBudget.isKnownHeld(sessionA: endpoint.sessionID, sessionB: message.sourceSessionID) {
-                return nil
-            }
+            if turnLimitEnabled,
+               !AgentSessionLinkTurnBudgetWiring.causeIsPaidByAttempt(.wakeMessage(message.occurrence), attempt: acquiredAttempt),
+               turnBudget.isKnownHeld(sessionA: endpoint.sessionID, sessionB: message.sourceSessionID) { return nil }
             return message.occurrence
         }
         let rawRoutineEntries = snapshot.isDeliverable ? snapshot.entries.filter {
@@ -1016,9 +1016,9 @@ extension AgentSessionLinkExecutionRuntime {
                 && (isManual || $0.isRoutineWakeEligible)
         } : []
         let routineCauses: [(reference: DomainAgentSessionLinkReference, targetSessionID: UUID)] = rawRoutineEntries.compactMap { entry in
-            if turnLimitEnabled, turnBudget.isKnownHeld(sessionA: endpoint.sessionID, sessionB: entry.targetSessionID) {
-                return nil
-            }
+            if turnLimitEnabled,
+               !AgentSessionLinkTurnBudgetWiring.causeIsPaidByAttempt(.wakeRoutineStatus(reference: entry.reference, targetSessionID: entry.targetSessionID), attempt: acquiredAttempt),
+               turnBudget.isKnownHeld(sessionA: endpoint.sessionID, sessionB: entry.targetSessionID) { return nil }
             return (entry.reference, entry.targetSessionID)
         }
         let rawAttentionRequests = snapshot.isDeliverable ? snapshot.attentionRequests.filter { request in
@@ -1028,9 +1028,9 @@ extension AgentSessionLinkExecutionRuntime {
                 )
         } : []
         let admittingAttention = rawAttentionRequests.compactMap { request -> AgentSessionLinkPassiveStatusNotices.AttentionOccurrenceIdentity? in
-            if turnLimitEnabled, turnBudget.isKnownHeld(sessionA: endpoint.sessionID, sessionB: request.targetSessionID) {
-                return nil
-            }
+            if turnLimitEnabled,
+               !AgentSessionLinkTurnBudgetWiring.causeIsPaidByAttempt(.wakeAttention(request.occurrence), attempt: acquiredAttempt),
+               turnBudget.isKnownHeld(sessionA: endpoint.sessionID, sessionB: request.targetSessionID) { return nil }
             return request.occurrence
         }
         let hadFilteredHeldCause = turnLimitEnabled
@@ -1118,12 +1118,10 @@ extension AgentSessionLinkExecutionRuntime {
               snapshot.hasDeliverableContent
         else { return false }
         let admission = agentSessionLinkAutoWakeAdmission(
-            snapshot,
-            session: session,
-            endpoint: attempt.observerEndpoint,
-            basis: attempt.admissionBasis
+            snapshot, session: session, endpoint: attempt.observerEndpoint,
+            basis: attempt.admissionBasis, acquiredAttempt: attempt
         )
-        return admission.hasAdmissionBasis
+        return AgentSessionLinkTurnBudgetWiring.admissionSupportsAttempt(admission, attempt: attempt)
     }
 
     /// Whether an undispatchable observer is merely busy rather than gone.

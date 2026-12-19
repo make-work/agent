@@ -657,7 +657,7 @@ extension AgentSessionLinkExecutionRuntime {
             return .blocked(failure == .endpointInvalidated ? .endpointPostReadiness : failure)
         }
         guard AgentSessionLinkTurnBudgetWiring.permitsDirectLocalRelease(
-            reference: .init(linkID: request.linkID, generation: request.linkGeneration)
+            dispatchID: request.turnBudgetDispatchID
         ) else {
             releaseComposerSubmitClaim(claim)
             return .blocked(.turnBudgetExhausted)
@@ -684,7 +684,8 @@ extension AgentSessionLinkExecutionRuntime {
                   dispatchLiveness.permitsDelivery,
                   self.composerSubmitClaimIsCurrent(claim),
                   stopFence.permitsStart(of: liveSession),
-                  self.commands.workspaceID(liveSession) == candidate.workspaceID
+                  self.commands.workspaceID(liveSession) == candidate.workspaceID,
+                  AgentSessionLinkTurnBudgetWiring.permitsDirectLocalRelease(dispatchID: request.turnBudgetDispatchID)
             else { return false }
             return AgentSessionLinkDeliveryReadiness.failure(
                 snapshot: Self.agentSessionLinkDeliveryReadinessSnapshot(

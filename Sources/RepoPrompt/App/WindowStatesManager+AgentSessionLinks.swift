@@ -1422,6 +1422,19 @@ extension WindowStatesManager: AgentSessionLinkEndpointHost, PreparedAgentSessio
         return runtime.agentSessionLinkPendingInteraction(for: candidate)
     }
 
+    func agentSessionLinkPendingInteraction(
+        for candidate: AgentSessionLinkEndpointCandidate,
+        matching interactionID: UUID
+    ) -> AgentRunMCPSnapshot.Interaction? {
+        guard !isTerminating,
+              agentSessionLinkPendingInteractionEndpointIsOpen(candidate),
+              let runtime = agentSessionLinkCommandRuntime(for: candidate),
+              let session = runtime.agentSessionLinkLiveSession(matching: candidate),
+              let interactions = runtime.scope?.installedInteractions
+        else { return nil }
+        return interactions.pendingInteraction(for: session, matching: interactionID)
+    }
+
     /// Routes an observer answer through the target writer, retaining request-scoped authority.
     func agentSessionLinkRespondToPendingInteraction(
         for candidate: AgentSessionLinkEndpointCandidate,

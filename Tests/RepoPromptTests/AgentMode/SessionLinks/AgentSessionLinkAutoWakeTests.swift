@@ -15867,7 +15867,8 @@ extension AgentSessionLinkAutoWakeTests {
             attemptedFingerprint: nil,
             physicalOutcome: .notAttempted,
             phase: .preparingDispatch,
-            task: nil
+            task: nil,
+            stopFence: AgentRunStartStopFence(session: session)
         )
         let uncheckedDecorated = runtime.agentSessionLinkDecoratedProviderText("", session: session, dispatchID: uncheckedDispatchID)
         let uncheckedClaim = try XCTUnwrap(uncheckedDecorated.claim)
@@ -15880,43 +15881,235 @@ extension AgentSessionLinkAutoWakeTests {
             "Enabling turn limit mid-preparation must block unchecked pending wake at local release"
         )
 
-        // 5. Accepted replay cannot substitute a different cause when the paid message is stripped.
-        let paidWakeID = UUID()
-        let paidDispatchID = AgentSessionLinkPromptDispatchID.autoWake(wakeID: paidWakeID)
-        let paidDebit = AgentSessionLinkTurnBudgetDebit(
-            pair: pairAC,
-            logicalDispatchID: paidDispatchID.rawValue,
-            cause: .wakeMessage(msgC.occurrence),
-            committedRevision: 1,
-            usedAfterDebit: 1,
-            effectiveLimitAtDebit: 1
-        )
-        var paidClaim = AgentSessionLinkOutboundPromptClaim(
-            observerSessionID: observer.sessionID,
-            dispatchID: paidDispatchID,
-            epochToken: uncheckedClaim.epochToken,
-            membership: uncheckedClaim.membership,
-            passiveQueue: uncheckedClaim.passiveQueue,
-            passive: uncheckedClaim.passive,
-            laneGuidanceMode: uncheckedClaim.laneGuidanceMode,
-            inventoryGuidanceRevision: uncheckedClaim.inventoryGuidanceRevision,
-            fragment: uncheckedClaim.fragment,
-            fragmentWithoutOverseerMessage: uncheckedClaim.fragmentWithoutOverseerMessage,
-            overseerMessage: uncheckedClaim.overseerMessage,
+        // 5. Real N=1 physical wake dispatch: spending the last credit (0 -> 1) marks pair A-C held,
+        //    yet the JUST-PAID attempt MUST pass eligibility AND physical acquisition (never self-blocking),
+        //    while a 2nd attempt on the same now-held pair is blocked!
+        session.oversight.pendingAutoWake = nil
+        let n1WakeID = UUID()
+        let n1DispatchID = AgentSessionLinkPromptDispatchID.autoWake(wakeID: n1WakeID)
+        var n1Attempt = AgentSessionLinkAutoWakeAttempt(
+            wakeID: n1WakeID,
             observerEndpoint: observer,
-            routineQuietMode: nil
+            queueEpoch: queueEpoch,
+            queueRevision: 2,
+            wakeFingerprint: mixedSnapshot.wakeEligibilityFingerprint,
+            admissionBasis: .purposefulOverseerMessage(msgC.occurrence),
+            attemptedFingerprint: nil,
+            physicalOutcome: .notAttempted,
+            phase: .preparingDispatch,
+            task: nil,
+            stopFence: AgentRunStartStopFence(session: session)
         )
-        paidClaim.turnBudgetDebit = paidDebit
-        if let stripped = paidClaim.strippingOverseerMessage {
-            XCTAssertFalse(
-                runtime.agentSessionLinkWakeClaimSupportsAdmission(
-                    stripped,
-                    for: session,
-                    isAcceptedReplay: true,
-                    overseerMessageWasStripped: true
-                ),
-                "Stripping the paid message on accepted replay must not substitute another cause"
+        XCTAssertTrue(
+            AgentSessionLinkTurnBudgetWiring.applyPayingCauseSelection(
+                to: &n1Attempt,
+                snapshot: mixedSnapshot,
+                admittingRoutineStatusCauses: [],
+                observerSessionID: observer.sessionID
             )
-        }
+        )
+        session.oversight.pendingAutoWake = n1Attempt
+        let n1Decorated = runtime.agentSessionLinkDecoratedProviderText("", session: session, dispatchID: n1DispatchID)
+        let n1Claim = try XCTUnwrap(n1Decorated.claim)
+        let rawBoundN1Claim = await AgentSessionLinkTurnBudgetWiring.debitAndBindAutoWake(
+            runtime: runtime, session: session, wakeID: n1WakeID, endpoint: observer, claim: n1Claim
+        )
+        let boundN1Claim = try XCTUnwrap(rawBoundN1Claim)
+        XCTAssertEqual(boundN1Claim.turnBudgetDebit?.usedAfterDebit, 1)
+        XCTAssertTrue(AgentSessionLinkRuntimeBridge.shared.turnBudget.isKnownHeld(pair: pairAC))
+        let paidN1Attempt = try XCTUnwrap(session.oversight.pendingAutoWake)
+        XCTAssertTrue(
+            runtime.agentSessionLinkAutoWakeAttemptIsStillEligible(paidN1Attempt, session: session),
+            "Paid N=1 last-credit wake must NOT self-block at eligibility check"
+        )
+        XCTAssertTrue(
+            runtime.agentSessionLinkAcquireAutoWakePhysicalDispatch(for: session, dispatchID: n1DispatchID),
+            "Paid N=1 last-credit wake must physically dispatch!"
+        )
+        // A second wake on the now-exhausted pair A-C (without a debit) MUST be held.
+        let secondAdmission = runtime.agentSessionLinkAutoWakeAdmission(mixedSnapshot, session: session, endpoint: observer)
+        XCTAssertFalse(secondAdmission.hasAdmissionBasis)
+        XCTAssertEqual(secondAdmission.turnBudgetBlockedReason, .turnBudgetHeld)
+
+        // 6. Accepted replay cannot substitute a different rendered routine status row when the paid
+        //    message is stripped, and a different rendered routine lane cannot rescue a snoozed payer!
+        session.oversight.pendingAutoWake = nil
+        settings.setAutomaticLinkTurnLimit(2, commit: false)
+        let statusB = AgentSessionLinkPassiveStatusNotices.PendingEntry(
+            reference: refB,
+            targetEndpoint: targetB,
+            targetSessionID: targetB.sessionID,
+            displayName: "Worker B",
+            fromStatus: .running,
+            toStatus: .idle,
+            observedAt: Date(),
+            changeSequence: 1
+        )
+        let statusC = AgentSessionLinkPassiveStatusNotices.PendingEntry(
+            reference: refC,
+            targetEndpoint: targetC,
+            targetSessionID: targetC.sessionID,
+            displayName: "Worker C",
+            fromStatus: .running,
+            toStatus: .idle,
+            observedAt: Date().addingTimeInterval(1),
+            changeSequence: 2
+        )
+        let dualStatusSnapshot = AgentSessionLinkPassiveStatusNotices.Snapshot(
+            observerEndpoint: observer,
+            queueEpoch: queueEpoch,
+            queueRevision: 3,
+            linkSetRevision: 1,
+            communicationRevision: 1,
+            isEnabled: true,
+            isDeliverable: true,
+            isCommunicationDeliverable: true,
+            entries: [statusB, statusC],
+            attentionRequests: [],
+            overseerMessages: [msgC],
+            communicationPeers: inventory.communicationPeers,
+            unacknowledgedOverflowCount: 0,
+            overflowProduced: 0,
+            autoWakeLanes: [
+                .init(reference: refB, targetEndpoint: targetB, targetSessionID: targetB.sessionID, isEffectivelySelected: true),
+                .init(reference: refC, targetEndpoint: targetC, targetSessionID: targetC.sessionID, isEffectivelySelected: true)
+            ]
+        )
+        runtime.agentSessionLinkPublishPassiveStatusNotices(dualStatusSnapshot, to: observer)
+        session.oversight.pendingAutoWake?.task?.cancel()
+        session.oversight.pendingAutoWake = nil
+
+        // 6a. Stripping the paid message from a claim that ALSO carries rendered routine status rows
+        //     must fail accepted replay (cannot substitute statusB/statusC for paid msgC).
+        let replayWakeID = UUID()
+        let replayDispatchID = AgentSessionLinkPromptDispatchID.autoWake(wakeID: replayWakeID)
+        var replayAttempt = AgentSessionLinkAutoWakeAttempt(
+            wakeID: replayWakeID,
+            observerEndpoint: observer,
+            queueEpoch: queueEpoch,
+            queueRevision: 3,
+            wakeFingerprint: dualStatusSnapshot.wakeEligibilityFingerprint,
+            admissionBasis: .purposefulOverseerMessage(msgC.occurrence),
+            attemptedFingerprint: nil,
+            physicalOutcome: .notAttempted,
+            phase: .preparingDispatch,
+            task: nil,
+            stopFence: AgentRunStartStopFence(session: session)
+        )
+        replayAttempt.payingTurnBudgetPair = pairAC
+        replayAttempt.payingTurnBudgetPeerSessionID = targetC.sessionID
+        replayAttempt.payingTurnBudgetCause = .wakeMessage(msgC.occurrence)
+        session.oversight.pendingAutoWake = replayAttempt
+        let replayDecorated = runtime.agentSessionLinkDecoratedProviderText("", session: session, dispatchID: replayDispatchID)
+        var replayClaim = try XCTUnwrap(replayDecorated.claim)
+        replayClaim.turnBudgetDebit = AgentSessionLinkTurnBudgetDebit(
+            pair: pairAC,
+            logicalDispatchID: replayDispatchID.rawValue,
+            cause: .wakeMessage(msgC.occurrence),
+            committedRevision: 2,
+            usedAfterDebit: 2,
+            effectiveLimitAtDebit: 2
+        )
+        let stripped = try XCTUnwrap(replayClaim.strippingOverseerMessage)
+        XCTAssertFalse(
+            runtime.agentSessionLinkWakeClaimSupportsAdmission(
+                stripped,
+                for: session,
+                isAcceptedReplay: true,
+                overseerMessageWasStripped: true
+            ),
+            "Stripping the paid message on accepted replay must not substitute rendered routine status rows"
+        )
+
+        // 6b. Snoozing the paying routine lane B while lane C remains unsnoozed and rendered in the
+        //     same batch must NOT let lane C rescue snoozed payer B!
+        session.oversight.pendingAutoWake = nil
+        let snoozeWakeID = UUID()
+        let snoozeDispatchID = AgentSessionLinkPromptDispatchID.autoWake(wakeID: snoozeWakeID)
+        var snoozeAttempt = AgentSessionLinkAutoWakeAttempt(
+            wakeID: snoozeWakeID,
+            observerEndpoint: observer,
+            queueEpoch: queueEpoch,
+            queueRevision: 3,
+            wakeFingerprint: dualStatusSnapshot.wakeEligibilityFingerprint,
+            admissionBasis: .routineStatusOrOverflow,
+            attemptedFingerprint: nil,
+            physicalOutcome: .notAttempted,
+            phase: .preparingDispatch,
+            task: nil,
+            stopFence: AgentRunStartStopFence(session: session)
+        )
+        snoozeAttempt.payingTurnBudgetPair = pairAB
+        snoozeAttempt.payingTurnBudgetPeerSessionID = targetB.sessionID
+        snoozeAttempt.payingTurnBudgetCause = .wakeRoutineStatus(reference: refB, targetSessionID: targetB.sessionID)
+        session.oversight.pendingAutoWake = snoozeAttempt
+        let snoozeDecorated = runtime.agentSessionLinkDecoratedProviderText("", session: session, dispatchID: snoozeDispatchID)
+        let snoozeClaim = try XCTUnwrap(snoozeDecorated.claim)
+        let rawBoundSnoozeClaim = await AgentSessionLinkTurnBudgetWiring.debitAndBindAutoWake(
+            runtime: runtime, session: session, wakeID: snoozeWakeID, endpoint: observer, claim: snoozeClaim
+        )
+        let boundSnoozeClaim = try XCTUnwrap(rawBoundSnoozeClaim)
+        XCTAssertEqual(boundSnoozeClaim.turnBudgetDebit?.pair, pairAB)
+        // Snooze paying lane B while lane C stays unsnoozed and rendered in the claim.
+        _ = runtime.agentSessionLinkMutateAutoWakeSnooze(
+            endpoint: observer,
+            targetSessionID: targetB.sessionID,
+            expectedReference: refB,
+            command: .set(durationSeconds: 600),
+            origin: .agent
+        )
+        let snoozedAttempt = try XCTUnwrap(session.oversight.pendingAutoWake)
+        XCTAssertFalse(
+            runtime.agentSessionLinkAutoWakeAttemptIsStillEligible(snoozedAttempt, session: session),
+            "Another unsnoozed routine lane C must NOT rescue snoozed paying lane B at eligibility"
+        )
+        XCTAssertFalse(
+            runtime.agentSessionLinkAcquireAutoWakePhysicalDispatch(for: session, dispatchID: snoozeDispatchID),
+            "Another unsnoozed routine lane C must NOT rescue snoozed paying lane B at physical acquisition"
+        )
+
+        // 7. Reservation-bound direct local-release proof: paying for dispatch A on a link must
+        //    NOT authorize an unrelated unchecked dispatch B on the exact same link!
+        let paidID = "send:\(refB.linkID.uuidString):\(refB.generation):paid-k1"
+        let uncheckedID = "send:\(refB.linkID.uuidString):\(refB.generation):unchecked-k2"
+        AgentSessionLinkTurnBudgetWiring.registerPaidDirectTransaction(paidID)
+        defer { AgentSessionLinkTurnBudgetWiring.unregisterPaidDirectTransaction(paidID) }
+        XCTAssertTrue(AgentSessionLinkTurnBudgetWiring.permitsDirectLocalRelease(dispatchID: paidID))
+        XCTAssertFalse(
+            AgentSessionLinkTurnBudgetWiring.permitsDirectLocalRelease(dispatchID: uncheckedID),
+            "Reservation-bound payment proof for one key must not authorize an unchecked sibling on the same link"
+        )
+        XCTAssertFalse(AgentSessionLinkTurnBudgetWiring.permitsDirectLocalRelease(dispatchID: nil))
+
+        // 8. Pending retry / recovery enforces effective message policy: enabling limit mid-flight
+        //    on a periodic wake claim that previously included a queued message strips/blocks it.
+        settings.setAutomaticLinkTurnLimit(0, commit: false)
+        session.oversight.pendingAutoWake?.task?.cancel()
+        session.oversight.pendingAutoWake = nil
+        runtime.agentSessionLinkReconcilePeriodicWake(for: observer)
+        _ = try reservePeriodic(fixture, clock: clock, endpoint: observer)
+        session.oversight.pendingAutoWake?.phase = .dispatching
+        let periodicRetryDispatch = AgentSessionLinkPromptDispatchID.codexNativeSend(UUID())
+        session.oversight.pendingAutoWake?.periodicProducerDispatchID = periodicRetryDispatch
+        let offPeriodicClaim = try XCTUnwrap(runtime.agentSessionLinkDecoratedProviderText(
+            AgentSessionLinkExecutionRuntime.periodicWakeMessage,
+            session: session,
+            dispatchID: periodicRetryDispatch
+        ).claim)
+        XCTAssertNotNil(offPeriodicClaim.overseerMessage)
+        let retryProof = await runtime.agentSessionLinkProveProviderInput(for: session, claim: offPeriodicClaim)
+
+        // Enable limit = 1 before pending retry -> effective message policy must strip the queued message!
+        settings.setAutomaticLinkTurnLimit(1, commit: false)
+        let retriedClaim = try runtime.agentSessionLinkRetryPendingBaseline(
+            for: session,
+            dispatchID: periodicRetryDispatch,
+            claim: offPeriodicClaim,
+            proof: retryProof
+        )
+        XCTAssertNil(
+            retriedClaim?.overseerMessage,
+            "Pending retry on a periodic wake must not carry an unaccepted queued message once limit > 0"
+        )
     }
 }

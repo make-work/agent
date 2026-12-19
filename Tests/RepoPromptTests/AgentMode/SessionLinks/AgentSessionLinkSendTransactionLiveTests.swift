@@ -1769,6 +1769,33 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
         XCTAssertFalse(fixture.events.contains(.providerControllerCreated))
         XCTAssertNil(fixture.session.activeComposerSubmitAttempt)
     }
+
+    func testEnablingTurnLimitDuringDeliveryFlushWithholdsUncheckedProviderStart() async throws {
+        let settings = GlobalSettingsStore.shared
+        let previousLimit = settings.automaticLinkTurnLimit()
+        settings.setAutomaticLinkTurnLimit(0, commit: false)
+        defer {
+            settings.setAutomaticLinkTurnLimit(previousLimit, commit: false)
+            AgentSessionLinkRuntimeBridge.shared.turnBudget.test_resetCachedState()
+        }
+
+        let fixture = try makeFixture()
+        // Admitted while limit == 0 (no turn-budget debit), then user enables limit = 1 while
+        // `flushSaveRequired` is awaiting -> durable row is kept, provider start MUST be withheld!
+        fixture.driftHook.duringDeliveryFlush = {
+            settings.setAutomaticLinkTurnLimit(1, commit: false)
+        }
+        let outcome = await send(fixture, request: makeRequest())
+        guard case let .delivered(delivery) = outcome else {
+            return XCTFail("Expected persisted-only delivery when limit enabled mid-flush, got \(outcome)")
+        }
+        XCTAssertEqual(delivery.deliveryState, .persisted)
+        XCTAssertFalse(
+            fixture.events.contains(.providerControllerCreated),
+            "Unchecked send must not launch provider work after turn limit is enabled during flush"
+        )
+        XCTAssertFalse(fixture.events.contains(.providerMessageSent))
+    }
 }
 
 // MARK: - Event log

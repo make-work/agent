@@ -198,7 +198,7 @@ extension AgentSessionLinkExecutionRuntime {
         }
 
         guard AgentSessionLinkTurnBudgetWiring.permitsDirectLocalRelease(
-            reference: .init(linkID: managedRequest.linkID, generation: managedRequest.linkGeneration)
+            dispatchID: managedRequest.turnBudgetDispatchID
         ) else {
             return .blocked(.turnBudgetExhausted)
         }

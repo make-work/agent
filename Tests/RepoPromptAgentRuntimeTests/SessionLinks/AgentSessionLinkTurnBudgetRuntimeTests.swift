@@ -251,4 +251,40 @@ final class AgentSessionLinkTurnBudgetRuntimeTests: XCTestCase {
         }
         XCTAssertEqual(record.used, 1)
     }
+
+    func testSynchronousSubmitSpendBeforeSubmitResetPreservesExactSubmissionOrder() async throws {
+        let backing = InMemoryAgentSessionLinkTurnBudgetBacking()
+        let writer = AgentSessionLinkTurnBudgetWriter(backing: backing)
+        _ = await writer.ensureTable()
+
+        let sessionA = UUID()
+        let sessionB = UUID()
+        let pairAB = try XCTUnwrap(DomainAgentSessionLinkPairKey(sessionA, sessionB))
+
+        // Submit spend synchronously BEFORE submitting reset synchronously on the next line.
+        // Because `submitSpendTurn` enqueues before yielding, reset MUST observe and reset the
+        // debited row (revision 2, used 0) rather than cutting ahead of the spend.
+        let pendingSpend = writer.submitSpendTurn(pair: pairAB, limit: 2)
+        let resetLock = NSLock()
+        nonisolated(unsafe) var resetResult: Result<[OverseerTurnUsageRecord], Error>?
+        writer.submitResetSession(sessionA) { result in
+            resetLock.withLock { resetResult = result }
+        }
+        await writer.drain()
+
+        let spendOutcome = try await pendingSpend.value().get()
+        guard case let .debited(debited) = spendOutcome else {
+            return XCTFail("Expected synchronous spend to debit 1 credit")
+        }
+        XCTAssertEqual(debited.used, 1)
+        XCTAssertEqual(debited.revision, 1)
+
+        let unwrappedReset = try XCTUnwrap(resetLock.withLock { resetResult }).get()
+        XCTAssertEqual(unwrappedReset.count, 1)
+        XCTAssertEqual(unwrappedReset[0].used, 0)
+        XCTAssertEqual(unwrappedReset[0].revision, 2)
+        let finalRows = try await writer.readUsage(pairs: [pairAB]).get()
+        XCTAssertEqual(finalRows.first?.used, 0)
+        XCTAssertEqual(finalRows.first?.revision, 2)
+    }
 }

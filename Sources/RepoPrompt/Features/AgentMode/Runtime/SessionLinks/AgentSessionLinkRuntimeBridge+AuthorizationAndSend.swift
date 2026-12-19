@@ -1104,9 +1104,12 @@ extension AgentSessionLinkRuntimeBridge {
                 target: target.lease.target
             )
         }
-        let debitBox = AgentSessionLinkTurnBudgetWiring.DebitBox()
-        let paidReference = target.lease.reference
-        defer { if debitBox.hasDebit { AgentSessionLinkTurnBudgetWiring.unregisterPaidDirectTransaction(paidReference) } }
+        let dispatchID = AgentSessionLinkTurnBudgetWiring.directDispatchID(
+            kind: delivery == .managedSteer ? .steer : .send, reservation: reservation, idempotencyKey: idempotencyKey
+        )
+        request.turnBudgetDispatchID = dispatchID
+        let debitBox = AgentSessionLinkTurnBudgetWiring.DebitBox(dispatchID: dispatchID)
+        defer { if debitBox.hasDebit { AgentSessionLinkTurnBudgetWiring.unregisterPaidDirectTransaction(dispatchID) } }
         let commitAuthorization: @MainActor () async -> AgentSessionLinkSendCommitOutcome = {
             await AgentSessionLinkTurnBudgetWiring.commitSendAuthorization(
                 bridge: self, observerSessionID: target.lease.observer.sessionID,
@@ -1289,11 +1292,15 @@ extension AgentSessionLinkRuntimeBridge {
         case let .settled(outcome): return outcome
         }
 
+        let dispatchID = AgentSessionLinkTurnBudgetWiring.directDispatchID(
+            kind: .compact, reservation: reservation, idempotencyKey: idempotencyKey
+        )
         let request = AgentSessionLinkCompactRequest(
             linkID: target.lease.linkID,
             linkGeneration: target.lease.linkGeneration,
             observerEndpoint: target.lease.observer,
-            observerDisplayName: observer.resolvedDisplayName
+            observerDisplayName: observer.resolvedDisplayName,
+            turnBudgetDispatchID: dispatchID
         )
         // Keep the host that supplied this candidate through the same persistence and provider
         // suspensions as send. The host still re-proves both exact endpoints on every probe.
@@ -1304,9 +1311,8 @@ extension AgentSessionLinkRuntimeBridge {
                 target: target.lease.target
             )
         }
-        let debitBox = AgentSessionLinkTurnBudgetWiring.DebitBox()
-        let paidReference = target.lease.reference
-        defer { if debitBox.hasDebit { AgentSessionLinkTurnBudgetWiring.unregisterPaidDirectTransaction(paidReference) } }
+        let debitBox = AgentSessionLinkTurnBudgetWiring.DebitBox(dispatchID: dispatchID)
+        defer { if debitBox.hasDebit { AgentSessionLinkTurnBudgetWiring.unregisterPaidDirectTransaction(dispatchID) } }
         let outcome = await host.agentSessionLinkPerformCompact(
             to: target.candidate,
             request: request,

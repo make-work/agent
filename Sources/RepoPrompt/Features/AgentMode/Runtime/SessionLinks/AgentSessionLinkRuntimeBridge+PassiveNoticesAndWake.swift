@@ -332,29 +332,9 @@ extension AgentSessionLinkRuntimeBridge {
     ) async -> AgentSessionLinkInteractionDisposition {
         guard !isFrozenForTermination else { return .shuttingDown }
         guard let host else { return .denied }
-        let lease = target.lease
-        var budgetFailure: AgentSessionLinkInteractionResponseOutcome?
-        let outcome = await host.agentSessionLinkRespondToPendingInteraction(
-            for: target.candidate, request: request,
-            authorize: { [weak self] in
-                guard let self else { return false }
-                switch await AgentSessionLinkTurnBudgetWiring.authorizeInteractionResponse(
-                    bridge: self, target: target, request: request, readOnlyApprovalToken: readOnlyApprovalToken
-                ) {
-                case .authorized: return true
-                case .turnBudgetExhausted: budgetFailure = .turnBudgetExhausted
-                    return false
-                case .turnBudgetUnavailable: budgetFailure = .turnBudgetUnavailable
-                    return false
-                case .unavailable, .interactionNoLongerCurrent: return false
-                }
-            }
+        return await AgentSessionLinkTurnBudgetWiring.runInteractionResponse(
+            bridge: self, host: host, target: target, request: request, readOnlyApprovalToken: readOnlyApprovalToken
         )
-        if let budgetFailure { return .responded(budgetFailure) }
-        if case .submitted = outcome {
-            recordInstruction(lease, at: now())
-        }
-        return .responded(outcome)
     }
 
     /// Final fence for one management operation: the lease re-validated inside the authority (exact

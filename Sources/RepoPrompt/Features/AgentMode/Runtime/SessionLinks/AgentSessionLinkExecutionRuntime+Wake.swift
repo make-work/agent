@@ -973,11 +973,10 @@ extension AgentSessionLinkExecutionRuntime {
         }
         let lanesByReference = agentSessionLinkAutoWakeLanesByReference(snapshot)
         let hasAttentionBasis = passive.receipt.deliveredAttentionOccurrences.contains { occurrence in
-            guard occurrence.queueEpoch == snapshot.queueEpoch,
+            guard AgentSessionLinkTurnBudgetWiring.basisMatchesPaidDebit(.wakeAttention(occurrence), attempt: nil, claim: claim),
+                  occurrence.queueEpoch == snapshot.queueEpoch,
                   let lane = lanesByReference[occurrence.reference]
-            else {
-                return false
-            }
+            else { return false }
             return context.inventory.items.contains {
                 $0.targetSessionID == lane.targetSessionID
                     && $0.reference == occurrence.reference
@@ -991,12 +990,12 @@ extension AgentSessionLinkExecutionRuntime {
             observerEndpoint: passive.observerEndpoint
         )
         for delivered in passive.receipt.deliveredStatuses {
-            guard delivered.isRoutineWakeEligible,
-                  selectedLanes[delivered.reference] != nil,
-                  !snoozedReferences.contains(delivered.reference)
-            else {
-                continue
-            }
+            guard AgentSessionLinkTurnBudgetWiring.basisMatchesPaidDebit(
+                .wakeRoutineStatus(reference: delivered.reference, targetSessionID: delivered.targetEndpoint.sessionID),
+                attempt: nil, claim: claim
+            ), delivered.isRoutineWakeEligible, selectedLanes[delivered.reference] != nil,
+            !snoozedReferences.contains(delivered.reference)
+            else { continue }
             if context.inventory.items.contains(where: {
                 $0.targetSessionID == delivered.targetEndpoint.sessionID
                     && ($0.reference == nil || $0.reference == delivered.reference)
@@ -1053,33 +1052,23 @@ extension AgentSessionLinkExecutionRuntime {
             session: session,
             endpoint: attempt.observerEndpoint,
             basis: attempt.admissionBasis,
-            acquiredAttempt: attempt.phase == .dispatching ? attempt : nil
+            acquiredAttempt: attempt
         )
         if let requiredMessage = attempt.requiredOverseerMessageOccurrence {
             if !session.isExcludedFromOverseerMessages,
+               AgentSessionLinkTurnBudgetWiring.basisMatchesPaidDebit(.wakeMessage(requiredMessage), attempt: attempt, claim: claim),
                passive.receipt.deliveredOverseerMessageOccurrences.contains(requiredMessage),
                agentSessionLinkOverseerMessageOccurrenceIsLive(
-                   requiredMessage,
-                   snapshot: snapshot,
-                   context: context,
-                   lanesByReference: lanesByReference,
-                   allowPeerMessages: !isWaitingContinuation
-               )
-            {
-                return true
-            }
+                   requiredMessage, snapshot: snapshot, context: context,
+                   lanesByReference: lanesByReference, allowPeerMessages: !isWaitingContinuation
+               ) { return true }
         }
         if context.epoch.allowsSupplement, let required = attempt.requiredAttentionOccurrence {
-            if passive.receipt.deliveredAttentionOccurrences.contains(required),
+            if AgentSessionLinkTurnBudgetWiring.basisMatchesPaidDebit(.wakeAttention(required), attempt: attempt, claim: claim),
+               passive.receipt.deliveredAttentionOccurrences.contains(required),
                agentSessionLinkAttentionOccurrenceIsLive(
-                   required,
-                   snapshot: snapshot,
-                   inventory: context.inventory,
-                   lanesByReference: lanesByReference
-               )
-            {
-                return true
-            }
+                   required, snapshot: snapshot, inventory: context.inventory, lanesByReference: lanesByReference
+               ) { return true }
         }
 
         // A rendered message is an independent basis only when Computer Use is not armed and it
@@ -1088,17 +1077,13 @@ extension AgentSessionLinkExecutionRuntime {
         if !session.isExcludedFromOverseerMessages {
             let unsuppressedMessageOccurrences = Set(currentAdmission.admittingOverseerMessageOccurrences)
             if passive.receipt.deliveredOverseerMessageOccurrences.contains(where: { occurrence in
-                unsuppressedMessageOccurrences.contains(occurrence)
+                AgentSessionLinkTurnBudgetWiring.basisMatchesPaidDebit(.wakeMessage(occurrence), attempt: attempt, claim: claim)
+                    && unsuppressedMessageOccurrences.contains(occurrence)
                     && agentSessionLinkOverseerMessageOccurrenceIsLive(
-                        occurrence,
-                        snapshot: snapshot,
-                        context: context,
-                        lanesByReference: lanesByReference,
-                        allowPeerMessages: !isWaitingContinuation
+                        occurrence, snapshot: snapshot, context: context,
+                        lanesByReference: lanesByReference, allowPeerMessages: !isWaitingContinuation
                     )
-            }) {
-                return true
-            }
+            }) { return true }
         }
 
         guard context.epoch.allowsSupplement else {
@@ -1115,16 +1100,12 @@ extension AgentSessionLinkExecutionRuntime {
             )
         )
         if passive.receipt.deliveredAttentionOccurrences.contains(where: { occurrence in
-            unsuppressedAttentionOccurrences.contains(occurrence)
+            AgentSessionLinkTurnBudgetWiring.basisMatchesPaidDebit(.wakeAttention(occurrence), attempt: attempt, claim: claim)
+                && unsuppressedAttentionOccurrences.contains(occurrence)
                 && agentSessionLinkAttentionOccurrenceIsLive(
-                    occurrence,
-                    snapshot: snapshot,
-                    inventory: context.inventory,
-                    lanesByReference: lanesByReference
+                    occurrence, snapshot: snapshot, inventory: context.inventory, lanesByReference: lanesByReference
                 )
-        }) {
-            return true
-        }
+        }) { return true }
 
         guard (attempt.requiredAttentionOccurrence == nil && attempt.requiredOverseerMessageOccurrence == nil)
             || !currentAdmission.ordinaryAdmissionBasisIsSuppressed(
@@ -1143,13 +1124,13 @@ extension AgentSessionLinkExecutionRuntime {
         // provider gets called.
         let hasRenderedStatusBasis = passive.receipt.deliveredStatuses.contains { delivered in
             guard let entry = snapshot.entries.first(where: {
-                $0.reference == delivered.reference
-                    && $0.toStatus == delivered.toStatus
+                $0.reference == delivered.reference && $0.toStatus == delivered.toStatus
             }),
-                currentAdmission.routineLaneAdmits(entry.reference), attempt.isManual || entry.isRoutineWakeEligible
-            else {
-                return false
-            }
+                AgentSessionLinkTurnBudgetWiring.basisMatchesPaidDebit(
+                    .wakeRoutineStatus(reference: entry.reference, targetSessionID: entry.targetSessionID),
+                    attempt: attempt, claim: claim
+                ), currentAdmission.routineLaneAdmits(entry.reference), attempt.isManual || entry.isRoutineWakeEligible
+            else { return false }
             // A same-status metadata refresh advances receipt sequencing but preserves the status
             // occurrence fingerprint. The purposeful-attention fence must not turn that pre-existing
             // status behavior into a definite no-call merely because the rendered line gained

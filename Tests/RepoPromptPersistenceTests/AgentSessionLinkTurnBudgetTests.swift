@@ -298,4 +298,85 @@ final class AgentSessionLinkTurnBudgetTests: XCTestCase {
         XCTAssertEqual(try restartedStore.spendTurn(pair: pair, limit: 3), .debited(.init(pair: pair, used: 3, revision: 3)))
         XCTAssertEqual(try restartedStore.spendTurn(pair: pair, limit: 3), .exhausted(.init(pair: pair, used: 3, revision: 3)))
     }
+
+    func testSpendNeverCreatesMissingStorageOrMissingTable() throws {
+        let (store, root, url) = makeStore()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let pair = try XCTUnwrap(OverseerTurnUsagePair(UUID(), UUID()))
+
+        // 1. Missing DB file: spend must fail closed without creating the file.
+        XCTAssertThrowsError(try store.spendTurn(pair: pair, limit: 2)) { error in
+            XCTAssertEqual(error as? OverseerTurnUsageError, .incompatibleSchema)
+        }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
+
+        // 2. Existing continuity DB without `link_turn_usage_v1`: spend must fail closed without creating the table.
+        _ = try store.engineSettings()
+        XCTAssertFalse(try store.test_turnUsageTableExists())
+        XCTAssertThrowsError(try store.spendTurn(pair: pair, limit: 2)) { error in
+            XCTAssertEqual(error as? OverseerTurnUsageError, .incompatibleSchema)
+        }
+        XCTAssertFalse(try store.test_turnUsageTableExists())
+    }
+
+    func testNonStrictOrMissingCheckConstraintOrMissingIndexRejectedWithoutReplacing() throws {
+        let pair = try XCTUnwrap(OverseerTurnUsagePair(UUID(), UUID()))
+        let badSchemas: [(label: String, createSQL: [String])] = [
+            (
+                "non-STRICT table",
+                [
+                    "CREATE TABLE link_turn_usage_v1 (session_a TEXT NOT NULL, session_b TEXT NOT NULL, used INTEGER NOT NULL CHECK(used >= 0), revision INTEGER NOT NULL CHECK(revision >= 0), PRIMARY KEY(session_a, session_b), CHECK(session_a < session_b))",
+                    "CREATE INDEX link_turn_usage_v1_session_b ON link_turn_usage_v1(session_b)"
+                ]
+            ),
+            (
+                "missing CHECK(used >= 0)",
+                [
+                    "CREATE TABLE link_turn_usage_v1 (session_a TEXT NOT NULL, session_b TEXT NOT NULL, used INTEGER NOT NULL, revision INTEGER NOT NULL CHECK(revision >= 0), PRIMARY KEY(session_a, session_b), CHECK(session_a < session_b)) STRICT",
+                    "CREATE INDEX link_turn_usage_v1_session_b ON link_turn_usage_v1(session_b)"
+                ]
+            ),
+            (
+                "missing CHECK(session_a < session_b)",
+                [
+                    "CREATE TABLE link_turn_usage_v1 (session_a TEXT NOT NULL, session_b TEXT NOT NULL, used INTEGER NOT NULL CHECK(used >= 0), revision INTEGER NOT NULL CHECK(revision >= 0), PRIMARY KEY(session_a, session_b)) STRICT",
+                    "CREATE INDEX link_turn_usage_v1_session_b ON link_turn_usage_v1(session_b)"
+                ]
+            ),
+            (
+                "missing session_b secondary index",
+                [
+                    "CREATE TABLE link_turn_usage_v1 (session_a TEXT NOT NULL, session_b TEXT NOT NULL, used INTEGER NOT NULL CHECK(used >= 0), revision INTEGER NOT NULL CHECK(revision >= 0), PRIMARY KEY(session_a, session_b), CHECK(session_a < session_b)) STRICT"
+                ]
+            )
+        ]
+
+        for entry in badSchemas {
+            let (store, root, url) = makeStore()
+            defer { try? FileManager.default.removeItem(at: root) }
+            _ = try store.engineSettings()
+            let rawDB = try SessionCatalogDatabase(url: url)
+            for sql in entry.createSQL {
+                try rawDB.execute(sql)
+            }
+            try rawDB.execute("INSERT INTO link_turn_usage_v1 VALUES ('a', 'b', 4, 1)")
+
+            XCTAssertThrowsError(try store.ensureTurnUsageTable(), "Expected ensureTurnUsageTable to reject \(entry.label)") { error in
+                XCTAssertEqual(error as? OverseerTurnUsageError, .incompatibleSchema)
+            }
+            XCTAssertThrowsError(try store.spendTurn(pair: pair, limit: 3), "Expected spendTurn to reject \(entry.label)") { error in
+                XCTAssertEqual(error as? OverseerTurnUsageError, .incompatibleSchema)
+            }
+            XCTAssertThrowsError(try store.readTurnUsage(pairs: [pair]), "Expected readTurnUsage to reject \(entry.label)") { error in
+                XCTAssertEqual(error as? OverseerTurnUsageError, .incompatibleSchema)
+            }
+            // Sentinel row proves the incompatible table was NOT dropped or replaced.
+            XCTAssertEqual(
+                try rawDB.integer("SELECT used FROM link_turn_usage_v1 WHERE session_a='a' AND session_b='b'"),
+                4,
+                "Incompatible table must not be replaced for \(entry.label)"
+            )
+        }
+    }
 }

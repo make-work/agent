@@ -119,6 +119,8 @@ extension OverseerContinuityStore {
     }
 
     /// Atomically debits one automatic turn for `pair` if `used < limit`.
+    /// Never creates missing storage or `link_turn_usage_v1` — table creation is restricted to
+    /// enablement and enabled startup (`ensureTurnUsageTable`).
     /// Does not advance `profile_state.revision` or append an `operations` receipt.
     package func spendTurn(pair: OverseerTurnUsagePair, limit: Int) throws -> OverseerTurnSpendOutcome {
         guard limit > 0, let limit64 = Int64(exactly: limit) else {
@@ -126,9 +128,14 @@ extension OverseerContinuityStore {
         }
         try acquireAccess()
         defer { Self.accessLock.unlock() }
+        guard FileManager.default.fileExists(atPath: databaseURL.path) else {
+            throw OverseerTurnUsageError.incompatibleSchema
+        }
         let db = try connection()
         return try transaction(db) {
-            try ensureCompatibleTurnUsageTable(in: db)
+            guard try inspectTurnUsageSchema(in: db) == .compatible else {
+                throw OverseerTurnUsageError.incompatibleSchema
+            }
             try requireNeitherEndpointDeleted(pair: pair, in: db)
             if let current = try readUsageRow(pair: pair, in: db) {
                 guard Int64(current.used) < limit64 else {
@@ -333,14 +340,36 @@ extension OverseerContinuityStore {
     }
 
     private func inspectTurnUsageSchema(in db: SessionCatalogDatabase) throws -> TurnUsageSchemaState {
-        let types = try db.rows(
-            "SELECT type FROM sqlite_master WHERE name = ?",
+        let masterRows = try db.rows(
+            "SELECT type, COALESCE(sql, '') FROM sqlite_master WHERE name = ?",
             [.text(Self.turnUsageTableName)]
-        ) { try SessionCatalogDatabase.string($0) }
-        guard let objectType = types.first else {
+        ) { row in
+            try (
+                type: SessionCatalogDatabase.string(row, column: 0),
+                sql: SessionCatalogDatabase.string(row, column: 1)
+            )
+        }
+        guard let master = masterRows.first else {
             return .absent
         }
-        guard objectType == "table" else {
+        guard master.type == "table" else {
+            return .incompatible
+        }
+        // Require SQLite STRICT table semantics and all three CHECK constraints (`used >= 0`,
+        // `revision >= 0`, `session_a < session_b`).
+        let strictFlags = try db.rows("PRAGMA table_list(\(Self.turnUsageTableName))") { row in
+            SessionCatalogDatabase.integerValue(row, column: 5)
+        }
+        guard strictFlags.first == 1 else {
+            return .incompatible
+        }
+        let normalizedSQL = master.sql
+            .lowercased()
+            .filter { !$0.isWhitespace }
+        guard normalizedSQL.contains("check(used>=0)"),
+              normalizedSQL.contains("check(revision>=0)"),
+              normalizedSQL.contains("check(session_a<session_b)")
+        else {
             return .incompatible
         }
         struct ColumnSpec: Equatable {

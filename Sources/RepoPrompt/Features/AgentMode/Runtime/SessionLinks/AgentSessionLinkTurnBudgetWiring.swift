@@ -11,7 +11,12 @@ enum AgentSessionLinkTurnBudgetWiring {
     // MARK: - Direct Send / Steer / Compact Commit Boundary
 
     final class DebitBox {
+        let dispatchID: String
         private(set) var debit: AgentSessionLinkTurnBudgetDebit?
+
+        init(dispatchID: String) {
+            self.dispatchID = dispatchID
+        }
 
         func record(_ value: AgentSessionLinkTurnBudgetDebit) {
             debit = value
@@ -20,6 +25,19 @@ enum AgentSessionLinkTurnBudgetWiring {
         var hasDebit: Bool {
             debit != nil
         }
+    }
+
+    static func directDispatchID(
+        kind: DirectCauseKind,
+        reservation: DomainAgentSessionLinkSendReservation,
+        idempotencyKey: String
+    ) -> String {
+        let prefix = switch kind {
+        case .send: "send"
+        case .steer: "steer"
+        case .compact: "compact"
+        }
+        return "\(prefix):\(reservation.linkID.uuidString):\(reservation.linkGeneration):\(idempotencyKey)"
     }
 
     static func commitSendAuthorization(
@@ -61,32 +79,21 @@ enum AgentSessionLinkTurnBudgetWiring {
             return authOutcome
         }
         if let pair, bridge.turnBudget.effectiveLimit() > 0 {
-            let cause: AgentSessionLinkTurnBudgetCause
-            let dispatchID: String
-            switch causeKind {
-            case .send:
-                cause = .directSend(idempotencyKey: idempotencyKey)
-                dispatchID = "send:\(reservation.linkID.uuidString):\(idempotencyKey)"
-            case .steer:
-                cause = .directSteer(idempotencyKey: idempotencyKey)
-                dispatchID = "steer:\(reservation.linkID.uuidString):\(idempotencyKey)"
-            case .compact:
-                cause = .directCompact(idempotencyKey: idempotencyKey)
-                dispatchID = "compact:\(reservation.linkID.uuidString):\(idempotencyKey)"
+            let cause: AgentSessionLinkTurnBudgetCause = switch causeKind {
+            case .send: .directSend(idempotencyKey: idempotencyKey)
+            case .steer: .directSteer(idempotencyKey: idempotencyKey)
+            case .compact: .directCompact(idempotencyKey: idempotencyKey)
             }
             switch await bridge.turnBudget.spendTurn(
                 pair: pair,
-                logicalDispatchID: dispatchID,
+                logicalDispatchID: debitBox.dispatchID,
                 cause: cause
             ) {
             case .unlimited:
                 break
             case let .debited(debit):
                 debitBox.record(debit)
-                registerPaidDirectTransaction(DomainAgentSessionLinkReference(
-                    linkID: reservation.linkID,
-                    generation: reservation.linkGeneration
-                ))
+                registerPaidDirectTransaction(debitBox.dispatchID)
             case .exhausted:
                 return .turnBudgetExhausted
             case .deletedSession:
@@ -105,29 +112,26 @@ enum AgentSessionLinkTurnBudgetWiring {
         case compact
     }
 
-    private static var paidDirectTransactionCountByReference: [DomainAgentSessionLinkReference: Int] = [:]
+    private static var paidDirectTransactionIDs: Set<String> = []
 
-    static func registerPaidDirectTransaction(_ reference: DomainAgentSessionLinkReference) {
-        paidDirectTransactionCountByReference[reference, default: 0] += 1
+    static func registerPaidDirectTransaction(_ dispatchID: String) {
+        paidDirectTransactionIDs.insert(dispatchID)
     }
 
-    static func unregisterPaidDirectTransaction(_ reference: DomainAgentSessionLinkReference) {
-        guard let count = paidDirectTransactionCountByReference[reference] else { return }
-        if count <= 1 {
-            paidDirectTransactionCountByReference.removeValue(forKey: reference)
-        } else {
-            paidDirectTransactionCountByReference[reference] = count - 1
-        }
+    static func unregisterPaidDirectTransaction(_ dispatchID: String) {
+        paidDirectTransactionIDs.remove(dispatchID)
     }
 
-    /// Synchronous local-release guard for direct transactions (`send`, `steer`, `compact`).
+    /// Synchronous local-release guard bound to one exact reservation / logical dispatch ID.
     /// Prevents an input admitted while the limit was off from slipping through after a limit is
-    /// enabled mid-flight. A debit already committed under an earlier positive policy remains valid.
-    static func permitsDirectLocalRelease(reference: DomainAgentSessionLinkReference) -> Bool {
+    /// enabled mid-flight, even if another transaction on the same link paid. A debit already
+    /// committed under an earlier positive policy remains valid for its own logical dispatch ID.
+    static func permitsDirectLocalRelease(dispatchID: String?) -> Bool {
         guard AgentSessionLinkRuntimeBridge.shared.turnBudget.effectiveLimit() > 0 else {
             return true
         }
-        return (paidDirectTransactionCountByReference[reference] ?? 0) > 0
+        guard let dispatchID else { return false }
+        return paidDirectTransactionIDs.contains(dispatchID)
     }
 
     static func populateMonitorTurnBudget(
@@ -189,11 +193,70 @@ enum AgentSessionLinkTurnBudgetWiring {
         }
     }
 
+    private static var inFlightRespondInteractionIDs: Set<UUID> = []
+
+    final class RespondReservationBox {
+        var reservedInteractionID: UUID?
+    }
+
+    /// Runs `host.agentSessionLinkRespondToPendingInteraction` under a single-winner reservation
+    /// keyed by exact `interaction_id`, preventing concurrent `respond` calls on the same prompt
+    /// from double-debiting before the target runtime's synchronous CAS decides the winner.
+    static func runInteractionResponse(
+        bridge: AgentSessionLinkRuntimeBridge,
+        host: AgentSessionLinkEndpointHost,
+        target: AgentSessionLinkRuntimeBridge.AuthorizedTarget,
+        request: AgentSessionLinkInteractionResponseRequest,
+        readOnlyApprovalToken: UUID?
+    ) async -> AgentSessionLinkInteractionDisposition {
+        let lease = target.lease
+        var budgetFailure: AgentSessionLinkInteractionResponseOutcome?
+        let reservationBox = RespondReservationBox()
+        defer {
+            if let reserved = reservationBox.reservedInteractionID {
+                inFlightRespondInteractionIDs.remove(reserved)
+            }
+        }
+        let outcome = await host.agentSessionLinkRespondToPendingInteraction(
+            for: target.candidate,
+            request: request,
+            authorize: { [weak bridge] in
+                guard let bridge else { return false }
+                switch await authorizeInteractionResponse(
+                    bridge: bridge,
+                    target: target,
+                    request: request,
+                    readOnlyApprovalToken: readOnlyApprovalToken,
+                    reservationBox: reservationBox
+                ) {
+                case .authorized:
+                    return true
+                case .turnBudgetExhausted:
+                    budgetFailure = .turnBudgetExhausted
+                    return false
+                case .turnBudgetUnavailable:
+                    budgetFailure = .turnBudgetUnavailable
+                    return false
+                case .unavailable, .interactionNoLongerCurrent:
+                    return false
+                }
+            }
+        )
+        if let budgetFailure {
+            return .responded(budgetFailure)
+        }
+        if case .submitted = outcome {
+            bridge.recordInstruction(lease, at: bridge.now())
+        }
+        return .responded(outcome)
+    }
+
     static func authorizeInteractionResponse(
         bridge: AgentSessionLinkRuntimeBridge,
         target: AgentSessionLinkRuntimeBridge.AuthorizedTarget,
         request: AgentSessionLinkInteractionResponseRequest,
-        readOnlyApprovalToken: UUID?
+        readOnlyApprovalToken: UUID?,
+        reservationBox: RespondReservationBox
     ) async -> AgentSessionLinkInteractionAuthorizationOutcome {
         let lease = target.lease
         guard await bridge.managementLeaseIsStillAuthorized(lease) else { return .unavailable }
@@ -203,16 +266,25 @@ enum AgentSessionLinkTurnBudgetWiring {
             else { return .unavailable }
         }
         guard bridge.turnBudget.effectiveLimit() > 0 else { return .authorized }
-        // Confirm the exact interaction is still pending on the target before spending a credit:
-        // if a human already answered while the management lease check was awaiting, do not charge.
-        guard let currentInteraction = bridge.host?.agentSessionLinkPendingInteraction(for: target.candidate).interaction,
-              currentInteraction.id == request.interactionID
-        else {
+        // Confirm the exact interaction (including non-head queued approvals) is still pending on
+        // the target before reserving or spending: if a human already answered while the
+        // management lease check was awaiting, do not charge.
+        guard let currentInteraction = bridge.host?.agentSessionLinkPendingInteraction(
+            for: target.candidate,
+            matching: request.interactionID
+        ) else {
             return .interactionNoLongerCurrent
         }
         guard interactionResponseContinuesProviderWork(interaction: currentInteraction, request: request) else {
             return .authorized
         }
+        // Single-winner reservation on exact `interaction_id` held until the host finishes
+        // applying/rejecting the response, so two concurrent `respond` calls on the same prompt
+        // cannot both debit before CAS decides the single winner.
+        guard inFlightRespondInteractionIDs.insert(request.interactionID).inserted else {
+            return .interactionNoLongerCurrent
+        }
+        reservationBox.reservedInteractionID = request.interactionID
         guard let pair = DomainAgentSessionLinkPairKey(lease.observer.sessionID, lease.target.sessionID) else {
             return .unavailable
         }
@@ -275,6 +347,89 @@ enum AgentSessionLinkTurnBudgetWiring {
             else { return nil }
             return (pair, first.targetSessionID, .wakeRoutineStatus(reference: first.reference, targetSessionID: first.targetSessionID))
         }
+    }
+
+    /// Returns true ONLY when `attempt` has already committed a turn-budget debit for this exact
+    /// cause, preventing a last-credit (`N=1`) wake from self-blocking its own eligibility check
+    /// without exempting any unrelated cause or pair.
+    static func causeIsPaidByAttempt(
+        _ cause: AgentSessionLinkTurnBudgetCause,
+        attempt: AgentSessionLinkAutoWakeAttempt?
+    ) -> Bool {
+        attempt?.committedTurnBudgetDebit?.cause == cause
+    }
+
+    /// Evaluates whether `admission` still admits `attempt`. When `attempt` carries a committed
+    /// turn-budget debit, ONLY that exact paid cause satisfies eligibility — a different lane or
+    /// cause cannot rescue a snoozed/revoked paying cause.
+    static func admissionSupportsAttempt(
+        _ admission: AgentSessionLinkExecutionRuntime.AgentSessionLinkAutoWakeAdmission,
+        attempt: AgentSessionLinkAutoWakeAttempt
+    ) -> Bool {
+        guard let debit = attempt.committedTurnBudgetDebit else {
+            return admission.hasAdmissionBasis
+        }
+        switch debit.cause {
+        case let .wakeMessage(occurrence):
+            return admission.admittingOverseerMessageOccurrences.contains(occurrence)
+        case let .wakeAttention(occurrence):
+            return admission.admittingAttentionOccurrences.contains(occurrence)
+        case let .wakeRoutineStatus(reference, targetSessionID):
+            return admission.routineDeferredUntil == nil
+                && admission.admittingRoutineStatusCauses.contains {
+                    $0.reference == reference && $0.targetSessionID == targetSessionID
+                }
+        case .directSend, .directSteer, .directCompact, .directRespond:
+            return false
+        }
+    }
+
+    /// Restricts basis matching during physical acquisition and accepted replay so that once a
+    /// wake carries a committed debit, ONLY the exact paid cause (never a different rendered lane
+    /// or hitchhiking cause) can satisfy admission.
+    static func basisMatchesPaidDebit(
+        _ basis: AgentSessionLinkTurnBudgetCause,
+        attempt: AgentSessionLinkAutoWakeAttempt?,
+        claim: AgentSessionLinkOutboundPromptClaim
+    ) -> Bool {
+        guard let debit = attempt?.committedTurnBudgetDebit ?? claim.turnBudgetDebit else {
+            return true
+        }
+        return debit.cause == basis
+    }
+
+    /// Evaluates message policy for a pending retry claim (resolving periodic wake ownership).
+    static func messagePolicyForPendingClaim(
+        session: AgentTabSession,
+        claim: AgentSessionLinkOutboundPromptClaim
+    ) -> ClaimMessagePolicy {
+        let periodicAttempt = (
+            session.oversight.pendingAutoWake?.isPeriodic == true
+                && session.oversight.pendingAutoWake?.wakeID == claim.dispatchID.autoWakeID
+        ) ? session.oversight.pendingAutoWake : nil
+        return messagePolicyForClaim(
+            session: session,
+            effectiveID: claim.dispatchID,
+            periodicAttempt: periodicAttempt
+        )
+    }
+
+    /// Enforces effective message policy at baseline handoff for unaccepted pending retries and
+    /// recovery paths (so enabling/tightening the limit mid-flight cannot let an unaccepted
+    /// non-paying or periodic message slip through).
+    static func allowsMessageAtBaselineHandoff(
+        session: AgentTabSession,
+        claim: AgentSessionLinkOutboundPromptClaim?,
+        message: AgentSessionLinkOutboundPromptClaim.OverseerMessageComponent,
+        accepted: Bool
+    ) -> Bool {
+        guard !accepted, let claim else { return true }
+        let policy = messagePolicyForPendingClaim(session: session, claim: claim)
+        guard policy.allowsOverseerMessages else { return false }
+        if let allowedSource = policy.allowedSourceSessionID {
+            return message.sourceEndpoint.sessionID == allowedSource
+        }
+        return true
     }
 
     /// Verifies that the immutable rendered claim actually carries the paying cause selected at

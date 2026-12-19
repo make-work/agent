@@ -1420,12 +1420,13 @@ extension AgentSessionLinkExecutionRuntime {
         else { throw CancellationError() }
         let context = agentSessionLinkPromptContext(for: session)
         let isWaitingContinuation = isWaitingContinuationDispatch(session, dispatchID: dispatchID)
+        let msgPolicy = AgentSessionLinkTurnBudgetWiring.messagePolicyForPendingClaim(session: session, claim: claim)
         let current = context.map {
             agentSessionLinkPromptClaimStore.canRetryPendingClaim(
-                claim,
-                context: $0,
-                allowsOverseerMessages: !session.isExcludedFromOverseerMessages,
-                allowsPeerMessages: !isWaitingContinuation
+                claim, context: $0,
+                allowsOverseerMessages: msgPolicy.allowsOverseerMessages,
+                allowsPeerMessages: !isWaitingContinuation,
+                allowedOverseerMessageSourceSessionID: msgPolicy.allowedSourceSessionID
             )
         } ?? false
         // Only an already acquired periodic turn has independent input after losing its lane batch.
@@ -1481,9 +1482,9 @@ extension AgentSessionLinkExecutionRuntime {
             allowsOverseerMessages: allowsOverseerMessages,
             isOverseerMessageStillAuthorized: { message in
                 guard self.overseerMessageLinkStillAuthorized(
-                    message,
-                    for: session,
-                    isWaitingContinuation: isWaitingContinuation
+                    message, for: session, isWaitingContinuation: isWaitingContinuation
+                ), AgentSessionLinkTurnBudgetWiring.allowsMessageAtBaselineHandoff(
+                    session: session, claim: claim, message: message, accepted: accepted
                 ) else { return false }
                 // An accepted replay has already removed this occurrence from the queue.
                 if accepted { return true }
