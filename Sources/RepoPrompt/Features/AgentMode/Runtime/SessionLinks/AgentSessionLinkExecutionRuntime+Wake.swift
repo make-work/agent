@@ -502,7 +502,10 @@ extension AgentSessionLinkExecutionRuntime {
                         return
                     }
                 #endif
-                guard linkedWakeStartIsCurrent(session, wakeID: wakeID) else {
+                guard await AgentSessionLinkTurnBudgetWiring.debitAndBindAutoWake(
+                    runtime: self, session: session, wakeID: wakeID, endpoint: endpoint, claim: reservedClaim
+                ) != nil else { return }
+                guard linkedWakeStartIsCurrent(session, wakeID: wakeID), command.isCurrent, !Task.isCancelled else {
                     abandonAgentSessionLinkPromptClaim(reservedClaim)
                     agentSessionLinkRecordPhysicalDispatchNotAttempted(for: session, dispatchID: dispatchID)
                     return
@@ -629,6 +632,11 @@ extension AgentSessionLinkExecutionRuntime {
             ?? requiredAttentionOccurrence
             .map(AgentSessionLinkWakeAdmissionDecision.Basis.purposefulAttention)
             ?? .routineStatusOrOverflow
+        guard AgentSessionLinkTurnBudgetWiring.applyPayingCauseSelection(
+            to: &attempt, snapshot: snapshot,
+            admittingRoutineStatusCauses: admission.admittingRoutineStatusCauses,
+            observerSessionID: endpoint.sessionID
+        ) else { return false }
         session.oversight.pendingAutoWake = attempt
         let basisLabel = if requiredOverseerMessageOccurrence != nil {
             "basis.overseerMessage"
@@ -658,6 +666,11 @@ extension AgentSessionLinkExecutionRuntime {
         else {
             return false
         }
+        if let payingCause = attempt.payingTurnBudgetCause,
+           !AgentSessionLinkTurnBudgetWiring.claimContainsPayingCause(
+               claim, cause: payingCause, observerEndpoint: attempt.observerEndpoint, queueEpoch: attempt.queueEpoch
+           )
+        { return false }
         if let requiredMessage = attempt.requiredOverseerMessageOccurrence {
             guard !session.isExcludedFromOverseerMessages,
                   claim.dispatchID == .autoWake(wakeID: wakeID),
@@ -876,6 +889,9 @@ extension AgentSessionLinkExecutionRuntime {
         guard let wakeID = claim.dispatchID.autoWakeID else {
             return false
         }
+        if isAcceptedReplay, !AgentSessionLinkTurnBudgetWiring.validateWakeAtLocalRelease(
+            claim: claim, attempt: session.oversight.pendingAutoWake, isAcceptedReplay: true
+        ) { return false }
         guard let attempt = session.oversight.pendingAutoWake,
               attempt.wakeID == wakeID
         else {
@@ -988,7 +1004,8 @@ extension AgentSessionLinkExecutionRuntime {
                 return true
             }
         }
-        return snapshot.linkSetRevision == context.inventory.linkSetRevision
+        return AgentSessionLinkRuntimeBridge.shared.turnBudget.effectiveLimit() == 0
+            && snapshot.linkSetRevision == context.inventory.linkSetRevision
             && passive.includesUnattributedOverflow
             && agentSessionLinkAllLiveLanesAdmitUnattributedOverflow(
                 snapshot,
@@ -1021,6 +1038,9 @@ extension AgentSessionLinkExecutionRuntime {
         else {
             return false
         }
+        guard AgentSessionLinkTurnBudgetWiring.validateWakeAtLocalRelease(
+            claim: claim, attempt: attempt, isAcceptedReplay: false
+        ) else { return false }
         let isWaitingContinuation = agentSessionLinkAutoWakeRoute(session, refusalPhase: attempt.phase) == .waitingContinuation
         if isWaitingContinuation, claim.overseerMessage?.kind == .peer {
             return false
@@ -1667,9 +1687,13 @@ extension AgentSessionLinkExecutionRuntime {
             agentSessionLinkRecordPhysicalDispatchNotAttempted(for: session, dispatchID: claim.dispatchID)
             return
         }
+        guard let activeClaim = await AgentSessionLinkTurnBudgetWiring.debitAndBindAutoWake(
+            runtime: self, session: session, wakeID: wakeID, endpoint: endpoint, claim: claim
+        ) else { return }
         guard ownsInstructionWait(command: command, waitID: waitID),
               agentSessionLinkAutoWakeSession(for: endpoint) === session,
-              session.oversight.pendingAutoWake?.wakeID == wakeID
+              session.oversight.pendingAutoWake?.wakeID == wakeID,
+              !Task.isCancelled
         else {
             cancelOriginalWake(.eligibilityLost)
             return
@@ -1677,12 +1701,12 @@ extension AgentSessionLinkExecutionRuntime {
         // This continuation carries the wake, not the handover already owned by its active run.
         // Preserve that bound handover proof while acquiring the wake through its own fence.
         let acquired = switchInFlightOnActiveRun
-            ? agentSessionLinkAcquireAutoWakePhysicalDispatch(for: session, dispatchID: claim.dispatchID)
-            : agentSessionLinkAcquirePhysicalDispatch(for: session, dispatchID: claim.dispatchID)
+            ? agentSessionLinkAcquireAutoWakePhysicalDispatch(for: session, dispatchID: activeClaim.dispatchID)
+            : agentSessionLinkAcquirePhysicalDispatch(for: session, dispatchID: activeClaim.dispatchID)
         guard acquired else { return }
         // The continuation is also a physical acceptance boundary. Carry the note first, just as
         // native/ACP provider sends do; never consume either receipt before the resume succeeds.
-        let carry = AgentSelfCompactParkedPrefix.prepare(claim.fragment, session: session) {}
+        let carry = AgentSelfCompactParkedPrefix.prepare(activeClaim.fragment, session: session) {}
         // markAttempted moves the note out of parked state; freeze its existing prefix first.
         let undecoratedPrefix = carry.dispatchID.flatMap { _ in session.selfCompactState.parkedNote?.frame } ?? ""
         if let noteID = carry.dispatchID {
@@ -1691,7 +1715,7 @@ extension AgentSessionLinkExecutionRuntime {
         let accepted = resumeWaitingInstructionContinuation(
             command: command, waitID: waitID,
             providerText: carry.text,
-            claim: claim,
+            claim: activeClaim,
             origin: .laneUpdateAutoWake(wakeID: wakeID),
             inputProof: proof,
             undecoratedProviderText: undecoratedPrefix

@@ -181,6 +181,12 @@ extension AgentSessionLinkExecutionRuntime {
             return .blocked(postCommitSupport == .noProviderSession ? .noProviderSession : .notSupported)
         }
 
+        guard AgentSessionLinkTurnBudgetWiring.permitsDirectLocalRelease(
+            reference: .init(linkID: request.linkID, generation: request.linkGeneration)
+        ) else {
+            releaseComposerSubmitClaim(claim)
+            return .blocked(.turnBudgetExhausted)
+        }
         // 6. Durable acceptance of the *request*. A `.system` row with fixed text plus typed
         //    attribution: no user row, no turn anchor, no draft, workflow, or handoff mutation.
         let requestItem = AgentChatItem.overseerCompactionRequest(

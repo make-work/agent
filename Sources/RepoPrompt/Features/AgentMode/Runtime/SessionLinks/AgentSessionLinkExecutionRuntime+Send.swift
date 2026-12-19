@@ -656,6 +656,12 @@ extension AgentSessionLinkExecutionRuntime {
             releaseComposerSubmitClaim(claim)
             return .blocked(failure == .endpointInvalidated ? .endpointPostReadiness : failure)
         }
+        guard AgentSessionLinkTurnBudgetWiring.permitsDirectLocalRelease(
+            reference: .init(linkID: request.linkID, generation: request.linkGeneration)
+        ) else {
+            releaseComposerSubmitClaim(claim)
+            return .blocked(.turnBudgetExhausted)
+        }
         let workspaceID = command.identity.workspaceID
 
         return await persistAndStartNoncomposerTurn(

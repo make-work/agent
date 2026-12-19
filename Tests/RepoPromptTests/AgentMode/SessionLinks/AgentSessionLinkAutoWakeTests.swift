@@ -15682,4 +15682,241 @@ extension AgentSessionLinkAutoWakeTests {
         XCTAssertEqual(released.claim?.membership?.kind, .suspension)
         XCTAssertTrue(released.fragment?.contains("status=\"suspended\"") == true)
     }
+
+    func testTurnBudgetSkipsHeldPairBlocksAnonymousOverflowDefersPeriodicMessagesAndEnforcesLocalRelease() async throws {
+        let settings = GlobalSettingsStore.shared
+        let previousLimit = settings.automaticLinkTurnLimit()
+        let backing = InMemoryAgentSessionLinkTurnBudgetBacking()
+        AgentSessionLinkRuntimeBridge.shared.turnBudget.test_installBacking(backing)
+        defer {
+            settings.setAutomaticLinkTurnLimit(previousLimit, commit: false)
+            AgentSessionLinkRuntimeBridge.shared.turnBudget.test_installBacking(InMemoryAgentSessionLinkTurnBudgetBacking())
+        }
+
+        let (fixture, clock, observer) = try periodicFixture()
+        defer { fixture.session.oversight.retirePeriodicScheduling() }
+        let runtime = fixture.viewModel.linkExecutionRuntime
+        let session = fixture.session
+        session.oversight.autoWakeOnUpdates = true
+
+        let targetB = Self.laneTargetEndpoint(0)
+        let targetC = Self.laneTargetEndpoint(1)
+        let refB = DomainAgentSessionLinkReference(linkID: UUID(), generation: 1)
+        let refC = DomainAgentSessionLinkReference(linkID: UUID(), generation: 1)
+        let pairAB = try XCTUnwrap(DomainAgentSessionLinkPairKey(observer.sessionID, targetB.sessionID))
+        let pairAC = try XCTUnwrap(DomainAgentSessionLinkPairKey(observer.sessionID, targetC.sessionID))
+
+        // Exhaust pair A-B at limit = 1 while pair A-C has 0 used.
+        settings.setAutomaticLinkTurnLimit(1, commit: false)
+        _ = await AgentSessionLinkRuntimeBridge.shared.turnBudget.spendTurn(
+            pair: pairAB,
+            logicalDispatchID: "seed-ab",
+            cause: .directSend(idempotencyKey: "seed-ab")
+        )
+        XCTAssertTrue(AgentSessionLinkRuntimeBridge.shared.turnBudget.isKnownHeld(pair: pairAB))
+        XCTAssertFalse(AgentSessionLinkRuntimeBridge.shared.turnBudget.isKnownHeld(pair: pairAC))
+
+        let inventory = AgentSessionLinkPromptInventory(
+            observerSessionID: observer.sessionID,
+            linkSetRevision: 1,
+            items: [
+                .init(targetSessionID: targetB.sessionID, displayName: "Worker B", capabilityNames: ["poll", "wait", "read"], reference: refB),
+                .init(targetSessionID: targetC.sessionID, displayName: "Worker C", capabilityNames: ["poll", "wait", "read"], reference: refC)
+            ],
+            communicationRevision: 1,
+            eligiblePeerCount: 2,
+            connections: [
+                .init(sessionID: targetB.sessionID, name: "Worker B", yourLevel: .observe, peerLevel: .messages),
+                .init(sessionID: targetC.sessionID, name: "Worker C", yourLevel: .observe, peerLevel: .messages)
+            ],
+            communicationPeers: [
+                .init(endpoint: targetB, references: [refB], membershipGeneration: 1),
+                .init(endpoint: targetC, references: [refC], membershipGeneration: 1)
+            ]
+        )
+        runtime.agentSessionLinkPublishPromptInventory(inventory, to: observer)
+
+        // 1. Anonymous overflow alone must NOT admit while limit > 0, and MUST admit when off.
+        let overflowOnly = AgentSessionLinkPassiveStatusNotices.Snapshot(
+            observerEndpoint: observer,
+            queueEpoch: UUID(),
+            queueRevision: 1,
+            linkSetRevision: 1,
+            communicationRevision: 1,
+            isEnabled: true,
+            isDeliverable: true,
+            isCommunicationDeliverable: true,
+            entries: [],
+            attentionRequests: [],
+            overseerMessages: [],
+            communicationPeers: inventory.communicationPeers,
+            unacknowledgedOverflowCount: 3,
+            overflowProduced: 3,
+            autoWakeLanes: [
+                .init(reference: refB, targetEndpoint: targetB, targetSessionID: targetB.sessionID, isEffectivelySelected: true),
+                .init(reference: refC, targetEndpoint: targetC, targetSessionID: targetC.sessionID, isEffectivelySelected: true)
+            ]
+        )
+        let limitedOverflowAdmission = runtime.agentSessionLinkAutoWakeAdmission(overflowOnly, session: session, endpoint: observer)
+        XCTAssertFalse(limitedOverflowAdmission.overflowAloneMayWake)
+        XCTAssertFalse(limitedOverflowAdmission.hasAdmissionBasis)
+
+        settings.setAutomaticLinkTurnLimit(0, commit: false)
+        let offOverflowAdmission = runtime.agentSessionLinkAutoWakeAdmission(overflowOnly, session: session, endpoint: observer)
+        XCTAssertTrue(offOverflowAdmission.overflowAloneMayWake)
+        XCTAssertTrue(offOverflowAdmission.hasAdmissionBasis)
+
+        // 2. With limit = 1, skip held B (first) and admit eligible C (second).
+        settings.setAutomaticLinkTurnLimit(1, commit: false)
+        let queueEpoch = UUID()
+        let msgB = AgentSessionLinkPassiveStatusNotices.PendingOverseerMessage(
+            occurrence: .init(queueEpoch: queueEpoch, reference: refB, messageSequence: 1),
+            sourceEndpoint: targetB,
+            observerEndpoint: observer,
+            queuedAt: Date(),
+            body: "Held B message",
+            kind: .overseer,
+            proofDirection: .recipient
+        )
+        let msgC = AgentSessionLinkPassiveStatusNotices.PendingOverseerMessage(
+            occurrence: .init(queueEpoch: queueEpoch, reference: refC, messageSequence: 2),
+            sourceEndpoint: targetC,
+            observerEndpoint: observer,
+            queuedAt: Date().addingTimeInterval(1),
+            body: "Eligible C message",
+            kind: .overseer,
+            proofDirection: .recipient
+        )
+        let mixedSnapshot = AgentSessionLinkPassiveStatusNotices.Snapshot(
+            observerEndpoint: observer,
+            queueEpoch: queueEpoch,
+            queueRevision: 2,
+            linkSetRevision: 1,
+            communicationRevision: 1,
+            isEnabled: true,
+            isDeliverable: true,
+            isCommunicationDeliverable: true,
+            entries: [],
+            attentionRequests: [],
+            overseerMessages: [msgB, msgC],
+            communicationPeers: inventory.communicationPeers,
+            unacknowledgedOverflowCount: 0,
+            overflowProduced: 0,
+            autoWakeLanes: [
+                .init(reference: refB, targetEndpoint: targetB, targetSessionID: targetB.sessionID, isEffectivelySelected: true),
+                .init(reference: refC, targetEndpoint: targetC, targetSessionID: targetC.sessionID, isEffectivelySelected: true)
+            ]
+        )
+        let mixedAdmission = runtime.agentSessionLinkAutoWakeAdmission(mixedSnapshot, session: session, endpoint: observer)
+        XCTAssertEqual(mixedAdmission.admittingOverseerMessageOccurrences, [msgC.occurrence])
+
+        // 3. Periodic wake under positive limit defers queued message text and its receipt;
+        //    under off (0), normal batching includes it.
+        session.oversight.autoWakeOnUpdates = false
+        runtime.agentSessionLinkPublishPassiveStatusNotices(mixedSnapshot, to: observer)
+        if let existing = session.oversight.pendingAutoWake {
+            existing.task?.cancel()
+            runtime.cancelAgentSessionLinkAutoWake(for: existing.observerEndpoint, reason: .eligibilityLost)
+            session.oversight.pendingAutoWake = nil
+        }
+        runtime.agentSessionLinkReconcilePeriodicWake(for: observer)
+        _ = try reservePeriodic(fixture, clock: clock, endpoint: observer)
+        session.oversight.pendingAutoWake?.phase = .preparingDispatch
+        let periodicDispatchID = AgentSessionLinkPromptDispatchID.codexNativeSend(UUID())
+        let periodicDecorated = runtime.agentSessionLinkDecoratedProviderText(
+            AgentSessionLinkExecutionRuntime.periodicWakeMessage,
+            session: session,
+            dispatchID: periodicDispatchID
+        )
+        XCTAssertNil(periodicDecorated.claim?.overseerMessage, "Periodic wake must defer queued messages when limit > 0")
+        XCTAssertFalse(periodicDecorated.text.contains("Eligible C message"))
+        XCTAssertFalse(periodicDecorated.text.contains("Held B message"))
+        runtime.cancelAgentSessionLinkAutoWake(for: observer, reason: .eligibilityLost)
+        session.oversight.pendingAutoWake = nil
+
+        // Repeat with limit off (0): live policy reevaluation immediately schedules the previously
+        // held message wake; clearing that wake lets us verify periodic batching when limit is off.
+        settings.setAutomaticLinkTurnLimit(0, commit: false)
+        XCTAssertNotNil(session.oversight.pendingAutoWake, "Disabling the limit must immediately reevaluate pending work")
+        session.oversight.pendingAutoWake?.task?.cancel()
+        session.oversight.pendingAutoWake = nil
+        runtime.agentSessionLinkReconcilePeriodicWake(for: observer)
+        _ = try reservePeriodic(fixture, clock: clock, endpoint: observer)
+        session.oversight.pendingAutoWake?.phase = .preparingDispatch
+        let offPeriodicDecorated = runtime.agentSessionLinkDecoratedProviderText(
+            AgentSessionLinkExecutionRuntime.periodicWakeMessage,
+            session: session,
+            dispatchID: AgentSessionLinkPromptDispatchID.codexNativeSend(UUID())
+        )
+        XCTAssertNotNil(offPeriodicDecorated.claim?.overseerMessage, "Periodic wake must keep normal batching when limit is off")
+        runtime.cancelAgentSessionLinkAutoWake(for: observer, reason: .eligibilityLost)
+        session.oversight.pendingAutoWake = nil
+        session.oversight.autoWakeOnUpdates = true
+
+        // 4. Local release blocks an unchecked wake prepared while limit was off once limit is enabled.
+        settings.setAutomaticLinkTurnLimit(0, commit: false)
+        let uncheckedWakeID = UUID()
+        let uncheckedDispatchID = AgentSessionLinkPromptDispatchID.autoWake(wakeID: uncheckedWakeID)
+        session.oversight.pendingAutoWake = AgentSessionLinkAutoWakeAttempt(
+            wakeID: uncheckedWakeID,
+            observerEndpoint: observer,
+            queueEpoch: queueEpoch,
+            queueRevision: 2,
+            wakeFingerprint: mixedSnapshot.wakeEligibilityFingerprint,
+            admissionBasis: .purposefulOverseerMessage(msgC.occurrence),
+            attemptedFingerprint: nil,
+            physicalOutcome: .notAttempted,
+            phase: .preparingDispatch,
+            task: nil
+        )
+        let uncheckedDecorated = runtime.agentSessionLinkDecoratedProviderText("", session: session, dispatchID: uncheckedDispatchID)
+        let uncheckedClaim = try XCTUnwrap(uncheckedDecorated.claim)
+        XCTAssertNil(uncheckedClaim.turnBudgetDebit)
+
+        // Enable limit before local release -> acquisition MUST fail closed!
+        settings.setAutomaticLinkTurnLimit(1, commit: false)
+        XCTAssertFalse(
+            runtime.agentSessionLinkAcquireAutoWakePhysicalDispatch(for: session, dispatchID: uncheckedDispatchID),
+            "Enabling turn limit mid-preparation must block unchecked pending wake at local release"
+        )
+
+        // 5. Accepted replay cannot substitute a different cause when the paid message is stripped.
+        let paidWakeID = UUID()
+        let paidDispatchID = AgentSessionLinkPromptDispatchID.autoWake(wakeID: paidWakeID)
+        let paidDebit = AgentSessionLinkTurnBudgetDebit(
+            pair: pairAC,
+            logicalDispatchID: paidDispatchID.rawValue,
+            cause: .wakeMessage(msgC.occurrence),
+            committedRevision: 1,
+            usedAfterDebit: 1,
+            effectiveLimitAtDebit: 1
+        )
+        var paidClaim = AgentSessionLinkOutboundPromptClaim(
+            observerSessionID: observer.sessionID,
+            dispatchID: paidDispatchID,
+            epochToken: uncheckedClaim.epochToken,
+            membership: uncheckedClaim.membership,
+            passiveQueue: uncheckedClaim.passiveQueue,
+            passive: uncheckedClaim.passive,
+            laneGuidanceMode: uncheckedClaim.laneGuidanceMode,
+            inventoryGuidanceRevision: uncheckedClaim.inventoryGuidanceRevision,
+            fragment: uncheckedClaim.fragment,
+            fragmentWithoutOverseerMessage: uncheckedClaim.fragmentWithoutOverseerMessage,
+            overseerMessage: uncheckedClaim.overseerMessage,
+            observerEndpoint: observer,
+            routineQuietMode: nil
+        )
+        paidClaim.turnBudgetDebit = paidDebit
+        if let stripped = paidClaim.strippingOverseerMessage {
+            XCTAssertFalse(
+                runtime.agentSessionLinkWakeClaimSupportsAdmission(
+                    stripped,
+                    for: session,
+                    isAcceptedReplay: true,
+                    overseerMessageWasStripped: true
+                ),
+                "Stripping the paid message on accepted replay must not substitute another cause"
+            )
+        }
+    }
 }

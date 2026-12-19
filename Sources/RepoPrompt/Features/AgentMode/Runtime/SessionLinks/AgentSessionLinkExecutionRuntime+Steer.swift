@@ -197,6 +197,11 @@ extension AgentSessionLinkExecutionRuntime {
             return .blocked(failure)
         }
 
+        guard AgentSessionLinkTurnBudgetWiring.permitsDirectLocalRelease(
+            reference: .init(linkID: managedRequest.linkID, generation: managedRequest.linkGeneration)
+        ) else {
+            return .blocked(.turnBudgetExhausted)
+        }
         // 5. Submission. The provider sees RepoPrompt's management framing around the overseer's
         //    words; the transcript row keeps the raw text plus the same attribution badge a `send`
         //    row carries.

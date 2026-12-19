@@ -14,7 +14,7 @@ extension AgentSessionLinkRuntimeBridge {
     /// Explicit UI-only opt-in, exact-incarnation scoped and intentionally not persisted.
     @MainActor
     final class ReadOnlyApprovalState {
-        fileprivate var tokens: [DomainAgentSessionLinkEndpointIdentity: UUID] = [:]
+        var tokens: [DomainAgentSessionLinkEndpointIdentity: UUID] = [:]
         fileprivate var tasks: Set<DomainAgentSessionLinkEndpointIdentity> = []
     }
 
@@ -333,19 +333,24 @@ extension AgentSessionLinkRuntimeBridge {
         guard !isFrozenForTermination else { return .shuttingDown }
         guard let host else { return .denied }
         let lease = target.lease
+        var budgetFailure: AgentSessionLinkInteractionResponseOutcome?
         let outcome = await host.agentSessionLinkRespondToPendingInteraction(
-            for: target.candidate,
-            request: request,
+            for: target.candidate, request: request,
             authorize: { [weak self] in
                 guard let self else { return false }
-                guard await managementLeaseIsStillAuthorized(lease) else { return false }
-                if request.readOnlyAutoApproval {
-                    guard let readOnlyApprovalToken,
-                          readOnlyApprovalState.tokens[lease.observer] == readOnlyApprovalToken else { return false }
+                switch await AgentSessionLinkTurnBudgetWiring.authorizeInteractionResponse(
+                    bridge: self, target: target, request: request, readOnlyApprovalToken: readOnlyApprovalToken
+                ) {
+                case .authorized: return true
+                case .turnBudgetExhausted: budgetFailure = .turnBudgetExhausted
+                    return false
+                case .turnBudgetUnavailable: budgetFailure = .turnBudgetUnavailable
+                    return false
+                case .unavailable, .interactionNoLongerCurrent: return false
                 }
-                return true
             }
         )
+        if let budgetFailure { return .responded(budgetFailure) }
         if case .submitted = outcome {
             recordInstruction(lease, at: now())
         }

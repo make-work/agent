@@ -150,6 +150,15 @@ struct AgentSessionLinkInteractionResponseRequest: Equatable {
     var readOnlyAutoApproval = false
 }
 
+/// Final authorization outcome for one managed interaction response.
+enum AgentSessionLinkInteractionAuthorizationOutcome: Equatable {
+    case authorized
+    case unavailable
+    case interactionNoLongerCurrent
+    case turnBudgetExhausted
+    case turnBudgetUnavailable
+}
+
 /// Host-level result of one respond attempt. Every case except `.submitted` applied nothing.
 enum AgentSessionLinkInteractionResponseOutcome: Equatable {
     case submitted(kind: AgentRunMCPSnapshot.Interaction.Kind, decision: String?)
@@ -160,6 +169,10 @@ enum AgentSessionLinkInteractionResponseOutcome: Equatable {
     case invalid(String)
     /// The target endpoint, grant, or management delegation stopped holding before submission.
     case unavailable
+    /// The linked pair reached its configured automatic turn limit; the prompt remains for the user.
+    case turnBudgetExhausted
+    /// Automatic turn limit storage is unavailable under an enabled limit; the prompt remains for the user.
+    case turnBudgetUnavailable
 }
 
 /// Bridge-level result: endpoint availability plus whatever the host reported. Management itself is

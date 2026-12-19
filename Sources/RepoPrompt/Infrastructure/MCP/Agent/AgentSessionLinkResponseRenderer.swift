@@ -142,6 +142,14 @@ enum AgentSessionLinkResponseRenderer {
         case .unavailable:
             payload["result"] = .string("unavailable")
             payload["applied"] = .bool(false)
+        case .turnBudgetExhausted:
+            payload["result"] = .string(AgentSessionLinkSendFailure.turnBudgetExhausted.rawValue)
+            payload["applied"] = .bool(false)
+            payload["message"] = .string(AgentSessionLinkSendFailure.turnBudgetExhausted.message)
+        case .turnBudgetUnavailable:
+            payload["result"] = .string(AgentSessionLinkSendFailure.turnBudgetUnavailable.rawValue)
+            payload["applied"] = .bool(false)
+            payload["message"] = .string(AgentSessionLinkSendFailure.turnBudgetUnavailable.message)
         }
         return .object(payload)
     }
@@ -545,7 +553,8 @@ enum AgentSessionLinkResponseRenderer {
              .targetNotIdle, .shuttingDown, .notSupported,
              .noProviderSession, .managementRevoked, .targetAwaitingInteraction, .targetBusy, .targetStopped,
              .steerUnavailable, .steerNotAccepted, .steerUnconfirmed,
-             .providerSwitchUnconfirmed, .providerHandoverDoesNotFit, .providerHandoverNeedsReview:
+             .providerSwitchUnconfirmed, .providerHandoverDoesNotFit, .providerHandoverNeedsReview,
+             .turnBudgetExhausted, .turnBudgetUnavailable:
             failure.message
         }
     }

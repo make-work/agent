@@ -833,6 +833,7 @@ extension AgentSessionLinkRuntimeBridge {
         props.readOnlyAutoApprovalEnabled = isReadOnlyAutoApprovalEnabled(for: endpoint)
         props.selfDisplayName = candidate.resolvedDisplayName
         props.messagesPeers = AgentSessionLinkPeerCommunication.messagesPeerProps(inputs: inputs, candidatesByEndpoint: candidatesByEndpoint, host: host)
+        await AgentSessionLinkTurnBudgetWiring.populateMonitorTurnBudget(&props, bridge: self)
         return MonitorProjection(props: props, statusSamples: statusSamples, sampleOwners: sampleOwners)
     }
 

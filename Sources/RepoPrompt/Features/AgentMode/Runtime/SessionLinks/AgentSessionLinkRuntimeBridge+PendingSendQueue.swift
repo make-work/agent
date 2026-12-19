@@ -21,7 +21,7 @@ extension AgentSessionLinkRuntimeBridge {
         /// persistence, no history, no priority, no second message, and no timer. Every entry is keyed by
         /// the exact generation it was admitted under, so a revoked or re-added link starts empty rather
         /// than inheriting work the user granted under authority they have since removed.
-        fileprivate var entries: [DomainAgentSessionLinkReference: AgentSessionLinkPendingSend] = [:]
+        var entries: [DomainAgentSessionLinkReference: AgentSessionLinkPendingSend] = [:]
         /// The single terminal outcome each link retains for its observer's `poll`.
         ///
         /// Overwritten by the next queue mutation and dropped with the link. It exists so a queued
@@ -303,7 +303,7 @@ extension AgentSessionLinkRuntimeBridge {
     ///
     /// Revalidate the admitting lease, never establish or elevate a replacement. The transaction
     /// uses that same lease for its ledger reservation and the authority's final commit check.
-    private func drainPendingSend(reference: DomainAgentSessionLinkReference) async {
+    func drainPendingSend(reference: DomainAgentSessionLinkReference) async {
         guard !isFrozenForTermination else {
             pendingSendState.entries.removeValue(forKey: reference)
             return
@@ -447,6 +447,10 @@ extension AgentSessionLinkRuntimeBridge {
                 // The target became busy or is still hydrating. Nothing was mutated, so the entry
                 // waits for the next accepted readiness publication rather than retrying on a timer.
                 park(.targetReadiness, failure: failure)
+            case .turnBudgetExhausted:
+                park(.turnBudgetHold, failure: failure)
+            case .turnBudgetUnavailable:
+                clear(.failed(failure))
             case .workflowUnavailable, .persistenceFailed, .persistenceIndeterminate, .targetRestoreUnavailable, .targetCreationIncomplete,
                  .providerHandoverDoesNotFit, .providerHandoverNeedsReview, .targetSubscriptionReadOnly:
                 // Terminal for this entry. `persistence_failed` is retryable by the caller, but only
@@ -565,7 +569,7 @@ extension AgentSessionLinkRuntimeBridge {
     /// the event and decides how to park after it — so the trigger is recorded on it instead and
     /// consumed by that drain's own park. Past the cancellation cutoff there is nothing to deliver:
     /// the entry must reach a terminal state and can never park again.
-    private func notePendingSendTrigger(
+    func notePendingSendTrigger(
         on reference: DomainAgentSessionLinkReference,
         releasing reasons: Set<AgentSessionLinkPendingSend.ParkReason>
     ) {

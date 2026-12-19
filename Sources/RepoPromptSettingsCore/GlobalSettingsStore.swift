@@ -130,6 +130,11 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
         automaticWakePauseSubject.eraseToAnyPublisher()
     }
 
+    private let automaticLinkTurnLimitSubject = PassthroughSubject<Int, Never>()
+    package var automaticLinkTurnLimitChanges: AnyPublisher<Int, Never> {
+        automaticLinkTurnLimitSubject.eraseToAnyPublisher()
+    }
+
     private let optionalToolbarButtonsSubject = PassthroughSubject<Set<OptionalToolbarButton>, Never>()
     package private(set) lazy var optionalToolbarButtonChanges = optionalToolbarButtonsSubject.eraseToAnyPublisher()
 
@@ -138,6 +143,10 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
             let paused = automaticWakesPaused()
             if paused != (oldValue.agentMode?.automaticWakesPaused ?? false) {
                 automaticWakePauseSubject.send(paused)
+            }
+            let turnLimit = automaticLinkTurnLimit()
+            if turnLimit != Self.normalizedAutomaticLinkTurnLimit(oldValue.agentMode?.automaticLinkTurnLimit) {
+                automaticLinkTurnLimitSubject.send(turnLimit)
             }
             guard scalarPreferences.ui != oldValue.ui else { return }
             let shown = shownOptionalToolbarButtons
@@ -1527,6 +1536,39 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
     package func setAutomaticWakesPaused(_ paused: Bool, commit: Bool = true) {
         guard automaticWakesPaused() != paused else { return }
         updateAgentModeScalar(commit: commit) { $0.automaticWakesPaused = paused }
+    }
+
+    /// Zero or nil means unlimited (off). Negative persisted values fall back to zero.
+    package static func normalizedAutomaticLinkTurnLimit(_ raw: Int?) -> Int {
+        guard let raw, raw > 0 else { return 0 }
+        return raw
+    }
+
+    /// Strict integer parsing for user edits: accepts 0 or any positive Int representable by SQLite Int64.
+    /// Rejects empty, fractional, negative, non-ASCII, or overflowing input without mutating state.
+    package static func parseAutomaticLinkTurnLimitInput(_ raw: String) -> Int? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              trimmed.allSatisfy({ $0.isASCII && $0.isNumber }),
+              let value = Int(trimmed),
+              value >= 0,
+              Int64(exactly: value) != nil
+        else {
+            return nil
+        }
+        return value
+    }
+
+    package func automaticLinkTurnLimit() -> Int {
+        Self.normalizedAutomaticLinkTurnLimit(scalarPreferences.agentMode?.automaticLinkTurnLimit)
+    }
+
+    @discardableResult
+    package func setAutomaticLinkTurnLimit(_ limit: Int, commit: Bool = true) -> Bool {
+        guard limit >= 0, Int64(exactly: limit) != nil else { return false }
+        guard automaticLinkTurnLimit() != limit else { return true }
+        updateAgentModeScalar(commit: commit) { $0.automaticLinkTurnLimit = limit }
+        return true
     }
 
     /// Zero disables proactive compaction. Invalid persisted values fall back to the default.

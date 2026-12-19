@@ -12,7 +12,7 @@ package final class OverseerContinuityStore: @unchecked Sendable {
     package let profile: String
     /// The three adapters share this process-local ordering, including first schema creation.
     /// Only short database operations run under it; external processes still use SQLite locking.
-    private static let accessLock = NSRecursiveLock()
+    static let accessLock = NSRecursiveLock()
 
     package init(databaseURL: URL, profile: String) {
         self.databaseURL = databaseURL
@@ -59,7 +59,7 @@ package final class OverseerContinuityStore: @unchecked Sendable {
         return result
     }
 
-    private func acquireAccess() throws {
+    func acquireAccess() throws {
         guard Self.accessLock.lock(before: Date().addingTimeInterval(0.25)) else { throw OverseerContinuityError.writerBusy }
     }
 
@@ -73,7 +73,7 @@ package final class OverseerContinuityStore: @unchecked Sendable {
         }
     #endif
 
-    private func connection() throws -> SessionCatalogDatabase {
+    func connection() throws -> SessionCatalogDatabase {
         guard databaseURL.isFileURL, !profile.isEmpty else { throw OverseerContinuityError.unsafeLocation }
         let parent = databaseURL.deletingLastPathComponent()
         var ancestor = parent
@@ -168,7 +168,7 @@ package final class OverseerContinuityStore: @unchecked Sendable {
         "CREATE TABLE migration_rows (source_id TEXT NOT NULL REFERENCES migration_imports(id), ordinal INTEGER NOT NULL, candidate BLOB, raw BLOB NOT NULL, outcome TEXT NOT NULL, PRIMARY KEY(source_id,ordinal)) STRICT"
     ]
 
-    private func transaction<T>(_ db: SessionCatalogDatabase, _ body: () throws -> T) throws -> T {
+    func transaction<T>(_ db: SessionCatalogDatabase, _ body: () throws -> T) throws -> T {
         try db.execute("BEGIN IMMEDIATE")
         do {
             let result = try body()
@@ -360,6 +360,7 @@ package final class OverseerContinuityStore: @unchecked Sendable {
                 affected += try apply(.endScope(root, ending, original: nil), revision: revision, db: db)
             }
             try db.execute("UPDATE continuity_rows SET terminal=1,revision=? WHERE kind='link' AND (owner_id=? OR anchor_id=?)", [.integer(revision), .text(id), .text(id)])
+            try deleteTurnUsageIfCompatibleTableExists(forSession: id, in: db)
             return affected
         case let .put(row, expected):
             guard row.kind != .scope else { throw OverseerContinuityError.invalidRecord }

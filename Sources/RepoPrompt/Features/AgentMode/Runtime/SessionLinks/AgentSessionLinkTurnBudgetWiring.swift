@@ -1,0 +1,673 @@
+import Foundation
+import RepoPromptAgentRuntime
+import RepoPromptDomainRuntime
+import RepoPromptPersistence
+import RepoPromptSettingsCore
+
+/// Cohesive PR 4 bridge and execution-runtime helpers kept outside the
+/// `AgentSessionLinkRuntimeBridge*` and `AgentSessionLinkExecutionRuntime*` type families.
+@MainActor
+enum AgentSessionLinkTurnBudgetWiring {
+    // MARK: - Direct Send / Steer / Compact Commit Boundary
+
+    final class DebitBox {
+        private(set) var debit: AgentSessionLinkTurnBudgetDebit?
+
+        func record(_ value: AgentSessionLinkTurnBudgetDebit) {
+            debit = value
+        }
+
+        var hasDebit: Bool {
+            debit != nil
+        }
+    }
+
+    static func commitSendAuthorization(
+        bridge: AgentSessionLinkRuntimeBridge,
+        observerSessionID: UUID,
+        targetSessionID: UUID,
+        reservation: DomainAgentSessionLinkSendReservation,
+        idempotencyKey: String,
+        causeKind: DirectCauseKind,
+        requiresManagement: Bool,
+        commitFence: AgentSessionLinkRuntimeBridge.SendCommitFence?,
+        debitBox: DebitBox
+    ) async -> AgentSessionLinkSendCommitOutcome {
+        let pair = DomainAgentSessionLinkPairKey(observerSessionID, targetSessionID)
+        // For queued `when_sendable` drains (`commitFence != nil`), check turn-budget capacity
+        // BEFORE crossing the cancellation cutoff (`willCommit()`). That holds the same parked
+        // entry visibly (still replaceable and cancellable) instead of terminating it.
+        if commitFence != nil, let pair, bridge.turnBudget.effectiveLimit() > 0 {
+            switch await bridge.turnBudget.checkCapacityBeforeCutoff(pair: pair) {
+            case .available:
+                break
+            case .exhausted:
+                return .turnBudgetExhausted
+            case .unavailable:
+                return .turnBudgetUnavailable
+            }
+        }
+        if let commitFence, !commitFence.willCommit() {
+            return .linkRevoked
+        }
+        let authOutcome = await AgentSessionLinkSendCommitOutcome(
+            bridge.authority.commitSendAuthorization(
+                reservation: reservation,
+                linkGeneration: reservation.linkGeneration,
+                requiresManagement: requiresManagement
+            )
+        )
+        guard authOutcome == .committed else {
+            return authOutcome
+        }
+        if let pair, bridge.turnBudget.effectiveLimit() > 0 {
+            let cause: AgentSessionLinkTurnBudgetCause
+            let dispatchID: String
+            switch causeKind {
+            case .send:
+                cause = .directSend(idempotencyKey: idempotencyKey)
+                dispatchID = "send:\(reservation.linkID.uuidString):\(idempotencyKey)"
+            case .steer:
+                cause = .directSteer(idempotencyKey: idempotencyKey)
+                dispatchID = "steer:\(reservation.linkID.uuidString):\(idempotencyKey)"
+            case .compact:
+                cause = .directCompact(idempotencyKey: idempotencyKey)
+                dispatchID = "compact:\(reservation.linkID.uuidString):\(idempotencyKey)"
+            }
+            switch await bridge.turnBudget.spendTurn(
+                pair: pair,
+                logicalDispatchID: dispatchID,
+                cause: cause
+            ) {
+            case .unlimited:
+                break
+            case let .debited(debit):
+                debitBox.record(debit)
+                registerPaidDirectTransaction(DomainAgentSessionLinkReference(
+                    linkID: reservation.linkID,
+                    generation: reservation.linkGeneration
+                ))
+            case .exhausted:
+                return .turnBudgetExhausted
+            case .deletedSession:
+                return .linkRevoked
+            case .unavailable:
+                return .turnBudgetUnavailable
+            }
+        }
+        commitFence?.didCommit()
+        return .committed
+    }
+
+    enum DirectCauseKind {
+        case send
+        case steer
+        case compact
+    }
+
+    private static var paidDirectTransactionCountByReference: [DomainAgentSessionLinkReference: Int] = [:]
+
+    static func registerPaidDirectTransaction(_ reference: DomainAgentSessionLinkReference) {
+        paidDirectTransactionCountByReference[reference, default: 0] += 1
+    }
+
+    static func unregisterPaidDirectTransaction(_ reference: DomainAgentSessionLinkReference) {
+        guard let count = paidDirectTransactionCountByReference[reference] else { return }
+        if count <= 1 {
+            paidDirectTransactionCountByReference.removeValue(forKey: reference)
+        } else {
+            paidDirectTransactionCountByReference[reference] = count - 1
+        }
+    }
+
+    /// Synchronous local-release guard for direct transactions (`send`, `steer`, `compact`).
+    /// Prevents an input admitted while the limit was off from slipping through after a limit is
+    /// enabled mid-flight. A debit already committed under an earlier positive policy remains valid.
+    static func permitsDirectLocalRelease(reference: DomainAgentSessionLinkReference) -> Bool {
+        guard AgentSessionLinkRuntimeBridge.shared.turnBudget.effectiveLimit() > 0 else {
+            return true
+        }
+        return (paidDirectTransactionCountByReference[reference] ?? 0) > 0
+    }
+
+    static func populateMonitorTurnBudget(
+        _ props: inout AgentMonitorPillProps,
+        bridge: AgentSessionLinkRuntimeBridge
+    ) async {
+        guard bridge.turnBudget.effectiveLimit() > 0 else {
+            props.turnBudgetHoldsByPeerSessionID = [:]
+            props.turnBudgetWarning = nil
+            return
+        }
+        guard let sessionID = props.sessionID else { return }
+        var peerIDs = Set<UUID>()
+        for row in props.outbound {
+            peerIDs.insert(row.targetSessionID)
+        }
+        for row in props.inbound {
+            peerIDs.insert(row.observerSessionID)
+        }
+        for row in props.messagesPeers {
+            peerIDs.insert(row.peerSessionID)
+        }
+        let holds = await bridge.turnBudget.holdsForEndpoint(
+            sessionID: sessionID,
+            peerSessionIDs: Array(peerIDs)
+        )
+        props.turnBudgetHoldsByPeerSessionID = holds.mapValues { state in
+            AgentMonitorPillProps.TurnBudgetHold(
+                pair: state.pair,
+                used: state.used,
+                limit: state.limit,
+                revision: state.revision
+            )
+        }
+        props.turnBudgetWarning = bridge.turnBudget.storageUnavailableDiagnostic
+    }
+
+    // MARK: - Linked Respond Boundary
+
+    /// Returns true when answering this interaction resumes/continues provider work (as opposed to
+    /// cancelling/stopping the turn via approval/permission `cancel`).
+    static func interactionResponseContinuesProviderWork(
+        interaction: AgentRunMCPSnapshot.Interaction?,
+        request: AgentSessionLinkInteractionResponseRequest
+    ) -> Bool {
+        guard let interaction else { return true }
+        switch interaction.kind {
+        case .approval:
+            if case let .scalar(raw) = request.payload.responseArgument,
+               raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "cancel"
+            {
+                return false
+            }
+            return true
+        case .question, .userInput, .mcpElicitation:
+            return true
+        case .hookApproval, .instruction:
+            return false
+        }
+    }
+
+    static func authorizeInteractionResponse(
+        bridge: AgentSessionLinkRuntimeBridge,
+        target: AgentSessionLinkRuntimeBridge.AuthorizedTarget,
+        request: AgentSessionLinkInteractionResponseRequest,
+        readOnlyApprovalToken: UUID?
+    ) async -> AgentSessionLinkInteractionAuthorizationOutcome {
+        let lease = target.lease
+        guard await bridge.managementLeaseIsStillAuthorized(lease) else { return .unavailable }
+        if request.readOnlyAutoApproval {
+            guard let readOnlyApprovalToken,
+                  bridge.readOnlyApprovalState.tokens[lease.observer] == readOnlyApprovalToken
+            else { return .unavailable }
+        }
+        guard bridge.turnBudget.effectiveLimit() > 0 else { return .authorized }
+        // Confirm the exact interaction is still pending on the target before spending a credit:
+        // if a human already answered while the management lease check was awaiting, do not charge.
+        guard let currentInteraction = bridge.host?.agentSessionLinkPendingInteraction(for: target.candidate).interaction,
+              currentInteraction.id == request.interactionID
+        else {
+            return .interactionNoLongerCurrent
+        }
+        guard interactionResponseContinuesProviderWork(interaction: currentInteraction, request: request) else {
+            return .authorized
+        }
+        guard let pair = DomainAgentSessionLinkPairKey(lease.observer.sessionID, lease.target.sessionID) else {
+            return .unavailable
+        }
+        switch await bridge.turnBudget.spendTurn(
+            pair: pair,
+            logicalDispatchID: "respond:\(request.interactionID.uuidString)",
+            cause: .directRespond(interactionID: request.interactionID)
+        ) {
+        case .unlimited, .debited:
+            break
+        case .exhausted:
+            return .turnBudgetExhausted
+        case .deletedSession:
+            return .unavailable
+        case .unavailable:
+            return .turnBudgetUnavailable
+        }
+        // Re-prove management lease and read-only token after the debit await.
+        guard await bridge.managementLeaseIsStillAuthorized(lease) else { return .unavailable }
+        if request.readOnlyAutoApproval {
+            guard let readOnlyApprovalToken,
+                  bridge.readOnlyApprovalState.tokens[lease.observer] == readOnlyApprovalToken
+            else { return .unavailable }
+        }
+        return .authorized
+    }
+
+    // MARK: - Auto-Wake Admission, Debit & Local Release
+
+    enum WakeDebitOutcome {
+        case proceed(AgentSessionLinkOutboundPromptClaim)
+        case exhausted
+        case unavailable
+    }
+
+    /// Selects the single paying pair and immutable cause for an automatic wake when limit > 0.
+    /// Returns `nil` when limit is off (zero overhead) or when the attempt is manual.
+    static func selectPayingCause(
+        basis: AgentSessionLinkWakeAdmissionDecision.Basis,
+        snapshot: AgentSessionLinkPassiveStatusNotices.Snapshot,
+        admittingRoutineStatusCauses: [(reference: DomainAgentSessionLinkReference, targetSessionID: UUID)],
+        observerSessionID: UUID
+    ) -> (pair: DomainAgentSessionLinkPairKey, peerSessionID: UUID, cause: AgentSessionLinkTurnBudgetCause)? {
+        switch basis {
+        case .manual, .periodic:
+            return nil
+        case let .purposefulOverseerMessage(occurrence):
+            guard let message = snapshot.overseerMessages.first(where: { $0.occurrence == occurrence }),
+                  let pair = DomainAgentSessionLinkPairKey(observerSessionID, message.sourceSessionID)
+            else { return nil }
+            return (pair, message.sourceSessionID, .wakeMessage(occurrence))
+        case let .purposefulAttention(occurrence):
+            guard let request = snapshot.attentionRequests.first(where: { $0.occurrence == occurrence }),
+                  let pair = DomainAgentSessionLinkPairKey(observerSessionID, request.targetSessionID)
+            else { return nil }
+            return (pair, request.targetSessionID, .wakeAttention(occurrence))
+        case .routineStatusOrOverflow:
+            guard let first = admittingRoutineStatusCauses.first,
+                  let pair = DomainAgentSessionLinkPairKey(observerSessionID, first.targetSessionID)
+            else { return nil }
+            return (pair, first.targetSessionID, .wakeRoutineStatus(reference: first.reference, targetSessionID: first.targetSessionID))
+        }
+    }
+
+    /// Verifies that the immutable rendered claim actually carries the paying cause selected at
+    /// admission (message, attention, or concrete rendered routine status row).
+    static func claimContainsPayingCause(
+        _ claim: AgentSessionLinkOutboundPromptClaim,
+        cause: AgentSessionLinkTurnBudgetCause,
+        observerEndpoint: DomainAgentSessionLinkEndpointIdentity,
+        queueEpoch: UUID?
+    ) -> Bool {
+        guard let passive = claim.passive,
+              passive.observerEndpoint == observerEndpoint,
+              queueEpoch == nil || passive.receipt.queueEpoch == queueEpoch
+        else { return false }
+        switch cause {
+        case let .wakeMessage(occurrence):
+            return claim.overseerMessage?.occurrence == occurrence
+                && passive.receipt.deliveredOverseerMessageOccurrences.contains(occurrence)
+        case let .wakeAttention(occurrence):
+            return passive.receipt.deliveredAttentionOccurrences.contains(occurrence)
+        case let .wakeRoutineStatus(reference, targetSessionID):
+            return passive.receipt.deliveredStatuses.contains {
+                $0.reference == reference && $0.targetEndpoint.sessionID == targetSessionID
+            }
+        case .directSend, .directSteer, .directCompact, .directRespond:
+            return false
+        }
+    }
+
+    /// Performs the single atomic debit for an automatic wake and settles any exhaustion/storage
+    /// refusal cleanly on the execution runtime. Returns the bound claim on success, or `nil` if
+    /// the wake was refused and cancelled.
+    static func debitAndBindAutoWake(
+        runtime: AgentSessionLinkExecutionRuntime,
+        session: AgentTabSession,
+        wakeID: UUID,
+        endpoint: DomainAgentSessionLinkEndpointIdentity,
+        claim: AgentSessionLinkOutboundPromptClaim
+    ) async -> AgentSessionLinkOutboundPromptClaim? {
+        switch await debitAutoWakeIfNeeded(
+            runtime: runtime, session: session, wakeID: wakeID, endpoint: endpoint, claim: claim
+        ) {
+        case let .proceed(bound):
+            return bound
+        case .exhausted:
+            runtime.abandonAgentSessionLinkPromptClaim(claim)
+            session.oversight.autoWakeReevaluationOwed = true
+            runtime.agentSessionLinkRecordPhysicalDispatchNotAttempted(for: session, dispatchID: claim.dispatchID)
+            if session.oversight.pendingAutoWake?.wakeID == wakeID {
+                runtime.cancelAgentSessionLinkAutoWake(for: endpoint, reason: .turnBudgetExhausted)
+            }
+            return nil
+        case .unavailable:
+            runtime.abandonAgentSessionLinkPromptClaim(claim)
+            runtime.agentSessionLinkRecordPhysicalDispatchNotAttempted(for: session, dispatchID: claim.dispatchID)
+            if session.oversight.pendingAutoWake?.wakeID == wakeID {
+                runtime.cancelAgentSessionLinkAutoWake(for: endpoint, reason: .turnBudgetUnavailable)
+            }
+            return nil
+        }
+    }
+
+    static func applyPayingCauseSelection(
+        to attempt: inout AgentSessionLinkAutoWakeAttempt,
+        snapshot: AgentSessionLinkPassiveStatusNotices.Snapshot,
+        admittingRoutineStatusCauses: [(reference: DomainAgentSessionLinkReference, targetSessionID: UUID)],
+        observerSessionID: UUID
+    ) -> Bool {
+        let effectiveLimit = AgentSessionLinkRuntimeBridge.shared.turnBudget.effectiveLimit()
+        attempt.admittedTurnLimit = effectiveLimit
+        guard effectiveLimit > 0 else {
+            attempt.payingTurnBudgetPair = nil
+            attempt.payingTurnBudgetPeerSessionID = nil
+            attempt.payingTurnBudgetCause = nil
+            return true
+        }
+        guard let paying = selectPayingCause(
+            basis: attempt.admissionBasis,
+            snapshot: snapshot,
+            admittingRoutineStatusCauses: admittingRoutineStatusCauses,
+            observerSessionID: observerSessionID
+        ) else { return false }
+        attempt.payingTurnBudgetPair = paying.pair
+        attempt.payingTurnBudgetPeerSessionID = paying.peerSessionID
+        attempt.payingTurnBudgetCause = paying.cause
+        return true
+    }
+
+    /// Performs the single atomic debit for an automatic wake after readiness and claim reservation,
+    /// immediately before starting or resuming provider work. Never double-charges a reentry.
+    static func debitAutoWakeIfNeeded(
+        runtime: AgentSessionLinkExecutionRuntime,
+        session: AgentTabSession,
+        wakeID: UUID,
+        endpoint: DomainAgentSessionLinkEndpointIdentity,
+        claim: AgentSessionLinkOutboundPromptClaim
+    ) async -> WakeDebitOutcome {
+        guard let attempt = session.oversight.pendingAutoWake,
+              attempt.wakeID == wakeID,
+              !attempt.isManual,
+              !attempt.isPeriodic
+        else {
+            return .proceed(claim)
+        }
+        if let existingDebit = attempt.committedTurnBudgetDebit ?? claim.turnBudgetDebit {
+            let bound = runtime.agentSessionLinkPromptClaimStore.attachTurnBudgetDebit(existingDebit, to: claim) ?? claim
+            return .proceed(bound)
+        }
+        let turnBudget = AgentSessionLinkRuntimeBridge.shared.turnBudget
+        guard turnBudget.effectiveLimit() > 0 else {
+            return .proceed(claim)
+        }
+        guard let pair = attempt.payingTurnBudgetPair,
+              let cause = attempt.payingTurnBudgetCause
+        else {
+            // Limit was enabled after admission basis froze with no paying pair; reevaluate cleanly.
+            return .exhausted
+        }
+        let outcome = await turnBudget.spendTurn(
+            pair: pair,
+            logicalDispatchID: claim.dispatchID.rawValue,
+            cause: cause
+        )
+        switch outcome {
+        case .unlimited:
+            return .proceed(claim)
+        case let .debited(debit):
+            if var current = session.oversight.pendingAutoWake, current.wakeID == wakeID {
+                current.committedTurnBudgetDebit = debit
+                session.oversight.pendingAutoWake = current
+            }
+            let bound = runtime.agentSessionLinkPromptClaimStore.attachTurnBudgetDebit(debit, to: claim) ?? claim
+            return .proceed(bound)
+        case .exhausted:
+            return .exhausted
+        case .deletedSession, .unavailable:
+            return .unavailable
+        }
+    }
+
+    /// Synchronous local-release check for notification auto-wakes at physical acquisition and
+    /// provider-input handoff (including accepted replay).
+    static func validateWakeAtLocalRelease(
+        claim: AgentSessionLinkOutboundPromptClaim,
+        attempt: AgentSessionLinkAutoWakeAttempt?,
+        isAcceptedReplay: Bool
+    ) -> Bool {
+        let turnBudget = AgentSessionLinkRuntimeBridge.shared.turnBudget
+        guard turnBudget.effectiveLimit() > 0 else {
+            return true
+        }
+        if attempt?.isManual == true || attempt?.isPeriodic == true {
+            return true
+        }
+        guard let debit = attempt?.committedTurnBudgetDebit ?? claim.turnBudgetDebit else {
+            return false
+        }
+        guard debit.logicalDispatchID == claim.dispatchID.rawValue else {
+            return false
+        }
+        // An accepted replay or reentry cannot substitute a different cause for the committed debit.
+        if let observerEndpoint = claim.observerEndpoint {
+            let expectedEpoch = isAcceptedReplay ? nil : attempt?.queueEpoch
+            guard claimContainsPayingCause(
+                claim,
+                cause: debit.cause,
+                observerEndpoint: observerEndpoint,
+                queueEpoch: expectedEpoch
+            ) else {
+                return false
+            }
+        }
+        return true
+    }
+
+    // MARK: - Mixed-Batch Message Eligibility Policy
+
+    struct ClaimMessagePolicy {
+        let allowsOverseerMessages: Bool
+        let allowedSourceSessionID: UUID?
+    }
+
+    /// Determines whether queued cross-session messages may be rendered into this dispatch when
+    /// `automaticLinkTurnLimit > 0`:
+    /// - Limit off (`0`): unchanged (all authorized messages allowed).
+    /// - Periodic wake: defer queued message text + receipt without acknowledgment.
+    /// - Manual `Wake now`: allow all authorized messages without charge.
+    /// - Automatic notification wake: allow at most one queued message, ONLY from the paying pair.
+    /// - Proven local user turn: allow authorized pending content without charge.
+    /// - External start / provider continuation / unknown provenance: defer queued messages.
+    static func messagePolicyForClaim(
+        session: AgentTabSession,
+        effectiveID: AgentSessionLinkPromptDispatchID,
+        periodicAttempt: AgentSessionLinkAutoWakeAttempt?
+    ) -> ClaimMessagePolicy {
+        guard !session.isExcludedFromOverseerMessages else {
+            return ClaimMessagePolicy(allowsOverseerMessages: false, allowedSourceSessionID: nil)
+        }
+        guard AgentSessionLinkRuntimeBridge.shared.turnBudget.effectiveLimit() > 0 else {
+            return ClaimMessagePolicy(allowsOverseerMessages: true, allowedSourceSessionID: nil)
+        }
+        if periodicAttempt != nil {
+            return ClaimMessagePolicy(allowsOverseerMessages: false, allowedSourceSessionID: nil)
+        }
+        if let wakeID = effectiveID.autoWakeID,
+           let attempt = session.oversight.pendingAutoWake,
+           attempt.wakeID == wakeID
+        {
+            if attempt.isManual {
+                return ClaimMessagePolicy(allowsOverseerMessages: true, allowedSourceSessionID: nil)
+            }
+            if let payingPeer = attempt.payingTurnBudgetPeerSessionID {
+                return ClaimMessagePolicy(allowsOverseerMessages: true, allowedSourceSessionID: payingPeer)
+            }
+            if let debit = attempt.committedTurnBudgetDebit,
+               let observerID = session.activeAgentSessionID,
+               let peerID = debit.pair.otherSessionID(from: observerID)
+            {
+                return ClaimMessagePolicy(allowsOverseerMessages: true, allowedSourceSessionID: peerID)
+            }
+            return ClaimMessagePolicy(allowsOverseerMessages: false, allowedSourceSessionID: nil)
+        }
+        if isProvenLocalUserTurn(session) {
+            return ClaimMessagePolicy(allowsOverseerMessages: true, allowedSourceSessionID: nil)
+        }
+        return ClaimMessagePolicy(allowsOverseerMessages: false, allowedSourceSessionID: nil)
+    }
+
+    /// True only when the current non-wake turn is positively identified as a local-composer user
+    /// submission (active composer candidate for the current start/stop fence, or the latest item
+    /// settled with `.localComposer` provenance and no pending MCP follow-up).
+    static func isProvenLocalUserTurn(_ session: AgentTabSession) -> Bool {
+        let currentFence = AgentRunStartStopFence(session: session)
+        if session.localComposerCandidates.values.contains(where: { $0.fence == currentFence }) {
+            return true
+        }
+        guard !session.mcpFollowUpRunPending,
+              let lastItem = session.items.last,
+              lastItem.kind == .user,
+              lastItem.userInputOrigin == .localComposer,
+              !lastItem.hasNonLocalProvenance
+        else {
+            return false
+        }
+        return true
+    }
+
+    // MARK: - Live Policy Reevaluation on Execution Runtime
+
+    static func handleTurnBudgetLimitChanged(
+        runtime: AgentSessionLinkExecutionRuntime,
+        newLimit: Int
+    ) {
+        let turnBudget = AgentSessionLinkRuntimeBridge.shared.turnBudget
+        for session in runtime.sessions.values {
+            guard runtime.commands.isAvailable(), runtime.scope?.isRetiring == false,
+                  let sessionID = session.activeAgentSessionID,
+                  let endpoint = runtime.agentSessionLinkObserverEndpoint(tabID: session.tabID)
+            else { continue }
+            if newLimit > 0,
+               let attempt = session.oversight.pendingAutoWake,
+               !attempt.isManual,
+               !attempt.isPeriodic,
+               attempt.phase != .dispatching,
+               attempt.phase != .cancelledBeforeDispatch,
+               attempt.committedTurnBudgetDebit == nil
+            {
+                let becameHeld = attempt.payingTurnBudgetPair.map { turnBudget.isKnownHeld(pair: $0) } ?? true
+                if attempt.admittedTurnLimit == 0 || becameHeld || turnBudget.isStorageUnavailable {
+                    session.oversight.autoWakeReevaluationOwed = true
+                    runtime.cancelAgentSessionLinkAutoWake(for: attempt.observerEndpoint, reason: .eligibilityLost)
+                }
+            }
+            if let snapshot = runtime.agentSessionLinkCurrentPassiveSnapshot(for: endpoint) {
+                runtime.agentSessionLinkNoteAutoWakeOpportunity(snapshot, endpoint: endpoint)
+            }
+        }
+    }
+}
+
+// MARK: - Bridge Coordination Helpers (kept outside AgentSessionLinkRuntimeBridge*.swift)
+
+@MainActor
+extension AgentSessionLinkRuntimeBridge {
+    /// Active live pairs from the bridge's in-memory bookkeeping/catalog (never walks saved links).
+    func activeTurnBudgetLivePairs() -> Set<DomainAgentSessionLinkPairKey> {
+        var pairs = Set<DomainAgentSessionLinkPairKey>()
+        for entry in bookkeepingByReference.values {
+            if let pair = DomainAgentSessionLinkPairKey(
+                entry.observerEndpoint.sessionID,
+                entry.targetEndpoint.sessionID
+            ) {
+                pairs.insert(pair)
+            }
+        }
+        if let catalog = menuCatalog {
+            for (endpoint, inputs) in catalog.inputs {
+                for item in inputs.outbound.items {
+                    if let pair = DomainAgentSessionLinkPairKey(endpoint.sessionID, item.targetSessionID) {
+                        pairs.insert(pair)
+                    }
+                }
+                for item in inputs.inbound.items {
+                    if let pair = DomainAgentSessionLinkPairKey(endpoint.sessionID, item.observerSessionID) {
+                        pairs.insert(pair)
+                    }
+                }
+                for peer in inputs.messagesPeers {
+                    if let pair = DomainAgentSessionLinkPairKey(endpoint.sessionID, peer.peerEndpoint.sessionID) {
+                        pairs.insert(pair)
+                    }
+                }
+            }
+        }
+        for entry in pendingSendState.entries.values {
+            if let pair = DomainAgentSessionLinkPairKey(
+                entry.observerEndpoint.sessionID,
+                entry.targetSessionID
+            ) {
+                pairs.insert(pair)
+            }
+        }
+        return pairs
+    }
+
+    func refreshTurnBudgetPresentation(forSessionIDs sessionIDs: Set<UUID>) {
+        guard !isFrozenForTermination, !sessionIDs.isEmpty else { return }
+        if let catalog = menuCatalog {
+            let endpoints = catalog.endpoints.filter { sessionIDs.contains($0.sessionID) }
+            if !endpoints.isEmpty {
+                requestMonitorProjectionRefresh(forExactObserverEndpoints: endpoints)
+            }
+        }
+    }
+
+    func handleTurnBudgetCapacityRestored(
+        pairs: Set<DomainAgentSessionLinkPairKey>,
+        sessionIDs: Set<UUID>
+    ) {
+        guard !isFrozenForTermination else { return }
+        refreshTurnBudgetPresentation(forSessionIDs: sessionIDs)
+        notePendingSendTurnBudgetReleased(forPairs: pairs)
+        republishPassiveNoticesForTurnBudget(sessionIDs: sessionIDs)
+    }
+
+    func handleTurnBudgetPolicyChanged(newLimit: Int, previousLimit: Int) {
+        guard !isFrozenForTermination else { return }
+        if let catalog = menuCatalog, !catalog.endpoints.isEmpty {
+            requestMonitorProjectionRefresh(forExactObserverEndpoints: catalog.endpoints)
+        }
+        if newLimit == 0 || (previousLimit > 0 && newLimit > previousLimit) {
+            notePendingSendTurnBudgetReleased(forPairs: nil)
+            republishPassiveNoticesForTurnBudget(sessionIDs: nil)
+        }
+    }
+
+    /// One-click Resume entry point called by `AgentMonitorPopoverView`.
+    func resumeTurnBudget(
+        pair: DomainAgentSessionLinkPairKey,
+        expectedRevision: Int64,
+        expectedUsed: Int
+    ) async -> AgentSessionLinkTurnBudgetCoordinator.ResumeOutcome {
+        guard !isFrozenForTermination else { return .unavailable }
+        return await turnBudget.resumePair(
+            pair: pair,
+            expectedRevision: expectedRevision,
+            expectedUsed: expectedUsed
+        )
+    }
+
+    func notePendingSendTurnBudgetReleased(forPairs pairs: Set<DomainAgentSessionLinkPairKey>?) {
+        let references = pendingSendState.entries.compactMap { reference, entry -> DomainAgentSessionLinkReference? in
+            if let pairs {
+                guard let pair = DomainAgentSessionLinkPairKey(
+                    entry.observerEndpoint.sessionID,
+                    entry.targetSessionID
+                ), pairs.contains(pair) else { return nil }
+            }
+            return reference
+        }
+        for reference in references {
+            notePendingSendTrigger(
+                on: reference,
+                releasing: AgentSessionLinkPendingSend.parkReasonsReleasedByTurnBudget
+            )
+        }
+    }
+
+    private func republishPassiveNoticesForTurnBudget(sessionIDs: Set<UUID>?) {
+        guard let host else { return }
+        for (endpoint, reducer) in passiveNoticesByObserver {
+            if let sessionIDs, !sessionIDs.contains(endpoint.sessionID) { continue }
+            host.agentSessionLinkPublishPassiveStatusNotices(reducer.snapshot, to: endpoint)
+        }
+    }
+}

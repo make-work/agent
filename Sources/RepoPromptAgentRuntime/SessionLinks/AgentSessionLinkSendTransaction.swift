@@ -178,6 +178,8 @@ package enum AgentSessionLinkSendCommitOutcome: Equatable {
     case managementRevoked
     case unknownReservation
     case shuttingDown
+    case turnBudgetExhausted
+    case turnBudgetUnavailable
 
     package init(_ disposition: DomainAgentSessionLinkSendCommitDisposition) {
         switch disposition {
@@ -194,6 +196,8 @@ package enum AgentSessionLinkSendCommitOutcome: Equatable {
         switch self {
         case .shuttingDown: .shuttingDown
         case .managementRevoked: .managementRevoked
+        case .turnBudgetExhausted: .turnBudgetExhausted
+        case .turnBudgetUnavailable: .turnBudgetUnavailable
         case .committed, .linkRevoked, .unknownReservation: .linkRevoked
         }
     }
@@ -258,6 +262,10 @@ package enum AgentSessionLinkSendFailure: String, Equatable, Error {
     /// RepoPrompt could not learn whether the provider accepted the managed `steer`. The attributed
     /// row may still be in flight, so the key is spent and the target must be read before retrying.
     case steerUnconfirmed = "steer_unconfirmed"
+    /// The linked pair reached its configured automatic turn limit. Wait for the user to resume.
+    case turnBudgetExhausted = "turn_budget_exhausted"
+    /// Automatic turn budget storage or schema is unavailable while a positive limit is enabled.
+    case turnBudgetUnavailable = "turn_budget_unavailable"
 
     package init(_ reason: AgentSessionLinkDeliveryReadiness.BlockReason) {
         switch reason {
@@ -330,7 +338,8 @@ package enum AgentSessionLinkSendFailure: String, Equatable, Error {
              .endpointPostTarget, .endpointPostWindow, .endpointPostReadiness,
              .linkRevoked, .persistenceIndeterminate, .targetRestoreUnavailable, .targetCreationIncomplete,
              .workflowUnavailable, .shuttingDown, .managementRevoked, .steerUnconfirmed, .notSupported, .targetStopped, .targetSubscriptionReadOnly,
-             .providerSwitchUnconfirmed, .providerHandoverDoesNotFit, .providerHandoverNeedsReview:
+             .providerSwitchUnconfirmed, .providerHandoverDoesNotFit, .providerHandoverNeedsReview,
+             .turnBudgetExhausted, .turnBudgetUnavailable:
             false
         }
     }
@@ -403,6 +412,12 @@ package enum AgentSessionLinkSendFailure: String, Equatable, Error {
         case .steerUnconfirmed:
             "RepoPrompt could not confirm whether the provider accepted the steer. This "
                 + "idempotency_key is spent. Read the session before steering again."
+        case .turnBudgetExhausted:
+            "This linked pair reached its automatic turn limit and is on hold. Wait for the user "
+                + "to click Resume in either session's link inspector or send a message before trying again."
+        case .turnBudgetUnavailable:
+            "Automatic turn limit storage is unavailable. Wait for the user to resolve the "
+                + "storage warning or disable the limit in Settings."
         }
     }
 }

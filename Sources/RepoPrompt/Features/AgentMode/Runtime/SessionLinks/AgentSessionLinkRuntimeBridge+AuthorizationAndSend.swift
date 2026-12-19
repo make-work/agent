@@ -1104,26 +1104,16 @@ extension AgentSessionLinkRuntimeBridge {
                 target: target.lease.target
             )
         }
-        let authority = authority
+        let debitBox = AgentSessionLinkTurnBudgetWiring.DebitBox()
+        let paidReference = target.lease.reference
+        defer { if debitBox.hasDebit { AgentSessionLinkTurnBudgetWiring.unregisterPaidDirectTransaction(paidReference) } }
         let commitAuthorization: @MainActor () async -> AgentSessionLinkSendCommitOutcome = {
-            // A queued drain's cancellation cutoff, taken synchronously on the bridge's main
-            // actor immediately before the authority hop. Refusing here is indistinguishable
-            // from losing the authority race: nothing is staged yet, so the delivery unwinds
-            // with no transcript mutation at all.
-            if let commitFence, !commitFence.willCommit() {
-                return .linkRevoked
-            }
-            let outcome = await AgentSessionLinkSendCommitOutcome(
-                authority.commitSendAuthorization(
-                    reservation: reservation,
-                    linkGeneration: reservation.linkGeneration,
-                    requiresManagement: requiresManagement
-                )
+            await AgentSessionLinkTurnBudgetWiring.commitSendAuthorization(
+                bridge: self, observerSessionID: target.lease.observer.sessionID,
+                targetSessionID: target.lease.target.sessionID, reservation: reservation,
+                idempotencyKey: idempotencyKey, causeKind: delivery == .managedSteer ? .steer : .send,
+                requiresManagement: requiresManagement, commitFence: commitFence, debitBox: debitBox
             )
-            if outcome == .committed {
-                commitFence?.didCommit()
-            }
-            return outcome
         }
         let outcome: AgentSessionLinkSendTransactionOutcome = switch delivery {
         case .attributedSend:
@@ -1314,17 +1304,19 @@ extension AgentSessionLinkRuntimeBridge {
                 target: target.lease.target
             )
         }
-        let authority = authority
+        let debitBox = AgentSessionLinkTurnBudgetWiring.DebitBox()
+        let paidReference = target.lease.reference
+        defer { if debitBox.hasDebit { AgentSessionLinkTurnBudgetWiring.unregisterPaidDirectTransaction(paidReference) } }
         let outcome = await host.agentSessionLinkPerformCompact(
             to: target.candidate,
             request: request,
             liveness: liveness,
             commitAuthorization: {
-                await AgentSessionLinkSendCommitOutcome(
-                    authority.commitSendAuthorization(
-                        reservation: reservation,
-                        linkGeneration: reservation.linkGeneration
-                    )
+                await AgentSessionLinkTurnBudgetWiring.commitSendAuthorization(
+                    bridge: self, observerSessionID: target.lease.observer.sessionID,
+                    targetSessionID: target.lease.target.sessionID, reservation: reservation,
+                    idempotencyKey: idempotencyKey, causeKind: .compact,
+                    requiresManagement: false, commitFence: nil, debitBox: debitBox
                 )
             }
         )

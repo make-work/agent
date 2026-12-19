@@ -62,6 +62,7 @@ final class AgentSessionLinkExecutionRuntime {
     var activeMCPToolProbe: (@MainActor (UUID) -> Bool)?
 
     private var automaticWakePauseObservation: AnyCancellable?
+    private var automaticLinkTurnLimitObservation: AnyCancellable?
 
     init(scope: AgentSessionRuntimeStore.Scope, routeID: Int, commands: Commands, diagnostics: any AgentSessionLinkCatalogEventSink) {
         self.scope = scope
@@ -70,6 +71,12 @@ final class AgentSessionLinkExecutionRuntime {
         catalogDiagnosticsSink = diagnostics
         automaticWakePauseObservation = GlobalSettingsStore.shared.automaticWakePauseChanges.sink { [weak self] paused in
             MainActor.assumeIsolated { self?.agentSessionLinkAutomaticWakePauseDidChange(paused) }
+        }
+        automaticLinkTurnLimitObservation = GlobalSettingsStore.shared.automaticLinkTurnLimitChanges.sink { [weak self] limit in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                AgentSessionLinkTurnBudgetWiring.handleTurnBudgetLimitChanged(runtime: self, newLimit: limit)
+            }
         }
     }
 
