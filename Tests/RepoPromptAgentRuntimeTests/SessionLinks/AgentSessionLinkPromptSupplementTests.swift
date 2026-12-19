@@ -3243,7 +3243,8 @@ extension AgentSessionLinkPromptClaimStoreTests {
             let routine = try XCTUnwrap(store.claim(dispatchID: dispatch, epoch: epoch, inventory: live, passiveNotices: batch, routineQuietMode: epoch.providerContext.quietMode, render: render))
             let supports = provider.quietMode != nil
             XCTAssertEqual(routine.routineQuietMode, provider.quietMode)
-            XCTAssertEqual(routine.fragment.contains("reply with exactly [rp:noop]"), provider == .antigravity)
+            XCTAssertEqual(routine.fragment.contains("This replaces earlier routine wake instructions. If no action or reply is needed, call self_noop once and end without text."), provider == .antigravity)
+            XCTAssertFalse(routine.fragment.contains("[rp:noop]"))
             XCTAssertEqual(routine.fragment.contains("Nothing needed? Call self_noop."), provider == .codexExec)
             XCTAssertEqual(routine.fragment.contains("Nothing needed? Call self_noop, then reply briefly."), provider == .claudeCode)
             XCTAssertFalse(ordinary.fragment.contains("Nothing needed? Call self_noop"))
@@ -3303,24 +3304,26 @@ extension AgentSessionLinkPromptClaimStoreTests {
         XCTAssertNil(AgentSessionLinkPrompts.periodicQuietSuffix(for: .unselected, after: nil))
     }
 
-    func testQuietModeMismatchAndProviderEpochRebaseNeverReuseTokenCopy() throws {
+    func testLostOfferAndProviderEpochRebaseNeverReuseAntigravityCopy() throws {
         let store = AgentSessionLinkOutboundPromptClaimStore()
         let live = inventory(revision: 1, targetCount: 1)
         let batch = passiveSnapshot(linkSetRevision: 1, targetIDs: [grantedTargetID(0)])
         let dispatch = AgentSessionLinkPromptDispatchID.autoWake(wakeID: UUID())
         let antigravity = AgentSessionLinkPromptEpoch(endpoint: endpoint, allowsSupplement: true, providerContext: .antigravity)
-        let token = try XCTUnwrap(store.claim(dispatchID: dispatch, epoch: antigravity, inventory: live, passiveNotices: batch, routineQuietMode: .exactZeroToolToken, render: render))
-        XCTAssertEqual(token.routineQuietMode, .exactZeroToolToken)
-        let mismatch = try XCTUnwrap(store.claim(dispatchID: dispatch, epoch: antigravity, inventory: live, passiveNotices: batch, routineQuietMode: .selfNoopTool, render: render))
-        XCTAssertNil(mismatch.routineQuietMode)
-        XCTAssertFalse(mismatch.fragment.contains("reply with exactly [rp:noop]"))
-        XCTAssertNotEqual(token, mismatch)
+        let offered = try XCTUnwrap(store.claim(dispatchID: dispatch, epoch: antigravity, inventory: live, passiveNotices: batch, routineQuietMode: .selfNoopTool, render: render))
+        XCTAssertEqual(offered.routineQuietMode, .selfNoopTool)
+        XCTAssertTrue(offered.fragment.contains("end without text."))
+        let withdrawn = try XCTUnwrap(store.claim(dispatchID: dispatch, epoch: antigravity, inventory: live, passiveNotices: batch, render: render))
+        XCTAssertNil(withdrawn.routineQuietMode)
+        XCTAssertFalse(withdrawn.fragment.contains("self_noop"))
+        XCTAssertEqual(offered.passive?.receipt, withdrawn.passive?.receipt)
+        XCTAssertEqual(store.claim(dispatchID: dispatch, epoch: antigravity, inventory: live, passiveNotices: batch, routineQuietMode: .selfNoopTool, render: render), offered)
         let claude = AgentSessionLinkPromptEpoch(endpoint: endpoint, allowsSupplement: true, providerContext: .claudeCode)
         let legacy = try XCTUnwrap(store.claim(dispatchID: dispatch, epoch: claude, inventory: live, passiveNotices: batch, routineQuietMode: .selfNoopTool, render: render))
         XCTAssertEqual(legacy.routineQuietMode, .selfNoopTool)
-        XCTAssertFalse(legacy.fragment.contains("reply with exactly [rp:noop]"))
+        XCTAssertFalse(legacy.fragment.contains("end without text."))
         XCTAssertTrue(legacy.fragment.contains("Nothing needed? Call self_noop, then reply briefly."))
-        XCTAssertNotEqual(token.epochToken, legacy.epochToken)
+        XCTAssertNotEqual(offered.epochToken, legacy.epochToken)
     }
 
     func testActuallyRenderedAttentionDisqualifiesWhileOmittedAttentionDoesNot() throws {
@@ -3450,8 +3453,10 @@ extension AgentSessionLinkPromptClaimStoreTests {
                         let fits = provider != .antigravity || before.fragment.utf8.count + literal.utf8.count + 1 <= AgentSessionLinkPrompts.maximumRenderedBytes
                         let qualifies = fits && AgentSessionLinkPrompts.supportsQuietCheckIn(provider) && (basis == "routine" || basis == "overflow")
                         if provider == .antigravity {
-                            XCTAssertEqual(before.passive?.receipt, after.passive?.receipt, "Token copy may only use spare budget")
-                            XCTAssertEqual(after.routineQuietMode, qualifies ? .exactZeroToolToken : nil)
+                            XCTAssertEqual(before.passive?.receipt, after.passive?.receipt, "The hint may only use spare budget")
+                            XCTAssertEqual(before.membership, after.membership)
+                            XCTAssertEqual(after.routineQuietMode, qualifies ? .selfNoopTool : nil)
+                            XCTAssertEqual(after.fragment.components(separatedBy: literal).count - 1, qualifies ? 1 : 0)
                         }
                         XCTAssertEqual(
                             after.fragment.components(separatedBy: codexLiteral).count - 1,

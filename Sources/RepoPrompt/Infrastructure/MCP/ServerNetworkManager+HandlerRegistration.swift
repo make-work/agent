@@ -309,12 +309,11 @@ extension ServerNetworkManager {
         #if DEBUG
             if let runID {
                 let connectionID = incarnation.connectionID
-                let receipt = RunCatalogListReceipt(socket: incarnation, runID: runID)
                 debugRecordRunRoutingEvent(
                     runID: runID, event: "catalog_list_sample_rejected", connectionID: connectionID,
                     fields: [
                         "stage": stage,
-                        "has_successful_list": String(runCatalogListSuccessByConnectionID[connectionID] == receipt)
+                        "has_successful_list": String(runCatalogListSuccessByConnectionID[connectionID]?.matches(incarnation, runID: runID) == true)
                     ]
                 )
             }
@@ -442,8 +441,7 @@ extension ServerNetworkManager {
         else {
             return try await listToolsOnce(incarnation: incarnation)
         }
-        let receipt = RunCatalogListReceipt(socket: incarnation, runID: runID)
-        guard runCatalogListSuccessByConnectionID[connectionID] != receipt else {
+        guard runCatalogListSuccessByConnectionID[connectionID]?.matches(incarnation, runID: runID) != true else {
             return try await listToolsOnce(incarnation: incarnation)
         }
 
@@ -453,7 +451,7 @@ extension ServerNetworkManager {
                 && runPolicyStateByRunID[runID]?.admissionRevision == admissionRevision
                 && pendingPolicyApplicationIDByRunID[runID] == nil
                 && pendingPolicyApplicationIDByConnectionID[connectionID] == nil
-                && runCatalogListSuccessByConnectionID[connectionID] != receipt
+                && runCatalogListSuccessByConnectionID[connectionID]?.matches(incarnation, runID: runID) != true
         }
 
         // Approval and link activation can invalidate consecutive first-list samples. Give this
@@ -559,13 +557,16 @@ extension ServerNetworkManager {
             let actualSelfNoop = completed.result.tools.filter { $0.name == MCPWindowToolName.selfNoop }
             if let runID = completed.runID, let observation = runCatalogObservationByRunID[runID],
                observation.routeToken == completed.shapingRoute,
-               let observed = observation.returnedCatalog?[MCPWindowToolName.selfNoop], observed != actualSelfNoop
+               let observed = observation.projection.returnedSelfNoop, observed != actualSelfNoop
             {
                 throw MCPError.internalError(Self.runCatalogNotReadyDetail)
             }
         }
         if let route = completed.shapingRoute {
             runCatalogListSuccessByConnectionID[incarnation.connectionID] = .init(socket: incarnation, runID: route.runID)
+        } else {
+            // Even a list returned in the route-less interval replaces the client's prior offer.
+            runCatalogListSuccessByConnectionID.removeValue(forKey: incarnation.connectionID)
         }
         return completed.result
     }

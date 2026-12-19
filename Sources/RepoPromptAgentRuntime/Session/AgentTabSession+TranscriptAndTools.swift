@@ -211,9 +211,62 @@ package extension AgentTabSession {
         return true
     }
 
+    /// Peer disclosure uses only live full-detail source, never the UI window or canonical preview.
+    /// The staged suffix stays indexed: losing a candidate needs no edit or second invalidation.
+    var latestPeerAssistantText: String? {
+        let end = quietDisplayCandidate.map { quietSourceSuffix(in: items, startKey: $0.startKey).startIndex } ?? items.endIndex
+        guard let position = peerAssistantPositions.integerLessThan(end) else { return nil }
+        return items[position].text
+    }
+
+    nonisolated static func isFinishedPeerAssistant(_ item: AgentChatItem) -> Bool {
+        (item.kind == .assistant || item.kind == .assistantInline) && !item.isStreaming
+            && item.text.rangeOfCharacter(from: CharacterSet.whitespacesAndNewlines.inverted) != nil
+    }
+
+    private func updatePeerAssistantPosition(_ item: AgentChatItem, at index: Int) {
+        if Self.isFinishedPeerAssistant(item) { peerAssistantPositions.insert(index) }
+        else { peerAssistantPositions.remove(index) }
+    }
+
+    /// Only structural source replacements and stamping carry quiet certificates. Group
+    /// stamped positions by the turn's request (or leading requestless row) without storing bodies.
+    private func rebuildPeerAssistantPositions() {
+        peerAssistantPositions.removeAll()
+        stampedPeerAssistantPositions.removeAll()
+        guard var turnID = items.first?.id else { return }
+        for (index, item) in items.enumerated() {
+            if item.kind == .user { turnID = item.id }
+            guard Self.isFinishedPeerAssistant(item) else { continue }
+            peerAssistantPositions.insert(index)
+            if item.quietCheckInWakeID != nil { stampedPeerAssistantPositions[turnID, default: []].insert(index) }
+        }
+        reconcileStampedPeerAssistantPositions()
+    }
+
+    func reconcileStampedPeerAssistantPositions() {
+        guard !stampedPeerAssistantPositions.isEmpty else { return }
+        // The full-tier projection checks the completed local carrier without visiting activities.
+        // A stamp alone (missing, revoked, or malformed carrier) must stay visible.
+        var remaining = stampedPeerAssistantPositions
+        for turn in transcript.turns.reversed() where turn.retentionTier == .full {
+            guard let positions = remaining.removeValue(forKey: turn.id) else { continue }
+            if AgentTranscriptIO.quietLocalProjectionTurn(turn).quietLocal != nil {
+                peerAssistantPositions.subtract(positions)
+            } else {
+                peerAssistantPositions.formUnion(positions)
+            }
+            if remaining.isEmpty { break }
+        }
+        for positions in remaining.values {
+            peerAssistantPositions.formUnion(positions)
+        }
+    }
+
     func rebuildSourceItemDerivedState(payloadUpdate: SourceItemPayloadUpdate = .rebuildFromSource) {
         repairStoredSourceItemsIfNeeded(diagnosticContext: "rebuildSourceItemDerivedState")
         syncNextSequenceIndexFromItems()
+        rebuildPeerAssistantPositions()
         liveItemIDs = Set(items.map(\.id))
         switch payloadUpdate {
         case .rebuildFromSource:
@@ -344,6 +397,12 @@ package extension AgentTabSession {
         // One inout access publishes one complete array, not per-member @Published updates.
         applyStamps(to: &items)
         suppressSourceItemsChanged = false
+        for index in indices {
+            peerAssistantPositions.remove(index)
+            if Self.isFinishedPeerAssistant(items[index]) {
+                stampedPeerAssistantPositions[turnID, default: []].insert(index)
+            }
+        }
         transcript.turns[turnIndex].quietLocal = AgentTranscriptQuietLocalTurn(
             summary: nil, conclusionActivityID: baseline.conclusionActivityID, completedAt: baseline.completedAt
         )
@@ -505,16 +564,14 @@ package extension AgentTabSession {
         let after = quietSourceSuffix(in: replacement, startKey: start)
         guard before.count == after.count else { return false }
         // Retention can trim older rows while ACP is still awaiting the marker receipt.
-        // A zero-tool wake has no declaration to compact. Its entire suffix must survive intact.
-        if quietLedger.quietMode(owner: owner) == .exactZeroToolToken {
-            return before.elementsEqual(after)
-        }
+        let acp = quietLedger.provider(owner: owner) == .antigravity
         var compactedDeclaration = false
         let preservesMembership = zip(before, after).allSatisfy { previous, current in
             if previous == current { return true }
             // The declaration was proved at ingress. Summary retention must not erase that
             // proof, but it cannot change the invocation, outcome, or source membership.
-            guard previous.kind == .toolResult, previous.toolName == MCPWindowToolName.selfNoop,
+            guard !acp || previous.id == quietLedger.acpRow(owner: owner)?.id,
+                  previous.kind == .toolResult, previous.toolName == MCPWindowToolName.selfNoop,
                   previous.toolIsError != true, previous.toolResultJSON != nil,
                   let sanitized = AgentToolResultPersistencePolicy.sanitizedToolResult(for: previous),
                   sanitized.shouldRetainEphemeralRawPayload, sanitized.resultJSON != nil,
@@ -526,7 +583,7 @@ package extension AgentTabSession {
             compactedDeclaration = true
             return true
         }
-        return preservesMembership && compactedDeclaration
+        return preservesMembership && (acp || compactedDeclaration)
     }
 
     @discardableResult
@@ -742,6 +799,7 @@ package extension AgentTabSession {
         items.append(newItem)
         suppressSourceItemsChanged = false
         reconcileIncrementalEphemeralPayload(previousItem: nil, updatedItem: newItem)
+        updatePeerAssistantPosition(newItem, at: appendedIndex)
         appendToolCorrelationIndexes(for: newItem, at: appendedIndex)
         finishIncrementalSourceItemsMutation(.append(index: appendedIndex, itemKind: newItem.kind))
         if newItem.kind == .user {
@@ -794,6 +852,13 @@ package extension AgentTabSession {
         suppressSourceItemsChanged = false
         nextSequenceIndex = max(nextSequenceIndex, updatedItem.sequenceIndex + 1)
         reconcileIncrementalEphemeralPayload(previousItem: previousItem, updatedItem: updatedItem)
+        if previousItem.kind == .user || updatedItem.kind == .user
+            || previousItem.quietCheckInWakeID != updatedItem.quietCheckInWakeID
+        {
+            rebuildPeerAssistantPositions()
+        } else {
+            updatePeerAssistantPosition(updatedItem, at: index)
+        }
         updateToolCorrelationIndexes(previousItem: previousItem, updatedItem: updatedItem, at: index)
         finishIncrementalSourceItemsMutation(previousItem.id == updatedItem.id ? mutation : .structural)
         lastActivityAt = Date()
@@ -867,6 +932,7 @@ package extension AgentTabSession {
         // Keep provider-accepted evidence if a later UI cleanup removes its bubble.
         automationTurnAudit.removeAll { $0.turnID == removed.id && !$0.providerTurnAccepted }
         reconcileIncrementalEphemeralPayload(previousItem: removed, updatedItem: nil)
+        rebuildPeerAssistantPositions()
         rebuildToolCorrelationIndexes()
         finishIncrementalSourceItemsMutation(.remove(index: index, itemKind: removed.kind))
         lastActivityAt = Date()

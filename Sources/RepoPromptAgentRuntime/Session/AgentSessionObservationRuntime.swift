@@ -121,9 +121,11 @@ package final class AgentSessionObservationRuntime {
             scheduleDerivedTranscriptRefresh(for: session, reason: .liveMutation, mutation: mutation)
         }
         session.onQuietDisplayMaskChanged = { [self] session in
+            scheduleDetachedQuietDisplayRefreshIfNeeded(for: session)
             scope?.presentation.requestUIRefresh(for: session, scope: .transcriptRuntime)
         }
         session.onTerminalCommitSettled = { [self] session in
+            scheduleDetachedQuietDisplayRefreshIfNeeded(for: session)
             scope?.presentation.transcriptSnapshotChanged(session)
         }
         session.onOverseerActivationRetired = { [self] session, retired in
@@ -238,6 +240,33 @@ package final class AgentSessionObservationRuntime {
     private func refreshDerivedTranscriptState(for session: AgentTabSession, reason: AgentDerivedTranscriptRefreshReason) {
         AgentSessionTranscriptRefreshRuntime.refreshDerivedTranscriptState(for: session, reason: reason)
         scope?.presentation.derivedTranscriptChanged(session)
+    }
+
+    private func scheduleDetachedQuietDisplayRefreshIfNeeded(for session: AgentTabSession) {
+        guard let scope, scope.sessions[session.tabID] === session, !scope.hasReleasedWriterClaims,
+              !session.terminalCommitInProgress, session.derivedTranscriptSyncState == nil,
+              !session.items.isEmpty || !session.transcript.turns.isEmpty,
+              !scope.presentation.isActivelyPresenting(session) else { return }
+        session.pendingDerivedTranscriptRefreshReason = .liveMutation
+        session.derivedTranscriptRefreshGeneration &+= 1
+        let scheduledGeneration = session.derivedTranscriptRefreshGeneration
+        session.derivedTranscriptRefreshTask?.cancel()
+        session.pendingDerivedTranscriptRefreshUsesLiveOutputDelay = false
+        session.derivedTranscriptRefreshTask = Task { [self, scope, session] in
+            defer {
+                if session.derivedTranscriptRefreshGeneration == scheduledGeneration {
+                    session.derivedTranscriptRefreshTask = nil
+                }
+            }
+            guard !Task.isCancelled else { return }
+            guard scope.sessions[session.tabID] === session, !scope.hasReleasedWriterClaims else { return }
+            guard session.derivedTranscriptRefreshGeneration == scheduledGeneration else { return }
+            guard !session.terminalCommitInProgress, session.derivedTranscriptSyncState == nil else { return }
+            let scheduledReason = session.pendingDerivedTranscriptRefreshReason ?? .liveMutation
+            session.pendingDerivedTranscriptRefreshReason = nil
+            session.derivedTranscriptRefreshTask = nil
+            refreshDerivedTranscriptState(for: session, reason: scheduledReason)
+        }
     }
 
     private func scheduleDerivedTranscriptRefresh(

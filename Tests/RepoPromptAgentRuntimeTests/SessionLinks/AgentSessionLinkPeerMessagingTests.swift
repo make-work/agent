@@ -517,7 +517,7 @@ final class AgentSessionLinkPeerMessagingTests: XCTestCase {
             epoch: epoch,
             inventory: inv,
             passiveNotices: notices.snapshot,
-            routineQuietMode: .exactZeroToolToken,
+            routineQuietMode: .selfNoopTool,
             render: AgentSessionLinkPrompts.rendered
         )
         let claim = try XCTUnwrap(outcome.claim)

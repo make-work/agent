@@ -166,6 +166,26 @@ package struct AIStreamResult {
 
     /// Raw ACP evidence; never synthesized from a projected or repaired tool row.
     package var antigravityQuietEvidence: AntigravityQuietEvidence?
+
+    /// One raw observation, not proof of a lifecycle. An unnamed update can only continue
+    /// a qualified start with the same original bytes. The UUID identifies presentation only.
+    package enum AntigravityToolEvidence: Equatable {
+        package enum Progress: String, Equatable {
+            case pending
+            case inProgress = "in_progress"
+        }
+
+        package enum Phase: Equatable {
+            case start(Progress?)
+            case update(Progress)
+            case completed(hasAcknowledgement: Bool)
+        }
+
+        case rejected
+        case selfNoop(rawID: Data, invocationID: UUID, phase: Phase, hasQualifiedName: Bool)
+    }
+
+    package var antigravityToolEvidence: AntigravityToolEvidence?
     package let claudeCompactEvidence: ClaudeCompactEvidence?
     /// Optional provider conversation cleanup handle, used for best-effort Oracle cleanup.
     package let cleanupHandle: ProviderConversationCleanupHandle?

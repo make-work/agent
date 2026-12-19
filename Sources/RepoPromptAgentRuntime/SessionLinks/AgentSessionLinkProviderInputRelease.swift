@@ -5,22 +5,26 @@ import RepoPromptDomainRuntime
 /// then synchronously obtain this typed handoff and invoke the provider without an app-owned hop.
 @MainActor
 package enum AgentSessionLinkProviderInputRelease {
-    package struct PeriodicQuietProof {
+    package struct QuietOffer {
         package let wakeID: UUID
         package let owner: AgentRunOwnership
-        package let producer: AgentSessionLinkPromptDispatchID
+        package let producer: AgentSessionLinkPromptDispatchID?
+        package let runID: UUID
+        package let connectionID: UUID
         package let provider: AgentSessionLinkPromptProviderContext
         package let endpoint: DomainAgentSessionLinkEndpointIdentity
         package let catalogIsCurrent: AgentDispatchCondition
 
         package init(
-            wakeID: UUID, owner: AgentRunOwnership, producer: AgentSessionLinkPromptDispatchID,
+            wakeID: UUID, owner: AgentRunOwnership, producer: AgentSessionLinkPromptDispatchID?, runID: UUID, connectionID: UUID,
             provider: AgentSessionLinkPromptProviderContext, endpoint: DomainAgentSessionLinkEndpointIdentity,
             catalogIsCurrent: @escaping AgentDispatchCondition
         ) {
             self.wakeID = wakeID
             self.owner = owner
             self.producer = producer
+            self.runID = runID
+            self.connectionID = connectionID
             self.provider = provider
             self.endpoint = endpoint
             self.catalogIsCurrent = catalogIsCurrent
@@ -28,7 +32,7 @@ package enum AgentSessionLinkProviderInputRelease {
     }
 
     package struct Proof {
-        package var periodicQuiet: PeriodicQuietProof?
+        package var quietOffer: QuietOffer?
         package let claim: AgentSessionLinkOutboundPromptClaim?
         /// Legacy Bool fallback only for unit tests that supply a Bool `readProof` closure.
         fileprivate let legacyReadAuthorized: Bool
@@ -39,21 +43,14 @@ package enum AgentSessionLinkProviderInputRelease {
         fileprivate let membershipProof: DomainAgentSessionLinkMembershipProof?
 
         package var routineQuietMode: AgentQuietCheckInMode? {
-            periodicQuiet?.provider.quietMode ?? claim?.routineQuietMode
+            quietOffer?.producer != nil ? quietOffer?.provider.quietMode : claim?.routineQuietMode
         }
 
         package func replacingClaim(_ replacement: AgentSessionLinkOutboundPromptClaim?) -> Proof {
-            let retainedProof = periodicQuiet.flatMap { proof -> PeriodicQuietProof? in
-                guard replacement?.overseerMessage == nil,
-                      replacement?.passive?.receipt.deliveredAttentionOccurrences.isEmpty != false,
-                      AgentSessionLinkPrompts.periodicQuietSuffix(for: proof.provider, after: replacement?.fragment) != nil
-                else { return nil }
-                return proof
-            }
             let sameLocalInput = replacement?.localInput == claim?.localInput
             let sameMembership = replacement?.membership == claim?.membership
             return Proof(
-                periodicQuiet: retainedProof,
+                quietOffer: replacement == claim ? quietOffer : nil,
                 claim: replacement,
                 legacyReadAuthorized: legacyReadAuthorized && sameLocalInput,
                 enforcesMembershipProof: enforcesMembershipProof,
@@ -255,7 +252,7 @@ package enum AgentSessionLinkProviderInputRelease {
         }
 
         package func appendingPeriodicQuietInstruction(for provider: AgentSessionLinkPromptProviderContext) -> Self? {
-            guard !mustAbortDispatch, claim?.overseerMessage == nil,
+            guard !mustAbortDispatch, routineQuietMode == nil, claim?.routineQuietMode == nil, claim?.overseerMessage == nil,
                   claim?.passive?.receipt.deliveredAttentionOccurrences.isEmpty != false,
                   let suffix = AgentSessionLinkPrompts.periodicQuietSuffix(for: provider, after: fragment)
             else { return nil }

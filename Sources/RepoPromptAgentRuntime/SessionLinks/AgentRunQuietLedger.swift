@@ -49,7 +49,31 @@ package struct AgentRunQuietLedger {
     package enum Veto: String {
         case dispatch, repeatedInput, declaration, provider, proof, tracker, hostBusy, handoff, hostRequest, hostTool
         case other, progress, taskInput, correlation, interaction, discardedDelta, stream, event, status, tool
+        case assistantText, nativeSequence, inventory, drain
         case rejectedUsage, rejectedMessage, rejectedThought, rejectedTitle, rejectedCommands, rejectedConfig, rejectedMode
+    }
+
+    private struct ACPInput: Equatable {
+        let tracker: ObjectIdentifier
+        let controller: ObjectIdentifier
+        let drainGeneration: UInt64
+    }
+
+    /// Two closed streams, not an assertion that the provider UUID is the host UUID.
+    private struct ACPDeclaration {
+        let runID: UUID
+        let endpoint: DomainAgentSessionLinkEndpointIdentity
+        let connectionID: UUID
+        var input: ACPInput?
+        var requests: UInt8 = 0
+        var hostID: UUID?
+        var acknowledgement: String?
+        var rawID: Data?
+        var nativeID: UUID?
+        var progress: AIStreamResult.AntigravityToolEvidence.Progress?
+        var completed = false
+        var rowID: UUID?
+        var idleEnd = false
     }
 
     private struct Attempt {
@@ -69,8 +93,7 @@ package struct AgentRunQuietLedger {
         var rangeIsComplete = true
         var seal: Seal?
         var codexAssociation: CodexAssociation?
-        var idleStartEndTurn = false
-        var tokenInputHandedOff = false
+        var acp: ACPDeclaration?
         var declarationBodyEntries: UInt8 = 0
         var declarationHostInvocationID: UUID?
         var acceptedDeclarationInvocationID: UUID?
@@ -113,9 +136,26 @@ package struct AgentRunQuietLedger {
 
     package mutating func noteAcceptedStream(_ result: AIStreamResult, owner: AgentRunOwnership) {
         guard let current = attempt, current.owner == owner, current.seal == nil else { return }
-        if current.provider == .antigravity, let evidence = result.antigravityQuietEvidence {
-            noteAntigravityNative(result, evidence: evidence, owner: owner)
-            return
+        if current.provider == .antigravity {
+            if result.type == "content" || result.type == "final_content" {
+                noteDeclarationAssistantText(owner: owner, text: result.text ?? "")
+            }
+            if let tool = result.antigravityToolEvidence {
+                noteACPTool(result, evidence: tool, owner: owner)
+                return
+            }
+            if result.toolInvocationID != nil || result.toolName != nil || result.claudeToolUseID != nil
+                || result.toolArgsJSON != nil || result.toolResultJSON != nil || result.toolArgs != nil
+                || result.toolOutput != nil || result.toolIsError != nil
+            {
+                noteOccurrence(owner: owner, reason: .tool)
+                return
+            }
+            if let evidence = result.antigravityQuietEvidence {
+                noteAntigravityNative(result, evidence: evidence, owner: owner)
+                return
+            }
+            if result.type == "message_stop" { noteOccurrence(owner: owner, reason: .inventory) }
         }
         let neutral: Bool = switch result.type {
         case "content", "final_content", "reasoning", "usage", "message_stop", "transport_activity":
@@ -126,7 +166,7 @@ package struct AgentRunQuietLedger {
             ["running", "idle"].contains(result.text?.lowercased() ?? "")
         case "system":
             ["Agent initialized", "Agent completed"].contains(result.text ?? "")
-                || (current.provider.quietMode != .exactZeroToolToken && result.text == "Agent cancelled")
+                || (current.provider != .antigravity && result.text == "Agent cancelled")
         case "harness_empty_output_reprompt_candidate":
             current.provider == .claudeCode && candidateStartKey(owner: owner) != nil
                 && current.declarationBodyEntries == 1 && current.acceptedDeclarationInvocationID != nil
@@ -155,7 +195,11 @@ package struct AgentRunQuietLedger {
         case .sessionInfo where result.type == "status":
             break
         case .idleStartEndTurn where result.type == "message_stop":
-            attempt?.idleStartEndTurn = true
+            guard result.stopReason == "end_turn", attempt?.acp?.completed == true, attempt?.acp?.idleEnd == false else {
+                noteOccurrence(owner: owner, reason: .nativeSequence)
+                return
+            }
+            attempt?.acp?.idleEnd = true
         case .rejectedUsage: noteOccurrence(owner: owner, reason: .rejectedUsage)
         case .rejectedMessage: noteOccurrence(owner: owner, reason: .rejectedMessage)
         case .rejectedThought: noteOccurrence(owner: owner, reason: .rejectedThought)
@@ -236,7 +280,7 @@ package struct AgentRunQuietLedger {
         {
             if current.baseline?.sourceRevision != sourceRevision {
                 attempt?.baseline = nil
-                if routineQuietMode == .exactZeroToolToken {
+                if current.provider == .antigravity {
                     noteOccurrence(owner: owner, reason: .dispatch)
                 }
             }
@@ -246,13 +290,120 @@ package struct AgentRunQuietLedger {
         }
     }
 
-    /// Unlike a reentrant acquisition check, a second actual ACP input on this owner is work.
-    package mutating func noteTokenProviderInputHandoff(owner: AgentRunOwnership) {
-        guard isOpen(owner: owner), quietMode(owner: owner) == .exactZeroToolToken else { return }
-        if attempt?.tokenInputHandedOff == true {
-            noteOccurrence(owner: owner, reason: .repeatedInput)
+    /// Synchronous release only, after marking this exact wake and before the runner hands off input.
+    package mutating func bindACPCatalogRoute(
+        owner: AgentRunOwnership, wakeID: UUID, runID: UUID, endpoint: DomainAgentSessionLinkEndpointIdentity, connectionID: UUID
+    ) {
+        guard isOpen(owner: owner), provider(owner: owner) == .antigravity else { return }
+        guard candidateStartKey(owner: owner) != nil, attempt?.routineWakeID == wakeID, attempt?.acp == nil,
+              endpoint.tabID == owner.binding.tabID, endpoint.sessionID == owner.binding.persistentSessionID,
+              endpoint.persistentBindingGeneration == owner.binding.persistentBindingGeneration,
+              endpoint.bindingTransitionGeneration == owner.binding.bindingTransitionGeneration
+        else {
+            noteOccurrence(owner: owner, reason: .handoff)
+            return
         }
-        attempt?.tokenInputHandedOff = true
+        attempt?.acp = ACPDeclaration(runID: runID, endpoint: endpoint, connectionID: connectionID)
+    }
+
+    /// Unlike a reentrant acquisition check, a second actual ACP input on this owner is work.
+    package mutating func noteACPProviderInputHandoff(
+        owner: AgentRunOwnership, runID: UUID, tracker: ObjectIdentifier, controller: ObjectIdentifier, drainGeneration: UInt64
+    ) {
+        guard isOpen(owner: owner), provider(owner: owner) == .antigravity else { return }
+        guard attempt?.acp?.input == nil else {
+            noteOccurrence(owner: owner, reason: .repeatedInput)
+            return
+        }
+        guard candidateStartKey(owner: owner) != nil, attempt?.baseline != nil, attempt?.acp?.runID == runID else {
+            noteOccurrence(owner: owner, reason: .dispatch)
+            return
+        }
+        attempt?.acp?.input = ACPInput(tracker: tracker, controller: controller, drainGeneration: drainGeneration)
+    }
+
+    package func ownsACPInput(
+        owner: AgentRunOwnership, runID: UUID, tracker: ObjectIdentifier, controller: ObjectIdentifier, drainGeneration: UInt64
+    ) -> Bool {
+        guard isOpen(owner: owner), let acp = attempt?.acp else { return false }
+        return acp.runID == runID && acp.input == ACPInput(tracker: tracker, controller: controller, drainGeneration: drainGeneration)
+    }
+
+    package mutating func invalidateACPInput(owner: AgentRunOwnership) {
+        if attempt?.acp != nil { noteOccurrence(owner: owner, reason: .provider) }
+    }
+
+    package mutating func observeACPRequest(owner: AgentRunOwnership, kind: AgentHostRawToolRequestKind) {
+        guard isOpen(owner: owner), provider(owner: owner) == .antigravity else { return }
+        let count = min(2, (attempt?.acp?.requests ?? 0) + 1)
+        attempt?.acp?.requests = count
+        if kind != .provisionalEmptySelfNoop || count != 1 || attempt?.acp?.input == nil {
+            noteOccurrence(owner: owner, reason: .hostRequest)
+        }
+    }
+
+    /// Tracker delivery can lag body acceptance, but the ordered call must precede its result.
+    package mutating func observeACPHost(
+        owner: AgentRunOwnership, invocationID: UUID, windowID: Int?, connectionID: UUID?, exact: Bool, result: String?
+    ) {
+        guard isOpen(owner: owner), provider(owner: owner) == .antigravity else { return }
+        guard exact, let acp = attempt?.acp, acp.input != nil, acp.requests == 1, acp.acknowledgement == nil,
+              acp.endpoint.windowID == windowID, acp.connectionID == connectionID,
+              attempt?.declarationHostInvocationID == nil || attempt?.declarationHostInvocationID == invocationID
+        else {
+            noteOccurrence(owner: owner, reason: .hostTool)
+            return
+        }
+        if result == nil, acp.hostID == nil {
+            attempt?.acp?.hostID = invocationID
+        } else if let result, acp.hostID == invocationID, attempt?.acceptedDeclarationInvocationID == invocationID {
+            // Only the app adapter's exact formatter-checked acknowledgement reaches this slot.
+            attempt?.acp?.acknowledgement = result
+        } else {
+            noteOccurrence(owner: owner, reason: .hostTool)
+        }
+    }
+
+    private mutating func noteACPTool(_ result: AIStreamResult, evidence: AIStreamResult.AntigravityToolEvidence, owner: AgentRunOwnership) {
+        guard case let .selfNoop(raw, id, phase, named) = evidence, var acp = attempt?.acp,
+              acp.input != nil, !raw.isEmpty, raw.count <= 256, !acp.completed, result.antigravityQuietEvidence == nil,
+              result.text == nil, result.reasoning == nil, result.toolIsError != true,
+              result.type == "event" ? (!named && result.toolInvocationID == nil && result.toolName == nil) : result.toolInvocationID == id
+        else {
+            noteOccurrence(owner: owner, reason: .tool)
+            return
+        }
+        let matches = acp.rawID == raw && acp.nativeID == id && (result.type == "tool_result" || result.type == "event")
+        switch phase {
+        case let .start(progress) where named && acp.rawID == nil && result.type == "tool_call":
+            acp.rawID = raw
+            acp.nativeID = id
+            acp.progress = progress
+        case let .update(next) where matches && (acp.progress == nil || (acp.progress == .pending && next == .inProgress)):
+            acp.progress = next
+        case let .completed(hasOutput) where matches && (!hasOutput || result.type == "tool_result"):
+            acp.completed = true
+        default:
+            noteOccurrence(owner: owner, reason: .nativeSequence)
+            return
+        }
+        attempt?.acp = acp
+    }
+
+    package func acpRow(owner: AgentRunOwnership) -> (id: UUID?, host: UUID?, native: UUID?)? {
+        guard candidateStartKey(owner: owner) != nil, let acp = attempt?.acp, acp.input != nil else { return nil }
+        return (acp.rowID, acp.hostID, acp.nativeID)
+    }
+
+    package mutating func bindACPRow(owner: AgentRunOwnership, item: AgentChatItem) {
+        guard let row = acpRow(owner: owner), let start = startKey(owner: owner) else { return }
+        guard row.id == nil, item.kind == .toolCall, item.sequenceIndex >= start,
+              item.toolName == MCPWindowToolName.selfNoop, let id = item.toolInvocationID, id == row.host || id == row.native
+        else {
+            noteOccurrence(owner: owner, reason: .correlation)
+            return
+        }
+        attempt?.acp?.rowID = item.id
     }
 
     package mutating func noteOccurrence(owner: AgentRunOwnership, reason: Veto = .other) {
@@ -270,6 +421,15 @@ package struct AgentRunQuietLedger {
         guard entries == 1, quietMode(owner: owner) == .selfNoopTool else {
             noteOccurrence(owner: owner, reason: .declaration)
             return false
+        }
+        if attempt?.provider == .antigravity {
+            // The raw request was enqueued before dispatch but may still be in the tracker FIFO.
+            guard let acp = attempt?.acp, acp.input != nil, !acp.idleEnd, acp.hostID == nil || acp.hostID == hostInvocationID,
+                  candidateStartKey(owner: owner) != nil
+            else {
+                noteOccurrence(owner: owner, reason: .declaration)
+                return false
+            }
         }
         attempt?.declarationHostInvocationID = hostInvocationID
         return true
@@ -289,6 +449,10 @@ package struct AgentRunQuietLedger {
         guard isOpen(owner: owner) else { return false }
         guard candidateStartKey(owner: owner) != nil, attempt?.routineWakeID == wakeID,
               attempt?.declarationBodyEntries == 1, attempt?.declarationHostInvocationID == hostInvocationID,
+              attempt?.provider != .antigravity || (
+                  attempt?.acp?.runID == origin.runID && attempt?.acp?.endpoint == origin.endpoint
+                      && attempt?.acp?.idleEnd == false && attempt?.acceptedDeclarationInvocationID == nil
+              ),
               origin.endpoint == currentEndpoint, origin.runID == currentRunID, origin.runAttemptID == owner.attemptID,
               currentEndpoint.tabID == owner.binding.tabID, currentEndpoint.sessionID == owner.binding.persistentSessionID,
               currentEndpoint.persistentBindingGeneration == owner.binding.persistentBindingGeneration,
@@ -317,8 +481,10 @@ package struct AgentRunQuietLedger {
     }
 
     package mutating func noteDeclarationAssistantText(owner: AgentRunOwnership, text: String) {
-        guard isOpen(owner: owner), quietMode(owner: owner) == .selfNoopTool, !text.isEmpty else { return }
-        if attempt?.acceptedDeclarationInvocationID == nil {
+        guard isOpen(owner: owner), quietMode(owner: owner) != nil, !text.isEmpty else { return }
+        if attempt?.provider == .antigravity {
+            noteOccurrence(owner: owner, reason: .assistantText)
+        } else if attempt?.acceptedDeclarationInvocationID == nil {
             noteOccurrence(owner: owner, reason: .declaration)
         }
     }
@@ -466,12 +632,29 @@ package struct AgentRunQuietLedger {
             && attempt?.codexAssociation?.hostResultSeen == true
     }
 
-    /// These attempt facts disappear at teardown. Keep diagnostics independent of transcript content and IDs.
-    package func tokenEvidenceSummary(owner: AgentRunOwnership) -> String? {
+    private func completeACPDeclaration(_ current: Attempt) -> Bool {
+        guard let acp = current.acp, acp.requests == 1, let host = acp.hostID, acp.acknowledgement != nil,
+              current.declarationBodyEntries == 1, current.declarationHostInvocationID == host,
+              current.acceptedDeclarationInvocationID == host else { return false }
+        return acp.idleEnd && acp.completed && acp.nativeID != nil && acp.rowID != nil
+    }
+
+    package func firstVeto(owner: AgentRunOwnership) -> Veto? {
+        attempt?.owner == owner ? attempt?.firstVeto : nil
+    }
+
+    package func acpSealSummary(owner: AgentRunOwnership, normal: Bool, successor: Bool, stampAttempted: Bool) -> String? {
         guard let current = attempt, current.owner == owner, current.provider == .antigravity,
-              current.seal == nil else { return nil }
-        return "routine=\(current.routineWakeID != nil) baseline=\(current.baseline != nil) range=\(current.rangeIsComplete)"
-            + " occurrence=\(current.hasOccurrence) idleEnd=\(current.idleStartEndTurn) veto=\(current.firstVeto?.rawValue ?? "none")"
+              let seal = current.seal, current.routineWakeID != nil || current.declarationBodyEntries != 0 else { return nil }
+        let reason: String = if seal.isQuiet { "certified" }
+        else if let veto = current.firstVeto { veto.rawValue }
+        else if !current.rangeIsComplete { "range" }
+        else if !normal || successor { "terminal" }
+        else if !completeACPDeclaration(current) { "incomplete" }
+        else { stampAttempted ? "stamp" : "range" }
+        let acp = current.acp
+        return "reason=\(reason) normal=\(normal) successor=\(successor) requests=\(acp?.requests ?? 0) bodies=\(current.declarationBodyEntries)"
+            + " host=\(acp?.acknowledgement != nil) native=\(acp?.completed == true) idleEnd=\(acp?.idleEnd == true) stamped=\(seal.isQuiet)"
     }
 
     package mutating func invalidateRange(owner: AgentRunOwnership) {
@@ -537,15 +720,8 @@ package struct AgentRunQuietLedger {
     ) -> Bool {
         guard let current = attempt, current.owner == owner, rangeIsComplete,
               current.startKey >= 0, endKey >= current.startKey else { return false }
-        let tokenMode = current.provider.quietMode == .exactZeroToolToken
-        let canonical = current.acceptedDeclarationInvocationID
-        if tokenMode {
-            guard current.idleStartEndTurn, current.declarationBodyEntries == 0 else { return false }
-        } else if canonical == nil {
-            return false
-        }
-        let token = Array(AgentQuietCheckInMode.exactToken.utf8)
-        var matchedBytes = 0
+        let acp = current.provider == .antigravity
+        guard let canonical = current.acceptedDeclarationInvocationID, !acp || completeACPDeclaration(current) else { return false }
         var expectedKey = current.startKey
         var sawEnd = false
         var sourceIDs: Set<UUID> = []
@@ -560,19 +736,26 @@ package struct AgentRunQuietLedger {
                 guard !overflow else { return false }
                 expectedKey = next
             }
-            if tokenMode {
+            if acp {
                 guard !row.hasNonLocalProvenance, row.dispatchedProviderText == nil,
                       row.recoveryDiagnostic == nil, row.delegationDecisionBatch == nil,
                       row.workflow == nil, row.codexGoalMode == nil, !row.isLocalControlPlaneEcho,
                       row.userInputOrigin == nil, row.quietCheckInWakeID == nil,
                       row.attachments.isEmpty, row.taggedFileAttachments.isEmpty,
-                      row.toolName == nil, row.toolInvocationID == nil, row.toolArgsJSON == nil,
-                      row.toolResultJSON == nil, row.toolIsError == nil,
                       row.kind == .system || row.laneUpdateDisplayAttribution == nil else { return false }
+                if row.kind == .toolResult {
+                    guard !sawResult, row.id == current.acp?.rowID, row.toolInvocationID == current.acp?.nativeID,
+                          let acknowledgement = current.acp?.acknowledgement, Self.isACPDeclarationResult(row, acknowledgement) else { return false }
+                    sawResult = true
+                    continue
+                }
+                guard row.kind == .thinking || row.kind == .system,
+                      row.toolName == nil, row.toolInvocationID == nil, row.toolArgsJSON == nil,
+                      row.toolResultJSON == nil, row.toolIsError == nil else { return false }
             }
             switch row.kind {
             case .toolCall, .toolResult:
-                guard !tokenMode, AgentTranscriptToolNormalizer.normalizedToolName(row.toolName) == MCPWindowToolName.selfNoop,
+                guard AgentTranscriptToolNormalizer.normalizedToolName(row.toolName) == MCPWindowToolName.selfNoop,
                       let invocationID = row.toolInvocationID, invocationID == canonical,
                       row.toolIsError != true else { return false }
                 executions.insert(invocationID)
@@ -580,28 +763,31 @@ package struct AgentRunQuietLedger {
             case .assistant, .assistantInline:
                 // Tool mode relies on semantic ingress for temporal ordering: queued host
                 // callbacks can materialize canonical H after allowed closing text.
-                if tokenMode {
-                    for byte in row.text.utf8 {
-                        if AgentQuietCheckInMode.isTokenBoundaryWhitespace(byte), matchedBytes == 0 || matchedBytes == token.count {
-                            continue
-                        }
-                        guard matchedBytes < token.count, byte == token[matchedBytes] else { return false }
-                        matchedBytes += 1
-                    }
-                }
+                break
             case .thinking:
                 break
             case .system:
-                guard !tokenMode || row.id == current.routineWakeID, hostMarkerIDs.contains(row.id),
+                guard !acp || row.id == current.routineWakeID, hostMarkerIDs.contains(row.id),
                       row.text == AgentLaneUpdateDisplayAttribution.canonicalSystemText else { return false }
             case .user, .error:
                 return false
             }
         }
-        if tokenMode {
-            return sawEnd && matchedBytes == token.count
-        }
-        return sawEnd && sawResult && declarationMaySeal(owner: owner, canonicalInvocations: Array(executions))
+        return sawEnd && sawResult && (acp || declarationMaySeal(owner: owner, canonicalInvocations: Array(executions)))
+    }
+
+    /// A retention summary can preserve an observed success, never manufacture one.
+    private static func isACPDeclarationResult(_ row: AgentChatItem, _ acpAcknowledgement: String) -> Bool {
+        guard row.toolName == MCPWindowToolName.selfNoop, row.toolIsError == false, row.reasoning == nil else { return false }
+        guard ACPToolCorrelationState.isPlaceholderToolArgs(row.toolArgsJSON)
+            || ACPToolCorrelationState.isToolSummaryOnly(row.toolArgsJSON) else { return false }
+        if row.toolResultJSON == acpAcknowledgement { return row.text == acpAcknowledgement }
+        var original = row
+        original.text = acpAcknowledgement
+        original.toolResultJSON = acpAcknowledgement
+        guard let summary = AgentToolResultPersistencePolicy.sanitizedToolResult(for: original),
+              summary.shouldRetainEphemeralRawPayload, summary.resultJSON != nil else { return false }
+        return row.text == summary.text && row.toolResultJSON == summary.resultJSON
     }
 
     /// Call from the successful central lifecycle end with its captured authoritative owner.

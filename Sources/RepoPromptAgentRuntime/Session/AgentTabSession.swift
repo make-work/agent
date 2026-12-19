@@ -190,8 +190,14 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
         localInputIndex.invalidateStructure()
     }
 
+    var peerAssistantPositions = IndexSet()
+    var stampedPeerAssistantPositions: [UUID: IndexSet] = [:]
+
     package var transcript: AgentTranscript = .empty {
         didSet {
+            // Reconcile stamped peer preview visibility against the current full-tier carriers
+            // regardless of hydration order, retention updates, or certificate revocation.
+            if !stampedPeerAssistantPositions.isEmpty { reconcileStampedPeerAssistantPositions() }
             localInputCanonicalCommitPending = true
             remoteTranscriptMutationRevision &+= 1
         }
@@ -1289,6 +1295,7 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
     /// Installs the provider process run identity for a starting or resumed
     /// run. The installing path owns the identity until it is cleared.
     package func installRunID(_ runID: UUID) {
+        if self.runID != runID, let owner = activeRunOwnership { quietLedger.invalidateACPInput(owner: owner) }
         runLifecycle.installRunID(runID)
     }
 
@@ -1296,7 +1303,8 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
     /// stale cleanup cannot clear a successor run's identity.
     @discardableResult
     package func clearRunID(ifCurrent runID: UUID) -> Bool {
-        runLifecycle.clearRunID(ifCurrent: runID)
+        if self.runID == runID, let owner = activeRunOwnership { quietLedger.invalidateACPInput(owner: owner) }
+        return runLifecycle.clearRunID(ifCurrent: runID)
     }
 
     package var activeRunOwnership: AgentRunOwnership? {
@@ -1353,6 +1361,9 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
         didSet {
             // Usage recorded under another provider must never be reported as this provider's load.
             if selectedAgent != oldValue {
+                if let owner = activeRunOwnership, quietLedger.provider(owner: owner) == .antigravity {
+                    quietLedger.noteOccurrence(owner: owner, reason: .provider)
+                }
                 selectedClaudeEffortRaw = nil
                 // The cap came from the previous provider's process; the next process reports its own.
                 claudeAutoCompactWindowTokens = nil
@@ -1768,7 +1779,12 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
         }
     }
 
-    package var acpController: ACPAgentSessionController?
+    package var acpController: ACPAgentSessionController? {
+        didSet {
+            if oldValue !== acpController, let owner = activeRunOwnership { quietLedger.invalidateACPInput(owner: owner) }
+        }
+    }
+
     /// Retained input, not liveness: use only with its exact ownership and restoration binding.
     package var acpWorkspaceAdmission: AgentACPWorkspaceAdmission?
 

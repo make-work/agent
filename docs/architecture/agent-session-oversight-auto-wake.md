@@ -1042,30 +1042,42 @@ Accepted work, attention, interaction, recovery, incomplete evidence, or a queue
 keeps the turn ordinary. Manual wakes, natural turns, waiting continuations, control commands,
 watchdog completion and replay onto a new owner remain ordinary.
 
-Antigravity receives a request for exactly `[rp:noop]` without tools. The instruction uses only
-space left after selecting the owed lane batch. A periodic wake can carry it without a lane claim.
-The provider must start idle and finish with `end_turn` and a known empty tool inventory.
-The ACP controller tracks open tools across warm prompts and load replay. Uncertainty lasts
-until a fresh session. Any native tool activity or host request, including a refused request,
-vetoes the attempt. Certification compares the complete assistant suffix byte by byte, ignoring
-only outer ASCII spaces, tabs, CR and LF. Reasoning and the registered wake marker add no text.
-Streaming output stays visible until certification. The canonical transcript keeps the reply.
+Antigravity uses `self_noop` when the current client has received the authorized tool definition,
+and delivers an ordinary wake without a fallback protocol otherwise. Its instruction—`This replaces
+earlier routine wake instructions. If no action or reply is needed, call self_noop once and end
+without text.`—uses only space left after selecting the owed lane batch, and a periodic wake can
+carry it without a lane claim. The provider must start idle and finish with `end_turn` and a known
+empty tool inventory. The ACP controller tracks open tools across warm prompts and load replay;
+uncertainty lasts until a fresh session. Certification proves one independent no-argument `self_noop`
+declaration across both the host stream (one provisional empty raw request before refusal, one
+accepted body, and one exact tracker call/result on the bound catalog route) and the pre-normalization
+ACP native stream (one qualified start, optional progress transitions on the same raw ID bytes, and
+one completed finish) in either arrival order, bound to one indexed transcript row without heuristic
+fallback. Any other host or native tool activity, any nonempty assistant text (including whitespace
+or post-declaration prose), or any dropped/malformed update vetoes immediately. Valid candidates
+stage hidden locally and unveil immediately on veto across active and detached viewers without
+requiring a source edit. The canonical transcript retains the declaration.
 
-The prompt owner rechecks the captured provider, attempt, local opt-out and rendered attention
-at handoff. Antigravity requires no returned catalog entry. Claude Code and Codex require one
-accepted same-run `self_noop` declaration with its successful, identity-correlated result.
-Leading assistant output remains ordinary. Closing text after the declaration is allowed.
-Current route authorization remains required. The returned offer keeps its original routing-generation token. It can
-survive a generation renewal or unrelated registry and link revisions when `self_noop` retains its
-original scoped registration, identical client-shaped definition, and live outbound consent. The manager
-checks the exact client and endpoint, the advertisement and connection policy revisions, and the
-captured and current consent expiries. Invalidated evidence requires a fresh returned list.
+The prompt owner rechecks the captured provider, attempt, local opt-out, returned catalog offer, and
+rendered attention at handoff. Claude Code and Codex require one accepted same-run `self_noop`
+declaration with its successful, identity-correlated result; leading assistant output remains
+ordinary while closing text after the declaration is allowed. Current route authorization remains
+required for all three providers. The returned offer keeps its original routing-generation token. It
+can survive a generation renewal, unrelated registry and link revisions, or a verified warm
+Antigravity deferred-transport handoff on the same client socket when `self_noop` retains its
+original scoped registration, identical client-shaped definition, unchanged list receipt, and live
+outbound consent (never synthesizing family readiness). The manager checks the exact client and
+endpoint, the advertisement and connection policy revisions, and the captured and current consent
+expiries. Invalidated evidence requires a fresh returned list.
 
-Qualification may upgrade only before acquisition and may still be removed until release. For tool-based
-qualification, the proof requires one matching returned definition before dispatch. Claude Code receives `Nothing needed? Call self_noop, then reply briefly.` and Codex
+Qualification may upgrade only before acquisition and may still be removed until release. Proof
+requires one matching returned definition before dispatch. Claude Code receives `Nothing needed? Call self_noop, then reply briefly.` and Codex
 receives `Nothing needed? Call self_noop.` in the dispatch's lane guidance within the existing 24 KiB
 budget and deterministic subset selection. The reserved receipt still governs delivery.
-Devin's classification and copy
+Peer `latest_assistant_preview` reads a mutation-maintained index over live full-detail rows that
+excludes active quiet display candidates and validly certified quiet assistant rows (including
+persisted legacy stamps with valid local carriers) while exposing revoked, malformed, and ordinary
+replies without scanning history. Devin's classification and copy
 remain disabled together until its raw negative-evidence qualification closes. No standing guidance
 revision, autonomy rule, public field, provider protocol, or saved state changes.
 

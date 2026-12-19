@@ -849,7 +849,9 @@ extension AgentSessionLinkExecutionRuntime {
         }
         // Preparation preserves only the original idle-route candidacy. Catalog eligibility is
         // finalized from the actual current-route response before physical acquisition.
-        let routineQuietMode: AgentQuietCheckInMode? = if let proposedMode, proposedMode == context.epoch.providerContext.quietMode, let attempt = session.oversight.pendingAutoWake, attempt.wakeID == effectiveID.autoWakeID {
+        let routineQuietMode: AgentQuietCheckInMode? = if let proposedMode, proposedMode == context.epoch.providerContext.quietMode,
+                                                          let attempt = session.oversight.pendingAutoWake, !attempt.isPeriodic, !attempt.isManual, attempt.wakeID == effectiveID.autoWakeID
+        {
             if attempt.phase.ownsTransportBoundary,
                let reserved = agentSessionLinkPromptClaimStore.pendingClaim(dispatchID: effectiveID, observerSessionID: context.epoch.endpoint.sessionID)
             {
@@ -999,20 +1001,18 @@ extension AgentSessionLinkExecutionRuntime {
     private func quietModeIsCurrent(for session: TabSession, provider: AgentSessionLinkPromptProviderContext) -> Bool {
         guard commands.isAvailable(), ToolAvailabilityStore.shared.isEnabled(MCPWindowToolName.selfNoop),
               sessions[session.tabID] === session,
-              let mode = provider.quietMode,
+              provider.quietMode != nil,
               provider == .init(agentKind: session.selectedAgent),
               agentSessionLinkObserverEndpoint(tabID: session.tabID) != nil else { return false }
         if let owner = session.activeRunOwnership {
             guard session.isCurrentRunAttemptForCurrentBinding(owner), session.quietLedger.provider(owner: owner) == provider,
                   !session.quietLedger.hasOrdinaryOccurrence(owner: owner) else { return false }
-            // Legacy declaration proof can arrive during native startup; its baseline and own
-            // interaction checks remain at acquisition/terminal rather than suppressing that copy.
-            if mode == .exactZeroToolToken, session.quietLedger.baseline(owner: owner) == nil {
+            if provider == .antigravity, session.quietLedger.baseline(owner: owner)?.sourceRevision != session.sourceItemsRevision {
                 return false
             }
         }
-        if mode == .exactZeroToolToken {
-            return !session.hasOwnPendingQuietInteraction && (session.acpController?.antigravityToolInventory ?? .empty) == .empty
+        if provider == .antigravity, session.hasOwnPendingQuietInteraction || (session.acpController?.antigravityToolInventory ?? .empty) != .empty {
+            return false
         }
         return selfNoopHintIsCurrent(for: session)
     }
@@ -1025,7 +1025,7 @@ extension AgentSessionLinkExecutionRuntime {
               let route = projection.routeToken, route.runID == session.runID,
               route.observerEndpoint == endpoint,
               hasCurrentRunCatalogRouteTokenInCurrentMCPServer(route, tabID: session.tabID),
-              projection.hasUnchangedOffer,
+              projection.hasUnchangedOffer, projection.selfNoopFence?.live(at: Date()) == true,
               projection.containsReturnedTool(Self.selfNoopCatalogDefinition) else { return false }
         if let owner = session.activeRunOwnership,
            session.quietLedger.hasOrdinaryOccurrence(owner: owner) { return false }
@@ -1183,29 +1183,24 @@ extension AgentSessionLinkExecutionRuntime {
         {
             guard let owner else { return proof }
             var result = proof
-            result.periodicQuiet = await provePeriodicQuietWake(session, attempt: attempt, owner: owner, claim: claim)
+            if attempt.periodicProducerDispatchID != nil, let provider = session.quietLedger.provider(owner: owner),
+               claim?.routineQuietMode == nil, claim?.overseerMessage == nil,
+               claim?.passive?.receipt.deliveredAttentionOccurrences.isEmpty != false,
+               AgentSessionLinkPrompts.periodicQuietSuffix(for: provider, after: claim?.fragment) != nil
+            {
+                result.quietOffer = await proveQuietOffer(session, attempt: attempt, owner: owner, provider: provider)
+            }
             return result
         }
         let provider = owner.flatMap { session.quietLedger.provider(owner: $0) } ?? .unselected
         let needsDeclarationProof = canUpgrade || claim?.routineQuietMode != nil
-        let needsCatalogProof = needsDeclarationProof && provider.quietMode == .selfNoopTool
-        let projection = needsCatalogProof ? claim?.observerEndpoint.flatMap { agentSessionLinkRunCatalogProjectionByEndpoint[$0] } : nil
-        var supportsDeclaration = !needsCatalogProof
-        if needsCatalogProof, let projection, let route = projection.routeToken {
-            supportsDeclaration = await ServerNetworkManager.shared.hasCurrentReturnedTool(
-                Self.selfNoopCatalogDefinition, routeToken: route, projectionRevision: projection.projectionRevision
-            )
-        }
-        let currentProjection = needsCatalogProof ? claim?.observerEndpoint.flatMap { agentSessionLinkRunCatalogProjectionByEndpoint[$0] } : nil
-        guard needsDeclarationProof, let claim, let owner,
+        guard needsDeclarationProof, let claim, let owner, let attempt, !attempt.isManual, !attempt.isPeriodic,
+              attempt.wakeID == claim.dispatchID.autoWakeID, claim.observerEndpoint == attempt.observerEndpoint,
               session.isCurrentRunAttemptForCurrentBinding(owner)
         else { return proof }
-        let supportHolds = supportsDeclaration && quietModeIsCurrent(for: session, provider: provider)
-            && (!needsCatalogProof || (
-                currentProjection?.projectionRevision == projection?.projectionRevision
-                    && currentProjection?.routeToken == projection?.routeToken
-            ))
-            && (claim.routineQuietMode == nil || claim.routineQuietMode == provider.quietMode)
+        let offer = await proveQuietOffer(session, attempt: attempt, owner: owner, provider: provider)
+        guard session.isCurrentRunAttemptForCurrentBinding(owner) else { return proof }
+        let supportHolds = offer != nil
         let qualifies = supportHolds && agentSessionLinkPromptClaimStore.isPending(claim)
         var finalized: AgentSessionLinkOutboundPromptClaim? = claim
         let mayUpgrade = session.oversight.pendingAutoWake.map {
@@ -1231,76 +1226,57 @@ extension AgentSessionLinkExecutionRuntime {
            current.wakeID == claim.dispatchID.autoWakeID, current.phase == .preparingDispatch,
            current.routineQuietCandidate
         {
-            if needsCatalogProof {
-                let definition: AgentSessionLinkReturnedDefinition
-                if let catalog = projection?.returnedCatalog {
-                    let matches = catalog[MCPWindowToolName.selfNoop] ?? []
-                    definition = matches.isEmpty ? .absent : matches.count != 1 ? .ambiguous
-                        : matches[0] == Self.selfNoopCatalogDefinition ? .exact : .different
-                } else {
-                    definition = .unknown
-                }
-                catalogDiagnosticsSink.record(.quietQualification(
-                    tabID: session.tabID, reserved: claim.routineQuietMode != nil, candidate: true,
-                    routingGeneration: projection?.routeToken?.routingAuthorityGeneration,
-                    definition: definition, serverProof: supportsDeclaration,
-                    ordinary: session.quietLedger.hasOrdinaryOccurrence(owner: owner),
-                    qualified: supportHolds && finalized?.routineQuietMode != nil
-                ))
-            }
             current.routineQuietCandidate = false
             session.oversight.pendingAutoWake = current
         }
         if !supportHolds || claim.routineQuietMode != nil && finalized?.routineQuietMode != claim.routineQuietMode {
             session.quietLedger.noteOccurrence(owner: owner, reason: .proof)
         }
-        return proof.replacingClaim(finalized)
+        var result = proof.replacingClaim(finalized)
+        if qualifies { result.quietOffer = offer }
+        return result
     }
 
-    private func provePeriodicQuietWake(
+    private func proveQuietOffer(
         _ session: TabSession, attempt: AgentSessionLinkAutoWakeAttempt, owner: AgentRunOwnership,
-        claim: AgentSessionLinkOutboundPromptClaim?
-    ) async -> AgentSessionLinkProviderInputRelease.PeriodicQuietProof? {
-        guard let producer = attempt.periodicProducerDispatchID, claim?.overseerMessage == nil,
-              claim?.passive?.receipt.deliveredAttentionOccurrences.isEmpty != false,
-              let provider = session.quietLedger.provider(owner: owner), let mode = provider.quietMode,
-              AgentSessionLinkPrompts.periodicQuietSuffix(for: provider, after: claim?.fragment) != nil
-        else { return nil }
-        let projection = mode == .selfNoopTool ? agentSessionLinkRunCatalogProjectionByEndpoint[attempt.observerEndpoint] : nil
-        let proof = AgentSessionLinkProviderInputRelease.PeriodicQuietProof(
-            wakeID: attempt.wakeID, owner: owner, producer: producer, provider: provider, endpoint: attempt.observerEndpoint,
-            catalogIsCurrent: { [weak self, endpoint = attempt.observerEndpoint, route = projection?.routeToken, revision = projection?.projectionRevision] in
-                guard let route, let current = self?.agentSessionLinkRunCatalogProjectionByEndpoint[endpoint] else { return false }
+        provider: AgentSessionLinkPromptProviderContext
+    ) async -> AgentSessionLinkProviderInputRelease.QuietOffer? {
+        let endpoint = attempt.observerEndpoint
+        guard attempt.phase == .preparingDispatch, let projection = agentSessionLinkRunCatalogProjectionByEndpoint[endpoint],
+              let route = projection.routeToken, route.observerEndpoint == endpoint,
+              quietModeIsCurrent(for: session, provider: provider) else { return nil }
+        let revision = projection.projectionRevision
+        let offer = AgentSessionLinkProviderInputRelease.QuietOffer(
+            wakeID: attempt.wakeID, owner: owner, producer: attempt.periodicProducerDispatchID,
+            runID: route.runID, connectionID: route.connectionID, provider: provider, endpoint: endpoint,
+            catalogIsCurrent: { [weak self] in
+                guard let current = self?.agentSessionLinkRunCatalogProjectionByEndpoint[endpoint] else { return false }
                 return current.routeToken == route && current.projectionRevision == revision
             }
         )
-        guard periodicQuietProofIsCurrent(proof, for: session, attempt: attempt) else { return nil }
-        if mode == .selfNoopTool {
-            guard let route = projection?.routeToken, let revision = projection?.projectionRevision,
-                  await ServerNetworkManager.shared.hasCurrentReturnedTool(Self.selfNoopCatalogDefinition, routeToken: route, projectionRevision: revision)
-            else { return nil }
-        }
-        guard
-            !Task.isCancelled, let current = session.oversight.pendingAutoWake,
-            current.wakeID == attempt.wakeID, current.phase == .preparingDispatch,
-            periodicQuietProofIsCurrent(proof, for: session, attempt: current)
-        else { return nil }
-        return proof
+        guard await ServerNetworkManager.shared.hasCurrentReturnedTool(
+            Self.selfNoopCatalogDefinition, routeToken: route, projectionRevision: revision
+        ), session.oversight.pendingAutoWake?.phase == .preparingDispatch,
+        quietOfferIsCurrent(offer, for: session) else { return nil }
+        return offer
     }
 
-    private func periodicQuietProofIsCurrent(
-        _ proof: AgentSessionLinkProviderInputRelease.PeriodicQuietProof, for session: TabSession,
-        attempt: AgentSessionLinkAutoWakeAttempt
-    ) -> Bool {
-        sessions[session.tabID] === session
-            && attempt.wakeID == proof.wakeID
-            && attempt.observerEndpoint == proof.endpoint
-            && attempt.periodicProducerDispatchID == proof.producer
-            && session.isCurrentRunAttemptForCurrentBinding(proof.owner)
-            && session.quietLedger.canStartRoutineWake(owner: proof.owner, sourceRevision: session.sourceItemsRevision)
-            && !session.hasOwnPendingQuietInteraction
-            && (proof.provider.quietMode == .exactZeroToolToken || proof.catalogIsCurrent())
-            && quietModeIsCurrent(for: session, provider: proof.provider)
+    private func quietOfferIsCurrent(_ offer: AgentSessionLinkProviderInputRelease.QuietOffer, for session: TabSession) -> Bool {
+        guard !Task.isCancelled, let attempt = session.oversight.pendingAutoWake,
+              attempt.wakeID == offer.wakeID, attempt.observerEndpoint == offer.endpoint,
+              attempt.periodicProducerDispatchID == offer.producer, attempt.isPeriodic == (offer.producer != nil),
+              session.isCurrentRunAttemptForCurrentBinding(offer.owner, expectedRunID: offer.runID),
+              session.quietLedger.provider(owner: offer.owner) == offer.provider,
+              offer.catalogIsCurrent(), quietModeIsCurrent(for: session, provider: offer.provider)
+        else { return false }
+        if attempt.isPeriodic || (offer.provider == .antigravity && attempt.phase == .preparingDispatch) {
+            return !session.hasOwnPendingQuietInteraction
+                && session.quietLedger.canStartRoutineWake(owner: offer.owner, sourceRevision: session.sourceItemsRevision)
+        }
+        return offer.provider != .antigravity || (
+            session.quietLedger.routineWakeID(owner: offer.owner) == offer.wakeID
+                && session.quietLedger.candidateStartKey(owner: offer.owner) != nil
+        )
     }
 
     func agentSessionLinkHandoffProviderInput(
@@ -1319,7 +1295,15 @@ extension AgentSessionLinkExecutionRuntime {
                 && prepared.observerEndpoint == claim?.observerEndpoint ? prepared : nil
         }
         let finalized = preparedClaim ?? claim
-        let provenMode = preparedClaim?.routineQuietMode
+        let attempt = session.oversight.pendingAutoWake
+        let offer = proof.quietOffer.flatMap { offer -> AgentSessionLinkProviderInputRelease.QuietOffer? in
+            guard attempt?.phase == .dispatching, !isInstructionResult,
+                  offer.wakeID == agentSessionLinkEffectiveDispatchID(for: session, dispatchID: dispatchID).autoWakeID,
+                  offer.producer == nil || offer.producer == dispatchID,
+                  quietOfferIsCurrent(offer, for: session) else { return nil }
+            return offer
+        }
+        let provenMode = offer == nil ? nil : preparedClaim?.routineQuietMode
         var released = AgentSessionLinkProviderInputRelease.handoff(
             original: finalized, proof: proof,
             allowsOverseerMessages: sessions[session.tabID] === session && !session.isExcludedFromOverseerMessages,
@@ -1337,7 +1321,13 @@ extension AgentSessionLinkExecutionRuntime {
             wakeClaimSupportsAdmission: { candidate in
                 self.agentSessionLinkWakeClaimSupportsAdmission(candidate, for: session)
             },
-            current: { self.agentSessionLinkPromptClaimOutcome(for: session, dispatchID: dispatchID, routineQuietMode: provenMode) },
+            current: {
+                let current = self.agentSessionLinkPromptClaimOutcome(for: session, dispatchID: dispatchID, routineQuietMode: provenMode)
+                if current.claim?.routineQuietMode != nil, current.claim != preparedClaim {
+                    return self.agentSessionLinkPromptClaimOutcome(for: session, dispatchID: dispatchID, routineQuietMode: nil)
+                }
+                return current
+            },
             isPending: { self.agentSessionLinkPromptClaimStore.isPending($0) },
             consume: { decoration in
                 guard let observer = claim?.observerEndpoint, self.sessions[session.tabID] === session else { return false }
@@ -1351,15 +1341,14 @@ extension AgentSessionLinkExecutionRuntime {
         // Callers retain their transport fences around proof. Synchronous handoff may only
         // remove qualification, including qualification first gained by this proof.
         if finalized?.routineQuietMode != nil, released.claim?.routineQuietMode != finalized?.routineQuietMode,
-           let owner = session.activeRunOwnership, session.isCurrentRunAttemptForCurrentBinding(owner)
+           let owner = proof.quietOffer?.owner, session.isCurrentRunAttemptForCurrentBinding(owner)
         {
             session.quietLedger.noteOccurrence(owner: owner, reason: .handoff)
         }
         if let attempt = session.oversight.pendingAutoWake, attempt.isPeriodic,
            attempt.phase == .dispatching, attempt.periodicProducerDispatchID == dispatchID
         {
-            if let periodicProof = proof.periodicQuiet,
-               periodicQuietProofIsCurrent(periodicProof, for: session, attempt: attempt),
+            if let periodicProof = offer, released.claim == proof.claim,
                let decorated = released.appendingPeriodicQuietInstruction(for: periodicProof.provider)
             {
                 session.quietLedger.recordPhysicalDispatch(
@@ -1372,6 +1361,27 @@ extension AgentSessionLinkExecutionRuntime {
             } else {
                 session.noteAcceptedTaskInput()
             }
+        }
+        if let offer, offer.provider == .antigravity, released.routineQuietMode != nil {
+            session.quietLedger.bindACPCatalogRoute(
+                owner: offer.owner, wakeID: offer.wakeID, runID: offer.runID, endpoint: offer.endpoint, connectionID: offer.connectionID
+            )
+        }
+        if let attempt, attempt.phase == .dispatching, !attempt.isManual,
+           attempt.wakeID == agentSessionLinkEffectiveDispatchID(for: session, dispatchID: dispatchID).autoWakeID
+        {
+            let projection = agentSessionLinkRunCatalogProjectionByEndpoint[attempt.observerEndpoint]
+            let definition: AgentSessionLinkReturnedDefinition = if let matches = projection?.returnedSelfNoop {
+                matches.isEmpty ? .absent : matches.count != 1 ? .ambiguous
+                    : matches[0] == Self.selfNoopCatalogDefinition ? .exact : .different
+            } else { .unknown }
+            let outcome: AgentSessionLinkQuietReleaseOutcome = if released.mustAbortDispatch { .aborted }
+            else if released.routineQuietMode != nil { .instructed }
+            else if proof.quietOffer == nil { .unqualified }
+            else if !attempt.isPeriodic, finalized?.routineQuietMode == nil { .omitted }
+            else if offer == nil { .withdrawn }
+            else { .omitted }
+            catalogDiagnosticsSink.record(.quietQualification(periodic: attempt.isPeriodic, definition: definition, outcome: outcome))
         }
         // An auto-wake can own the claim even when the delivery is an MCP tool result.
         guard !isInstructionResult, !released.mustAbortDispatch, operatorIsHere(for: session, dispatchID: dispatchID) else { return released }
@@ -1443,7 +1453,7 @@ extension AgentSessionLinkExecutionRuntime {
         if claim?.managedMetadataRequirements.isEmpty == false {
             AgentSessionLinkRuntimeBridge.shared.reconcileManagedMetadataAuthority()
         }
-        if claim?.routineQuietMode == .exactZeroToolToken {
+        if let owner = session.activeRunOwnership, session.quietLedger.provider(owner: owner) == .antigravity {
             session.noteAcceptedTaskInput()
         }
         let isCurrent = claim.map {
