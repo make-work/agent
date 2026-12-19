@@ -63,6 +63,94 @@ package struct AgentSidebarOversightMenuProps: Equatable {
         }
     }
 
+    /// One counterpart row combining outgoing, incoming, and explicit Messages grants for a pair.
+    package struct Counterpart: Identifiable, Equatable {
+        package let peerEndpoint: DomainAgentSessionLinkEndpointIdentity
+        package let peerSessionID: UUID
+        package let displayName: String
+        package let providerDisplayName: String?
+        package let menuLabel: String
+        package let fullIdentityDescription: String
+        package let yourLevel: DomainAgentSessionLinkLevel?
+        package let peerLevel: DomainAgentSessionLinkLevel?
+        package let yourSourceScopeID: UUID?
+        package let peerSourceScopeID: UUID?
+        package let outboundReference: DomainAgentSessionLinkReference?
+        package let inboundReference: DomainAgentSessionLinkReference?
+        package let messagesReference: DomainAgentSessionLinkReference?
+        package let peerCurrentlyEligible: Bool
+
+        package var id: DomainAgentSessionLinkEndpointIdentity {
+            peerEndpoint
+        }
+
+        package var isRestricted: Bool {
+            yourLevel == nil || peerLevel == nil
+        }
+
+        package var isScopeLocked: Bool {
+            yourSourceScopeID != nil || peerSourceScopeID != nil
+        }
+
+        package var currentSideObserves: Bool {
+            outboundReference != nil
+        }
+
+        package var allLiveReferences: Set<DomainAgentSessionLinkReference> {
+            Set([outboundReference, inboundReference, messagesReference].compactMap(\.self))
+        }
+
+        package func compactSummary(selfName: String) -> String {
+            AgentSessionLinkPairEditorCopy.compactDirectionSummary(
+                selfName: selfName,
+                peerName: displayName,
+                yourLevel: yourLevel,
+                peerLevel: peerLevel
+            )
+        }
+
+        package func fullSummary(selfName: String) -> String {
+            AgentSessionLinkPairEditorCopy.fullDirectionSummary(
+                selfName: selfName,
+                peerName: displayName,
+                yourLevel: yourLevel,
+                peerLevel: peerLevel
+            )
+        }
+
+        package init(
+            peerEndpoint: DomainAgentSessionLinkEndpointIdentity,
+            peerSessionID: UUID,
+            displayName: String,
+            providerDisplayName: String?,
+            menuLabel: String,
+            fullIdentityDescription: String,
+            yourLevel: DomainAgentSessionLinkLevel?,
+            peerLevel: DomainAgentSessionLinkLevel?,
+            yourSourceScopeID: UUID? = nil,
+            peerSourceScopeID: UUID? = nil,
+            outboundReference: DomainAgentSessionLinkReference? = nil,
+            inboundReference: DomainAgentSessionLinkReference? = nil,
+            messagesReference: DomainAgentSessionLinkReference? = nil,
+            peerCurrentlyEligible: Bool = true
+        ) {
+            self.peerEndpoint = peerEndpoint
+            self.peerSessionID = peerSessionID
+            self.displayName = displayName
+            self.providerDisplayName = providerDisplayName
+            self.menuLabel = menuLabel
+            self.fullIdentityDescription = fullIdentityDescription
+            self.yourLevel = yourLevel
+            self.peerLevel = peerLevel
+            self.yourSourceScopeID = yourSourceScopeID
+            self.peerSourceScopeID = peerSourceScopeID
+            self.outboundReference = outboundReference
+            self.inboundReference = inboundReference
+            self.messagesReference = messagesReference
+            self.peerCurrentlyEligible = peerCurrentlyEligible
+        }
+    }
+
     package init(
         targetEndpoint: DomainAgentSessionLinkEndpointIdentity,
         targetSessionID: UUID,
@@ -75,7 +163,10 @@ package struct AgentSidebarOversightMenuProps: Equatable {
         inboundObserverNames: [String] = [],
         inboundObserverSessionIDs: [UUID] = [],
         outboundTargetNames: [String] = [],
-        creatorSessionID: UUID? = nil
+        creatorSessionID: UUID? = nil,
+        linkedCounterparts: [Counterpart]? = nil,
+        availableLinkPeers: [PeerOption]? = nil,
+        linkIneligibleReason: String? = nil
     ) {
         self.targetEndpoint = targetEndpoint
         self.targetSessionID = targetSessionID
@@ -89,6 +180,72 @@ package struct AgentSidebarOversightMenuProps: Equatable {
         self.outboundTargetNames = outboundTargetNames
         self.createdByLabel = createdByLabel
         self.creatorSessionID = creatorSessionID
+        self.linkedCounterparts = linkedCounterparts ?? Self.deriveCounterparts(
+            observerOptions: observerOptions,
+            targetOptions: targetOptions
+        )
+        let linkedEndpoints = Set(self.linkedCounterparts.map(\.peerEndpoint))
+        self.availableLinkPeers = availableLinkPeers ?? targetOptions.filter {
+            $0.relationship == .available && !linkedEndpoints.contains($0.peerEndpoint)
+        }
+        self.linkIneligibleReason = linkIneligibleReason ?? targetIneligibleReason ?? observerIneligibleReason
+    }
+
+    private static func deriveCounterparts(
+        observerOptions: [PeerOption],
+        targetOptions: [PeerOption]
+    ) -> [Counterpart] {
+        var order: [DomainAgentSessionLinkEndpointIdentity] = []
+        var byEndpoint: [DomainAgentSessionLinkEndpointIdentity: Counterpart] = [:]
+        for option in observerOptions {
+            guard case let .linked(reference, eligible) = option.relationship else { continue }
+            order.append(option.peerEndpoint)
+            byEndpoint[option.peerEndpoint] = Counterpart(
+                peerEndpoint: option.peerEndpoint,
+                peerSessionID: option.peerSessionID,
+                displayName: option.displayName,
+                providerDisplayName: option.providerDisplayName,
+                menuLabel: option.menuLabel,
+                fullIdentityDescription: option.fullIdentityDescription,
+                yourLevel: .messages,
+                peerLevel: .manage,
+                inboundReference: reference,
+                peerCurrentlyEligible: eligible
+            )
+        }
+        for option in targetOptions {
+            guard case let .linked(reference, eligible) = option.relationship else { continue }
+            if let existing = byEndpoint[option.peerEndpoint] {
+                byEndpoint[option.peerEndpoint] = Counterpart(
+                    peerEndpoint: existing.peerEndpoint,
+                    peerSessionID: existing.peerSessionID,
+                    displayName: existing.displayName,
+                    providerDisplayName: existing.providerDisplayName ?? option.providerDisplayName,
+                    menuLabel: existing.menuLabel,
+                    fullIdentityDescription: existing.fullIdentityDescription,
+                    yourLevel: .manage,
+                    peerLevel: existing.peerLevel,
+                    outboundReference: reference,
+                    inboundReference: existing.inboundReference,
+                    peerCurrentlyEligible: existing.peerCurrentlyEligible && eligible
+                )
+            } else {
+                order.append(option.peerEndpoint)
+                byEndpoint[option.peerEndpoint] = Counterpart(
+                    peerEndpoint: option.peerEndpoint,
+                    peerSessionID: option.peerSessionID,
+                    displayName: option.displayName,
+                    providerDisplayName: option.providerDisplayName,
+                    menuLabel: option.menuLabel,
+                    fullIdentityDescription: option.fullIdentityDescription,
+                    yourLevel: .manage,
+                    peerLevel: .messages,
+                    outboundReference: reference,
+                    peerCurrentlyEligible: eligible
+                )
+            }
+        }
+        return order.compactMap { byEndpoint[$0] }
     }
 
     package typealias ObserverOption = PeerOption
@@ -124,6 +281,13 @@ package struct AgentSidebarOversightMenuProps: Equatable {
 
     package var createdByLabel: String?
     package var creatorSessionID: UUID?
+
+    /// One row per counterpart, merging outbound, inbound, and Messages-only grants.
+    package let linkedCounterparts: [Counterpart]
+    /// Eligible peers offered by `Link sessions…` (excluding already-linked counterparts and self).
+    package let availableLinkPeers: [PeerOption]
+    /// Why this row cannot currently initiate a new pair link, or `nil` when it can.
+    package var linkIneligibleReason: String?
 
     // Cached status refreshes may retain peer choices while the live subject becomes ineligible.
     // Keep that fact separate from displayed reasons: a persistence overlay disables offered rows
@@ -205,6 +369,9 @@ package struct AgentSidebarOversightMenuProps: Equatable {
         guard reason != observerIneligibleReason else { return self }
         var copy = self
         copy.observerIneligibleReason = reason
+        if copy.linkIneligibleReason == nil {
+            copy.linkIneligibleReason = reason
+        }
         return copy
     }
 }
@@ -248,6 +415,14 @@ package enum AgentSidebarOversightActionKey: Hashable {
         observerEndpoint: DomainAgentSessionLinkEndpointIdentity,
         targetEndpoint: DomainAgentSessionLinkEndpointIdentity,
         reference: DomainAgentSessionLinkReference
+    )
+    case editPair(
+        firstEndpoint: DomainAgentSessionLinkEndpointIdentity,
+        secondEndpoint: DomainAgentSessionLinkEndpointIdentity
+    )
+    case unlinkPair(
+        firstEndpoint: DomainAgentSessionLinkEndpointIdentity,
+        secondEndpoint: DomainAgentSessionLinkEndpointIdentity
     )
 }
 
@@ -555,6 +730,167 @@ package enum AgentSidebarOversightMenuProjection {
                 ?? item.displayName ?? AgentMonitorSessionIDFormatter.short(item.targetSessionID)
         }
 
+        // MARK: Counterparts (one row per linked peer across outbound, inbound, and Messages)
+
+        struct CounterpartAccumulator {
+            var seed: Seed
+            var yourLevel: DomainAgentSessionLinkLevel?
+            var peerLevel: DomainAgentSessionLinkLevel?
+            var yourSourceScopeID: UUID?
+            var peerSourceScopeID: UUID?
+            var outboundRef: DomainAgentSessionLinkReference?
+            var inboundRef: DomainAgentSessionLinkReference?
+            var messagesRef: DomainAgentSessionLinkReference?
+            var hasOutbound = false
+            var hasInbound = false
+            var eligible: Bool
+        }
+
+        var counterpartMap: [DomainAgentSessionLinkEndpointIdentity: CounterpartAccumulator] = [:]
+        for item in inputs.inbound.items {
+            guard let peerEndpoint = inputs.inboundObserverEndpoints[item.linkID] else { continue }
+            let peer = candidatesByEndpoint[peerEndpoint]
+            let peerBySession = candidatesBySessionID[peerEndpoint.sessionID]
+            let eligible = peer != nil
+            let seed = Seed(
+                peerEndpoint: peerEndpoint,
+                peerSessionID: peerEndpoint.sessionID,
+                displayName: peer?.resolvedDisplayName
+                    ?? peerBySession?.resolvedDisplayName
+                    ?? item.displayName
+                    ?? AgentMonitorSessionIDFormatter.short(peerEndpoint.sessionID),
+                providerDisplayName: normalizedProvider(peer?.providerDisplayName ?? peerBySession?.providerDisplayName),
+                locationLabel: peer?.locationLabel ?? peerBySession?.locationLabel,
+                relationship: .available
+            )
+            let ref = DomainAgentSessionLinkReference(linkID: item.linkID, generation: item.generation)
+            var entry = counterpartMap[peerEndpoint] ?? CounterpartAccumulator(
+                seed: seed,
+                yourLevel: .messages,
+                peerLevel: .messages,
+                eligible: eligible
+            )
+            entry.peerLevel = item.level
+            entry.peerSourceScopeID = item.sourceScopeID
+            entry.inboundRef = ref
+            entry.hasInbound = true
+            entry.eligible = entry.eligible && eligible
+            counterpartMap[peerEndpoint] = entry
+        }
+        for item in inputs.outbound.items {
+            guard let peerEndpoint = inputs.outboundTargetEndpoints[item.linkID] else { continue }
+            let peer = candidatesByEndpoint[peerEndpoint]
+            let peerBySession = candidatesBySessionID[peerEndpoint.sessionID]
+            let eligible = peer != nil
+            let seed = Seed(
+                peerEndpoint: peerEndpoint,
+                peerSessionID: peerEndpoint.sessionID,
+                displayName: peer?.resolvedDisplayName
+                    ?? peerBySession?.resolvedDisplayName
+                    ?? item.displayName
+                    ?? AgentMonitorSessionIDFormatter.short(peerEndpoint.sessionID),
+                providerDisplayName: normalizedProvider(peer?.providerDisplayName ?? peerBySession?.providerDisplayName),
+                locationLabel: peer?.locationLabel ?? peerBySession?.locationLabel,
+                relationship: .available
+            )
+            let ref = DomainAgentSessionLinkReference(linkID: item.linkID, generation: item.generation)
+            var entry = counterpartMap[peerEndpoint] ?? CounterpartAccumulator(
+                seed: seed,
+                yourLevel: .messages,
+                peerLevel: .messages,
+                eligible: eligible
+            )
+            entry.yourLevel = item.level
+            entry.yourSourceScopeID = item.sourceScopeID
+            entry.outboundRef = ref
+            entry.hasOutbound = true
+            entry.eligible = entry.eligible && eligible
+            counterpartMap[peerEndpoint] = entry
+        }
+        for msg in inputs.messagesPeers {
+            let peerEndpoint = msg.peerEndpoint
+            let peer = candidatesByEndpoint[peerEndpoint]
+            let peerBySession = candidatesBySessionID[peerEndpoint.sessionID]
+            let eligible = peer != nil
+            let seed = Seed(
+                peerEndpoint: peerEndpoint,
+                peerSessionID: peerEndpoint.sessionID,
+                displayName: peer?.resolvedDisplayName
+                    ?? peerBySession?.resolvedDisplayName
+                    ?? AgentMonitorSessionIDFormatter.short(peerEndpoint.sessionID),
+                providerDisplayName: normalizedProvider(peer?.providerDisplayName ?? peerBySession?.providerDisplayName),
+                locationLabel: peer?.locationLabel ?? peerBySession?.locationLabel,
+                relationship: .available
+            )
+            let ref = DomainAgentSessionLinkReference(linkID: msg.linkID, generation: msg.generation)
+            var entry = counterpartMap[peerEndpoint] ?? CounterpartAccumulator(
+                seed: seed,
+                yourLevel: .messages,
+                peerLevel: .messages,
+                eligible: eligible
+            )
+            entry.messagesRef = ref
+            entry.eligible = entry.eligible && eligible
+            counterpartMap[peerEndpoint] = entry
+        }
+
+        let counterpartSeeds = counterpartMap.values.map(\.seed).sorted(by: orderedBefore)
+        let counterpartLabels = collisionSafeLabels(
+            for: counterpartSeeds,
+            linked: counterpartSeeds,
+            candidateIndex: candidateIndex
+        )
+        let linkedCounterparts: [AgentSidebarOversightMenuProps.Counterpart] = counterpartSeeds.compactMap { seed in
+            guard let entry = counterpartMap[seed.peerEndpoint] else { return nil }
+            return AgentSidebarOversightMenuProps.Counterpart(
+                peerEndpoint: seed.peerEndpoint,
+                peerSessionID: seed.peerSessionID,
+                displayName: seed.displayName,
+                providerDisplayName: seed.providerDisplayName,
+                menuLabel: counterpartLabels[seed.peerEndpoint] ?? seed.baseMenuLabel,
+                fullIdentityDescription: seed.fullIdentityDescription,
+                yourLevel: entry.hasOutbound ? entry.yourLevel : .messages,
+                peerLevel: entry.hasInbound ? entry.peerLevel : .messages,
+                yourSourceScopeID: entry.yourSourceScopeID,
+                peerSourceScopeID: entry.peerSourceScopeID,
+                outboundReference: entry.outboundRef,
+                inboundReference: entry.inboundRef,
+                messagesReference: entry.messagesRef,
+                peerCurrentlyEligible: entry.eligible
+            )
+        }
+
+        let linkedCounterpartEndpoints = Set(counterpartMap.keys)
+        let linkIneligibleReason = targetFailure?.uiMessage ?? observerReason
+        var availableLinkSeeds: [Seed] = []
+        if linkIneligibleReason == nil {
+            for peer in orderedPeers {
+                let peerEndpoint = peer.peerEndpoint
+                guard peer.peerSessionID != target.sessionID,
+                      !linkedCounterpartEndpoints.contains(peerEndpoint),
+                      candidateIndex.targetEligibleEndpoints.contains(peerEndpoint),
+                      candidateIndex.observerEligibleEndpoints.contains(peerEndpoint)
+                else { continue }
+                availableLinkSeeds.append(peer)
+            }
+        }
+        let availableLinkLabels = collisionSafeLabels(
+            for: availableLinkSeeds,
+            linked: [],
+            candidateIndex: candidateIndex
+        )
+        let availableLinkPeers = availableLinkSeeds.map { seed in
+            AgentSidebarOversightMenuProps.PeerOption(
+                peerEndpoint: seed.peerEndpoint,
+                peerSessionID: seed.peerSessionID,
+                displayName: seed.displayName,
+                providerDisplayName: seed.providerDisplayName,
+                menuLabel: availableLinkLabels[seed.peerEndpoint] ?? seed.baseMenuLabel,
+                fullIdentityDescription: seed.fullIdentityDescription,
+                relationship: .available
+            )
+        }
+
         return AgentSidebarOversightMenuProps(
             targetEndpoint: rowEndpoint,
             targetSessionID: target.sessionID,
@@ -568,7 +904,10 @@ package enum AgentSidebarOversightMenuProjection {
             inboundObserverNames: inboundNames,
             inboundObserverSessionIDs: inboundSessionIDs,
             outboundTargetNames: outboundNames,
-            creatorSessionID: creatorSessionID
+            creatorSessionID: creatorSessionID,
+            linkedCounterparts: linkedCounterparts,
+            availableLinkPeers: availableLinkPeers,
+            linkIneligibleReason: linkIneligibleReason
         )
     }
 

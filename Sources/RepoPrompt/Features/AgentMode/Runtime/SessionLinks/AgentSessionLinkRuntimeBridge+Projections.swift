@@ -191,7 +191,8 @@ extension AgentSessionLinkRuntimeBridge {
         await enqueueProjectionRefresh(scope).value
     }
 
-    private func enqueueProjectionRefresh(_ scope: ProjectionRefreshScope) -> Task<Void, Never> {
+    @discardableResult
+    func enqueueProjectionRefresh(_ scope: ProjectionRefreshScope) -> Task<Void, Never> {
         pendingRefreshScope = pendingRefreshScope?.merged(with: scope) ?? scope
         if let refreshTask { return refreshTask }
         let task = Task { [weak self] in
@@ -221,7 +222,10 @@ extension AgentSessionLinkRuntimeBridge {
         case .full: Set(passiveNoticesByObserver.keys)
         case let .sessions(sessionIDs): Set(passiveNoticesByObserver.keys.filter { sessionIDs.contains($0.sessionID) })
         }
-        let retained = previousKeys.union(projectedEndpoints).union(scopedReducers)
+        let scopedMessages: Set<DomainAgentSessionLinkEndpointIdentity> = if case let .sessions(sessionIDs) = scope {
+            knownMessagesEndpoints.endpoints(forSessionIDs: sessionIDs)
+        } else { [] }
+        let retained = previousKeys.union(projectedEndpoints).union(scopedReducers).union(scopedMessages)
         var trackedByEndpoint: [DomainAgentSessionLinkEndpointIdentity: Set<DomainAgentSessionLinkEndpointIdentity>] = [:]
         let monoNow = monotonicNow()
         for endpoint in scopedReducers {
@@ -276,6 +280,7 @@ extension AgentSessionLinkRuntimeBridge {
             for inputs in snapshot.inputs.values {
                 peers.formUnion(inputs.outboundTargetEndpoints.values)
                 peers.formUnion(inputs.inboundObserverEndpoints.values)
+                peers.formUnion(inputs.messagesPeers.map(\.peerEndpoint))
                 for notice in inputs.notices {
                     if let observer = notice.observerEndpoint { peers.insert(observer) }
                     if let target = notice.targetEndpoint { peers.insert(target) }
@@ -369,13 +374,7 @@ extension AgentSessionLinkRuntimeBridge {
         guard !isFrozenForTermination, let catalog = menuCatalog,
               host?.agentSessionLinkCandidate(for: endpoint, includeLocation: false) != nil
         else { return nil }
-        if catalog.endpoints.contains(endpoint) { return catalog.inputs[endpoint] }
-        return DomainAgentSessionLinkEndpointProjectionInputs(
-            outbound: DomainAgentSessionLinkInventory(sessionID: endpoint.sessionID, linkSetRevision: 0, authorityRevision: catalog.authorityRevision, items: []),
-            inbound: DomainAgentSessionLinkInventory(sessionID: endpoint.sessionID, linkSetRevision: 0, authorityRevision: catalog.authorityRevision, items: []),
-            outboundTargetEndpoints: [:], inboundObserverEndpoints: [:],
-            activeOutboundObserverEndpoints: catalog.activeOutboundObserverEndpoints, notices: []
-        )
+        return AgentSessionLinkPeerCommunication.resolvedMenuInputs(for: endpoint, catalog: catalog, bridge: self)
     }
 
     /// Fresh single-row choice construction at a menu tracking boundary, never during row rendering.
@@ -500,7 +499,8 @@ extension AgentSessionLinkRuntimeBridge {
         // hop occurs between reading `currentCandidate`/`freshBySessionID` and reconciling.
         guard let resolvedComm = await AgentSessionLinkPeerCommunication.resolveCommunicationAfterProjectionAwait(
             bridge: self, endpoint: candidate.domainEndpoint, snapshot: communication,
-            queriedBefore: queriedCommunicationPeers, blockedBefore: excludedRestoredReferences
+            queriedBefore: queriedCommunicationPeers, blockedBefore: excludedRestoredReferences,
+            authorityRevision: inputs.outbound.authorityRevision
         ), !isFrozenForTermination, self.host === host else { return nil }
         let effectiveComm = resolvedComm.snapshot
         let hasCommunicationPeers = (effectiveComm?.page?.eligiblePeerCount ?? 0) > 0
@@ -590,6 +590,7 @@ extension AgentSessionLinkRuntimeBridge {
     ) -> [DomainAgentSessionLinkEndpointIdentity: AgentSessionLinkEndpointCandidate] {
         var endpoints = Set(inputs.outboundTargetEndpoints.values)
         endpoints.formUnion(inputs.inboundObserverEndpoints.values)
+        endpoints.formUnion(inputs.messagesPeers.map(\.peerEndpoint))
         for notice in inputs.notices {
             if let observer = notice.observerEndpoint {
                 endpoints.insert(observer)
@@ -755,7 +756,9 @@ extension AgentSessionLinkRuntimeBridge {
                 status: presentation.status,
                 lastActivityAt: presentation.lastActivityAt,
                 hasUnreadActivity: hasUnreadActivity,
-                targetRoute: targetRoute
+                targetRoute: targetRoute,
+                level: item.level,
+                sourceScopeID: item.sourceScopeID
             ))
         }
 
@@ -782,7 +785,10 @@ extension AgentSessionLinkRuntimeBridge {
                 // change neither drifts the endpoint identity nor feeds the oversight change channel.
                 // A location rendered here would freeze. Provider survives that because it is locked
                 // at first send, not because anything refreshes it.
-                providerDisplayName: observer?.providerDisplayName
+                providerDisplayName: observer?.providerDisplayName,
+                level: item.level,
+                sourceScopeID: item.sourceScopeID,
+                isPeerAvailable: observer != nil
             )
         }
 
@@ -825,6 +831,8 @@ extension AgentSessionLinkRuntimeBridge {
             )
         )
         props.readOnlyAutoApprovalEnabled = isReadOnlyAutoApprovalEnabled(for: endpoint)
+        props.selfDisplayName = candidate.resolvedDisplayName
+        props.messagesPeers = AgentSessionLinkPeerCommunication.messagesPeerProps(inputs: inputs, candidatesByEndpoint: candidatesByEndpoint, host: host)
         return MonitorProjection(props: props, statusSamples: statusSamples, sampleOwners: sampleOwners)
     }
 
@@ -833,7 +841,7 @@ extension AgentSessionLinkRuntimeBridge {
     /// Deliberately only lifecycle states in which the write itself would fail. Zero links and
     /// temporary prompt-ineligibility are *not* reasons: the setting is session configuration, it is
     /// saved either way, and turning it off has to stay reachable from every state it can be on in.
-    private static func autoWakeUnavailableReason(
+    static func autoWakeUnavailableReason(
         for candidate: AgentSessionLinkEndpointCandidate,
         isFrozenForTermination: Bool
     ) -> String? {
@@ -1100,7 +1108,7 @@ extension AgentSessionLinkRuntimeBridge {
         for observer in endpoints {
             guard !isFrozenForTermination else { continue }
             guard let inputs = menuCatalog?.inputs[observer],
-                  menuCatalog?.endpoints.contains(observer) == true,
+                  menuCatalog?.endpoints.contains(observer) == true || knownMessagesEndpoints.contains(observer),
                   let host,
                   let candidate = host.agentSessionLinkCandidate(for: observer, includeLocation: true)
             else { continue }
@@ -1108,11 +1116,13 @@ extension AgentSessionLinkRuntimeBridge {
             // Rows only: `statusSamples` are deliberately dropped here. Location, Seen, settings,
             // sidebar-menu, and observer-role repaints are not authoritative status observations;
             // presentation work cannot queue a notice or trigger Auto-wake.
-            let monitor = await makeMonitorProjection(
-                for: candidate,
-                inputs: inputs,
-                candidatesByEndpoint: candidates
-            )
+            let monitor = await makeMonitorProjection(for: candidate, inputs: inputs, candidatesByEndpoint: candidates)
+            guard !AgentSessionLinkPeerCommunication.isProjectionStale(
+                for: observer, authorityRevision: inputs.outbound.authorityRevision, communicationRevision: nil, bridge: self
+            ) else {
+                AgentSessionLinkPeerCommunication.didDropCatalogProjection(for: observer, bridge: self)
+                continue
+            }
             if let monitor { host.agentSessionLinkPublishProjection(monitor.props, to: observer) }
         }
     }

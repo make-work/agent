@@ -405,6 +405,127 @@ package final class AgentSessionOversightLaunchCoordinator {
         markDirty()
     }
 
+    /// Rebinds an already-parked close entry to a replacement durable token minted by post-store
+    /// compensation without clearing parking, so same-process window reopen still restores it.
+    /// Never invents a parked reference or creates an entry for dormant/uncaptured slots.
+    package func rebindParkedToken(
+        pair: AgentSessionOversightIntent,
+        ifParkedReference expectedReference: DomainAgentSessionLinkReference,
+        previousToken: AgentSessionOversightIntentToken,
+        previousAssertionGeneration: UInt64,
+        to token: AgentSessionOversightIntentToken,
+        assertedAt generation: UInt64
+    ) {
+        guard !isFrozen,
+              var entry = entries[pair],
+              entry.parkedReference == expectedReference,
+              entry.closedReferences.contains(expectedReference),
+              entry.token == previousToken,
+              entry.assertionGeneration == previousAssertionGeneration
+        else { return }
+        entry.token = token
+        entry.assertionGeneration = generation
+        entry.state = .terminal(.lifecycleRevoked)
+        entry.observerEndpoint = nil
+        entry.targetEndpoint = nil
+        entry.reference = nil
+        entries[pair] = entry
+        synchronizeDuplicateWarning()
+        markDirty()
+    }
+
+    /// Updates the durable token of an existing unparked launch entry after post-store compensation
+    /// without inventing parking or promoting a terminal/dormant slot back to active/waiting.
+    package func updateUnparkedTokenPreservingState(
+        pair: AgentSessionOversightIntent,
+        token: AgentSessionOversightIntentToken,
+        assertedAt generation: UInt64
+    ) {
+        guard !isFrozen,
+              var entry = entries[pair],
+              entry.parkedReference == nil
+        else { return }
+        entry.token = token
+        entry.assertionGeneration = generation
+        entries[pair] = entry
+        synchronizeDuplicateWarning()
+        markDirty()
+    }
+
+    /// Returns the exact captured parked reference for `pair` ONLY if an entry already holds a
+    /// genuine parked close capture matching `token` and `assertionGeneration`. Never creates or
+    /// mutates state.
+    package func parkedReference(
+        for pair: AgentSessionOversightIntent,
+        token: AgentSessionOversightIntentToken,
+        assertedAt generation: UInt64
+    ) -> DomainAgentSessionLinkReference? {
+        guard let entry = entries[pair],
+              let parked = entry.parkedReference,
+              entry.closedReferences.contains(parked),
+              entry.token == token,
+              entry.assertionGeneration == generation
+        else { return nil }
+        return parked
+    }
+
+    /// Transfers active-entry audit ownership to a rollback reference restored after a rejected
+    /// interactive replacement, fenced by exact token, assertion generation, and prior reference.
+    /// Returns `true` ONLY when exact ownership transferred; callers must revoke the replacement
+    /// on `false` so no live restored grant escapes active audit.
+    @discardableResult
+    package func rebindActiveRestoredReference(
+        pair: AgentSessionOversightIntent,
+        from previousReference: DomainAgentSessionLinkReference,
+        to replacementReference: DomainAgentSessionLinkReference,
+        token: AgentSessionOversightIntentToken,
+        assertedAt generation: UInt64,
+        observerEndpoint: DomainAgentSessionLinkEndpointIdentity,
+        targetEndpoint: DomainAgentSessionLinkEndpointIdentity
+    ) -> Bool {
+        guard !isFrozen,
+              var entry = entries[pair],
+              entry.state == .active,
+              entry.reference == previousReference,
+              entry.token == token,
+              entry.assertionGeneration == generation
+        else { return false }
+        entry.reference = replacementReference
+        entry.observerEndpoint = observerEndpoint
+        entry.targetEndpoint = targetEndpoint
+        entries[pair] = entry
+        markDirty()
+        return true
+    }
+
+    /// Requeues an exact `.active` launch entry after transient rollback failure (for example,
+    /// incomplete discovery at rollback time) without reviving already-terminal entries. Retains
+    /// both original exact endpoint identities so active duplicate and exact-binding checks are
+    /// enforced before any retry can establish.
+    @discardableResult
+    package func requeueActiveRestoredAfterTransientRollbackFailure(
+        pair: AgentSessionOversightIntent,
+        reference previousReference: DomainAgentSessionLinkReference,
+        token: AgentSessionOversightIntentToken,
+        assertedAt generation: UInt64
+    ) -> Bool {
+        guard !isFrozen,
+              var entry = entries[pair],
+              entry.state == .active,
+              entry.reference == previousReference,
+              entry.token == token,
+              entry.assertionGeneration == generation,
+              entry.observerEndpoint != nil,
+              entry.targetEndpoint != nil
+        else { return false }
+        entry.state = .waiting
+        entry.didStartReservation = false
+        entry.reference = nil
+        entries[pair] = entry
+        markDirty()
+        return true
+    }
+
     /// Marks waiting launch entries whose observed endpoint lived on `(windowID, leavingWorkspaceID)`
     /// so an offscreen execution candidate cannot restore the link until its saved tab returns.
     package func noteWorkspaceSwitch(windowID: Int, leavingWorkspaceID workspaceID: UUID) {
@@ -801,6 +922,32 @@ package final class AgentSessionOversightLaunchCoordinator {
             let observer = pair.observerSessionID
             let target = pair.targetSessionID
             let ids = [observer, target]
+            // A formerly active entry requeued after transient rollback failure retains both exact
+            // original endpoints and must pass active duplicate & exact-binding checks before any
+            // retry can proceed (even while discovery is still settling).
+            if entry.state == .waiting,
+               entry.parkedReference == nil,
+               let pinnedObserver = entry.observerEndpoint,
+               let pinnedTarget = entry.targetEndpoint,
+               !discovery.isEmpty,
+               let reason = activeAuditFailure(
+                   pair: pair,
+                   observerEndpoint: pinnedObserver,
+                   targetEndpoint: pinnedTarget,
+                   descriptorCounts: placementCounts,
+                   candidatesBySession: candidatesBySession
+               )
+            {
+                loggedUnresolvedPairs.remove(pair)
+                restorePerfRecorder.oversightRestoreAttempt(
+                    observer: pair.observerSessionID,
+                    target: pair.targetSessionID,
+                    outcome: .terminal,
+                    reason: reason.rawValue
+                )
+                await retire(pair: pair, reason: reason)
+                continue
+            }
             if entry.state == .waiting || entry.parkedReference != nil {
                 let deleted = ids.contains { deletionStatus($0) == .deleted }
                 if !deleted {
@@ -1071,6 +1218,12 @@ package final class AgentSessionOversightLaunchCoordinator {
               let proof = AgentSessionOversightRestorationProof(observer: observer, target: target)
         else {
             return .wait
+        }
+        if let pinnedObserver = entries[pair]?.observerEndpoint,
+           let pinnedTarget = entries[pair]?.targetEndpoint,
+           observer.domainEndpoint != pinnedObserver || target.domainEndpoint != pinnedTarget
+        {
+            return .terminal(.bindingDrift)
         }
         // Directional dictionary keys ignore level; the current token owns the choice.
         let saved = entries[pair]?.token?.pair ?? pair

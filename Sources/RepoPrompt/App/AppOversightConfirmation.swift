@@ -102,12 +102,34 @@ final class AppOversightConfirmation: ObservableObject {
             row.targetWorkspace = row.target.flatMap(workspaceName)
             row.status = row.eligibilityIssue()
             if let observer = row.observer?.domainEndpoint, let target = row.target?.domainEndpoint {
-                row.reference = await reference(observer, target)
-                row.warnsOfMutualLink = await reference(target, observer) != nil
+                let pairState = await authority.pairState(between: observer, and: target)
+                let forwardGrant = pairState?.grants[.direction(holder: observer.sessionID, subject: target.sessionID)]
+                let reverseGrant = pairState?.grants[.direction(holder: target.sessionID, subject: observer.sessionID)]
+                let messagesGrant = pairState.flatMap { $0.grants[.messages($0.key)] }
+                let existingForwardReference: DomainAgentSessionLinkReference? = if let forwardGrant {
+                    forwardGrant.reference
+                } else {
+                    await reference(observer, target)
+                }
+                let hasReverseReference: Bool = if reverseGrant != nil {
+                    true
+                } else {
+                    await reference(target, observer) != nil
+                }
+                row.reference = existingForwardReference
+                row.warnsOfMutualLink = hasReverseReference
                 guard id == requestID else { return }
                 if row.status == nil {
-                    if operation.action == .link, row.reference != nil {
-                        row.status = "Already linked."
+                    if operation.action == .link {
+                        if let forwardGrant {
+                            row.status = forwardGrant.level == .manage
+                                ? "Already linked."
+                                : "Existing non-managed link. Review and edit permissions in the Link editor."
+                        } else if messagesGrant != nil {
+                            row.status = "Existing Messages link. Review and edit permissions in the Link editor."
+                        } else if row.reference != nil {
+                            row.status = "Already linked."
+                        }
                     }
                     if operation.action == .unlink, row.reference == nil {
                         row.status = "Not linked."

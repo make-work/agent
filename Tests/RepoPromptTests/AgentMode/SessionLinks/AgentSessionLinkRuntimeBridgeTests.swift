@@ -261,6 +261,13 @@ final class AgentSessionLinkRuntimeBridgeTests: XCTestCase {
             return candidate
         }
 
+        var allowCommunicationEligibility = false
+        func agentSessionLinkIsExcludedFromOverseerMessages(
+            for _: DomainAgentSessionLinkEndpointIdentity
+        ) -> Bool {
+            !allowCommunicationEligibility
+        }
+
         var boundedCandidateVisits = 0
         var modelAvailabilityByWindow: [Int: AgentModelCatalog.AvailabilityContext] = [:]
         var beforeModelFence: (() async -> Void)?
@@ -601,6 +608,7 @@ final class AgentSessionLinkRuntimeBridgeTests: XCTestCase {
         /// Keyed by exact endpoint, so a test can prove a publication reached the granted
         /// incarnation rather than merely some session carrying the same UUID.
         var publishedPropsByEndpoint: [DomainAgentSessionLinkEndpointIdentity: AgentMonitorPillProps] = [:]
+        var publishedPropsHistoryByEndpoint: [DomainAgentSessionLinkEndpointIdentity: [AgentMonitorPillProps]] = [:]
         var publishedInventoriesByEndpoint:
             [DomainAgentSessionLinkEndpointIdentity: AgentSessionLinkPromptInventory] = [:]
 
@@ -609,6 +617,7 @@ final class AgentSessionLinkRuntimeBridgeTests: XCTestCase {
             to endpoint: DomainAgentSessionLinkEndpointIdentity
         ) {
             publishedPropsByEndpoint[endpoint] = props
+            publishedPropsHistoryByEndpoint[endpoint, default: []].append(props)
             publishedProps[endpoint.sessionID] = props
         }
 
@@ -11642,5 +11651,3686 @@ extension AgentSessionLinkRuntimeBridgeTests {
             let data = try JSONSerialization.data(withJSONObject: report, options: [.sortedKeys])
             print("W0D_SCAN_FEASIBILITY " + String(decoding: data, as: UTF8.self))
         }
+    }
+
+    // MARK: - PR 3: Link & Edit pair transactions, Cancel no-op, suppression, locked scopes, and deep links
+
+    func testPairEditorPrepareDefaultsToMessagesAndCancelChangesNothing() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("pr3-pair-cancel-\(UUID())")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let store = AgentSessionOversightIntentStore(
+            fileURL: dir.appendingPathComponent(AgentSessionOversightIntentStore.filename),
+            backupsDirectoryURL: dir,
+            mode: .enabled
+        )
+        let fixture = makeFixture()
+        fixture.host.allowCommunicationEligibility = true
+        fixture.bridge.communicationToolEnabled = { true }
+        fixture.bridge.installIntentStore(store)
+        _ = await store.loadForLaunch()
+
+        let prepared = try await AgentSessionLinkPairTransaction.prepare(
+            first: fixture.observer.domainEndpoint,
+            second: fixture.target.domainEndpoint,
+            bridge: fixture.bridge
+        ).get()
+        XCTAssertFalse(prepared.wasLinked)
+        XCTAssertEqual(prepared.currentFirstToSecond, .messages)
+        XCTAssertEqual(prepared.currentSecondToFirst, .messages)
+        XCTAssertTrue(prepared.canSave)
+        XCTAssertFalse(prepared.canUnlink)
+
+        // Simulating Cancel (discarding prepared snapshot without calling commit) changes nothing.
+        let state = await fixture.authority.pairState(
+            between: fixture.observer.domainEndpoint,
+            and: fixture.target.domainEndpoint
+        )
+        XCTAssertEqual(state?.grants.isEmpty, true)
+        let saved = await store.allLinkIntents()
+        XCTAssertTrue(saved.isEmpty)
+    }
+
+    func testPairTransactionAllNineCombinationsPublishOneCounterpartPerEndAndSurviveRelaunch() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("pr3-pair-9-\(UUID())")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let store = AgentSessionOversightIntentStore(
+            fileURL: dir.appendingPathComponent(AgentSessionOversightIntentStore.filename),
+            backupsDirectoryURL: dir,
+            mode: .enabled
+        )
+        let fixture = makeFixture()
+        fixture.host.allowCommunicationEligibility = true
+        fixture.bridge.communicationToolEnabled = { true }
+        fixture.bridge.installIntentStore(store)
+        _ = await store.loadForLaunch()
+
+        let first = fixture.observer.domainEndpoint
+        let second = fixture.target.domainEndpoint
+
+        for levelAB in DomainAgentSessionLinkLevel.allCases {
+            for levelBA in DomainAgentSessionLinkLevel.allCases {
+                let prepared = try await AgentSessionLinkPairTransaction.prepare(
+                    first: first,
+                    second: second,
+                    bridge: fixture.bridge
+                ).get()
+                let outcome = await AgentSessionLinkPairTransaction.commit(
+                    snapshot: prepared,
+                    firstToSecond: levelAB,
+                    secondToFirst: levelBA,
+                    bridge: fixture.bridge
+                )
+                XCTAssertTrue(outcome == .applied || outcome == .unchanged, "Failed for \(levelAB)/\(levelBA): \(outcome)")
+                await store.serializationBarrier()
+
+                let propsA = try XCTUnwrap(fixture.host.publishedPropsByEndpoint[first])
+                let propsB = try XCTUnwrap(fixture.host.publishedPropsByEndpoint[second])
+                XCTAssertEqual(propsA.counterparts.count, 1, "\(levelAB)/\(levelBA)")
+                XCTAssertEqual(propsB.counterparts.count, 1, "\(levelAB)/\(levelBA)")
+                XCTAssertEqual(propsA.counterparts[0].yourLevel, levelAB)
+                XCTAssertEqual(propsA.counterparts[0].peerLevel, levelBA)
+                XCTAssertEqual(propsB.counterparts[0].yourLevel, levelBA)
+                XCTAssertEqual(propsB.counterparts[0].peerLevel, levelAB)
+                XCTAssertEqual(propsA.counterparts[0].showsObservationControls, levelAB != .messages)
+                XCTAssertEqual(propsB.counterparts[0].showsObservationControls, levelBA != .messages)
+            }
+        }
+
+        // Verify relaunch continuity: reopening a fresh store on the same directory recovers the
+        // saved pair intent (last iteration was manage/manage) and AgentsMapSavedEdgeReader reads one edge.
+        let reloadedStore = AgentSessionOversightIntentStore(
+            fileURL: dir.appendingPathComponent(AgentSessionOversightIntentStore.filename),
+            backupsDirectoryURL: dir,
+            mode: .enabled
+        )
+        _ = await reloadedStore.loadForLaunch()
+        let reloadedIntents = await reloadedStore.allLinkIntents()
+        XCTAssertEqual(reloadedIntents.count, 2)
+        XCTAssertTrue(reloadedIntents.allSatisfy { $0.level == .manage })
+
+        // Unlink removes every supporting record atomically.
+        let unlinked = await AgentSessionLinkPairTransaction.unlink(
+            first: first,
+            second: second,
+            bridge: fixture.bridge
+        )
+        XCTAssertEqual(unlinked, .applied)
+        await store.serializationBarrier()
+        let stateAfterUnlink = await fixture.authority.pairState(between: first, and: second)
+        XCTAssertEqual(stateAfterUnlink?.grants.isEmpty, true)
+        let intentsAfterUnlink = await store.allLinkIntents()
+        XCTAssertTrue(intentsAfterUnlink.isEmpty)
+    }
+
+    func testExistingMessagesOrObservePairBlocksLegacySuppressionBypassAndRoutesToEditor() async throws {
+        let fixture = makeFixture()
+        fixture.host.allowCommunicationEligibility = true
+        fixture.bridge.communicationToolEnabled = { true }
+        let first = fixture.observer.domainEndpoint
+        let second = fixture.target.domainEndpoint
+
+        // Unlinked pair has no existing non-managed link.
+        let initiallyExisting = await AgentSessionLinkPairTransaction.hasExistingNonManagedOrPairLink(
+            observer: first,
+            target: second,
+            bridge: fixture.bridge
+        )
+        XCTAssertFalse(initiallyExisting)
+
+        // Create Messages-only link via pair transaction.
+        let prepared = try await AgentSessionLinkPairTransaction.prepare(
+            first: first,
+            second: second,
+            bridge: fixture.bridge
+        ).get()
+        let committed = await AgentSessionLinkPairTransaction.commit(
+            snapshot: prepared,
+            firstToSecond: .messages,
+            secondToFirst: .messages,
+            bridge: fixture.bridge
+        )
+        XCTAssertEqual(committed, .applied)
+
+        // Legacy Oversee shortcut must detect the existing Messages link and route to the editor
+        // even when suppressOversightLinkConfirmation is enabled.
+        let hasMessages = await AgentSessionLinkPairTransaction.hasExistingNonManagedOrPairLink(
+            observer: first,
+            target: second,
+            bridge: fixture.bridge
+        )
+        XCTAssertTrue(hasMessages)
+
+        // Deep link confirmation also refuses silent widening over an existing Messages link.
+        let model = oversightModel(fixture)
+        let router = oversightRoute(model: model)
+        try await router.route(url: oversightURL(fixture, action: "link"))
+        XCTAssertEqual(model.rows.first?.status, "Existing Messages link. Review and edit permissions in the Link editor.")
+
+        // Upgrade to Observe only; legacy shortcut still must route to editor for escalation to Manage.
+        let prepared2 = try await AgentSessionLinkPairTransaction.prepare(
+            first: first,
+            second: second,
+            bridge: fixture.bridge
+        ).get()
+        let toObserve = await AgentSessionLinkPairTransaction.commit(
+            snapshot: prepared2,
+            firstToSecond: .observe,
+            secondToFirst: .messages,
+            bridge: fixture.bridge
+        )
+        XCTAssertEqual(toObserve, .applied)
+        let hasObserve = await AgentSessionLinkPairTransaction.hasExistingNonManagedOrPairLink(
+            observer: first,
+            target: second,
+            bridge: fixture.bridge
+        )
+        XCTAssertTrue(hasObserve)
+        try await router.route(url: oversightURL(fixture, action: "link"))
+        XCTAssertEqual(model.rows.first?.status, "Existing non-managed link. Review and edit permissions in the Link editor.")
+    }
+
+    func testOversightDeepLinkRejectsUnknownPermissionParameters() throws {
+        let a = UUID()
+        let b = UUID()
+        let invalidURLs = [
+            "repoprompt-ce://agent/oversight?op=link:\(a):\(b)&level=observe",
+            "repoprompt-ce://agent/oversight?op=link:\(a):\(b)&permission=manage",
+            "repoprompt-ce://agent/oversight?op=link:\(a):\(b)&reverse_level=observe",
+            "repoprompt-ce://agent/oversight?op=link:\(a):\(b):observe",
+            "repoprompt-ce://agent/oversight?op=link:\(a):\(b):messages",
+            "repoprompt-ce://agent/oversight?op=message:\(a):\(b)",
+            "repoprompt-ce://agent/oversight?op=observe:\(a):\(b)"
+        ]
+        for raw in invalidURLs {
+            let url = try XCTUnwrap(URL(string: raw), raw)
+            XCTAssertEqual(AppDeepLinkRoute.parse(url: url), .invalidOversightRoute, raw)
+        }
+        let valid = try XCTUnwrap(URL(string: "repoprompt-ce://agent/oversight?op=link:\(a):\(b)"))
+        XCTAssertEqual(
+            AppDeepLinkRoute.parse(url: valid),
+            .route(.agentOversight([.init(action: .link, pair: .init(observer: a, target: b))]))
+        )
+    }
+
+    func testPairEditorLocksScopeOwnedDirectionAndPreservesIndependentScopesOnUnlink() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("pr3-pair-scope-\(UUID())")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let store = AgentSessionOversightIntentStore(
+            fileURL: dir.appendingPathComponent(AgentSessionOversightIntentStore.filename),
+            backupsDirectoryURL: dir,
+            mode: .enabled
+        )
+        let scopeStore = DelegationScopeStore(
+            fileURL: dir.appendingPathComponent(DelegationScopeStore.filename),
+            backupsDirectoryURL: dir.appendingPathComponent("Backups"),
+            mode: .enabled
+        )
+        let now = Date()
+        let scopes = DelegationScopeRuntime(
+            persistenceMode: .requiresStore,
+            now: { now },
+            notifyCatalogChanged: { _ in }
+        )
+        let authority = DomainAgentSessionLinkAuthority(
+            identity: DomainRuntimeIdentity(
+                runtimeID: UUID(),
+                lifecycleGeneration: 1,
+                processID: 1,
+                mode: .app,
+                createdAt: now
+            ),
+            now: { now }
+        )
+        let host = FakeEndpointHost()
+        host.allowCommunicationEligibility = true
+        let observer = makeCandidate(windowID: 1, displayName: "Planning")
+        let target = makeCandidate(windowID: 2, displayName: "Build API")
+        host.candidates = [observer, target]
+        let bridge = AgentSessionLinkRuntimeBridge(
+            authority: authority,
+            host: host,
+            now: { now },
+            delegationScopes: scopes
+        )
+        bridge.communicationToolEnabled = { true }
+        let first = observer.domainEndpoint
+        let second = target.domainEndpoint
+
+        // Grant a session-targeted delegation scope and create a scope-owned Manage link first -> second.
+        let seed = DelegationScopeRuntime(
+            persistenceMode: .ephemeral,
+            now: { now },
+            notifyCatalogChanged: { _ in }
+        )
+        let req = try seed.requestScope(
+            requesterSessionID: first.sessionID,
+            requesterTabID: nil,
+            kind: .session(targetSessionID: second.sessionID),
+            capabilities: [.observe, .control, .restructure],
+            guardrails: .init(),
+            reason: "Scoped oversight",
+            idempotencyKey: "pr3-scope-lock"
+        ).get()
+        let scope = try seed.approve(requestID: req.id).get()
+        XCTAssertEqual(scopeStore.record(operationID: UUID(), grants: [scope.grant], revoked: []), .applied)
+        await bridge.bootstrapContinuity(scopeStore: scopeStore, intentStore: store)
+        let scopedAdd = await bridge.addDelegatedMonitorLink(
+            observerEndpoint: first,
+            targetEndpoint: second,
+            authorization: .init(sourceScopeID: scope.id) { bridge.delegationScopes.record(id: scope.id)?.isActive == true }
+        )
+        XCTAssertNil(scopedAdd.failureMessage)
+
+        let prepared = try await AgentSessionLinkPairTransaction.prepare(
+            first: first,
+            second: second,
+            bridge: bridge
+        ).get()
+        XCTAssertEqual(prepared.firstToSecondScopeID, scope.id)
+        XCTAssertNil(prepared.secondToFirstScopeID)
+        XCTAssertEqual(prepared.currentFirstToSecond, .manage)
+        XCTAssertFalse(prepared.independentScopeSummaries.isEmpty)
+
+        // Attempting to alter the scope-owned direction is rejected.
+        let rejected = await AgentSessionLinkPairTransaction.commit(
+            snapshot: prepared,
+            firstToSecond: .observe,
+            secondToFirst: .messages,
+            bridge: bridge
+        )
+        XCTAssertEqual(rejected, .failed(message: AgentSessionLinkPairEditorCopy.scopeLockedExplanation))
+
+        // Changing only the opposite user-owned direction succeeds while keeping the scope-owned grant intact.
+        let allowedOpposite = await AgentSessionLinkPairTransaction.commit(
+            snapshot: prepared,
+            firstToSecond: .manage,
+            secondToFirst: .observe,
+            bridge: bridge
+        )
+        XCTAssertEqual(allowedOpposite, .applied)
+
+        // Unlinking sessions removes all pair links without revoking the independent delegation scope.
+        let unlinked = await AgentSessionLinkPairTransaction.unlink(
+            first: first,
+            second: second,
+            bridge: bridge
+        )
+        XCTAssertEqual(unlinked, .applied)
+        XCTAssertTrue(bridge.delegationScopes.allLiveScopes().contains { $0.id == scope.id })
+    }
+
+    // MARK: - PR 3 R2: Dormant scoped guard, live-before-durable, unlink fencing & retry, reverse-only suppression, preview, stale disclosures
+
+    func testDormantSavedScopedManageNeverMintsUnscopedLiveGrantOnOppositeDirectionEdit() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("pr3-dormant-scope-\(UUID())")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let store = AgentSessionOversightIntentStore(
+            fileURL: dir.appendingPathComponent(AgentSessionOversightIntentStore.filename),
+            backupsDirectoryURL: dir,
+            mode: .enabled
+        )
+        let fixture = makeFixture()
+        fixture.host.allowCommunicationEligibility = true
+        fixture.bridge.communicationToolEnabled = { true }
+        fixture.bridge.installIntentStore(store)
+        _ = await store.loadForLaunch()
+
+        let first = fixture.observer.domainEndpoint
+        let second = fixture.target.domainEndpoint
+        let dormantScopeID = UUID()
+
+        // Persist a saved scoped A -> B Manage intent WITHOUT activating any live A -> B grant (dormant).
+        let scopedIntent = AgentSessionOversightIntent(
+            observerSessionID: first.sessionID,
+            targetSessionID: second.sessionID,
+            sourceScopeID: dormantScopeID,
+            level: .manage
+        )
+        let insertReceipt = await store.insert(scopedIntent)
+        XCTAssertEqual(insertReceipt.outcome, .applied)
+        await store.serializationBarrier()
+
+        let prepared = try await AgentSessionLinkPairTransaction.prepare(
+            first: first,
+            second: second,
+            bridge: fixture.bridge
+        ).get()
+        XCTAssertEqual(prepared.firstToSecondScopeID, dormantScopeID)
+        XCTAssertEqual(prepared.saveBlockerReason, AgentSessionLinkPairEditorCopy.dormantScopedLinkWarning)
+        XCTAssertFalse(prepared.canSave)
+
+        // Attempting to edit only B -> A Observe must fail closed and never mint an unscoped live A -> B Manage grant.
+        let outcome = await AgentSessionLinkPairTransaction.commit(
+            snapshot: prepared,
+            firstToSecond: .manage,
+            secondToFirst: .observe,
+            bridge: fixture.bridge
+        )
+        XCTAssertEqual(outcome, .failed(message: AgentSessionLinkPairEditorCopy.dormantScopedLinkWarning))
+
+        let liveState = await fixture.authority.pairState(between: first, and: second)
+        XCTAssertEqual(liveState?.grants.isEmpty, true, "No unscoped live grant may be minted for a dormant scoped direction")
+        let savedIntents = await store.allLinkIntents()
+        XCTAssertEqual(savedIntents.count, 1)
+        XCTAssertEqual(savedIntents.first?.sourceScopeID, dormantScopeID)
+    }
+
+    func testActivationFailureNeverPersistsFailedEscalationOrDropsMessages() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("pr3-live-first-\(UUID())")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer {
+            AgentSessionLinkPairTransaction.test_beforeLivePairActivation = nil
+            try? FileManager.default.removeItem(at: dir)
+        }
+
+        let storeURL = dir.appendingPathComponent(AgentSessionOversightIntentStore.filename)
+        let store = AgentSessionOversightIntentStore(
+            fileURL: storeURL,
+            backupsDirectoryURL: dir,
+            mode: .enabled
+        )
+        let fixture = makeFixture()
+        fixture.host.allowCommunicationEligibility = true
+        fixture.bridge.communicationToolEnabled = { true }
+        fixture.bridge.installIntentStore(store)
+        _ = await store.loadForLaunch()
+
+        let first = fixture.observer.domainEndpoint
+        let second = fixture.target.domainEndpoint
+
+        // Case A: Observe -> Manage escalation fails right before live activation.
+        let initial = try await AgentSessionLinkPairTransaction.prepare(first: first, second: second, bridge: fixture.bridge).get()
+        let observeApplied = await AgentSessionLinkPairTransaction.commit(
+            snapshot: initial, firstToSecond: .observe, secondToFirst: .messages, bridge: fixture.bridge
+        )
+        XCTAssertEqual(observeApplied, .applied)
+        await store.serializationBarrier()
+
+        let escalateSnapshot = try await AgentSessionLinkPairTransaction.prepare(first: first, second: second, bridge: fixture.bridge).get()
+        AgentSessionLinkPairTransaction.test_beforeLivePairActivation = {
+            // Simulate target closing / losing readiness immediately before live commit.
+            fixture.host.candidates = [fixture.observer]
+        }
+        let failedEscalate = await AgentSessionLinkPairTransaction.commit(
+            snapshot: escalateSnapshot, firstToSecond: .manage, secondToFirst: .messages, bridge: fixture.bridge
+        )
+        AgentSessionLinkPairTransaction.test_beforeLivePairActivation = nil
+        if case .stale = failedEscalate {} else {
+            XCTFail("Expected stale rejection when target disappears before live commit, got \(failedEscalate)")
+        }
+        await store.serializationBarrier()
+
+        // Reopen fresh store from disk: Observe must remain intact (Manage must NOT be saved).
+        let reloadedAfterEscalate = AgentSessionOversightIntentStore(fileURL: storeURL, backupsDirectoryURL: dir, mode: .enabled)
+        _ = await reloadedAfterEscalate.loadForLaunch()
+        let intentsAfterEscalate = await reloadedAfterEscalate.allLinkIntents()
+        XCTAssertEqual(intentsAfterEscalate.count, 1)
+        XCTAssertEqual(intentsAfterEscalate.first?.level, .observe)
+
+        // Case B: Messages -> Manage/Observe fails right before live activation; Messages must NOT be dropped on disk.
+        fixture.host.candidates = [fixture.observer, fixture.target]
+        let toMessagesPrep = try await AgentSessionLinkPairTransaction.prepare(first: first, second: second, bridge: fixture.bridge).get()
+        let toMessages = await AgentSessionLinkPairTransaction.commit(
+            snapshot: toMessagesPrep, firstToSecond: .messages, secondToFirst: .messages, bridge: fixture.bridge
+        )
+        XCTAssertEqual(toMessages, .applied)
+        await store.serializationBarrier()
+
+        let upgradeFromMessagesPrep = try await AgentSessionLinkPairTransaction.prepare(first: first, second: second, bridge: fixture.bridge).get()
+        AgentSessionLinkPairTransaction.test_beforeLivePairActivation = {
+            fixture.host.candidates = [fixture.observer]
+        }
+        let failedUpgrade = await AgentSessionLinkPairTransaction.commit(
+            snapshot: upgradeFromMessagesPrep, firstToSecond: .manage, secondToFirst: .observe, bridge: fixture.bridge
+        )
+        AgentSessionLinkPairTransaction.test_beforeLivePairActivation = nil
+        if case .stale = failedUpgrade {} else {
+            XCTFail("Expected stale rejection when target disappears before live commit, got \(failedUpgrade)")
+        }
+        await store.serializationBarrier()
+
+        let reloadedAfterMessagesUpgrade = AgentSessionOversightIntentStore(fileURL: storeURL, backupsDirectoryURL: dir, mode: .enabled)
+        _ = await reloadedAfterMessagesUpgrade.loadForLaunch()
+        let intentsAfterMessagesUpgrade = await reloadedAfterMessagesUpgrade.allLinkIntents()
+        XCTAssertEqual(intentsAfterMessagesUpgrade.count, 1)
+        XCTAssertEqual(intentsAfterMessagesUpgrade.first?.level, .messages)
+    }
+
+    func testUnlinkFencesReviewedReferencesAndQueuesTombstoneBehindPendingRetry() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("pr3-unlink-fence-\(UUID())")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let storeURL = dir.appendingPathComponent(AgentSessionOversightIntentStore.filename)
+        final class FailGate: @unchecked Sendable {
+            private let lock = NSLock()
+            private var failing = false
+            func set(_ value: Bool) {
+                lock.lock()
+                failing = value
+                lock.unlock()
+            }
+
+            func check() throws {
+                lock.lock()
+                let value = failing
+                lock.unlock()
+                if value {
+                    throw NSError(domain: NSPOSIXErrorDomain, code: Int(EIO))
+                }
+            }
+        }
+        let failGate = FailGate()
+        let store = AgentSessionOversightIntentStore(
+            fileURL: storeURL,
+            backupsDirectoryURL: dir,
+            mode: .enabled,
+            beforeCommit: { try failGate.check() }
+        )
+        let fixture = makeFixture()
+        fixture.host.allowCommunicationEligibility = true
+        fixture.bridge.communicationToolEnabled = { true }
+        fixture.bridge.installIntentStore(store)
+        _ = await store.loadForLaunch()
+
+        let first = fixture.observer.domainEndpoint
+        let second = fixture.target.domainEndpoint
+
+        // 1. Establish Observe / Messages, capture reviewed references, then upgrade to newer references.
+        let prep1 = try await AgentSessionLinkPairTransaction.prepare(first: first, second: second, bridge: fixture.bridge).get()
+        let commit1 = await AgentSessionLinkPairTransaction.commit(
+            snapshot: prep1, firstToSecond: .observe, secondToFirst: .messages, bridge: fixture.bridge
+        )
+        XCTAssertEqual(commit1, .applied)
+        await store.serializationBarrier()
+
+        let reviewedOld = try await AgentSessionLinkPairTransaction.prepare(first: first, second: second, bridge: fixture.bridge).get()
+        let staleReferences = reviewedOld.liveGrantReferences
+        XCTAssertFalse(staleReferences.isEmpty)
+
+        // Upgrade to Manage / Observe (minting new references).
+        let commit2 = await AgentSessionLinkPairTransaction.commit(
+            snapshot: reviewedOld, firstToSecond: .manage, secondToFirst: .observe, bridge: fixture.bridge
+        )
+        XCTAssertEqual(commit2, .applied)
+        await store.serializationBarrier()
+
+        // Unlink using stale reviewed references must refuse and leave the newer relationship intact.
+        let staleUnlink = await AgentSessionLinkPairTransaction.unlink(
+            first: first,
+            second: second,
+            expectedReferences: staleReferences,
+            bridge: fixture.bridge
+        )
+        if case .stale = staleUnlink {} else {
+            XCTFail("Expected stale rejection when unlinking with outdated references, got \(staleUnlink)")
+        }
+        let stillLive = await fixture.authority.pairState(between: first, and: second)
+        XCTAssertEqual(stillLive?.grants.count, 2)
+
+        // 2. Unlink while a prior save is pending retry must queue tombstones FIFO so nothing resurrects on relaunch.
+        let prep3 = try await AgentSessionLinkPairTransaction.prepare(first: first, second: second, bridge: fixture.bridge).get()
+        failGate.set(true)
+        let commitPending = await AgentSessionLinkPairTransaction.commit(
+            snapshot: prep3, firstToSecond: .observe, secondToFirst: .observe, bridge: fixture.bridge
+        )
+        XCTAssertEqual(commitPending, .applied)
+        await store.serializationBarrier()
+        // Confirm store has a pending retry so pairReview(for:) is nil.
+        let pendingReview = await store.pairReview(for: AgentSessionOversightIntent(observerSessionID: first.sessionID, targetSessionID: second.sessionID))
+        XCTAssertNil(pendingReview)
+
+        let liveNowOptional = await fixture.authority.pairState(between: first, and: second)
+        let liveNow = try XCTUnwrap(liveNowOptional)
+        let liveRefs = Set(liveNow.grants.values.map(\.reference))
+        let unlinkWhilePending = await AgentSessionLinkPairTransaction.unlink(
+            first: first,
+            second: second,
+            expectedReferences: liveRefs,
+            bridge: fixture.bridge
+        )
+        XCTAssertEqual(unlinkWhilePending, .applied)
+
+        // Now allow SQLite commits to succeed and drain the FIFO outbox (pending save + queued unlink tombstone).
+        failGate.set(false)
+        await store.retrySaving()
+        await store.serializationBarrier()
+
+        let reloaded = AgentSessionOversightIntentStore(fileURL: storeURL, backupsDirectoryURL: dir, mode: .enabled)
+        _ = await reloaded.loadForLaunch()
+        let reloadedIntents = await reloaded.allLinkIntents()
+        XCTAssertTrue(reloadedIntents.isEmpty, "Queued grant must not resurrect on relaunch after unlink during pending retry")
+    }
+
+    func testReverseOnlyObservePairRoutesLegacySuppressedOverseeToPairEditorAndObservePreviewIsAllowed() async throws {
+        let fixture = makeFixture()
+        fixture.host.allowCommunicationEligibility = true
+        fixture.bridge.communicationToolEnabled = { true }
+
+        let sessionA = fixture.observer.domainEndpoint
+        let sessionB = fixture.target.domainEndpoint
+
+        // Establish reverse-only B -> A Observe (giving A implicit Messages with B).
+        let prep = try await AgentSessionLinkPairTransaction.prepare(first: sessionB, second: sessionA, bridge: fixture.bridge).get()
+        let committed = await AgentSessionLinkPairTransaction.commit(
+            snapshot: prep, firstToSecond: .observe, secondToFirst: .messages, bridge: fixture.bridge
+        )
+        XCTAssertEqual(committed, .applied)
+
+        // Legacy suppressed Oversee A -> B must detect the reverse-only pair and route to the pair editor.
+        let requiresReview = await AgentSessionLinkPairTransaction.hasExistingNonManagedOrPairLink(
+            observer: sessionA, target: sessionB, bridge: fixture.bridge
+        )
+        XCTAssertTrue(requiresReview)
+
+        let decision = await AgentSessionLinkPairTransaction.evaluateLegacyOverseeShortcut(
+            observer: sessionA,
+            target: sessionB,
+            suppressConfirmation: true,
+            bridge: fixture.bridge
+        )
+        XCTAssertEqual(decision, .routeToPairEditor)
+
+        let state = await fixture.authority.pairState(between: sessionA, and: sessionB)
+        XCTAssertNil(
+            state?.grants[.direction(holder: sessionA.sessionID, subject: sessionB.sessionID)],
+            "Suppressed Oversee must not silently escalate a reverse-only pair to Manage"
+        )
+
+        // From B's side (where B -> A is Observe, not Manage), resolvePreview with existingManagedOutboundTargetIDs
+        // must NOT block preview with .alreadyMonitoring so submit can hand off to the Link & Edit editor.
+        let propsB = try XCTUnwrap(fixture.host.publishedPropsByEndpoint[sessionB])
+        let preview = fixture.bridge.resolvePreview(
+            observerSessionID: sessionB.sessionID,
+            rawTargetSessionID: sessionA.sessionID.uuidString,
+            existingOutboundTargetIDs: propsB.existingManagedOutboundTargetIDs
+        )
+        XCTAssertNotNil(preview.success, "Observe-only outbound target must remain previewable for editor handoff")
+    }
+
+    func testPairEditorRejectsCommitWhenFullAccessOrIndependentScopesDriftAfterPrepare() async throws {
+        let fixture = makeFixture()
+        fixture.host.allowCommunicationEligibility = true
+        fixture.bridge.communicationToolEnabled = { true }
+
+        var fullAccess = false
+        fixture.bridge.delegationScopes.isGlobalAutoApproveEnabled = { fullAccess }
+
+        let first = fixture.observer.domainEndpoint
+        let second = fixture.target.domainEndpoint
+
+        // 1. Prepare with Full Access OFF, then toggle Full Access ON before commit.
+        let prep1 = try await AgentSessionLinkPairTransaction.prepare(first: first, second: second, bridge: fixture.bridge).get()
+        XCTAssertFalse(prep1.fullAccessEnabled)
+
+        fullAccess = true
+        let staleFullAccess = await AgentSessionLinkPairTransaction.commit(
+            snapshot: prep1, firstToSecond: .observe, secondToFirst: .messages, bridge: fixture.bridge
+        )
+        guard case let .stale(refreshed1, _) = staleFullAccess else {
+            return XCTFail("Expected stale rejection when Full Access toggled after prepare, got \(staleFullAccess)")
+        }
+        XCTAssertEqual(refreshed1?.fullAccessEnabled, true)
+        let stateAfterFullAccessDrift = await fixture.authority.pairState(between: first, and: second)
+        XCTAssertEqual(stateAfterFullAccessDrift?.grants.isEmpty, true)
+
+        // 2. Re-prepare with Full Access ON, then approve a new independent delegation scope before commit.
+        let prep2 = try await AgentSessionLinkPairTransaction.prepare(first: first, second: second, bridge: fixture.bridge).get()
+        XCTAssertTrue(prep2.independentScopeSummaries.isEmpty)
+
+        let req = try fixture.bridge.delegationScopes.requestScope(
+            requesterSessionID: first.sessionID,
+            requesterTabID: nil,
+            kind: .session(targetSessionID: second.sessionID),
+            capabilities: [.observe],
+            guardrails: .init(),
+            reason: "Independent scope drift test",
+            idempotencyKey: "scope-drift"
+        ).get()
+        _ = try fixture.bridge.delegationScopes.approve(requestID: req.id).get()
+
+        let staleScope = await AgentSessionLinkPairTransaction.commit(
+            snapshot: prep2, firstToSecond: .observe, secondToFirst: .messages, bridge: fixture.bridge
+        )
+        guard case let .stale(refreshed2, _) = staleScope else {
+            return XCTFail("Expected stale rejection when independent scopes changed after prepare, got \(staleScope)")
+        }
+        XCTAssertFalse(refreshed2?.independentScopeSummaries.isEmpty ?? true)
+        let stateAfterScopeDrift = await fixture.authority.pairState(between: first, and: second)
+        XCTAssertEqual(stateAfterScopeDrift?.grants.isEmpty, true)
+    }
+
+    func testUnlinkDuringPendingRetryOfFirstMessagesOnlyAndOneWayObserveLeavesZeroResurrectedGrants() async throws {
+        enum Scenario { case messagesOnly, oneWayObserve }
+        final class FailGate: @unchecked Sendable {
+            private let lock = NSLock()
+            private var failing = true
+
+            func set(_ value: Bool) {
+                lock.lock()
+                failing = value
+                lock.unlock()
+            }
+
+            func check() throws {
+                lock.lock()
+                let value = failing
+                lock.unlock()
+                if value {
+                    throw NSError(domain: NSPOSIXErrorDomain, code: Int(EIO))
+                }
+            }
+        }
+        for scenario in [Scenario.messagesOnly, .oneWayObserve] {
+            let dir = FileManager.default.temporaryDirectory
+                .appendingPathComponent("rp-r3-first-pending-unlink-\(UUID().uuidString)", isDirectory: true)
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: dir) }
+            let storeURL = dir.appendingPathComponent(AgentSessionOversightIntentStore.filename)
+
+            let failGate = FailGate()
+            let store = AgentSessionOversightIntentStore(
+                fileURL: storeURL,
+                backupsDirectoryURL: dir,
+                mode: .enabled,
+                beforeCommit: { try failGate.check() }
+            )
+            _ = await store.loadForLaunch()
+
+            let fixture = makeFixture()
+            fixture.host.allowCommunicationEligibility = true
+            fixture.bridge.communicationToolEnabled = { true }
+            fixture.bridge.installIntentStore(store)
+
+            let first = fixture.observer.domainEndpoint
+            let second = fixture.target.domainEndpoint
+
+            // Starting from a completely unlinked pair (zero rows in SQLite), commit the FIRST
+            // Messages-only or one-way Observe link while SQLite transiently fails.
+            let initialPrep = try await AgentSessionLinkPairTransaction.prepare(
+                first: first, second: second, bridge: fixture.bridge
+            ).get()
+            XCTAssertFalse(initialPrep.wasLinked)
+            let targetLevel: DomainAgentSessionLinkLevel = scenario == .messagesOnly ? .messages : .observe
+            let initialCommit = await AgentSessionLinkPairTransaction.commit(
+                snapshot: initialPrep, firstToSecond: targetLevel, secondToFirst: .messages, bridge: fixture.bridge
+            )
+            XCTAssertEqual(initialCommit, .applied)
+            await store.serializationBarrier()
+            let pendingState = await store.saveState
+            XCTAssertNotEqual(pendingState, "saved", "First write must still be pending retry before unlink")
+
+            // Prepare snapshot during pending retry: pairReview is nil, pairAssertions is captured.
+            let pendingPrep = try await AgentSessionLinkPairTransaction.prepare(
+                first: first, second: second, bridge: fixture.bridge
+            ).get()
+            XCTAssertNil(pendingPrep.pairReview)
+            XCTAssertNotNil(pendingPrep.pairAssertions)
+            XCTAssertTrue(pendingPrep.wasLinked)
+
+            // Unlink while the first save is still pending retry.
+            let unlinked = await AgentSessionLinkPairTransaction.unlink(snapshot: pendingPrep, bridge: fixture.bridge)
+            XCTAssertEqual(unlinked, .applied)
+
+            // Recover SQLite and drain FIFO outbox: the chained unlink must skip already-satisfied
+            // terminal guards rather than permanently failing with invalidTransition.
+            failGate.set(false)
+            await store.retrySaving()
+            await store.serializationBarrier()
+
+            let finalState = await store.saveState
+            XCTAssertEqual(finalState, "saved")
+
+            // Simulate relaunch with a fresh store reading the same SQLite database.
+            let relaunched = AgentSessionOversightIntentStore(
+                fileURL: storeURL, backupsDirectoryURL: dir, mode: .enabled
+            )
+            _ = await relaunched.loadForLaunch()
+            let reloadedIntents = await relaunched.allLinkIntents()
+            XCTAssertTrue(reloadedIntents.isEmpty, "Scenario \(scenario) must leave zero resurrected grants on relaunch")
+        }
+    }
+
+    func testUnlinkRejectsCleanToNilReviewDrift() async throws {
+        final class FailGate: @unchecked Sendable {
+            private let lock = NSLock()
+            private var failing = false
+
+            func set(_ value: Bool) {
+                lock.lock()
+                failing = value
+                lock.unlock()
+            }
+
+            func check() throws {
+                lock.lock()
+                let value = failing
+                lock.unlock()
+                if value {
+                    throw NSError(domain: NSPOSIXErrorDomain, code: Int(EIO))
+                }
+            }
+        }
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("rp-r3-clean-to-nil-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let storeURL = dir.appendingPathComponent(AgentSessionOversightIntentStore.filename)
+
+        let failGate = FailGate()
+        let store = AgentSessionOversightIntentStore(
+            fileURL: storeURL,
+            backupsDirectoryURL: dir,
+            mode: .enabled,
+            beforeCommit: { try failGate.check() }
+        )
+        _ = await store.loadForLaunch()
+
+        let fixture = makeFixture()
+        fixture.host.allowCommunicationEligibility = true
+        fixture.bridge.communicationToolEnabled = { true }
+        fixture.bridge.installIntentStore(store)
+
+        let first = fixture.observer.domainEndpoint
+        let second = fixture.target.domainEndpoint
+
+        let prep = try await AgentSessionLinkPairTransaction.prepare(first: first, second: second, bridge: fixture.bridge).get()
+        let committed = await AgentSessionLinkPairTransaction.commit(
+            snapshot: prep, firstToSecond: .observe, secondToFirst: .messages, bridge: fixture.bridge
+        )
+        XCTAssertEqual(committed, .applied)
+        await store.serializationBarrier()
+
+        // Capture a clean unlink snapshot (`pairReview != nil`).
+        let cleanSnapshot = try await AgentSessionLinkPairTransaction.prepare(first: first, second: second, bridge: fixture.bridge).get()
+        let cleanReview = try XCTUnwrap(cleanSnapshot.pairReview)
+
+        // Inject a pending retry on the same pair so `store.pairReview(for:)` drifts from clean to nil
+        // while live authority state still matches `cleanSnapshot.pairState`.
+        failGate.set(true)
+        let pendingWrite = await store.confirmPair(cleanReview, decision: .link(forward: .observe, reverse: .observe))
+        XCTAssertEqual(pendingWrite.outcome, .applied)
+        await store.serializationBarrier()
+        let driftedReview = await store.pairReview(for: AgentSessionOversightIntent(
+            observerSessionID: first.sessionID, targetSessionID: second.sessionID
+        ))
+        XCTAssertNil(driftedReview)
+
+        // Unlink using the stale clean snapshot must reject `clean -> nil` drift instead of proceeding.
+        let outcome = await AgentSessionLinkPairTransaction.unlink(snapshot: cleanSnapshot, bridge: fixture.bridge)
+        guard case .stale = outcome else {
+            return XCTFail("Expected .stale on clean->nil review drift, got \(outcome)")
+        }
+    }
+
+    func testSuppressedFreshAddCompletesWithoutDeadlockAndSidebarRaceRoutesToEditor() async throws {
+        let fixture = makeFixture()
+        fixture.host.allowCommunicationEligibility = true
+        fixture.bridge.communicationToolEnabled = { true }
+
+        let sessionA = fixture.observer.domainEndpoint
+        let sessionB = fixture.target.domainEndpoint
+
+        // 1. Fresh unlinked Add with `suppressConfirmation: true` must complete without
+        // self-deadlocking on `withPairEstablishmentLane`.
+        let added = await AgentSessionLinkPairTransaction.evaluateLegacyOverseeShortcut(
+            observer: sessionA,
+            target: sessionB,
+            suppressConfirmation: true,
+            bridge: fixture.bridge
+        )
+        XCTAssertEqual(added, .appliedDirectly)
+        let stateAfterAdd = await fixture.authority.pairState(between: sessionA, and: sessionB)
+        XCTAssertEqual(
+            stateAfterAdd?.grants[.direction(holder: sessionA.sessionID, subject: sessionB.sessionID)]?.level,
+            .manage
+        )
+
+        // Unlink so the pair is fresh again for the TOCTOU scenario.
+        let linkedSnapshot = try await AgentSessionLinkPairTransaction.prepare(
+            first: sessionA, second: sessionB, bridge: fixture.bridge
+        ).get()
+        let unlinked = await AgentSessionLinkPairTransaction.unlink(snapshot: linkedSnapshot, bridge: fixture.bridge)
+        XCTAssertEqual(unlinked, .applied)
+
+        // 2. Preflight sees unlinked pair (`.proceedWithLegacyConfirmation`), then a reverse-only
+        // `B -> A Observe` grant arrives BEFORE the final confirmed Add executes.
+        let preflight = await AgentSessionLinkPairTransaction.evaluateLegacyOverseeShortcut(
+            observer: sessionA,
+            target: sessionB,
+            suppressConfirmation: false,
+            bridge: fixture.bridge
+        )
+        XCTAssertEqual(preflight, .proceedWithLegacyConfirmation)
+
+        let reversePrep = try await AgentSessionLinkPairTransaction.prepare(
+            first: sessionB, second: sessionA, bridge: fixture.bridge
+        ).get()
+        let reverseCommitted = await AgentSessionLinkPairTransaction.commit(
+            snapshot: reversePrep, firstToSecond: .observe, secondToFirst: .messages, bridge: fixture.bridge
+        )
+        XCTAssertEqual(reverseCommitted, .applied)
+
+        // Final confirmed Add re-checks atomically inside ONE lane and routes to the pair editor.
+        let confirmedAdd = await AgentSessionLinkPairTransaction.evaluateLegacyOverseeShortcut(
+            observer: sessionA,
+            target: sessionB,
+            suppressConfirmation: true,
+            bridge: fixture.bridge
+        )
+        XCTAssertEqual(confirmedAdd, .routeToPairEditor)
+        let finalState = await fixture.authority.pairState(between: sessionA, and: sessionB)
+        XCTAssertNil(
+            finalState?.grants[.direction(holder: sessionA.sessionID, subject: sessionB.sessionID)],
+            "Reverse-only grant arriving before confirmed Add must route to pair editor instead of escalating"
+        )
+    }
+
+    func testWindowCloseMidCommitAndRejectedStoreReceiptFailClosedWithoutStaleSavedRights() async throws {
+        // Part A: Window close right after live `commitPairEdit` and BEFORE `store.confirmPair`,
+        // AND window close right after `store.confirmPair` and BEFORE final bookkeeping.
+        for closeAfterStore in [false, true] {
+            let dir = FileManager.default.temporaryDirectory
+                .appendingPathComponent("rp-r3-window-close-\(UUID().uuidString)", isDirectory: true)
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: dir) }
+            let storeURL = dir.appendingPathComponent(AgentSessionOversightIntentStore.filename)
+
+            let store = AgentSessionOversightIntentStore(
+                fileURL: storeURL, backupsDirectoryURL: dir, mode: .enabled
+            )
+            _ = await store.loadForLaunch()
+
+            let fixture = makeFixture()
+            fixture.host.allowCommunicationEligibility = true
+            fixture.bridge.communicationToolEnabled = { true }
+            fixture.bridge.installIntentStore(store)
+
+            let first = fixture.observer.domainEndpoint
+            let second = fixture.target.domainEndpoint
+            let prep = try await AgentSessionLinkPairTransaction.prepare(
+                first: first, second: second, bridge: fixture.bridge
+            ).get()
+
+            defer {
+                AgentSessionLinkPairTransaction.test_afterLivePairCommitBeforeStore = nil
+                AgentSessionLinkPairTransaction.test_afterStoreConfirmBeforeBookkeeping = nil
+            }
+            let triggerClose: @MainActor () async -> Void = {
+                fixture.host.candidates.removeAll { $0.domainEndpoint == second }
+                await fixture.bridge.invalidateWindow(second.windowID, reason: .windowClosed)
+            }
+            if closeAfterStore {
+                AgentSessionLinkPairTransaction.test_afterStoreConfirmBeforeBookkeeping = triggerClose
+            } else {
+                AgentSessionLinkPairTransaction.test_afterLivePairCommitBeforeStore = triggerClose
+            }
+
+            let outcome = await AgentSessionLinkPairTransaction.commit(
+                snapshot: prep, firstToSecond: .manage, secondToFirst: .messages, bridge: fixture.bridge
+            )
+            guard case .failed = outcome else {
+                return XCTFail("Expected .failed when window closes mid-commit (closeAfterStore=\(closeAfterStore)), got \(outcome)")
+            }
+
+            await store.serializationBarrier()
+            let liveState = await fixture.authority.pairState(between: first, and: second)
+            XCTAssertTrue(liveState?.grants.isEmpty ?? true, "Mid-commit window close must leave zero live grants")
+
+            let relaunched = AgentSessionOversightIntentStore(
+                fileURL: storeURL, backupsDirectoryURL: dir, mode: .enabled
+            )
+            _ = await relaunched.loadForLaunch()
+            let reloadedIntents = await relaunched.allLinkIntents()
+            XCTAssertTrue(reloadedIntents.isEmpty, "Mid-commit window close must leave zero saved tokens on relaunch")
+        }
+
+        // Part B: Rejected store receipt (`.tokenMismatch`) must fail closed and compensate live grant.
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("rp-r3-rejected-receipt-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let storeURL = dir.appendingPathComponent(AgentSessionOversightIntentStore.filename)
+
+        let store = AgentSessionOversightIntentStore(
+            fileURL: storeURL, backupsDirectoryURL: dir, mode: .enabled
+        )
+        _ = await store.loadForLaunch()
+
+        let fixture = makeFixture()
+        fixture.host.allowCommunicationEligibility = true
+        fixture.bridge.communicationToolEnabled = { true }
+        fixture.bridge.installIntentStore(store)
+
+        let first = fixture.observer.domainEndpoint
+        let second = fixture.target.domainEndpoint
+        let prep = try await AgentSessionLinkPairTransaction.prepare(
+            first: first, second: second, bridge: fixture.bridge
+        ).get()
+
+        defer { AgentSessionLinkPairTransaction.test_afterLivePairCommitBeforeStore = nil }
+        AgentSessionLinkPairTransaction.test_afterLivePairCommitBeforeStore = {
+            // Mutate the store right before `confirmPair` so `store.confirmPair` rejects with `.tokenMismatch`.
+            _ = await store.insert(AgentSessionOversightIntent(
+                observerSessionID: second.sessionID, targetSessionID: first.sessionID, level: .manage
+            ))
+        }
+
+        let outcome = await AgentSessionLinkPairTransaction.commit(
+            snapshot: prep, firstToSecond: .manage, secondToFirst: .messages, bridge: fixture.bridge
+        )
+        guard case .stale = outcome else {
+            return XCTFail("Rejected store receipt (.tokenMismatch) must fail closed as .stale, got \(outcome)")
+        }
+        let liveState = await fixture.authority.pairState(between: first, and: second)
+        XCTAssertNil(
+            liveState?.grants[.direction(holder: first.sessionID, subject: second.sessionID)],
+            "Rejected store receipt must compensate the unpersisted live grant"
+        )
+    }
+
+    func testRestoredMessagesOnlyPairPublishesMonitorPillPropsAndIndexesEndpointsInO1() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("rp-r3-restored-messages-pill-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let storeURL = dir.appendingPathComponent(AgentSessionOversightIntentStore.filename)
+
+        let seedStore = AgentSessionOversightIntentStore(
+            fileURL: storeURL, backupsDirectoryURL: dir, mode: .enabled
+        )
+        _ = await seedStore.loadForLaunch()
+
+        let seedFixture = makeFixture()
+        seedFixture.host.allowCommunicationEligibility = true
+        seedFixture.bridge.communicationToolEnabled = { true }
+        seedFixture.bridge.installIntentStore(seedStore)
+
+        let first = seedFixture.observer.domainEndpoint
+        let second = seedFixture.target.domainEndpoint
+        let prep = try await AgentSessionLinkPairTransaction.prepare(
+            first: first, second: second, bridge: seedFixture.bridge
+        ).get()
+        let saved = await AgentSessionLinkPairTransaction.commit(
+            snapshot: prep, firstToSecond: .messages, secondToFirst: .messages, bridge: seedFixture.bridge
+        )
+        XCTAssertEqual(saved, .applied)
+        await seedStore.serializationBarrier()
+
+        // Relaunch with a fresh bridge + fresh store from the same SQLite database.
+        let relaunchStore = AgentSessionOversightIntentStore(
+            fileURL: storeURL, backupsDirectoryURL: dir, mode: .enabled
+        )
+        let relaunchHost = TestAgentSessionLinkEndpointHost(topology: .completeAllEntriesConsumed)
+        relaunchHost.candidates = seedFixture.host.candidates
+        relaunchHost.descriptors = seedFixture.host.candidates.map { candidate in
+            AgentSessionLinkComposeTabDescriptor(
+                windowID: candidate.windowID,
+                workspaceID: candidate.workspaceID,
+                tabID: candidate.tabID,
+                sessionID: candidate.sessionID
+            )
+        }
+        relaunchHost.discovery = [
+            AgentSessionLinkDiscoveryState(
+                epoch: AgentSessionLinkDiscoveryEpoch(windowID: first.windowID, workspaceID: first.workspaceID, generation: 1),
+                isComplete: true
+            ),
+            AgentSessionLinkDiscoveryState(
+                epoch: AgentSessionLinkDiscoveryEpoch(windowID: second.windowID, workspaceID: second.workspaceID, generation: 1),
+                isComplete: true
+            )
+        ]
+        let relaunchAuthority = DomainAgentSessionLinkAuthority(
+            identity: DomainRuntimeIdentity(
+                runtimeID: UUID(),
+                lifecycleGeneration: 2,
+                processID: 2,
+                mode: .app,
+                createdAt: Date(timeIntervalSince1970: 0)
+            )
+        )
+        let relaunchBridge = AgentSessionLinkRuntimeBridge(authority: relaunchAuthority)
+        relaunchBridge.communicationToolEnabled = { true }
+        relaunchBridge.attach(host: relaunchHost)
+        defer { relaunchBridge.freezeForTermination() }
+
+        await relaunchBridge.bootstrapIntentStore(relaunchStore)
+        await relaunchBridge.test_settleLaunchReconciliation()
+        await relaunchBridge.test_settleProjections()
+
+        // 1. O(1) index lookup by session ID resolves only exact matching endpoints.
+        XCTAssertEqual(relaunchBridge.knownMessagesEndpoints.endpoints(forSessionIDs: [first.sessionID]), [first])
+        XCTAssertEqual(relaunchBridge.knownMessagesEndpoints.endpoints(forSessionIDs: [second.sessionID]), [second])
+        XCTAssertTrue(relaunchBridge.knownMessagesEndpoints.endpoints(forSessionIDs: [UUID()]).isEmpty)
+
+        // 2. Both restored Messages-only endpoints must have published monitor pill props showing their peer.
+        let propsFirst = try XCTUnwrap(relaunchHost.publishedPropsByEndpoint[first])
+        let propsSecond = try XCTUnwrap(relaunchHost.publishedPropsByEndpoint[second])
+        XCTAssertEqual(propsFirst.messagesPeers.map(\.peerSessionID), [second.sessionID])
+        XCTAssertEqual(propsSecond.messagesPeers.map(\.peerSessionID), [first.sessionID])
+        XCTAssertEqual(propsFirst.counterparts.count, 1)
+        XCTAssertEqual(propsSecond.counterparts.count, 1)
+    }
+
+    func testDisclosureDriftAcrossPreCommitAwaitIsRejectedBeforeLiveCommit() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("rp-r4-disclosure-drift-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let storeURL = dir.appendingPathComponent(AgentSessionOversightIntentStore.filename)
+
+        let store = AgentSessionOversightIntentStore(
+            fileURL: storeURL, backupsDirectoryURL: dir, mode: .enabled
+        )
+        _ = await store.loadForLaunch()
+
+        let fixture = makeFixture()
+        fixture.host.allowCommunicationEligibility = true
+        fixture.bridge.communicationToolEnabled = { true }
+        fixture.bridge.installIntentStore(store)
+
+        var fullAccess = false
+        fixture.bridge.delegationScopes.isGlobalAutoApproveEnabled = { fullAccess }
+
+        let first = fixture.observer.domainEndpoint
+        let second = fixture.target.domainEndpoint
+
+        // 1. Toggle Full Access AFTER Phase 4's `await store.pairReview(for:)` hop.
+        let prep1 = try await AgentSessionLinkPairTransaction.prepare(
+            first: first, second: second, bridge: fixture.bridge
+        ).get()
+        XCTAssertFalse(prep1.fullAccessEnabled)
+        XCTAssertNotNil(prep1.pairReview)
+
+        defer { AgentSessionLinkPairTransaction.test_afterPhase4StoreReviewBeforeDisclosureCheck = nil }
+        AgentSessionLinkPairTransaction.test_afterPhase4StoreReviewBeforeDisclosureCheck = {
+            fullAccess = true
+        }
+
+        let outcome1 = await AgentSessionLinkPairTransaction.commit(
+            snapshot: prep1, firstToSecond: .observe, secondToFirst: .messages, bridge: fixture.bridge
+        )
+        guard case let .stale(refreshed1, _) = outcome1 else {
+            return XCTFail("Expected .stale when Full Access drifts after Phase 4 store.pairReview, got \(outcome1)")
+        }
+        XCTAssertEqual(refreshed1?.fullAccessEnabled, true)
+        let state1 = await fixture.authority.pairState(between: first, and: second)
+        XCTAssertTrue(state1?.grants.isEmpty ?? true)
+        await store.serializationBarrier()
+        let savedAfter1 = await store.allLinkIntents()
+        XCTAssertTrue(savedAfter1.isEmpty)
+
+        // 2. Approve a new independent delegation scope AFTER Phase 4's `await store.pairReview(for:)` hop.
+        AgentSessionLinkPairTransaction.test_afterPhase4StoreReviewBeforeDisclosureCheck = nil
+        let prep2 = try await AgentSessionLinkPairTransaction.prepare(
+            first: first, second: second, bridge: fixture.bridge
+        ).get()
+        XCTAssertTrue(prep2.independentScopeSummaries.isEmpty)
+
+        AgentSessionLinkPairTransaction.test_afterPhase4StoreReviewBeforeDisclosureCheck = {
+            if let req = try? fixture.bridge.delegationScopes.requestScope(
+                requesterSessionID: first.sessionID,
+                requesterTabID: nil,
+                kind: .session(targetSessionID: second.sessionID),
+                capabilities: [.observe],
+                guardrails: .init(),
+                reason: "Phase 4 post-store scope drift",
+                idempotencyKey: "scope-check"
+            ).get() {
+                _ = try? fixture.bridge.delegationScopes.approve(requestID: req.id).get()
+            }
+        }
+
+        let outcome2 = await AgentSessionLinkPairTransaction.commit(
+            snapshot: prep2, firstToSecond: .observe, secondToFirst: .messages, bridge: fixture.bridge
+        )
+        guard case let .stale(refreshed2, _) = outcome2 else {
+            return XCTFail("Expected .stale when independent scope drifts after Phase 4 store.pairReview, got \(outcome2)")
+        }
+        XCTAssertFalse(refreshed2?.independentScopeSummaries.isEmpty ?? true)
+        let state2 = await fixture.authority.pairState(between: first, and: second)
+        XCTAssertTrue(state2?.grants.isEmpty ?? true)
+        await store.serializationBarrier()
+        let savedAfter2 = await store.allLinkIntents()
+        XCTAssertTrue(savedAfter2.isEmpty)
+    }
+
+    func testRejectedReplacementPreservesStillAuthorizedObserveAndPreStoreNonParkedCloseRetiresOldManage() async throws {
+        // (a) Saved Observe + pre-store reverse Manage insert during Observe -> Manage:
+        // must preserve live A->B Observe, settle detached revocation, and release prompt holds with fresh inventories.
+        do {
+            let dir = FileManager.default.temporaryDirectory
+                .appendingPathComponent("rp-r4-rejected-replace-\(UUID().uuidString)", isDirectory: true)
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: dir) }
+            let storeURL = dir.appendingPathComponent(AgentSessionOversightIntentStore.filename)
+
+            let store = AgentSessionOversightIntentStore(
+                fileURL: storeURL, backupsDirectoryURL: dir, mode: .enabled
+            )
+            _ = await store.loadForLaunch()
+
+            let seed = makeFixture()
+            let host = TestAgentSessionLinkEndpointHost(topology: .completeAllEntriesConsumed)
+            host.enforcesPromptInventoryHolds = true
+            host.candidates = seed.host.candidates
+            let authority = DomainAgentSessionLinkAuthority(
+                identity: DomainRuntimeIdentity(
+                    runtimeID: UUID(), lifecycleGeneration: 1, processID: 1, mode: .app, createdAt: Date(timeIntervalSince1970: 0)
+                )
+            )
+            let bridge = AgentSessionLinkRuntimeBridge(authority: authority)
+            bridge.communicationToolEnabled = { true }
+            bridge.attach(host: host)
+            bridge.installIntentStore(store)
+            defer { bridge.freezeForTermination() }
+
+            let first = seed.observer.domainEndpoint
+            let second = seed.target.domainEndpoint
+
+            let initialPrep = try await AgentSessionLinkPairTransaction.prepare(first: first, second: second, bridge: bridge).get()
+            let initialCommit = await AgentSessionLinkPairTransaction.commit(
+                snapshot: initialPrep, firstToSecond: .observe, secondToFirst: .messages, bridge: bridge
+            )
+            XCTAssertEqual(initialCommit, .applied)
+            await store.serializationBarrier()
+
+            let upgradePrep = try await AgentSessionLinkPairTransaction.prepare(first: first, second: second, bridge: bridge).get()
+            let initialPublications = host.inventoryPublicationCount
+
+            defer { AgentSessionLinkPairTransaction.test_afterLivePairCommitBeforeStore = nil }
+            AgentSessionLinkPairTransaction.test_afterLivePairCommitBeforeStore = {
+                _ = await store.insert(AgentSessionOversightIntent(
+                    observerSessionID: second.sessionID, targetSessionID: first.sessionID, level: .manage
+                ))
+            }
+
+            let outcome = await AgentSessionLinkPairTransaction.commit(
+                snapshot: upgradePrep, firstToSecond: .manage, secondToFirst: .messages, bridge: bridge
+            )
+            guard case .stale = outcome else {
+                return XCTFail("Expected .stale on rejected replacement, got \(outcome)")
+            }
+
+            // Still-authorized A->B Observe must remain live; unpersisted Manage must NOT be live.
+            let liveState = await authority.pairState(between: first, and: second)
+            XCTAssertEqual(
+                liveState?.grants[.direction(holder: first.sessionID, subject: second.sessionID)]?.level,
+                .observe,
+                "Still-authorized Observe grant must be restored live when Manage replacement is rejected"
+            )
+            // Prompt holds must be released cleanly with fresh inventory publications (not nil).
+            XCTAssertTrue(host.activePromptHoldTokensByEndpoint[first]?.isEmpty ?? true)
+            XCTAssertTrue(host.activePromptHoldTokensByEndpoint[second]?.isEmpty ?? true)
+            XCTAssertGreaterThan(host.inventoryPublicationCount, initialPublications)
+
+            await store.serializationBarrier()
+            let reloaded = AgentSessionOversightIntentStore(fileURL: storeURL, backupsDirectoryURL: dir, mode: .enabled)
+            _ = await reloaded.loadForLaunch()
+            let saved = await reloaded.allLinkIntents()
+            let abSaved = saved.first { $0.observerSessionID == first.sessionID && $0.targetSessionID == second.sessionID }
+            XCTAssertEqual(abSaved?.level, .observe)
+        }
+
+        // (b) Saved Manage -> Observe demotion + pre-store non-parked window close:
+        // detached old Manage must be durably retired rather than surviving after close.
+        do {
+            let dir = FileManager.default.temporaryDirectory
+                .appendingPathComponent("rp-r4-prestore-demote-close-\(UUID().uuidString)", isDirectory: true)
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: dir) }
+            let storeURL = dir.appendingPathComponent(AgentSessionOversightIntentStore.filename)
+
+            let store = AgentSessionOversightIntentStore(
+                fileURL: storeURL, backupsDirectoryURL: dir, mode: .enabled
+            )
+            _ = await store.loadForLaunch()
+
+            let fixture = makeFixture()
+            fixture.host.allowCommunicationEligibility = true
+            fixture.bridge.communicationToolEnabled = { true }
+            fixture.bridge.installIntentStore(store)
+
+            let first = fixture.observer.domainEndpoint
+            let second = fixture.target.domainEndpoint
+
+            let initialPrep = try await AgentSessionLinkPairTransaction.prepare(first: first, second: second, bridge: fixture.bridge).get()
+            let initialCommit = await AgentSessionLinkPairTransaction.commit(
+                snapshot: initialPrep, firstToSecond: .manage, secondToFirst: .messages, bridge: fixture.bridge
+            )
+            XCTAssertEqual(initialCommit, .applied)
+            await store.serializationBarrier()
+
+            let demotePrep = try await AgentSessionLinkPairTransaction.prepare(first: first, second: second, bridge: fixture.bridge).get()
+            defer { AgentSessionLinkPairTransaction.test_afterLivePairCommitBeforeStore = nil }
+            AgentSessionLinkPairTransaction.test_afterLivePairCommitBeforeStore = {
+                // Non-parked invalidation (no noteOversightWindowClosing): old Manage must retire durably.
+                fixture.host.candidates.removeAll { $0.domainEndpoint == second }
+                await fixture.bridge.invalidateWindow(second.windowID, reason: .windowClosed)
+            }
+
+            let outcome = await AgentSessionLinkPairTransaction.commit(
+                snapshot: demotePrep, firstToSecond: .observe, secondToFirst: .messages, bridge: fixture.bridge
+            )
+            guard case .failed = outcome else {
+                return XCTFail("Expected .failed on pre-store window close, got \(outcome)")
+            }
+            await store.serializationBarrier()
+            let liveState = await fixture.authority.pairState(between: first, and: second)
+            XCTAssertTrue(liveState?.grants.isEmpty ?? true)
+
+            let reloaded = AgentSessionOversightIntentStore(fileURL: storeURL, backupsDirectoryURL: dir, mode: .enabled)
+            _ = await reloaded.loadForLaunch()
+            let saved = await reloaded.allLinkIntents()
+            XCTAssertTrue(saved.isEmpty, "Non-parked pre-store close during Manage->Observe demotion must retire detached old Manage")
+        }
+    }
+
+    func testPostStoreCloseDeletionAndFreezeCompensationAcrossExistingAndEmptyPairs() async throws {
+        enum InitialKind { case observe, messages, empty }
+        enum LifecycleEvent { case ordinaryClose, explicitDeletion, frozenTermination }
+
+        let cases: [(InitialKind, LifecycleEvent, DomainAgentSessionLinkLevel?)] = [
+            (.observe, .ordinaryClose, .observe),
+            (.messages, .ordinaryClose, .messages),
+            (.empty, .ordinaryClose, nil),
+            (.observe, .explicitDeletion, nil),
+            (.observe, .frozenTermination, .manage)
+        ]
+
+        for (initialKind, event, expectedRestoredLevel) in cases {
+            AgentSessionDeletionRegistry.shared.test_reset()
+            defer { AgentSessionDeletionRegistry.shared.test_reset() }
+
+            let dir = FileManager.default.temporaryDirectory
+                .appendingPathComponent("rp-r4-poststore-\(UUID().uuidString)", isDirectory: true)
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: dir) }
+            let storeURL = dir.appendingPathComponent(AgentSessionOversightIntentStore.filename)
+
+            let store = AgentSessionOversightIntentStore(
+                fileURL: storeURL, backupsDirectoryURL: dir, mode: .enabled
+            )
+            _ = await store.loadForLaunch()
+
+            let fixture = makeFixture()
+            fixture.host.allowCommunicationEligibility = true
+            fixture.bridge.communicationToolEnabled = { true }
+            fixture.bridge.installIntentStore(store)
+
+            let first = fixture.observer.domainEndpoint
+            let second = fixture.target.domainEndpoint
+
+            if initialKind != .empty {
+                let seedPrep = try await AgentSessionLinkPairTransaction.prepare(
+                    first: first, second: second, bridge: fixture.bridge
+                ).get()
+                let seedLevel: DomainAgentSessionLinkLevel = initialKind == .observe ? .observe : .messages
+                let seedCommit = await AgentSessionLinkPairTransaction.commit(
+                    snapshot: seedPrep, firstToSecond: seedLevel, secondToFirst: .messages, bridge: fixture.bridge
+                )
+                XCTAssertEqual(seedCommit, .applied)
+                await store.serializationBarrier()
+            }
+
+            let editPrep = try await AgentSessionLinkPairTransaction.prepare(
+                first: first, second: second, bridge: fixture.bridge
+            ).get()
+
+            defer { AgentSessionLinkPairTransaction.test_afterStoreConfirmBeforeBookkeeping = nil }
+            AgentSessionLinkPairTransaction.test_afterStoreConfirmBeforeBookkeeping = {
+                switch event {
+                case .ordinaryClose:
+                    fixture.bridge.noteOversightWindowClosing(windowID: second.windowID)
+                    fixture.host.candidates.removeAll { $0.domainEndpoint == second }
+                    await fixture.bridge.invalidateWindow(second.windowID, reason: .windowClosed)
+                case .explicitDeletion:
+                    if let attempt = try? AgentSessionDeletionRegistry.shared.beginDurableDeletion(sessionID: second.sessionID) {
+                        await AgentSessionDeletionRegistry.shared.didCommitDurableDeletion(attempt)
+                    }
+                    fixture.host.candidates.removeAll { $0.domainEndpoint == second }
+                    await fixture.bridge.invalidateWindow(second.windowID, reason: .sessionDeleted)
+                case .frozenTermination:
+                    fixture.bridge.freezeForTermination()
+                }
+            }
+
+            let outcome = await AgentSessionLinkPairTransaction.commit(
+                snapshot: editPrep, firstToSecond: .manage, secondToFirst: .messages, bridge: fixture.bridge
+            )
+            if event == .frozenTermination {
+                XCTAssertEqual(outcome, .applied, "Frozen termination preserves the already-committed edit and must report .applied")
+            } else {
+                guard case .failed = outcome else {
+                    return XCTFail("Expected .failed for (\(initialKind), \(event)), got \(outcome)")
+                }
+            }
+
+            await store.serializationBarrier()
+            let reloaded = AgentSessionOversightIntentStore(
+                fileURL: storeURL, backupsDirectoryURL: dir, mode: .enabled
+            )
+            _ = await reloaded.loadForLaunch()
+            let saved = await reloaded.allLinkIntents()
+            if let expectedRestoredLevel {
+                XCTAssertEqual(saved.count, 1, "Expected 1 saved link for (\(initialKind), \(event)), got \(saved)")
+                XCTAssertEqual(saved.first?.level, expectedRestoredLevel, "Wrong saved level for (\(initialKind), \(event))")
+            } else {
+                XCTAssertTrue(saved.isEmpty, "Expected 0 saved links for (\(initialKind), \(event)), got \(saved)")
+            }
+        }
+    }
+
+    func testFullRevalidationWithMixedEndpointCompletesWithoutDeadlockWhenMessagesPeerDeparts() async throws {
+        let fixture = makeFixture()
+        fixture.host.allowCommunicationEligibility = true
+        fixture.bridge.communicationToolEnabled = { true }
+
+        let sessionA = fixture.observer.domainEndpoint
+        let sessionB = fixture.target.domainEndpoint
+        let candidateC = makeCandidate(windowID: 3, sessionID: UUID(), displayName: "Target C")
+        fixture.host.candidates.append(candidateC)
+        let sessionC = candidateC.domainEndpoint
+
+        // Mixed endpoint A observes C AND messages B.
+        let prepAC = try await AgentSessionLinkPairTransaction.prepare(
+            first: sessionA, second: sessionC, bridge: fixture.bridge
+        ).get()
+        let commitAC = await AgentSessionLinkPairTransaction.commit(
+            snapshot: prepAC, firstToSecond: .observe, secondToFirst: .messages, bridge: fixture.bridge
+        )
+        XCTAssertEqual(commitAC, .applied)
+
+        let prepAB = try await AgentSessionLinkPairTransaction.prepare(
+            first: sessionA, second: sessionB, bridge: fixture.bridge
+        ).get()
+        let commitAB = await AgentSessionLinkPairTransaction.commit(
+            snapshot: prepAB, firstToSecond: .messages, secondToFirst: .messages, bridge: fixture.bridge
+        )
+        XCTAssertEqual(commitAB, .applied)
+        await fixture.bridge.test_settleProjections()
+
+        XCTAssertEqual(fixture.bridge.menuCatalog?.endpoints.contains(sessionA), true)
+        XCTAssertEqual(fixture.bridge.cachedMessagesPeersByEndpoint[sessionA]?.map(\.peerEndpoint), [sessionB])
+
+        // Remove Messages peer B with no change feed running, then invoke full revalidation.
+        // Must complete promptly without re-entrant refreshTask deadlock and clear B from A while keeping A->C.
+        fixture.host.candidates.removeAll { $0.domainEndpoint == sessionB }
+        let revalidated = expectation(description: "full revalidation completes without deadlock")
+        let task = Task { @MainActor in
+            await fixture.bridge.revalidateLiveEndpoints()
+            await fixture.bridge.test_settleProjections()
+            revalidated.fulfill()
+        }
+        let waitResult = await XCTWaiter.fulfillment(of: [revalidated], timeout: 5.0)
+        guard waitResult == .completed else {
+            task.cancel()
+            return XCTFail("Full revalidation timed out (\(waitResult))")
+        }
+        await task.value
+
+        XCTAssertNil(fixture.bridge.cachedMessagesPeersByEndpoint[sessionA])
+        let propsA = try XCTUnwrap(fixture.host.publishedPropsByEndpoint[sessionA])
+        XCTAssertTrue(propsA.messagesPeers.isEmpty)
+        XCTAssertEqual(propsA.outbound.map(\.targetSessionID), [sessionC.sessionID])
+    }
+
+    func testDelayedAdvertisementInvalidationAcrossUnlinkNeverRepublishesStalePeerPropsOrCache() async throws {
+        final class SuspensionGate: @unchecked Sendable {
+            private let lock = NSLock()
+            private var armed = false
+            private var hasEntered = false
+            private var released = false
+            private var enteredContinuation: CheckedContinuation<Void, Never>?
+            private var releaseContinuation: CheckedContinuation<Void, Never>?
+
+            func arm() {
+                lock.withLock {
+                    armed = true
+                    hasEntered = false
+                    released = false
+                }
+            }
+
+            func intercept() async {
+                let shouldSuspend: Bool = lock.withLock {
+                    guard armed else { return false }
+                    armed = false
+                    hasEntered = true
+                    let notify = enteredContinuation
+                    enteredContinuation = nil
+                    notify?.resume()
+                    return true
+                }
+                guard shouldSuspend else { return }
+                await withCheckedContinuation { continuation in
+                    let shouldResumeImmediately: Bool = lock.withLock {
+                        if released {
+                            return true
+                        }
+                        releaseContinuation = continuation
+                        return false
+                    }
+                    if shouldResumeImmediately {
+                        continuation.resume()
+                    }
+                }
+            }
+
+            func waitUntilEntered() async {
+                await withCheckedContinuation { continuation in
+                    let alreadyEntered: Bool = lock.withLock {
+                        if hasEntered {
+                            return true
+                        }
+                        enteredContinuation = continuation
+                        return false
+                    }
+                    if alreadyEntered {
+                        continuation.resume()
+                    }
+                }
+            }
+
+            func resume() {
+                let cont: CheckedContinuation<Void, Never>? = lock.withLock {
+                    released = true
+                    let c = releaseContinuation
+                    releaseContinuation = nil
+                    return c
+                }
+                cont?.resume()
+            }
+        }
+
+        let gate = SuspensionGate()
+        let seed = makeFixture()
+        let sessionA = seed.observer.domainEndpoint
+        let sessionB = seed.target.domainEndpoint
+        let candidateC = makeCandidate(windowID: 3, sessionID: UUID(), displayName: "Target C")
+        let sessionC = candidateC.domainEndpoint
+
+        let host = FakeEndpointHost()
+        host.allowCommunicationEligibility = true
+        host.candidates = seed.host.candidates + [candidateC]
+        let authority = DomainAgentSessionLinkAuthority(
+            identity: DomainRuntimeIdentity(
+                runtimeID: UUID(), lifecycleGeneration: 1, processID: 1, mode: .app, createdAt: Date(timeIntervalSince1970: 0)
+            )
+        )
+        let bridge = AgentSessionLinkRuntimeBridge(
+            authority: authority,
+            toolAdvertisementInvalidator: { sessionID in
+                if sessionID == sessionA.sessionID {
+                    await gate.intercept()
+                }
+            }
+        )
+        bridge.communicationToolEnabled = { true }
+        bridge.attach(host: host)
+        defer { bridge.freezeForTermination() }
+
+        // 1. Establish A-B Messages-only link.
+        let prepAB = try await AgentSessionLinkPairTransaction.prepare(first: sessionA, second: sessionB, bridge: bridge).get()
+        let commitAB = await AgentSessionLinkPairTransaction.commit(
+            snapshot: prepAB, firstToSecond: .messages, secondToFirst: .messages, bridge: bridge
+        )
+        XCTAssertEqual(commitAB, .applied)
+        XCTAssertEqual(bridge.cachedMessagesPeersByEndpoint[sessionA]?.map(\.peerEndpoint), [sessionB])
+        XCTAssertEqual(host.publishedPropsByEndpoint[sessionA]?.messagesPeers.map(\.peerEndpoint), [sessionB])
+
+        // 2. Suspend a communication refresh for A inside `toolAdvertisementInvalidator` after fetching `[B]`.
+        bridge.lastPublishedCommunicationSurfaceByEndpoint.removeValue(forKey: sessionA)
+        gate.arm()
+        let staleRefreshTask = Task { @MainActor in
+            await bridge.refreshCommunicationProjection(for: [sessionA], invalidateCatalog: true)
+        }
+        await gate.waitUntilEntered()
+
+        // 3. While suspended, Unlink A-B completely.
+        let unlinkPrep = try await AgentSessionLinkPairTransaction.prepare(first: sessionA, second: sessionB, bridge: bridge).get()
+        let unlinked = await AgentSessionLinkPairTransaction.unlink(snapshot: unlinkPrep, bridge: bridge)
+        XCTAssertEqual(unlinked, .applied)
+        XCTAssertNil(bridge.cachedMessagesPeersByEndpoint[sessionA])
+        XCTAssertTrue(host.publishedPropsByEndpoint[sessionA]?.messagesPeers.isEmpty ?? true)
+
+        // 4. Resume the delayed advertisement invalidation and verify stale `[B]` is NEVER republished.
+        gate.resume()
+        await staleRefreshTask.value
+        await bridge.test_settleProjections()
+
+        XCTAssertNil(bridge.cachedMessagesPeersByEndpoint[sessionA], "Delayed invalidation must not repopulate unlinked peer cache")
+        XCTAssertTrue(
+            host.publishedPropsByEndpoint[sessionA]?.messagesPeers.isEmpty ?? true,
+            "Delayed invalidation must not republish unlinked peer props"
+        )
+
+        // 5. Also verify a mixed endpoint (A observes C + messages B) with a missing `menuCatalog`
+        // does NOT emit empty `outbound: []` props during communication projection refresh.
+        let prepAC = try await AgentSessionLinkPairTransaction.prepare(first: sessionA, second: sessionC, bridge: bridge).get()
+        let commitAC = await AgentSessionLinkPairTransaction.commit(
+            snapshot: prepAC, firstToSecond: .observe, secondToFirst: .messages, bridge: bridge
+        )
+        XCTAssertEqual(commitAC, .applied)
+        let prepAB2 = try await AgentSessionLinkPairTransaction.prepare(first: sessionA, second: sessionB, bridge: bridge).get()
+        let commitAB2 = await AgentSessionLinkPairTransaction.commit(
+            snapshot: prepAB2, firstToSecond: .messages, secondToFirst: .messages, bridge: bridge
+        )
+        XCTAssertEqual(commitAB2, .applied)
+        await bridge.test_settleProjections()
+        XCTAssertEqual(host.publishedPropsByEndpoint[sessionA]?.outbound.map(\.targetSessionID), [sessionC.sessionID])
+
+        bridge.menuCatalog = nil
+        bridge.cachedMessagesPeersByEndpoint.removeValue(forKey: sessionA)
+        await bridge.refreshCommunicationProjection(for: [sessionA], invalidateCatalog: false)
+        // Before coalesced catalog refresh settles, communication refresh must NOT have clobbered A's outbound rows.
+        XCTAssertEqual(
+            host.publishedPropsByEndpoint[sessionA]?.outbound.map(\.targetSessionID),
+            [sessionC.sessionID],
+            "Missing menuCatalog must never cause communication refresh to emit empty observation arrays"
+        )
+        await bridge.test_settleProjections()
+        XCTAssertEqual(host.publishedPropsByEndpoint[sessionA]?.outbound.map(\.targetSessionID), [sessionC.sessionID])
+    }
+
+    func testScopedRollbackNeverSynthesizesMessagesOrUnscopedManage() async throws {
+        for revokeScopeBeforeRecovery in [false, true] {
+            let dir = FileManager.default.temporaryDirectory
+                .appendingPathComponent("rp-r5-scoped-rollback-\(UUID().uuidString)", isDirectory: true)
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: dir) }
+            let storeURL = dir.appendingPathComponent(AgentSessionOversightIntentStore.filename)
+
+            let store = AgentSessionOversightIntentStore(
+                fileURL: storeURL, backupsDirectoryURL: dir, mode: .enabled
+            )
+            _ = await store.loadForLaunch()
+
+            let fixture = makeFixture()
+            fixture.host.allowCommunicationEligibility = true
+            fixture.bridge.communicationToolEnabled = { true }
+            fixture.bridge.installIntentStore(store)
+
+            let sessionA = fixture.observer.domainEndpoint
+            let sessionB = fixture.target.domainEndpoint
+
+            // Approve a scoped delegation for A -> B Manage and establish the live + saved scoped grant.
+            let request = try fixture.bridge.delegationScopes.requestScope(
+                requesterSessionID: sessionA.sessionID,
+                requesterTabID: nil,
+                kind: .session(targetSessionID: sessionB.sessionID),
+                capabilities: Set(DomainDelegationScopeCapability.allCases),
+                guardrails: .init(),
+                reason: "Scoped rollback test",
+                idempotencyKey: "scoped-rb"
+            ).get()
+            let approved = try fixture.bridge.delegationScopes.approve(requestID: request.id).get()
+            let scopeID = approved.id
+
+            let scopedOutcome = await fixture.bridge.addMonitorLink(
+                pair: AgentSessionOversightIntent(
+                    observerSessionID: sessionA.sessionID,
+                    targetSessionID: sessionB.sessionID,
+                    sourceScopeID: scopeID,
+                    level: .manage
+                ),
+                expectedEndpoints: .init(observer: sessionA, target: sessionB),
+                proof: nil
+            )
+            guard case .added = scopedOutcome else {
+                return XCTFail("Expected scoped A->B Manage to activate, got \(scopedOutcome)")
+            }
+            await store.serializationBarrier()
+
+            let prep = try await AgentSessionLinkPairTransaction.prepare(
+                first: sessionA, second: sessionB, bridge: fixture.bridge
+            ).get()
+            XCTAssertEqual(prep.firstToSecondScopeID, scopeID)
+
+            defer { AgentSessionLinkPairTransaction.test_afterLivePairCommitBeforeStore = nil }
+            AgentSessionLinkPairTransaction.test_afterLivePairCommitBeforeStore = {
+                if revokeScopeBeforeRecovery {
+                    _ = fixture.bridge.delegationScopes.revoke(scopeID: scopeID)
+                    _ = await fixture.authority.revokeLinks(sourceScopeIDs: [scopeID])
+                }
+                // Force store.confirmPair to reject with .tokenMismatch via concurrent reverse insert.
+                _ = await store.insert(AgentSessionOversightIntent(
+                    observerSessionID: sessionB.sessionID, targetSessionID: sessionA.sessionID, level: .manage
+                ))
+            }
+
+            // Attempt to add reverse B -> A Observe while keeping scoped A -> B Manage locked.
+            let outcome = await AgentSessionLinkPairTransaction.commit(
+                snapshot: prep, firstToSecond: .manage, secondToFirst: .observe, bridge: fixture.bridge
+            )
+            guard case .stale = outcome else {
+                return XCTFail("Expected .stale on rejected reverse edit, got \(outcome)")
+            }
+
+            let liveState = await fixture.authority.pairState(between: sessionA, and: sessionB)
+            let pairKey = try XCTUnwrap(DomainAgentSessionLinkPairKey(sessionA.sessionID, sessionB.sessionID))
+            XCTAssertNil(
+                liveState?.grants[.messages(pairKey)],
+                "Scoped rollback must NEVER synthesize an independent Messages grant"
+            )
+            XCTAssertNil(
+                liveState?.grants[.direction(holder: sessionB.sessionID, subject: sessionA.sessionID)],
+                "Rejected reverse B->A Observe must not stay live"
+            )
+            let abGrant = liveState?.grants[.direction(holder: sessionA.sessionID, subject: sessionB.sessionID)]
+            if revokeScopeBeforeRecovery {
+                XCTAssertNil(abGrant, "Revoked scoped A->B must NEVER be replaced with unscoped Manage")
+            } else {
+                XCTAssertEqual(abGrant?.sourceScopeID, scopeID)
+                XCTAssertEqual(abGrant?.level, .manage)
+            }
+        }
+    }
+
+    func testHostDropDuringPreStoreCommitCompletesWithoutRetirementLaneSelfDeadlock() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("rp-r5-retire-deadlock-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let storeURL = dir.appendingPathComponent(AgentSessionOversightIntentStore.filename)
+
+        let store = AgentSessionOversightIntentStore(
+            fileURL: storeURL, backupsDirectoryURL: dir, mode: .enabled
+        )
+        _ = await store.loadForLaunch()
+
+        let fixture = makeFixture()
+        fixture.host.allowCommunicationEligibility = true
+        fixture.bridge.communicationToolEnabled = { true }
+        fixture.bridge.installIntentStore(store)
+
+        let sessionA = fixture.observer.domainEndpoint
+        let sessionB = fixture.target.domainEndpoint
+
+        // Establish saved + live A -> B Observe.
+        let prep1 = try await AgentSessionLinkPairTransaction.prepare(
+            first: sessionA, second: sessionB, bridge: fixture.bridge
+        ).get()
+        let commit1 = await AgentSessionLinkPairTransaction.commit(
+            snapshot: prep1, firstToSecond: .observe, secondToFirst: .messages, bridge: fixture.bridge
+        )
+        XCTAssertEqual(commit1, .applied)
+        await store.serializationBarrier()
+
+        // Leave A -> B Observe unchanged and add reverse B -> A Observe; drop B from host
+        // WITHOUT calling invalidateWindow so a sweep inside the retirement lane would self-deadlock.
+        let prep2 = try await AgentSessionLinkPairTransaction.prepare(
+            first: sessionA, second: sessionB, bridge: fixture.bridge
+        ).get()
+
+        defer { AgentSessionLinkPairTransaction.test_afterLivePairCommitBeforeStore = nil }
+        AgentSessionLinkPairTransaction.test_afterLivePairCommitBeforeStore = {
+            fixture.host.candidates.removeAll { $0.domainEndpoint == sessionB }
+        }
+
+        let completed = expectation(description: "pre-store host drop finishes without retirement-lane self-deadlock")
+        let commitTask = Task { @MainActor () -> AgentSessionLinkPairMutationOutcome in
+            let outcome = await AgentSessionLinkPairTransaction.commit(
+                snapshot: prep2, firstToSecond: .observe, secondToFirst: .observe, bridge: fixture.bridge
+            )
+            completed.fulfill()
+            return outcome
+        }
+        let waitResult = await XCTWaiter.fulfillment(of: [completed], timeout: 5.0)
+        guard waitResult == .completed else {
+            commitTask.cancel()
+            return XCTFail("Pre-store host drop timed out (\(waitResult))")
+        }
+        let outcome = await commitTask.value
+        guard case .failed = outcome else {
+            return XCTFail("Expected .failed when B dropped from host mid-commit, got \(outcome)")
+        }
+
+        // Disappeared B must be invalidated after lane release: live A -> B Observe revoked,
+        // saved intent retired, prompt inventory cleared, and a new incarnation of B unblocked.
+        let remainingLivePre = await fixture.authority.links(forObserver: sessionA.sessionID)
+        XCTAssertTrue(remainingLivePre.isEmpty, "Mid-commit host drop must revoke stale A -> B grant")
+        let remainingSavedPre = await store.allLinkIntents()
+        XCTAssertTrue(remainingSavedPre.isEmpty, "Uncaptured mid-commit host drop must retire stale saved intent")
+        XCTAssertTrue(
+            fixture.host.publishedInventoriesByEndpoint[sessionA]?.items.isEmpty ?? true,
+            "Surviving observer prompt inventory must not publish a departed target"
+        )
+
+        let reincarnatedB = makeCandidate(windowID: 8, sessionID: sessionB.sessionID, displayName: "Reincarnated B")
+        fixture.host.candidates.append(reincarnatedB)
+        let prepReincarnated = try await AgentSessionLinkPairTransaction.prepare(
+            first: sessionA, second: reincarnatedB.domainEndpoint, bridge: fixture.bridge
+        ).get()
+        let commitReincarnated = await AgentSessionLinkPairTransaction.commit(
+            snapshot: prepReincarnated, firstToSecond: .observe, secondToFirst: .messages, bridge: fixture.bridge
+        )
+        XCTAssertEqual(
+            commitReincarnated,
+            .applied,
+            "A new incarnation of B must not be blocked by an un-invalidated prior A -> B grant"
+        )
+        await store.serializationBarrier()
+
+        // Also cover a post-store host drop (retaining A -> B Observe and adding B -> A Observe):
+        // live + saved cleanup must settle cleanly and leave a third incarnation unblocked.
+        let prepPost = try await AgentSessionLinkPairTransaction.prepare(
+            first: sessionA, second: reincarnatedB.domainEndpoint, bridge: fixture.bridge
+        ).get()
+        defer { AgentSessionLinkPairTransaction.test_afterStoreConfirmBeforeBookkeeping = nil }
+        AgentSessionLinkPairTransaction.test_afterStoreConfirmBeforeBookkeeping = {
+            fixture.host.candidates.removeAll { $0.domainEndpoint == reincarnatedB.domainEndpoint }
+        }
+        let postDone = expectation(description: "post-store host drop completes cleanly")
+        let postTask = Task { @MainActor () -> AgentSessionLinkPairMutationOutcome in
+            let res = await AgentSessionLinkPairTransaction.commit(
+                snapshot: prepPost, firstToSecond: .observe, secondToFirst: .observe, bridge: fixture.bridge
+            )
+            postDone.fulfill()
+            return res
+        }
+        let postWait = await XCTWaiter.fulfillment(of: [postDone], timeout: 5.0)
+        guard postWait == .completed else {
+            postTask.cancel()
+            return XCTFail("Post-store host drop timed out (\(postWait))")
+        }
+        let postOutcome = await postTask.value
+        guard case .failed = postOutcome else {
+            return XCTFail("Expected .failed on post-store host drop, got \(postOutcome)")
+        }
+        let remainingLivePost = await fixture.authority.links(forObserver: sessionA.sessionID)
+        XCTAssertTrue(remainingLivePost.isEmpty, "Post-store host drop must revoke unchanged live A -> B grant")
+        let remainingSavedPost = await store.allLinkIntents()
+        XCTAssertTrue(remainingSavedPost.isEmpty, "Uncaptured post-store host drop must retire saved intent")
+
+        let thirdB = makeCandidate(windowID: 9, sessionID: sessionB.sessionID, displayName: "Third B")
+        fixture.host.candidates.append(thirdB)
+        let prepThird = try await AgentSessionLinkPairTransaction.prepare(
+            first: sessionA, second: thirdB.domainEndpoint, bridge: fixture.bridge
+        ).get()
+        let commitThird = await AgentSessionLinkPairTransaction.commit(
+            snapshot: prepThird, firstToSecond: .observe, secondToFirst: .messages, bridge: fixture.bridge
+        )
+        XCTAssertEqual(commitThird, .applied, "New incarnation after post-store host drop must not be blocked")
+    }
+
+    func testDormantSavedManageAndPendingUncommittedDeletionSurvivePostStoreClose() async throws {
+        // (a) Dormant saved A -> B Manage (saved in store, NOT live) + add reverse B -> A Observe
+        // + post-store ordinary close of B must preserve dormant A -> B Manage and remove B -> A Observe.
+        do {
+            let dir = FileManager.default.temporaryDirectory
+                .appendingPathComponent("rp-r5-dormant-close-\(UUID().uuidString)", isDirectory: true)
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: dir) }
+            let storeURL = dir.appendingPathComponent(AgentSessionOversightIntentStore.filename)
+
+            let store = AgentSessionOversightIntentStore(
+                fileURL: storeURL, backupsDirectoryURL: dir, mode: .enabled
+            )
+            _ = await store.loadForLaunch()
+
+            let fixture = makeFixture()
+            fixture.host.allowCommunicationEligibility = true
+            fixture.bridge.communicationToolEnabled = { true }
+            fixture.bridge.installIntentStore(store)
+
+            let sessionA = fixture.observer.domainEndpoint
+            let sessionB = fixture.target.domainEndpoint
+
+            // Seed dormant saved A -> B Manage directly in store (NOT live in authority).
+            let dormant = AgentSessionOversightIntent(
+                observerSessionID: sessionA.sessionID, targetSessionID: sessionB.sessionID, level: .manage
+            )
+            _ = await store.insert(dormant)
+            await store.serializationBarrier()
+
+            let prep = try await AgentSessionLinkPairTransaction.prepare(
+                first: sessionA, second: sessionB, bridge: fixture.bridge
+            ).get()
+            XCTAssertTrue(prep.pairState.grants.isEmpty)
+            XCTAssertEqual(prep.currentFirstToSecond, .manage)
+
+            defer { AgentSessionLinkPairTransaction.test_afterStoreConfirmBeforeBookkeeping = nil }
+            AgentSessionLinkPairTransaction.test_afterStoreConfirmBeforeBookkeeping = {
+                fixture.bridge.noteOversightWindowClosing(windowID: sessionB.windowID)
+                fixture.host.candidates.removeAll { $0.domainEndpoint == sessionB }
+                await fixture.bridge.invalidateWindow(sessionB.windowID, reason: .windowClosed)
+            }
+
+            let outcome = await AgentSessionLinkPairTransaction.commit(
+                snapshot: prep, firstToSecond: .manage, secondToFirst: .observe, bridge: fixture.bridge
+            )
+            guard case .failed = outcome else {
+                return XCTFail("Expected .failed on post-store close, got \(outcome)")
+            }
+
+            await store.serializationBarrier()
+            let reloaded = AgentSessionOversightIntentStore(
+                fileURL: storeURL, backupsDirectoryURL: dir, mode: .enabled
+            )
+            _ = await reloaded.loadForLaunch()
+            let saved = await reloaded.allLinkIntents()
+            XCTAssertEqual(saved.count, 1, "Unchanged dormant saved Manage must survive post-store close")
+            XCTAssertEqual(saved.first?.observerSessionID, sessionA.sessionID)
+            XCTAssertEqual(saved.first?.targetSessionID, sessionB.sessionID)
+            XCTAssertEqual(saved.first?.level, .manage)
+        }
+
+        // (b) Pending (uncommitted) deletion on B must NOT defeat ordinary-close parking.
+        do {
+            AgentSessionDeletionRegistry.shared.test_reset()
+            defer { AgentSessionDeletionRegistry.shared.test_reset() }
+
+            let dir = FileManager.default.temporaryDirectory
+                .appendingPathComponent("rp-r5-pending-del-close-\(UUID().uuidString)", isDirectory: true)
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: dir) }
+            let storeURL = dir.appendingPathComponent(AgentSessionOversightIntentStore.filename)
+
+            let store = AgentSessionOversightIntentStore(
+                fileURL: storeURL, backupsDirectoryURL: dir, mode: .enabled
+            )
+            _ = await store.loadForLaunch()
+
+            let fixture = makeFixture()
+            fixture.host.allowCommunicationEligibility = true
+            fixture.bridge.communicationToolEnabled = { true }
+            fixture.bridge.installIntentStore(store)
+
+            let sessionA = fixture.observer.domainEndpoint
+            let sessionB = fixture.target.domainEndpoint
+
+            let seedPrep = try await AgentSessionLinkPairTransaction.prepare(
+                first: sessionA, second: sessionB, bridge: fixture.bridge
+            ).get()
+            let seedCommit = await AgentSessionLinkPairTransaction.commit(
+                snapshot: seedPrep, firstToSecond: .observe, secondToFirst: .messages, bridge: fixture.bridge
+            )
+            XCTAssertEqual(seedCommit, .applied)
+            await store.serializationBarrier()
+
+            let editPrep = try await AgentSessionLinkPairTransaction.prepare(
+                first: sessionA, second: sessionB, bridge: fixture.bridge
+            ).get()
+            var pendingAttempt: AgentSessionDeletionRegistry.AttemptToken?
+
+            defer {
+                AgentSessionLinkPairTransaction.test_afterStoreConfirmBeforeBookkeeping = nil
+                if let pendingAttempt {
+                    AgentSessionDeletionRegistry.shared.didFailDurableDeletion(pendingAttempt)
+                }
+            }
+            AgentSessionLinkPairTransaction.test_afterStoreConfirmBeforeBookkeeping = {
+                // Start an UNCOMMITTED deletion attempt while ordinary close occurs.
+                pendingAttempt = try? AgentSessionDeletionRegistry.shared.beginDurableDeletion(sessionID: sessionB.sessionID)
+                fixture.bridge.noteOversightWindowClosing(windowID: sessionB.windowID)
+                fixture.host.candidates.removeAll { $0.domainEndpoint == sessionB }
+                await fixture.bridge.invalidateWindow(sessionB.windowID, reason: .windowClosed)
+            }
+
+            let outcome = await AgentSessionLinkPairTransaction.commit(
+                snapshot: editPrep, firstToSecond: .manage, secondToFirst: .messages, bridge: fixture.bridge
+            )
+            guard case .failed = outcome else {
+                return XCTFail("Expected .failed on post-store close with pending deletion, got \(outcome)")
+            }
+
+            // Simulate the uncommitted deletion failing afterwards.
+            if let attempt = pendingAttempt {
+                pendingAttempt = nil
+                AgentSessionDeletionRegistry.shared.didFailDurableDeletion(attempt)
+            }
+            await store.serializationBarrier()
+
+            let reloaded = AgentSessionOversightIntentStore(
+                fileURL: storeURL, backupsDirectoryURL: dir, mode: .enabled
+            )
+            _ = await reloaded.loadForLaunch()
+            let saved = await reloaded.allLinkIntents()
+            XCTAssertEqual(saved.count, 1, "Uncommitted deletion must not defeat ordinary-close preservation")
+            XCTAssertEqual(saved.first?.level, .observe)
+        }
+    }
+
+    func testSameProcessReopenRestoresParkedLinkAndRetainsSurvivingObserverAutoWake() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("rp-r5-same-process-reopen-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let storeURL = dir.appendingPathComponent(AgentSessionOversightIntentStore.filename)
+
+        let store = AgentSessionOversightIntentStore(
+            fileURL: storeURL, backupsDirectoryURL: dir, mode: .enabled
+        )
+        let seed = makeFixture()
+        let candidateA = seed.observer
+        let candidateB = seed.target
+        let sessionA = candidateA.domainEndpoint
+        let sessionB = candidateB.domainEndpoint
+
+        let host = TestAgentSessionLinkEndpointHost(topology: .completeAllEntriesConsumed)
+        host.candidates = [candidateA, candidateB]
+        host.descriptors = [candidateA, candidateB].map { c in
+            AgentSessionLinkComposeTabDescriptor(
+                windowID: c.windowID, workspaceID: c.workspaceID, tabID: c.tabID, sessionID: c.sessionID
+            )
+        }
+        host.discovery = [
+            AgentSessionLinkDiscoveryState(
+                epoch: AgentSessionLinkDiscoveryEpoch(windowID: sessionA.windowID, workspaceID: sessionA.workspaceID, generation: 1),
+                isComplete: true
+            ),
+            AgentSessionLinkDiscoveryState(
+                epoch: AgentSessionLinkDiscoveryEpoch(windowID: sessionB.windowID, workspaceID: sessionB.workspaceID, generation: 1),
+                isComplete: true
+            )
+        ]
+
+        let authority = DomainAgentSessionLinkAuthority(
+            identity: DomainRuntimeIdentity(
+                runtimeID: UUID(), lifecycleGeneration: 1, processID: 1, mode: .app, createdAt: Date(timeIntervalSince1970: 0)
+            )
+        )
+        let bridge = AgentSessionLinkRuntimeBridge(authority: authority)
+        bridge.communicationToolEnabled = { true }
+        bridge.attach(host: host)
+        defer { bridge.freezeForTermination() }
+
+        await bridge.bootstrapIntentStore(store)
+        await bridge.test_settleLaunchReconciliation()
+
+        // Establish A -> B Observe and configure surviving observer A's target Auto-wake selection for B.
+        let prep1 = try await AgentSessionLinkPairTransaction.prepare(first: sessionA, second: sessionB, bridge: bridge).get()
+        let commit1 = await AgentSessionLinkPairTransaction.commit(
+            snapshot: prep1, firstToSecond: .observe, secondToFirst: .messages, bridge: bridge
+        )
+        XCTAssertEqual(commit1, .applied)
+        await store.serializationBarrier()
+        _ = host.agentSessionLinkSetAutoWakeTargetSessionIDs([sessionB.sessionID], for: sessionA)
+        XCTAssertEqual(host.agentSessionLinkAutoWakeTargetSessionIDs(for: candidateA), [sessionB.sessionID])
+
+        // Upgrade Observe -> Manage, with ordinary close of B after store.confirmPair.
+        let prep2 = try await AgentSessionLinkPairTransaction.prepare(first: sessionA, second: sessionB, bridge: bridge).get()
+        defer { AgentSessionLinkPairTransaction.test_afterStoreConfirmBeforeBookkeeping = nil }
+        AgentSessionLinkPairTransaction.test_afterStoreConfirmBeforeBookkeeping = {
+            bridge.noteOversightWindowClosing(windowID: sessionB.windowID)
+            host.candidates = [candidateA]
+            host.descriptors = [
+                AgentSessionLinkComposeTabDescriptor(
+                    windowID: candidateA.windowID, workspaceID: candidateA.workspaceID,
+                    tabID: candidateA.tabID, sessionID: candidateA.sessionID
+                )
+            ]
+            await bridge.invalidateWindow(sessionB.windowID, reason: .windowClosed)
+        }
+
+        let outcome = await AgentSessionLinkPairTransaction.commit(
+            snapshot: prep2, firstToSecond: .manage, secondToFirst: .messages, bridge: bridge
+        )
+        guard case .failed = outcome else {
+            return XCTFail("Expected .failed on post-store ordinary close, got \(outcome)")
+        }
+
+        // 1. Surviving observer A's Auto-wake target selection must survive the preserved close.
+        XCTAssertEqual(
+            host.agentSessionLinkAutoWakeTargetSessionIDs(for: candidateA),
+            [sessionB.sessionID],
+            "Preserved close must not clear surviving observer Auto-wake selection"
+        )
+
+        // 2. Reopen B's window in the SAME process (same bridge & launchCoordinator): parked
+        // ownership rebound to the restored Observe token must restore A -> B Observe live!
+        let reopenedB = makeCandidate(windowID: 4, sessionID: sessionB.sessionID, displayName: "Reopened B")
+        host.candidates = [candidateA, reopenedB]
+        host.descriptors = [candidateA, reopenedB].map { c in
+            AgentSessionLinkComposeTabDescriptor(
+                windowID: c.windowID, workspaceID: c.workspaceID, tabID: c.tabID, sessionID: c.sessionID
+            )
+        }
+        host.discovery = [
+            AgentSessionLinkDiscoveryState(
+                epoch: AgentSessionLinkDiscoveryEpoch(windowID: sessionA.windowID, workspaceID: sessionA.workspaceID, generation: 2),
+                isComplete: true
+            ),
+            AgentSessionLinkDiscoveryState(
+                epoch: AgentSessionLinkDiscoveryEpoch(windowID: reopenedB.windowID, workspaceID: reopenedB.workspaceID, generation: 1),
+                isComplete: true
+            )
+        ]
+        bridge.noteTopologyMayHaveChanged()
+        await bridge.test_settleLaunchReconciliation()
+
+        let reopenedState = await authority.pairState(between: sessionA, and: reopenedB.domainEndpoint)
+        XCTAssertEqual(
+            reopenedState?.grants[.direction(holder: sessionA.sessionID, subject: sessionB.sessionID)]?.level,
+            .observe,
+            "Same-process window reopen must restore the parked A->B Observe link"
+        )
+
+        // 3. Relaunch against the same SQLite database also preserves A -> B Observe.
+        await store.serializationBarrier()
+        let reloaded = AgentSessionOversightIntentStore(fileURL: storeURL, backupsDirectoryURL: dir, mode: .enabled)
+        _ = await reloaded.loadForLaunch()
+        let saved = await reloaded.allLinkIntents()
+        XCTAssertEqual(saved.count, 1)
+        XCTAssertEqual(saved.first?.level, .observe)
+    }
+
+    func testStaleCatalogPassNeverOverwritesRestoredMessagesPeerProps() async throws {
+        // Part A: Pure Messages-only A - B catalog pass suspended while A - C Messages restoration
+        // publishes [B, C] directly -> older A - B catalog pass must NOT overwrite [B, C] with [B].
+        do {
+            let fixture = makeFixture()
+            fixture.host.allowCommunicationEligibility = true
+            fixture.bridge.communicationToolEnabled = { true }
+
+            let sessionA = fixture.observer.domainEndpoint
+            let sessionB = fixture.target.domainEndpoint
+            let candidateC = makeCandidate(windowID: 3, sessionID: UUID(), displayName: "Peer C")
+            fixture.host.candidates.append(candidateC)
+            let sessionC = candidateC.domainEndpoint
+
+            let prepAB = try await AgentSessionLinkPairTransaction.prepare(
+                first: sessionA, second: sessionB, bridge: fixture.bridge
+            ).get()
+            let commitAB = await AgentSessionLinkPairTransaction.commit(
+                snapshot: prepAB, firstToSecond: .messages, secondToFirst: .messages, bridge: fixture.bridge
+            )
+            XCTAssertEqual(commitAB, .applied)
+            await fixture.bridge.test_settleProjections()
+            XCTAssertEqual(
+                Set(fixture.host.publishedPropsByEndpoint[sessionA]?.messagesPeers.map(\.peerEndpoint) ?? []),
+                [sessionB]
+            )
+
+            var injected = false
+            var acActivated = false
+            defer { fixture.bridge.test_afterMonitorProjection = nil }
+            fixture.bridge.test_afterMonitorProjection = {
+                guard !injected else { return }
+                injected = true
+                await fixture.bridge.refreshCommunicationEligibility(for: [sessionA.sessionID, sessionC.sessionID])
+                if let stateAC = await fixture.authority.pairState(between: sessionA, and: sessionC),
+                   let resAC = try? await fixture.authority.reservePairEdit(expected: stateAC, edit: .restore(level: .messages)),
+                   await (try? fixture.authority.commitPairEdit(resAC)) != nil
+                {
+                    acActivated = true
+                    fixture.bridge.knownMessagesEndpoints.formUnion([sessionA, sessionC])
+                    await fixture.bridge.refreshCommunicationProjection(for: [sessionA, sessionC], invalidateCatalog: false)
+                }
+            }
+
+            fixture.host.publishedPropsHistoryByEndpoint[sessionA] = []
+            await fixture.bridge.requestProjectionRefresh(.sessions([sessionA.sessionID]))
+            XCTAssertTrue(acActivated, "A-C Messages restoration must activate during the suspended catalog pass")
+
+            // Assert directly on publish history WITHOUT calling an extra `test_settleProjections`
+            // repair pass so a stale `[B]` write cannot be masked by a later repaint.
+            let pureHistory = fixture.host.publishedPropsHistoryByEndpoint[sessionA] ?? []
+            XCTAssertFalse(pureHistory.isEmpty, "Direct A-C Messages publication must have published to A")
+            let peerHistorySets = pureHistory.map { Set($0.messagesPeers.map(\.peerEndpoint)) }
+            XCTAssertTrue(
+                peerHistorySets.allSatisfy { $0 == [sessionB, sessionC] },
+                "Stale pure A-B catalog pass must never publish [B] after direct [B, C]; saw \(peerHistorySets)"
+            )
+            let finalPurePropsA = try XCTUnwrap(fixture.host.publishedPropsByEndpoint[sessionA])
+            XCTAssertEqual(
+                Set(finalPurePropsA.messagesPeers.map(\.peerEndpoint)),
+                [sessionB, sessionC],
+                "Stale pure A-B catalog pass must never overwrite directly-published [B, C] Messages peers"
+            )
+        }
+
+        // Part B: Mixed A -> D + A - B catalog pass suspended while A - C Messages activates ->
+        // older catalog pass is dropped and coalesced retry publishes [B, C] alongside A -> D.
+        let fixture = makeFixture()
+        fixture.host.allowCommunicationEligibility = true
+        fixture.bridge.communicationToolEnabled = { true }
+
+        let sessionA = fixture.observer.domainEndpoint
+        let sessionB = fixture.target.domainEndpoint
+        let candidateC = makeCandidate(windowID: 3, sessionID: UUID(), displayName: "Peer C")
+        let candidateD = makeCandidate(windowID: 4, sessionID: UUID(), displayName: "Observed D")
+        fixture.host.candidates.append(contentsOf: [candidateC, candidateD])
+        let sessionC = candidateC.domainEndpoint
+        let sessionD = candidateD.domainEndpoint
+
+        // Establish A -> D Observe (so A enters the catalog projection path) and A - B Messages.
+        let prepAD = try await AgentSessionLinkPairTransaction.prepare(
+            first: sessionA, second: sessionD, bridge: fixture.bridge
+        ).get()
+        let commitAD = await AgentSessionLinkPairTransaction.commit(
+            snapshot: prepAD, firstToSecond: .observe, secondToFirst: .messages, bridge: fixture.bridge
+        )
+        XCTAssertEqual(commitAD, .applied)
+
+        let prepAB = try await AgentSessionLinkPairTransaction.prepare(
+            first: sessionA, second: sessionB, bridge: fixture.bridge
+        ).get()
+        let commitAB = await AgentSessionLinkPairTransaction.commit(
+            snapshot: prepAB, firstToSecond: .messages, secondToFirst: .messages, bridge: fixture.bridge
+        )
+        XCTAssertEqual(commitAB, .applied)
+        await fixture.bridge.test_settleProjections()
+        XCTAssertEqual(
+            Set(fixture.host.publishedPropsByEndpoint[sessionA]?.messagesPeers.map(\.peerEndpoint) ?? []),
+            [sessionB]
+        )
+
+        // Interleave an older catalog pass for A (carrying only [B]) with A - C Messages activation
+        // advancing the revision floor to [B, C] while the older catalog pass is suspended.
+        var injected = false
+        var acActivated = false
+        defer { fixture.bridge.test_afterMonitorProjection = nil }
+        fixture.bridge.test_afterMonitorProjection = {
+            guard !injected else { return }
+            injected = true
+            // Activate A - C Messages directly in authority and run communication refresh for A
+            // while the older catalog pass still holds stale `monitor.props` ([B]).
+            await fixture.bridge.refreshCommunicationEligibility(for: [sessionA.sessionID, sessionC.sessionID])
+            if let stateAC = await fixture.authority.pairState(between: sessionA, and: sessionC),
+               let resAC = try? await fixture.authority.reservePairEdit(expected: stateAC, edit: .restore(level: .messages)),
+               await (try? fixture.authority.commitPairEdit(resAC)) != nil
+            {
+                acActivated = true
+                fixture.bridge.knownMessagesEndpoints.formUnion([sessionA, sessionC])
+                await fixture.bridge.refreshCommunicationProjection(for: [sessionA, sessionC], invalidateCatalog: false)
+            }
+        }
+
+        fixture.host.publishedPropsHistoryByEndpoint[sessionA] = []
+        await fixture.bridge.requestProjectionRefresh(.sessions([sessionA.sessionID]))
+        await AgentSessionLinkPeerCommunication.test_drainPendingProjections(bridge: fixture.bridge)
+        XCTAssertTrue(acActivated, "A-C Messages activation must succeed during the suspended catalog pass")
+
+        // Assert directly on publish history: the stale [B] catalog pass must NEVER have been
+        // published to A, and the coalesced retry must publish [B, C] alongside A -> D.
+        let mixedHistory = fixture.host.publishedPropsHistoryByEndpoint[sessionA] ?? []
+        XCTAssertFalse(mixedHistory.isEmpty, "Coalesced mixed retry must publish to A")
+        let mixedPeerHistorySets = mixedHistory.map { Set($0.messagesPeers.map(\.peerEndpoint)) }
+        XCTAssertTrue(
+            mixedPeerHistorySets.allSatisfy { $0 == [sessionB, sessionC] },
+            "Stale mixed catalog pass must never publish [B] after A-C activated; saw \(mixedPeerHistorySets)"
+        )
+        let finalPropsA = try XCTUnwrap(fixture.host.publishedPropsByEndpoint[sessionA])
+        XCTAssertEqual(
+            Set(finalPropsA.messagesPeers.map(\.peerEndpoint)),
+            [sessionB, sessionC],
+            "Stale catalog pass must never overwrite newer [B, C] Messages peers with [B]"
+        )
+        XCTAssertEqual(finalPropsA.outbound.map(\.targetSessionID), [sessionD.sessionID])
+    }
+
+    func testDormantManageEditUncapturedPostStoreCloseNeverInventsParkingOrAutoRestoresOnReopen() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("rp-r6-dormant-no-park-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let storeURL = dir.appendingPathComponent(AgentSessionOversightIntentStore.filename)
+
+        let seed = makeFixture()
+        let candidateA = seed.observer
+        let candidateB = seed.target
+        let sessionA = candidateA.domainEndpoint
+        let sessionB = candidateB.domainEndpoint
+
+        // Pre-seed A -> B Manage in SQLite before launch using a separate store instance so
+        // `bootstrapIntentStore` genuinely loads it as a launch entry.
+        do {
+            let seedStore = AgentSessionOversightIntentStore(
+                fileURL: storeURL, backupsDirectoryURL: dir, mode: .enabled
+            )
+            _ = await seedStore.loadForLaunch()
+            let dormantManage = AgentSessionOversightIntent(
+                observerSessionID: sessionA.sessionID, targetSessionID: sessionB.sessionID, level: .manage
+            )
+            _ = await seedStore.insert(dormantManage)
+            await seedStore.serializationBarrier()
+        }
+        let store = AgentSessionOversightIntentStore(
+            fileURL: storeURL, backupsDirectoryURL: dir, mode: .enabled
+        )
+
+        // Launch with ONLY A present so A -> B Manage becomes terminal (missing) and stays
+        // dormant (saved in SQLite, NOT live, NOT parked).
+        let host = TestAgentSessionLinkEndpointHost(topology: .completeAllEntriesConsumed)
+        host.candidates = [candidateA]
+        host.descriptors = [
+            AgentSessionLinkComposeTabDescriptor(
+                windowID: candidateA.windowID, workspaceID: candidateA.workspaceID,
+                tabID: candidateA.tabID, sessionID: candidateA.sessionID
+            )
+        ]
+        host.discovery = [
+            AgentSessionLinkDiscoveryState(
+                epoch: AgentSessionLinkDiscoveryEpoch(
+                    windowID: sessionA.windowID, workspaceID: sessionA.workspaceID, generation: 1
+                ),
+                isComplete: true
+            )
+        ]
+
+        let authority = DomainAgentSessionLinkAuthority(
+            identity: DomainRuntimeIdentity(
+                runtimeID: UUID(), lifecycleGeneration: 1, processID: 1, mode: .app, createdAt: Date(timeIntervalSince1970: 0)
+            )
+        )
+        let bridge = AgentSessionLinkRuntimeBridge(authority: authority)
+        bridge.communicationToolEnabled = { true }
+        bridge.attach(host: host)
+        defer { bridge.freezeForTermination() }
+
+        await bridge.bootstrapIntentStore(store)
+        await bridge.test_settleLaunchReconciliation()
+
+        // Now B opens later: dormant terminal A -> B Manage remains saved in SQLite, NOT live.
+        host.candidates = [candidateA, candidateB]
+        host.descriptors = [candidateA, candidateB].map { c in
+            AgentSessionLinkComposeTabDescriptor(
+                windowID: c.windowID, workspaceID: c.workspaceID, tabID: c.tabID, sessionID: c.sessionID
+            )
+        }
+        host.discovery = [
+            AgentSessionLinkDiscoveryState(
+                epoch: AgentSessionLinkDiscoveryEpoch(
+                    windowID: sessionA.windowID, workspaceID: sessionA.workspaceID, generation: 2
+                ),
+                isComplete: true
+            ),
+            AgentSessionLinkDiscoveryState(
+                epoch: AgentSessionLinkDiscoveryEpoch(
+                    windowID: sessionB.windowID, workspaceID: sessionB.workspaceID, generation: 1
+                ),
+                isComplete: true
+            )
+        ]
+        bridge.noteTopologyMayHaveChanged()
+        await bridge.test_settleLaunchReconciliation()
+
+        let preEditLive = await authority.links(forObserver: sessionA.sessionID)
+        XCTAssertTrue(preEditLive.isEmpty, "Dormant Manage must not be live before interactive edit")
+
+        // Edit dormant A -> B Manage down to Observe, with an UNCAPTURED post-store close of B
+        // (host drops B without `noteOversightWindowClosing`).
+        let prep = try await AgentSessionLinkPairTransaction.prepare(
+            first: sessionA, second: sessionB, bridge: bridge
+        ).get()
+        defer { AgentSessionLinkPairTransaction.test_afterStoreConfirmBeforeBookkeeping = nil }
+        AgentSessionLinkPairTransaction.test_afterStoreConfirmBeforeBookkeeping = {
+            host.candidates = [candidateA]
+            host.descriptors = [
+                AgentSessionLinkComposeTabDescriptor(
+                    windowID: candidateA.windowID, workspaceID: candidateA.workspaceID,
+                    tabID: candidateA.tabID, sessionID: candidateA.sessionID
+                )
+            ]
+        }
+        let outcome = await AgentSessionLinkPairTransaction.commit(
+            snapshot: prep, firstToSecond: .observe, secondToFirst: .messages, bridge: bridge
+        )
+        guard case .failed = outcome else {
+            return XCTFail("Expected .failed on uncaptured post-store close, got \(outcome)")
+        }
+
+        // Dormant Manage stays saved in SQLite, zero live grants remain, and reopening B in the
+        // same process must NOT auto-restore Manage (no synthetic parking invented).
+        await store.serializationBarrier()
+        let savedAfterClose = await store.allLinkIntents()
+        XCTAssertEqual(savedAfterClose.map(\.level), [.manage])
+
+        let reopenedB = makeCandidate(windowID: 7, sessionID: sessionB.sessionID, displayName: "Reopened B")
+        host.candidates = [candidateA, reopenedB]
+        host.descriptors = [candidateA, reopenedB].map { c in
+            AgentSessionLinkComposeTabDescriptor(
+                windowID: c.windowID, workspaceID: c.workspaceID, tabID: c.tabID, sessionID: c.sessionID
+            )
+        }
+        host.discovery = [
+            AgentSessionLinkDiscoveryState(
+                epoch: AgentSessionLinkDiscoveryEpoch(
+                    windowID: sessionA.windowID, workspaceID: sessionA.workspaceID, generation: 3
+                ),
+                isComplete: true
+            ),
+            AgentSessionLinkDiscoveryState(
+                epoch: AgentSessionLinkDiscoveryEpoch(
+                    windowID: reopenedB.windowID, workspaceID: reopenedB.workspaceID, generation: 1
+                ),
+                isComplete: true
+            )
+        ]
+        bridge.noteTopologyMayHaveChanged()
+        await bridge.test_settleLaunchReconciliation()
+
+        let reopenedLive = await authority.links(forObserver: sessionA.sessionID)
+        XCTAssertTrue(
+            reopenedLive.isEmpty,
+            "Uncaptured post-store close of dormant Manage must never invent parking or auto-restore Manage on reopen"
+        )
+    }
+
+    func testRejectedReplacementOfAutoRestoredObserveTransfersRestorationProvenanceAndAuditOwnership() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("rp-r6-restore-audit-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let storeURL = dir.appendingPathComponent(AgentSessionOversightIntentStore.filename)
+
+        let seed = makeFixture()
+        let candidateA = seed.observer
+        let candidateB = seed.target
+        let sessionA = candidateA.domainEndpoint
+        let sessionB = candidateB.domainEndpoint
+
+        // Pre-seed A -> B Observe in SQLite using a separate store instance so
+        // `bootstrapIntentStore` genuinely loads and auto-restores it on launch.
+        do {
+            let seedStore = AgentSessionOversightIntentStore(
+                fileURL: storeURL, backupsDirectoryURL: dir, mode: .enabled
+            )
+            _ = await seedStore.loadForLaunch()
+            let pairKey = AgentSessionOversightIntent(
+                observerSessionID: sessionA.sessionID, targetSessionID: sessionB.sessionID
+            )
+            let rawReview = await seedStore.pairReview(for: pairKey)
+            let review = try XCTUnwrap(rawReview)
+            let forwardIsA = review.forward.key.observerSessionID == sessionA.sessionID
+            let seedReceipt = await seedStore.confirmPair(
+                review,
+                decision: .link(
+                    forward: forwardIsA ? .observe : .messages,
+                    reverse: forwardIsA ? .messages : .observe
+                )
+            )
+            XCTAssertEqual(seedReceipt.outcome, .applied)
+            await seedStore.serializationBarrier()
+        }
+        let store = AgentSessionOversightIntentStore(
+            fileURL: storeURL, backupsDirectoryURL: dir, mode: .enabled
+        )
+
+        let host = TestAgentSessionLinkEndpointHost(topology: .completeAllEntriesConsumed)
+        host.candidates = [candidateA, candidateB]
+        host.descriptors = [candidateA, candidateB].map { c in
+            AgentSessionLinkComposeTabDescriptor(
+                windowID: c.windowID, workspaceID: c.workspaceID, tabID: c.tabID, sessionID: c.sessionID
+            )
+        }
+        host.discovery = [
+            AgentSessionLinkDiscoveryState(
+                epoch: AgentSessionLinkDiscoveryEpoch(
+                    windowID: sessionA.windowID, workspaceID: sessionA.workspaceID, generation: 1
+                ),
+                isComplete: true
+            ),
+            AgentSessionLinkDiscoveryState(
+                epoch: AgentSessionLinkDiscoveryEpoch(
+                    windowID: sessionB.windowID, workspaceID: sessionB.workspaceID, generation: 1
+                ),
+                isComplete: true
+            )
+        ]
+
+        let authority = DomainAgentSessionLinkAuthority(
+            identity: DomainRuntimeIdentity(
+                runtimeID: UUID(), lifecycleGeneration: 1, processID: 1, mode: .app, createdAt: Date(timeIntervalSince1970: 0)
+            )
+        )
+        let bridge = AgentSessionLinkRuntimeBridge(authority: authority)
+        bridge.communicationToolEnabled = { true }
+        bridge.attach(host: host)
+        defer { bridge.freezeForTermination() }
+
+        await bridge.bootstrapIntentStore(store)
+        await bridge.test_settleLaunchReconciliation()
+
+        let rawInitialState = await authority.pairState(between: sessionA, and: sessionB)
+        let initialState = try XCTUnwrap(rawInitialState)
+        let oldGrant = try XCTUnwrap(
+            initialState.grants[.direction(holder: sessionA.sessionID, subject: sessionB.sessionID)]
+        )
+        XCTAssertEqual(oldGrant.level, .observe)
+        XCTAssertNotNil(
+            bridge.bookkeepingByReference[oldGrant.reference]?.restoration,
+            "Launch-restored Observe grant must carry automatic restoration provenance"
+        )
+
+        // Attempt Observe -> Manage replacement, forcing a stale store receipt via concurrent
+        // reverse insert before `store.confirmPair` so rollback restores A -> B Observe.
+        let prep = try await AgentSessionLinkPairTransaction.prepare(
+            first: sessionA, second: sessionB, bridge: bridge
+        ).get()
+        defer { AgentSessionLinkPairTransaction.test_afterLivePairCommitBeforeStore = nil }
+        AgentSessionLinkPairTransaction.test_afterLivePairCommitBeforeStore = {
+            let reverseReceipt = await store.insert(
+                AgentSessionOversightIntent(
+                    observerSessionID: sessionB.sessionID, targetSessionID: sessionA.sessionID, level: .manage
+                )
+            )
+            XCTAssertEqual(reverseReceipt.outcome, .applied)
+        }
+        let outcome = await AgentSessionLinkPairTransaction.commit(
+            snapshot: prep, firstToSecond: .manage, secondToFirst: .messages, bridge: bridge
+        )
+        guard case .stale = outcome else {
+            return XCTFail("Expected .stale on concurrent reverse store insert, got \(outcome)")
+        }
+
+        let rawRollbackState = await authority.pairState(between: sessionA, and: sessionB)
+        let rollbackState = try XCTUnwrap(rawRollbackState)
+        let newGrant = try XCTUnwrap(
+            rollbackState.grants[.direction(holder: sessionA.sessionID, subject: sessionB.sessionID)]
+        )
+        XCTAssertEqual(newGrant.level, .observe)
+        XCTAssertNotEqual(newGrant.reference, oldGrant.reference)
+        XCTAssertNotNil(
+            bridge.bookkeepingByReference[newGrant.reference]?.restoration,
+            "Rollback of an auto-restored Observe grant must preserve restoration provenance"
+        )
+
+        // Introduce late duplicate coverage for B: active coordinator audit must own `newGrant.reference`
+        // and revoke the rolled-back Observe grant automatically.
+        let duplicateB = makeCandidate(windowID: 9, sessionID: sessionB.sessionID, displayName: "Duplicate B")
+        host.candidates.append(duplicateB)
+        host.descriptors.append(
+            AgentSessionLinkComposeTabDescriptor(
+                windowID: duplicateB.windowID, workspaceID: duplicateB.workspaceID,
+                tabID: duplicateB.tabID, sessionID: duplicateB.sessionID
+            )
+        )
+        bridge.noteTopologyMayHaveChanged()
+        await bridge.test_settleLaunchReconciliation()
+
+        let auditedLive = await authority.links(forObserver: sessionA.sessionID)
+        XCTAssertTrue(
+            auditedLive.isEmpty,
+            "Active launch coordinator audit must track the rollback reference and revoke on late duplicate"
+        )
+    }
+
+    func testMixedPillBoundedRetryAcrossDoubleCoverageDriftAndSidebarMenuRevisionFloor() async throws {
+        // Part A: Mixed endpoint A (A -> D Observe + A - B Messages) experiences TWO coverage changes
+        // across catalog snapshot + requery -> dropped mixed projection keeps bounded retry active
+        // until publication succeeds even though cached Messages peers already equal [B].
+        do {
+            let seed = makeFixture()
+            let candidateA = seed.observer
+            let candidateB = seed.target
+            let candidateD = makeCandidate(windowID: 4, sessionID: UUID(), displayName: "Observed D")
+            let sessionA = candidateA.domainEndpoint
+            let sessionB = candidateB.domainEndpoint
+            let sessionD = candidateD.domainEndpoint
+
+            let host = TestAgentSessionLinkEndpointHost(topology: .completeAllEntriesConsumed)
+            host.candidates = [candidateA, candidateB, candidateD]
+            host.descriptors = [candidateA, candidateB, candidateD].map { c in
+                AgentSessionLinkComposeTabDescriptor(
+                    windowID: c.windowID, workspaceID: c.workspaceID, tabID: c.tabID, sessionID: c.sessionID
+                )
+            }
+            host.discovery = [
+                AgentSessionLinkDiscoveryState(
+                    epoch: AgentSessionLinkDiscoveryEpoch(
+                        windowID: sessionA.windowID, workspaceID: sessionA.workspaceID, generation: 1
+                    ),
+                    isComplete: true
+                )
+            ]
+            host.dormantCoverageOverride = AgentSessionDormantCoverage(generation: UUID(), counts: [:])
+
+            let authority = DomainAgentSessionLinkAuthority(
+                identity: DomainRuntimeIdentity(
+                    runtimeID: UUID(), lifecycleGeneration: 1, processID: 1, mode: .app, createdAt: Date(timeIntervalSince1970: 0)
+                )
+            )
+            let bridge = AgentSessionLinkRuntimeBridge(authority: authority)
+            bridge.communicationToolEnabled = { true }
+            bridge.attach(host: host)
+            defer { bridge.freezeForTermination() }
+
+            let prepAD = try await AgentSessionLinkPairTransaction.prepare(
+                first: sessionA, second: sessionD, bridge: bridge
+            ).get()
+            let commitAD = await AgentSessionLinkPairTransaction.commit(
+                snapshot: prepAD, firstToSecond: .observe, secondToFirst: .messages, bridge: bridge
+            )
+            XCTAssertEqual(commitAD, .applied)
+
+            let prepAB = try await AgentSessionLinkPairTransaction.prepare(
+                first: sessionA, second: sessionB, bridge: bridge
+            ).get()
+            let commitAB = await AgentSessionLinkPairTransaction.commit(
+                snapshot: prepAB, firstToSecond: .messages, secondToFirst: .messages, bridge: bridge
+            )
+            XCTAssertEqual(commitAB, .applied)
+            await bridge.test_settleProjections()
+            XCTAssertEqual(
+                bridge.cachedMessagesPeersByEndpoint[sessionA]?.map(\.peerEndpoint),
+                [sessionB]
+            )
+
+            // Attach automatic restoration provenance to A-B so dormant-coverage changes flip the
+            // blocked-restored set during both catalog evaluation and requery.
+            let rawPairStateAB = await authority.pairState(between: sessionA, and: sessionB)
+            let pairStateAB = try XCTUnwrap(rawPairStateAB)
+            let messagesGrant = try XCTUnwrap(pairStateAB.grants.values.first(where: { $0.level == .messages }))
+            bridge.bookkeepingByReference[messagesGrant.reference] =
+                AgentSessionLinkRuntimeBridge.ReferenceBookkeeping(
+                    pair: AgentSessionOversightIntent(
+                        observerSessionID: sessionA.sessionID, targetSessionID: sessionB.sessionID, level: .messages
+                    ),
+                    token: nil,
+                    assertionGeneration: nil,
+                    observerEndpoint: sessionA,
+                    targetEndpoint: sessionB,
+                    restoration: .active
+                )
+
+            var firstFlipRan = false
+            var requeryFlipRan = false
+            defer {
+                bridge.test_afterMonitorProjection = nil
+                AgentSessionLinkPeerCommunication.test_duringProjectionCommunicationRequery = nil
+            }
+            bridge.test_afterMonitorProjection = {
+                guard !firstFlipRan else { return }
+                firstFlipRan = true
+                host.dormantCoverageOverride = AgentSessionDormantCoverage(
+                    generation: UUID(),
+                    counts: [sessionB.sessionID: 1]
+                )
+            }
+            AgentSessionLinkPeerCommunication.test_duringProjectionCommunicationRequery = {
+                guard !requeryFlipRan else { return }
+                requeryFlipRan = true
+                host.dormantCoverageOverride = AgentSessionDormantCoverage(generation: UUID(), counts: [:])
+            }
+
+            host.publishedPropsHistoryByEndpoint[sessionA] = []
+            await bridge.requestProjectionRefresh(.sessions([sessionA.sessionID]))
+            await AgentSessionLinkPeerCommunication.test_drainPendingProjections(bridge: bridge)
+
+            XCTAssertTrue(firstFlipRan)
+            XCTAssertTrue(requeryFlipRan, "First coverage change must enter requery and trigger second drift")
+            let history = host.publishedPropsHistoryByEndpoint[sessionA] ?? []
+            XCTAssertFalse(
+                history.isEmpty,
+                "Double coverage drift must keep bounded mixed retry active until publication succeeds"
+            )
+            let published = try XCTUnwrap(history.last)
+            XCTAssertEqual(published.outbound.map(\.targetSessionID), [sessionD.sessionID])
+            XCTAssertEqual(published.messagesPeers.map(\.peerEndpoint), [sessionB])
+            XCTAssertFalse(
+                bridge.communicationRevisionStore.pendingMixedRetryEndpoints.contains(sessionA),
+                "Pending mixed retry flag must clear once verified catalog publication succeeds"
+            )
+        }
+
+        // Part B: Pure A - B in `menuCatalog` followed by direct A - C Messages restoration ->
+        // `sidebarOversightMenu(for: A)` applies the revision floor so stale catalog peers do not
+        // shadow newer cached `[B, C]`.
+        let fixture = makeFixture()
+        fixture.host.allowCommunicationEligibility = true
+        fixture.bridge.communicationToolEnabled = { true }
+
+        let sessionA = fixture.observer.domainEndpoint
+        let sessionB = fixture.target.domainEndpoint
+        let candidateC = makeCandidate(windowID: 3, sessionID: UUID(), displayName: "Peer C")
+        fixture.host.candidates.append(candidateC)
+        let sessionC = candidateC.domainEndpoint
+
+        let prepAB = try await AgentSessionLinkPairTransaction.prepare(
+            first: sessionA, second: sessionB, bridge: fixture.bridge
+        ).get()
+        let commitAB = await AgentSessionLinkPairTransaction.commit(
+            snapshot: prepAB, firstToSecond: .messages, secondToFirst: .messages, bridge: fixture.bridge
+        )
+        XCTAssertEqual(commitAB, .applied)
+        await fixture.bridge.requestProjectionRefresh(.sessions([sessionA.sessionID]))
+        XCTAssertEqual(
+            fixture.bridge.menuCatalog?.inputs[sessionA]?.messagesPeers.map(\.peerEndpoint),
+            [sessionB],
+            "Scoped catalog pass must seed pure A with [B] in catalog.inputs before testing the revision floor"
+        )
+
+        // Activate A - C Messages directly and refresh communication projection ONLY (no catalog pass).
+        await fixture.bridge.refreshCommunicationEligibility(for: [sessionA.sessionID, sessionC.sessionID])
+        let rawStateAC = await fixture.authority.pairState(between: sessionA, and: sessionC)
+        let stateAC = try XCTUnwrap(rawStateAC)
+        let resAC = try await fixture.authority.reservePairEdit(expected: stateAC, edit: .restore(level: .messages))
+        _ = try await fixture.authority.commitPairEdit(resAC)
+        fixture.bridge.knownMessagesEndpoints.formUnion([sessionA, sessionC])
+        await fixture.bridge.refreshCommunicationProjection(for: [sessionA, sessionC], invalidateCatalog: false)
+        XCTAssertEqual(
+            fixture.bridge.menuCatalog?.inputs[sessionA]?.messagesPeers.map(\.peerEndpoint),
+            [sessionB],
+            "Catalog entry for pure A must remain stale [B] so sidebarOversightMenu exercises the revision floor"
+        )
+
+        let menu = try XCTUnwrap(fixture.bridge.sidebarOversightMenu(for: sessionA))
+        XCTAssertEqual(
+            Set(menu.linkedCounterparts.map(\.peerEndpoint)),
+            [sessionB, sessionC],
+            "Sidebar menu must apply the communication revision floor so stale catalog [B] cannot shadow direct [B, C]"
+        )
+    }
+
+    func testRollbackRevokesReplacementWhenOriginalRestoredEntryWasTerminalizedAndRequeuesTransientDiscoveryFailure() async throws {
+        // Part A: Original auto-restored Observe is terminalized by a second compose descriptor
+        // (while only one live candidate exists for B) before rollback transfer -> transfer fails
+        // and replacement MUST be revoked rather than escaping active audit.
+        do {
+            let dir = FileManager.default.temporaryDirectory
+                .appendingPathComponent("rp-r7-terminal-revoke-\(UUID().uuidString)", isDirectory: true)
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: dir) }
+            let storeURL = dir.appendingPathComponent(AgentSessionOversightIntentStore.filename)
+
+            let seed = makeFixture()
+            let candidateA = seed.observer
+            let candidateB = seed.target
+            let sessionA = candidateA.domainEndpoint
+            let sessionB = candidateB.domainEndpoint
+
+            do {
+                let seedStore = AgentSessionOversightIntentStore(
+                    fileURL: storeURL, backupsDirectoryURL: dir, mode: .enabled
+                )
+                _ = await seedStore.loadForLaunch()
+                let pairKey = AgentSessionOversightIntent(
+                    observerSessionID: sessionA.sessionID, targetSessionID: sessionB.sessionID
+                )
+                let rawReview = await seedStore.pairReview(for: pairKey)
+                let review = try XCTUnwrap(rawReview)
+                let forwardIsA = review.forward.key.observerSessionID == sessionA.sessionID
+                let seedReceipt = await seedStore.confirmPair(
+                    review,
+                    decision: .link(
+                        forward: forwardIsA ? .observe : .messages,
+                        reverse: forwardIsA ? .messages : .observe
+                    )
+                )
+                XCTAssertEqual(seedReceipt.outcome, .applied)
+                await seedStore.serializationBarrier()
+            }
+
+            let store = AgentSessionOversightIntentStore(
+                fileURL: storeURL, backupsDirectoryURL: dir, mode: .enabled
+            )
+            let host = TestAgentSessionLinkEndpointHost(topology: .completeAllEntriesConsumed)
+            host.candidates = [candidateA, candidateB]
+            host.descriptors = [candidateA, candidateB].map { c in
+                AgentSessionLinkComposeTabDescriptor(
+                    windowID: c.windowID, workspaceID: c.workspaceID, tabID: c.tabID, sessionID: c.sessionID
+                )
+            }
+            host.discovery = [
+                AgentSessionLinkDiscoveryState(
+                    epoch: AgentSessionLinkDiscoveryEpoch(
+                        windowID: sessionA.windowID, workspaceID: sessionA.workspaceID, generation: 1
+                    ),
+                    isComplete: true
+                ),
+                AgentSessionLinkDiscoveryState(
+                    epoch: AgentSessionLinkDiscoveryEpoch(
+                        windowID: sessionB.windowID, workspaceID: sessionB.workspaceID, generation: 1
+                    ),
+                    isComplete: true
+                )
+            ]
+
+            let authority = DomainAgentSessionLinkAuthority(
+                identity: DomainRuntimeIdentity(
+                    runtimeID: UUID(), lifecycleGeneration: 1, processID: 1, mode: .app, createdAt: Date(timeIntervalSince1970: 0)
+                )
+            )
+            let bridge = AgentSessionLinkRuntimeBridge(authority: authority)
+            bridge.communicationToolEnabled = { true }
+            bridge.attach(host: host)
+            defer { bridge.freezeForTermination() }
+
+            await bridge.bootstrapIntentStore(store)
+            await bridge.test_settleLaunchReconciliation()
+
+            let rawInitial = await authority.pairState(between: sessionA, and: sessionB)
+            let initialGrant = try XCTUnwrap(
+                rawInitial?.grants[.direction(holder: sessionA.sessionID, subject: sessionB.sessionID)]
+            )
+            XCTAssertEqual(initialGrant.level, .observe)
+
+            let prep = try await AgentSessionLinkPairTransaction.prepare(
+                first: sessionA, second: sessionB, bridge: bridge
+            ).get()
+            defer { AgentSessionLinkPairTransaction.test_afterLivePairCommitBeforeStore = nil }
+            AgentSessionLinkPairTransaction.test_afterLivePairCommitBeforeStore = {
+                // Second compose descriptor for B (with only ONE live candidate for B!) causes
+                // launch audit to terminalize the original active entry before rollback runs.
+                host.descriptors.append(
+                    AgentSessionLinkComposeTabDescriptor(
+                        windowID: 99, workspaceID: UUID(), tabID: UUID(), sessionID: sessionB.sessionID
+                    )
+                )
+                bridge.noteTopologyMayHaveChanged()
+                await bridge.test_settleLaunchReconciliation()
+
+                let reverseReceipt = await store.insert(
+                    AgentSessionOversightIntent(
+                        observerSessionID: sessionB.sessionID, targetSessionID: sessionA.sessionID, level: .manage
+                    )
+                )
+                XCTAssertEqual(reverseReceipt.outcome, .applied)
+            }
+
+            let outcome = await AgentSessionLinkPairTransaction.commit(
+                snapshot: prep, firstToSecond: .manage, secondToFirst: .messages, bridge: bridge
+            )
+            guard case .stale = outcome else {
+                return XCTFail("Expected .stale on concurrent reverse store insert, got \(outcome)")
+            }
+
+            let remainingLive = await authority.links(forObserver: sessionA.sessionID)
+            XCTAssertTrue(
+                remainingLive.isEmpty,
+                "When exact audit ownership transfer fails on a terminalized entry, rollback replacement must be revoked"
+            )
+
+            // Even after clearing the duplicate descriptor, an already-terminal entry is never revived.
+            host.descriptors = [candidateA, candidateB].map { c in
+                AgentSessionLinkComposeTabDescriptor(
+                    windowID: c.windowID, workspaceID: c.workspaceID, tabID: c.tabID, sessionID: c.sessionID
+                )
+            }
+            bridge.noteTopologyMayHaveChanged()
+            await bridge.test_settleLaunchReconciliation()
+            let afterClearLive = await authority.links(forObserver: sessionA.sessionID)
+            XCTAssertTrue(afterClearLive.isEmpty, "Terminalized entry must never be revived on later topology events")
+        }
+
+        // Part B: Transient incomplete discovery at rollback revokes replacement AND requeues the
+        // exact `.active` owner so restoring complete discovery re-establishes A -> B Observe.
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("rp-r7-transient-requeue-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let storeURL = dir.appendingPathComponent(AgentSessionOversightIntentStore.filename)
+
+        let seed = makeFixture()
+        let candidateA = seed.observer
+        let candidateB = seed.target
+        let sessionA = candidateA.domainEndpoint
+        let sessionB = candidateB.domainEndpoint
+
+        do {
+            let seedStore = AgentSessionOversightIntentStore(
+                fileURL: storeURL, backupsDirectoryURL: dir, mode: .enabled
+            )
+            _ = await seedStore.loadForLaunch()
+            let pairKey = AgentSessionOversightIntent(
+                observerSessionID: sessionA.sessionID, targetSessionID: sessionB.sessionID
+            )
+            let rawReview = await seedStore.pairReview(for: pairKey)
+            let review = try XCTUnwrap(rawReview)
+            let forwardIsA = review.forward.key.observerSessionID == sessionA.sessionID
+            let seedReceipt = await seedStore.confirmPair(
+                review,
+                decision: .link(
+                    forward: forwardIsA ? .observe : .messages,
+                    reverse: forwardIsA ? .messages : .observe
+                )
+            )
+            XCTAssertEqual(seedReceipt.outcome, .applied)
+            await seedStore.serializationBarrier()
+        }
+
+        let store = AgentSessionOversightIntentStore(
+            fileURL: storeURL, backupsDirectoryURL: dir, mode: .enabled
+        )
+        let host = TestAgentSessionLinkEndpointHost(topology: .completeAllEntriesConsumed)
+        host.candidates = [candidateA, candidateB]
+        host.descriptors = [candidateA, candidateB].map { c in
+            AgentSessionLinkComposeTabDescriptor(
+                windowID: c.windowID, workspaceID: c.workspaceID, tabID: c.tabID, sessionID: c.sessionID
+            )
+        }
+        host.discovery = [
+            AgentSessionLinkDiscoveryState(
+                epoch: AgentSessionLinkDiscoveryEpoch(
+                    windowID: sessionA.windowID, workspaceID: sessionA.workspaceID, generation: 1
+                ),
+                isComplete: true
+            ),
+            AgentSessionLinkDiscoveryState(
+                epoch: AgentSessionLinkDiscoveryEpoch(
+                    windowID: sessionB.windowID, workspaceID: sessionB.workspaceID, generation: 1
+                ),
+                isComplete: true
+            )
+        ]
+
+        let authority = DomainAgentSessionLinkAuthority(
+            identity: DomainRuntimeIdentity(
+                runtimeID: UUID(), lifecycleGeneration: 1, processID: 1, mode: .app, createdAt: Date(timeIntervalSince1970: 0)
+            )
+        )
+        let bridge = AgentSessionLinkRuntimeBridge(authority: authority)
+        bridge.communicationToolEnabled = { true }
+        bridge.attach(host: host)
+        defer { bridge.freezeForTermination() }
+
+        await bridge.bootstrapIntentStore(store)
+        await bridge.test_settleLaunchReconciliation()
+
+        let prep = try await AgentSessionLinkPairTransaction.prepare(
+            first: sessionA, second: sessionB, bridge: bridge
+        ).get()
+        defer { AgentSessionLinkPairTransaction.test_afterLivePairCommitBeforeStore = nil }
+        AgentSessionLinkPairTransaction.test_afterLivePairCommitBeforeStore = {
+            // Transiently mark discovery incomplete WITHOUT terminalizing the active launch entry.
+            host.discovery = [
+                AgentSessionLinkDiscoveryState(
+                    epoch: AgentSessionLinkDiscoveryEpoch(
+                        windowID: sessionA.windowID, workspaceID: sessionA.workspaceID, generation: 2
+                    ),
+                    isComplete: false
+                ),
+                AgentSessionLinkDiscoveryState(
+                    epoch: AgentSessionLinkDiscoveryEpoch(
+                        windowID: sessionB.windowID, workspaceID: sessionB.workspaceID, generation: 1
+                    ),
+                    isComplete: true
+                )
+            ]
+            let reverseReceipt = await store.insert(
+                AgentSessionOversightIntent(
+                    observerSessionID: sessionB.sessionID, targetSessionID: sessionA.sessionID, level: .manage
+                )
+            )
+            XCTAssertEqual(reverseReceipt.outcome, .applied)
+        }
+
+        let outcome = await AgentSessionLinkPairTransaction.commit(
+            snapshot: prep, firstToSecond: .manage, secondToFirst: .messages, bridge: bridge
+        )
+        guard case .stale = outcome else {
+            return XCTFail("Expected .stale on concurrent reverse store insert, got \(outcome)")
+        }
+
+        let whileIncomplete = await authority.links(forObserver: sessionA.sessionID)
+        XCTAssertTrue(
+            whileIncomplete.isEmpty,
+            "Replacement must be revoked while discovery is transiently incomplete"
+        )
+
+        // Completing discovery again must restore A -> B Observe via the requeued exact owner.
+        host.discovery = [
+            AgentSessionLinkDiscoveryState(
+                epoch: AgentSessionLinkDiscoveryEpoch(
+                    windowID: sessionA.windowID, workspaceID: sessionA.workspaceID, generation: 3
+                ),
+                isComplete: true
+            ),
+            AgentSessionLinkDiscoveryState(
+                epoch: AgentSessionLinkDiscoveryEpoch(
+                    windowID: sessionB.windowID, workspaceID: sessionB.workspaceID, generation: 1
+                ),
+                isComplete: true
+            )
+        ]
+        bridge.noteTopologyMayHaveChanged()
+        await bridge.test_settleLaunchReconciliation()
+
+        let restoredState = await authority.pairState(between: sessionA, and: sessionB)
+        XCTAssertEqual(
+            restoredState?.grants[.direction(holder: sessionA.sessionID, subject: sessionB.sessionID)]?.level,
+            .observe,
+            "Requeued exact active owner must restore A -> B Observe once transient discovery completes"
+        )
+
+        // Part C: If B is replaced by a different authoritative binding B' of the same UUID before
+        // discovery completes (without a parked close), the requeued active entry retains exact
+        // original identities and MUST terminalize rather than restoring B'.
+        do {
+            let dirC = FileManager.default.temporaryDirectory
+                .appendingPathComponent("rp-r8-requeued-drift-\(UUID().uuidString)", isDirectory: true)
+            try FileManager.default.createDirectory(at: dirC, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: dirC) }
+            let storeURLC = dirC.appendingPathComponent(AgentSessionOversightIntentStore.filename)
+
+            let seedC = makeFixture()
+            let candA = seedC.observer
+            let candB = seedC.target
+            let epA = candA.domainEndpoint
+            let epB = candB.domainEndpoint
+
+            do {
+                let seedStore = AgentSessionOversightIntentStore(
+                    fileURL: storeURLC, backupsDirectoryURL: dirC, mode: .enabled
+                )
+                _ = await seedStore.loadForLaunch()
+                let pairKey = AgentSessionOversightIntent(
+                    observerSessionID: epA.sessionID, targetSessionID: epB.sessionID
+                )
+                let rawReview = await seedStore.pairReview(for: pairKey)
+                let review = try XCTUnwrap(rawReview)
+                let forwardIsA = review.forward.key.observerSessionID == epA.sessionID
+                let seedReceipt = await seedStore.confirmPair(
+                    review,
+                    decision: .link(
+                        forward: forwardIsA ? .observe : .messages,
+                        reverse: forwardIsA ? .messages : .observe
+                    )
+                )
+                XCTAssertEqual(seedReceipt.outcome, .applied)
+                await seedStore.serializationBarrier()
+            }
+
+            let storeC = AgentSessionOversightIntentStore(
+                fileURL: storeURLC, backupsDirectoryURL: dirC, mode: .enabled
+            )
+            let hostC = TestAgentSessionLinkEndpointHost(topology: .completeAllEntriesConsumed)
+            hostC.candidates = [candA, candB]
+            hostC.descriptors = [candA, candB].map { c in
+                AgentSessionLinkComposeTabDescriptor(
+                    windowID: c.windowID, workspaceID: c.workspaceID, tabID: c.tabID, sessionID: c.sessionID
+                )
+            }
+            hostC.discovery = [
+                AgentSessionLinkDiscoveryState(
+                    epoch: AgentSessionLinkDiscoveryEpoch(
+                        windowID: epA.windowID, workspaceID: epA.workspaceID, generation: 1
+                    ),
+                    isComplete: true
+                ),
+                AgentSessionLinkDiscoveryState(
+                    epoch: AgentSessionLinkDiscoveryEpoch(
+                        windowID: epB.windowID, workspaceID: epB.workspaceID, generation: 1
+                    ),
+                    isComplete: true
+                )
+            ]
+
+            let authorityC = DomainAgentSessionLinkAuthority(
+                identity: DomainRuntimeIdentity(
+                    runtimeID: UUID(), lifecycleGeneration: 1, processID: 1, mode: .app, createdAt: Date(timeIntervalSince1970: 0)
+                )
+            )
+            let bridgeC = AgentSessionLinkRuntimeBridge(authority: authorityC)
+            bridgeC.communicationToolEnabled = { true }
+            bridgeC.attach(host: hostC)
+            defer { bridgeC.freezeForTermination() }
+
+            await bridgeC.bootstrapIntentStore(storeC)
+            await bridgeC.test_settleLaunchReconciliation()
+
+            let prepC = try await AgentSessionLinkPairTransaction.prepare(
+                first: epA, second: epB, bridge: bridgeC
+            ).get()
+            defer { AgentSessionLinkPairTransaction.test_afterLivePairCommitBeforeStore = nil }
+            AgentSessionLinkPairTransaction.test_afterLivePairCommitBeforeStore = {
+                hostC.discovery = [
+                    AgentSessionLinkDiscoveryState(
+                        epoch: AgentSessionLinkDiscoveryEpoch(
+                            windowID: epA.windowID, workspaceID: epA.workspaceID, generation: 2
+                        ),
+                        isComplete: false
+                    ),
+                    AgentSessionLinkDiscoveryState(
+                        epoch: AgentSessionLinkDiscoveryEpoch(
+                            windowID: epB.windowID, workspaceID: epB.workspaceID, generation: 1
+                        ),
+                        isComplete: true
+                    )
+                ]
+                let reverseReceipt = await storeC.insert(
+                    AgentSessionOversightIntent(
+                        observerSessionID: epB.sessionID, targetSessionID: epA.sessionID, level: .manage
+                    )
+                )
+                XCTAssertEqual(reverseReceipt.outcome, .applied)
+            }
+
+            let outcomeC = await AgentSessionLinkPairTransaction.commit(
+                snapshot: prepC, firstToSecond: .manage, secondToFirst: .messages, bridge: bridgeC
+            )
+            guard case .stale = outcomeC else {
+                return XCTFail("Expected .stale on concurrent reverse store insert, got \(outcomeC)")
+            }
+
+            // Replace B with a DIFFERENT authoritative binding B' of the same UUID (no parked close)
+            // before discovery completes, then restore complete discovery.
+            let replacementB = makeCandidate(windowID: 11, sessionID: epB.sessionID, displayName: "Replaced B'")
+            XCTAssertNotEqual(replacementB.domainEndpoint, epB)
+            hostC.candidates = [candA, replacementB]
+            hostC.descriptors = [candA, replacementB].map { c in
+                AgentSessionLinkComposeTabDescriptor(
+                    windowID: c.windowID, workspaceID: c.workspaceID, tabID: c.tabID, sessionID: c.sessionID
+                )
+            }
+            hostC.discovery = [
+                AgentSessionLinkDiscoveryState(
+                    epoch: AgentSessionLinkDiscoveryEpoch(
+                        windowID: epA.windowID, workspaceID: epA.workspaceID, generation: 3
+                    ),
+                    isComplete: true
+                ),
+                AgentSessionLinkDiscoveryState(
+                    epoch: AgentSessionLinkDiscoveryEpoch(
+                        windowID: replacementB.windowID, workspaceID: replacementB.workspaceID, generation: 1
+                    ),
+                    isComplete: true
+                )
+            ]
+            bridgeC.noteTopologyMayHaveChanged()
+            await bridgeC.test_settleLaunchReconciliation()
+
+            let driftedLive = await authorityC.links(forObserver: epA.sessionID)
+            XCTAssertTrue(
+                driftedLive.isEmpty,
+                "Requeued active entry must enforce original exact binding and never restore a replaced binding B'"
+            )
+        }
+    }
+
+    func testGenuineParkedDormantSlotReopenedDuringIncompleteDiscoveryPreservesParkingAcrossPostStoreDrop() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("rp-r7-parked-dormant-reopen-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let storeURL = dir.appendingPathComponent(AgentSessionOversightIntentStore.filename)
+
+        let store = AgentSessionOversightIntentStore(
+            fileURL: storeURL, backupsDirectoryURL: dir, mode: .enabled
+        )
+        let seed = makeFixture()
+        let candidateA = seed.observer
+        let candidateB = seed.target
+        let sessionA = candidateA.domainEndpoint
+        let sessionB = candidateB.domainEndpoint
+        let unrelatedWorkspaceID = UUID()
+
+        let host = TestAgentSessionLinkEndpointHost(topology: .completeAllEntriesConsumed)
+        host.candidates = [candidateA, candidateB]
+        host.descriptors = [candidateA, candidateB].map { c in
+            AgentSessionLinkComposeTabDescriptor(
+                windowID: c.windowID, workspaceID: c.workspaceID, tabID: c.tabID, sessionID: c.sessionID
+            )
+        }
+        host.discovery = [
+            AgentSessionLinkDiscoveryState(
+                epoch: AgentSessionLinkDiscoveryEpoch(
+                    windowID: sessionA.windowID, workspaceID: sessionA.workspaceID, generation: 1
+                ),
+                isComplete: true
+            ),
+            AgentSessionLinkDiscoveryState(
+                epoch: AgentSessionLinkDiscoveryEpoch(
+                    windowID: sessionB.windowID, workspaceID: sessionB.workspaceID, generation: 1
+                ),
+                isComplete: true
+            )
+        ]
+
+        let authority = DomainAgentSessionLinkAuthority(
+            identity: DomainRuntimeIdentity(
+                runtimeID: UUID(), lifecycleGeneration: 1, processID: 1, mode: .app, createdAt: Date(timeIntervalSince1970: 0)
+            )
+        )
+        let bridge = AgentSessionLinkRuntimeBridge(authority: authority)
+        bridge.communicationToolEnabled = { true }
+        bridge.attach(host: host)
+        defer { bridge.freezeForTermination() }
+
+        await bridge.bootstrapIntentStore(store)
+        await bridge.test_settleLaunchReconciliation()
+
+        // 1. Establish live + saved A -> B Observe, then close B cleanly so Observe is parked.
+        let prep1 = try await AgentSessionLinkPairTransaction.prepare(
+            first: sessionA, second: sessionB, bridge: bridge
+        ).get()
+        let commit1 = await AgentSessionLinkPairTransaction.commit(
+            snapshot: prep1, firstToSecond: .observe, secondToFirst: .messages, bridge: bridge
+        )
+        XCTAssertEqual(commit1, .applied)
+        await store.serializationBarrier()
+
+        bridge.noteOversightWindowClosing(windowID: sessionB.windowID)
+        host.candidates = [candidateA]
+        host.descriptors = [
+            AgentSessionLinkComposeTabDescriptor(
+                windowID: candidateA.windowID, workspaceID: candidateA.workspaceID,
+                tabID: candidateA.tabID, sessionID: candidateA.sessionID
+            )
+        ]
+        await bridge.invalidateWindow(sessionB.windowID, reason: .windowClosed)
+
+        // 2. Reopen B while unrelated window discovery is incomplete: Observe stays parked & dormant.
+        let reopenedB1 = makeCandidate(windowID: 5, sessionID: sessionB.sessionID, displayName: "Reopened B1")
+        host.candidates = [candidateA, reopenedB1]
+        host.descriptors = [candidateA, reopenedB1].map { c in
+            AgentSessionLinkComposeTabDescriptor(
+                windowID: c.windowID, workspaceID: c.workspaceID, tabID: c.tabID, sessionID: c.sessionID
+            )
+        }
+        host.discovery = [
+            AgentSessionLinkDiscoveryState(
+                epoch: AgentSessionLinkDiscoveryEpoch(
+                    windowID: sessionA.windowID, workspaceID: sessionA.workspaceID, generation: 2
+                ),
+                isComplete: true
+            ),
+            AgentSessionLinkDiscoveryState(
+                epoch: AgentSessionLinkDiscoveryEpoch(
+                    windowID: reopenedB1.windowID, workspaceID: reopenedB1.workspaceID, generation: 1
+                ),
+                isComplete: true
+            ),
+            AgentSessionLinkDiscoveryState(
+                epoch: AgentSessionLinkDiscoveryEpoch(
+                    windowID: 99, workspaceID: unrelatedWorkspaceID, generation: 1
+                ),
+                isComplete: false
+            )
+        ]
+        bridge.noteTopologyMayHaveChanged()
+        await bridge.test_settleLaunchReconciliation()
+
+        let dormantLive = await authority.links(forObserver: sessionA.sessionID)
+        XCTAssertTrue(dormantLive.isEmpty, "Parked Observe must remain dormant while unrelated discovery is incomplete")
+
+        // 3. Edit reviewed dormant A -> B Observe to Manage, then drop B post-store.
+        let prep2 = try await AgentSessionLinkPairTransaction.prepare(
+            first: sessionA, second: reopenedB1.domainEndpoint, bridge: bridge
+        ).get()
+        defer { AgentSessionLinkPairTransaction.test_afterStoreConfirmBeforeBookkeeping = nil }
+        AgentSessionLinkPairTransaction.test_afterStoreConfirmBeforeBookkeeping = {
+            host.candidates = [candidateA]
+            host.descriptors = [
+                AgentSessionLinkComposeTabDescriptor(
+                    windowID: candidateA.windowID, workspaceID: candidateA.workspaceID,
+                    tabID: candidateA.tabID, sessionID: candidateA.sessionID
+                )
+            ]
+        }
+        let outcome = await AgentSessionLinkPairTransaction.commit(
+            snapshot: prep2, firstToSecond: .manage, secondToFirst: .messages, bridge: bridge
+        )
+        guard case .failed = outcome else {
+            return XCTFail("Expected .failed on post-store drop of reopened B1, got \(outcome)")
+        }
+
+        // 4. Complete discovery and reopen B again: genuinely parked Observe must still restore live.
+        let reopenedB2 = makeCandidate(windowID: 6, sessionID: sessionB.sessionID, displayName: "Reopened B2")
+        host.candidates = [candidateA, reopenedB2]
+        host.descriptors = [candidateA, reopenedB2].map { c in
+            AgentSessionLinkComposeTabDescriptor(
+                windowID: c.windowID, workspaceID: c.workspaceID, tabID: c.tabID, sessionID: c.sessionID
+            )
+        }
+        host.discovery = [
+            AgentSessionLinkDiscoveryState(
+                epoch: AgentSessionLinkDiscoveryEpoch(
+                    windowID: sessionA.windowID, workspaceID: sessionA.workspaceID, generation: 3
+                ),
+                isComplete: true
+            ),
+            AgentSessionLinkDiscoveryState(
+                epoch: AgentSessionLinkDiscoveryEpoch(
+                    windowID: reopenedB2.windowID, workspaceID: reopenedB2.workspaceID, generation: 1
+                ),
+                isComplete: true
+            ),
+            AgentSessionLinkDiscoveryState(
+                epoch: AgentSessionLinkDiscoveryEpoch(
+                    windowID: 99, workspaceID: unrelatedWorkspaceID, generation: 2
+                ),
+                isComplete: true
+            )
+        ]
+        bridge.noteTopologyMayHaveChanged()
+        await bridge.test_settleLaunchReconciliation()
+
+        let finalState = await authority.pairState(between: sessionA, and: reopenedB2.domainEndpoint)
+        XCTAssertEqual(
+            finalState?.grants[.direction(holder: sessionA.sessionID, subject: sessionB.sessionID)]?.level,
+            .observe,
+            "Genuine parked ownership captured for reviewed dormant slot must rebind and restore on reopen"
+        )
+    }
+
+    func testRepeatedDoubleCoverageDriftTerminatesWithinBoundedCrossPathRetryBudget() async throws {
+        let seed = makeFixture()
+        let candidateA = seed.observer
+        let candidateB = seed.target
+        let candidateD = makeCandidate(windowID: 4, sessionID: UUID(), displayName: "Observed D")
+        let unrelatedX = makeCandidate(windowID: 5, sessionID: UUID(), displayName: "Unrelated X")
+        let unrelatedY = makeCandidate(windowID: 6, sessionID: UUID(), displayName: "Unrelated Y")
+        let sessionA = candidateA.domainEndpoint
+        let sessionB = candidateB.domainEndpoint
+        let sessionD = candidateD.domainEndpoint
+
+        let host = TestAgentSessionLinkEndpointHost(topology: .completeAllEntriesConsumed)
+        host.candidates = [candidateA, candidateB, candidateD, unrelatedX, unrelatedY]
+        host.descriptors = [candidateA, candidateB, candidateD, unrelatedX, unrelatedY].map { c in
+            AgentSessionLinkComposeTabDescriptor(
+                windowID: c.windowID, workspaceID: c.workspaceID, tabID: c.tabID, sessionID: c.sessionID
+            )
+        }
+        host.discovery = [
+            AgentSessionLinkDiscoveryState(
+                epoch: AgentSessionLinkDiscoveryEpoch(
+                    windowID: sessionA.windowID, workspaceID: sessionA.workspaceID, generation: 1
+                ),
+                isComplete: true
+            )
+        ]
+        host.dormantCoverageOverride = AgentSessionDormantCoverage(generation: UUID(), counts: [:])
+
+        let authority = DomainAgentSessionLinkAuthority(
+            identity: DomainRuntimeIdentity(
+                runtimeID: UUID(), lifecycleGeneration: 1, processID: 1, mode: .app, createdAt: Date(timeIntervalSince1970: 0)
+            )
+        )
+        let bridge = AgentSessionLinkRuntimeBridge(authority: authority)
+        bridge.communicationToolEnabled = { true }
+        bridge.attach(host: host)
+        defer { bridge.freezeForTermination() }
+
+        let prepAD = try await AgentSessionLinkPairTransaction.prepare(
+            first: sessionA, second: sessionD, bridge: bridge
+        ).get()
+        let commitAD = await AgentSessionLinkPairTransaction.commit(
+            snapshot: prepAD, firstToSecond: .observe, secondToFirst: .messages, bridge: bridge
+        )
+        XCTAssertEqual(commitAD, .applied)
+
+        let prepAB = try await AgentSessionLinkPairTransaction.prepare(
+            first: sessionA, second: sessionB, bridge: bridge
+        ).get()
+        let commitAB = await AgentSessionLinkPairTransaction.commit(
+            snapshot: prepAB, firstToSecond: .messages, secondToFirst: .messages, bridge: bridge
+        )
+        XCTAssertEqual(commitAB, .applied)
+        await AgentSessionLinkPeerCommunication.test_drainPendingProjections(bridge: bridge)
+
+        let rawPairStateAB = await authority.pairState(between: sessionA, and: sessionB)
+        let pairStateAB = try XCTUnwrap(rawPairStateAB)
+        let messagesGrant = try XCTUnwrap(pairStateAB.grants.values.first(where: { $0.level == .messages }))
+        bridge.bookkeepingByReference[messagesGrant.reference] =
+            AgentSessionLinkRuntimeBridge.ReferenceBookkeeping(
+                pair: AgentSessionOversightIntent(
+                    observerSessionID: sessionA.sessionID, targetSessionID: sessionB.sessionID, level: .messages
+                ),
+                token: nil,
+                assertionGeneration: nil,
+                observerEndpoint: sessionA,
+                targetEndpoint: sessionB,
+                restoration: .active
+            )
+
+        // Repeat BOTH flips on EVERY catalog pass to exercise continuous cross-path bounce:
+        // must terminate in bounded passes instead of livelocking across catalog <-> comm refresh.
+        var catalogFlipCount = 0
+        var requeryFlipCount = 0
+        defer {
+            bridge.test_afterMonitorProjection = nil
+            AgentSessionLinkPeerCommunication.test_duringProjectionCommunicationRequery = nil
+        }
+        bridge.test_afterMonitorProjection = {
+            catalogFlipCount += 1
+            host.dormantCoverageOverride = AgentSessionDormantCoverage(
+                generation: UUID(),
+                counts: [sessionB.sessionID: 1]
+            )
+        }
+        AgentSessionLinkPeerCommunication.test_duringProjectionCommunicationRequery = {
+            requeryFlipCount += 1
+            // Reserve and abandon an unrelated pair on every cycle to advance global authorityRevision
+            // without changing A's endpoint-local communicationRevision: must NOT renew A's retry budget!
+            if let unrelatedState = await authority.pairState(
+                between: unrelatedX.domainEndpoint,
+                and: unrelatedY.domainEndpoint
+            ),
+                let res = try? await authority.reservePairEdit(
+                    expected: unrelatedState,
+                    edit: .restore(level: .messages)
+                )
+            {
+                await authority.abandonPairEdit(res)
+            }
+            host.dormantCoverageOverride = AgentSessionDormantCoverage(generation: UUID(), counts: [:])
+        }
+
+        let boundedDone = expectation(description: "continuous double drift terminates within cross-path budget")
+        let task = Task { @MainActor in
+            await bridge.requestProjectionRefresh(.sessions([sessionA.sessionID]))
+            await AgentSessionLinkPeerCommunication.test_drainPendingProjections(bridge: bridge)
+            boundedDone.fulfill()
+        }
+        let waitResult = await XCTWaiter.fulfillment(of: [boundedDone], timeout: 5.0)
+        guard waitResult == .completed else {
+            task.cancel()
+            return XCTFail("Continuous double drift livelocked across catalog/communication refresh (\(waitResult))")
+        }
+        await task.value
+
+        XCTAssertGreaterThanOrEqual(catalogFlipCount, 2, "Must retry at least once before exhausting budget")
+        XCTAssertLessThanOrEqual(catalogFlipCount, 5, "Cross-path retry budget must bound catalog passes; saw \(catalogFlipCount)")
+        XCTAssertLessThanOrEqual(requeryFlipCount, 5, "Cross-path retry budget must bound requery passes; saw \(requeryFlipCount)")
+        XCTAssertFalse(
+            bridge.communicationRevisionStore.pendingMixedRetryEndpoints.contains(sessionA),
+            "Exhausted cross-path budget must clear pending mixed retry flag"
+        )
+        XCTAssertTrue(
+            bridge.communicationRevisionStore.unpublishedDirtyEndpoints.contains(sessionA),
+            "Exhausted cross-path budget must retain distinct unpublishedDirty marker until publication succeeds"
+        )
+        XCTAssertEqual(
+            bridge.communicationRevisionStore.remainingRetryPassesByEndpoint[sessionA],
+            0,
+            "Exhausted cross-path budget must record zero remaining passes until a fresh event"
+        )
+    }
+
+    func testMixedPillDirtyMarkerRepairsStalePillOnStableCommunicationRefreshAfterBudgetExhaustion() async throws {
+        let seed = makeFixture()
+        let candidateA = seed.observer
+        let candidateB = seed.target
+        let candidateC = makeCandidate(windowID: 3, sessionID: UUID(), displayName: "Peer C")
+        let candidateD = makeCandidate(windowID: 4, sessionID: UUID(), displayName: "Observed D")
+        let sessionA = candidateA.domainEndpoint
+        let sessionB = candidateB.domainEndpoint
+        let sessionC = candidateC.domainEndpoint
+        let sessionD = candidateD.domainEndpoint
+
+        let host = TestAgentSessionLinkEndpointHost(topology: .completeAllEntriesConsumed)
+        host.candidates = [candidateA, candidateB, candidateC, candidateD]
+        host.descriptors = [candidateA, candidateB, candidateC, candidateD].map { c in
+            AgentSessionLinkComposeTabDescriptor(
+                windowID: c.windowID, workspaceID: c.workspaceID, tabID: c.tabID, sessionID: c.sessionID
+            )
+        }
+        host.discovery = [
+            AgentSessionLinkDiscoveryState(
+                epoch: AgentSessionLinkDiscoveryEpoch(
+                    windowID: sessionA.windowID, workspaceID: sessionA.workspaceID, generation: 1
+                ),
+                isComplete: true
+            )
+        ]
+        host.dormantCoverageOverride = AgentSessionDormantCoverage(generation: UUID(), counts: [:])
+
+        let authority = DomainAgentSessionLinkAuthority(
+            identity: DomainRuntimeIdentity(
+                runtimeID: UUID(), lifecycleGeneration: 1, processID: 1, mode: .app, createdAt: Date(timeIntervalSince1970: 0)
+            )
+        )
+        let bridge = AgentSessionLinkRuntimeBridge(authority: authority)
+        bridge.communicationToolEnabled = { true }
+        bridge.attach(host: host)
+        defer { bridge.freezeForTermination() }
+
+        let prepAD = try await AgentSessionLinkPairTransaction.prepare(
+            first: sessionA, second: sessionD, bridge: bridge
+        ).get()
+        let commitAD = await AgentSessionLinkPairTransaction.commit(
+            snapshot: prepAD, firstToSecond: .observe, secondToFirst: .messages, bridge: bridge
+        )
+        XCTAssertEqual(commitAD, .applied)
+        let prepAB = try await AgentSessionLinkPairTransaction.prepare(
+            first: sessionA, second: sessionB, bridge: bridge
+        ).get()
+        let commitAB = await AgentSessionLinkPairTransaction.commit(
+            snapshot: prepAB, firstToSecond: .messages, secondToFirst: .messages, bridge: bridge
+        )
+        XCTAssertEqual(commitAB, .applied)
+        await AgentSessionLinkPeerCommunication.test_drainPendingProjections(bridge: bridge)
+        XCTAssertEqual(host.publishedPropsByEndpoint[sessionA]?.messagesPeers.map(\.peerEndpoint), [sessionB])
+
+        let rawPairStateAB = await authority.pairState(between: sessionA, and: sessionB)
+        let pairStateAB = try XCTUnwrap(rawPairStateAB)
+        let messagesGrant = try XCTUnwrap(pairStateAB.grants.values.first(where: { $0.level == .messages }))
+        bridge.bookkeepingByReference[messagesGrant.reference] =
+            AgentSessionLinkRuntimeBridge.ReferenceBookkeeping(
+                pair: AgentSessionOversightIntent(
+                    observerSessionID: sessionA.sessionID, targetSessionID: sessionB.sessionID, level: .messages
+                ),
+                token: nil,
+                assertionGeneration: nil,
+                observerEndpoint: sessionA,
+                targetEndpoint: sessionB,
+                restoration: .active
+            )
+
+        // Activate A - C Messages during repeated double drift so the communication worker caches
+        // [B, C] while every catalog pass is dropped until the cross-path retry budget exhausts.
+        var activatedC = false
+        defer {
+            bridge.test_afterMonitorProjection = nil
+            AgentSessionLinkPeerCommunication.test_duringProjectionCommunicationRequery = nil
+        }
+        bridge.test_afterMonitorProjection = {
+            if !activatedC {
+                activatedC = true
+                await bridge.refreshCommunicationEligibility(for: [sessionA.sessionID, sessionC.sessionID])
+                if let stateAC = await authority.pairState(between: sessionA, and: sessionC),
+                   let resAC = try? await authority.reservePairEdit(expected: stateAC, edit: .restore(level: .messages)),
+                   await (try? authority.commitPairEdit(resAC)) != nil
+                {
+                    bridge.knownMessagesEndpoints.formUnion([sessionA, sessionC])
+                }
+            }
+            host.dormantCoverageOverride = AgentSessionDormantCoverage(
+                generation: UUID(),
+                counts: [sessionB.sessionID: 1]
+            )
+        }
+        AgentSessionLinkPeerCommunication.test_duringProjectionCommunicationRequery = {
+            host.dormantCoverageOverride = AgentSessionDormantCoverage(generation: UUID(), counts: [:])
+        }
+
+        await bridge.requestProjectionRefresh(.sessions([sessionA.sessionID]))
+        await AgentSessionLinkPeerCommunication.test_drainPendingProjections(bridge: bridge)
+
+        // Budget exhausted: cache already has [B, C], published pill is still stale [B], and
+        // `unpublishedDirtyEndpoints` remains set even though `pendingMixedRetryEndpoints` cleared.
+        XCTAssertEqual(bridge.communicationRevisionStore.remainingRetryPassesByEndpoint[sessionA], 0)
+        XCTAssertFalse(bridge.communicationRevisionStore.pendingMixedRetryEndpoints.contains(sessionA))
+        XCTAssertTrue(bridge.communicationRevisionStore.unpublishedDirtyEndpoints.contains(sessionA))
+        XCTAssertEqual(
+            Set(bridge.cachedMessagesPeersByEndpoint[sessionA]?.map(\.peerEndpoint) ?? []),
+            [sessionB, sessionC]
+        )
+        XCTAssertEqual(
+            host.publishedPropsByEndpoint[sessionA]?.messagesPeers.map(\.peerEndpoint),
+            [sessionB],
+            "Published pill must still be stale [B] after every catalog pass dropped during drift"
+        )
+
+        // Remove drift hooks and issue ONLY a stable external communication refresh:
+        // must notice `unpublishedDirtyEndpoints`, publish [B, C] alongside A -> D, and clear dirty.
+        bridge.test_afterMonitorProjection = nil
+        AgentSessionLinkPeerCommunication.test_duringProjectionCommunicationRequery = nil
+        await bridge.refreshCommunicationProjection(for: [sessionA], invalidateCatalog: false)
+        await AgentSessionLinkPeerCommunication.test_drainPendingProjections(bridge: bridge)
+
+        let repaired = try XCTUnwrap(host.publishedPropsByEndpoint[sessionA])
+        XCTAssertEqual(
+            Set(repaired.messagesPeers.map(\.peerEndpoint)),
+            [sessionB, sessionC],
+            "Later stable external communication refresh must repair mixed pill via unpublishedDirty marker"
+        )
+        XCTAssertEqual(repaired.outbound.map(\.targetSessionID), [sessionD.sessionID])
+        XCTAssertFalse(bridge.communicationRevisionStore.unpublishedDirtyEndpoints.contains(sessionA))
+    }
+
+    func testPerSlotAutoWakeCleanupPreservesParkedDirectionWhileClearingUnparkedRemovedReverse() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("rp-r8-per-slot-autowake-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let storeURL = dir.appendingPathComponent(AgentSessionOversightIntentStore.filename)
+
+        let store = AgentSessionOversightIntentStore(
+            fileURL: storeURL, backupsDirectoryURL: dir, mode: .enabled
+        )
+        let seed = makeFixture()
+        let candidateA = seed.observer
+        let candidateB = seed.target
+        let sessionA = candidateA.domainEndpoint
+        let sessionB = candidateB.domainEndpoint
+        let unrelatedWorkspaceID = UUID()
+
+        let host = TestAgentSessionLinkEndpointHost(topology: .completeAllEntriesConsumed)
+        host.candidates = [candidateA, candidateB]
+        host.descriptors = [candidateA, candidateB].map { c in
+            AgentSessionLinkComposeTabDescriptor(
+                windowID: c.windowID, workspaceID: c.workspaceID, tabID: c.tabID, sessionID: c.sessionID
+            )
+        }
+        host.discovery = [
+            AgentSessionLinkDiscoveryState(
+                epoch: AgentSessionLinkDiscoveryEpoch(
+                    windowID: sessionA.windowID, workspaceID: sessionA.workspaceID, generation: 1
+                ),
+                isComplete: true
+            ),
+            AgentSessionLinkDiscoveryState(
+                epoch: AgentSessionLinkDiscoveryEpoch(
+                    windowID: sessionB.windowID, workspaceID: sessionB.workspaceID, generation: 1
+                ),
+                isComplete: true
+            )
+        ]
+
+        let authority = DomainAgentSessionLinkAuthority(
+            identity: DomainRuntimeIdentity(
+                runtimeID: UUID(), lifecycleGeneration: 1, processID: 1, mode: .app, createdAt: Date(timeIntervalSince1970: 0)
+            )
+        )
+        let bridge = AgentSessionLinkRuntimeBridge(authority: authority)
+        bridge.communicationToolEnabled = { true }
+        bridge.attach(host: host)
+        defer { bridge.freezeForTermination() }
+
+        await bridge.bootstrapIntentStore(store)
+        await bridge.test_settleLaunchReconciliation()
+
+        // 1. Establish B -> A Observe and park it cleanly via window close of B.
+        let prep1 = try await AgentSessionLinkPairTransaction.prepare(
+            first: sessionA, second: sessionB, bridge: bridge
+        ).get()
+        let commit1 = await AgentSessionLinkPairTransaction.commit(
+            snapshot: prep1, firstToSecond: .messages, secondToFirst: .observe, bridge: bridge
+        )
+        XCTAssertEqual(commit1, .applied)
+        await store.serializationBarrier()
+
+        bridge.noteOversightWindowClosing(windowID: sessionB.windowID)
+        host.candidates = [candidateA]
+        host.descriptors = [
+            AgentSessionLinkComposeTabDescriptor(
+                windowID: candidateA.windowID, workspaceID: candidateA.workspaceID,
+                tabID: candidateA.tabID, sessionID: candidateA.sessionID
+            )
+        ]
+        await bridge.invalidateWindow(sessionB.windowID, reason: .windowClosed)
+
+        // 2. Reopen B1 while unrelated discovery is incomplete (so B -> A stays parked dormant),
+        // then add an UNPARKED live A -> B1 Observe and set A's Auto-wake selection for B.
+        let reopenedB1 = makeCandidate(windowID: 5, sessionID: sessionB.sessionID, displayName: "Reopened B1")
+        host.candidates = [candidateA, reopenedB1]
+        host.descriptors = [candidateA, reopenedB1].map { c in
+            AgentSessionLinkComposeTabDescriptor(
+                windowID: c.windowID, workspaceID: c.workspaceID, tabID: c.tabID, sessionID: c.sessionID
+            )
+        }
+        host.discovery = [
+            AgentSessionLinkDiscoveryState(
+                epoch: AgentSessionLinkDiscoveryEpoch(
+                    windowID: sessionA.windowID, workspaceID: sessionA.workspaceID, generation: 2
+                ),
+                isComplete: true
+            ),
+            AgentSessionLinkDiscoveryState(
+                epoch: AgentSessionLinkDiscoveryEpoch(
+                    windowID: reopenedB1.windowID, workspaceID: reopenedB1.workspaceID, generation: 1
+                ),
+                isComplete: true
+            ),
+            AgentSessionLinkDiscoveryState(
+                epoch: AgentSessionLinkDiscoveryEpoch(
+                    windowID: 99, workspaceID: unrelatedWorkspaceID, generation: 1
+                ),
+                isComplete: false
+            )
+        ]
+        bridge.noteTopologyMayHaveChanged()
+        await bridge.test_settleLaunchReconciliation()
+
+        // Add live A -> B1 Observe while leaving parked dormant B -> A Observe intact.
+        let prepAddA = try await AgentSessionLinkPairTransaction.prepare(
+            first: sessionA, second: reopenedB1.domainEndpoint, bridge: bridge
+        ).get()
+        let commitAddA = await AgentSessionLinkPairTransaction.commit(
+            snapshot: prepAddA, firstToSecond: .observe, secondToFirst: .observe, bridge: bridge
+        )
+        XCTAssertEqual(commitAddA, .applied)
+        await store.serializationBarrier()
+        _ = host.agentSessionLinkSetAutoWakeTargetSessionIDs([sessionB.sessionID], for: sessionA)
+        XCTAssertEqual(host.agentSessionLinkAutoWakeTargetSessionIDs(for: candidateA), [sessionB.sessionID])
+
+        // Re-park ONLY B1 -> A Observe (keep A -> B1 unparked by closing & reopening ONLY B1 -> A?
+        // Simpler: park B1 -> A via noteWindowClose on B1 -> A's reference while A -> B1 is NOT parked).
+        let rawStateBeforeEdit = await authority.pairState(between: sessionA, and: reopenedB1.domainEndpoint)
+        let grantBA = try XCTUnwrap(
+            rawStateBeforeEdit?.grants[.direction(holder: sessionB.sessionID, subject: sessionA.sessionID)]
+        )
+        let bookkeepingBA = try XCTUnwrap(bridge.bookkeepingByReference[grantBA.reference])
+        let tokenBA = try XCTUnwrap(bookkeepingBA.token)
+        let assertionBA = try XCTUnwrap(bookkeepingBA.assertionGeneration)
+
+        // 3. Edit pair: remove A -> B1 Observe (to Messages) and promote B1 -> A to Manage;
+        // post-store drop of B1 parks ONLY B1 -> A (NOT A -> B1).
+        let prepEdit = try await AgentSessionLinkPairTransaction.prepare(
+            first: sessionA, second: reopenedB1.domainEndpoint, bridge: bridge
+        ).get()
+        defer { AgentSessionLinkPairTransaction.test_afterStoreConfirmBeforeBookkeeping = nil }
+        AgentSessionLinkPairTransaction.test_afterStoreConfirmBeforeBookkeeping = {
+            bridge.launchCoordinator?.noteWindowClose(
+                pair: bookkeepingBA.pair,
+                token: tokenBA,
+                assertedAt: assertionBA,
+                reference: grantBA.reference
+            )
+            host.candidates = [candidateA]
+            host.descriptors = [
+                AgentSessionLinkComposeTabDescriptor(
+                    windowID: candidateA.windowID, workspaceID: candidateA.workspaceID,
+                    tabID: candidateA.tabID, sessionID: candidateA.sessionID
+                )
+            ]
+        }
+
+        let outcome = await AgentSessionLinkPairTransaction.commit(
+            snapshot: prepEdit, firstToSecond: .messages, secondToFirst: .manage, bridge: bridge
+        )
+        guard case .failed = outcome else {
+            return XCTFail("Expected .failed on post-store drop, got \(outcome)")
+        }
+
+        // Parked B -> A must NOT suppress Auto-wake cleanup for the unparked removed A -> B observer!
+        XCTAssertTrue(
+            host.agentSessionLinkAutoWakeTargetSessionIDs(for: candidateA).isEmpty,
+            "One parked slot (B -> A) must not suppress Auto-wake cleanup for unparked removed reverse observer (A -> B)"
+        )
     }
 }

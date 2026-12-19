@@ -910,6 +910,10 @@ enum AgentMonitorAccessibilityLocationPhrase {
 struct AgentMonitorPillProps: Equatable {
     /// Explicit, revocable, process-local user policy; independent of management grants.
     var readOnlyAutoApprovalEnabled = false
+    /// Display name of this session for directional counterpart labels (UI only).
+    var selfDisplayName: String?
+    /// Explicit Messages-only links touching this endpoint (UI counterpart derivation only).
+    var messagesPeers: [MessagesPeer] = []
     struct Outbound: Equatable, Identifiable {
         let linkID: UUID
         let generation: UInt64
@@ -941,6 +945,10 @@ struct AgentMonitorPillProps: Equatable {
         /// It gates the set/extend offers and nothing else: a deselected lane that is still snoozed
         /// must remain clearable, which is why Clear is not gated on it.
         let isAutoWakeEffectivelySelected: Bool
+        /// Directional level held by this session over the target (`nil` for restricted legacy grants).
+        let level: DomainAgentSessionLinkLevel?
+        /// Scope provenance when this direction is scope-owned and locked.
+        let sourceScopeID: UUID?
 
         init(
             linkID: UUID,
@@ -956,7 +964,9 @@ struct AgentMonitorPillProps: Equatable {
             hasUnreadActivity: Bool = false,
             targetRoute: AgentSessionDeepLinkRoute? = nil,
             autoWakeSnooze: AgentMonitorAutoWakeSnoozeState? = nil,
-            isAutoWakeEffectivelySelected: Bool = false
+            isAutoWakeEffectivelySelected: Bool = false,
+            level: DomainAgentSessionLinkLevel? = .manage,
+            sourceScopeID: UUID? = nil
         ) {
             self.linkID = linkID
             self.generation = generation
@@ -972,6 +982,8 @@ struct AgentMonitorPillProps: Equatable {
             self.targetRoute = targetRoute
             self.autoWakeSnooze = autoWakeSnooze
             self.isAutoWakeEffectivelySelected = isAutoWakeEffectivelySelected
+            self.level = level
+            self.sourceScopeID = sourceScopeID
         }
 
         /// The same row carrying observer-local Auto-wake policy.
@@ -1002,7 +1014,9 @@ struct AgentMonitorPillProps: Equatable {
                 hasUnreadActivity: hasUnreadActivity,
                 targetRoute: targetRoute,
                 autoWakeSnooze: snooze,
-                isAutoWakeEffectivelySelected: isEffectivelySelected
+                isAutoWakeEffectivelySelected: isEffectivelySelected,
+                level: level,
+                sourceScopeID: sourceScopeID
             )
         }
 
@@ -1171,6 +1185,9 @@ struct AgentMonitorPillProps: Equatable {
         let linkCreatedAt: Date?
         let displayName: String
         let providerDisplayName: String?
+        let level: DomainAgentSessionLinkLevel?
+        let sourceScopeID: UUID?
+        let isPeerAvailable: Bool
 
         init(
             linkID: UUID,
@@ -1179,7 +1196,10 @@ struct AgentMonitorPillProps: Equatable {
             observerEndpoint: DomainAgentSessionLinkEndpointIdentity,
             linkCreatedAt: Date? = nil,
             displayName: String,
-            providerDisplayName: String?
+            providerDisplayName: String?,
+            level: DomainAgentSessionLinkLevel? = .manage,
+            sourceScopeID: UUID? = nil,
+            isPeerAvailable: Bool = true
         ) {
             self.linkID = linkID
             self.generation = generation
@@ -1188,6 +1208,9 @@ struct AgentMonitorPillProps: Equatable {
             self.linkCreatedAt = linkCreatedAt
             self.displayName = displayName
             self.providerDisplayName = providerDisplayName
+            self.level = level
+            self.sourceScopeID = sourceScopeID
+            self.isPeerAvailable = isPeerAvailable
         }
 
         var id: UUID {
@@ -1406,7 +1429,7 @@ struct AgentMonitorPillProps: Equatable {
         canAddReason reason: String?,
         persistence presentation: AgentSessionOversightPersistencePresentation
     ) -> AgentMonitorPillProps {
-        AgentMonitorPillProps(
+        var copy = AgentMonitorPillProps(
             sessionID: sessionID,
             endpoint: endpoint,
             outbound: outbound,
@@ -1424,6 +1447,10 @@ struct AgentMonitorPillProps: Equatable {
             overseerBootstrapState: overseerBootstrapState,
             persistence: presentation
         )
+        copy.readOnlyAutoApprovalEnabled = readOnlyAutoApprovalEnabled
+        copy.selfDisplayName = selfDisplayName
+        copy.messagesPeers = messagesPeers
+        return copy
     }
 
     /// Exact current observer role: outbound membership only.
@@ -1462,6 +1489,10 @@ struct AgentMonitorPillProps: Equatable {
         }
         if !inbound.isEmpty {
             parts.append("overseen by \(inbound.count)")
+        }
+        if !messagesPeers.isEmpty {
+            let count = messagesPeers.count
+            parts.append("linked for messages with \(count) \(count == 1 ? "session" : "sessions")")
         }
         return parts.joined(separator: "; ") + "."
     }

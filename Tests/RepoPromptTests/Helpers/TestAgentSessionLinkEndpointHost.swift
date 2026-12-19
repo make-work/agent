@@ -31,6 +31,7 @@ final class TestAgentSessionLinkEndpointHost: AgentSessionLinkEndpointHost {
     var hydrationHandler: ((Set<UUID>) -> Void)?
 
     var publishedPropsByEndpoint: [DomainAgentSessionLinkEndpointIdentity: AgentMonitorPillProps] = [:]
+    var publishedPropsHistoryByEndpoint: [DomainAgentSessionLinkEndpointIdentity: [AgentMonitorPillProps]] = [:]
     var publishedInventoriesByEndpoint:
         [DomainAgentSessionLinkEndpointIdentity: AgentSessionLinkPromptInventory] = [:]
     var publishedPassiveSnapshotsByEndpoint:
@@ -192,6 +193,7 @@ final class TestAgentSessionLinkEndpointHost: AgentSessionLinkEndpointHost {
     ) {
         projectionCount += 1
         publishedPropsByEndpoint[endpoint] = props
+        publishedPropsHistoryByEndpoint[endpoint, default: []].append(props)
     }
 
     func agentSessionLinkPublishPromptInventory(
@@ -289,6 +291,22 @@ final class TestAgentSessionLinkEndpointHost: AgentSessionLinkEndpointHost {
     ) async -> AgentSessionLinkSendTransactionOutcome {
         providerTaskRequests += 1
         return sendBlockedOutcome
+    }
+
+    var autoWakeTargetSessionIDsByEndpoint: [DomainAgentSessionLinkEndpointIdentity: Set<UUID>] = [:]
+
+    func agentSessionLinkAutoWakeTargetSessionIDs(
+        for candidate: AgentSessionLinkEndpointCandidate
+    ) -> Set<UUID> {
+        autoWakeTargetSessionIDsByEndpoint[candidate.domainEndpoint] ?? []
+    }
+
+    func agentSessionLinkSetAutoWakeTargetSessionIDs(
+        _ targetSessionIDs: Set<UUID>,
+        for observer: DomainAgentSessionLinkEndpointIdentity
+    ) -> Bool {
+        autoWakeTargetSessionIDsByEndpoint[observer] = targetSessionIDs
+        return true
     }
 
     func agentSessionLinkPerformCompact(

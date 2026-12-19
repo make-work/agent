@@ -1037,7 +1037,9 @@ extension AgentModeViewModel {
         observerEndpoint: DomainAgentSessionLinkEndpointIdentity
     ) -> Result<AgentOversightSessionIDResolution, AgentOversightResolutionMessage> {
         let existingTargetIDs = Set(
-            monitorPillProps(for: observerEndpoint)?.outbound.map(\.targetSessionID) ?? []
+            (monitorPillProps(for: observerEndpoint)?.outbound ?? [])
+                .filter { $0.level == .manage }
+                .map(\.targetSessionID)
         )
         switch AgentSessionLinkRuntimeBridge.shared
             .resolveTargetCandidate(
@@ -1123,7 +1125,7 @@ extension AgentModeViewModel {
             )
         }
         guard outbound != props.outbound else { return overlaid }
-        return AgentMonitorPillProps(
+        var rebuilt = AgentMonitorPillProps(
             sessionID: overlaid.sessionID,
             endpoint: overlaid.endpoint,
             outbound: outbound,
@@ -1141,6 +1143,10 @@ extension AgentModeViewModel {
             overseerBootstrapState: overlaid.overseerBootstrapState,
             persistence: overlaid.persistence
         )
+        rebuilt.readOnlyAutoApprovalEnabled = overlaid.readOnlyAutoApprovalEnabled
+        rebuilt.selfDisplayName = overlaid.selfDisplayName
+        rebuilt.messagesPeers = overlaid.messagesPeers
+        return rebuilt
     }
 
     /// Eagerly revokes links for tabs whose live binding just disappeared, and drops their stale

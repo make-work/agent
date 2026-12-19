@@ -348,4 +348,111 @@ final class AgentSessionLinkPairIntentTests: XCTestCase {
         let blocked = await store.pairReview(for: reverse)
         XCTAssertNil(blocked)
     }
+
+    func testSavedAgentsMapReaderFixtureContractAndSQLiteReplay() async throws {
+        struct FixtureDocument: Decodable {
+            struct Invariants: Decodable {
+                let claimsLiveRights: Bool
+                let authorityFromOwnerAnchorForbidden: Bool
+                let mutatesSQLiteOnRead: Bool
+                let linkActivitySQLiteRole: String
+
+                enum CodingKeys: String, CodingKey {
+                    case claimsLiveRights = "claims_live_rights"
+                    case authorityFromOwnerAnchorForbidden = "authority_from_owner_anchor_forbidden"
+                    case mutatesSQLiteOnRead = "mutates_sqlite_on_read"
+                    case linkActivitySQLiteRole = "link_activity_sqlite_role"
+                }
+            }
+
+            struct FixtureRow: Decodable {
+                let caseName: String
+                let kind: OverseerContinuityKind
+                let id: String
+                let ownerID: String?
+                let anchorID: String?
+                let payload: String
+                let terminal: Bool
+                let revision: Int64
+
+                enum CodingKeys: String, CodingKey {
+                    case caseName = "case"
+                    case kind, id, payload, terminal, revision
+                    case ownerID = "owner_id"
+                    case anchorID = "anchor_id"
+                }
+
+                var continuityRow: OverseerContinuityRow {
+                    OverseerContinuityRow(
+                        kind: kind,
+                        id: id,
+                        ownerID: ownerID,
+                        anchorID: anchorID,
+                        payload: Data(payload.utf8),
+                        terminal: terminal,
+                        revision: revision
+                    )
+                }
+            }
+
+            let contractVersion: Int
+            let invariants: Invariants
+            let rows: [FixtureRow]
+            let expected: AgentsMapSavedEdgeSnapshot
+
+            enum CodingKeys: String, CodingKey {
+                case contractVersion = "contract_version"
+                case invariants, rows, expected
+            }
+        }
+
+        let repoRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+        let fixtureURL = repoRoot.appendingPathComponent("docs/spec/agents-map-saved-link-reader-fixture.v1.json")
+        let fixtureData = try Data(contentsOf: fixtureURL)
+        let fixture = try JSONDecoder().decode(FixtureDocument.self, from: fixtureData)
+
+        XCTAssertEqual(fixture.contractVersion, 1)
+        XCTAssertFalse(fixture.invariants.claimsLiveRights)
+        XCTAssertTrue(fixture.invariants.authorityFromOwnerAnchorForbidden)
+        XCTAssertFalse(fixture.invariants.mutatesSQLiteOnRead)
+        XCTAssertEqual(fixture.invariants.linkActivitySQLiteRole, "timestamps_only")
+
+        let snapshot = AgentsMapSavedEdgeReader.read(rows: fixture.rows.map(\.continuityRow))
+        XCTAssertEqual(snapshot, fixture.expected)
+        XCTAssertFalse(snapshot.claimsLiveRights)
+        XCTAssertTrue(snapshot.edges.allSatisfy { !$0.claimsLiveRights })
+        XCTAssertTrue(snapshot.edges.allSatisfy { $0.lowSessionID.uuidString < $0.highSessionID.uuidString })
+
+        // Verify peer-only edge never infers authority from owner_id/anchor_id columns.
+        let peerOnlyID = try XCTUnwrap(UUID(uuidString: "00000000-0000-0000-0000-000000000201"))
+        let peerEdge = try XCTUnwrap(snapshot.edges.first { $0.lowSessionID == peerOnlyID })
+        XCTAssertEqual(peerEdge.lowToHighLevel, .messages)
+        XCTAssertEqual(peerEdge.highToLowLevel, .messages)
+        XCTAssertNil(peerEdge.lowToHighSourceScopeID)
+        XCTAssertNil(peerEdge.highToLowSourceScopeID)
+
+        // Verify scoped provenance survives without conferring live consent.
+        let scopedID = try XCTUnwrap(UUID(uuidString: "00000000-0000-0000-0000-000000000501"))
+        let scopedEdge = try XCTUnwrap(snapshot.edges.first { $0.lowSessionID == scopedID })
+        let expectedScopeID = try XCTUnwrap(UUID(uuidString: "AAAAAAAA-0000-0000-0000-000000000501"))
+        XCTAssertEqual(scopedEdge.lowToHighSourceScopeID, expectedScopeID)
+        XCTAssertFalse(scopedEdge.claimsLiveRights)
+
+        // Replay valid, terminal, and stale-JSON cases through real SQLite continuity storage.
+        let store = await open()
+        try await commit(store, .link(forward: .messages, reverse: .messages))
+        let rowsBeforeRead = try db.rows(kind: .link)
+        let sqliteSnapshot = try AgentsMapSavedEdgeReader.read(from: db)
+        XCTAssertEqual(try db.rows(kind: .link), rowsBeforeRead, "Reader must never mutate SQLite")
+        XCTAssertEqual(sqliteSnapshot.edges.count, 1)
+        XCTAssertEqual(sqliteSnapshot.edges[0].lowSessionID, low)
+        XCTAssertEqual(sqliteSnapshot.edges[0].highSessionID, high)
+        XCTAssertEqual(sqliteSnapshot.edges[0].lowToHighLevel, .messages)
+        XCTAssertEqual(sqliteSnapshot.edges[0].highToLowLevel, .messages)
+        XCTAssertEqual(Set(sqliteSnapshot.ignoredTerminalRowIDs), [forward.continuityID, reverse.continuityID])
+    }
 }

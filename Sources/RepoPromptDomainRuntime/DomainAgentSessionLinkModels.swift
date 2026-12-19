@@ -675,6 +675,28 @@ package struct DomainAgentSessionLinkRevocationNotice: Hashable {
 /// live in more than one window at once, so a host that resolved the other side of a link by UUID
 /// would render — and attribute — the wrong incarnation. Available target-menu choices also need
 /// the authority's exact current outbound observers from that same membership snapshot.
+/// One explicit Messages-only grant touching the projected endpoint.
+/// Carries no observer capabilities, status snapshot, or wake eligibility; used by UI projections
+/// to display one row per counterpart even when a peer is temporarily unavailable for communication.
+package struct DomainAgentSessionLinkMessagesPeer: Hashable {
+    package let linkID: UUID
+    package let generation: UInt64
+    package let peerEndpoint: DomainAgentSessionLinkEndpointIdentity
+    package let createdAt: Date
+
+    package init(
+        linkID: UUID,
+        generation: UInt64,
+        peerEndpoint: DomainAgentSessionLinkEndpointIdentity,
+        createdAt: Date
+    ) {
+        self.linkID = linkID
+        self.generation = generation
+        self.peerEndpoint = peerEndpoint
+        self.createdAt = createdAt
+    }
+}
+
 package struct DomainAgentSessionLinkEndpointProjectionInputs: Equatable {
     /// nil means unavailable/stale, not an empty membership acknowledgment.
     package let communication: DomainAgentSessionCommunicationPage?
@@ -691,6 +713,8 @@ package struct DomainAgentSessionLinkEndpointProjectionInputs: Equatable {
     /// Revocation notices recorded for this exact incarnation. A different incarnation of the same
     /// session UUID never sees them.
     package let notices: [DomainAgentSessionLinkRevocationNotice]
+    /// Explicit Messages-only grants touching this exact endpoint incarnation.
+    package let messagesPeers: [DomainAgentSessionLinkMessagesPeer]
 
     package init(
         outbound: DomainAgentSessionLinkInventory,
@@ -699,7 +723,8 @@ package struct DomainAgentSessionLinkEndpointProjectionInputs: Equatable {
         inboundObserverEndpoints: [UUID: DomainAgentSessionLinkEndpointIdentity],
         activeOutboundObserverEndpoints: Set<DomainAgentSessionLinkEndpointIdentity>,
         notices: [DomainAgentSessionLinkRevocationNotice],
-        communication: DomainAgentSessionCommunicationPage? = nil
+        communication: DomainAgentSessionCommunicationPage? = nil,
+        messagesPeers: [DomainAgentSessionLinkMessagesPeer] = []
     ) {
         self.communication = communication
         self.outbound = outbound
@@ -708,6 +733,7 @@ package struct DomainAgentSessionLinkEndpointProjectionInputs: Equatable {
         self.inboundObserverEndpoints = inboundObserverEndpoints
         self.activeOutboundObserverEndpoints = activeOutboundObserverEndpoints
         self.notices = notices
+        self.messagesPeers = messagesPeers
     }
 }
 

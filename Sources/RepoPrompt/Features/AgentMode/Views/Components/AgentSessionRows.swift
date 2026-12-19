@@ -170,6 +170,19 @@ struct AgentSessionRow: View {
     /// Presented Session-ID sheet request, carrying the direction and the exact row endpoint
     /// captured when the menu item was chosen.
     @State private var oversightSessionIDSheet: OversightIDSheetRequest?
+    /// Presented Link & Edit sheet for intentional directional linking or editing.
+    @State private var pairEditorRequest: AgentSessionLinkPairEditorRequest?
+    /// Presented whole-pair Unlink confirmation listing every supporting record being removed.
+    @State private var pendingSidebarPairUnlink: PendingSidebarPairUnlink?
+
+    private struct PendingSidebarPairUnlink: Identifiable {
+        let id = UUID()
+        let key: AgentSidebarOversightActionKey
+        let rowEndpoint: DomainAgentSessionLinkEndpointIdentity
+        let revision: UInt64
+        let snapshot: AgentSessionLinkPairEditorSnapshot
+        let expectedReferences: Set<DomainAgentSessionLinkReference>
+    }
 
     struct OversightIDSheetRequest: Identifiable {
         enum Direction {
@@ -177,13 +190,15 @@ struct AgentSessionRow: View {
             case chooseOverseer
             /// The pasted ID names the prospective target for this row.
             case chooseTarget
+            /// The pasted ID names the peer to open in the directional Link & Edit editor.
+            case linkPair
 
             /// Orders the row and the pasted peer as observer → target for this sheet, so the
             /// confirmation labels and the submitted endpoints cannot disagree.
             func ordering<Party>(row: Party, peer: Party) -> (observer: Party, target: Party) {
                 switch self {
                 case .chooseOverseer: (observer: peer, target: row)
-                case .chooseTarget: (observer: row, target: peer)
+                case .chooseTarget, .linkPair: (observer: row, target: peer)
                 }
             }
         }
@@ -405,6 +420,18 @@ struct AgentSessionRow: View {
                 },
                 presentChooseOverseerSheet: {
                     presentOversightSessionIDSheet(.chooseOverseer, menu: menu)
+                },
+                linkWithPeer: { option in
+                    presentPairEditor(first: menu.targetEndpoint, second: option.peerEndpoint)
+                },
+                presentLinkPairSessionIDSheet: {
+                    presentOversightSessionIDSheet(.linkPair, menu: menu)
+                },
+                editLinkedPair: { counterpart in
+                    presentPairEditor(first: menu.targetEndpoint, second: counterpart.peerEndpoint)
+                },
+                unlinkLinkedPair: { counterpart in
+                    unlinkSidebarPair(counterpart, rowEndpoint: menu.targetEndpoint)
                 }
             )
         )
@@ -429,6 +456,7 @@ struct AgentSessionRow: View {
             items = items.map { item in
                 guard item.title == AgentOversightUICopy.overseeNewTitle
                     || item.title == AgentOversightUICopy.overseeByTitle
+                    || item.title == AgentSessionLinkPairEditorCopy.linkSessionsMenuTitle
                 else { return item }
                 return item.refreshingSubmenu {
                     if allowsDirectMutations { prepareSidebarOversightMenu?() }
@@ -484,6 +512,13 @@ struct AgentSessionRow: View {
     private func sidebarOversightUnavailableMenuItems(reason: String) -> [StableMenuItem] {
         [
             .submenu(
+                AgentSessionLinkPairEditorCopy.linkSessionsMenuTitle,
+                imageSystemName: AgentOversightUICopy.manageOversightIcon,
+                accessibilityLabel: AgentSessionLinkPairEditorCopy.linkSessionsMenuTitle,
+                accessibilityValue: reason,
+                items: [.message(reason)]
+            ),
+            .submenu(
                 AgentOversightUICopy.overseeByTitle,
                 imageSystemName: AgentOversightUICopy.manageOversightIcon,
                 accessibilityLabel: AgentOversightUICopy.overseeByTitle,
@@ -514,7 +549,7 @@ struct AgentSessionRow: View {
               current.availableObservers.contains(where: {
                   $0.peerEndpoint == option.peerEndpoint
               }),
-              let onAddSidebarOversight
+              onAddSidebarOversight != nil
         else {
             sidebarOversightBusyKeys.remove(key)
             setSynchronousSidebarOversightFailure(
@@ -528,27 +563,49 @@ struct AgentSessionRow: View {
         // Deliberately unstructured: dismissing the system menu or losing hover must not cancel an
         // authority transaction that already started.
         Task { @MainActor in
-            // Shared UI confirmation gate. The dialog captures these exact endpoints; the bridge
-            // revalidates them again on acceptance inside the durable Add transaction.
-            let confirmed = await AgentOversightLinkConfirmation.confirm(
-                observerLabel: option.displayName,
-                targetLabel: menu.targetDisplayName,
-                windowID: menu.targetEndpoint.windowID
+            let suppress = AgentOversightLinkConfirmation.shouldSkipConfirmation(for: .legacyOverseeShortcut)
+            let initial = await AgentSessionLinkPairTransaction.evaluateLegacyOverseeShortcut(
+                observer: option.peerEndpoint,
+                target: menu.targetEndpoint,
+                suppressConfirmation: suppress,
+                requiresExistingOutboundLink: true
             )
-            guard confirmed else {
+            let finalDecision: AgentSessionLinkPairTransaction.LegacyOverseeDecision
+            switch initial {
+            case .routeToPairEditor:
                 sidebarOversightBusyKeys.remove(key)
+                presentPairEditor(first: option.peerEndpoint, second: menu.targetEndpoint)
                 return
+            case .appliedDirectly, .alreadyLinked, .failed:
+                finalDecision = initial
+            case .proceedWithLegacyConfirmation:
+                let confirmed = await AgentOversightLinkConfirmation.confirm(
+                    observerLabel: option.displayName,
+                    targetLabel: menu.targetDisplayName,
+                    windowID: menu.targetEndpoint.windowID
+                )
+                guard confirmed else {
+                    sidebarOversightBusyKeys.remove(key)
+                    return
+                }
+                finalDecision = await AgentSessionLinkPairTransaction.evaluateLegacyOverseeShortcut(
+                    observer: option.peerEndpoint,
+                    target: menu.targetEndpoint,
+                    suppressConfirmation: true,
+                    requiresExistingOutboundLink: true
+                )
             }
-            let outcome = await onAddSidebarOversight(
-                option.peerEndpoint,
-                menu.targetEndpoint
-            )
             guard sidebarOversightBusyKeys.remove(key) != nil else { return }
-            finishSidebarOversightAction(
-                outcome,
-                revision: revision,
-                targetEndpoint: menu.targetEndpoint
-            )
+            switch finalDecision {
+            case .routeToPairEditor:
+                presentPairEditor(first: option.peerEndpoint, second: menu.targetEndpoint)
+            case .appliedDirectly:
+                finishSidebarOversightAction(.changed, revision: revision, targetEndpoint: menu.targetEndpoint)
+            case .alreadyLinked, .proceedWithLegacyConfirmation:
+                finishSidebarOversightAction(.alreadyInRequestedState, revision: revision, targetEndpoint: menu.targetEndpoint)
+            case let .failed(message):
+                finishSidebarOversightAction(.failed(message: message), revision: revision, targetEndpoint: menu.targetEndpoint)
+            }
         }
     }
 
@@ -570,7 +627,7 @@ struct AgentSessionRow: View {
               current.availableTargets.contains(where: {
                   $0.peerEndpoint == option.peerEndpoint
               }),
-              let onAddOversightLink
+              onAddOversightLink != nil
         else {
             sidebarOversightBusyKeys.remove(key)
             setSynchronousSidebarOversightFailure(
@@ -584,25 +641,47 @@ struct AgentSessionRow: View {
         // Deliberately unstructured: dismissing the system menu or losing hover must not cancel an
         // authority transaction that already started.
         Task { @MainActor in
-            let confirmed = await AgentOversightLinkConfirmation.confirm(
-                observerLabel: menu.targetDisplayName,
-                targetLabel: option.displayName,
-                windowID: menu.targetEndpoint.windowID
+            let suppress = AgentOversightLinkConfirmation.shouldSkipConfirmation(for: .legacyOverseeShortcut)
+            let initial = await AgentSessionLinkPairTransaction.evaluateLegacyOverseeShortcut(
+                observer: menu.targetEndpoint,
+                target: option.peerEndpoint,
+                suppressConfirmation: suppress
             )
-            guard confirmed else {
+            let finalDecision: AgentSessionLinkPairTransaction.LegacyOverseeDecision
+            switch initial {
+            case .routeToPairEditor:
                 sidebarOversightBusyKeys.remove(key)
+                presentPairEditor(first: menu.targetEndpoint, second: option.peerEndpoint)
                 return
+            case .appliedDirectly, .alreadyLinked, .failed:
+                finalDecision = initial
+            case .proceedWithLegacyConfirmation:
+                let confirmed = await AgentOversightLinkConfirmation.confirm(
+                    observerLabel: menu.targetDisplayName,
+                    targetLabel: option.displayName,
+                    windowID: menu.targetEndpoint.windowID
+                )
+                guard confirmed else {
+                    sidebarOversightBusyKeys.remove(key)
+                    return
+                }
+                finalDecision = await AgentSessionLinkPairTransaction.evaluateLegacyOverseeShortcut(
+                    observer: menu.targetEndpoint,
+                    target: option.peerEndpoint,
+                    suppressConfirmation: true
+                )
             }
-            let outcome = await onAddOversightLink(
-                menu.targetEndpoint,
-                option.peerEndpoint
-            )
             guard sidebarOversightBusyKeys.remove(key) != nil else { return }
-            finishSidebarOversightAction(
-                outcome,
-                revision: revision,
-                targetEndpoint: menu.targetEndpoint
-            )
+            switch finalDecision {
+            case .routeToPairEditor:
+                presentPairEditor(first: menu.targetEndpoint, second: option.peerEndpoint)
+            case .appliedDirectly:
+                finishSidebarOversightAction(.changed, revision: revision, targetEndpoint: menu.targetEndpoint)
+            case .alreadyLinked, .proceedWithLegacyConfirmation:
+                finishSidebarOversightAction(.alreadyInRequestedState, revision: revision, targetEndpoint: menu.targetEndpoint)
+            case let .failed(message):
+                finishSidebarOversightAction(.failed(message: message), revision: revision, targetEndpoint: menu.targetEndpoint)
+            }
         }
     }
 
@@ -643,6 +722,73 @@ struct AgentSessionRow: View {
                 outcome,
                 revision: revision,
                 targetEndpoint: rowEndpoint
+            )
+        }
+    }
+
+    private func presentPairEditor(
+        first: DomainAgentSessionLinkEndpointIdentity,
+        second: DomainAgentSessionLinkEndpointIdentity
+    ) {
+        pairEditorRequest = AgentSessionLinkPairEditorRequest(
+            firstEndpoint: first,
+            secondEndpoint: second
+        )
+    }
+
+    private func unlinkSidebarPair(
+        _ counterpart: AgentSidebarOversightMenuProps.Counterpart,
+        rowEndpoint: DomainAgentSessionLinkEndpointIdentity
+    ) {
+        let key = AgentSidebarOversightActionKey.unlinkPair(
+            firstEndpoint: rowEndpoint,
+            secondEndpoint: counterpart.peerEndpoint
+        )
+        guard let revision = beginSidebarOversightAction(key) else { return }
+        let displayedRefs = counterpart.allLiveReferences
+        Task { @MainActor in
+            let prepared = await AgentSessionLinkPairTransaction.prepare(
+                first: rowEndpoint,
+                second: counterpart.peerEndpoint
+            )
+            guard sidebarOversightBusyKeys.remove(key) != nil else { return }
+            switch prepared {
+            case let .success(snapshot):
+                let expected = displayedRefs.isEmpty ? snapshot.liveGrantReferences : displayedRefs
+                pendingSidebarPairUnlink = PendingSidebarPairUnlink(
+                    key: key,
+                    rowEndpoint: rowEndpoint,
+                    revision: revision,
+                    snapshot: snapshot,
+                    expectedReferences: expected
+                )
+            case let .failure(failure):
+                finishSidebarOversightAction(
+                    .failed(message: failure.message),
+                    revision: revision,
+                    targetEndpoint: rowEndpoint
+                )
+            }
+        }
+    }
+
+    private func confirmPendingSidebarPairUnlink(_ pending: PendingSidebarPairUnlink) {
+        pendingSidebarPairUnlink = nil
+        guard let revision = beginSidebarOversightAction(pending.key) else { return }
+        Task { @MainActor in
+            let outcome = await AgentSessionLinkPairTransaction.unlink(
+                first: pending.snapshot.firstEndpoint,
+                second: pending.snapshot.secondEndpoint,
+                expectedReferences: pending.expectedReferences,
+                expectedPairState: pending.snapshot.pairState,
+                expectedPairReview: pending.snapshot.pairReview,
+                expectedPairAssertions: pending.snapshot.pairAssertions
+            )
+            guard sidebarOversightBusyKeys.remove(pending.key) != nil else { return }
+            finishSidebarOversightAction(
+                outcome.sidebarActionOutcome,
+                revision: revision,
+                targetEndpoint: pending.rowEndpoint
             )
         }
     }
@@ -710,6 +856,28 @@ struct AgentSessionRow: View {
                 },
                 onDismiss: { oversightSessionIDSheet = nil }
             )
+        case .linkPair:
+            AgentOversightSessionIDSheet(
+                title: AgentSessionLinkPairEditorCopy.linkPairSessionIDSheetTitle(
+                    session: request.rowDisplayName
+                ),
+                fieldAccessibilityLabel: AgentSessionLinkPairEditorCopy.linkPairSessionIDFieldAccessibilityLabel,
+                submitLabel: AgentSessionLinkPairEditorCopy.linkPairSessionIDSubmitButton,
+                resolve: { raw in
+                    await AgentSessionLinkPairTransaction.resolveLinkPeerCandidate(
+                        rawSessionID: raw,
+                        selfEndpoint: request.rowEndpoint
+                    )
+                },
+                submit: { peer in
+                    guard resolveSidebarOversightTargetEndpoint?() == request.rowEndpoint else {
+                        return .failed(AgentOversightUICopy.staleSelectionMessage)
+                    }
+                    presentPairEditor(first: request.rowEndpoint, second: peer.endpoint)
+                    return .succeeded
+                },
+                onDismiss: { oversightSessionIDSheet = nil }
+            )
         }
     }
 
@@ -728,19 +896,44 @@ struct AgentSessionRow: View {
         // outbound link yet (the Link-overseer menu's existing-overseer precondition applies
         // only to its own picks). `ordering` keeps the confirmation labels and the submitted
         // endpoints in the same observer → target order.
-        guard let onAddOversightLink else {
+        guard onAddOversightLink != nil else {
             return .failed(AgentOversightUICopy.staleSelectionMessage)
         }
         let labels = direction.ordering(row: request.rowDisplayName, peer: peer.displayName)
         let endpoints = direction.ordering(row: request.rowEndpoint, peer: peer.endpoint)
-        guard await AgentOversightLinkConfirmation.confirm(
-            observerLabel: labels.observer,
-            targetLabel: labels.target,
-            windowID: request.rowEndpoint.windowID
-        ) else { return .cancelled }
-        let outcome = await onAddOversightLink(endpoints.observer, endpoints.target)
-        switch outcome {
-        case .changed, .alreadyInRequestedState:
+        let suppress = AgentOversightLinkConfirmation.shouldSkipConfirmation(for: .legacyOverseeShortcut)
+        let initial = await AgentSessionLinkPairTransaction.evaluateLegacyOverseeShortcut(
+            observer: endpoints.observer,
+            target: endpoints.target,
+            suppressConfirmation: suppress
+        )
+        let finalDecision: AgentSessionLinkPairTransaction.LegacyOverseeDecision
+        switch initial {
+        case .routeToPairEditor:
+            presentPairEditor(first: endpoints.observer, second: endpoints.target)
+            return .succeeded
+        case .appliedDirectly, .alreadyLinked, .failed:
+            finalDecision = initial
+        case .proceedWithLegacyConfirmation:
+            guard await AgentOversightLinkConfirmation.confirm(
+                observerLabel: labels.observer,
+                targetLabel: labels.target,
+                windowID: request.rowEndpoint.windowID
+            ) else { return .cancelled }
+            guard resolveSidebarOversightTargetEndpoint?() == request.rowEndpoint else {
+                return .failed(AgentOversightUICopy.staleSelectionMessage)
+            }
+            finalDecision = await AgentSessionLinkPairTransaction.evaluateLegacyOverseeShortcut(
+                observer: endpoints.observer,
+                target: endpoints.target,
+                suppressConfirmation: true
+            )
+        }
+        switch finalDecision {
+        case .routeToPairEditor:
+            presentPairEditor(first: endpoints.observer, second: endpoints.target)
+            return .succeeded
+        case .appliedDirectly, .alreadyLinked, .proceedWithLegacyConfirmation:
             return .succeeded
         case let .failed(message):
             return .failed(message)
@@ -1036,11 +1229,38 @@ struct AgentSessionRow: View {
             .sheet(item: $oversightSessionIDSheet) { request in
                 oversightSessionIDSheetView(for: request)
             }
+            .sheet(item: $pairEditorRequest) { request in
+                AgentSessionLinkPairEditorSheet(request: request) {
+                    pairEditorRequest = nil
+                }
+            }
+            .alert(
+                pendingSidebarPairUnlink?.snapshot.unlinkConfirmation.title
+                    ?? AgentSessionLinkPairEditorCopy.unlinkSessionsActionTitle,
+                isPresented: Binding(
+                    get: { pendingSidebarPairUnlink != nil },
+                    set: { presented in
+                        if !presented { pendingSidebarPairUnlink = nil }
+                    }
+                ),
+                presenting: pendingSidebarPairUnlink
+            ) { pending in
+                Button(pending.snapshot.unlinkConfirmation.confirmButtonTitle, role: .destructive) {
+                    confirmPendingSidebarPairUnlink(pending)
+                }
+                Button(pending.snapshot.unlinkConfirmation.cancelButtonTitle, role: .cancel) {
+                    pendingSidebarPairUnlink = nil
+                }
+            } message: { pending in
+                Text(pending.snapshot.unlinkConfirmation.message)
+            }
             .onChange(of: isInteractionEnabled) { _, isEnabled in
                 guard !isEnabled else { return }
                 showDeleteConfirmation = false
                 showRenameAlert = false
                 oversightSessionIDSheet = nil
+                pairEditorRequest = nil
+                pendingSidebarPairUnlink = nil
             }
     }
 

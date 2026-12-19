@@ -590,13 +590,13 @@ package actor AgentSessionOversightIntentStore {
         return result
     }
 
-    /// Internal for isolated fixtures only in PR1. No production entry point creates v2 evidence.
-    enum PairDecision {
+    /// Confirmed whole-pair decision submitted from the Link & Edit UI or Unlink sessions flow.
+    package enum PairDecision {
         case link(forward: DomainAgentSessionLinkLevel, reverse: DomainAgentSessionLinkLevel)
         case unlink
     }
 
-    func confirmPair(_ reviewed: AgentSessionLinkPairReview, decision: PairDecision) -> AgentSessionOversightIntentMutationReceipt {
+    package func confirmPair(_ reviewed: AgentSessionLinkPairReview, decision: PairDecision) -> AgentSessionOversightIntentMutationReceipt {
         guard reviewed == pairReview(for: reviewed.messages.key) else { return receipt(.tokenMismatch, before: storeRevision, transitions: []) }
         var desired: [Intent: Intent] = [:]
         if case let .link(forward, reverse) = decision {
@@ -633,6 +633,82 @@ package actor AgentSessionOversightIntentStore {
             }
         }
         return enqueuePair(reviewed, before: before, transitions: transitions, guards: guards)
+    }
+
+    /// Unlinks every slot of a pair in one FIFO operation. When `reviewed` is provided, requires
+    /// an exact clean three-slot fence; when `reviewed` is `nil` (a prior save for this pair is
+    /// pending retry), queues the withdrawal behind the pending outbox entry so tombstones are
+    /// never skipped and a queued grant cannot resurrect on relaunch.
+    package func unlinkPair(
+        _ intent: AgentSessionOversightIntent,
+        reviewed: AgentSessionLinkPairReview? = nil
+    ) -> AgentSessionOversightIntentMutationReceipt {
+        if let reviewed {
+            return confirmPair(reviewed, decision: .unlink)
+        }
+        guard let current = review(intent) else {
+            return receipt(.blocked, before: storeRevision, transitions: [])
+        }
+        let before = storeRevision
+        var transitions: [Transition] = []
+        var guards: [Intent] = []
+        for slot in [current.forward, current.reverse, current.messages] {
+            if let old = slot.token {
+                storeRevision &+= 1
+                removeToken(for: slot.key)
+                transitions.append(.init(pair: old.pair, before: old, after: nil))
+            } else if mode.performsProductionFileIO, slot.revision == nil, !slot.key.isMessages {
+                guards.append(slot.key)
+            }
+        }
+        guard !transitions.isEmpty else {
+            return receipt(.unchanged, before: before, transitions: [])
+        }
+        return enqueuePair(current, before: before, transitions: transitions, guards: guards, chainedAdd: true)
+    }
+
+    /// Compensates a post-store-commit failure (such as a mid-save window close or deletion) in ONE
+    /// FIFO three-slot operation fenced on the exact minted tokens from the preceding commit.
+    /// Restores `targetSlots` (for ordinary captured closes preserving prior intent) or clears all
+    /// slots (when `targetSlots` is empty for non-parked closes, deletions, or empty starts).
+    package func compensatePairCommit(
+        canonical: AgentSessionOversightIntent,
+        expectedTokens: [AgentSessionOversightIntent: AgentSessionOversightIntentToken?],
+        targetSlots: [AgentSessionOversightIntent: AgentSessionOversightIntent]
+    ) -> AgentSessionOversightIntentMutationReceipt {
+        let before = storeRevision
+        guard let current = review(canonical) else {
+            return receipt(.blocked, before: before, transitions: [])
+        }
+        for slot in [current.forward, current.reverse, current.messages] {
+            let expected = expectedTokens[slot.key] ?? nil
+            guard slot.token == expected else {
+                return receipt(.tokenMismatch, before: before, transitions: [])
+            }
+        }
+        var transitions: [Transition] = []
+        var guards: [Intent] = []
+        for slot in [current.forward, current.reverse, current.messages] {
+            if let desired = targetSlots[slot.key] {
+                if slot.token?.pair.matchesValue(desired) == true { continue }
+                storeRevision &+= 1
+                let token = mint(desired)
+                removeToken(for: slot.key)
+                installToken(token)
+                assertions[desired, default: 0] &+= 1
+                transitions.append(.init(pair: desired, before: slot.token, after: token))
+            } else if let old = slot.token {
+                storeRevision &+= 1
+                removeToken(for: slot.key)
+                transitions.append(.init(pair: old.pair, before: old, after: nil))
+            } else if mode.performsProductionFileIO, slot.revision == nil, !slot.key.isMessages {
+                guards.append(slot.key)
+            }
+        }
+        guard !transitions.isEmpty else {
+            return receipt(.unchanged, before: before, transitions: [])
+        }
+        return enqueuePair(current, before: before, transitions: transitions, guards: guards, chainedAdd: true)
     }
 
     private func enqueuePair(
@@ -775,6 +851,10 @@ package actor AgentSessionOversightIntentStore {
             return try .put(pair.linkRow(terminal: true), expectedRevision: nil)
         }
         for key in operation.guards {
+            if let existing = savedRows[key.continuityID] {
+                guard existing.terminal else { throw OverseerContinuityError.revisionConflict }
+                continue
+            }
             try mutations.append(.put(key.linkRow(terminal: true), expectedRevision: nil))
         }
         prepared.mutations = mutations
