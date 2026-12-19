@@ -445,6 +445,7 @@ extension CodexAgentModeCoordinator {
             guard !Task.isCancelled,
                   head.stopFence?.permitsStart(of: session) ?? true,
                   !session.codexNeedsReconnect,
+                  !contextWindowRequiresReconnect(session),
                   compactedCodexThread(for: session) == nil,
                   let reconnectedController = session.codexController,
                   reconnectedController.hasActiveThread,

@@ -74,9 +74,19 @@ extension CodexAgentModeCoordinator {
         return launched != effectiveContextWindow(for: session)
     }
 
+    private func windowResumeThreadID(for session: AgentTabSession) -> String? {
+        guard let threadID = session.codexConversationID, !threadID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              session.codexController?.hasActiveThread == true || Self.hasResumeEligibleCodexHistory(session.items)
+        else { return nil }
+        return threadID
+    }
+
     func retireIdleControllerForWindowChange(_ session: AgentTabSession) {
-        guard session.codexController == nil || contextWindowRequiresReconnect(session) else { return }
-        session.codexWindowResumeThreadID = session.codexConversationID
+        guard session.codexController == nil || contextWindowRequiresReconnect(session) else {
+            session.codexWindowResumeThreadID = nil
+            return
+        }
+        session.codexWindowResumeThreadID = windowResumeThreadID(for: session)
         guard let controller = session.codexController,
               isQuiescentForControllerReplacement(session), session.activeRunOwnership == nil,
               !hasCodexStartupClaim(for: session), session.codexAuthoritativeActiveTurn == nil,
@@ -246,7 +256,12 @@ extension CodexAgentModeCoordinator {
             controllerToShutdown = session.codexController
         }
         let includesComputerUse = session.codexControllerFeatureState?.computerUseEnabled == true
-        markCodexReconnectNeeded(for: session, source: source)
+        if controllerToShutdown?.hasActiveThread == false, !hasPersistedCodexThreadMetadata(session) {
+            // A failed fresh start left a process, but no conversation to reconnect.
+            session.codexNeedsReconnect = false
+        } else {
+            markCodexReconnectNeeded(for: session, source: source)
+        }
         if cancelStallWatchdog {
             cancelCodexTabScopedControllerTasks(for: session.tabID)
         } else {
@@ -667,15 +682,15 @@ extension CodexAgentModeCoordinator {
             )
         }
         let reconnectAfterCompaction = compactedThread.map(canReconnectAfterCompaction) ?? false
-        let requiredThreadID = compactedThread?.threadID ?? session.codexWindowResumeThreadID
+        let requiredThreadID = compactedThread?.threadID ?? session.matchingCodexWindowResumeThreadID(session.codexWindowResumeThreadID)
         let mayUseFreshThread = allowMissingRolloutFallback && requiredThreadID == nil
         let maySkipResume = skipResumeWhenNoPriorCodexHistory && requiredThreadID == nil
         cancelCodexIdleShutdown(for: session.tabID)
 
         // A send publishes .running before startup. Tab reattachment and steering also enter
         // here while running, but must keep the current controller until a new turn starts.
-        let reconnectForWindow = (startingNewTurn || !effectiveRunState.isActive || preserveFallbackQueueForReconnect)
-            && contextWindowRequiresReconnect(session)
+        let reconnectForWindow = contextWindowRequiresReconnect(session)
+            && (startingNewTurn || preserveFallbackQueueForReconnect || isQuiescentForControllerReplacement(session))
         if session.codexNeedsReconnect || reconnectAfterCompaction || reconnectForWindow,
            let activeController = session.codexController,
            activeController.hasActiveThread || reconnectForWindow
@@ -687,6 +702,7 @@ extension CodexAgentModeCoordinator {
                 }
                 return
             }
+            if reconnectForWindow { session.codexWindowResumeThreadID = windowResumeThreadID(for: session) }
             if invalidateCodexControllerForReconnect(
                 session: session,
                 expectedController: activeController,
@@ -694,7 +710,6 @@ extension CodexAgentModeCoordinator {
                 preserveRunID: startupRouting != nil,
                 preserveFallbackQueue: preserveFallbackQueueForReconnect
             ) {
-                if reconnectForWindow { session.codexWindowResumeThreadID = session.codexConversationID }
                 await ensureCodexNativeSession(
                     session: session,
                     policyAlreadyInstalled: policyAlreadyInstalled,
@@ -1232,8 +1247,7 @@ extension CodexAgentModeCoordinator {
             await lease.providerInitializationStarted(provider: AgentProviderKind.codexExec.rawValue)
             let routingReadinessResumeCandidate = Self.codexResumeCandidate(
                 for: session,
-                skipResumeWhenNoPriorCodexHistory: maySkipResume,
-                isLocalHandover: handoverStartup != nil
+                skipResumeWhenNoPriorCodexHistory: maySkipResume
             )
             let routingReadinessAttemptedResume = Self.isCodexResumeAttempt(routingReadinessResumeCandidate)
             if forIdleNativeCompact {
@@ -1477,8 +1491,7 @@ extension CodexAgentModeCoordinator {
         let developerInstructions = Self.codexDeveloperInstructionPlan(for: session)
         let resumeCandidate = Self.codexResumeCandidate(
             for: session,
-            skipResumeWhenNoPriorCodexHistory: maySkipResume,
-            isLocalHandover: handoverStartup != nil
+            skipResumeWhenNoPriorCodexHistory: maySkipResume
         )
         let existingRef = resumeCandidate
         guard let startController = session.codexController else { return }

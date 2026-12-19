@@ -34,9 +34,12 @@ extension AgentModeViewModel {
 
     func setCodexContextWindow(_ selection: CodexContextWindowPreferences.Selection?, for target: AgentCodexWindowProps) {
         // A menu can outlive a tab switch or the start of a turn.
-        guard let session = activeSession, !runtimeSessionStore.isRetiring,
-              !target.isBusy, AgentCodexWindowProps(session) == target,
-              !session.terminalCommitInProgress, !session.isComposerSubmissionInFlight,
+        guard let session = activeSession, !runtimeSessionStore.isRetiring else { return }
+        guard AgentCodexWindowProps(session) == target else {
+            ui.statusPills.update(makeStatusPillsSnapshot())
+            return
+        }
+        guard !target.isBusy, !session.terminalCommitInProgress, !session.isComposerSubmissionInFlight,
               !codexCoordinator.hasCodexStartupClaim(for: session),
               session.codexContextWindowSelectionRaw != selection?.rawValue else { return }
         session.codexContextWindowSelection = selection

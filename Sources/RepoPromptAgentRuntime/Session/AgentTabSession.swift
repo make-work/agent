@@ -1705,6 +1705,13 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
     package var codexControllerContextWindow: CodexContextWindowPreferences.Selection?
     /// A window change must resume this thread even if the local transcript has no assistant rows.
     package var codexWindowResumeThreadID: String?
+
+    package func matchingCodexWindowResumeThreadID(_ candidate: String?) -> String? {
+        guard let candidate, candidate == codexConversationID,
+              !candidate.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        return candidate
+    }
+
     package struct CodexControllerFeatureState: Equatable {
         package var computerUseEnabled: Bool
         package var goalSupportEnabled: Bool
