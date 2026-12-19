@@ -401,6 +401,122 @@ import XCTest
             XCTAssertEqual(Self.openDirectoryFDCount(matching: gitDirIdentities), 0)
         }
 
+        func testReleaseOvertakingQueuedRetainBeforeMonitorInstallWithPrefixCacheInvalidatesPreGapLeaseAndFence() async throws {
+            let fixture = try ReviewGitRepositoryFixture(name: #function)
+            let repo = try fixture.makeRepository(
+                named: "repo",
+                files: ["Sources/QueuedRetain.swift": "struct QueuedRetain {}\n"]
+            )
+            let layout = try XCTUnwrap(GitRepositoryLayoutResolver.resolve(atWorkTreeRoot: repo))
+            let gitDirIdentities = Self.directoryIdentities(for: layout)
+            let repositoryKey = GitWorkspaceAuthorityRepositoryKey(layout: layout)
+            let prefix = try GitRepositoryRelativeRootPrefix("")
+            let captured = try await GitService(workspaceStateAuthority: GitWorkspaceStateAuthority())
+                .workspaceAuthoritySnapshot(in: layout, prefix: prefix, cacheMode: .bypassReadAndAdmission)
+
+            let authority = GitWorkspaceStateAuthority()
+            let ownerToken = try await authority.retainMetadataObservation(for: layout)
+            XCTAssertGreaterThan(Self.openDirectoryFDCount(matching: gitDirIdentities), 0)
+
+            let scopeKey = GitWorkspaceAuthorityScopeKey(
+                repositoryKey: repositoryKey,
+                repositoryRelativeRootPrefix: prefix
+            )
+            let initialLease = try await authority.install(captured.snapshot)
+            let staleFence = GitWorkspacePendingInitializationAuthorityFence(
+                snapshot: captured.snapshot,
+                lease: initialLease,
+                metadataObservationToken: ownerToken,
+                acceptedMetadataWatermark: initialLease.acceptedMetadataWatermark,
+                targetLayout: layout,
+                repositoryRelativeRootPrefix: prefix,
+                additionalAuthorityPaths: [],
+                revalidationUsed: false
+            )
+
+            // Keep a prefix-only watcher alive so monitor.acceptedWatermark stays unchanged across .git teardown.
+            let footer = GitPrefixControlEvidenceManifestFooter(
+                recordCount: 0,
+                recordPayloadByteCount: 0,
+                pathPayloadByteCount: 0,
+                ignoreControlDigest: Data(repeating: 0x77, count: 32),
+                attributeControlDigest: Data(repeating: 0x88, count: 32),
+                artifactDigest: Data(repeating: 0x99, count: 32)
+            )
+            _ = try await authority.prefixControlEvidence(
+                in: layout,
+                prefix: prefix,
+                cacheMode: .automatic
+            ) { footer }
+
+            let preGapCaptureToken: GitWorkspaceAuthorityCaptureToken
+            switch await authority.beginCollection(scopeKey: scopeKey) {
+            case let .success(token): preGapCaptureToken = token
+            case let .failure(reason): return XCTFail("Unexpected beginCollection failure: \(reason)")
+            }
+
+            // Pause a queued retain after incrementing in-flight count but before metadataMonitor installs its token.
+            let gate = ReleasePauseGate()
+            defer { gate.open() }
+            await authority.setBeforeMetadataMonitorRetainForTesting { key in
+                await gate.pauseOnce(for: key)
+            }
+
+            let queuedRetainTask = Task {
+                try await authority.retainMetadataObservation(for: layout)
+            }
+            guard await XCTWaiter.fulfillment(of: [gate.entered], timeout: 5) == .completed else {
+                return XCTFail("Timed out waiting for queued retain before monitor install")
+            }
+
+            // Release the last actually installed external owner while the retain is still queued ahead of monitor install.
+            await authority.setBeforeMetadataMonitorRetainForTesting(nil)
+            await authority.releaseMetadataObservation(ownerToken)
+            XCTAssertEqual(
+                Self.openDirectoryFDCount(matching: gitDirIdentities),
+                0,
+                "All .git directory descriptors close when the last installed owner releases ahead of a queued retain"
+            )
+
+            // Let the queued retain finish installing a fresh watcher.
+            gate.open()
+            let reopenedToken = try await queuedRetainTask.value
+            defer {
+                Task { await authority.releaseMetadataObservation(reopenedToken) }
+            }
+
+            let initialStillCurrent = await authority.isCurrent(initialLease)
+            XCTAssertFalse(
+                initialStillCurrent,
+                "Pre-gap lease must not survive when release overtakes a queued retain before monitor install"
+            )
+            XCTAssertFalse(authority.pendingInitializationAuthorityFenceIsSynchronouslyCurrent(staleFence))
+            XCTAssertNil(authority.withPendingInitializationAuthorityPublicationPermit([staleFence]) { true })
+            if case .success = await authority.currentLease(for: repositoryKey, prefix: prefix) {
+                XCTFail("Queued retain completion must not resurrect pre-gap currentLease")
+            }
+            if case .success = await authority.install(captured.snapshot, capturedUsing: preGapCaptureToken) {
+                XCTFail("Pre-gap collection must not install after queued retain completes")
+            }
+
+            let beforeHit = await authority.snapshotForTesting()
+            let cached = try await authority.prefixControlEvidence(
+                in: layout,
+                prefix: prefix,
+                cacheMode: .automatic
+            ) {
+                XCTFail("Prefix-control cache must survive a queued-retain full-coverage lapse")
+                return footer
+            }
+            XCTAssertEqual(cached, footer)
+            let afterHit = await authority.snapshotForTesting()
+            XCTAssertEqual(afterHit.prefixControlCacheHitCount, beforeHit.prefixControlCacheHitCount + 1)
+            XCTAssertEqual(afterHit.prefixControlPhysicalScanCount, beforeHit.prefixControlPhysicalScanCount)
+
+            await authority.releaseMetadataObservation(reopenedToken)
+            XCTAssertEqual(Self.openDirectoryFDCount(matching: gitDirIdentities), 0)
+        }
+
         func testRevokeReusableSnapshotAdmissionsDoesNotRemoveReplacementAliasInstalledDuringTeardown() async throws {
             let fixture = try ReviewGitRepositoryFixture(name: #function)
             let repoA = try fixture.makeRepository(

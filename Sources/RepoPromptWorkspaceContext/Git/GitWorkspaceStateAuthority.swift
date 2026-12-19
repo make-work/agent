@@ -274,6 +274,11 @@ package actor GitWorkspaceStateAuthority {
     private var inFlightMetadataObservationRetainsByRepository: [GitWorkspaceAuthorityRepositoryKey: Int] = [:]
     private var pendingReusableSnapshotAdmissionCountByRepository: [GitWorkspaceAuthorityRepositoryKey: Int] = [:]
     private var pendingReusableSnapshotAdmissions: [UUID: PendingReusableSnapshotAdmission] = [:]
+    #if DEBUG
+        private var beforeMetadataMonitorRetainForTesting: (
+            @Sendable (GitWorkspaceAuthorityRepositoryKey) async -> Void
+        )?
+    #endif
     private var reusableSnapshotAccessOrdinal: UInt64 = 0
     private var reusableSnapshotEstimatedBytes = 0
     private var reusableSnapshotArtifactBytes: UInt64 = 0
@@ -1629,6 +1634,11 @@ package actor GitWorkspaceStateAuthority {
         let key = GitWorkspaceAuthorityRepositoryKey(layout: layout)
         let paths = Self.metadataPaths(for: layout) + additionalAuthorityPaths
         inFlightMetadataObservationRetainsByRepository[key, default: 0] += 1
+        #if DEBUG
+            if let hook = beforeMetadataMonitorRetainForTesting {
+                await hook(key)
+            }
+        #endif
         let token: GitWorkspaceMetadataMonitor.RetainToken
         do {
             token = try await metadataMonitor.retain(repositoryKey: key, paths: paths) { [weak self] kinds in
@@ -1773,6 +1783,14 @@ package actor GitWorkspaceStateAuthority {
             && pendingReusableSnapshotAdmissionCountByRepository[repositoryKey, default: 0] == 0
     }
 
+    private func hasInstalledFullCoverageToken(
+        for repositoryKey: GitWorkspaceAuthorityRepositoryKey
+    ) -> Bool {
+        activeExternalObservationTokensByRepository[repositoryKey]?.isEmpty == false
+            || pendingReusableSnapshotAdmissionCountByRepository[repositoryKey, default: 0] > 0
+            || reusableSnapshotAliasScopesByRepository[repositoryKey]?.isEmpty == false
+    }
+
     private func detachReusableSnapshotAliases(
         for repositoryKeys: Set<GitWorkspaceAuthorityRepositoryKey>
     ) -> [GitWorkspaceMetadataMonitor.RetainToken] {
@@ -1791,14 +1809,18 @@ package actor GitWorkspaceStateAuthority {
     }
 
     /// Synchronously detaches idle alias coverage and records a full-coverage lapse
-    /// before any suspension point when no real owner, in-flight retain, or pending
-    /// admission remains for this repository.
+    /// before any suspension point. Even while a new retain is queued ahead of monitor
+    /// installation, releasing the last actually installed full-coverage token creates
+    /// a physical `.git` unwatched window and must invalidate pre-gap state first.
     private func detachIdleAliasCoverageAndRecordLapseIfNeeded(
         for repositoryKey: GitWorkspaceAuthorityRepositoryKey
     ) -> [GitWorkspaceMetadataMonitor.RetainToken] {
-        guard isIdleForFullCoverage(repositoryKey: repositoryKey) else { return [] }
-        let tokensToRelease = detachReusableSnapshotAliases(for: [repositoryKey])
-        recordFullCoverageLapseIfNeeded(for: repositoryKey)
+        let tokensToRelease = isIdleForFullCoverage(repositoryKey: repositoryKey)
+            ? detachReusableSnapshotAliases(for: [repositoryKey])
+            : []
+        if !hasInstalledFullCoverageToken(for: repositoryKey) {
+            recordFullCoverageLapseIfNeeded(for: repositoryKey)
+        }
         return tokensToRelease
     }
 
@@ -2141,6 +2163,12 @@ package actor GitWorkspaceStateAuthority {
 
         func metadataMonitorForTesting() -> GitWorkspaceMetadataMonitor {
             metadataMonitor
+        }
+
+        func setBeforeMetadataMonitorRetainForTesting(
+            _ handler: (@Sendable (GitWorkspaceAuthorityRepositoryKey) async -> Void)?
+        ) {
+            beforeMetadataMonitorRetainForTesting = handler
         }
     #endif
 
