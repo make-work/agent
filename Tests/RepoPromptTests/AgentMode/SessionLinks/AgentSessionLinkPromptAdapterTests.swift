@@ -6,6 +6,7 @@ import RepoPromptAIContracts
 import RepoPromptCodexProvider
 @testable import RepoPromptMCPServer
 import RepoPromptSecureStorage
+import RepoPromptSettingsCore
 import RepoPromptShared
 @_spi(TestSupport) @testable import RepoPromptApp
 @testable import RepoPromptDomainRuntime
@@ -2905,6 +2906,101 @@ final class AgentSessionLinkCodexPromptAdapterTests: XCTestCase {
     }
 
     // MARK: Managed-auth recovery replay
+
+    func testCodexAuthRetryPreservesBudgetGuardAcrossRefreshAndRetryWithPaidControl() async throws {
+        let settings = GlobalSettingsStore.shared
+        let previousLimit = settings.automaticLinkTurnLimit()
+        defer {
+            settings.setAutomaticLinkTurnLimit(previousLimit, commit: false)
+            AgentSessionLinkRuntimeBridge.shared.turnBudget.test_resetCachedState()
+        }
+
+        // 1. Unpaid flip during managed-auth refresh (`0 -> 1`): preserved externalInputFence must
+        //    block unpaid replay after refresh without starting a second provider turn.
+        settings.setAutomaticLinkTurnLimit(0, commit: false)
+        let unpaidRefreshFixture = try makeFixture(rejectFirstNativeStartForAuth: true)
+        await unpaidRefreshFixture.authRecovery.setOnRefresh {
+            await MainActor.run { _ = settings.setAutomaticLinkTurnLimit(1, commit: false) }
+        }
+        let unpaidGuard = AgentSessionLinkTurnBudgetWiring.immutableDirectReleaseGuard(dispatchID: nil)
+        let unpaidOwnership = unpaidRefreshFixture.session.beginRunAttempt(source: "test.codex.auth.unpaid.refresh")
+        let unpaidRefreshOutcome = await unpaidRefreshFixture.coordinator.test_sendCodexNativeMessage(
+            session: unpaidRefreshFixture.session,
+            ownership: unpaidOwnership,
+            text: "unpaid auth refresh turn",
+            attachments: [],
+            inputResourcesAreCurrent: unpaidGuard
+        )
+        let unpaidDidRefresh = await unpaidRefreshFixture.authRecovery.didRefresh
+        XCTAssertTrue(unpaidDidRefresh, "First start auth failure must drive real managed-auth refresh")
+        if case .sent = unpaidRefreshOutcome {
+            XCTFail("Unpaid turn must not replay after limit flips during managed-auth refresh")
+        }
+        XCTAssertEqual(unpaidRefreshFixture.startedTurns.count, 1, "Only the rejected first attempt may run; unpaid replay must be blocked")
+        XCTAssertFalse(unpaidRefreshFixture.session.runState.isActive)
+
+        // 2. Unpaid flip inside claimless compatibility retry:
+        //    must abort BEFORE starting the retried provider turn even with no monitoring claim.
+        settings.setAutomaticLinkTurnLimit(0, commit: false)
+        var unpaidCompatibilityRetryRan = false
+        let unpaidRetryFixture = try makeFixture(
+            rejectFirstNativeStartForAuth: true,
+            configureReplacement: { replacement in
+                replacement.beforeCompatibilityRetry = { _ in
+                    unpaidCompatibilityRetryRan = true
+                    settings.setAutomaticLinkTurnLimit(1, commit: false)
+                }
+            }
+        )
+        let unpaidRetryGuard = AgentSessionLinkTurnBudgetWiring.immutableDirectReleaseGuard(dispatchID: nil)
+        let unpaidRetryOwnership = unpaidRetryFixture.session.beginRunAttempt(source: "test.codex.auth.unpaid.retry")
+        let unpaidRetryOutcome = await unpaidRetryFixture.coordinator.test_sendCodexNativeMessage(
+            session: unpaidRetryFixture.session,
+            ownership: unpaidRetryOwnership,
+            text: "unpaid auth compatibility retry turn",
+            attachments: [],
+            inputResourcesAreCurrent: unpaidRetryGuard
+        )
+        let retryDidRefresh = await unpaidRetryFixture.authRecovery.didRefresh
+        XCTAssertTrue(retryDidRefresh)
+        XCTAssertTrue(unpaidCompatibilityRetryRan, "Auth replay must reach the unpaid compatibility retry hook")
+        if case .sent = unpaidRetryOutcome {
+            XCTFail("Unpaid turn must not slip through claimless compatibility retry during auth recovery")
+        }
+        XCTAssertEqual(unpaidRetryFixture.startedTurns.count, 1, "Compatibility retry budget check must abort before startUserTurn")
+        XCTAssertFalse(unpaidRetryFixture.session.runState.isActive)
+
+        // 3. Paid control: even after outer bridge unregisters `dispatchID` and limit flips `0 -> 1`
+        //    during auth refresh, the immutable budget guard permits the paid replay.
+        settings.setAutomaticLinkTurnLimit(0, commit: false)
+        let paidFixture = try makeFixture(
+            rejectFirstNativeStartForAuth: true,
+            configureReplacement: { replacement in
+                replacement.beforeCompatibilityRetry = { _ in }
+            }
+        )
+        await paidFixture.authRecovery.setOnRefresh {
+            await MainActor.run { _ = settings.setAutomaticLinkTurnLimit(1, commit: false) }
+        }
+        let paidDispatchID = "send:codex-auth-paid-\(UUID().uuidString)"
+        AgentSessionLinkTurnBudgetWiring.registerPaidDirectTransaction(paidDispatchID)
+        let paidGuard = AgentSessionLinkTurnBudgetWiring.immutableDirectReleaseGuard(dispatchID: paidDispatchID)
+        AgentSessionLinkTurnBudgetWiring.unregisterPaidDirectTransaction(paidDispatchID)
+        let paidOwnership = paidFixture.session.beginRunAttempt(source: "test.codex.auth.paid.refresh")
+        let paidOutcome = await paidFixture.coordinator.test_sendCodexNativeMessage(
+            session: paidFixture.session,
+            ownership: paidOwnership,
+            text: "paid auth retry turn",
+            attachments: [],
+            inputResourcesAreCurrent: paidGuard
+        )
+        guard case .sent = paidOutcome else {
+            return XCTFail("Paid Codex turn must complete managed-auth replay cleanly, got \(paidOutcome)")
+        }
+        let paidDidRefresh = await paidFixture.authRecovery.didRefresh
+        XCTAssertTrue(paidDidRefresh)
+        XCTAssertEqual(paidFixture.startedTurns.count, 2, "Paid turn must replay once after managed-auth refresh")
+    }
 
     func testProviderSwitchFirstStartAuthRejectionThenManagedReplayConfirmsExactlyOnce() async throws {
         let fixture = try makeFixture(rejectFirstNativeStartForAuth: true)
@@ -6196,6 +6292,26 @@ final class MonitorFakeCodexController: CodexSessionControllerPassiveStubDefault
         )
     }
 
+    @MainActor var beforeCompatibilityRetry: (@MainActor (String) -> Void)?
+
+    @MainActor func startUserTurnWithPreparedPermissions(
+        text: String,
+        attachments: [AgentFileAttachment],
+        model: String?,
+        reasoningEffort: String?,
+        serviceTier: String?,
+        retryText: () throws -> String?
+    ) async throws -> CodexTurnStartReceipt {
+        var accepted = text
+        if let beforeCompatibilityRetry {
+            beforeCompatibilityRetry(text)
+            accepted = try retryText() ?? text
+        }
+        return try await startUserTurn(
+            text: accepted, attachments: attachments, model: model, reasoningEffort: reasoningEffort, serviceTier: serviceTier
+        )
+    }
+
     func startUserTurn(
         text: String,
         attachments _: [AgentFileAttachment],
@@ -6309,9 +6425,15 @@ final class MonitorFakeCodexController: CodexSessionControllerPassiveStubDefault
 
 actor MonitorStubCodexAuthRecovery: CodexManagedAuthRecovering {
     private(set) var didRefresh = false
+    private var onRefresh: (@Sendable () async -> Void)?
+
+    func setOnRefresh(_ handler: (@Sendable () async -> Void)?) {
+        onRefresh = handler
+    }
 
     func refreshManagedAccount() async -> CodexManagedAuthRefreshResult {
         didRefresh = true
+        await onRefresh?()
         return .recovered(account: nil)
     }
 

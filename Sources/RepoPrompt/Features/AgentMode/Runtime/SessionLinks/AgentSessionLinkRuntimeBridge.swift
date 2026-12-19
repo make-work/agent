@@ -294,6 +294,7 @@ final class AgentSessionLinkRuntimeBridge {
     }
 
     let authority: DomainAgentSessionLinkAuthority
+    let turnBudget = AgentSessionLinkTurnBudgetCoordinator()
     var localInputGenerations: [DomainAgentSessionLinkEndpointIdentity: UInt64] = [:]
     var localInputReleaseTasks: [DomainAgentSessionLinkEndpointIdentity: Task<Void, Never>] = [:]
     private(set) weak var host: AgentSessionLinkEndpointHost?
@@ -709,6 +710,7 @@ final class AgentSessionLinkRuntimeBridge {
         self.toolAdvertisementInvalidator = toolAdvertisementInvalidator
         self.now = now
         self.monotonicNow = monotonicNow
+        turnBudget.bind(bridge: self)
         continuityChangeCancellable = NotificationCenter.default.publisher(for: .agentOverseerContinuityDidChange)
             .sink { [weak self] _ in
                 Task { @MainActor [weak self] in await self?.refreshContinuityDiagnostics() }
@@ -1040,6 +1042,7 @@ final class AgentSessionLinkRuntimeBridge {
         guard !isFrozenForTermination else { return }
         intentStore = store
         let mode = await store.persistenceMode
+        turnBudget.configurePersistence(mode: mode)
         // Rechecked after every hop. A bootstrap suspended on the store actor can resume *after* the
         // freeze, and resuming would otherwise install a fresh, unfrozen coordinator and seed it with
         // a launch worklist during shutdown.

@@ -53,6 +53,7 @@ extension CodexAgentModeCoordinator {
         terminalizeRejectedSend: Bool = true,
         autoEffortSelection: AutoEffortTurnSelection? = nil,
         selfCompactDispatchID: AgentSelfCompactionDispatchID? = nil,
+        inputResourcesAreCurrent: @escaping @MainActor () -> Bool = { true },
         file: StaticString = #filePath,
         line: UInt = #line
     ) async -> NativeSendOutcome {
@@ -71,7 +72,8 @@ extension CodexAgentModeCoordinator {
             attachments: attachments, fallbackContext: fallbackContext, stopFence: stopFence,
             attachmentReservationID: attachmentReservationID, policyAlreadyInstalled: policyAlreadyInstalled,
             terminalizeRejectedSend: terminalizeRejectedSend, autoEffortSelection: autoEffortSelection,
-            selfCompactDispatchID: selfCompactDispatchID
+            selfCompactDispatchID: selfCompactDispatchID,
+            inputResourcesAreCurrent: inputResourcesAreCurrent
         )
     }
 }

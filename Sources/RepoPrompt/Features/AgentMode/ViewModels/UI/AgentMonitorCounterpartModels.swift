@@ -2,6 +2,22 @@ import Foundation
 import RepoPromptDomainRuntime
 
 extension AgentMonitorPillProps {
+    /// Derived hold state for one linked pair under an enabled `automaticLinkTurnLimit`.
+    struct TurnBudgetHold: Equatable {
+        let pair: DomainAgentSessionLinkPairKey
+        let used: Int
+        let limit: Int
+        let revision: Int64
+
+        var statusBadgeText: String {
+            "On hold"
+        }
+
+        var detailLabel: String {
+            "\(used) of \(limit) automatic \(limit == 1 ? "turn" : "turns") used"
+        }
+    }
+
     /// One explicit Messages-only grant touching this endpoint.
     /// Carries no status, unread activity, Auto-wake, or snooze state.
     struct MessagesPeer: Equatable, Identifiable {
@@ -71,6 +87,7 @@ extension AgentMonitorPillProps {
         let inbound: Inbound?
         let messagesPeer: MessagesPeer?
         let isUnavailable: Bool
+        let turnBudgetHold: TurnBudgetHold?
 
         var id: UUID {
             peerSessionID
@@ -140,7 +157,14 @@ extension AgentMonitorPillProps {
             if isUnavailable {
                 parts.append(AgentSessionLinkPairEditorCopy.unavailablePeerWarning)
             }
+            if let hold = turnBudgetHold {
+                parts.append("\(hold.statusBadgeText), \(hold.detailLabel)")
+            }
             return parts.joined(separator: ", ")
+        }
+
+        var resumeActionLabel: String {
+            "Resume automatic turns with \(displayName)"
         }
 
         var openActionLabel: String {
@@ -197,6 +221,14 @@ extension AgentMonitorPillProps {
     /// True when this session has any active relationship (outbound, inbound, or Messages-only).
     var hasLinkedCounterparts: Bool {
         !outbound.isEmpty || !inbound.isEmpty || !messagesPeers.isEmpty
+    }
+
+    var heldCounterpartCount: Int {
+        counterparts.count(where: { $0.turnBudgetHold != nil })
+    }
+
+    var hasHeldCounterparts: Bool {
+        !turnBudgetHoldsByPeerSessionID.isEmpty
     }
 
     /// True when the current persistence layer indicates unsaved/pending/failed continuity state.
@@ -276,7 +308,8 @@ extension AgentMonitorPillProps {
                 outbound: out,
                 inbound: inb,
                 messagesPeer: msg,
-                isUnavailable: isUnavailable
+                isUnavailable: isUnavailable,
+                turnBudgetHold: turnBudgetHoldsByPeerSessionID[peerID]
             )
         }
     }

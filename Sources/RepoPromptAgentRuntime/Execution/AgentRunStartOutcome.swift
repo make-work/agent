@@ -346,10 +346,19 @@ package final class AgentRunStartOutcomeRecorder {
     package var recoverRejectedCodexStart: (@MainActor (AgentRunOwnership, String) async -> Void)?
 
     package let allowsStartup: () -> Bool
+    /// Checked inside async runner tasks after the run enters `.running` and releases its pre-start
+    /// scheduling/composer claim. Defaults to `{ true }` so pre-start-only startup guards are never
+    /// re-evaluated after handoff.
+    package let allowsPostStartDispatch: () -> Bool
     private let attemptStarted: ((AgentRunOwnership) -> Void)?
 
-    package init(allowsStartup: @escaping () -> Bool = { true }, attemptStarted: ((AgentRunOwnership) -> Void)? = nil) {
+    package init(
+        allowsStartup: @escaping () -> Bool = { true },
+        allowsPostStartDispatch: @escaping () -> Bool = { true },
+        attemptStarted: ((AgentRunOwnership) -> Void)? = nil
+    ) {
         self.allowsStartup = allowsStartup
+        self.allowsPostStartDispatch = allowsPostStartDispatch
         self.attemptStarted = attemptStarted
     }
 

@@ -3,6 +3,7 @@ import RepoPromptACPProviders
 import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
+import RepoPromptPersistence
 import RepoPromptSecureStorage
 import RepoPromptSettingsCore
 import RepoPromptShared
@@ -497,7 +498,8 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
         saverBehavior: LiveSendEventLog.SaverBehavior = .succeed,
         acpProvider: AgentSessionLinkCapturingACPProvider? = nil,
         claudeSendFailure: NativeAgentRuntimeControllerError? = nil,
-        claudeSupportsPhysicalSend: Bool = false
+        claudeSupportsPhysicalSend: Bool = false,
+        claudeOnStartOrResume: @escaping @Sendable () async -> Void = {}
     ) throws -> Fixture {
         let events = LiveSendEventLog()
         let codexEvents = LifecycleRecorder()
@@ -545,7 +547,8 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
                 events.record(.providerControllerCreated)
                 return LiveSendStubNativeController(
                     supportsPhysicalSend: claudeSupportsPhysicalSend, sendFailure: claudeSendFailure,
-                    onSendEntry: { events.record(.providerSendEntered) }, onSend: { events.record(.providerMessageSent) }
+                    onSendEntry: { events.record(.providerSendEntered) }, onSend: { events.record(.providerMessageSent) },
+                    onStartOrResume: claudeOnStartOrResume
                 )
             },
             acpProviderFactory: { _, _ in acpProvider },
@@ -1769,6 +1772,265 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
         XCTAssertFalse(fixture.events.contains(.providerControllerCreated))
         XCTAssertNil(fixture.session.activeComposerSubmitAttempt)
     }
+
+    func testEnablingTurnLimitDuringDeliveryFlushWithholdsUncheckedProviderStart() async throws {
+        let settings = GlobalSettingsStore.shared
+        let previousLimit = settings.automaticLinkTurnLimit()
+        settings.setAutomaticLinkTurnLimit(0, commit: false)
+        defer {
+            settings.setAutomaticLinkTurnLimit(previousLimit, commit: false)
+            AgentSessionLinkRuntimeBridge.shared.turnBudget.test_installBacking(InMemoryAgentSessionLinkTurnBudgetBacking())
+            AgentSessionLinkRuntimeBridge.shared.turnBudget.test_resetCachedState()
+        }
+
+        let fixture = try makeFixture()
+        // Admitted while limit == 0 (no turn-budget debit), then user enables limit = 1 while
+        // `flushSaveRequired` is awaiting -> durable row is kept, provider start MUST be withheld!
+        fixture.driftHook.duringDeliveryFlush = {
+            settings.setAutomaticLinkTurnLimit(1, commit: false)
+        }
+        let outcome = await send(fixture, request: makeRequest())
+        guard case let .delivered(delivery) = outcome else {
+            return XCTFail("Expected persisted-only delivery when limit enabled mid-flush, got \(outcome)")
+        }
+        XCTAssertEqual(delivery.deliveryState, .persisted)
+        XCTAssertFalse(
+            fixture.events.contains(.providerControllerCreated),
+            "Unchecked send must not launch provider work after turn limit is enabled during flush"
+        )
+        XCTAssertFalse(fixture.events.contains(.providerMessageSent))
+    }
+
+    func testEnablingTurnLimitDuringAsyncProviderStartupWithholdsSend() async throws {
+        let settings = GlobalSettingsStore.shared
+        let previousLimit = settings.automaticLinkTurnLimit()
+        settings.setAutomaticLinkTurnLimit(0, commit: false)
+        defer {
+            settings.setAutomaticLinkTurnLimit(previousLimit, commit: false)
+            AgentSessionLinkRuntimeBridge.shared.turnBudget.test_installBacking(InMemoryAgentSessionLinkTurnBudgetBacking())
+            AgentSessionLinkRuntimeBridge.shared.turnBudget.test_resetCachedState()
+        }
+
+        let provider = AgentSessionLinkCapturingACPProvider(
+            providerID: .antigravity,
+            commandPath: "/usr/bin/false",
+            environment: [:]
+        )
+        let fixture = try makeFixture(acpProvider: provider)
+        fixture.session.selectedAgent = .antigravity
+        var augmentationReached = false
+        fixture.viewModel.test_afterProviderInputAugmentation = {
+            augmentationReached = true
+            // Limit enabled AFTER persistence flush, during async provider startup preparation.
+            settings.setAutomaticLinkTurnLimit(1, commit: false)
+        }
+        defer { fixture.viewModel.test_afterProviderInputAugmentation = nil }
+
+        let outcome = await send(fixture, request: makeRequest())
+        XCTAssertTrue(augmentationReached)
+        guard case let .delivered(delivery) = outcome else {
+            return XCTFail("Expected persisted-only delivery when limit enabled during async startup, got \(outcome)")
+        }
+        XCTAssertEqual(delivery.deliveryState, .persisted)
+        XCTAssertFalse(
+            fixture.events.contains(.providerControllerCreated),
+            "Unchecked send must not launch provider work after turn limit is enabled during async startup"
+        )
+        XCTAssertFalse(fixture.events.contains(.providerMessageSent))
+    }
+
+    func testUnpaidDirectSendClassifiesNewlyEnabledPolicyAndStorageUnavailableAccurately() async throws {
+        let settings = GlobalSettingsStore.shared
+        let previousLimit = settings.automaticLinkTurnLimit()
+        settings.setAutomaticLinkTurnLimit(0, commit: false)
+        defer {
+            settings.setAutomaticLinkTurnLimit(previousLimit, commit: false)
+            AgentSessionLinkRuntimeBridge.shared.turnBudget.test_installBacking(InMemoryAgentSessionLinkTurnBudgetBacking())
+            AgentSessionLinkRuntimeBridge.shared.turnBudget.test_resetCachedState()
+        }
+
+        // 1. Newly enabled limit with unheld pair -> retryable `.targetBusy`, NOT false `.turnBudgetExhausted`.
+        let fixture1 = try makeFixture()
+        let newlyEnabled = await send(fixture1, request: makeRequest(), commit: {
+            settings.setAutomaticLinkTurnLimit(5, commit: false)
+            return .committed
+        })
+        XCTAssertEqual(newlyEnabled, .blocked(.targetBusy))
+        XCTAssertTrue(fixture1.session.items.isEmpty)
+
+        // 2. Storage unavailable while limit is enabled -> `.turnBudgetUnavailable`, NOT `.turnBudgetExhausted`.
+        settings.setAutomaticLinkTurnLimit(0, commit: false)
+        let brokenBacking = InMemoryAgentSessionLinkTurnBudgetBacking()
+        brokenBacking.setInjectedError(OverseerTurnUsageError.incompatibleSchema)
+        let coordinator = AgentSessionLinkRuntimeBridge.shared.turnBudget
+        coordinator.test_installBacking(brokenBacking)
+        let fixture2 = try makeFixture()
+        let pair2 = try XCTUnwrap(DomainAgentSessionLinkPairKey(Self.observerEndpoint.sessionID, fixture2.candidate.sessionID))
+        let unavailable = await send(fixture2, request: makeRequest(), commit: {
+            settings.setAutomaticLinkTurnLimit(2, commit: false)
+            _ = await coordinator.checkCapacityBeforeCutoff(pair: pair2)
+            return .committed
+        })
+        XCTAssertEqual(unavailable, .blocked(.turnBudgetUnavailable))
+        XCTAssertTrue(fixture2.session.items.isEmpty)
+    }
+
+    func testRealCompactPropagatesTurnBudgetRefusalsAndWithholdsUncheckedStartup() async throws {
+        let settings = GlobalSettingsStore.shared
+        let previousLimit = settings.automaticLinkTurnLimit()
+        settings.setAutomaticLinkTurnLimit(0, commit: false)
+        defer {
+            settings.setAutomaticLinkTurnLimit(previousLimit, commit: false)
+            AgentSessionLinkRuntimeBridge.shared.turnBudget.test_installBacking(InMemoryAgentSessionLinkTurnBudgetBacking())
+            AgentSessionLinkRuntimeBridge.shared.turnBudget.test_resetCachedState()
+        }
+
+        let compactRequest = AgentSessionLinkCompactRequest(
+            linkID: UUID(),
+            linkGeneration: 1,
+            observerEndpoint: Self.observerEndpoint,
+            observerDisplayName: "Observer"
+        )
+
+        // 1. Real `agentSessionLinkPerformCompact` propagates `.turnBudgetExhausted` and `.turnBudgetUnavailable`
+        //    directly from `commitAuthorization` (never collapsing them to `.linkRevoked`).
+        for expected in [AgentSessionLinkSendCommitOutcome.turnBudgetExhausted, .turnBudgetUnavailable] {
+            let fixture = try makeFixture()
+            fixture.session.providerSessionID = "claude-live-session"
+            let outcome = await fixture.viewModel.linkExecutionRuntime.agentSessionLinkPerformCompact(
+                to: fixture.candidate,
+                request: compactRequest,
+                liveness: { Self.liveLiveness },
+                commitAuthorization: { expected }
+            )
+            XCTAssertEqual(outcome, .blocked(expected.refusal))
+            XCTAssertTrue(fixture.session.items.isEmpty)
+            XCTAssertFalse(fixture.events.contains(.providerControllerCreated))
+        }
+
+        /// 2. Enabling turn limit POST-flush inside Claude's async startup task (after recorder acceptance
+        ///    and lease acquire, at `.providerInitializationStarted`) withholds the `/compact` write cleanly.
+        func installRoutedClaudeRunService(_ fixture: Fixture) {
+            fixture.viewModel.test_initializeRunService(
+                connectionPolicyInstaller: { _, _, _, _, _, _, _, runID, _, _, _, _, _ in
+                    if let runID { await MCPRoutingWaiter.notifyRouted(runID: runID) }
+                },
+                expectedPIDPolicyArmer: { _ in true }
+            )
+            let connectionID = UUID()
+            let endpoint = fixture.candidate.domainEndpoint
+            fixture.viewModel.test_agentSessionLinkAuthoritativeRunCatalogRouteToken = { runID, windowID, tabID in
+                guard windowID == endpoint.windowID, tabID == endpoint.tabID else { return nil }
+                return .init(
+                    runID: runID, observerEndpoint: endpoint, connectionID: connectionID,
+                    routingAuthorityGeneration: 1, connectionLifecycleGeneration: 1
+                )
+            }
+            fixture.viewModel.test_agentSessionLinkCurrentRunCatalogRouteToken = { token, tabID in
+                token.connectionID == connectionID && tabID == endpoint.tabID
+            }
+        }
+
+        // 2. Enabling turn limit POST-flush inside `sendClaudeNativeMessage` during controller
+        //    startup (`startOrResume`, with matching `live-send-stub` session ID so refusal is
+        //    strictly the budget guard, not a session-ID mismatch!) withholds `/compact` silently
+        //    with zero error rows.
+        var controlCheckHit = false
+        let asyncCompactFixture = try makeFixture(
+            claudeSupportsPhysicalSend: true,
+            claudeOnStartOrResume: {
+                await MainActor.run {
+                    controlCheckHit = true
+                    settings.setAutomaticLinkTurnLimit(1, commit: false)
+                }
+            }
+        )
+        installRoutedClaudeRunService(asyncCompactFixture)
+        asyncCompactFixture.session.providerSessionID = "live-send-stub"
+        let asyncCompactOutcome = await asyncCompactFixture.viewModel.linkExecutionRuntime.agentSessionLinkPerformCompact(
+            to: asyncCompactFixture.candidate,
+            request: compactRequest,
+            liveness: { Self.liveLiveness },
+            commitAuthorization: { .committed }
+        )
+        await asyncCompactFixture.session.agentTask?.value
+        XCTAssertTrue(controlCheckHit, "Expected Claude compact to reach final controlCommandRefusal check")
+        if case .delivered = asyncCompactOutcome {
+            XCTAssertFalse(
+                asyncCompactFixture.events.contains(.providerMessageSent),
+                "Unchecked Claude compact must abort before controller.sendUserMessage when limit flips during controlCommandRefusal"
+            )
+            XCTAssertTrue(
+                asyncCompactFixture.session.items.filter { $0.kind == .error }.isEmpty,
+                "Budget withdrawal must abort silently as .superseded, never via a session-ID mismatch error row"
+            )
+        } else {
+            XCTFail("Expected durable delivery for post-flush compact, got \(asyncCompactOutcome)")
+        }
+
+        // 2b. Paid Claude compact completes through controller.sendUserMessage even after outer transaction
+        //     releases its composer claim and unregisters `dispatchID`.
+        settings.setAutomaticLinkTurnLimit(1, commit: false)
+        let paidCompactFixture = try makeFixture(claudeSupportsPhysicalSend: true)
+        installRoutedClaudeRunService(paidCompactFixture)
+        paidCompactFixture.session.providerSessionID = "live-send-stub"
+        let paidCompactDispatchID = "compact:paid-claude-\(UUID().uuidString)"
+        AgentSessionLinkTurnBudgetWiring.registerPaidDirectTransaction(paidCompactDispatchID)
+        var paidCompactRequest = compactRequest
+        paidCompactRequest.turnBudgetDispatchID = paidCompactDispatchID
+        _ = await paidCompactFixture.viewModel.linkExecutionRuntime.agentSessionLinkPerformCompact(
+            to: paidCompactFixture.candidate,
+            request: paidCompactRequest,
+            liveness: { Self.liveLiveness },
+            commitAuthorization: { .committed }
+        )
+        AgentSessionLinkTurnBudgetWiring.unregisterPaidDirectTransaction(paidCompactDispatchID)
+        try await AsyncTestWait.waitUntil("paid Claude compact sends /compact") {
+            paidCompactFixture.events.contains(.providerMessageSent)
+        }
+        await paidCompactFixture.viewModel.runService.cancelRun(
+            tabID: paidCompactFixture.tabID, session: paidCompactFixture.session, completion: .terminalTeardownCompleted
+        )
+
+        // 3. Same post-recorder Claude async startup guard for ordinary `send` (unpaid aborts; paid completes
+        //    even after outer bridge unregisters `dispatchID` before `agentTask` finishes).
+        settings.setAutomaticLinkTurnLimit(0, commit: false)
+        let unpaidSendFixture = try makeFixture(claudeSupportsPhysicalSend: true)
+        installRoutedClaudeRunService(unpaidSendFixture)
+        var sendBoundaryHit = false
+        unpaidSendFixture.viewModel.runService.testAtClaudeStartupBoundary = { boundary in
+            if boundary == .providerInitializationStarted {
+                sendBoundaryHit = true
+                settings.setAutomaticLinkTurnLimit(1, commit: false)
+            }
+        }
+        defer { unpaidSendFixture.viewModel.runService.testAtClaudeStartupBoundary = nil }
+        _ = await send(unpaidSendFixture, request: makeRequest())
+        await unpaidSendFixture.session.agentTask?.value
+        XCTAssertTrue(sendBoundaryHit)
+        XCTAssertFalse(
+            unpaidSendFixture.events.contains(.providerMessageSent),
+            "Unchecked Claude send must abort before controller.sendUserMessage when limit is enabled during async startup"
+        )
+
+        // Paid Claude send: even if outer bridge unregisters `dispatchID` before `agentTask` completes,
+        // the immutable guard keeps the paid send authorized through controller.sendUserMessage.
+        settings.setAutomaticLinkTurnLimit(1, commit: false)
+        let paidSendFixture = try makeFixture(claudeSupportsPhysicalSend: true)
+        installRoutedClaudeRunService(paidSendFixture)
+        let paidDispatchID = "send:paid-claude-\(UUID().uuidString)"
+        AgentSessionLinkTurnBudgetWiring.registerPaidDirectTransaction(paidDispatchID)
+        var paidRequest = makeRequest()
+        paidRequest.turnBudgetDispatchID = paidDispatchID
+        _ = await send(paidSendFixture, request: paidRequest)
+        AgentSessionLinkTurnBudgetWiring.unregisterPaidDirectTransaction(paidDispatchID)
+        try await AsyncTestWait.waitUntil("paid Claude send dispatches to provider") {
+            paidSendFixture.events.contains(.providerMessageSent)
+        }
+        await paidSendFixture.viewModel.runService.cancelRun(
+            tabID: paidSendFixture.tabID, session: paidSendFixture.session, completion: .terminalTeardownCompleted
+        )
+    }
 }
 
 // MARK: - Event log
@@ -1858,6 +2120,7 @@ private actor LiveSendStubNativeController: NativeAgentRuntimeControlling {
 
     private let onSend: @Sendable () -> Void
     private let onSendEntry: @Sendable () -> Void
+    private let onStartOrResume: @Sendable () async -> Void
     private let sendFailure: NativeAgentRuntimeControllerError?
     private let supportsPhysicalSend: Bool
     private let continuation: AsyncStream<NativeAgentRuntimeEvent>.Continuation
@@ -1865,12 +2128,14 @@ private actor LiveSendStubNativeController: NativeAgentRuntimeControlling {
 
     init(
         supportsPhysicalSend: Bool = false, sendFailure: NativeAgentRuntimeControllerError? = nil,
-        onSendEntry: @escaping @Sendable () -> Void = {}, onSend: @escaping @Sendable () -> Void = {}
+        onSendEntry: @escaping @Sendable () -> Void = {}, onSend: @escaping @Sendable () -> Void = {},
+        onStartOrResume: @escaping @Sendable () async -> Void = {}
     ) {
         self.supportsPhysicalSend = supportsPhysicalSend
         self.sendFailure = sendFailure
         self.onSendEntry = onSendEntry
         self.onSend = onSend
+        self.onStartOrResume = onStartOrResume
         (stream, continuation) = AsyncStream.makeStream()
         if !supportsPhysicalSend { continuation.finish() }
     }
@@ -1896,6 +2161,7 @@ private actor LiveSendStubNativeController: NativeAgentRuntimeControlling {
         effortLevel _: NativeAgentRuntimeEffortLevel?,
         systemPromptOverride _: String?
     ) async throws -> NativeAgentRuntimeSessionRef {
+        await onStartOrResume()
         configuration.replaceProcess()
         active = supportsPhysicalSend
         return NativeAgentRuntimeSessionRef(sessionID: "live-send-stub")

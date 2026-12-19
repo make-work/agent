@@ -14,7 +14,7 @@ extension AgentSessionLinkRuntimeBridge {
     /// Explicit UI-only opt-in, exact-incarnation scoped and intentionally not persisted.
     @MainActor
     final class ReadOnlyApprovalState {
-        fileprivate var tokens: [DomainAgentSessionLinkEndpointIdentity: UUID] = [:]
+        var tokens: [DomainAgentSessionLinkEndpointIdentity: UUID] = [:]
         fileprivate var tasks: Set<DomainAgentSessionLinkEndpointIdentity> = []
     }
 
@@ -332,24 +332,9 @@ extension AgentSessionLinkRuntimeBridge {
     ) async -> AgentSessionLinkInteractionDisposition {
         guard !isFrozenForTermination else { return .shuttingDown }
         guard let host else { return .denied }
-        let lease = target.lease
-        let outcome = await host.agentSessionLinkRespondToPendingInteraction(
-            for: target.candidate,
-            request: request,
-            authorize: { [weak self] in
-                guard let self else { return false }
-                guard await managementLeaseIsStillAuthorized(lease) else { return false }
-                if request.readOnlyAutoApproval {
-                    guard let readOnlyApprovalToken,
-                          readOnlyApprovalState.tokens[lease.observer] == readOnlyApprovalToken else { return false }
-                }
-                return true
-            }
+        return await AgentSessionLinkTurnBudgetWiring.runInteractionResponse(
+            bridge: self, host: host, target: target, request: request, readOnlyApprovalToken: readOnlyApprovalToken
         )
-        if case .submitted = outcome {
-            recordInstruction(lease, at: now())
-        }
-        return .responded(outcome)
     }
 
     /// Final fence for one management operation: the lease re-validated inside the authority (exact

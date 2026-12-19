@@ -142,14 +142,32 @@ package final class AgentSessionRunContinuationRuntime {
                 retireDisownedSchedule(session)
                 return
             }
-            let outcome = AgentRunStartOutcomeRecorder(allowsStartup: {
-                !Task.isCancelled && !owner.isRetiring && !owner.hasReleasedWriterClaims
+            var postStartInputChecks: [() -> Bool] = []
+            let postStartIsCurrent: () -> Bool = {
+                !owner.isRetiring && !owner.hasReleasedWriterClaims
                     && membership != nil && owner.membership(of: session)?.identity == membership
-                    && session.scheduledACPFollowUp?.id == scheduled.id && stopFence.permitsStart(of: session)
-            })
+                    && stopFence.permitsStart(of: session)
+                    && postStartInputChecks.allSatisfy { $0() }
+            }
+            let outcome = AgentRunStartOutcomeRecorder(
+                allowsStartup: {
+                    !Task.isCancelled && postStartIsCurrent()
+                        && session.scheduledACPFollowUp?.id == scheduled.id
+                },
+                allowsPostStartDispatch: postStartIsCurrent
+            )
             var revoked = false
             if outcome.allowsStartup() {
                 if let current = recomposeACPManagedFollowUpIfNeeded(instruction, session: session, owner: owner) {
+                    postStartInputChecks = (current.acpManagedContext?.segments ?? []).compactMap { segment in
+                        let managed = segment.managed
+                        let admission = segment.runtimeInputAdmission
+                        guard managed != nil || admission != nil else { return nil }
+                        return {
+                            managed.map { session.admitsManagedACPSteering($0) } != false
+                                && admission?.isCurrent() != false
+                        }
+                    }
                     if current.acpManagedContext != nil {
                         let delivery = AgentACPSteeringAttemptLedger.InitialDelivery { [weak self, weak session, weak owner] sent in
                             guard !sent, let self, let session, let owner, !owner.hasReleasedWriterClaims,
@@ -471,9 +489,13 @@ package final class AgentSessionRunContinuationRuntime {
         let rollback = owner.turnTiming.recordAgentTurnUserAnchor(for: session, userItem: row)
         session.appendItem(row)
         let candidate = session.registerLocalComposerCandidate(itemID: row.id, at: session.items.count - 1)
-        let outcome = AgentRunStartOutcomeRecorder(allowsStartup: {
-            !Task.isCancelled && !owner.isRetiring && isCurrent() && fence.permitsStart(of: session)
-        })
+        let postStartIsCurrent: () -> Bool = {
+            !owner.isRetiring && isCurrent() && fence.permitsStart(of: session)
+        }
+        let outcome = AgentRunStartOutcomeRecorder(
+            allowsStartup: { !Task.isCancelled && postStartIsCurrent() },
+            allowsPostStartDispatch: postStartIsCurrent
+        )
         var settleFiles: ((Bool) -> Void)?
         if !turn.attachments.isEmpty {
             outcome.onQueuedFileReservation = { id in

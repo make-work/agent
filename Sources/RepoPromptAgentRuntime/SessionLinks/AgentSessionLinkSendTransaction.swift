@@ -50,6 +50,8 @@ package struct AgentSessionLinkSendRequest: Equatable {
     package var framing: AgentSessionLinkMessageFraming = .coordination
     /// Queued sends retain their admission-time Stop fence across every drain suspension.
     package var startStopFence: AgentRunStartStopFence?
+    /// Exact reservation-bound turn-budget logical dispatch ID, set by the bridge when authorizing.
+    package var turnBudgetDispatchID: String?
 
     /// Canonical session UUID of the granted observer incarnation. Attribution and the provider
     /// envelope are session-scoped by design; only the fences need the full identity.
@@ -73,7 +75,8 @@ package struct AgentSessionLinkSendRequest: Equatable {
         message: String,
         workflow: AgentWorkflowDefinition?,
         framing: AgentSessionLinkMessageFraming = .coordination,
-        startStopFence: AgentRunStartStopFence? = nil
+        startStopFence: AgentRunStartStopFence? = nil,
+        turnBudgetDispatchID: String? = nil
     ) {
         self.linkID = linkID
         self.linkGeneration = linkGeneration
@@ -83,6 +86,7 @@ package struct AgentSessionLinkSendRequest: Equatable {
         self.workflow = workflow
         self.framing = framing
         self.startStopFence = startStopFence
+        self.turnBudgetDispatchID = turnBudgetDispatchID
     }
 }
 
@@ -97,6 +101,8 @@ package struct AgentSessionLinkCompactRequest: Equatable {
     package let observerEndpoint: DomainAgentSessionLinkEndpointIdentity
     /// Observer name captured at request time, persisted with the attribution row.
     package let observerDisplayName: String?
+    /// Exact reservation-bound turn-budget logical dispatch ID, set by the bridge when authorizing.
+    package var turnBudgetDispatchID: String?
 
     package var observerSessionID: UUID {
         observerEndpoint.sessionID
@@ -114,12 +120,14 @@ package struct AgentSessionLinkCompactRequest: Equatable {
         linkID: UUID,
         linkGeneration: UInt64,
         observerEndpoint: DomainAgentSessionLinkEndpointIdentity,
-        observerDisplayName: String?
+        observerDisplayName: String?,
+        turnBudgetDispatchID: String? = nil
     ) {
         self.linkID = linkID
         self.linkGeneration = linkGeneration
         self.observerEndpoint = observerEndpoint
         self.observerDisplayName = observerDisplayName
+        self.turnBudgetDispatchID = turnBudgetDispatchID
     }
 }
 
@@ -178,6 +186,8 @@ package enum AgentSessionLinkSendCommitOutcome: Equatable {
     case managementRevoked
     case unknownReservation
     case shuttingDown
+    case turnBudgetExhausted
+    case turnBudgetUnavailable
 
     package init(_ disposition: DomainAgentSessionLinkSendCommitDisposition) {
         switch disposition {
@@ -194,6 +204,8 @@ package enum AgentSessionLinkSendCommitOutcome: Equatable {
         switch self {
         case .shuttingDown: .shuttingDown
         case .managementRevoked: .managementRevoked
+        case .turnBudgetExhausted: .turnBudgetExhausted
+        case .turnBudgetUnavailable: .turnBudgetUnavailable
         case .committed, .linkRevoked, .unknownReservation: .linkRevoked
         }
     }
@@ -258,6 +270,10 @@ package enum AgentSessionLinkSendFailure: String, Equatable, Error {
     /// RepoPrompt could not learn whether the provider accepted the managed `steer`. The attributed
     /// row may still be in flight, so the key is spent and the target must be read before retrying.
     case steerUnconfirmed = "steer_unconfirmed"
+    /// The linked pair reached its configured automatic turn limit. Wait for the user to resume.
+    case turnBudgetExhausted = "turn_budget_exhausted"
+    /// Automatic turn budget storage or schema is unavailable while a positive limit is enabled.
+    case turnBudgetUnavailable = "turn_budget_unavailable"
 
     package init(_ reason: AgentSessionLinkDeliveryReadiness.BlockReason) {
         switch reason {
@@ -330,7 +346,8 @@ package enum AgentSessionLinkSendFailure: String, Equatable, Error {
              .endpointPostTarget, .endpointPostWindow, .endpointPostReadiness,
              .linkRevoked, .persistenceIndeterminate, .targetRestoreUnavailable, .targetCreationIncomplete,
              .workflowUnavailable, .shuttingDown, .managementRevoked, .steerUnconfirmed, .notSupported, .targetStopped, .targetSubscriptionReadOnly,
-             .providerSwitchUnconfirmed, .providerHandoverDoesNotFit, .providerHandoverNeedsReview:
+             .providerSwitchUnconfirmed, .providerHandoverDoesNotFit, .providerHandoverNeedsReview,
+             .turnBudgetExhausted, .turnBudgetUnavailable:
             false
         }
     }
@@ -403,6 +420,12 @@ package enum AgentSessionLinkSendFailure: String, Equatable, Error {
         case .steerUnconfirmed:
             "RepoPrompt could not confirm whether the provider accepted the steer. This "
                 + "idempotency_key is spent. Read the session before steering again."
+        case .turnBudgetExhausted:
+            "This linked pair reached its automatic turn limit and is on hold. Wait for the user "
+                + "to click Resume in either session's link inspector or send a message before trying again."
+        case .turnBudgetUnavailable:
+            "Automatic turn limit storage is unavailable. Wait for the user to resolve the "
+                + "storage warning or disable the limit in Settings."
         }
     }
 }

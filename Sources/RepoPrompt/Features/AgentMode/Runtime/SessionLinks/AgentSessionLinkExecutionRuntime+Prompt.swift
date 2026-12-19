@@ -871,6 +871,9 @@ extension AgentSessionLinkExecutionRuntime {
             else { return false }
             return agentSessionLinkAutoWakeRoute(session, refusalPhase: attempt.phase) == .waitingContinuation
         }()
+        let messagePolicy = AgentSessionLinkTurnBudgetWiring.messagePolicyForClaim(
+            session: session, effectiveID: effectiveID, periodicAttempt: periodicAttempt
+        )
         return agentSessionLinkPromptClaimStore.claimOutcome(
             dispatchID: effectiveID,
             epoch: context.epoch,
@@ -880,8 +883,10 @@ extension AgentSessionLinkExecutionRuntime {
             allowsClaimlessAutoWake: periodicAttempt != nil,
             routineQuietMode: routineQuietMode,
             requiredOverseerMessageOccurrence: requiredOverseerMessageOccurrence(for: session, autoWakeID: effectiveID.autoWakeID),
-            allowsOverseerMessages: !session.isExcludedFromOverseerMessages,
+            allowsOverseerMessages: messagePolicy.allowsOverseerMessages,
             allowsPeerMessages: !isWaitingContinuationWake,
+            allowedOverseerMessageSourceSessionID: messagePolicy.allowedSourceSessionID,
+            isManualAutoWake: messagePolicy.isManualAutoWake,
             decorateLocalInputs: { baseline in
                 #if DEBUG
                     if let decorate = self.test_agentSessionLinkLocalInputDecoration { return decorate(baseline) }
@@ -1320,11 +1325,19 @@ extension AgentSessionLinkExecutionRuntime {
         }
         let finalized = preparedClaim ?? claim
         let provenMode = preparedClaim?.routineQuietMode
+        let effectiveReleaseID = agentSessionLinkEffectiveDispatchID(for: session, dispatchID: dispatchID)
+        let releaseMessagePolicy = AgentSessionLinkTurnBudgetWiring.messagePolicyForClaim(
+            session: session, effectiveID: effectiveReleaseID,
+            periodicAttempt: session.oversight.pendingAutoWake.flatMap { $0.isPeriodic && $0.wakeID == effectiveReleaseID.autoWakeID ? $0 : nil }
+        )
         var released = AgentSessionLinkProviderInputRelease.handoff(
             original: finalized, proof: proof,
-            allowsOverseerMessages: sessions[session.tabID] === session && !session.isExcludedFromOverseerMessages,
+            allowsOverseerMessages: sessions[session.tabID] === session && releaseMessagePolicy.allowsOverseerMessages,
             isOverseerMessageStillAuthorized: { message in
-                session.oversight.overseerMessageOwners[message.occurrence] == nil
+                guard releaseMessagePolicy.allowedSourceSessionID == nil
+                    || message.sourceEndpoint.sessionID == releaseMessagePolicy.allowedSourceSessionID
+                else { return false }
+                return session.oversight.overseerMessageOwners[message.occurrence] == nil
                     && self.overseerMessageLinkStillAuthorized(
                         message,
                         for: session,
@@ -1408,12 +1421,13 @@ extension AgentSessionLinkExecutionRuntime {
         else { throw CancellationError() }
         let context = agentSessionLinkPromptContext(for: session)
         let isWaitingContinuation = isWaitingContinuationDispatch(session, dispatchID: dispatchID)
+        let msgPolicy = AgentSessionLinkTurnBudgetWiring.messagePolicyForPendingClaim(session: session, claim: claim)
         let current = context.map {
             agentSessionLinkPromptClaimStore.canRetryPendingClaim(
-                claim,
-                context: $0,
-                allowsOverseerMessages: !session.isExcludedFromOverseerMessages,
-                allowsPeerMessages: !isWaitingContinuation
+                claim, context: $0,
+                allowsOverseerMessages: msgPolicy.allowsOverseerMessages,
+                allowsPeerMessages: !isWaitingContinuation,
+                allowedOverseerMessageSourceSessionID: msgPolicy.allowedSourceSessionID
             )
         } ?? false
         // Only an already acquired periodic turn has independent input after losing its lane batch.
@@ -1469,9 +1483,9 @@ extension AgentSessionLinkExecutionRuntime {
             allowsOverseerMessages: allowsOverseerMessages,
             isOverseerMessageStillAuthorized: { message in
                 guard self.overseerMessageLinkStillAuthorized(
-                    message,
-                    for: session,
-                    isWaitingContinuation: isWaitingContinuation
+                    message, for: session, isWaitingContinuation: isWaitingContinuation
+                ), AgentSessionLinkTurnBudgetWiring.allowsMessageAtBaselineHandoff(
+                    session: session, claim: claim, message: message, accepted: accepted
                 ) else { return false }
                 // An accepted replay has already removed this occurrence from the queue.
                 if accepted { return true }

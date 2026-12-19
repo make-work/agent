@@ -169,6 +169,12 @@ struct AgentMonitorPill: View {
                     }
                     .foregroundStyle(.secondary)
                 }
+                if props.hasHeldCounterparts {
+                    Image(systemName: "pause.circle.fill")
+                        .font(fontPreset.swiftUIFont(sizeAtNormal: 10, weight: .semibold))
+                        .foregroundStyle(.orange)
+                        .accessibilityHidden(true)
+                }
                 Image(systemName: "chevron.down")
                     .font(fontPreset.swiftUIFont(sizeAtNormal: 9, weight: .semibold))
             }
@@ -334,6 +340,13 @@ struct AgentMonitorPopoverView: View {
                     if props.isOverseer, let pending = props.pendingUpdates, !pending.isEmpty {
                         Divider()
                         pendingUpdatesSection
+                    }
+                    if let turnBudgetWarning = props.turnBudgetWarning {
+                        Divider()
+                        Label(turnBudgetWarning, systemImage: "exclamationmark.triangle")
+                            .font(fontPreset.swiftUIFont(sizeAtNormal: 10))
+                            .foregroundStyle(.orange)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                     if hasPersistenceContent {
                         Divider()
@@ -591,11 +604,38 @@ struct AgentMonitorPopoverView: View {
                     },
                     onMarkSeen: { outbound in markSeen(outbound) },
                     onSetLaneAutoWake: { outbound, enabled in setLaneAutoWake(outbound, enabled: enabled) },
-                    onMutateSnooze: { outbound, command in mutateAutoWakeSnooze(outbound, command: command) }
+                    onMutateSnooze: { outbound, command in mutateAutoWakeSnooze(outbound, command: command) },
+                    onResumeTurnBudget: { target, hold in resumeTurnBudget(counterpart: target, hold: hold) }
                 )
                 if AgentMonitorLaneGrouping.drawsSeparator(afterLaneAt: index, of: rows.count) {
                     laneBlockSeparator
                 }
+            }
+        }
+    }
+
+    private func resumeTurnBudget(
+        counterpart: AgentMonitorPillProps.Counterpart,
+        hold: AgentMonitorPillProps.TurnBudgetHold
+    ) {
+        let rowKey = counterpart.rowKey
+        guard !busyRowKeys.contains(rowKey) else { return }
+        busyRowKeys.insert(rowKey)
+        rowFeedbackByRowKey.removeValue(forKey: rowKey)
+        Task { @MainActor in
+            defer { busyRowKeys.remove(rowKey) }
+            let outcome = await AgentSessionLinkRuntimeBridge.shared.resumeTurnBudget(
+                pair: hold.pair,
+                expectedRevision: hold.revision,
+                expectedUsed: hold.used
+            )
+            switch outcome {
+            case .resumed, .disabled:
+                break
+            case .stale:
+                setRowFeedback(rowKey, .notice("Turn budget state changed before Resume applied; view refreshed."))
+            case .unavailable:
+                setRowFeedback(rowKey, .failure("Could not reset turn usage right now. Automatic turns remain paused."))
             }
         }
     }

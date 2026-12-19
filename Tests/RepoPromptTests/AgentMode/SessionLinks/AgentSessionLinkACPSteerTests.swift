@@ -3135,6 +3135,58 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
         _ = await headTask.value
     }
 
+    func testScheduledACPFollowUpCompletesAfterScheduleCleanupWithTurnLimitOff() async throws {
+        let settings = GlobalSettingsStore.shared
+        let previousLimit = settings.automaticLinkTurnLimit()
+        settings.setAutomaticLinkTurnLimit(0, commit: false)
+        defer {
+            settings.setAutomaticLinkTurnLimit(previousLimit, commit: false)
+            AgentSessionLinkRuntimeBridge.shared.turnBudget.test_resetCachedState()
+        }
+
+        let fixture = try await makeRealFixture(providerID: .antigravity)
+        let vm = fixture.viewModel
+        let session = fixture.session
+        let tabID = session.tabID
+
+        vm.submitUserTurn(text: "Antigravity Prompt 1", tabID: tabID)
+        _ = try await fixture.scheduler.waitForPrompt(1)
+
+        // Hold scheduled follow-up until Prompt 1 completes, then verify schedule cleanup
+        // (`session.scheduledACPFollowUp == nil`) does NOT cancel the queued successor turn.
+        let followUpEntered = expectation(description: "scheduled follow-up entered")
+        var releaseFollowUp: CheckedContinuation<Void, Never>?
+        vm.runtimeSessionStore.continuation.test_beforeScheduledACPFollowUpStart = {
+            vm.runtimeSessionStore.continuation.test_beforeScheduledACPFollowUpStart = nil
+            followUpEntered.fulfill()
+            await withCheckedContinuation { releaseFollowUp = $0 }
+        }
+        defer { vm.runtimeSessionStore.continuation.test_beforeScheduledACPFollowUpStart = nil }
+
+        let queuedSuccessor = AgentRunPendingInstruction(
+            providerText: "Queued Successor After Cleanup",
+            localDraftText: "Queued Successor After Cleanup",
+            stopFence: AgentRunStartStopFence(session: session)
+        )
+        session.pendingInstructions.append(queuedSuccessor)
+        fixture.scheduler.complete(1, stopReason: "end_turn")
+        await fulfillment(of: [followUpEntered], timeout: 4.0)
+        releaseFollowUp?.resume()
+
+        try await AsyncTestWait.waitUntil("scheduledACPFollowUp cleared before prompt completion", timeout: 4.0) {
+            session.scheduledACPFollowUp == nil
+        }
+        let prompt2 = try await fixture.scheduler.waitForPrompt(2)
+        XCTAssertTrue(
+            prompt2.text.contains("Queued Successor After Cleanup"),
+            "Queued ACP follow-up must not be cancelled after scheduledACPFollowUp clears with turn limit off"
+        )
+        fixture.scheduler.complete(2, stopReason: "end_turn")
+        try await AsyncTestWait.waitUntil("Queued ACP successor completes", timeout: 4.0) {
+            session.runState == .completed
+        }
+    }
+
     func testTypedRolloverPreservesManagedProvenanceForSubsequentInterrupt() async throws {
         let fixture = try await makeRealFixture(providerID: .openCode)
         let vm = fixture.viewModel

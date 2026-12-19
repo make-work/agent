@@ -523,6 +523,7 @@ extension AgentSessionLinkRuntimeBridge {
     /// removed, and a disk failure there is recorded as a warning rather than pretending the deletion
     /// rolled back.
     func handleCommittedSessionDeletion(_ sessionID: UUID, origin: AgentSessionDeletionOrigin, fileRemoved: Bool?) async {
+        turnBudget.noteSessionDeleted(sessionID)
         launchDemandIDs = launchDemandIDs.filter { !$0.key.touches(sessionID: sessionID) }
         creatorNames.remove(sessionID)
         host?.agentSessionLinkPublishCreatorNames(creatorNames.snapshot)

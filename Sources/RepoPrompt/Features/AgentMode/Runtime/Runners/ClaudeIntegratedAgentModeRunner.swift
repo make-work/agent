@@ -300,6 +300,7 @@ final class ClaudeIntegratedAgentModeRunner {
             ? initialUserItemID
             : nil
         let queuedDelivery = startOutcome?.installQueuedClaudeDelivery()
+        let allowsStartup = startOutcome?.allowsPostStartDispatch
         session.agentTask = Task { [weak self, weak session, weak startOutcome, hooks] in
             var attempted = false
             defer { queuedDelivery?(attempted) }
@@ -329,6 +330,7 @@ final class ClaudeIntegratedAgentModeRunner {
             guard await admitStartupLease(
                 session: session, receipt: receipt, ownership: ownership, runID: runID,
                 providerLaunchInput: providerLaunchInput,
+                allowsStartup: allowsStartup,
                 listener: listener, subscription: subscription, lease: lease, acquired: false,
                 attachmentReservationID: attachmentReservationID,
                 recordsHandoff: recordsHandoff
@@ -339,6 +341,7 @@ final class ClaudeIntegratedAgentModeRunner {
                     guard await self.admitStartupLease(
                         session: session, receipt: receipt, ownership: ownership, runID: runID,
                         providerLaunchInput: providerLaunchInput,
+                        allowsStartup: allowsStartup,
                         listener: listener, subscription: subscription, lease: lease, acquired: true,
                         attachmentReservationID: attachmentReservationID,
                         recordsHandoff: recordsHandoff
@@ -373,6 +376,7 @@ final class ClaudeIntegratedAgentModeRunner {
                 guard await self.admitStartupLease(
                     session: session, receipt: receipt, ownership: ownership, runID: runID,
                     providerLaunchInput: providerLaunchInput,
+                    allowsStartup: allowsStartup,
                     listener: listener, subscription: subscription, lease: lease, acquired: true,
                     attachmentReservationID: attachmentReservationID,
                     recordsHandoff: recordsHandoff
@@ -397,6 +401,7 @@ final class ClaudeIntegratedAgentModeRunner {
                     guard await self.admitStartupLease(
                         session: session, receipt: receipt, ownership: ownership, runID: runID,
                         providerLaunchInput: providerLaunchInput,
+                        allowsStartup: allowsStartup,
                         listener: listener, subscription: subscription, lease: lease, acquired: true,
                         attachmentReservationID: attachmentReservationID,
                         recordsHandoff: recordsHandoff
@@ -422,6 +427,7 @@ final class ClaudeIntegratedAgentModeRunner {
                         inputAttemptChanged: { attempted = $0 },
                         providerLaunchInput: providerLaunchInput,
                         routingLease: lease,
+                        allowsDispatch: allowsStartup,
                         overflowEvidence: (receipt, { overflowInput = $0 })
                     )
                     queuedDelivery?(sendOutcome == .sent || attempted)
@@ -1017,6 +1023,7 @@ final class ClaudeIntegratedAgentModeRunner {
         ownership: AgentRunOwnership,
         runID: UUID,
         providerLaunchInput: AgentProviderLaunchInput?,
+        allowsStartup: (() -> Bool)? = nil,
         listener: ClaudeControllerEventListener,
         subscription: ClaudeAttemptEventSubscription,
         lease: MCPBootstrapLease,
@@ -1029,7 +1036,10 @@ final class ClaudeIntegratedAgentModeRunner {
             if acquired { await lease.releaseGateForDeferredRouting() }
             return false
         }
-        guard receipt.disposition(for: session) != .current || providerLaunchInput?.isCurrent(for: session) == false else { return true }
+        guard receipt.disposition(for: session) != .current
+            || providerLaunchInput?.isCurrent(for: session) == false
+            || allowsStartup?() == false
+        else { return true }
         listener.close(subscription, returningTail: true)
         if Self.ownsStartupAttempt(session, receipt: receipt, ownership: ownership, runID: runID) {
             if recordsHandoff { hooks.providerInput.recordPendingHandoffSendOutcome(session, false) }

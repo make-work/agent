@@ -26,6 +26,21 @@ extension AgentSessionInteractionRuntime {
         )
     }
 
+    /// Resolves one exact pending interaction by ID, preserving non-head queued approvals.
+    func pendingInteraction(
+        for session: AgentTabSession,
+        matching interactionID: UUID
+    ) -> AgentRunMCPSnapshot.Interaction? {
+        guard let owner = scope, owns(session) else { return nil }
+        if let exactApproval = session.pendingApproval(matching: interactionID) {
+            return owner.mcp.mcpApprovalInteraction(for: exactApproval, session: session)
+        }
+        guard let head = owner.mcp.mcpPendingInteraction(for: session),
+              head.id == interactionID
+        else { return nil }
+        return head
+    }
+
     func respondToPendingInteraction(
         session: AgentTabSession,
         isCurrent endpointIsCurrent: @escaping @MainActor () -> Bool,

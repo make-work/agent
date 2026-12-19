@@ -1013,6 +1013,88 @@ final class ACPIntegratedAgentModeRunnerExecutionTests: XCTestCase {
         }
     }
 
+    func testACPPostStartBudgetGuardBlocksProviderInputProvedAndControlPromptAdmissionWithPaidControls() async throws {
+        let settings = GlobalSettingsStore.shared
+        let previousLimit = settings.automaticLinkTurnLimit()
+        defer {
+            settings.setAutomaticLinkTurnLimit(previousLimit, commit: false)
+            AgentSessionLinkRuntimeBridge.shared.turnBudget.test_resetCachedState()
+        }
+
+        // Exercise BOTH direct ACP send (`.providerInputProved`) AND ACP compact (`.controlPromptAdmission`)
+        // under unpaid `0 -> 1` flip (must NOT send) AND paid control (MUST send).
+        for isCompact in [false, true] {
+            for isPaid in [false, true] {
+                settings.setAutomaticLinkTurnLimit(0, commit: false)
+                let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+                try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+                defer { try? FileManager.default.removeItem(at: directory) }
+                let script = try AgentSessionLinkACPServerScript.write(to: directory)
+                let rpcLog = directory.appendingPathComponent("requests.jsonl")
+                let provider = AgentSessionLinkCapturingACPProvider(providerID: .antigravity, commandPath: script.path, environment: [
+                    "ACP_RPC_LOG": rpcLog.path, "ACP_ADVERTISE_COMMANDS": "compact", "ACP_ADVERTISE_BEFORE_NEW_RESPONSE": "1"
+                ])
+                let request = ACPRunRequest(agentKind: .antigravity, modelString: nil, workspacePath: directory.path, resumeSessionID: nil, attachments: [], taskLabelKind: nil)
+                let controller = try ACPAgentSessionController(provider: provider, runRequest: request, allowsProviderProcessLaunchForTesting: true)
+                addTeardownBlock { await controller.shutdown() }
+                let bootstrap = try await controller.bootstrap()
+                let harness = AgentSessionLinkRunnerHarness(headlessProviderFactory: { _, _ in AgentSessionLinkCapturingHeadlessProvider() })
+                let session = try harness.makeBoundSession(agent: .antigravity)
+                session.acpController = controller
+                session.providerSessionID = bootstrap.providerSessionIdentity.loadSessionID ?? bootstrap.providerSessionIdentity.runtimeSessionID
+                _ = AgentModeProcessRunIdentity.startFreshProcessRun(for: session)
+                let origin = try harness.startCommand(for: session)
+                let barrier = AgentRunTerminalCommitBarrier()
+                let runner = ACPIntegratedAgentModeRunner(hooks: harness.hooks, terminalCommitBarrier: barrier, toolTrackingHooks: .noOp)
+
+                let dispatchID: String?
+                if isPaid {
+                    let id = "acp:\(isCompact ? "compact" : "send"):\(UUID().uuidString)"
+                    AgentSessionLinkTurnBudgetWiring.registerPaidDirectTransaction(id)
+                    dispatchID = id
+                } else {
+                    dispatchID = nil
+                }
+                let budgetGuard = AgentSessionLinkTurnBudgetWiring.immutableDirectReleaseGuard(dispatchID: dispatchID)
+                if let dispatchID {
+                    AgentSessionLinkTurnBudgetWiring.unregisterPaidDirectTransaction(dispatchID)
+                }
+                let recorder = AgentRunStartOutcomeRecorder(allowsStartup: { true }, allowsPostStartDispatch: budgetGuard)
+                var consumers = 0
+                var boundaryHit = false
+                var task: Task<Void, Never>?
+                let targetBoundary: ACPIntegratedAgentModeRunner.StartupBoundary = isCompact ? .controlPromptAdmission : .providerInputProved
+                runner.testPromptConsumerCreated = { consumers += 1 }
+                runner.testAtStartupBoundary = { point in
+                    guard point == targetBoundary else { return }
+                    boundaryHit = true
+                    task = session.agentTask
+                    settings.setAutomaticLinkTurnLimit(1, commit: false)
+                }
+                let command: AgentProviderControlCommand? = isCompact
+                    ? try AgentProviderControlCommand.compact(
+                        expectedBinding: XCTUnwrap(session.persistentSessionBindingIdentity),
+                        expectedProviderConversation: XCTUnwrap(session.providerSessionID)
+                    )
+                    : nil
+                let text = command?.providerText ?? "ACP direct message"
+                _ = await runner.prepareRun(
+                    tabID: session.tabID, session: session, origin: origin, workspace: harness.workspace,
+                    initialUserMessage: text, initialMessageForRun: text, attachments: [], runRequest: request,
+                    startOutcome: recorder, providerControlCommand: command,
+                    makeLease: { harness.makeLease(runID: $0, tabID: session.tabID) }
+                )
+                try await AsyncTestWait.waitUntil("ACP budget guard boundary \(isCompact) \(isPaid)") { boundaryHit && task != nil }
+                await task?.value
+                XCTAssertEqual(consumers, isPaid ? 1 : 0, "isCompact=\(isCompact) isPaid=\(isPaid)")
+                let rpcText = try String(contentsOf: rpcLog, encoding: .utf8)
+                XCTAssertEqual(rpcText.contains("session/prompt"), isPaid, "isCompact=\(isCompact) isPaid=\(isPaid)")
+                await controller.shutdown()
+                session.saveDebounceTask?.cancel()
+            }
+        }
+    }
+
     func testACPFreshBootstrapAndConfigurationKeepTheirOriginalWriter() async throws {
         typealias Boundary = ACPIntegratedAgentModeRunner.StartupBoundary
         enum Drift { case reacquire, retire, successor, detached, transientConflict, none }

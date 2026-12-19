@@ -656,7 +656,14 @@ extension AgentSessionLinkExecutionRuntime {
             releaseComposerSubmitClaim(claim)
             return .blocked(failure == .endpointInvalidated ? .endpointPostReadiness : failure)
         }
+        if let failure = AgentSessionLinkTurnBudgetWiring.directLocalReleaseFailure(
+            dispatchID: request.turnBudgetDispatchID, pair: .init(request.observerSessionID, candidate.sessionID)
+        ) {
+            releaseComposerSubmitClaim(claim)
+            return .blocked(failure)
+        }
         let workspaceID = command.identity.workspaceID
+        let immutableBudgetGuard = AgentSessionLinkTurnBudgetWiring.immutableDirectReleaseGuard(dispatchID: request.turnBudgetDispatchID)
 
         return await persistAndStartNoncomposerTurn(
             session: liveSession,
@@ -671,14 +678,16 @@ extension AgentSessionLinkExecutionRuntime {
             managedLiveness: liveness,
             stopFence: stopFence,
             providerSwitchPreparation: switchPreparation,
-            linkReference: .init(linkID: request.linkID, generation: request.linkGeneration)
+            linkReference: .init(linkID: request.linkID, generation: request.linkGeneration),
+            startupIsCurrent: { immutableBudgetGuard() }
         ) {
             let dispatchLiveness = liveness()
             guard self.agentSessionLinkLiveSession(matching: candidate) === liveSession,
                   dispatchLiveness.permitsDelivery,
                   self.composerSubmitClaimIsCurrent(claim),
                   stopFence.permitsStart(of: liveSession),
-                  self.commands.workspaceID(liveSession) == candidate.workspaceID
+                  self.commands.workspaceID(liveSession) == candidate.workspaceID,
+                  immutableBudgetGuard()
             else { return false }
             return AgentSessionLinkDeliveryReadiness.failure(
                 snapshot: Self.agentSessionLinkDeliveryReadinessSnapshot(
@@ -970,6 +979,7 @@ extension AgentSessionLinkExecutionRuntime {
         // recorder is what distinguishes a Claude/ACP/headless pre-start failure from success.
         let startRecorder = AgentRunStartOutcomeRecorder(
             allowsStartup: { managedStart?.isRevoked != true && startupIsCurrent() },
+            allowsPostStartDispatch: { managedStart?.isRevoked != true && startupIsCurrent() },
             attemptStarted: { managedStart?.ownership = $0 }
         )
         let dispatchObservation = externalInputFence.map { _ in AgentRunDispatchObservation() }
@@ -997,7 +1007,9 @@ extension AgentSessionLinkExecutionRuntime {
             scheduleSave(for: tabID)
         }
 
-        if managedStart?.isRevoked == true, managedStart?.ownership == nil { return .delivered(persistedOnly) }
+        if !startRecorder.outcome.didStart, managedStart?.ownership == nil,
+           managedStart?.isRevoked == true || (!startRecorder.hasRecordedOutcome && !startupIsCurrent())
+        { return .delivered(persistedOnly) }
         let physicalDispatch: AgentRunDispatchObservation.Outcome?
         if externalInputFence == nil {
             physicalDispatch = nil

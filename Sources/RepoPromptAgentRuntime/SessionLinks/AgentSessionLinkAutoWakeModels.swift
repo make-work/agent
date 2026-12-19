@@ -114,6 +114,15 @@ package struct AgentSessionLinkAutoWakeAttempt {
     package var physicalOutcome: AgentSessionLinkPhysicalDispatchOutcome
     package var phase: Phase
     package var task: Task<Void, Never>?
+    /// Effective per-pair turn limit captured when this attempt's admission basis was frozen.
+    /// Zero means unlimited (off) at admission time.
+    package var admittedTurnLimit: Int = 0
+    /// Paying pair and immutable cause selected for this automatic wake when limit > 0.
+    package var payingTurnBudgetPair: DomainAgentSessionLinkPairKey?
+    package var payingTurnBudgetPeerSessionID: UUID?
+    package var payingTurnBudgetCause: AgentSessionLinkTurnBudgetCause?
+    /// Committed debit shared across reentry, provider switch, queued fallback, and accepted replay.
+    package var committedTurnBudgetDebit: AgentSessionLinkTurnBudgetDebit?
 
     /// The exact occurrence whose routine-policy exception this attempt requires, or `nil` for a
     /// routine or manual basis. Projection of `admissionBasis`, never a second stored truth.
@@ -182,6 +191,10 @@ package enum AgentSessionLinkAutoWakeCancellationReason: String {
     case shutdown
     /// The required lane claim disappeared before any provider call could begin.
     case requiredClaimUnavailable = "required_claim_unavailable"
+    /// The paying pair's automatic turn budget was exhausted before provider call acquisition.
+    case turnBudgetExhausted = "turn_budget_exhausted"
+    /// Automatic turn budget storage/schema was unavailable under an enabled limit.
+    case turnBudgetUnavailable = "turn_budget_unavailable"
 
     /// Whether this reason definitively proves that no physical provider call occurred.
     ///
@@ -190,7 +203,7 @@ package enum AgentSessionLinkAutoWakeCancellationReason: String {
     /// own pre-call refusal or definitive return may release that identity.
     package var definitivelyNoPhysicalCall: Bool {
         switch self {
-        case .requiredClaimUnavailable: true
+        case .requiredClaimUnavailable, .turnBudgetExhausted, .turnBudgetUnavailable: true
         default: false
         }
     }
@@ -248,6 +261,10 @@ package enum AgentSessionLinkWakeAdmissionDecision: Equatable {
         case routineIntervalDeferred = "blocked.routineInterval"
         /// The observer's provider context cannot carry a supplement right now.
         case promptIneligible = "blocked.ineligible"
+        /// Every otherwise admissible pair is on hold under the enabled automatic turn limit.
+        case turnBudgetHeld = "blocked.turnBudgetHeld"
+        /// Automatic turn budget storage/schema is unavailable while the limit is enabled.
+        case turnBudgetUnavailable = "blocked.turnBudgetUnavailable"
     }
 
     case admit(Basis)

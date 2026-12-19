@@ -501,6 +501,84 @@ final class GlobalSettingsOwnershipTests: XCTestCase {
         }
     }
 
+    @MainActor
+    func testAutomaticLinkTurnLimitDefaultsValidationPersistenceAndUnknownFieldPreservation() throws {
+        let root = try makeRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let fileURL = root.appendingPathComponent("global_settings.json")
+        let suiteName = "TurnLimitSettings-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        // Default fresh store is 0 (unlimited) and rejects invalid edits inline without mutation.
+        let store = GlobalSettingsStore(
+            defaults: defaults,
+            fileStore: GlobalSettingsFileStore(fileURL: fileURL)
+        )
+        XCTAssertEqual(store.automaticLinkTurnLimit(), 0)
+        XCTAssertNil(GlobalSettingsStore.parseAutomaticLinkTurnLimitInput(""))
+        XCTAssertNil(GlobalSettingsStore.parseAutomaticLinkTurnLimitInput("-1"))
+        XCTAssertNil(GlobalSettingsStore.parseAutomaticLinkTurnLimitInput("2.5"))
+        XCTAssertNil(GlobalSettingsStore.parseAutomaticLinkTurnLimitInput("99999999999999999999999999"))
+        XCTAssertNil(GlobalSettingsStore.parseAutomaticLinkTurnLimitInput("3 turns"))
+        XCTAssertEqual(GlobalSettingsStore.parseAutomaticLinkTurnLimitInput("0"), 0)
+        XCTAssertEqual(GlobalSettingsStore.parseAutomaticLinkTurnLimitInput(" 12 "), 12)
+        XCTAssertFalse(store.setAutomaticLinkTurnLimit(-3))
+        XCTAssertEqual(store.automaticLinkTurnLimit(), 0)
+
+        var observed: [Int] = []
+        let cancellable = store.automaticLinkTurnLimitChanges.sink { observed.append($0) }
+        defer { cancellable.cancel() }
+
+        XCTAssertTrue(store.setAutomaticLinkTurnLimit(4))
+        XCTAssertEqual(store.automaticLinkTurnLimit(), 4)
+        XCTAssertEqual(observed, [4])
+
+        // Reload in a fresh store preserves value.
+        let reloaded = GlobalSettingsStore(
+            defaults: defaults,
+            fileStore: GlobalSettingsFileStore(fileURL: fileURL)
+        )
+        XCTAssertEqual(reloaded.automaticLinkTurnLimit(), 4)
+
+        // Simulate an older writer performing an unrelated settings save while preserving unknown
+        // keys (`automaticLinkTurnLimit` stays intact through GlobalSettingsJSONPreservation).
+        let currentDiskData = try Data(contentsOf: fileURL)
+        var oldBaselineObj = try XCTUnwrap(JSONSerialization.jsonObject(with: currentDiskData) as? [String: Any])
+        var oldScalar = try XCTUnwrap(oldBaselineObj["scalarPreferences"] as? [String: Any])
+        var oldAgentMode = try XCTUnwrap(oldScalar["agentMode"] as? [String: Any])
+        oldAgentMode.removeValue(forKey: "automaticLinkTurnLimit")
+        oldScalar["agentMode"] = oldAgentMode
+        oldBaselineObj["scalarPreferences"] = oldScalar
+        let oldBaseline = try JSONSerialization.data(withJSONObject: oldBaselineObj, options: [.sortedKeys])
+
+        var oldNextObj = oldBaselineObj
+        var oldNextScalar = try XCTUnwrap(oldNextObj["scalarPreferences"] as? [String: Any])
+        var oldNextAgentMode = try XCTUnwrap(oldNextScalar["agentMode"] as? [String: Any])
+        oldNextAgentMode["automaticWakesPaused"] = true
+        oldNextScalar["agentMode"] = oldNextAgentMode
+        oldNextObj["scalarPreferences"] = oldNextScalar
+        let oldNext = try JSONSerialization.data(withJSONObject: oldNextObj, options: [.sortedKeys])
+
+        let preserved = try GlobalSettingsJSONPreservation.applyingChanges(
+            from: oldBaseline,
+            to: oldNext,
+            preserving: currentDiskData
+        )
+        try preserved.write(to: fileURL, options: .atomic)
+
+        let afterOldSave = GlobalSettingsStore(
+            defaults: defaults,
+            fileStore: GlobalSettingsFileStore(fileURL: fileURL)
+        )
+        XCTAssertEqual(afterOldSave.automaticLinkTurnLimit(), 4)
+        XCTAssertTrue(afterOldSave.automaticWakesPaused())
+
+        // Disabling back to 0 publishes 0 and persists.
+        XCTAssertTrue(afterOldSave.setAutomaticLinkTurnLimit(0))
+        XCTAssertEqual(afterOldSave.automaticLinkTurnLimit(), 0)
+    }
+
     private func makeRoot() throws -> URL {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("SettingsOwnership-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
