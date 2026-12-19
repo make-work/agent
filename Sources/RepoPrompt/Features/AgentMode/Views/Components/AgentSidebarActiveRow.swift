@@ -386,6 +386,13 @@ struct AgentSidebarActiveRow: View, Equatable {
                 }
                 : nil,
             onCopySessionID: copySessionIDAction,
+            resolveReconnect: {
+                guard let workspaceID = model.workspaceID, let sessionID = session.sessionID,
+                      let vm = actions.agentModeVM else { return nil }
+                return vm.reconnectAction(tabID: session.tabID, sessionID: sessionID, workspaceID: workspaceID) { [weak vm] in
+                    vm?.canPerformDirectSidebarCommand(workspaceID: workspaceID) == true
+                }
+            },
             resolveSidebarOversightSummary: resolveSummary,
             resolveSidebarOversightMenu: resolveMenu,
             prepareSidebarOversightMenu: { actions.prepareOversight(model) },

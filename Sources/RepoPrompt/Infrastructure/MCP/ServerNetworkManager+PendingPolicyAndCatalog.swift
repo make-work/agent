@@ -1106,7 +1106,11 @@ extension ServerNetworkManager {
         let finalRouteIsCurrent: Bool = if let token = pendingPolicyRunIDMappingToken, token.validateProviderCarrier != nil || policy.deferredTransport != nil,
                                            let receipt = policy.cleanupReceipt, let routeOwner = receipt.routeOwner
         {
-            await routeOwner.canCommitPendingPolicy(receipt, token: token, deferredTransport: policy.deferredTransport)
+            await routeOwner.canCommitPendingPolicy(
+                receipt, token: token, deferredTransport: policy.deferredTransport,
+                startupSocket: policy.purpose == .agentModeRun && deferredPolicyID == nil ? runCatalogSocketIncarnation(for: connectionID) : nil,
+                admissionRevision: runPolicyStateByRunID[receipt.runID]?.admissionRevision
+            )
         } else {
             true
         }
@@ -1245,7 +1249,11 @@ extension ServerNetworkManager {
         setConnectionWindowMapping(connectionID, windowID: policy.windowID)
         mcpRoutingLog("Set window mapping connectionID=\(connectionID) → window=\(policy.windowID)")
 
-        await updateRoutingRecordForConnection(connectionID, clientID: clientName)
+        // setConnectionWindowMapping already scheduled persistence. The admitted host's
+        // ticket and live affinity above do not depend on a second UI inventory pass.
+        if committedSocket.flatMap({ startupCatalog(for: $0) }) == nil {
+            await updateRoutingRecordForConnection(connectionID, clientID: clientName)
+        }
         guard committedPolicyIsCurrent() else { return .rejected(runID: policy.runID, reason: "stale_connection") }
         if let receipt = policy.cleanupReceipt, receipt.routeOwner != nil, !ownsRunRegistration(receipt) {
             return .rejected(runID: policy.runID, reason: "stale_connection")

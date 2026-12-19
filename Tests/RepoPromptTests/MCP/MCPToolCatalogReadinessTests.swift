@@ -1,6 +1,12 @@
+import Darwin
 import Foundation
+import MCP
+import RepoPromptAgentRuntime
+import RepoPromptAIContracts
 @testable import RepoPromptApp
 import RepoPromptDomainRuntime
+import RepoPromptMCPServer
+import RepoPromptShared
 import XCTest
 
 @MainActor
@@ -425,6 +431,159 @@ final class MCPToolCatalogReadinessTests: XCTestCase {
         #endif
     }
 }
+
+#if DEBUG
+    @MainActor
+    final class MCPStartupCatalogTests: XCTestCase {
+        private static func stallMainActorUntilFirstListCompletes(_ finished: DispatchSemaphore) -> Bool {
+            finished.wait(timeout: .now() + 4) == .success
+        }
+
+        func testTicketedRestoredAntigravityFirstListCompletesWhileMainActorIsBlocked() async throws {
+            try await withRestoredAgent(outbound: true) { client, bindings, session in
+                let sample = try XCTUnwrap(bindings.startupCatalogs.withLock { $0.values.first })
+                let route = sample.route
+                XCTAssertEqual(route.observerEndpoint.sessionID, session.activeAgentSessionID)
+                let finished = DispatchSemaphore(value: 0)
+                // Start the only list inside this synchronous MainActor slice. Capture the
+                // server's evidence before allowing UI publication or any subsequent work.
+                let request = Task.detached {
+                    defer { finished.signal() }
+                    let response = try await client.request(method: "tools/list", params: [:], timeoutSeconds: 5)
+                    let manager = ServerNetworkManager.shared
+                    let receipt = await manager.runCatalogListSuccessByConnectionID[route.connectionID]
+                    let projection = await manager.debugRunCatalogProjection(for: route.runID)
+                    return (response, receipt, projection)
+                }
+                guard Self.stallMainActorUntilFirstListCompletes(finished) else {
+                    request.cancel()
+                    throw MCPReadinessTestTimeout(label: "first tools/list and receipt while MainActor was blocked")
+                }
+                let (response, receipt, observed) = try await request.value
+                let object = try MCPExportWatchdogIntegrationTests.responseObject(from: response)
+                let tools = try XCTUnwrap((object["result"] as? [String: Any])?["tools"] as? [[String: Any]])
+                let names = Set(tools.compactMap { $0["name"] as? String })
+                XCTAssertTrue(names.isSuperset(of: [
+                    MCPWindowToolName.readFile, MCPWindowToolName.sessionAdmin,
+                    MCPWindowToolName.agentSessionLink, MCPWindowToolName.selfNoop
+                ]))
+                XCTAssertFalse(names.contains(MCPWindowToolName.search), "Run restrictions must still shape the first response")
+                XCTAssertFalse(names.contains("workspace_context"), "The independent host is not a presentation window")
+                XCTAssertNil(bindings.startupCatalogs.withLock { $0[route.connectionID] })
+                let verified = await ServerNetworkManager.shared.debugIsVerifiedAntigravityListConnection(route.connectionID)
+                XCTAssertTrue(verified)
+                XCTAssertEqual(receipt, ServerNetworkManager.RunCatalogListReceipt(socket: sample.socket, runID: route.runID))
+                let projection = try XCTUnwrap(observed)
+                XCTAssertEqual(projection.routeToken, route)
+                XCTAssertTrue(projection.isReady, "This observer has a live outbound grant")
+                XCTAssertEqual(try Set(XCTUnwrap(projection.returnedCatalog).keys), names)
+            }
+        }
+
+        func testEndingOriginalAttemptWithdrawsStartupInputsBeforeRelist() async throws {
+            try await withRestoredAgent(outbound: false) { client, bindings, session in
+                let sample = try XCTUnwrap(bindings.startupCatalogs.withLock { $0.values.first })
+                XCTAssertTrue(session.endCurrentRunAttempt(source: "catalog withdrawal"))
+                XCTAssertNil(bindings.startupCatalogs.withLock { $0[sample.socket.connectionID] })
+                session.runState = .idle
+                let response = try await client.request(method: "tools/list", params: [:], timeoutSeconds: 5)
+                let object = try MCPExportWatchdogIntegrationTests.responseObject(from: response)
+                let tools = try XCTUnwrap((object["result"] as? [String: Any])?["tools"] as? [[String: Any]])
+                XCTAssertTrue(tools.contains { $0["name"] as? String == MCPWindowToolName.readFile })
+            }
+        }
+
+        /// The shared fixture lists (and may retry) after its hook returns. Exit through
+        /// its socket cleanup path instead; only this private completion is intercepted.
+        private enum ProbeExit: Error { case completed }
+
+        private func withRestoredAgent(
+            outbound: Bool,
+            probe: @escaping @MainActor @Sendable (PersistentMCPTestSocketClient, MCPRunRouteBindings, AgentTabSession) async throws -> Void
+        ) async throws {
+            try await MCPSharedServerTestLease.shared.withLease { lease in
+                let fixture = try await PersistentMCPTestFixture.make(lease: lease, domainRuntime: AppDomainRuntimeComposition.shared.runtime)
+                let manager = fixture.networkManager
+                let context = fixture.contextA
+                let window = context.window
+                let runID = UUID()
+                let clientName = "antigravity-client"
+                let bridge = AgentSessionLinkRuntimeBridge.shared
+                var grant: DomainAgentSessionLinkReference?
+                var receipt: MCPRunRoutingCleanupReceipt?
+                var runningSession: AgentTabSession?
+                @MainActor
+                func cleanup() async {
+                    if let runningSession, runningSession.endCurrentRunAttempt(source: "startup catalog cleanup") {
+                        runningSession.runState = .idle
+                    }
+                    if let receipt { await manager.cleanupRunRoutingState(ownedBy: receipt) }
+                    if let grant { await bridge.revokeLink(linkID: grant.linkID, generation: grant.generation) }
+                    await manager.debugClearPersistedRoutingState(for: clientName)
+                    await fixture.cleanup()
+                }
+                do {
+                    var model = try XCTUnwrap(window.workspaceManager.workspace(withID: context.workspaceID))
+                    let index = try XCTUnwrap(model.composeTabs.firstIndex { $0.id == context.tabID })
+                    model.composeTabs[index].activeAgentSessionID = UUID()
+                    let target = ComposeTabState(id: UUID(), name: "Monitored tab", activeAgentSessionID: UUID())
+                    if outbound { model.composeTabs.append(target) }
+                    let workspace = try await fixture.commitCanonicalAgentWorkspace(model, in: context)
+                    for tab in model.composeTabs where tab.id == context.tabID || tab.id == target.id {
+                        _ = try await AgentSessionDataService.shared.saveAgentSession(AgentSession(
+                            id: XCTUnwrap(tab.activeAgentSessionID), workspaceID: workspace.id, composeTabID: tab.id,
+                            name: tab.name, agentKind: AgentProviderKind.antigravity.rawValue,
+                            autoEditEnabled: false, autoWakeOnOversightUpdates: false
+                        ), for: workspace)
+                    }
+                    await window.workspaceManager.switchWorkspace(to: workspace, saveState: false, reason: "MCPStartupCatalogTests")
+                    window.promptManager.loadComposeTabsFromWorkspace(workspace, syncPromptText: true)
+                    let vm = window.agentModeViewModel
+                    let session = await vm.ensureSessionReady(tabID: context.tabID, expectedWorkspaceID: workspace.id)
+                    let host = vm.runtimeHost
+                    WindowStatesManager.shared.attachAgentSessionLinkBridge()
+                    if outbound {
+                        _ = await vm.ensureSessionReady(tabID: target.id, expectedWorkspaceID: workspace.id)
+                        let observer = try AgentSessionLinkEndpointTestSupport.endpoint(vm, tabID: context.tabID)
+                        let monitored = try AgentSessionLinkEndpointTestSupport.endpoint(vm, tabID: target.id)
+                        let outcome = await bridge.addMonitorLink(observerEndpoint: observer, targetEndpoint: monitored)
+                        guard case .added = outcome else { throw MCPError.internalError("Startup grant failed: \(outcome)") }
+                        grant = await AgentSessionLinkRuntimeBridge.sharedLinkAuthority.activeLinkReference(observer: observer, target: monitored)
+                        _ = try XCTUnwrap(grant)
+                        await bridge.test_settleProjections()
+                    }
+                    session.installRunID(runID)
+                    _ = session.beginRunAttempt(source: "first catalog")
+                    session.runState = .running
+                    runningSession = session
+                    receipt = await manager.installClientConnectionPolicy(
+                        for: clientName, windowID: host.routeID, restrictedTools: [MCPWindowToolName.search],
+                        tabID: context.tabID, runID: runID, purpose: .agentModeRun,
+                        allowsAgentExternalControlTools: true, requiresExpectedAgentPID: true,
+                        routingOwner: host.route, originatingContextSource: host.originatingContextSource
+                    )
+                    let ticket = try XCTUnwrap(receipt?.runBindingTicket)
+                    await manager.registerExpectedAgentPID(getpid(), for: clientName, runID: runID, registration: receipt)
+                    _ = try await PersistentMCPTestEndpoint.make(
+                        label: "startup", networkManager: manager, clientName: clientName,
+                        useProductionAgentAdmission: true, runBindingTicket: ticket,
+                        beforeInitialToolList: { client in
+                            try await probe(client, host.route.runRouteBindings, session)
+                            throw ProbeExit.completed
+                        }
+                    )
+                    XCTFail("Socket fixture skipped the first-list probe")
+                } catch ProbeExit.completed {
+                    // The probe completed and the fixture closed the socket.
+                } catch {
+                    await cleanup()
+                    throw error
+                }
+                await cleanup()
+            }
+        }
+    }
+#endif
 
 private struct MCPReadinessTestTimeout: Error, CustomStringConvertible {
     let label: String

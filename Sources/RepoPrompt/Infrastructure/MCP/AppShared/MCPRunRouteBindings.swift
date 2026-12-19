@@ -1,4 +1,5 @@
 import Foundation
+import os
 import RepoPromptDomainRuntime
 import RepoPromptMCPServer
 
@@ -14,6 +15,27 @@ final class MCPRunRouteBindings {
     final class OwnerLifetime {}
 
     private weak var ownerLifetime: OwnerLifetime?
+
+    /// Only outstanding first lists; parallel tabs can share a host. A mapping change
+    /// must not invalidate an unrelated tab that's also starting up.
+    nonisolated let startupCatalogs = OSAllocatedUnfairLock(initialState: [UUID: MCPStartupCatalog]())
+
+    func withdrawStartupCatalog() {
+        startupCatalogs.withLock { $0.removeAll() }
+    }
+
+    nonisolated func withdraw(_ sample: MCPStartupCatalog) {
+        startupCatalogs.withLock { samples in
+            let id = sample.socket.connectionID
+            if samples[id] === sample { samples[id] = nil }
+        }
+    }
+
+    private func checkStartupMappings() {
+        for (id, sample) in startupCatalogs.withLock({ $0 }) where !sample.matches(self, connectionID: id) {
+            withdraw(sample)
+        }
+    }
 
     init(ownerLifetime: OwnerLifetime) {
         self.ownerLifetime = ownerLifetime
@@ -68,12 +90,24 @@ final class MCPRunRouteBindings {
     var readFileAutoSelectionHandoverLineageByConnectionID: [UUID: ReadFileAutoSelectionHandoverLineage] = [:]
     var nextReadFileAutoSelectionBindingGeneration: UInt64 = 0
     var detachedContextBuilderTabContextByRunID: [UUID: DetachedContextBuilderTabContext] = [:]
-    var tabContextByConnectionID: [UUID: MCPTabContextSnapshot] = [:]
-    var connectionIDByRunID: [UUID: UUID] = [:]
-    var connectionIDToRunID: [UUID: UUID] = [:]
+    var tabContextByConnectionID: [UUID: MCPTabContextSnapshot] = [:] {
+        didSet { checkStartupMappings() }
+    }
+
+    var connectionIDByRunID: [UUID: UUID] = [:] {
+        didSet { checkStartupMappings() }
+    }
+
+    var connectionIDToRunID: [UUID: UUID] = [:] {
+        didSet { checkStartupMappings() }
+    }
+
     var pendingPolicyTokenIDByRunID: [UUID: UUID] = [:]
     /// Registration metadata in this existing mapping owner, not a session/run lifecycle table.
-    private var cleanupOwnershipByConnectionID: [UUID: MCPRunRoutingCleanupReceipt.MappingOwnership] = [:]
+    private var cleanupOwnershipByConnectionID: [UUID: MCPRunRoutingCleanupReceipt.MappingOwnership] = [:] {
+        didSet { checkStartupMappings() }
+    }
+
     var presentationWindowByConnection: [UUID: Int] = [:]
 
     func connectionID(forRunID runID: UUID) -> UUID? {

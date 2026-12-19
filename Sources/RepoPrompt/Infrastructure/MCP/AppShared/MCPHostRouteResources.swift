@@ -72,13 +72,23 @@ final class MCPHostRouteResources {
     let coordinator: DomainRoutingCoordinator?
     private let domainRuntime: MCPDomainRuntime
     private let logger = Logger(label: "com.repoprompt.mcp.host-route")
-    let runRouteBindings: MCPRunRouteBindings
+    nonisolated let runRouteBindings: MCPRunRouteBindings
     var contextBuilderRuns: [UUID: any MCPDiscoveryRegistration] = [:]
     let toolExecutionRuntime = MCPToolExecutionRuntime()
     var readFileAutoSelectionCoordinator: MCPReadFileAutoSelectionCoordinator?
     private var ownerLifetime: MCPRunRouteBindings.OwnerLifetime?
-    private(set) var isClosing = false
-    var descriptor: DomainWindowDescriptor?
+    private(set) var isClosing = false {
+        willSet { if newValue { runRouteBindings.withdrawStartupCatalog() } }
+    }
+
+    var descriptor: DomainWindowDescriptor? {
+        willSet {
+            if newValue?.generation != descriptor?.generation || newValue?.isClosing == true {
+                runRouteBindings.withdrawStartupCatalog()
+            }
+        }
+    }
+
     struct ModelEndpoint {
         let endpoint: DomainAgentSessionLinkEndpointIdentity
         let writer: AgentSessionRuntimeStore.WriterIdentity
@@ -92,11 +102,21 @@ final class MCPHostRouteResources {
         modelEndpointForTab = resolve
     }
 
-    private var connections: [UUID: RetainedConnection] = [:]
+    private var connections: [UUID: RetainedConnection] = [:] {
+        didSet {
+            for (id, sample) in runRouteBindings.startupCatalogs.withLock({ $0 }) where connections[id]?.policyID != sample.policyID {
+                runRouteBindings.withdraw(sample)
+            }
+        }
+    }
+
     private var registrationTask: Task<DomainWindowDescriptor?, Never>?
     private var closeTask: Task<Void, Never>?
     private var catalogTransitionTail: Task<Void, Never>?
-    private(set) var catalogHandle: MCPDomainToolRegistrationHandle?
+    private(set) var catalogHandle: MCPDomainToolRegistrationHandle? {
+        willSet { runRouteBindings.withdrawStartupCatalog() }
+    }
+
     private var catalog: MCPAppToolCatalogRegistration?
     var usesHostCapabilities: Bool {
         catalog?.ownsHostInteractions == true
@@ -509,7 +529,9 @@ final class MCPHostRouteResources {
 
     func canCommitPendingPolicy(
         _ receipt: MCPRunRoutingCleanupReceipt, token: MCPRunRouteBindings.PendingPolicyToken,
-        deferredTransport: ServerNetworkManager.DeferredTransport? = nil
+        deferredTransport: ServerNetworkManager.DeferredTransport? = nil,
+        startupSocket: ServerNetworkManager.RunCatalogSocketIncarnation? = nil,
+        admissionRevision: UUID? = nil
     ) async -> Bool {
         func isCurrent() -> Bool {
             !isClosing && receipt.routeOwner === self && !receipt.isConsumed
@@ -530,6 +552,9 @@ final class MCPHostRouteResources {
                       registration: receipt, connectionID: token.connectionID,
                       workspaceID: expectedEndpoint.workspaceID, tabID: expectedEndpoint.tabID
                   ) == expectedEndpoint else { return false }
+        }
+        if let startupSocket, let admissionRevision, isCurrent() {
+            publishStartupCatalog(receipt: receipt, socket: startupSocket, admissionRevision: admissionRevision)
         }
         return isCurrent()
     }

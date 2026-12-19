@@ -263,6 +263,19 @@ package final class AgentSessionRuntimeStore {
     private var scopeIDsBySessionID: [UUID: Set<UUID>] = [:]
     var writerChanges = WriterChanges()
 
+    /// Only outstanding startup projections, keyed like writer invalidation. Withdraw synchronously,
+    /// before the coalesced presentation signal, including when another scope claims this ID.
+    private var startupWithdrawals: [UUID: () -> Void] = [:]
+
+    package func observeStartupWriter(sessionID: UUID, withdraw: @escaping () -> Void) {
+        withdrawStartupCatalog(sessionID: sessionID)
+        startupWithdrawals[sessionID] = withdraw
+    }
+
+    func withdrawStartupCatalog(sessionID: UUID) {
+        startupWithdrawals.removeValue(forKey: sessionID)?()
+    }
+
     private func removeScope(_ id: UUID, from sessionID: UUID) {
         scopeIDsBySessionID[sessionID]?.remove(id)
         if scopeIDsBySessionID[sessionID]?.isEmpty == true { scopeIDsBySessionID.removeValue(forKey: sessionID) }
@@ -420,6 +433,7 @@ package final class AgentSessionRuntimeStore {
         package func acquire() -> Bool {
             guard !isHeld, targets.allSatisfy({ store.laneArchiveTargets[$0.sessionID] == nil }) else { return false }
             for target in targets {
+                store.withdrawStartupCatalog(sessionID: target.sessionID)
                 store.laneArchiveTargets[target.sessionID] = target
             }
             isHeld = true
@@ -547,6 +561,8 @@ package final class AgentSessionRuntimeStore {
     private func refreshBindingObservation(for session: AgentTabSession) {
         let owners = scopes.values.compactMap(\.value).filter { $0.sessions[session.tabID] === session }
         guard !owners.isEmpty else {
+            session.withdrawStartupCatalog?()
+            session.withdrawStartupCatalog = nil
             session.writerRunStateDidChange = nil
             session.persistentSessionBindingDidChange = nil
             session.permissionProfileDidChange = nil
@@ -564,6 +580,10 @@ package final class AgentSessionRuntimeStore {
             for reference in references {
                 reference.value?.appHooks.applyPermissionProfileChange(session)
             }
+        }
+        session.withdrawStartupCatalog = { [weak self, weak session] in
+            guard let id = session?.activeAgentSessionID else { return }
+            self?.withdrawStartupCatalog(sessionID: id)
         }
         session.writerRunStateDidChange = { [weak self, weak session] in
             guard let id = session?.activeAgentSessionID else { return }

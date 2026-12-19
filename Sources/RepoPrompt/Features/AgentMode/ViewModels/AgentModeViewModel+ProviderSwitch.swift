@@ -830,8 +830,12 @@ extension AgentModeViewModel {
     }
 
     private func providerSwitchClaim(_ preview: ProviderSwitchPreview, discard: Bool = false, allowsPendingStartWithdrawal: Bool = true) -> AgentComposerSubmitClaim? {
-        guard providerSwitchPreviewIsCurrent(preview, content: !discard), let session = providerSwitchSession(for: preview), providerSwitchHasExactOwner(session),
-              let target = makeComposerSubmitTarget(tabID: preview.tabID, session: session) else { return nil }
+        guard providerSwitchPreviewIsCurrent(preview, content: !discard), let session = providerSwitchSession(for: preview), providerSwitchHasExactOwner(session) else { return nil }
+        return claimProviderLifecycleMutation(session, allowsPendingStartWithdrawal: allowsPendingStartWithdrawal)
+    }
+
+    func claimProviderLifecycleMutation(_ session: TabSession, allowsPendingStartWithdrawal: Bool) -> AgentComposerSubmitClaim? {
+        guard let target = makeComposerSubmitTarget(tabID: session.tabID, session: session) else { return nil }
         let attempt = AgentComposerSubmitAttempt(
             id: UUID(),
             target: target,
