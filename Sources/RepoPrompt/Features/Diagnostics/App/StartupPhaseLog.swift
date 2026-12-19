@@ -18,6 +18,7 @@ enum StartupPhaseLog {
     /// Static phase identifiers; new phases are added here, never interpolated at call sites.
     enum Phase: String, CaseIterable {
         case workspaceReveal
+        case windowLifecycle
         case bootstrap
         case appInit
         case windowComposition
@@ -76,6 +77,7 @@ enum StartupPhaseLog {
         var processStartUptime: TimeInterval
         var emit: @Sendable (String) -> Void
         var debugEmit: (@Sendable (String) -> Void)?
+        var tracesWindowLifecycle = false
     }
 
     /// A `begin` boundary's token; `end` emits the matching `end` line with `span_ms`.
@@ -110,7 +112,8 @@ enum StartupPhaseLog {
         uptime: { ProcessInfo.processInfo.systemUptime },
         processStartUptime: processStartUptime(),
         emit: { message in logger.log("\(message, privacy: .public)") },
-        debugEmit: { message in logger.debug("\(message, privacy: .public)") }
+        debugEmit: { message in logger.debug("\(message, privacy: .public)") },
+        tracesWindowLifecycle: AppLaunchConfiguration.current.tracesWindowLifecycle
     )
 
     private static func runtime() -> Runtime {
@@ -122,6 +125,12 @@ enum StartupPhaseLog {
             return productionRuntime
         #endif
     }
+
+    static var tracesWindowLifecycle: Bool {
+        runtime().tracesWindowLifecycle
+    }
+
+    static let restoreSettled = Notification.Name("StartupPhaseLog.restoreSettled")
 
     static func mark(_ phase: Phase, window: Int? = nil, fields: [String: Int] = [:]) {
         let runtime = runtime()
@@ -135,6 +144,10 @@ enum StartupPhaseLog {
                 fields: fields
             )
         )
+        // WindowStatesManager emits this boundary synchronously on the main actor.
+        if phase == .restoreCoordinatorSettle, runtime.tracesWindowLifecycle {
+            NotificationCenter.default.post(name: restoreSettled, object: nil)
+        }
     }
 
     /// Uses the same bounded fields and test capture as `mark`, but emits at debug level.

@@ -3,7 +3,7 @@ import RepoPromptInstrumentation
 import XCTest
 
 final class StartupPhaseLogTests: XCTestCase {
-    private final class Recorder: @unchecked Sendable {
+    final class Recorder: @unchecked Sendable {
         private let lock = NSLock()
         private let ticks: [TimeInterval]
         private var tickIndex = 0
@@ -11,6 +11,34 @@ final class StartupPhaseLogTests: XCTestCase {
 
         init(ticks: [TimeInterval]) {
             self.ticks = ticks
+        }
+
+        @MainActor
+        func installLifecycleTrace() {
+            WorkspaceRevealTrace.resetLifecycleForTesting()
+            StartupPhaseLog.installForTesting(.init(
+                uptime: { self.uptime() }, processStartUptime: 0, emit: { self.emit($0) }, tracesWindowLifecycle: true
+            ))
+        }
+
+        @MainActor
+        func resetLifecycleTrace() {
+            StartupPhaseLog.resetForTesting()
+            WorkspaceRevealTrace.resetLifecycleForTesting()
+        }
+
+        func events(_ field: String, phase: String = "windowLifecycle") -> [[String: Int]] {
+            lock.lock()
+            defer { lock.unlock() }
+            return emissions.compactMap { line in
+                guard line.hasPrefix("phase=\(phase) ") else { return nil }
+                var fields: [String: Int] = [:]
+                for part in line.split(separator: " ") {
+                    let pair = part.split(separator: "=")
+                    if pair.count == 2 { fields[String(pair[0])] = Int(pair[1]) }
+                }
+                return fields[field] == nil ? nil : fields
+            }
         }
 
         func uptime() -> TimeInterval {
@@ -93,6 +121,127 @@ final class StartupPhaseLogTests: XCTestCase {
         XCTAssertNil(WorkspaceRevealTrace.cpuMilliseconds(from: 0, to: 100))
         XCTAssertNil(WorkspaceRevealTrace.cpuMilliseconds(from: 100, to: 99))
         XCTAssertEqual(first.milliseconds(start - .milliseconds(1)), 0)
+    }
+
+    @MainActor
+    func testPreActivationRequestKeepsItsItemAndJoinsTheFirstActivation() throws {
+        let log = Recorder(ticks: [1])
+        log.installLifecycleTrace()
+        defer { log.resetLifecycleTrace() }
+        WorkspaceRevealTrace.armInput(request: 987, item: 3)
+        let activation = WorkspaceRevealTrace()
+        activation.mark(.willActivate)
+        activation.mark(.didActivate)
+        activation.mark(.activationBeforeWaiting)
+        WorkspaceRevealTrace.firstInput(window: 1, number: 123, timestamp: 10, at: .now())
+        let event = try XCTUnwrap(log.events("willActivate_ms", phase: "workspaceReveal").first?["event"])
+        let key = try XCTUnwrap(log.events("firstKey").first)
+        XCTAssertEqual(key["activation"], event)
+        XCTAssertEqual(key["request"], 987)
+        XCTAssertEqual(key["item"], 3)
+    }
+
+    @MainActor
+    func testNewTraceInstallationClearsUnfinishedActivationAndInput() {
+        let previous = Recorder(ticks: [1])
+        previous.installLifecycleTrace()
+        WorkspaceRevealTrace().mark(.willActivate)
+        WorkspaceRevealTrace.layout(window: 1, column: .detail)
+        WorkspaceRevealTrace.armInput(request: 987, item: 3)
+
+        let log = Recorder(ticks: [1])
+        log.installLifecycleTrace()
+        defer { log.resetLifecycleTrace() }
+        WorkspaceRevealTrace.firstInput(window: 1, number: 123, timestamp: 10, at: .now())
+        XCTAssertTrue(log.events("firstKey").isEmpty)
+        let activation = WorkspaceRevealTrace()
+        activation.mark(.willActivate)
+        WorkspaceRevealTrace.layout(window: 2, column: .sidebar)
+        activation.mark(.activationBeforeWaiting)
+        XCTAssertEqual(log.events("layouts").compactMap { $0["window"] }, [2])
+    }
+
+    @MainActor
+    func testLifecycleCountsOnlyOuterActivationAndDropsUnansweredRequestBeforeNextKey() throws {
+        let log = Recorder(ticks: [1])
+        log.installLifecycleTrace()
+        defer { log.resetLifecycleTrace() }
+        let t = DispatchTime(uptimeNanoseconds: 10_000_000_000)
+        let firstLayout = t + .microseconds(10)
+        let lastLayout = t + .microseconds(30)
+        let nextStart = t + .microseconds(50)
+        let dispatch = t + .milliseconds(300)
+        let outer = WorkspaceRevealTrace(receipt: t)
+        let nested = WorkspaceRevealTrace(receipt: t)
+        let next = WorkspaceRevealTrace(receipt: t)
+        WorkspaceRevealTrace.layout(window: 1, column: .detail, at: t)
+        outer.mark(.willActivate, at: t)
+        outer.mark(.didActivate)
+        WorkspaceRevealTrace.layout(window: 1, column: .detail, at: firstLayout)
+        nested.mark(.willActivate)
+        nested.mark(.didActivate)
+        WorkspaceRevealTrace.layout(window: 1, column: .sidebar, at: t + .microseconds(20))
+        nested.mark(.activationBeforeWaiting)
+        WorkspaceRevealTrace.layout(window: 2, column: .detail, at: t + .microseconds(25))
+        WorkspaceRevealTrace.layout(window: 1, column: .detail, at: lastLayout)
+        WorkspaceRevealTrace.armInput(request: 987)
+        outer.mark(.activationBeforeWaiting)
+        WorkspaceRevealTrace.layout(window: 1, column: .detail, at: t + .microseconds(40))
+        next.mark(.willActivate, at: nextStart)
+        next.mark(.didActivate)
+        WorkspaceRevealTrace.layout(window: 1, column: .detail, at: t + .microseconds(60))
+        next.mark(.activationBeforeWaiting)
+        WorkspaceRevealTrace.firstInput(window: 1, number: 123, timestamp: 10.25, at: dispatch)
+
+        let starts = log.events("willActivate_ms", phase: "workspaceReveal")
+        let first = try XCTUnwrap(starts.first?["event"])
+        let last = try XCTUnwrap(starts.last?["event"])
+        XCTAssertNotEqual(first, last)
+        XCTAssertEqual(starts.last?["uptime_ns"], Int(nextStart.uptimeNanoseconds))
+        let counts = log.events("layouts")
+        XCTAssertEqual(counts.count, 4)
+        let initial = counts.filter { $0["activation"] == first }
+        XCTAssertEqual(initial.first { $0["column"] == 1 }?["count"], 1)
+        XCTAssertEqual(initial.first { $0["window"] == 2 }?["count"], 1)
+        let detail = try XCTUnwrap(initial.first { $0["window"] == 1 && $0["column"] == 2 })
+        XCTAssertEqual(detail["count"], 2)
+        XCTAssertEqual(detail["first_ns"], Int(firstLayout.uptimeNanoseconds))
+        XCTAssertEqual(detail["last_ns"], Int(lastLayout.uptimeNanoseconds))
+        XCTAssertEqual(counts.first { $0["activation"] == last }?["count"], 1)
+        let key = try XCTUnwrap(log.events("firstKey").first)
+        XCTAssertNil(key["request"])
+        XCTAssertNil(key["item"])
+        XCTAssertEqual(key["activation"], last)
+        XCTAssertEqual(key["native"], 123)
+        XCTAssertEqual(key["input_ns"], 10_250_000_000)
+        XCTAssertEqual(key["uptime_ns"], Int(dispatch.uptimeNanoseconds))
+        WorkspaceRevealTrace.firstInput(window: 1, number: 123, timestamp: 11, at: t + .seconds(1))
+        XCTAssertEqual(log.events("firstKey").count, 1)
+        WorkspaceRevealTrace.armInput(request: 988, item: 2)
+        WorkspaceRevealTrace.firstInput(window: 2, number: 456, timestamp: 12, at: t + .seconds(2))
+        let reveal = try XCTUnwrap(log.events("firstKey").last)
+        XCTAssertEqual(reveal["request"], 988)
+        XCTAssertEqual(reveal["item"], 2)
+        XCTAssertNil(reveal["activation"])
+    }
+
+    @MainActor
+    func testLifecycleHydrationRejectsPreviousTabAndDoesNotImplyContent() {
+        var snapshot = AgentTranscriptUISnapshot.empty
+        let tab = UUID()
+        snapshot.currentTabID = tab
+        snapshot.activeSessionLoadInProgressTabID = tab
+        snapshot.isHydrated = true
+        snapshot.presentation = .init(tabID: UUID())
+        let stale = WorkspaceRevealTrace.Transcript(snapshot)
+        XCTAssertEqual(stale.fields["hydrated"], 0)
+        XCTAssertEqual(stale.fields["loading"], 1)
+        snapshot.presentation = .init(tabID: tab)
+        snapshot.activeSessionLoadInProgressTabID = nil
+        let ready = WorkspaceRevealTrace.Transcript(snapshot)
+        XCTAssertEqual(ready.fields, ["matched": 1, "hydrated": 1, "loading": 0, "content": 0])
+        snapshot.presentationRevision += 1
+        XCTAssertEqual(ready, WorkspaceRevealTrace.Transcript(snapshot))
     }
 
     /// The only values that may reach the unified log are the phase name, boundary,
