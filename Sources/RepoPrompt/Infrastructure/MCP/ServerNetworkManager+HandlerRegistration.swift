@@ -579,10 +579,16 @@ extension ServerNetworkManager {
         } else {
             // Even a list returned in the route-less interval replaces the client's prior offer.
             runCatalogListSuccessByConnectionID.removeValue(forKey: incarnation.connectionID)
+            let actualSelfNoop = completed.result.tools.filter { $0.name == MCPWindowToolName.selfNoop }
             if let runID = completed.runID,
                let observation = runCatalogObservationByRunID[runID],
-               observation.origin == .deferredSelfNoop,
-               observation.routeToken?.connectionID == incarnation.connectionID
+               observation.routeToken?.connectionID == incarnation.connectionID,
+               observation.origin == .deferredSelfNoop
+               || (
+                   observation.origin == .completeList
+                       && observation.projection.returnedSelfNoop != nil
+                       && observation.projection.returnedSelfNoop != actualSelfNoop
+               )
             {
                 let invalidation = prepareRunCatalogObservation(
                     runID: runID,
@@ -778,9 +784,8 @@ extension ServerNetworkManager {
         let qualifiedOfferExpiry = offerRoute == sessionLinkGrantSnapshot?.routeToken ? offerExpiresAt : nil
         #if DEBUG
             if sessionLinkGrantSnapshot?.routeToken == nil,
-               let beforeRoutelessCompletion = debugBeforeRoutelessCatalogListCompletionForTesting
+               let beforeRoutelessCompletion = debugBeforeRoutelessCatalogListCompletionByConnectionIDForTesting.removeValue(forKey: connectionID)
             {
-                debugBeforeRoutelessCatalogListCompletionForTesting = nil
                 await beforeRoutelessCompletion()
             }
         #endif
