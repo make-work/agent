@@ -347,17 +347,18 @@ package final class AgentRunStartOutcomeRecorder {
 
     package let allowsStartup: () -> Bool
     /// Checked inside async runner tasks after the run enters `.running` and releases its pre-start
-    /// composer claim. Defaults to `allowsStartup` when the caller's guard is post-start safe.
+    /// scheduling/composer claim. Defaults to `{ true }` so pre-start-only startup guards are never
+    /// re-evaluated after handoff.
     package let allowsPostStartDispatch: () -> Bool
     private let attemptStarted: ((AgentRunOwnership) -> Void)?
 
     package init(
         allowsStartup: @escaping () -> Bool = { true },
-        allowsPostStartDispatch: (() -> Bool)? = nil,
+        allowsPostStartDispatch: @escaping () -> Bool = { true },
         attemptStarted: ((AgentRunOwnership) -> Void)? = nil
     ) {
         self.allowsStartup = allowsStartup
-        self.allowsPostStartDispatch = allowsPostStartDispatch ?? allowsStartup
+        self.allowsPostStartDispatch = allowsPostStartDispatch
         self.attemptStarted = attemptStarted
     }
 

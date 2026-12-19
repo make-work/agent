@@ -296,6 +296,66 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
         XCTAssertEqual(paidFixture.factory.controllers.first?.startedTurnCount, 1)
     }
 
+    func testCodexPostStartBudgetFlipAfterSessionActivationSettlesViaCancellationAndNextSendSucceeds() async throws {
+        let settings = GlobalSettingsStore.shared
+        let previousLimit = settings.automaticLinkTurnLimit()
+        defer {
+            settings.setAutomaticLinkTurnLimit(previousLimit, commit: false)
+            AgentSessionLinkRuntimeBridge.shared.turnBudget.test_resetCachedState()
+        }
+
+        // Flip limit `0 -> 1` AFTER `sendCodexNativeMessage` activates `session.runState == .running`
+        // (while suspended inside `ensureCodexNativeSession`). The denial at `computerUsePhysicalDispatchIsCurrent`
+        // must route through cancellation settlement — NOT `.preDispatchRejected` leaving an orphaned `.running` session.
+        settings.setAutomaticLinkTurnLimit(0, commit: false)
+        let startGate = TestReleaseFence(name: "codex-budget-flip-after-activation")
+        let fixture = makeFixture(
+            restored: true,
+            [[.suspendedSuccess("fresh-thread", startGate)]],
+            freshSession: true,
+            shouldManageCodexTooling: false
+        )
+        addTeardownBlock { @MainActor in
+            await fixture.coordinator.shutdownCodexSession(fixture.session)
+        }
+        try await enableStartupWithFakeCodex(fixture)
+        let unpaidGuard = AgentSessionLinkTurnBudgetWiring.immutableDirectReleaseGuard(dispatchID: nil)
+        let unpaidRecorder = AgentRunStartOutcomeRecorder(allowsStartup: { true }, allowsPostStartDispatch: unpaidGuard)
+        let runTask = Task { @MainActor in
+            await fixture.viewModel.startAgentRun(
+                tabID: fixture.session.tabID,
+                initialMessage: "unpaid turn flipped after activation",
+                startOutcome: unpaidRecorder
+            )
+        }
+        let entered = await startGate.waitUntilEntered(timeout: 4)
+        XCTAssertTrue(entered, "Must suspend inside ensureCodexNativeSession after coordinator activates runState")
+        XCTAssertEqual(fixture.session.runState, .running)
+
+        settings.setAutomaticLinkTurnLimit(1, commit: false)
+        startGate.release()
+        let outcome = await runTask.value
+
+        XCTAssertEqual(outcome, .cancelled, "Newly limited input after coordinator entry must settle as .cancelled, not .preDispatchRejected")
+        XCTAssertFalse(fixture.session.runState.isActive, "Cancelled start must not leave the session .running without an owner")
+        XCTAssertNil(fixture.session.activeRunOwnership)
+        XCTAssertNil(fixture.session.codexPendingAuthRetryTurn)
+        XCTAssertEqual(fixture.factory.controllers.first?.startedTurnCount, 0)
+        XCTAssertFalse(
+            fixture.session.items.contains { $0.kind == .error && $0.text == CodexComputerUseWorkflow.ineligibleMessage },
+            "Budget denial must never report the Computer Use ineligibility message"
+        )
+
+        // Next send on the cleanly settled session must succeed.
+        settings.setAutomaticLinkTurnLimit(0, commit: false)
+        let nextOutcome = await fixture.viewModel.startAgentRun(
+            tabID: fixture.session.tabID,
+            initialMessage: "next turn after clean settlement"
+        )
+        XCTAssertEqual(nextOutcome, .sent)
+        XCTAssertEqual(fixture.factory.controllers.first?.startedTurnCount, 1)
+    }
+
     func testCodexFallbackQueueComposedBudgetFenceBlocksDrainFlipAndAllowsPaidControl() async throws {
         let settings = GlobalSettingsStore.shared
         let previousLimit = settings.automaticLinkTurnLimit()

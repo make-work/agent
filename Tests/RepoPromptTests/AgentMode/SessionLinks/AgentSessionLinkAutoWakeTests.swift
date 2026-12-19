@@ -3301,8 +3301,9 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
 
     private func addVisibleLink(
         agent: AgentModeViewModel, observerTab: ComposeTabState, workspace: WorkspaceModel, targetSessionID: UUID,
-        intentStore: AgentSessionOversightIntentStore? = nil
+        intentStore: AgentSessionOversightIntentStore? = nil, manager: WindowStatesManager? = nil
     ) async throws -> (AgentSessionLinkRuntimeBridge, DomainAgentSessionLinkEndpointIdentity) {
+        let manager = manager ?? WindowStatesManager.shared
         let host = agent.runtimeHost
         let observer = host.scope.makeSession(tabID: observerTab.id)
         let observerID = try XCTUnwrap(observerTab.activeAgentSessionID)
@@ -3316,11 +3317,11 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
         let authority = DomainAgentSessionLinkAuthority(identity: .init(
             runtimeID: UUID(), lifecycleGeneration: 1, processID: 1, mode: .app, createdAt: Date()
         ))
-        let bridge = AgentSessionLinkRuntimeBridge(authority: authority, host: WindowStatesManager.shared, toolAdvertisementInvalidator: { _ in })
+        let bridge = AgentSessionLinkRuntimeBridge(authority: authority, host: manager, toolAdvertisementInvalidator: { _ in })
         if let intentStore {
             await bridge.bootstrapIntentStore(intentStore)
         }
-        let candidates = WindowStatesManager.shared.agentSessionLinkCandidates(forSessionIDs: [observerID, targetSessionID], includeLocation: false)
+        let candidates = manager.agentSessionLinkCandidates(forSessionIDs: [observerID, targetSessionID], includeLocation: false)
         XCTAssertEqual(candidates[observerID]?.map(\.domainEndpoint), [endpoint])
         XCTAssertEqual(candidates[targetSessionID]?.map(\.windowID), [host.routeID])
         let added = await bridge.addMonitorLink(observerSessionID: observerID, rawTargetSessionID: targetSessionID.uuidString)
@@ -3342,8 +3343,16 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
             fileURL: directory.appendingPathComponent(AgentSessionOversightIntentStore.filename),
             backupsDirectoryURL: directory.appendingPathComponent("Backups"), mode: .enabled
         )
+        // Establishment rechecks the host's restore policy, not just the coordinator's topology.
+        let manager = WindowStatesManager.makeForTesting(windowSessionFileURL: directory.appendingPathComponent("windows.json"))
+        manager.loadWindowRestoreSessionIfNeeded()
+        manager.registerWindowState(window)
+        addTeardownBlock { @MainActor in manager.unregisterWindowState(window) }
+        try await AsyncTestWait.waitUntil("finish the empty window restore session") {
+            manager.agentSessionLinkRestoreTopologyState() == .completeAllEntriesConsumed
+        }
         let (bridge, observer) = try await addVisibleLink(
-            agent: agent, observerTab: observerTab, workspace: workspace, targetSessionID: targetID, intentStore: store
+            agent: agent, observerTab: observerTab, workspace: workspace, targetSessionID: targetID, intentStore: store, manager: manager
         )
         let pair = AgentSessionOversightIntent(observerSessionID: observer.sessionID, targetSessionID: targetID)
         let savedToken = await store.token(for: pair)
@@ -3372,9 +3381,7 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
             let discovery = agent.agentSessionLinkDiscoveryState
             return discovery.isComplete && discovery.epoch.workspaceID == workspace.id && host.scope.presentation.hasPresenter(for: target)
         }
-        // This isolated bridge has no app launch restore queue. Its discovery still comes from the real window.
         bridge.noteTopologyMayHaveChanged()
-        bridge.launchCoordinatorIfNeeded().updateTopologyState(.completeAllEntriesConsumed)
         await bridge.test_settleLaunchReconciliation()
         let restored = await bridge.authority.links(forObserverEndpoint: observer)
         XCTAssertEqual(restored.items.map(\.targetSessionID), [targetID])

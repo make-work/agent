@@ -979,6 +979,7 @@ extension AgentSessionLinkExecutionRuntime {
         // recorder is what distinguishes a Claude/ACP/headless pre-start failure from success.
         let startRecorder = AgentRunStartOutcomeRecorder(
             allowsStartup: { managedStart?.isRevoked != true && startupIsCurrent() },
+            allowsPostStartDispatch: { managedStart?.isRevoked != true && startupIsCurrent() },
             attemptStarted: { managedStart?.ownership = $0 }
         )
         let dispatchObservation = externalInputFence.map { _ in AgentRunDispatchObservation() }
