@@ -148,6 +148,20 @@ struct MakeWorkReleasePolicy: Equatable {
         return raw == "\(releaseDownloadPrefix)\(tag)\(suffix)"
     }
 
+    func isCanonicalReleaseAssetURLString(_ raw: String?) -> Bool {
+        guard let raw,
+              let url = URL(string: raw),
+              url.absoluteString == raw
+        else {
+            return false
+        }
+        return isCanonicalReleaseAssetURL(url)
+    }
+
+    static func rawEnclosureURLString(from item: SUAppcastItem) -> String? {
+        (item.propertiesDictionary["enclosure"] as? [String: Any])?["url"] as? String
+    }
+
     static func explicitSparkleVersion(from item: SUAppcastItem) -> String? {
         let properties = item.propertiesDictionary
         let elementVersion = properties["sparkle:version"] as? String
@@ -289,10 +303,13 @@ final class SparkleUpdateFeedDelegate: NSObject, SPUUpdaterDelegate {
     typealias SparkleUpdaterType = SPUUpdater
     typealias SparkleUserDriverProtocol = SPUUserDriver
     typealias SparkleAppcastItemType = SUAppcastItem
+    typealias SparkleAppcastSigningStatusType = SPUAppcastSigningValidationStatus
     typealias SparkleUpdateCheckType = SPUUpdateCheck
     typealias SparkleUserUpdateChoiceType = SPUUserUpdateChoice
     typealias SparkleUserUpdateStateType = SPUUserUpdateState
     typealias SparkleUpdatePermissionRequestType = SPUUpdatePermissionRequest
     typealias SparkleUpdatePermissionResponseType = SUUpdatePermissionResponse
     typealias SparkleDownloadDataType = SPUDownloadData
+    let debugSparkleErrorDomain = SUSparkleErrorDomain
+    let debugSparkleAppcastParseErrorCode = Int(SUError.appcastParseError.rawValue)
 #endif

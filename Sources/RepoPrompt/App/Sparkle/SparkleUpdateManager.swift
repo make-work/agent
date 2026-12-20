@@ -69,9 +69,11 @@ final class SparkleUpdaterManager: ObservableObject {
                 && item.versionString == other.versionString
                 && item.displayVersionString == other.displayVersionString
                 && item.fileURL == other.fileURL
+                && MakeWorkReleasePolicy.rawEnclosureURLString(from: other) == fileURL.absoluteString
                 && item.contentLength == other.contentLength
                 && other.signingValidationStatus == .succeeded
                 && other.channel == nil
+                && other.propertiesDictionary["sparkle:channel"] == nil
                 && other.installationType == "application"
                 && !other.isDeltaUpdate
                 && !other.isInformationOnlyUpdate
@@ -591,7 +593,10 @@ final class SparkleUpdaterManager: ObservableObject {
         if isNoUpdateError {
             let verifiedNonStale = completedCycle.appcastValidated
                 && !completedCycle.proceedVetoed
-                && completedCycle.validatedAppcastItem.map { isNotOlderThanKnownNotice($0.buildNumber) } == true
+                && completedCycle.validatedAppcastItem.map {
+                    $0.buildNumber >= $0.installedBuildNumber
+                        && isNotOlderThanKnownNotice($0.buildNumber)
+                } == true
             if verifiedNonStale, !probeOptedOut {
                 availableUpdate = nil
                 appcastCheckState = .succeeded
@@ -618,6 +623,7 @@ final class SparkleUpdaterManager: ObservableObject {
     private func validateReleaseItem(_ item: SUAppcastItem) -> ValidatedReleaseItem? {
         guard item.signingValidationStatus == .succeeded,
               item.channel == nil,
+              item.propertiesDictionary["sparkle:channel"] == nil,
               item.installationType == "application",
               item.contentLength > 0,
               !item.isDeltaUpdate,
@@ -630,7 +636,10 @@ final class SparkleUpdaterManager: ObservableObject {
                   updater.hostBundle.object(forInfoDictionaryKey: "CFBundleVersion") as? String
               ),
               let candidateBuild = MakeWorkReleasePolicy.canonicalBuildNumber(item.versionString),
+              let rawEnclosureURL = MakeWorkReleasePolicy.rawEnclosureURLString(from: item),
+              policy.isCanonicalReleaseAssetURLString(rawEnclosureURL),
               let fileURL = item.fileURL,
+              fileURL.absoluteString == rawEnclosureURL,
               policy.isCanonicalReleaseAssetURL(fileURL)
         else {
             return nil
@@ -748,7 +757,7 @@ final class SparkleUpdaterManager: ObservableObject {
             }
             .store(in: &cancellables)
 
-        NotificationCenter.default.publisher(for: .init("SUUpdaterWillRestartNotification"))
+        NotificationCenter.default.publisher(for: .SUUpdaterWillRestart)
             .sink { [weak self] notification in
                 guard let self,
                       let object = notification.object as AnyObject?,
@@ -799,6 +808,10 @@ final class SparkleUpdaterManager: ObservableObject {
 
         nonisolated static var debugPassiveAppcastChecksKey: String {
             passiveAppcastChecksKey
+        }
+
+        nonisolated static var debugSparkleWillRestartNotificationName: Notification.Name {
+            .SUUpdaterWillRestart
         }
 
         nonisolated static var debugExpectedFeedURL: String {

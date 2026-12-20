@@ -647,6 +647,7 @@ final class AppPlatformUtilityRecoveryTests: XCTestCase {
         }
 
         XCTAssertTrue(policy.isCanonicalReleaseAssetURL(URL(string: "https://github.com/make-work/agent/releases/download/v1.10.0-b45-a1b2c3d4/MakeWork-signed.zip")))
+        XCTAssertFalse(policy.isCanonicalReleaseAssetURLString("//github.com/make-work/agent/releases/download/v1.10.0-b45-a1b2c3d4/MakeWork-signed.zip"))
         let invalidAssetURLs = [
             "http://github.com/make-work/agent/releases/download/v1.10.0-b45-a1b2c3d4/MakeWork-signed.zip",
             "https://GITHUB.COM/make-work/agent/releases/download/v1.10.0-b45-a1b2c3d4/MakeWork-signed.zip",
@@ -663,11 +664,18 @@ final class AppPlatformUtilityRecoveryTests: XCTestCase {
             "https://github.com/make-work/agent/releases/download/deadbeef/MakeWork-signed.zip",
             "https://github.com/make-work/agent/releases/download/v1..2/MakeWork-signed.zip",
             "https://github.com/make-work/agent/releases/download/v1.lock/MakeWork-signed.zip",
-            "https://github.com/make-work/agent/releases/download/HEAD/MakeWork-signed.zip"
+            "https://github.com/make-work/agent/releases/download/HEAD/MakeWork-signed.zip",
+            "//github.com/make-work/agent/releases/download/v1.10.0-b45-a1b2c3d4/MakeWork-signed.zip"
         ]
         for raw in invalidAssetURLs {
             XCTAssertFalse(policy.isCanonicalReleaseAssetURL(URL(string: raw)), "Expected rejection for \(raw)")
+            XCTAssertFalse(policy.isCanonicalReleaseAssetURLString(raw), "Expected raw rejection for \(raw)")
         }
+        // Scheme-relative URL resolves to canonical https:// against the production feed, so raw validation is required.
+        let schemeRelative = "//github.com/make-work/agent/releases/download/v1.10.0-b45-a1b2c3d4/MakeWork-signed.zip"
+        let resolvedAgainstFeed = URL(string: schemeRelative, relativeTo: URL(string: policy.feedURLString))?.absoluteURL
+        XCTAssertTrue(policy.isCanonicalReleaseAssetURL(resolvedAgainstFeed))
+        XCTAssertFalse(policy.isCanonicalReleaseAssetURLString(schemeRelative))
         XCTAssertFalse(policy.isCanonicalReleaseAssetURL(nil))
     }
 
@@ -869,16 +877,80 @@ final class AppPlatformUtilityRecoveryTests: XCTestCase {
         XCTAssertEqual(manager.availableUpdate?.version, "1.10.1")
         XCTAssertEqual(harness.defaults.double(forKey: SparkleUpdaterManager.debugLastCheckKey), firstNow.timeIntervalSince1970)
 
-        // 3. Unsigned feed fails even with SUSignedFeedFailureExpirationInterval = 0 and preserves notice + timestamp.
+        // 3. Real Sparkle.framework 2.9.2 zero-expiration unsigned-feed proof + positive control:
+        // First, let a positive-control harness (SUSignedFeedFailureExpirationInterval = 1) record Sparkle's exact
+        // failed-signing date key in Bundle.main's defaults (SUInitialFailedFeedSigningValidationDate_<bundleID>),
+        // backdate that key past expiry, and prove Sparkle falls back to didFinishLoadingAppcast(.failed)
+        // when the interval is nonzero.
+        let positiveControl = try SparkleFrameworkTestHarness(installedBuild: 45, signedFeedFailureExpirationInterval: 1)
+        defer { positiveControl.cleanup() }
+        let controlManager = positiveControl.makeManager()
+        positiveControl.installDelegateObserver()
+        controlManager.startUpdater()
+        let controlUnsignedFeed = positiveControl.unsignedFeed(items: [positiveControl.releaseItemXML(build: 47, marketing: "1.10.2")])
+        positiveControl.server.nextBody = controlUnsignedFeed
+        XCTAssertTrue(controlManager.performPassiveProbe())
+        try await positiveControl.waitUntil { !positiveControl.updater.sessionInProgress && controlManager.appcastCheckState == .failed }
+        XCTAssertEqual(positiveControl.loadedAppcastCount, 0)
+        let controlFirstError = try XCTUnwrap(positiveControl.lastCycleError as NSError?)
+        XCTAssertEqual(controlFirstError.domain, debugSparkleErrorDomain)
+        XCTAssertEqual(controlFirstError.code, debugSparkleAppcastParseErrorCode)
+        XCTAssertNotNil(
+            UserDefaults.standard.object(forKey: positiveControl.signedFeedFailureDateKey) as? Date,
+            "Expected Sparkle to record its initial failed signing validation date key"
+        )
+        let expiredDate = Date(timeIntervalSince1970: 1)
+        UserDefaults.standard.set(expiredDate, forKey: positiveControl.signedFeedFailureDateKey)
+        XCTAssertTrue(controlManager.performPassiveProbe())
+        try await positiveControl.waitUntil { !positiveControl.updater.sessionInProgress && controlManager.appcastCheckState == .failed }
+        XCTAssertEqual(positiveControl.loadedAppcastCount, 1)
+        XCTAssertEqual(positiveControl.lastLoadedSigningStatus, .failed)
+        XCTAssertNil(controlManager.availableUpdate)
+
+        // Now seed the exact same expired signing-failure key format into the zero-expiration harness and prove
+        // SUSignedFeedFailureExpirationInterval = 0 still fails inside Sparkle with SUSparkleErrorDomain /
+        // SUAppcastParseError BEFORE didFinishLoadingAppcast or shouldProceedWithUpdate is called.
+        harness.installDelegateObserver()
+        UserDefaults.standard.set(expiredDate, forKey: harness.signedFeedFailureDateKey)
         harness.now = firstNow.addingTimeInterval(4000)
-        harness.server.nextBody = harness.unsignedFeed(items: [harness.releaseItemXML(build: 47, marketing: "1.10.2")])
+        let unsignedFeed = harness.unsignedFeed(items: [harness.releaseItemXML(build: 47, marketing: "1.10.2")])
+        harness.server.nextBody = unsignedFeed
         XCTAssertTrue(manager.performPassiveProbe())
         try await harness.waitUntil { !harness.updater.sessionInProgress && manager.appcastCheckState == .failed }
+        XCTAssertEqual(harness.loadedAppcastCount, 0)
+        XCTAssertEqual(harness.shouldProceedCount, 0)
+        let unsignedError = try XCTUnwrap(harness.lastCycleError as NSError?)
+        XCTAssertEqual(unsignedError.domain, debugSparkleErrorDomain)
+        XCTAssertEqual(unsignedError.code, debugSparkleAppcastParseErrorCode)
         XCTAssertEqual(manager.availableUpdate?.buildNumber, "46")
         XCTAssertEqual(harness.defaults.double(forKey: SparkleUpdaterManager.debugLastCheckKey), firstNow.timeIntervalSince1970)
 
-        // 4. Malformed, multi-item, empty, named-channel, package, bad-URL, inferred-version, dotted-build,
-        // lower-B-higher-marketing, and stale-replay signed feeds all fail closed and preserve notice 46 + timestamp.
+        // 4a. Malformed nonempty <sparkle:channel> (Sparkle maps item.channel to nil while retaining propertiesDictionary)
+        // and scheme-relative enclosure URL are both rejected via raw item properties.
+        harness.server.nextBody = harness.signedFeed(items: [
+            harness.releaseItemXML(build: 47, marketing: "1.10.2", extraXML: "<sparkle:channel>bad channel!</sparkle:channel>")
+        ])
+        XCTAssertTrue(manager.performPassiveProbe())
+        try await harness.waitUntil { !harness.updater.sessionInProgress && manager.appcastCheckState == .failed }
+        let badChannelItem = try XCTUnwrap(harness.lastLoadedItem)
+        XCTAssertNil(badChannelItem.channel)
+        XCTAssertEqual(badChannelItem.propertiesDictionary["sparkle:channel"] as? String, "bad channel!")
+        XCTAssertEqual(manager.availableUpdate?.buildNumber, "46")
+        XCTAssertEqual(harness.defaults.double(forKey: SparkleUpdaterManager.debugLastCheckKey), firstNow.timeIntervalSince1970)
+
+        let schemeRelativeURL = "//github.com/make-work/agent/releases/download/v1.10.2-b47-12345678/MakeWork-signed.zip"
+        harness.server.nextBody = harness.signedFeed(items: [
+            harness.releaseItemXML(build: 47, marketing: "1.10.2", url: schemeRelativeURL)
+        ])
+        XCTAssertTrue(manager.performPassiveProbe())
+        try await harness.waitUntil { !harness.updater.sessionInProgress && manager.appcastCheckState == .failed }
+        let schemeRelativeItem = try XCTUnwrap(harness.lastLoadedItem)
+        XCTAssertEqual(MakeWorkReleasePolicy.rawEnclosureURLString(from: schemeRelativeItem), schemeRelativeURL)
+        XCTAssertEqual(manager.availableUpdate?.buildNumber, "46")
+        XCTAssertEqual(harness.defaults.double(forKey: SparkleUpdaterManager.debugLastCheckKey), firstNow.timeIntervalSince1970)
+
+        // 4b. Malformed, multi-item, empty, named-channel, package, bad URL, inferred-version,
+        // dotted-build, lower-B-higher-marketing, and stale-replay signed feeds all fail closed and preserve notice 46 + timestamp.
         let rejectedSignedFeeds: [Data] = [
             harness.signedFeed(items: []),
             harness.signedFeed(items: [
@@ -926,8 +998,25 @@ final class AppPlatformUtilityRecoveryTests: XCTestCase {
         XCTAssertNil(manager.availableUpdate)
         XCTAssertEqual(harness.defaults.double(forKey: SparkleUpdaterManager.debugLastCheckKey), thirdNow.timeIntervalSince1970)
 
+        // 5b. With no prior notice, installed build 45 receiving signed build 44 (< installed) is stale
+        // and must NOT record passive success; signed build 45 (== installed) IS verified up-to-date.
+        harness.now = thirdNow.addingTimeInterval(4000)
+        harness.server.nextBody = harness.signedFeed(items: [harness.releaseItemXML(build: 44, marketing: "1.9.9")])
+        XCTAssertTrue(manager.performPassiveProbe())
+        try await harness.waitUntil { !harness.updater.sessionInProgress && manager.appcastCheckState == .failed }
+        XCTAssertNil(manager.availableUpdate)
+        XCTAssertEqual(harness.defaults.double(forKey: SparkleUpdaterManager.debugLastCheckKey), thirdNow.timeIntervalSince1970)
+
+        let upToDateNow = thirdNow.addingTimeInterval(5000)
+        harness.now = upToDateNow
+        harness.server.nextBody = harness.signedFeed(items: [harness.releaseItemXML(build: 45, marketing: "1.10.0")])
+        XCTAssertTrue(manager.performPassiveProbe())
+        try await harness.waitUntil { !harness.updater.sessionInProgress && manager.appcastCheckState == .succeeded }
+        XCTAssertNil(manager.availableUpdate)
+        XCTAssertEqual(harness.defaults.double(forKey: SparkleUpdaterManager.debugLastCheckKey), upToDateNow.timeIntervalSince1970)
+
         // 6. Opt-out during an in-flight probe invalidates writes while waiting for cycle completion.
-        let fourthNow = thirdNow.addingTimeInterval(8000)
+        let fourthNow = upToDateNow.addingTimeInterval(8000)
         harness.now = fourthNow
         harness.server.holdNextResponse()
         harness.server.nextBody = harness.signedFeed(items: [harness.releaseItemXML(build: 49, marketing: "1.10.4")])
@@ -938,7 +1027,7 @@ final class AppPlatformUtilityRecoveryTests: XCTestCase {
         harness.server.releaseHeldResponse()
         try await harness.waitUntil { !harness.updater.sessionInProgress }
         XCTAssertNil(manager.availableUpdate)
-        XCTAssertEqual(harness.defaults.double(forKey: SparkleUpdaterManager.debugLastCheckKey), thirdNow.timeIntervalSince1970)
+        XCTAssertEqual(harness.defaults.double(forKey: SparkleUpdaterManager.debugLastCheckKey), upToDateNow.timeIntervalSince1970)
 
         // 7. Interactive check: manual refocus keeps session, explicit skip clears notice, and passive probe respects skip.
         manager.automaticallyChecksForUpdates = true
@@ -963,7 +1052,8 @@ final class AppPlatformUtilityRecoveryTests: XCTestCase {
         try await harness.waitUntil { !harness.updater.sessionInProgress }
         XCTAssertNil(manager.availableUpdate)
 
-        // 9. Resumed / unverified / foreign callbacks never publish or count as verified probe success.
+        // 9. Resumed / unverified / foreign callbacks never publish or count as verified probe success,
+        // and Sparkle's imported restart notification constant routes only for the owning updater.
         let foreignUpdater = SparkleUpdaterType(
             hostBundle: harness.bundle,
             applicationBundle: harness.bundle,
@@ -977,9 +1067,19 @@ final class AppPlatformUtilityRecoveryTests: XCTestCase {
             queue: .main
         ) { _ in restartNotifications += 1 }
         defer { NotificationCenter.default.removeObserver(restartToken) }
-        NotificationCenter.default.post(name: .init("SUUpdaterWillRestartNotification"), object: foreignUpdater)
+        XCTAssertEqual(
+            SparkleUpdaterManager.debugSparkleWillRestartNotificationName.rawValue,
+            "SUUpdaterWillRestartNotificationName"
+        )
+        NotificationCenter.default.post(
+            name: SparkleUpdaterManager.debugSparkleWillRestartNotificationName,
+            object: foreignUpdater
+        )
         XCTAssertEqual(restartNotifications, 0)
-        NotificationCenter.default.post(name: .init("SUUpdaterWillRestartNotification"), object: harness.updater)
+        NotificationCenter.default.post(
+            name: SparkleUpdaterManager.debugSparkleWillRestartNotificationName,
+            object: harness.updater
+        )
         XCTAssertEqual(restartNotifications, 1)
 
         // Direct resumed callback without didFinishLoadingAppcast / shouldProceedWithUpdate does not publish or write timestamp.
@@ -987,7 +1087,7 @@ final class AppPlatformUtilityRecoveryTests: XCTestCase {
         harness.delegate.updater(harness.updater, didFindValidUpdate: unverifiedItem)
         harness.delegate.updater(foreignUpdater, didFindValidUpdate: unverifiedItem)
         XCTAssertNil(manager.availableUpdate)
-        XCTAssertEqual(harness.defaults.double(forKey: SparkleUpdaterManager.debugLastCheckKey), thirdNow.timeIntervalSince1970)
+        XCTAssertEqual(harness.defaults.double(forKey: SparkleUpdaterManager.debugLastCheckKey), upToDateNow.timeIntervalSince1970)
     }
 }
 
@@ -1187,8 +1287,13 @@ private final class SparkleFrameworkTestHarness {
     let delegate: SparkleUpdateFeedDelegate
     let updater: SparkleUpdaterType
     var now = Date(timeIntervalSince1970: 1_000_000)
+    var loadedAppcastCount = 0
+    var shouldProceedCount = 0
+    var lastLoadedSigningStatus: SparkleAppcastSigningStatusType?
+    var lastLoadedItem: SparkleAppcastItemType?
+    var lastCycleError: Error?
 
-    init(installedBuild: Int = 45) throws {
+    init(installedBuild: Int = 45, signedFeedFailureExpirationInterval: Int = 0) throws {
         tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("SparkleHarness-\(UUID().uuidString)")
         let appURL = tempDir.appendingPathComponent("RepoPrompt CE.app")
         let contentsURL = appURL.appendingPathComponent("Contents")
@@ -1222,7 +1327,7 @@ private final class SparkleFrameworkTestHarness {
             "SUPublicEDKey": publicKeyBase64,
             "SUVerifyUpdateBeforeExtraction": true,
             "SURequireSignedFeed": true,
-            "SUSignedFeedFailureExpirationInterval": 0,
+            "SUSignedFeedFailureExpirationInterval": signedFeedFailureExpirationInterval,
             "SUEnableAutomaticChecks": false,
             "SUAutomaticallyUpdate": false,
             "SUAllowsAutomaticUpdates": false
@@ -1241,6 +1346,31 @@ private final class SparkleFrameworkTestHarness {
             userDriver: userDriver,
             delegate: delegate
         )
+    }
+
+    func installDelegateObserver() {
+        loadedAppcastCount = 0
+        shouldProceedCount = 0
+        lastLoadedSigningStatus = nil
+        lastLoadedItem = nil
+        lastCycleError = nil
+        let existingLoad = delegate.didFinishLoadingAppcast
+        delegate.didFinishLoadingAppcast = { [weak self] updater, appcast in
+            self?.loadedAppcastCount += 1
+            self?.lastLoadedSigningStatus = appcast.signingValidationStatus
+            self?.lastLoadedItem = appcast.items.first
+            existingLoad?(updater, appcast)
+        }
+        let existingProceed = delegate.shouldProceedWithUpdate
+        delegate.shouldProceedWithUpdate = { [weak self] updater, item, check in
+            self?.shouldProceedCount += 1
+            try existingProceed?(updater, item, check)
+        }
+        let existingFinish = delegate.didFinishUpdateCycle
+        delegate.didFinishUpdateCycle = { [weak self] updater, check, error in
+            self?.lastCycleError = error
+            existingFinish?(updater, check, error)
+        }
     }
 
     func makeManager(
@@ -1318,8 +1448,13 @@ private final class SparkleFrameworkTestHarness {
         }
     }
 
+    var signedFeedFailureDateKey: String {
+        "SUInitialFailedFeedSigningValidationDate_\(suiteName)"
+    }
+
     func cleanup() {
         server.stop()
+        UserDefaults.standard.removeObject(forKey: signedFeedFailureDateKey)
         defaults.removePersistentDomain(forName: suiteName)
         try? FileManager.default.removeItem(at: tempDir)
     }
