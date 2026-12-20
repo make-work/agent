@@ -40,7 +40,7 @@ DMG_ID = BUNDLE + '.dmg'
 ARCHS = 'arm64'
 FLOOR = 44
 FEED = 'https://raw.githubusercontent.com/make-work/agent-updates/main/stable/appcast.xml'
-PUBLIC_KEY = 'InA/3RGUrgeUS0JDLAgd2yWPIN6Bp7AMxxKEk+3Eqc8='
+PUBLIC_KEY = 'yA5f285WxOqZNz9yHjx6tw0sSjO4jr9gXPVgqOsN6+U='
 MIN_OS = '14.0'
 
 
