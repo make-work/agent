@@ -100,7 +100,9 @@ struct WindowContentView: View {
 
             GlobalKeyboardShortcutsCoordinator.shared.installUpdateAction { [sparkleManager] in
                 if sparkleManager.availableUpdate != nil {
-                    sparkleManager.performAvailableUpdateAction()
+                    if sparkleManager.canInstallAvailableUpdate {
+                        sparkleManager.installUpdate()
+                    }
                 } else if sparkleManager.canInitiateUpdateCheck {
                     sparkleManager.checkForUpdates()
                 }

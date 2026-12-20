@@ -1,66 +1,278 @@
+// Modified by Make Work Ltd.
+
 import Foundation
 import RepoPromptSecureStorage
 import Sparkle
 
-enum UpdateChannel: String, CaseIterable, Identifiable {
+enum UpdateChannel: String, Identifiable {
     case stable
     case tip
-
-    static let userDefaultsKey = IdentityTransitionDiagnostics.updateChannelUserDefaultsKey
 
     var id: String {
         rawValue
     }
+}
 
-    var displayName: String {
-        switch self {
-        case .stable: "Stable"
-        case .tip: "Tip Builds"
+struct MakeWorkReleasePolicy: Equatable {
+    struct Admission: Equatable {
+        let isAdmitted: Bool
+        let disabledReason: String?
+        let installedBuild: Int?
+
+        static func admitted(installedBuild: Int) -> Self {
+            Self(isAdmitted: true, disabledReason: nil, installedBuild: installedBuild)
+        }
+
+        static func rejected(_ reason: String) -> Self {
+            Self(isAdmitted: false, disabledReason: reason, installedBuild: nil)
         }
     }
 
-    var shortDescription: String {
-        switch self {
-        case .stable: "Curated releases only."
-        case .tip: "Latest signed and notarized main build."
+    static let production = Self(
+        feedURLString: "https://raw.githubusercontent.com/make-work/agent-updates/main/stable/appcast.xml",
+        publicEd25519: "yA5f285WxOqZNz9yHjx6tw0sSjO4jr9gXPVgqOsN6+U=",
+        releaseDownloadPrefix: "https://github.com/make-work/agent/releases/download/",
+        releaseAssetFilename: "MakeWork-signed.zip"
+    )
+
+    let feedURLString: String
+    let publicEd25519: String
+    let releaseDownloadPrefix: String
+    let releaseAssetFilename: String
+
+    static func currentAdmission(
+        policy: Self = .production,
+        bundle: Bundle = .main
+    ) -> Admission {
+        #if DEBUG
+            let isDebugBuild = true
+        #else
+            let isDebugBuild = false
+        #endif
+        return policy.evaluateAdmission(
+            infoDictionary: bundle.infoDictionary,
+            isMakeWorkSigned: SecureKeyValueStorageFactory.isMakeWorkDeveloperIDSigned,
+            isDebugBuild: isDebugBuild,
+            isUnitTestProcess: AppLaunchConfiguration.isUnitTestProcess
+        )
+    }
+
+    func evaluateAdmission(
+        infoDictionary: [String: Any]?,
+        isMakeWorkSigned: Bool,
+        isDebugBuild: Bool,
+        isUnitTestProcess: Bool
+    ) -> Admission {
+        if isDebugBuild {
+            return .rejected("Updates are disabled in Debug builds.")
         }
-    }
-
-    var feedURLString: String {
-        switch self {
-        case .stable:
-            SecurityObfuscation.decode(SecurityObfuscation.stableFeedURLEncoded)
-        case .tip:
-            SecurityObfuscation.decode(SecurityObfuscation.tipFeedURLEncoded)
+        if isUnitTestProcess {
+            return .rejected("Updates are disabled while running tests.")
         }
-    }
-
-    var historyRepository: TipHistoryRepository? {
-        guard self == .tip else { return nil }
-        return TipHistoryRepository(feedURL: URL(string: feedURLString))
-    }
-
-    var historyCatalogURL: URL? {
-        historyRepository?.headURL
-    }
-
-    static func load(defaults: UserDefaults = .standard) -> UpdateChannel {
-        guard let rawValue = defaults.string(forKey: userDefaultsKey),
-              let channel = UpdateChannel(rawValue: rawValue)
+        guard isMakeWorkSigned else {
+            return .rejected("Updates are available only for Make Work Developer ID builds.")
+        }
+        guard let infoDictionary,
+              infoDictionary["SUFeedURL"] as? String == feedURLString,
+              infoDictionary["SUPublicEDKey"] as? String == publicEd25519,
+              Self.exactBool(infoDictionary["SUVerifyUpdateBeforeExtraction"]) == true,
+              Self.exactBool(infoDictionary["SURequireSignedFeed"]) == true,
+              Self.exactZeroInteger(infoDictionary["SUSignedFeedFailureExpirationInterval"]),
+              Self.exactBool(infoDictionary["SUEnableAutomaticChecks"]) == false,
+              Self.exactBool(infoDictionary["SUAutomaticallyUpdate"]) == false,
+              Self.exactBool(infoDictionary["SUAllowsAutomaticUpdates"]) == false
         else {
-            return .stable
+            return .rejected("Updates are disabled because this build's Sparkle configuration does not match Make Work Release policy.")
         }
-        return channel
+        guard let installedBuild = Self.canonicalBuildNumber(infoDictionary["CFBundleVersion"] as? String) else {
+            return .rejected("Updates are disabled because this build's version number is invalid.")
+        }
+        return .admitted(installedBuild: installedBuild)
     }
 
-    static func store(_ channel: UpdateChannel, defaults: UserDefaults = .standard) {
-        defaults.set(channel.rawValue, forKey: userDefaultsKey)
+    static func canonicalBuildNumber(_ raw: String?) -> Int? {
+        guard let raw, !raw.isEmpty, raw.count <= 4 else { return nil }
+        let bytes = Array(raw.utf8)
+        guard bytes.count == raw.count,
+              (UInt8(ascii: "1") ... UInt8(ascii: "9")).contains(bytes[0]),
+              bytes.dropFirst().allSatisfy({ (UInt8(ascii: "0") ... UInt8(ascii: "9")).contains($0) })
+        else {
+            return nil
+        }
+        return Int(raw)
+    }
+
+    static func isCanonicalReleaseTag(_ tag: String) -> Bool {
+        let bytes = Array(tag.utf8)
+        guard (1 ... 64).contains(bytes.count), bytes.count == tag.count,
+              isASCIIAlphanumeric(bytes[0]),
+              bytes.dropFirst().allSatisfy({ isASCIIAlphanumeric($0) || $0 == UInt8(ascii: ".") || $0 == UInt8(ascii: "_") || $0 == UInt8(ascii: "-") }),
+              !tag.contains("..")
+        else {
+            return false
+        }
+        let lower = tag.lowercased()
+        guard !lower.hasSuffix("."), !lower.hasSuffix(".lock"), !lower.hasPrefix("tip-") else {
+            return false
+        }
+        let upper = tag.uppercased()
+        guard upper != "HEAD", upper != "AUTO_MERGE", upper != "BISECT_LOG", !upper.hasSuffix("_HEAD") else {
+            return false
+        }
+        if (4 ... 64).contains(bytes.count), bytes.allSatisfy(isASCIIHex) {
+            return false
+        }
+        return true
+    }
+
+    func isCanonicalReleaseAssetURL(_ url: URL?) -> Bool {
+        guard let url,
+              url.scheme == "https",
+              url.host == "github.com",
+              url.user == nil,
+              url.password == nil,
+              url.port == nil,
+              url.query == nil,
+              url.fragment == nil
+        else {
+            return false
+        }
+        let raw = url.absoluteString
+        let suffix = "/\(releaseAssetFilename)"
+        guard raw.hasPrefix(releaseDownloadPrefix), raw.hasSuffix(suffix) else { return false }
+        let tagStart = raw.index(raw.startIndex, offsetBy: releaseDownloadPrefix.count)
+        let tagEnd = raw.index(raw.endIndex, offsetBy: -suffix.count)
+        guard tagStart < tagEnd else { return false }
+        let tag = String(raw[tagStart ..< tagEnd])
+        guard Self.isCanonicalReleaseTag(tag) else { return false }
+        return raw == "\(releaseDownloadPrefix)\(tag)\(suffix)"
+    }
+
+    func isCanonicalReleaseAssetURLString(_ raw: String?) -> Bool {
+        guard let raw,
+              let url = URL(string: raw),
+              url.absoluteString == raw
+        else {
+            return false
+        }
+        return isCanonicalReleaseAssetURL(url)
+    }
+
+    static func rawEnclosureURLString(from item: SUAppcastItem) -> String? {
+        (item.propertiesDictionary["enclosure"] as? [String: Any])?["url"] as? String
+    }
+
+    static func explicitSparkleVersion(from item: SUAppcastItem) -> String? {
+        let properties = item.propertiesDictionary
+        let elementVersion = properties["sparkle:version"] as? String
+        let enclosure = properties["enclosure"] as? [String: Any]
+        let enclosureVersion = enclosure?["sparkle:version"] as? String
+        switch (elementVersion, enclosureVersion) {
+        case let (lhs?, rhs?):
+            return lhs == rhs && lhs == item.versionString ? lhs : nil
+        case let (version?, nil), let (nil, version?):
+            return version == item.versionString ? version : nil
+        case (nil, nil):
+            return nil
+        }
+    }
+
+    private static func exactBool(_ value: Any?) -> Bool? {
+        guard let number = value as? NSNumber,
+              CFGetTypeID(number) == CFBooleanGetTypeID()
+        else {
+            return nil
+        }
+        return number.boolValue
+    }
+
+    private static func exactZeroInteger(_ value: Any?) -> Bool {
+        guard let number = value as? NSNumber,
+              CFGetTypeID(number) != CFBooleanGetTypeID(),
+              !CFNumberIsFloatType(number)
+        else {
+            return false
+        }
+        return number.int64Value == 0
+    }
+
+    private static func isASCIIAlphanumeric(_ byte: UInt8) -> Bool {
+        (UInt8(ascii: "0") ... UInt8(ascii: "9")).contains(byte)
+            || (UInt8(ascii: "A") ... UInt8(ascii: "Z")).contains(byte)
+            || (UInt8(ascii: "a") ... UInt8(ascii: "z")).contains(byte)
+    }
+
+    private static func isASCIIHex(_ byte: UInt8) -> Bool {
+        (UInt8(ascii: "0") ... UInt8(ascii: "9")).contains(byte)
+            || (UInt8(ascii: "A") ... UInt8(ascii: "F")).contains(byte)
+            || (UInt8(ascii: "a") ... UInt8(ascii: "f")).contains(byte)
     }
 }
 
 @MainActor
 final class SparkleUpdateFeedDelegate: NSObject, SPUUpdaterDelegate {
+    private static let errorDomain = "dev.minibrain.agent.sparkle"
+
+    let policy: MakeWorkReleasePolicy
     var postponeInstallation: ((@escaping () -> Void) -> Bool)?
+    var mayPerformUpdateCheck: ((SPUUpdater, SPUUpdateCheck) throws -> Void)?
+    var didFinishLoadingAppcast: ((SPUUpdater, SUAppcast) -> Void)?
+    var shouldProceedWithUpdate: ((SPUUpdater, SUAppcastItem, SPUUpdateCheck) throws -> Void)?
+    var didFindValidUpdate: ((SPUUpdater, SUAppcastItem) -> Void)?
+    var userDidMakeChoice: ((SPUUpdater, SPUUserUpdateChoice, SUAppcastItem, SPUUserUpdateState) -> Void)?
+    var didFinishUpdateCycle: ((SPUUpdater, SPUUpdateCheck, Error?) -> Void)?
+
+    init(policy: MakeWorkReleasePolicy = .production) {
+        self.policy = policy
+        super.init()
+    }
+
+    func feedURLString(for updater: SPUUpdater) -> String? {
+        policy.feedURLString
+    }
+
+    func allowedChannels(for updater: SPUUpdater) -> Set<String> {
+        []
+    }
+
+    func updaterShouldPromptForPermissionToCheck(forUpdates updater: SPUUpdater) -> Bool {
+        false
+    }
+
+    func updater(_ updater: SPUUpdater, mayPerform updateCheck: SPUUpdateCheck) throws {
+        guard let mayPerformUpdateCheck else {
+            throw Self.refusalError("Update check was refused because the updater is not admitted.")
+        }
+        try mayPerformUpdateCheck(updater, updateCheck)
+    }
+
+    func updater(_ updater: SPUUpdater, didFinishLoading appcast: SUAppcast) {
+        didFinishLoadingAppcast?(updater, appcast)
+    }
+
+    func updater(
+        _ updater: SPUUpdater,
+        shouldProceedWithUpdate updateItem: SUAppcastItem,
+        updateCheck: SPUUpdateCheck
+    ) throws {
+        guard let shouldProceedWithUpdate else {
+            throw Self.refusalError("Update was refused because the updater is not admitted.")
+        }
+        try shouldProceedWithUpdate(updater, updateItem, updateCheck)
+    }
+
+    func updater(_ updater: SPUUpdater, didFindValidUpdate item: SUAppcastItem) {
+        didFindValidUpdate?(updater, item)
+    }
+
+    func updater(
+        _ updater: SPUUpdater,
+        userDidMake choice: SPUUserUpdateChoice,
+        forUpdate item: SUAppcastItem,
+        state: SPUUserUpdateState
+    ) {
+        userDidMakeChoice?(updater, choice, item, state)
+    }
 
     func updater(
         _ updater: SPUUpdater,
@@ -70,148 +282,34 @@ final class SparkleUpdateFeedDelegate: NSObject, SPUUpdaterDelegate {
         postponeInstallation?(installHandler) ?? false
     }
 
-    func feedURLString(for updater: SPUUpdater) -> String? {
-        UpdateChannel.load().feedURLString
-    }
-
-    /// Once this install runs the successor identity, the identity-transition
-    /// package is never selected again; Sparkle keeps its default choice for
-    /// feeds without a privileged installer item.
-    func bestValidUpdate(in appcast: SUAppcast, for updater: SPUUpdater) -> SUAppcastItem? {
-        let host = updater.hostBundle
-        guard IdentityTransitionUpdatePolicy.hasCompletedIdentityTransition(
-            bundleIdentifier: host.bundleIdentifier
-        ) else { return nil }
-        switch IdentityTransitionUpdatePolicy.successorSelection(
-            from: appcast.items,
-            currentBuild: host.object(forInfoDictionaryKey: "CFBundleVersion") as? String,
-            installationType: \.installationType,
-            buildVersion: \.versionString,
-            meetsMinimumUpdateVersion: \.minimumUpdateVersionIsOK
-        ) {
-        case .sparkleDefault:
-            return nil
-        case .noUpdate:
-            return SUAppcastItem.empty()
-        case let .item(item):
-            return item
-        }
-    }
-
-    func updater(_ updater: SPUUpdater, didFindValidUpdate item: SUAppcastItem) {
-        record(stage: "update-found", outcome: .succeeded, item: item)
-    }
-
-    func updater(
-        _ updater: SPUUpdater,
-        userDidMake choice: SPUUserUpdateChoice,
-        forUpdate item: SUAppcastItem,
-        state: SPUUserUpdateState
-    ) {
-        record(
-            stage: "user-choice-\(choice.diagnosticName)-\(state.stage.diagnosticName)",
-            outcome: .selected,
-            item: item
-        )
-    }
-
-    func updater(
-        _ updater: SPUUpdater,
-        willDownloadUpdate item: SUAppcastItem,
-        with request: NSMutableURLRequest
-    ) {
-        record(stage: "download-started", outcome: .started, item: item)
-    }
-
-    func updater(_ updater: SPUUpdater, didDownloadUpdate item: SUAppcastItem) {
-        record(stage: "download-finished", outcome: .succeeded, item: item)
-    }
-
-    func updater(
-        _ updater: SPUUpdater,
-        failedToDownloadUpdate item: SUAppcastItem,
-        error: Error
-    ) {
-        record(
-            stage: "download-finished",
-            outcome: .failed,
-            item: item,
-            errorClass: Self.errorClass(error)
-        )
-    }
-
-    func userDidCancelDownload(_ updater: SPUUpdater) {
-        record(stage: "download-finished", outcome: .cancelled)
-    }
-
-    func updater(_ updater: SPUUpdater, willInstallUpdate item: SUAppcastItem) {
-        record(stage: "install-started", outcome: .started, item: item)
-    }
-
-    func updaterWillRelaunchApplication(_ updater: SPUUpdater) {
-        record(stage: "relaunch-started", outcome: .started)
-    }
-
     func updater(
         _ updater: SPUUpdater,
         didFinishUpdateCycleFor updateCheck: SPUUpdateCheck,
         error: Error?
     ) {
-        // Routine no-update checks are high-volume and would evict the one-time
-        // identity-migration milestones from the bounded diagnostic ledger.
-        guard let error else { return }
-        record(
-            stage: "update-cycle-finished",
-            outcome: .failed,
-            errorClass: Self.errorClass(error)
+        didFinishUpdateCycle?(updater, updateCheck, error)
+    }
+
+    static func refusalError(_ message: String) -> NSError {
+        NSError(
+            domain: errorDomain,
+            code: 1,
+            userInfo: [NSLocalizedDescriptionKey: message]
         )
     }
-
-    private func record(
-        stage: String,
-        outcome: IdentityTransitionDiagnosticEvent.Outcome,
-        item: SUAppcastItem? = nil,
-        errorClass: String? = nil
-    ) {
-        IdentityTransitionDiagnostics.shared.record(
-            subsystem: .sparkle,
-            stage: stage,
-            outcome: outcome,
-            targetDisplayVersion: item?.displayVersionString,
-            targetBuildVersion: item?.versionString,
-            errorClass: errorClass
-        )
-    }
-
-    private static func errorClass(_ error: Error) -> String {
-        let nsError = error as NSError
-        if nsError.domain == NSURLErrorDomain {
-            return nsError.code == NSURLErrorCancelled ? "cancelled" : "network"
-        }
-        return nsError.domain.localizedCaseInsensitiveContains("sparkle")
-            ? "sparkle"
-            : "other"
-    }
 }
 
-private extension SPUUserUpdateChoice {
-    var diagnosticName: String {
-        switch self {
-        case .skip: "skip"
-        case .install: "install"
-        case .dismiss: "dismiss"
-        @unknown default: "unknown"
-        }
-    }
-}
-
-private extension SPUUserUpdateStage {
-    var diagnosticName: String {
-        switch self {
-        case .notDownloaded: "not-downloaded"
-        case .downloaded: "downloaded"
-        case .installing: "installing"
-        @unknown default: "unknown"
-        }
-    }
-}
+#if DEBUG
+    typealias SparkleUpdaterType = SPUUpdater
+    typealias SparkleUserDriverProtocol = SPUUserDriver
+    typealias SparkleAppcastItemType = SUAppcastItem
+    typealias SparkleAppcastSigningStatusType = SPUAppcastSigningValidationStatus
+    typealias SparkleUpdateCheckType = SPUUpdateCheck
+    typealias SparkleUserUpdateChoiceType = SPUUserUpdateChoice
+    typealias SparkleUserUpdateStateType = SPUUserUpdateState
+    typealias SparkleUpdatePermissionRequestType = SPUUpdatePermissionRequest
+    typealias SparkleUpdatePermissionResponseType = SUUpdatePermissionResponse
+    typealias SparkleDownloadDataType = SPUDownloadData
+    let debugSparkleErrorDomain = SUSparkleErrorDomain
+    let debugSparkleAppcastParseErrorCode = Int(SUError.appcastParseError.rawValue)
+#endif

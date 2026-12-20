@@ -50,12 +50,10 @@ import RepoPromptFoundation
                 payload["update_date_epoch"] = NSNull()
                 payload["update_date_present"] = NSNull()
                 payload["update_description_present"] = NSNull()
-                payload["appcast_task_present"] = NSNull()
-                payload["appcast_task_cancelled"] = NSNull()
+                payload["session_in_progress"] = NSNull()
             }
 
-            let historySnapshot = await MainActor.run { SparkleUpdaterManager.shared?.tipHistoryStore?.debugPublishedSnapshot() }
-            payload["tip_history"] = historySnapshot ?? ["store_present": false]
+            payload["tip_history"] = ["store_present": false]
 
             return debugDiagnosticsResult(payload)
         }
@@ -65,7 +63,7 @@ import RepoPromptFoundation
             case let .failed(result):
                 return result
             case let .resolved(feedURL, overrideUsed):
-                let request = SparkleUpdaterManager.makePassiveAppcastRequest(feedURL: feedURL)
+                let request = SparkleUpdaterManager.debugMakePassiveAppcastRequest(feedURL: feedURL)
                 let headers = request.allHTTPHeaderFields ?? [:]
                 let expectedHeaders = [
                     "Cache-Control": "no-cache",
@@ -109,7 +107,7 @@ import RepoPromptFoundation
                     return debugDiagnosticsError(op: op, code: "invalid_params", message: "sparkle_fetch_appcast with feed_url_override requires allow_external_fetch=true because it fetches an arbitrary HTTPS URL.")
                 }
                 let started = Date()
-                let latestVersion = await SparkleUpdaterManager.testFetchAndParseAppcastVersion(
+                let latestVersion = await SparkleUpdaterManager.debugFetchAndParseAppcastVersion(
                     feedURL: feedURL,
                     httpClient: DefaultHTTPClient.uiCriticalClient
                 )
@@ -180,13 +178,13 @@ import RepoPromptFoundation
             let lastCheckKey = SparkleUpdaterManager.debugLastCheckKey
             let standardBeforeObject = UserDefaults.standard.object(forKey: lastCheckKey)
             let checkMode = forcedResult == nil ? "live_fetch" : "forced"
-            let succeeded = await SparkleUpdaterManager.performPassiveAppcastCheck(
+            let succeeded = await SparkleUpdaterManager.debugPerformPassiveCheckDryRun(
                 check: {
                     if let forcedResult {
                         return forcedResult
                     }
                     guard let feedURL else { return false }
-                    return await SparkleUpdaterManager.testFetchAndParseAppcastVersion(
+                    return await SparkleUpdaterManager.debugFetchAndParseAppcastVersion(
                         feedURL: feedURL,
                         httpClient: DefaultHTTPClient.uiCriticalClient
                     ) != nil
@@ -226,7 +224,9 @@ import RepoPromptFoundation
 
             let lastCheckKey = SparkleUpdaterManager.debugLastCheckKey
             let beforeObject = UserDefaults.standard.object(forKey: lastCheckKey)
-            let succeeded = await manager.debugTriggerPassiveCheck()
+            let started = await MainActor.run {
+                manager.debugTriggerPassiveCheck()
+            }
             let afterObject = UserDefaults.standard.object(forKey: lastCheckKey)
             let updateStateAfter = await MainActor.run {
                 manager.debugPublishedSnapshot()
@@ -235,7 +235,7 @@ import RepoPromptFoundation
             return debugDiagnosticsResult([
                 "ok": true,
                 "op": op,
-                "succeeded": succeeded,
+                "succeeded": started,
                 "wrote_timestamp": !debugDefaultsObjectsEqual(beforeObject, afterObject),
                 "previous_last_check": debugDefaultsEntry(key: lastCheckKey, object: beforeObject),
                 "current_last_check": debugDefaultsEntry(key: lastCheckKey, object: afterObject),
@@ -263,10 +263,8 @@ import RepoPromptFoundation
                 return .resolved(url, true)
             }
 
-            guard let rawFeedURL = Bundle.main.infoDictionary?["SUFeedURL"] as? String,
-                  let url = URL(string: rawFeedURL)
-            else {
-                return .failed(debugDiagnosticsError(op: op, code: "unavailable", message: "Info.plist SUFeedURL is missing or invalid."))
+            guard let url = URL(string: SparkleUpdaterManager.debugExpectedFeedURL) else {
+                return .failed(debugDiagnosticsError(op: op, code: "unavailable", message: "Compiled Release feed URL is invalid."))
             }
             return .resolved(url, false)
         }

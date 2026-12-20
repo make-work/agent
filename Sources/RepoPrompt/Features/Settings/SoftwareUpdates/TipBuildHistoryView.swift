@@ -150,7 +150,7 @@ struct TipBuildHistoryView: View {
                         .font(.caption).foregroundStyle(.secondary)
                 }
                 if store.canCheckLatest(row.entry, notice: manager.availableUpdate, canInstall: manager.canInstallAvailableUpdate) {
-                    Button("Check for Latest Update…") { manager.performAvailableUpdateAction() }
+                    Button("Check for Latest Update…") { manager.installUpdate() }
                         .disabled(store.downloadState.isActive)
                     Text("Sparkle rechecks and may offer a newer build. This does not pin installation to the selected build.")
                         .font(.caption).foregroundStyle(.secondary)

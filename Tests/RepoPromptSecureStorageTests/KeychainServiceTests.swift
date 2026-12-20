@@ -21,6 +21,7 @@ final class KeychainServiceTests: XCTestCase {
         }
         XCTAssertEqual(decide().domain, .makeWorkDeveloperID)
         XCTAssertFalse(SecureKeyValueStorageFactory.officialOverrideApplies(to: decide().domain))
+        XCTAssertFalse(SecureKeyValueStorageFactory.isMakeWorkDeveloperIDSigned)
         XCTAssertNotNil(RuntimeCodeSigningDetector.requirementData(from: RuntimeCodeSigningPolicy.makeWorkRequirement))
         for rejected in [
             decide(mode: "developer-id"), decide(mode: "successor-developer-id"), decide(phase: nil),

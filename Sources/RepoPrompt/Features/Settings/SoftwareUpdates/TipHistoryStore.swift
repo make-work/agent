@@ -132,7 +132,6 @@ final class TipHistoryStore: ObservableObject {
     private var ownedTasks: [UUID: Task<Void, Never>] = [:]
     private var attempt: Attempt?
     private var shuttingDown = false
-    private var subscriptions: Set<AnyCancellable> = []
 
     private struct Attempt {
         let id: UUID
@@ -145,11 +144,11 @@ final class TipHistoryStore: ObservableObject {
 
     init(
         repository: TipHistoryRepository,
-        acquisitionAllowed: Bool = SparkleUpdaterManager.allowsUpstreamUpdates,
+        acquisitionAllowed: Bool = false,
         fetcher: any TipHistoryCatalogFetching = TipHistoryCatalogFetcher(),
         releaseProvider: any TipHistoryReleaseDiscovering = TipHistoryReleaseDiscovery(),
         downloader: any TipHistoryArtifactDownloading,
-        publicKey: String = SparkleUpdaterManager.pinnedPublicEdKey,
+        publicKey: String,
         contextProvider: @escaping @MainActor () -> TipHistoryInstallationContext,
         channelProvider: @escaping @MainActor () -> UpdateChannel,
         latestNoticeProvider: @escaping @MainActor () -> AvailableUpdateNotice? = { nil },
@@ -181,41 +180,6 @@ final class TipHistoryStore: ObservableObject {
         self.commitApplication = commitApplication
         self.decode = decode
         context = contextProvider()
-    }
-
-    convenience init(manager: SparkleUpdaterManager, registry: TipHistoryStagingRegistry) {
-        self.init(
-            repository: UpdateChannel.tip.historyRepository!,
-            acquisitionAllowed: SparkleUpdaterManager.allowsUpstreamUpdates,
-            downloader: TipHistoryDownloader(registry: registry),
-            contextProvider: {
-                let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? ""
-                let os = ProcessInfo.processInfo.operatingSystemVersion
-                #if arch(arm64)
-                    let architecture = "arm64"
-                #else
-                    let architecture = "x86_64"
-                #endif
-                return TipHistoryInstallationContext(
-                    installedBuild: SparkleBuildVersion(build), installedBuildString: build,
-                    runningIdentity: .current,
-                    osVersion: SparkleBuildVersion("\(os.majorVersion).\(os.minorVersion).\(os.patchVersion)")!, architecture: architecture,
-                    migrationBlockedMessage: manager.updateInstallationBlockedMessage,
-                    sparkleConfigurationValid: manager.sparkleConfigurationValid
-                )
-            },
-            channelProvider: { manager.updateChannel },
-            latestNoticeProvider: { manager.availableUpdate },
-            automaticChecksProvider: { manager.automaticallyChecksForUpdates }
-        )
-        manager.$updateChannel.dropFirst().sink { [weak self] channel in
-            self?.channelDidChange(channel)
-        }.store(in: &subscriptions)
-        // @Published emits before assignment. Schedule observation on MainActor
-        // after the manager's mutation, then rederive against the actual authority.
-        manager.objectWillChange.sink { [weak self] in
-            Task { @MainActor [weak self] in self?.contextDidChange() }
-        }.store(in: &subscriptions)
     }
 
     func loadIfNeeded() {

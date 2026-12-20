@@ -150,6 +150,10 @@ package enum SecureKeyValueStorageFactory {
         cachedSelection.decision
     }
 
+    package static var isMakeWorkDeveloperIDSigned: Bool {
+        cachedSelection.decision.domain == .makeWorkDeveloperID
+    }
+
     /// Must be called during process bootstrap, before services capture the default backend.
     static func installOfficialBackendOverride(_ backend: SecureKeyValueStorageBackend) {
         State.shared.installOfficialBackendOverride(backend)

@@ -29,9 +29,6 @@ jobs:
       digest: ${{ steps.stage.outputs.digest }}
       predecessor: ${{ steps.preflight.outputs.predecessor }}
     steps:
-      - name: Block releases until app activation
-        if: inputs.publish_release
-        run: exit 1
       - &checkout
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
         with:

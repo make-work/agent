@@ -20,10 +20,7 @@ struct GeneralSettingsView: View {
 
     @ObservedObject var fileManager: WorkspaceFilesViewModel
 
-    /// Computed properties to access managers safely
-    private var sparkleManager: SparkleUpdaterManager {
-        SparkleUpdaterManager.shared
-    }
+    @ObservedObject private var sparkleManager = SparkleUpdaterManager.shared
 
     private var appearanceMode: AppearanceMode.RawValue {
         globalSettings.appearanceModeRaw()
@@ -99,52 +96,38 @@ struct GeneralSettingsView: View {
                             // Check for updates button
                             Button(sparkleManager.appcastCheckState == .checking ? "Checking…" : "Check for Updates") {
                                 sparkleManager.checkForUpdates()
-                                if !sparkleManager.isDiscoveryOnly {
-                                    closeAction?()
-                                }
+                                closeAction?()
                             }
                             .buttonStyle(.bordered)
                             .disabled(!sparkleManager.canInitiateUpdateCheck)
                         }
 
-                        if let message = sparkleManager.updateWarningMessage {
+                        if let message = sparkleManager.updatesDisabledMessage {
                             Label(message, systemImage: "exclamationmark.triangle.fill")
                                 .font(.caption)
                                 .foregroundStyle(.orange)
                         }
 
-                        if let recoveryURL = sparkleManager.migrationRecoveryDownloadsURL {
-                            Link("Stable releases / recovery downloads", destination: recoveryURL)
-                                .font(.caption)
-                            Text(SparkleUpdaterManager.recoveryDownloadsCaveat)
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-
                         if let availableUpdate = sparkleManager.availableUpdate {
-                            if sparkleManager.canInstallAvailableUpdate {
-                                Button(availableUpdate.installButtonTitle) {
-                                    sparkleManager.installUpdate()
-                                }
-                                .buttonStyle(.borderedProminent)
-                                .padding(.top, 2)
-                            } else if sparkleManager.manualUpdateDownloadURL != nil {
-                                Button(availableUpdate.manualDownloadButtonTitle) {
-                                    sparkleManager.performAvailableUpdateAction()
-                                }
-                                .buttonStyle(.borderedProminent)
-                                .padding(.top, 2)
+                            Button(availableUpdate.installButtonTitle) {
+                                sparkleManager.installUpdate()
                             }
+                            .buttonStyle(.borderedProminent)
+                            .disabled(!sparkleManager.canInstallAvailableUpdate)
+                            .accessibilityLabel(availableUpdate.accessibilityLabel)
+                            .accessibilityHint(availableUpdate.accessibilityHint)
+                            .padding(.top, 2)
                         }
 
                         // Auto-update toggle (separate row for clarity)
                         Toggle(
                             "Automatically check for updates",
                             isOn: Binding(
-                                get: { SparkleUpdaterManager.shared.automaticallyChecksForUpdates },
-                                set: { SparkleUpdaterManager.shared.automaticallyChecksForUpdates = $0 }
+                                get: { sparkleManager.automaticallyChecksForUpdates },
+                                set: { sparkleManager.automaticallyChecksForUpdates = $0 }
                             )
                         )
+                        .disabled(!sparkleManager.sparkleConfigurationValid)
                         .padding(.top, 4)
                     }
                 }
