@@ -1406,5 +1406,292 @@ import XCTest
                 }
             }
         }
+
+        func testDeferredSelfNoopUpgradeRejectsPredecessorAfterOwnSessionBumpOrGlobalSelfNoopABA() async throws {
+            for variant in ["own-session-clock-bump", "global-self-noop-aba"] {
+                try await withVerifiedAntigravityWarmRun { manager, session, host, endpoint, initialReceipt, _ in
+                    let runID = try XCTUnwrap(session.runID)
+                    let definition = AgentSessionLinkExecutionRuntime.selfNoopCatalogDefinition
+                    session.runState = .completed
+                    XCTAssertTrue(session.endCurrentRunAttempt(source: "aba \(variant) turn 1 complete"))
+                    await manager.cleanupRunRoutingState(ownedBy: initialReceipt, completedDeferredTurn: true)
+
+                    _ = session.beginRunAttempt(source: "aba \(variant) turn 2")
+                    session.runState = .running
+                    let lease = MCPBootstrapLease(
+                        spec: .init(
+                            runID: runID, gateID: UUID(), windowID: host.routeID,
+                            tabID: session.tabID, clientName: endpoint.clientName,
+                            restrictedTools: [], additionalTools: [], oneShot: true, reason: nil, ttl: 60,
+                            purpose: .agentModeRun, taskLabelKind: nil, allowsAgentExternalControlTools: true,
+                            requiresExpectedAgentPID: true
+                        ),
+                        routingOwner: host.route, originatingContextSource: host.originatingContextSource,
+                        processRegistrationProvider: { .init(receipt: initialReceipt, pid: getpid()) }
+                    )
+                    let acquired = await lease.acquire()
+                    XCTAssertTrue(acquired, variant)
+                    let resolvedRoute = await manager.authoritativeRunCatalogRouteToken(for: runID)
+                    let route = try XCTUnwrap(resolvedRoute)
+                    let resolvedDeferred = await manager.debugRunCatalogProjection(for: runID)
+                    let deferredProjection = try XCTUnwrap(resolvedDeferred)
+                    XCTAssertEqual(deferredProjection.selfNoopFence?.live(at: Date()), true, variant)
+                    let validBeforeABA = await manager.hasCurrentReturnedTool(
+                        definition, routeToken: route, projectionRevision: deferredProjection.projectionRevision
+                    )
+                    XCTAssertTrue(validBeforeABA, variant)
+
+                    // Invalidate predecessor D without publishing a new observation, then land a fresh positive tools/list C.
+                    switch variant {
+                    case "own-session-clock-bump":
+                        ServerNetworkManager.catalogAdvertisementDidChange(forSessionID: route.observerEndpoint.sessionID)
+                    case "global-self-noop-aba":
+                        ToolAvailabilityStore.shared.debugDisableAndReenableWithoutPersistenceForTesting(MCPWindowToolName.selfNoop)
+                    default:
+                        XCTFail("Unexpected variant \(variant)")
+                    }
+                    XCTAssertFalse(deferredProjection.hasUnchangedOffer, variant)
+
+                    _ = try await endpoint.client.request(method: "tools/list", params: [:], timeoutSeconds: 5)
+                    let resolvedComplete = await manager.debugRunCatalogProjection(for: runID)
+                    let completeProjection = try XCTUnwrap(resolvedComplete)
+                    XCTAssertGreaterThan(completeProjection.projectionRevision, deferredProjection.projectionRevision, variant)
+                    XCTAssertNil(
+                        completeProjection.upgradedFromDeferredRevision,
+                        "Invalidated deferred predecessor must never alias to a fresh complete list (\(variant))"
+                    )
+                    XCTAssertEqual(
+                        deferredProjection.selfNoopFence?.live(at: Date()), false,
+                        "Invalidated deferred predecessor fence must be killed on replacement (\(variant))"
+                    )
+                    XCTAssertEqual(completeProjection.selfNoopFence?.live(at: Date()), true, variant)
+                    let deferredAfterABA = await manager.hasCurrentReturnedTool(
+                        definition, routeToken: route, projectionRevision: deferredProjection.projectionRevision
+                    )
+                    let completeAfterABA = await manager.hasCurrentReturnedTool(
+                        definition, routeToken: route, projectionRevision: completeProjection.projectionRevision
+                    )
+                    XCTAssertFalse(deferredAfterABA, "Invalidated deferred revision must stay rejected after fresh C (\(variant))")
+                    XCTAssertTrue(completeAfterABA, "Fresh complete list C itself must remain valid (\(variant))")
+                    await lease.cancelAndCleanup()
+                }
+            }
+        }
+
+        func testLastLinkRevocationAndTargetDeletionBetweenGrantReadAndRevalidationFailClosed() async throws {
+            let authority = AppDomainRuntimeComposition.shared.runtime.agentSessionLinkAuthority
+            let definition = AgentSessionLinkExecutionRuntime.selfNoopCatalogDefinition
+            for variant in ["direct-last-link-revocation", "last-target-session-deletion"] {
+                for phase in ["restore-deferred", "has-current-returned-tool"] {
+                    try await withVerifiedAntigravityWarmRun { manager, session, host, endpoint, initialReceipt, initialRoute in
+                        let runID = try XCTUnwrap(session.runID)
+                        let runtime = try XCTUnwrap(host.scope.linkExecution)
+                        let observerEndpoint = initialRoute.observerEndpoint
+                        let targetSessionID = UUID()
+                        let targetEndpoint = DomainAgentSessionLinkEndpointIdentity(
+                            windowID: observerEndpoint.windowID, workspaceID: observerEndpoint.workspaceID,
+                            tabID: UUID(), sessionID: targetSessionID,
+                            persistentBindingGeneration: UUID(), bindingTransitionGeneration: 0
+                        )
+                        // Switch off debug endpoint overrides so the real authority owns outboundRevision and grants.
+                        await manager.debugSetSessionLinkCatalogEndpointsForTesting(anyActive: nil, outbound: nil)
+                        guard case let .reserved(reservation, _) = await authority.reserveLink(
+                            observer: observerEndpoint, target: targetEndpoint
+                        ) else {
+                            XCTFail("Could not reserve live authority link for \(variant)/\(phase)")
+                            return
+                        }
+                        let initialSnapshot = DomainAgentSessionObservationSnapshot(
+                            sessionID: targetSessionID, displayName: "Last Worker", providerDisplayName: "Codex",
+                            status: .running, board: .empty, idleForSend: false, pendingInteractionKind: nil,
+                            latestVisibleAssistantPreview: nil, visibleRowCount: 0, lastActivityAt: Date(timeIntervalSince1970: 1)
+                        )
+                        _ = await authority.activateLink(
+                            reservation: reservation, initialSnapshot: initialSnapshot, sourcePublicationSequence: 0
+                        )
+                        defer {
+                            Task {
+                                await manager.debugSetAfterLiveSelfNoopGrantReadForTesting(nil)
+                                _ = await authority.revoke(
+                                    linkID: reservation.linkID, generation: reservation.generation, reason: .userRequested
+                                )
+                            }
+                        }
+
+                        // Refresh Turn 1 completeList under the real authority grant before completing Turn 1.
+                        _ = try await endpoint.client.request(method: "tools/list", params: [:], timeoutSeconds: 5)
+                        session.runState = .completed
+                        XCTAssertTrue(session.endCurrentRunAttempt(source: "p1-2 \(variant)/\(phase) turn 1"))
+                        await manager.cleanupRunRoutingState(ownedBy: initialReceipt, completedDeferredTurn: true)
+
+                        var hookTriggered = false
+                        let revokeLastLink: @Sendable () async -> Void = {
+                            await MainActor.run { hookTriggered = true }
+                            switch variant {
+                            case "direct-last-link-revocation":
+                                _ = await authority.revoke(
+                                    linkID: reservation.linkID, generation: reservation.generation, reason: .userRequested
+                                )
+                            case "last-target-session-deletion":
+                                // Simulate committed target deletion revoking the overseer's last link before async relist.
+                                if let token = try? await MainActor.run(body: {
+                                    try AgentSessionDeletionRegistry.shared.beginDurableDeletion(sessionID: targetSessionID)
+                                }) {
+                                    await AgentSessionDeletionRegistry.shared.didCommitDurableDeletion(token)
+                                }
+                                _ = await authority.invalidateSession(sessionID: targetSessionID, reason: .sessionDeleted)
+                            default:
+                                break
+                            }
+                        }
+
+                        _ = session.beginRunAttempt(source: "p1-2 \(variant)/\(phase) turn 2")
+                        session.runState = .running
+                        if phase == "restore-deferred" {
+                            await manager.debugSetAfterLiveSelfNoopGrantReadForTesting(revokeLastLink)
+                        }
+                        let lease = MCPBootstrapLease(
+                            spec: .init(
+                                runID: runID, gateID: UUID(), windowID: host.routeID,
+                                tabID: session.tabID, clientName: endpoint.clientName,
+                                restrictedTools: [], additionalTools: [], oneShot: true, reason: nil, ttl: 60,
+                                purpose: .agentModeRun, taskLabelKind: nil, allowsAgentExternalControlTools: true,
+                                requiresExpectedAgentPID: true
+                            ),
+                            routingOwner: host.route, originatingContextSource: host.originatingContextSource,
+                            processRegistrationProvider: { .init(receipt: initialReceipt, pid: getpid()) }
+                        )
+                        let acquired = await lease.acquire()
+                        XCTAssertTrue(acquired, "\(variant)/\(phase)")
+
+                        if phase == "restore-deferred" {
+                            await manager.debugSetAfterLiveSelfNoopGrantReadForTesting(nil)
+                            XCTAssertTrue(hookTriggered, "Expected grant-read interleaving hook to fire for \(variant)/\(phase)")
+                            XCTAssertFalse(runtime.selfNoopHintIsCurrent(for: session), "\(variant)/\(phase)")
+                            let projection = await manager.debugRunCatalogProjection(for: runID)
+                            XCTAssertNil(
+                                projection?.returnedSelfNoop,
+                                "Last-link revocation after grant read must fail closed during restoreDeferredSelfNoop (\(variant))"
+                            )
+                        } else {
+                            let resolvedRoute = await manager.authoritativeRunCatalogRouteToken(for: runID)
+                            let route = try XCTUnwrap(resolvedRoute)
+                            let resolvedDeferred = await manager.debugRunCatalogProjection(for: runID)
+                            let deferred = try XCTUnwrap(resolvedDeferred)
+                            XCTAssertNotNil(deferred.returnedSelfNoop, "\(variant)/\(phase)")
+
+                            await manager.debugSetAfterLiveSelfNoopGrantReadForTesting(revokeLastLink)
+                            let valid = await manager.hasCurrentReturnedTool(
+                                definition, routeToken: route, projectionRevision: deferred.projectionRevision
+                            )
+                            await manager.debugSetAfterLiveSelfNoopGrantReadForTesting(nil)
+                            XCTAssertTrue(hookTriggered, "Expected grant-read interleaving hook to fire for \(variant)/\(phase)")
+                            XCTAssertFalse(
+                                valid,
+                                "Last-link revocation after grant read must fail closed during hasCurrentReturnedTool (\(variant))"
+                            )
+                        }
+                        await lease.cancelAndCleanup()
+                    }
+                }
+            }
+        }
+
+        func testConcurrentUnrelatedChurnDuringSelfNoopSamplingAwaitsStillSucceedsWhileOwnBumpFailsClosed() async throws {
+            let definition = AgentSessionLinkExecutionRuntime.selfNoopCatalogDefinition
+            try await withVerifiedAntigravityWarmRun { manager, session, host, endpoint, initialReceipt, _ in
+                let runID = try XCTUnwrap(session.runID)
+                let runtime = try XCTUnwrap(host.scope.linkExecution)
+                session.runState = .completed
+                XCTAssertTrue(session.endCurrentRunAttempt(source: "p2 churn turn 1"))
+                await manager.cleanupRunRoutingState(ownedBy: initialReceipt, completedDeferredTurn: true)
+
+                var betweenSamplesHits = 0
+                var grantRevalidationHits = 0
+                var afterGrantReadHits = 0
+                let bumpUnrelated: @Sendable () async -> Void = {
+                    await MainActor.run {
+                        AgentSessionLinkCandidateReadinessSignal.didChange(sessionID: UUID())
+                        AgentRuntimeCatalogAdvertisementSignal.didChange(sessionID: UUID())
+                        ServerNetworkManager.catalogAdvertisementDidChange(forSessionIDs: [UUID()])
+                        AgentSessionLinkCandidateReadinessSignal.didChange(sessionID: nil)
+                    }
+                }
+                await manager.debugSetBetweenRunCatalogOfferInputSamplesForTesting {
+                    await MainActor.run { betweenSamplesHits += 1 }
+                    await bumpUnrelated()
+                }
+                await manager.debugSetBeforeSessionLinkCatalogRevalidationForTesting {
+                    await MainActor.run { grantRevalidationHits += 1 }
+                    await bumpUnrelated()
+                }
+                await manager.debugSetAfterLiveSelfNoopGrantReadForTesting {
+                    await MainActor.run { afterGrantReadHits += 1 }
+                    await bumpUnrelated()
+                }
+                defer {
+                    Task {
+                        await manager.debugSetBetweenRunCatalogOfferInputSamplesForTesting(nil)
+                        await manager.debugSetBeforeSessionLinkCatalogRevalidationForTesting(nil)
+                        await manager.debugSetAfterLiveSelfNoopGrantReadForTesting(nil)
+                    }
+                }
+
+                let globalBefore = ServerNetworkManager.catalogAdvertisementRevision
+                _ = session.beginRunAttempt(source: "p2 churn turn 2")
+                session.runState = .running
+                let lease = MCPBootstrapLease(
+                    spec: .init(
+                        runID: runID, gateID: UUID(), windowID: host.routeID,
+                        tabID: session.tabID, clientName: endpoint.clientName,
+                        restrictedTools: [], additionalTools: [], oneShot: true, reason: nil, ttl: 60,
+                        purpose: .agentModeRun, taskLabelKind: nil, allowsAgentExternalControlTools: true,
+                        requiresExpectedAgentPID: true
+                    ),
+                    routingOwner: host.route, originatingContextSource: host.originatingContextSource,
+                    processRegistrationProvider: { .init(receipt: initialReceipt, pid: getpid()) }
+                )
+                let acquired = await lease.acquire()
+                XCTAssertTrue(acquired)
+                XCTAssertGreaterThan(betweenSamplesHits, 0)
+                XCTAssertGreaterThan(grantRevalidationHits, 0)
+                XCTAssertGreaterThan(afterGrantReadHits, 0)
+                XCTAssertGreaterThan(ServerNetworkManager.catalogAdvertisementRevision, globalBefore)
+                XCTAssertTrue(runtime.selfNoopHintIsCurrent(for: session), "Unrelated churn during awaits must not drop deferred self_noop")
+
+                let resolvedRoute = await manager.authoritativeRunCatalogRouteToken(for: runID)
+                let route = try XCTUnwrap(resolvedRoute)
+                let resolvedDeferred = await manager.debugRunCatalogProjection(for: runID)
+                let deferred = try XCTUnwrap(resolvedDeferred)
+                XCTAssertNotNil(deferred.returnedSelfNoop)
+
+                let globalBeforeProof = ServerNetworkManager.catalogAdvertisementRevision
+                let validUnderUnrelatedChurn = await manager.hasCurrentReturnedTool(
+                    definition, routeToken: route, projectionRevision: deferred.projectionRevision
+                )
+                XCTAssertGreaterThan(ServerNetworkManager.catalogAdvertisementRevision, globalBeforeProof)
+                XCTAssertTrue(validUnderUnrelatedChurn, "Unrelated churn during self_noop proof awaits must still succeed")
+
+                // General (non-self_noop) catalog sampling must keep its strict global advertisement clock guard.
+                let generalInputs = await manager.runCatalogOfferInputs(route: route)
+                XCTAssertNil(generalInputs, "General offer-input sampling must still fail closed on global clock churn")
+                let generalGrantSnapshot = await manager.liveSessionLinkGrantSnapshot(connectionID: endpoint.connectionID)
+                XCTAssertNil(generalGrantSnapshot, "General grant snapshot must still fail closed on global clock churn")
+
+                // Own-session bump during self_noop sampling await must fail closed.
+                await manager.debugSetBetweenRunCatalogOfferInputSamplesForTesting(nil)
+                await manager.debugSetAfterLiveSelfNoopGrantReadForTesting(nil)
+                await manager.debugSetBeforeSessionLinkCatalogRevalidationForTesting {
+                    ServerNetworkManager.catalogAdvertisementDidChange(forSessionID: route.observerEndpoint.sessionID)
+                }
+                let validUnderOwnBump = await manager.hasCurrentReturnedTool(
+                    definition, routeToken: route, projectionRevision: deferred.projectionRevision
+                )
+                XCTAssertFalse(validUnderOwnBump, "Own-session clock bump during self_noop await must fail closed")
+
+                await manager.debugSetBeforeSessionLinkCatalogRevalidationForTesting(nil)
+                await lease.cancelAndCleanup()
+            }
+        }
     }
 #endif

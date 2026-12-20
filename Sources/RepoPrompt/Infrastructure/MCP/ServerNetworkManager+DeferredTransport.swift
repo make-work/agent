@@ -124,10 +124,10 @@ extension ServerNetworkManager {
               let runID = policy.runID, runCatalogObservationByRunID[runID] == nil,
               offer.restricted == policy.restrictedTools, offer.additional == (policy.additionalTools ?? []),
               let route = await authoritativeRunCatalogRouteToken(for: runID), route.hasSameClientIncarnation(as: transport.route),
-              let inputs = await runCatalogOfferInputs(route: route), offer.inputs.matchesSelfNoopClient(inputs),
+              let inputs = await runCatalogOfferInputs(route: route, sessionScopedAdvertisementClock: true), offer.inputs.matchesSelfNoopClient(inputs),
               let live = await liveSelfNoopDefinition(route: route), live.tool == offer.tool,
-              let revalidatedInputs = await runCatalogOfferInputs(route: route),
-              revalidatedInputs.matchesExceptRegistryAndLinks(inputs),
+              let revalidatedInputs = await runCatalogOfferInputs(route: route, sessionScopedAdvertisementClock: true),
+              revalidatedInputs.matchesLiveSelfNoopSample(inputs),
               let state = runPolicyStateByRunID[runID], state.cleanupReceipt == policy.cleanupReceipt,
               state.workspaceID == route.observerEndpoint.workspaceID, state.restrictedTools == offer.restricted,
               (state.additionalTools ?? []) == offer.additional, state.taskLabelKind == transport.role,
@@ -135,14 +135,14 @@ extension ServerNetworkManager {
               runCatalogListSuccessByConnectionID[route.connectionID] == offer.response,
               deferredRegistrationIsCurrent(policy, client: client), isCurrentCatalogRouteToken(route),
               isEnabledState,
-              inputs.sessionAdvertisementRevision == Self.sessionCatalogAdvertisementRevision(for: route.observerEndpoint.sessionID),
+              revalidatedInputs.sessionAdvertisementRevision == Self.sessionCatalogAdvertisementRevision(for: route.observerEndpoint.sessionID),
               pendingPolicyApplicationIDByRunID[runID] == nil, pendingPolicyApplicationIDByConnectionID[route.connectionID] == nil,
               runCatalogObservationByRunID[runID] == nil else { return }
         let expiry = [offer.expiresAt, live.expiresAt].compactMap(\.self).min()
         guard expiry.map({ Date() < $0 }) ?? true else { return }
         let projection = prepareRunCatalogObservation(
             runID: runID, routeToken: route, hasAgentSessionLink: nil, hasActiveOutboundLink: true,
-            deferredSelfNoop: offer.tool, offerInputs: inputs, offerExpiresAt: expiry, origin: .deferredSelfNoop
+            deferredSelfNoop: offer.tool, offerInputs: revalidatedInputs, offerExpiresAt: expiry, origin: .deferredSelfNoop
         )
         await deliverRunCatalogObservation(projection)
     }

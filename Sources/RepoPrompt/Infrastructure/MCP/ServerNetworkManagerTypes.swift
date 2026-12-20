@@ -323,6 +323,13 @@ struct MCPRunCatalogOfferInputs: Equatable {
         matchesSelfNoopClient(other) && policyRevision == other.policyRevision && connectionPolicyRevision == other.connectionPolicyRevision
     }
 
+    /// Live sampling brackets `liveSelfNoopDefinition`: unlike historical cross-turn comparisons,
+    /// consecutive live samples must also agree on `outboundRevision` so a concurrent last-link
+    /// revocation (including target deletion) between the grant read and revalidation fails closed.
+    func matchesLiveSelfNoopSample(_ other: Self) -> Bool {
+        matchesExceptRegistryAndLinks(other) && outboundRevision == other.outboundRevision
+    }
+
     func matchesSelfNoopClient(_ other: Self) -> Bool {
         sessionAdvertisementRevision == other.sessionAdvertisementRevision && registryID == other.registryID
             && selfNoopRegistration != nil && selfNoopRegistration == other.selfNoopRegistration
