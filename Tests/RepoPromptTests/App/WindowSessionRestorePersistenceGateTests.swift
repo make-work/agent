@@ -1,8 +1,11 @@
 import AppKit
+import os
 import RepoPromptAgentRuntime
 @testable import RepoPromptApp
 import RepoPromptDomainRuntime
+import RepoPromptSecureStorage
 import RepoPromptSettingsCore
+import RepoPromptWorkspaceCore
 import SwiftUI
 import XCTest
 
@@ -2011,7 +2014,7 @@ final class WindowRestoreCoordinatorTests: XCTestCase {
         XCTAssertTrue(manager.allWindows.isEmpty)
         await manager.persistWindowSessionImmediately(reason: "precommit")
         let roundTrip = try JSONDecoder().decode(WindowSessionSnapshot.self, from: Data(contentsOf: url))
-        XCTAssertEqual(roundTrip.version, 6)
+        XCTAssertEqual(roundTrip.version, 5)
         XCTAssertEqual(roundTrip.windows, entries)
 
         let closing = try XCTUnwrap(manager.sceneHosts.first)
@@ -2510,6 +2513,668 @@ final class WindowRestoreCoordinatorTests: XCTestCase {
         window.beginClose()
         await window.tearDown()
         _ = await runtime.shutdown()
+    }
+
+    func testMakeWorkProductionNormalizationAndOnboardingContract() throws {
+        func clear(_ domain: String) {
+            let existing = CFPreferencesCopyMultiple(nil, domain as CFString, kCFPreferencesCurrentUser, kCFPreferencesAnyHost) as? [String: Any] ?? [:]
+            for key in existing.keys {
+                CFPreferencesSetValue(key as CFString, nil, domain as CFString, kCFPreferencesCurrentUser, kCFPreferencesAnyHost)
+            }
+            _ = CFPreferencesSynchronize(domain as CFString, kCFPreferencesCurrentUser, kCFPreferencesAnyHost)
+        }
+
+        func runTransfer(sourceValues: [String: Any]) throws -> (domain: String, defaults: UserDefaults, exact: [String: Any]) {
+            let id = UUID().uuidString
+            let source = "com.repoprompt.ce.tests.norm.src.\(id)"
+            let dest = "com.repoprompt.ce.tests.norm.dst.\(id)"
+            addTeardownBlock { @MainActor in
+                clear(source)
+                clear(dest)
+            }
+            for (key, value) in sourceValues {
+                CFPreferencesSetValue(key as CFString, value as CFPropertyList, source as CFString, kCFPreferencesCurrentUser, kCFPreferencesAnyHost)
+            }
+            XCTAssertTrue(CFPreferencesSynchronize(source as CFString, kCFPreferencesCurrentUser, kCFPreferencesAnyHost))
+
+            let result = MakeWorkDefaultsMigration.prepare(
+                bundleIdentifier: MakeWorkDefaultsMigration.destinationDomainName,
+                isAdmittedBuild: true,
+                isMakeWorkSigned: { true },
+                sourceDomainName: source,
+                destinationDomainName: dest,
+                eligibleKeys: RepoPromptApplication.makeWorkImportKeys,
+                normalize: RepoPromptApplication.normalizeMakeWorkImportValues,
+                isLocalRestorePairCoherent: RepoPromptApplication.hasCoherentMakeWorkLocalRestorePair
+            )
+            guard case let .inspectionDue(ack) = result else {
+                XCTFail("Expected .inspectionDue from production normalization transfer")
+                throw CocoaError(.featureUnsupported)
+            }
+            XCTAssertTrue(ack())
+            let exact = CFPreferencesCopyMultiple(nil, dest as CFString, kCFPreferencesCurrentUser, kCFPreferencesAnyHost) as? [String: Any] ?? [:]
+            let defaults = try XCTUnwrap(UserDefaults(suiteName: dest))
+            return (dest, defaults, exact)
+        }
+
+        // 1. All policies, conflicts (enum wins), offline path, explicit onboarding false, and every exclusion family.
+        let excludedKeys: [String: Any] = [
+            "SUFeedURL": "https://rpce.example/appcast.xml",
+            "SUHasLaunchedBefore": NSNumber(value: true),
+            "SUSkippedVersion": "9.9.9",
+            "SUSkippedMinorVersion": "9.9.1",
+            "SparkleCustomKey": "ignore",
+            "RepoPromptUpdateChannel": "tip",
+            "RepoPromptPassiveAppcastChecksEnabled": NSNumber(value: false),
+            "lastSeenChangelogVersion": "1.62.0",
+            "NSWindow Frame Main": "0 0 1200 800 0 0 1920 1080",
+            BundleIdentityDefaultsMigration.completionMarker: NSNumber(value: true),
+            "CodexCLIConnected": NSNumber(value: true)
+        ]
+
+        let offlinePath = "/Volumes/OfflineDrive/RepoPrompt Workspaces"
+        let lastActive = try runTransfer(sourceValues: excludedKeys.merging([
+            WorkspaceStoragePreference.key: offlinePath,
+            AgentOnboardingGate.hasSeenOnboardingKey: NSNumber(value: false),
+            SettingKeys.agentModeShowComposeTabsWithoutAgentSessions: NSNumber(value: true),
+            WindowStatesManager.startupRestorePolicyDefaultsKey: WindowStartupRestorePolicy.lastActiveWindow.rawValue,
+            WindowStatesManager.autoRestoreDefaultsKey: NSNumber(value: false) // disagrees; enum wins
+        ]) { _, rhs in rhs })
+        XCTAssertEqual(
+            WindowStatesManager.resolveStartupRestorePolicy(
+                policyRawValue: lastActive.defaults.string(forKey: WindowStatesManager.startupRestorePolicyDefaultsKey),
+                legacyAutoRestoreEnabled: MakeWorkDefaultsMigration.exactBool(lastActive.exact[WindowStatesManager.autoRestoreDefaultsKey])
+            ),
+            .lastActiveWindow
+        )
+        XCTAssertEqual(MakeWorkDefaultsMigration.exactBool(lastActive.exact[WindowStatesManager.autoRestoreDefaultsKey]), true)
+        XCTAssertEqual(WorkspaceStoragePreference.customStoragePath(defaults: lastActive.defaults, environment: [:]), offlinePath)
+        XCTAssertEqual(MakeWorkDefaultsMigration.exactBool(lastActive.exact[AgentOnboardingGate.hasSeenOnboardingKey]), false)
+        XCTAssertEqual(MakeWorkDefaultsMigration.exactBool(lastActive.exact[SettingKeys.agentModeShowComposeTabsWithoutAgentSessions]), true)
+        for key in excludedKeys.keys {
+            XCTAssertNil(lastActive.exact[key], "Excluded key \(key) must not transfer")
+        }
+
+        // 2. Explicit workspaceChooser + conflicting true stays chooser and populates both keys (surviving onboarding).
+        let explicitOptOut = try runTransfer(sourceValues: [
+            WindowStatesManager.startupRestorePolicyDefaultsKey: WindowStartupRestorePolicy.workspaceChooser.rawValue,
+            WindowStatesManager.autoRestoreDefaultsKey: NSNumber(value: true)
+        ])
+        XCTAssertEqual(explicitOptOut.exact[WindowStatesManager.startupRestorePolicyDefaultsKey] as? String, WindowStartupRestorePolicy.workspaceChooser.rawValue)
+        XCTAssertEqual(MakeWorkDefaultsMigration.exactBool(explicitOptOut.exact[WindowStatesManager.autoRestoreDefaultsKey]), false)
+        XCTAssertNotNil(explicitOptOut.defaults.object(forKey: WindowStatesManager.startupRestorePolicyDefaultsKey))
+        XCTAssertNotNil(explicitOptOut.defaults.object(forKey: WindowStatesManager.autoRestoreDefaultsKey))
+
+        // 3. Missing/invalid enum falls back to valid CFBoolean legacy value (true -> allSavedWindows, false -> workspaceChooser).
+        let legacyTrue = try runTransfer(sourceValues: [
+            WindowStatesManager.startupRestorePolicyDefaultsKey: "invalidPolicy",
+            WindowStatesManager.autoRestoreDefaultsKey: NSNumber(value: true)
+        ])
+        XCTAssertEqual(legacyTrue.exact[WindowStatesManager.startupRestorePolicyDefaultsKey] as? String, WindowStartupRestorePolicy.allSavedWindows.rawValue)
+        XCTAssertEqual(MakeWorkDefaultsMigration.exactBool(legacyTrue.exact[WindowStatesManager.autoRestoreDefaultsKey]), true)
+
+        let legacyFalse = try runTransfer(sourceValues: [
+            WindowStatesManager.autoRestoreDefaultsKey: NSNumber(value: false)
+        ])
+        XCTAssertEqual(legacyFalse.exact[WindowStatesManager.startupRestorePolicyDefaultsKey] as? String, WindowStartupRestorePolicy.workspaceChooser.rawValue)
+        XCTAssertEqual(MakeWorkDefaultsMigration.exactBool(legacyFalse.exact[WindowStatesManager.autoRestoreDefaultsKey]), false)
+
+        // 4. Malformed types, integer lookalikes, and malformed paths are all omitted, leaving policy keys unset.
+        let malformedPaths = ["", "relative/path", "./Workspaces", "~/Workspaces", "file:///Users/alice/Workspaces", "//host/share", "/Users/alice\0/bad"]
+        for badPath in malformedPaths {
+            let normalized = RepoPromptApplication.normalizeMakeWorkImportValues([
+                WorkspaceStoragePreference.key: badPath,
+                AgentOnboardingGate.hasSeenOnboardingKey: NSNumber(value: 1),
+                SettingKeys.agentModeShowComposeTabsWithoutAgentSessions: "true",
+                WindowStatesManager.startupRestorePolicyDefaultsKey: NSNumber(value: 42),
+                WindowStatesManager.autoRestoreDefaultsKey: NSNumber(value: 1)
+            ])
+            XCTAssertTrue(normalized.isEmpty, "Malformed path/types must be omitted for \(badPath.debugDescription)")
+        }
+
+        let unsetResult = try runTransfer(sourceValues: [
+            AgentOnboardingGate.hasSeenOnboardingKey: NSNumber(value: 1),
+            WindowStatesManager.autoRestoreDefaultsKey: "true"
+        ])
+        XCTAssertNil(unsetResult.exact[WindowStatesManager.startupRestorePolicyDefaultsKey])
+        XCTAssertNil(unsetResult.exact[WindowStatesManager.autoRestoreDefaultsKey])
+        XCTAssertEqual(unsetResult.exact[MakeWorkDefaultsMigration.markerKey] as? String, "done")
+    }
+
+    func testFirstInspectionProtectedChooserPreservesSnapshotAndAcknowledgesBeforeFinishLoading() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("FirstInspectionProtectedChooser-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let sessionURL = tempDir.appendingPathComponent("windowSessions.json")
+        var savedEntry = makeEntry(name: "Saved", lastFocused: true)
+        savedEntry.sceneID = UUID()
+        let originalBytes = try JSONEncoder().encode(WindowSessionSnapshot(version: 6, windows: [savedEntry]))
+        try originalBytes.write(to: sessionURL, options: .atomic)
+
+        // 1. First inspection with chooser + non-empty snapshot: protect writes, acknowledge BEFORE finishLoading, 0 slots.
+        final class WeakManagerBox: @unchecked Sendable {
+            weak var manager: WindowStatesManager?
+        }
+        struct AckObservation: Sendable {
+            var events: [String] = []
+            var sawLoadingPhaseInAck = false
+            var sawSuppressedInAck = false
+        }
+        let observation = OSAllocatedUnfairLock(initialState: AckObservation())
+        let managerBox = WeakManagerBox()
+
+        let manager = WindowStatesManager.makeForTesting(
+            windowSessionFileURL: sessionURL,
+            startupRestorePolicy: .workspaceChooser,
+            launchMigration: .firstInspection(acknowledge: {
+                MainActor.assumeIsolated {
+                    let isLoading = managerBox.manager?.restoreCoordinatorPhaseForTesting == .loading
+                    let isSuppressed = managerBox.manager?.isSessionWritesSuppressedForTesting == true
+                    observation.withLock { state in
+                        state.events.append("acknowledge")
+                        state.sawLoadingPhaseInAck = isLoading
+                        state.sawSuppressedInAck = isSuppressed
+                    }
+                }
+                return true
+            }),
+            restoreConfiguration: fastConfig()
+        )
+        managerBox.manager = manager
+        let originalPhaseChange = manager.restoreCoordinator.onPhaseChange
+        manager.restoreCoordinator.onPhaseChange = { phase in
+            if case .settled = phase {
+                observation.withLock { $0.events.append("settled") }
+            }
+            originalPhaseChange?(phase)
+        }
+
+        manager.loadWindowRestoreSessionIfNeeded()
+        manager.persistWindowSession(reason: "duringLoad")
+        try await waitUntil("first inspection chooser settles") {
+            manager.restoreCoordinatorPhaseForTesting == .settled(.disabled)
+        }
+        let recorded = observation.withLock { $0 }
+        XCTAssertTrue(recorded.sawLoadingPhaseInAck)
+        XCTAssertTrue(recorded.sawSuppressedInAck)
+        XCTAssertEqual(recorded.events, ["acknowledge", "settled"])
+        XCTAssertTrue(manager.restoreCoordinatorSlotsForTesting.isEmpty)
+        XCTAssertTrue(manager.isSessionWritesSuppressedForTesting)
+
+        manager.persistWindowSession(reason: "afterSettle")
+        await manager.persistWindowSessionImmediately(reason: "immediate")
+        manager.signalTermination(oracleInvocations: OracleBackgroundInvocationRegistry())
+        await manager.persistFrozenWindowSession()
+        XCTAssertEqual(try Data(contentsOf: sessionURL), originalBytes)
+
+        // 2. Termination before inspection completes preserves bytes and leaves ready unconsumed.
+        let terminatedAckCalls = OSAllocatedUnfairLock(initialState: 0)
+        let readEntered = OSAllocatedUnfairLock(initialState: false)
+        let releaseRead = DispatchSemaphore(value: 0)
+        let terminatingManager = WindowStatesManager.makeForTesting(
+            windowSessionFileURL: sessionURL,
+            windowSessionReadBytes: { url in
+                readEntered.withLock { $0 = true }
+                releaseRead.wait()
+                return try Data(contentsOf: url)
+            },
+            startupRestorePolicy: .workspaceChooser,
+            launchMigration: .firstInspection(acknowledge: {
+                terminatedAckCalls.withLock { $0 += 1 }
+                return true
+            }),
+            restoreConfiguration: fastConfig()
+        )
+        terminatingManager.loadWindowRestoreSessionIfNeeded()
+        try await waitUntil("read entered") { readEntered.withLock { $0 } }
+        terminatingManager.signalTermination(oracleInvocations: OracleBackgroundInvocationRegistry())
+        releaseRead.signal()
+        await terminatingManager.persistFrozenWindowSession()
+        XCTAssertEqual(terminatedAckCalls.withLock { $0 }, 0)
+        XCTAssertEqual(try Data(contentsOf: sessionURL), originalBytes)
+
+        // 3. Second (unprotected .normal) chooser run resumes normal writes.
+        let secondRun = WindowStatesManager.makeForTesting(
+            windowSessionFileURL: sessionURL,
+            startupRestorePolicy: .workspaceChooser,
+            launchMigration: .normal,
+            restoreConfiguration: fastConfig()
+        )
+        secondRun.loadWindowRestoreSessionIfNeeded()
+        try await waitUntil("second unprotected chooser settles") {
+            secondRun.restoreCoordinatorPhaseForTesting == .settled(.disabled)
+        }
+        XCTAssertFalse(secondRun.isSessionWritesSuppressedForTesting)
+        await secondRun.persistWindowSessionImmediately(reason: "normalChooserWrite")
+        let overwritten = try JSONDecoder().decode(WindowSessionSnapshot.self, from: Data(contentsOf: sessionURL))
+        XCTAssertEqual(overwritten.version, 5)
+        XCTAssertTrue(overwritten.windows.isEmpty)
+
+        // 4. First inspection with empty or missing file acknowledges and allows normal writes.
+        for (label, createEmpty) in [("empty", true), ("missing", false)] {
+            let url = tempDir.appendingPathComponent("windowSessions-\(label).json")
+            if createEmpty {
+                try JSONEncoder().encode(WindowSessionSnapshot(version: 6, windows: [])).write(to: url)
+            }
+            let ackCount = OSAllocatedUnfairLock(initialState: 0)
+            let control = WindowStatesManager.makeForTesting(
+                windowSessionFileURL: url,
+                startupRestorePolicy: .workspaceChooser,
+                launchMigration: .firstInspection(acknowledge: {
+                    ackCount.withLock { $0 += 1 }
+                    return true
+                }),
+                restoreConfiguration: fastConfig()
+            )
+            control.loadWindowRestoreSessionIfNeeded()
+            try await waitUntil("first inspection \(label) settles") {
+                control.restoreCoordinatorPhaseForTesting == .settled(.disabled)
+            }
+            XCTAssertEqual(ackCount.withLock { $0 }, 1)
+            XCTAssertFalse(control.isSessionWritesSuppressedForTesting)
+        }
+    }
+
+    func testFailureProtectedChooserBypassesDiskReadKeepsOversightDormantAndRecoversOnExplicitSelection() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("FailureProtectedChooser-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let sessionURL = tempDir.appendingPathComponent("windowSessions.json")
+        let originalBytes = try JSONEncoder().encode(WindowSessionSnapshot(version: 6, windows: [makeEntry(name: "Protected", lastFocused: true)]))
+        try originalBytes.write(to: sessionURL, options: .atomic)
+
+        let readCalls = OSAllocatedUnfairLock(initialState: 0)
+        let manager = WindowStatesManager.makeForTesting(
+            windowSessionFileURL: sessionURL,
+            windowSessionReadBytes: { url in
+                readCalls.withLock { $0 += 1 }
+                XCTFail("Failure protected chooser must bypass disk reader")
+                return try Data(contentsOf: url)
+            },
+            startupRestorePolicy: .allSavedWindows,
+            launchMigration: .protectedChooser,
+            restoreConfiguration: fastConfig()
+        )
+        XCTAssertEqual(manager.startupRestorePolicy, .workspaceChooser)
+        XCTAssertFalse(manager.autoRestoreWorkspacesEnabled)
+        XCTAssertFalse(manager.usesNativeWindowRestoration)
+        XCTAssertTrue(manager.isSessionWritesSuppressedForTesting)
+
+        manager.loadWindowRestoreSessionIfNeeded()
+        XCTAssertEqual(readCalls.withLock { $0 }, 0)
+        XCTAssertEqual(manager.restoreCoordinatorPhaseForTesting, .settled(.disabled))
+        XCTAssertTrue(manager.restoreCoordinatorSlotsForTesting.isEmpty)
+        XCTAssertEqual(manager.agentSessionOversightRestoreTopologyState, .dormantAutoRestoreDisabled)
+
+        manager.persistWindowSession(reason: "scheduled")
+        await manager.persistWindowSessionImmediately(reason: "immediate")
+        manager.signalTermination(oracleInvocations: OracleBackgroundInvocationRegistry())
+        await manager.persistFrozenWindowSession()
+        XCTAssertEqual(try Data(contentsOf: sessionURL), originalBytes)
+
+        // Torn pair remains disabled on relaunch under declined; explicit coherent selection takes effect.
+        XCTAssertFalse(RepoPromptApplication.hasCoherentMakeWorkLocalRestorePair([
+            WindowStatesManager.autoRestoreDefaultsKey: NSNumber(value: true)
+        ]))
+        XCTAssertFalse(RepoPromptApplication.hasCoherentMakeWorkLocalRestorePair([
+            WindowStatesManager.startupRestorePolicyDefaultsKey: WindowStartupRestorePolicy.workspaceChooser.rawValue,
+            WindowStatesManager.autoRestoreDefaultsKey: NSNumber(value: true)
+        ]))
+        XCTAssertTrue(RepoPromptApplication.hasCoherentMakeWorkLocalRestorePair([
+            WindowStatesManager.startupRestorePolicyDefaultsKey: WindowStartupRestorePolicy.lastActiveWindow.rawValue,
+            WindowStatesManager.autoRestoreDefaultsKey: NSNumber(value: true)
+        ]))
+
+        // Recovery loop: Retry -> Continue Without Import (run-only notice) -> Quit.
+        var retryFlags: [Bool] = []
+        let retryDisposition = RepoPromptApplication.runMakeWorkMigrationLoop(
+            prepare: { isRetry in
+                retryFlags.append(isRetry)
+                return isRetry ? .inspectionDue(acknowledge: { true }) : .failed(.init(stage: .stagePending, reason: .syncFailed, keys: [MakeWorkDefaultsMigration.markerKey]), decline: { false })
+            },
+            promptRecovery: { _ in .retry },
+            notifyRunOnlyDecline: { XCTFail("Retry path should not show run-only decline") },
+            terminate: { XCTFail("Retry path should not terminate") }
+        )
+        XCTAssertEqual(retryFlags, [false, true])
+        guard case .firstInspection = retryDisposition else { XCTFail("Expected .firstInspection after retry")
+            return
+        }
+
+        var runOnlyNotified = false
+        let continueDisposition = RepoPromptApplication.runMakeWorkMigrationLoop(
+            prepare: { _ in .failed(.init(stage: .publishValues, reason: .syncFailed, keys: ["startupRestorePolicy_v1"]), decline: { false }) },
+            promptRecovery: { _ in .continueWithoutImport },
+            notifyRunOnlyDecline: { runOnlyNotified = true },
+            terminate: { XCTFail("Continue path should not terminate") }
+        )
+        XCTAssertTrue(runOnlyNotified)
+        guard case .protectedChooser = continueDisposition else { XCTFail("Expected .protectedChooser on continue")
+            return
+        }
+
+        var terminated = false
+        let quitDisposition = RepoPromptApplication.runMakeWorkMigrationLoop(
+            prepare: { _ in .failed(.init(stage: .readDestination, reason: .readFailed, keys: [MakeWorkDefaultsMigration.markerKey]), decline: { true }) },
+            promptRecovery: { _ in .quit },
+            notifyRunOnlyDecline: { XCTFail("Quit path should not notify decline") },
+            terminate: { terminated = true }
+        )
+        XCTAssertTrue(terminated)
+        XCTAssertNil(quitDisposition)
+    }
+
+    func testFirstInspectionPreservesUnreadableAndReadFailureBytesAndAckFailureProtectsWrites() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("FirstInspectionReadFailure-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        // 1. Read failure at writer boundary: no move, no write, no done; quit & retry succeeds.
+        let sessionURL = tempDir.appendingPathComponent("windowSessions.json")
+        var entry = makeEntry(name: "Retryable", lastFocused: true)
+        entry.sceneID = UUID()
+        let validBytes = try JSONEncoder().encode(WindowSessionSnapshot(version: 6, windows: [entry]))
+        try validBytes.write(to: sessionURL, options: .atomic)
+
+        let failedReadAcks = OSAllocatedUnfairLock(initialState: 0)
+        let failedReadManager = WindowStatesManager.makeForTesting(
+            windowSessionFileURL: sessionURL,
+            windowSessionReadBytes: { _ in throw POSIXError(.EIO) },
+            startupRestorePolicy: .allSavedWindows,
+            launchMigration: .firstInspection(acknowledge: {
+                failedReadAcks.withLock { $0 += 1 }
+                return true
+            }),
+            restoreConfiguration: fastConfig()
+        )
+        failedReadManager.loadWindowRestoreSessionIfNeeded()
+        try await waitUntil("read failure settles") {
+            failedReadManager.restoreCoordinatorPhaseForTesting == .settled(.nothingToRestore)
+        }
+        XCTAssertEqual(failedReadAcks.withLock { $0 }, 0)
+        XCTAssertTrue(failedReadManager.isSessionWritesSuppressedForTesting)
+        failedReadManager.signalTermination(oracleInvocations: OracleBackgroundInvocationRegistry())
+        await failedReadManager.persistFrozenWindowSession()
+        XCTAssertEqual(try Data(contentsOf: sessionURL), validBytes)
+        let backupsAfterReadFailure = try FileManager.default.contentsOfDirectory(at: tempDir, includingPropertiesForKeys: nil)
+            .filter { $0.lastPathComponent.contains(".corrupt-") }
+        XCTAssertTrue(backupsAfterReadFailure.isEmpty)
+
+        let retryAcks = OSAllocatedUnfairLock(initialState: 0)
+        let retryManager = WindowStatesManager.makeForTesting(
+            windowSessionFileURL: sessionURL,
+            startupRestorePolicy: .workspaceChooser,
+            launchMigration: .firstInspection(acknowledge: {
+                retryAcks.withLock { $0 += 1 }
+                return true
+            }),
+            restoreConfiguration: fastConfig()
+        )
+        retryManager.loadWindowRestoreSessionIfNeeded()
+        try await waitUntil("retry succeeds") {
+            retryManager.restoreCoordinatorPhaseForTesting == .settled(.disabled)
+        }
+        XCTAssertEqual(retryAcks.withLock { $0 }, 1)
+        XCTAssertEqual(try Data(contentsOf: sessionURL), validBytes)
+
+        // 2. First inspection preserves undecodable bytes; ordinary load quarantines them.
+        let corruptURL = tempDir.appendingPathComponent("corruptSessions.json")
+        let corruptBytes = Data("{ undecodable".utf8)
+        try corruptBytes.write(to: corruptURL, options: .atomic)
+
+        let corruptFirstAcks = OSAllocatedUnfairLock(initialState: 0)
+        let corruptFirst = WindowStatesManager.makeForTesting(
+            windowSessionFileURL: corruptURL,
+            startupRestorePolicy: .allSavedWindows,
+            launchMigration: .firstInspection(acknowledge: {
+                corruptFirstAcks.withLock { $0 += 1 }
+                return true
+            }),
+            restoreConfiguration: fastConfig()
+        )
+        corruptFirst.loadWindowRestoreSessionIfNeeded()
+        try await waitUntil("first inspection corrupt settles") {
+            corruptFirst.restoreCoordinatorPhaseForTesting == .settled(.nothingToRestore)
+        }
+        XCTAssertEqual(corruptFirstAcks.withLock { $0 }, 0)
+        XCTAssertTrue(corruptFirst.isSessionWritesSuppressedForTesting)
+        XCTAssertEqual(try Data(contentsOf: corruptURL), corruptBytes)
+        XCTAssertTrue(
+            try FileManager.default.contentsOfDirectory(at: tempDir, includingPropertiesForKeys: nil)
+                .filter { $0.lastPathComponent.contains("corruptSessions.corrupt-") }
+                .isEmpty
+        )
+
+        let ordinaryCorrupt = WindowStatesManager.makeForTesting(
+            windowSessionFileURL: corruptURL,
+            startupRestorePolicy: .allSavedWindows,
+            launchMigration: .normal,
+            restoreConfiguration: fastConfig()
+        )
+        ordinaryCorrupt.loadWindowRestoreSessionIfNeeded()
+        try await waitUntil("ordinary corrupt quarantines") {
+            ordinaryCorrupt.restoreCoordinatorPhaseForTesting == .settled(.nothingToRestore)
+        }
+        let backupsAfterOrdinary = try FileManager.default.contentsOfDirectory(at: tempDir, includingPropertiesForKeys: nil)
+            .filter { $0.lastPathComponent.contains("corruptSessions.corrupt-") }
+        XCTAssertEqual(backupsAfterOrdinary.count, 1)
+
+        // 3. Acknowledgment failure keeps writes suppressed even for an enabled restore policy.
+        let ackFailURL = tempDir.appendingPathComponent("ackFailSessions.json")
+        try validBytes.write(to: ackFailURL, options: .atomic)
+        let ackFailManager = WindowStatesManager.makeForTesting(
+            windowSessionFileURL: ackFailURL,
+            startupRestorePolicy: .allSavedWindows,
+            launchMigration: .firstInspection(acknowledge: { false }),
+            restoreConfiguration: fastConfig(),
+            isOpenerAvailable: { false }
+        )
+        ackFailManager.loadWindowRestoreSessionIfNeeded()
+        try await waitUntil("ack fail settles") {
+            if case .settled = ackFailManager.restoreCoordinatorPhaseForTesting { true } else { false }
+        }
+        XCTAssertTrue(ackFailManager.isSessionWritesSuppressedForTesting)
+        await ackFailManager.persistWindowSessionImmediately(reason: "blockedAfterAckFail")
+        ackFailManager.signalTermination(oracleInvocations: OracleBackgroundInvocationRegistry())
+        await ackFailManager.persistFrozenWindowSession()
+        XCTAssertEqual(try Data(contentsOf: ackFailURL), validBytes)
+    }
+
+    func testMakeWorkRestoreScaleOneAndFiftyOneEntriesPreserveIdentityTabsFocusAndMinimizedState() {
+        for eligibleCount in [1, 51] {
+            let eligible: [WindowSessionEntry] = (0 ..< eligibleCount).map { index in
+                let isGrouped = eligibleCount > 1 && index >= 2 && index <= 4
+                let isPreferred = index == (eligibleCount == 1 ? 0 : 3)
+                var entry = makeEntry(
+                    id: UUID(),
+                    name: "Workspace \(index)",
+                    lastFocused: isPreferred,
+                    lastFocusedAt: Date(timeIntervalSince1970: Double(1000 + (isPreferred ? 500 : index))),
+                    instanceNumber: 1,
+                    frame: "{{\(index), 40}, {900, 650}}",
+                    tabGroup: isGrouped ? 7 : nil
+                )
+                entry.sceneID = UUID()
+                entry.isMiniaturized = eligibleCount > 1 && index.isMultiple(of: 5) && !isGrouped
+                if isGrouped {
+                    entry.isSelectedTab = index == 4
+                }
+                return entry
+            }
+            let systemEntry = makeEntry(name: "Default", isSystem: true)
+            let ephemeralEntry = makeEntry(name: "Scratch", isEphemeral: true)
+            let allRows = [systemEntry] + eligible + [ephemeralEntry]
+
+            // allSavedWindows: exact 1 or 51 slots, system/ephemeral excluded, exact identities/tabs/focus/minimized.
+            let allCoordinator = WindowRestoreCoordinator(configuration: fastConfig())
+            defer { allCoordinator.cancelForTermination() }
+            allCoordinator.beginLoading()
+            allCoordinator.finishLoading(entries: allRows, policy: .allSavedWindows)
+            XCTAssertEqual(allCoordinator.slots.count, eligibleCount)
+            XCTAssertEqual(allCoordinator.slots.map(\.id), eligible.compactMap(\.sceneID))
+            XCTAssertEqual(allCoordinator.slots.map(\.entry.workspaceID), eligible.map(\.workspaceID))
+            XCTAssertEqual(allCoordinator.slots.map(\.entry.isMiniaturized), eligible.map(\.isMiniaturized))
+            XCTAssertEqual(allCoordinator.slots.map(\.entry.isSelectedTab), eligible.map(\.isSelectedTab))
+            XCTAssertFalse(allCoordinator.slots.contains { $0.entry.isSystemWorkspace || $0.entry.isEphemeral })
+            let expectedPreferredID = eligibleCount == 1 ? eligible[0].sceneID : eligible[4].sceneID // selected tab of preferred group
+            XCTAssertEqual(allCoordinator.preferredSlotID, expectedPreferredID)
+
+            // lastActiveWindow: 1 slot matching preferred focus.
+            let lastCoordinator = WindowRestoreCoordinator(configuration: fastConfig())
+            defer { lastCoordinator.cancelForTermination() }
+            lastCoordinator.beginLoading()
+            lastCoordinator.finishLoading(entries: allRows, policy: .lastActiveWindow)
+            XCTAssertEqual(lastCoordinator.slots.count, 1)
+            let expectedLastFocus = eligibleCount == 1 ? eligible[0] : eligible[3]
+            XCTAssertEqual(lastCoordinator.slots.first?.entry.workspaceID, expectedLastFocus.workspaceID)
+
+            // workspaceChooser: 0 slots.
+            let chooserCoordinator = WindowRestoreCoordinator(configuration: fastConfig())
+            defer { chooserCoordinator.cancelForTermination() }
+            chooserCoordinator.beginLoading()
+            chooserCoordinator.finishLoading(entries: allRows, policy: .workspaceChooser)
+            XCTAssertTrue(chooserCoordinator.slots.isEmpty)
+        }
+    }
+
+    func testDiskWriterWritesRPCECompatibleV5PreservesSceneIDRegeneratesAfterRPCESaveAndRejectsV7() async throws {
+        // Independent upstream RPCE v5 decoder (strict version <= 5 gate, exact 15 RPCE fields, no sceneID).
+        struct RPCEv5Entry: Codable, Equatable {
+            var windowKind: WindowKind
+            var workspaceID: UUID?
+            var workspaceName: String?
+            var isSystemWorkspace: Bool
+            var isEphemeral: Bool
+            var primaryRepoPath: String?
+            var lastFocused: Bool
+            var workspaceInstanceNumber: Int?
+            var mcpToolsEnabled: Bool?
+            var frame: String?
+            var isMiniaturized: Bool?
+            var tabGroup: Int?
+            var isSelectedTab: Bool?
+            var lastFocusedAt: Date?
+            var restoreFailureCount: Int?
+        }
+        struct RPCEv5Snapshot: Codable, Equatable {
+            var version: Int
+            var windows: [RPCEv5Entry]
+        }
+        func decodeAsRPCEv5(_ data: Data) throws -> RPCEv5Snapshot {
+            let decoded = try JSONDecoder().decode(RPCEv5Snapshot.self, from: data)
+            XCTAssertLessThanOrEqual(decoded.version, 5, "RPCE refuses version > 5")
+            XCTAssertEqual(decoded.version, 5)
+            return decoded
+        }
+
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("RPCEv5Compat-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        var entryA = makeEntry(
+            id: UUID(), name: "Alpha", lastFocused: true,
+            lastFocusedAt: Date(timeIntervalSince1970: 1700),
+            instanceNumber: 2, mcpToolsEnabled: true, frame: "{{10, 20}, {900, 600}}", tabGroup: 3, restoreFailureCount: 1
+        )
+        entryA.sceneID = UUID()
+        entryA.primaryRepoPath = "/Users/dev/alpha"
+        entryA.isMiniaturized = false
+        entryA.isSelectedTab = true
+
+        var entryB = makeEntry(
+            id: UUID(), name: "Beta", lastFocused: false,
+            lastFocusedAt: Date(timeIntervalSince1970: 1600),
+            instanceNumber: 1, mcpToolsEnabled: false, frame: "{{50, 60}, {800, 500}}", tabGroup: 3
+        )
+        entryB.sceneID = UUID()
+        entryB.primaryRepoPath = "/Users/dev/beta"
+        entryB.isMiniaturized = true
+        entryB.isSelectedTab = false
+
+        let v6Capture = WindowSessionSnapshot(version: WindowSessionSnapshotBuilder.currentVersion, windows: [entryA, entryB])
+
+        // 1. Immediate write -> v5 on disk, RPCE decodable, full Agent equality including sceneIDs.
+        let immediateURL = tempDir.appendingPathComponent("immediate.json")
+        let immediateWriter = WindowSessionDiskWriter(fileURL: immediateURL)
+        await immediateWriter.writeImmediately(v6Capture)
+        let immediateData = try Data(contentsOf: immediateURL)
+        let rpceImmediate = try decodeAsRPCEv5(immediateData)
+        XCTAssertEqual(rpceImmediate.windows.map(\.workspaceID), [entryA.workspaceID, entryB.workspaceID])
+        let agentImmediate = await immediateWriter.loadResult()
+        XCTAssertEqual(agentImmediate, .loaded(WindowSessionSnapshot(version: 5, windows: [entryA, entryB])))
+
+        // 2. Scheduled write -> v5 on disk, RPCE decodable, full Agent equality including sceneIDs.
+        let scheduledURL = tempDir.appendingPathComponent("scheduled.json")
+        let scheduledWriter = WindowSessionDiskWriter(fileURL: scheduledURL)
+        await scheduledWriter.scheduleWrite(v6Capture)
+        try await waitUntil("scheduled v5 write lands") {
+            FileManager.default.fileExists(atPath: scheduledURL.path)
+        }
+        let scheduledData = try Data(contentsOf: scheduledURL)
+        _ = try decodeAsRPCEv5(scheduledData)
+        let agentScheduled = await scheduledWriter.loadResult()
+        XCTAssertEqual(agentScheduled, .loaded(WindowSessionSnapshot(version: 5, windows: [entryA, entryB])))
+
+        // 3. Frozen finish write -> v5 on disk, RPCE decodable, full Agent equality including sceneIDs.
+        let frozenURL = tempDir.appendingPathComponent("frozen.json")
+        let frozenWriter = WindowSessionDiskWriter(fileURL: frozenURL)
+        await frozenWriter.finish(v6Capture)
+        let frozenData = try Data(contentsOf: frozenURL)
+        _ = try decodeAsRPCEv5(frozenData)
+        let agentFrozen = await frozenWriter.loadResult()
+        XCTAssertEqual(agentFrozen, .loaded(WindowSessionSnapshot(version: 5, windows: [entryA, entryB])))
+
+        // 4. RPCE re-saves without sceneID -> Agent loads and regenerates unique sceneIDs.
+        let rpceSavedURL = tempDir.appendingPathComponent("rpce-resaved.json")
+        try JSONEncoder().encode(rpceImmediate).write(to: rpceSavedURL, options: .atomic)
+        let rpceSavedWriter = WindowSessionDiskWriter(fileURL: rpceSavedURL)
+        guard case let .loaded(reloadedFromRPCE) = await rpceSavedWriter.loadResult() else {
+            XCTFail("Agent must load RPCE-saved v5 snapshot")
+            return
+        }
+        XCTAssertTrue(reloadedFromRPCE.windows.allSatisfy { $0.sceneID == nil })
+        let regenCoordinator = WindowRestoreCoordinator(configuration: fastConfig())
+        defer { regenCoordinator.cancelForTermination() }
+        regenCoordinator.beginLoading()
+        regenCoordinator.finishLoading(entries: reloadedFromRPCE.windows, policy: .allSavedWindows)
+        XCTAssertEqual(regenCoordinator.slots.count, 2)
+        XCTAssertEqual(Set(regenCoordinator.slots.compactMap(\.entry.sceneID)).count, 2)
+        XCTAssertEqual(regenCoordinator.slots.map(\.entry.workspaceID), [entryA.workspaceID, entryB.workspaceID])
+
+        // 5. v7 rejected without overwriting or relabeling.
+        let v7URL = tempDir.appendingPathComponent("future-v7.json")
+        let v7Payload = Data(#"{"version": 7, "windows": [{"futureKey": true}]}"#.utf8)
+        try v7Payload.write(to: v7URL, options: .atomic)
+        let v7Manager = WindowStatesManager.makeForTesting(
+            windowSessionFileURL: v7URL,
+            startupRestorePolicy: .allSavedWindows,
+            launchMigration: .firstInspection(acknowledge: {
+                XCTFail("v7 must not acknowledge ready -> done")
+                return true
+            }),
+            restoreConfiguration: fastConfig()
+        )
+        v7Manager.loadWindowRestoreSessionIfNeeded()
+        try await waitUntil("v7 settles without write") {
+            v7Manager.restoreCoordinatorPhaseForTesting == .settled(.nothingToRestore)
+        }
+        XCTAssertTrue(v7Manager.isSessionWritesSuppressedForTesting)
+        await v7Manager.persistWindowSessionImmediately(reason: "v7Blocked")
+        v7Manager.signalTermination(oracleInvocations: OracleBackgroundInvocationRegistry())
+        await v7Manager.persistFrozenWindowSession()
+        XCTAssertEqual(try Data(contentsOf: v7URL), v7Payload)
+
+        let noRelabelURL = tempDir.appendingPathComponent("no-relabel-v7.json")
+        let noRelabelWriter = WindowSessionDiskWriter(fileURL: noRelabelURL)
+        await noRelabelWriter.writeImmediately(WindowSessionSnapshot(version: 7, windows: []))
+        let noRelabelProbe = try JSONDecoder().decode(WindowSessionSnapshot.self, from: Data(contentsOf: noRelabelURL))
+        XCTAssertEqual(noRelabelProbe.version, 7)
     }
 }
 

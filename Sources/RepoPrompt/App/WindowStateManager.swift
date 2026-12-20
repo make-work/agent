@@ -119,7 +119,7 @@ class WindowStatesManager: ObservableObject {
 
     /// 🚀 Single, shared instance for the entire app
     static let shared: WindowStatesManager = {
-        let manager = WindowStatesManager()
+        let manager = WindowStatesManager(launchMigration: RepoPromptApplication.takeWindowSessionLaunchMigration())
         WorkspaceWindowRegistryAccess.currentProvider = { manager }
         SettingsProviderRuntimeAccess.currentProvider = { manager }
         return manager
@@ -150,9 +150,11 @@ class WindowStatesManager: ObservableObject {
 
     private init(
         windowSessionFileURL: URL = WindowSessionStore.sessionFileURL(),
+        windowSessionReadBytes: @escaping @Sendable (URL) throws -> Data = { try Data(contentsOf: $0) },
         agentRuntimeStore: AgentSessionRuntimeStore? = nil,
         touchesProcessWideState: Bool = true,
         startupRestorePolicyOverride: WindowStartupRestorePolicy? = nil,
+        launchMigration: WindowSessionLaunchMigration = .normal,
         restoreConfiguration: WindowRestoreCoordinator.Configuration = WindowRestoreCoordinator.Configuration(),
         openMainWindow: ((MainWindowOpenIntent) throws -> Void)? = nil,
         discardPendingIntent: ((MainWindowOpenIntent) -> Void)? = nil,
@@ -165,11 +167,14 @@ class WindowStatesManager: ObservableObject {
         customDiscardPendingIntent = discardPendingIntent
         customIsOpenerAvailable = isOpenerAvailable
         self.openMainWindowTimeout = openMainWindowTimeout
-        windowSessionWriter = WindowSessionDiskWriter(fileURL: windowSessionFileURL)
+        windowSessionWriter = WindowSessionDiskWriter(fileURL: windowSessionFileURL, readBytes: windowSessionReadBytes)
         restoreCoordinator = WindowRestoreCoordinator(configuration: restoreConfiguration)
         modelRouterRuntime.usageBalancer = providerQuotaRuntime.usageAdvisor
+        self.launchMigration = launchMigration
+        if launchMigration.isProtectedChooser { suppressSessionWritesForRun = true }
 
-        let initialPolicy = startupRestorePolicyOverride ?? Self.loadStoredStartupRestorePolicy()
+        let initialPolicy = (launchMigration.isProtectedChooser ? .workspaceChooser : startupRestorePolicyOverride)
+            ?? Self.loadStoredStartupRestorePolicy()
         isSyncingRestorePreference = true
         startupRestorePolicy = initialPolicy
         autoRestoreWorkspacesEnabled = initialPolicy.restoresSavedWindows
@@ -419,23 +424,26 @@ class WindowStatesManager: ObservableObject {
     /// but in this example we rely on a callback approach from each WindowState.
     private var focusCancellables = Set<AnyCancellable>()
 
-    private static let autoRestoreDefaultsKey = "autoRestoreWorkspacesEnabled_v2"
-    private static let startupRestorePolicyDefaultsKey = "startupRestorePolicy_v1"
+    static let autoRestoreDefaultsKey = "autoRestoreWorkspacesEnabled_v2"
+    static let startupRestorePolicyDefaultsKey = "startupRestorePolicy_v1"
+
+    nonisolated static func resolveStartupRestorePolicy(policyRawValue: String?, legacyAutoRestoreEnabled: Bool?) -> WindowStartupRestorePolicy? {
+        if let policyRawValue, let parsed = WindowStartupRestorePolicy(rawValue: policyRawValue) { return parsed }
+        return legacyAutoRestoreEnabled.map { $0 ? .allSavedWindows : .workspaceChooser }
+    }
 
     private static func loadStoredStartupRestorePolicy() -> WindowStartupRestorePolicy {
-        if let raw = UserDefaults.standard.string(forKey: startupRestorePolicyDefaultsKey),
-           let parsed = WindowStartupRestorePolicy(rawValue: raw)
-        {
-            return parsed
-        }
-        let legacyEnabled = UserDefaults.standard.object(forKey: autoRestoreDefaultsKey) as? Bool ?? false
-        return legacyEnabled ? .allSavedWindows : .workspaceChooser
+        resolveStartupRestorePolicy(
+            policyRawValue: UserDefaults.standard.string(forKey: startupRestorePolicyDefaultsKey),
+            legacyAutoRestoreEnabled: UserDefaults.standard.object(forKey: autoRestoreDefaultsKey) as? Bool
+        ) ?? .workspaceChooser
     }
 
     /// Promotes the Pro default for auto-restore only when the user has never
     /// explicitly picked a value for this setting.
     static func applyProAutoRestoreDefaultIfUnset() {
-        guard UserDefaults.standard.object(forKey: startupRestorePolicyDefaultsKey) == nil,
+        guard !shared.launchMigration.isProtectedChooser,
+              UserDefaults.standard.object(forKey: startupRestorePolicyDefaultsKey) == nil,
               UserDefaults.standard.object(forKey: autoRestoreDefaultsKey) == nil
         else { return }
         shared.startupRestorePolicy = .allSavedWindows
@@ -484,6 +492,7 @@ class WindowStatesManager: ObservableObject {
     private let openMainWindowTimeout: Duration
     private var placementPlanner = WindowRestorePlacementPlanner()
     private var suppressSessionWritesForRun = false
+    private var launchMigration: WindowSessionLaunchMigration = .normal
     private var lastUserFocusedWindowID: Int?
     private var lastUserFocusedAtByWindowID: [Int: Date] = [:]
     #if DEBUG
@@ -871,6 +880,14 @@ class WindowStatesManager: ObservableObject {
         // Even the chooser launch persists its live windows. Inspect the existing file before
         // allowing any writes so it can be preserved or backed up without restoring windows.
         let policy = startupRestorePolicy
+        let firstInspectionAcknowledge = launchMigration.firstInspectionAcknowledge
+        if firstInspectionAcknowledge != nil { launchMigration = .normal }
+        if launchMigration.isProtectedChooser {
+            restoreCoordinator.beginLoading(awaitNativeRestoration: false)
+            restoreCoordinator.finishLoading(entries: [], policy: policy)
+            updateWindowRestoreConsumers()
+            return
+        }
 
         #if DEBUG
             let loadStartMS = WorkspaceRestorePerfLog.timestampMSIfEnabled()
@@ -891,34 +908,24 @@ class WindowStatesManager: ObservableObject {
         }
         Task { [weak self] in
             guard let self else { return }
-            let loadResult = await windowSessionWriter.loadResult()
+            let loadResult = await windowSessionWriter.loadResult(quarantineUnreadable: firstInspectionAcknowledge == nil)
             await MainActor.run {
                 guard !self.isTerminating else {
                     loadSpan.end()
                     return
                 }
-                let snapshot: WindowSessionSnapshot?
-                let loadStatusCode: Int
-                switch loadResult {
-                case .missing:
-                    snapshot = nil
-                    loadStatusCode = 0
-                case let .loaded(loadedSnapshot):
-                    snapshot = loadedSnapshot
-                    loadStatusCode = 1
-                case let .unreadable(backupURL):
-                    snapshot = nil
-                    loadStatusCode = 2
-                    if backupURL == nil {
-                        self.suppressSessionWritesForRun = true
-                    }
-                case .unsupportedVersion:
-                    snapshot = nil
-                    loadStatusCode = 3
-                    self.suppressSessionWritesForRun = true
+                let snapshot = loadResult.snapshot
+                let loadStatusCode = switch loadResult {
+                case .missing: 0
+                case .loaded: 1
+                case .unreadable: 2
+                case .unsupportedVersion: 3
                 }
-
+                if case .unreadable(nil) = loadResult { self.suppressSessionWritesForRun = true }
+                if case .unsupportedVersion = loadResult { self.suppressSessionWritesForRun = true }
                 let entries = snapshot?.windows ?? []
+                if firstInspectionAcknowledge != nil, policy == .workspaceChooser, !entries.isEmpty { self.suppressSessionWritesForRun = true }
+                if let firstInspectionAcknowledge, loadStatusCode <= 1, !firstInspectionAcknowledge() { self.suppressSessionWritesForRun = true }
                 #if DEBUG
                     if let loadStartMS {
                         WorkspaceRestorePerfLog.log(
@@ -1537,8 +1544,10 @@ class WindowStatesManager: ObservableObject {
         /// shared Application Support session file. Isolated from process-wide notifications/hooks.
         static func makeForTesting(
             windowSessionFileURL: URL,
+            windowSessionReadBytes: @escaping @Sendable (URL) throws -> Data = { try Data(contentsOf: $0) },
             agentRuntimeStore: AgentSessionRuntimeStore? = nil,
             startupRestorePolicy: WindowStartupRestorePolicy = .allSavedWindows,
+            launchMigration: WindowSessionLaunchMigration = .normal,
             restoreConfiguration: WindowRestoreCoordinator.Configuration = WindowRestoreCoordinator.Configuration(),
             openMainWindow: ((MainWindowOpenIntent) throws -> Void)? = nil,
             discardPendingIntent: ((MainWindowOpenIntent) -> Void)? = nil,
@@ -1547,9 +1556,11 @@ class WindowStatesManager: ObservableObject {
         ) -> WindowStatesManager {
             WindowStatesManager(
                 windowSessionFileURL: windowSessionFileURL,
+                windowSessionReadBytes: windowSessionReadBytes,
                 agentRuntimeStore: agentRuntimeStore,
                 touchesProcessWideState: false,
                 startupRestorePolicyOverride: startupRestorePolicy,
+                launchMigration: launchMigration,
                 restoreConfiguration: restoreConfiguration,
                 openMainWindow: openMainWindow,
                 discardPendingIntent: discardPendingIntent,

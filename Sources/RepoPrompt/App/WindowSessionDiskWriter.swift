@@ -2,8 +2,25 @@ import Foundation
 import os
 import RepoPromptShared
 
+enum WindowSessionLaunchMigration {
+    case normal
+    case firstInspection(acknowledge: @Sendable () -> Bool)
+    case protectedChooser
+
+    var isProtectedChooser: Bool {
+        if case .protectedChooser = self { true } else { false }
+    }
+
+    var firstInspectionAcknowledge: (@Sendable () -> Bool)? {
+        if case let .firstInspection(acknowledge) = self { acknowledge } else { nil }
+    }
+}
+
 actor WindowSessionDiskWriter {
+    private static let rpceCompatibleVersion = 5
+
     private let fileURL: URL
+    private let readBytes: @Sendable (URL) throws -> Data
     private var pendingTask: Task<Void, Never>?
     private var writeGeneration: UInt64 = 0
     private let sealed = OSAllocatedUnfairLock(initialState: false)
@@ -23,8 +40,12 @@ actor WindowSessionDiskWriter {
         if let snapshot { writeToDisk(snapshot) }
     }
 
-    init(fileURL: URL) {
+    init(
+        fileURL: URL,
+        readBytes: @escaping @Sendable (URL) throws -> Data = { try Data(contentsOf: $0) }
+    ) {
         self.fileURL = fileURL
+        self.readBytes = readBytes
     }
 
     func scheduleWrite(_ snapshot: WindowSessionSnapshot) {
@@ -57,6 +78,17 @@ actor WindowSessionDiskWriter {
         writeToDisk(snapshot)
     }
 
+    private static func encodedSnapshot(for snapshot: WindowSessionSnapshot) -> WindowSessionSnapshot {
+        // Keep ordinary v6 captures readable by upstream RPCE (ceiling v5) without stripping `sceneID`
+        // or relabeling future formats.
+        guard snapshot.version == WindowSessionSnapshotBuilder.currentVersion else {
+            return snapshot
+        }
+        var compatible = snapshot
+        compatible.version = rpceCompatibleVersion
+        return compatible
+    }
+
     private func writeToDisk(_ snapshot: WindowSessionSnapshot) {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
@@ -64,7 +96,7 @@ actor WindowSessionDiskWriter {
         do {
             try AppProfileLocations.current.validateMetadataFile(fileURL)
             try FileManager.default.createDirectory(at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-            let data = try encoder.encode(snapshot)
+            let data = try encoder.encode(Self.encodedSnapshot(for: snapshot))
             try data.write(to: fileURL, options: .atomic)
         } catch {
             print("Failed to write window session snapshot: \(error)")
@@ -75,22 +107,48 @@ actor WindowSessionDiskWriter {
         let version: Int
     }
 
-    func loadResult() -> WindowSessionLoadResult {
+    private static func isConfirmedMissing(_ error: Error) -> Bool {
+        let nsError = error as NSError
+        if nsError.domain == NSCocoaErrorDomain,
+           nsError.code == NSFileReadNoSuchFileError || nsError.code == NSFileNoSuchFileError
+        {
+            return true
+        }
+        if nsError.domain == NSPOSIXErrorDomain,
+           nsError.code == Int(POSIXErrorCode.ENOENT.rawValue)
+        {
+            return true
+        }
+        if let underlying = nsError.userInfo[NSUnderlyingErrorKey] as? NSError {
+            return isConfirmedMissing(underlying)
+        }
+        return false
+    }
+
+    func loadResult(quarantineUnreadable: Bool = true) -> WindowSessionLoadResult {
         #if DEBUG
             let startMS = WorkspaceRestorePerfLog.timestampMSIfEnabled()
+        #else
+            let startMS: Double? = nil
         #endif
-        guard FileManager.default.fileExists(atPath: fileURL.path) else {
-            #if DEBUG
-                if let startMS {
-                    WorkspaceRestorePerfLog.log(
-                        "restore.sessionDiskLoad status=missing duration=\(WorkspaceRestorePerfLog.formatElapsedMS(since: startMS)) file=\(fileURL.path)"
-                    )
-                }
-            #endif
-            return .missing
-        }
+        let data: Data
         do {
-            let data = try Data(contentsOf: fileURL)
+            data = try readBytes(fileURL)
+        } catch {
+            if Self.isConfirmedMissing(error) {
+                #if DEBUG
+                    if let startMS {
+                        WorkspaceRestorePerfLog.log(
+                            "restore.sessionDiskLoad status=missing duration=\(WorkspaceRestorePerfLog.formatElapsedMS(since: startMS)) file=\(fileURL.path)"
+                        )
+                    }
+                #endif
+                return .missing
+            }
+            return handleUnreadable(error, quarantine: quarantineUnreadable, startMS: startMS)
+        }
+
+        do {
             let decoder = JSONDecoder()
             if let probe = try? decoder.decode(VersionProbe.self, from: data),
                probe.version > WindowSessionSnapshotBuilder.currentVersion
@@ -114,16 +172,20 @@ actor WindowSessionDiskWriter {
             #endif
             return .loaded(snapshot)
         } catch {
-            let backupURL = moveAsideUnreadableSessionFile()
-            #if DEBUG
-                if let startMS {
-                    WorkspaceRestorePerfLog.log(
-                        "restore.sessionDiskLoad status=unreadable backedUp=\(backupURL != nil) duration=\(WorkspaceRestorePerfLog.formatElapsedMS(since: startMS)) file=\(fileURL.path) error=\(String(describing: error))"
-                    )
-                }
-            #endif
-            return .unreadable(backupURL: backupURL)
+            return handleUnreadable(error, quarantine: quarantineUnreadable, startMS: startMS)
         }
+    }
+
+    private func handleUnreadable(_ error: Error, quarantine: Bool, startMS: Double?) -> WindowSessionLoadResult {
+        let backupURL = quarantine ? moveAsideUnreadableSessionFile() : nil
+        #if DEBUG
+            if let startMS {
+                WorkspaceRestorePerfLog.log(
+                    "restore.sessionDiskLoad status=unreadable backedUp=\(backupURL != nil) duration=\(WorkspaceRestorePerfLog.formatElapsedMS(since: startMS)) file=\(fileURL.path) error=\(String(describing: error))"
+                )
+            }
+        #endif
+        return .unreadable(backupURL: backupURL)
     }
 
     func load() -> WindowSessionSnapshot? {

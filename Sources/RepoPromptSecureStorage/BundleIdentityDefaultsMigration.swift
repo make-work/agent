@@ -89,3 +89,431 @@ package enum BundleIdentityDefaultsMigration {
         CFPreferencesSynchronize(name, kCFPreferencesCurrentUser, kCFPreferencesAnyHost)
     }
 }
+
+/// First-launch preference transfer from RepoPrompt CE (`com.repoprompt.ce`) into
+/// Make Work Agent (`dev.minibrain.agent`) with strict existing-user no-op semantics,
+/// crash-safe `pending -> ready -> done` staging, and `declined` opt-out.
+package enum MakeWorkDefaultsMigration {
+    package static let markerKey = "MakeWorkRPCEReopenMigrationV1"
+    package static let sourceDomainName = RuntimeCodeSigningPolicy.successorDeveloperIDBundleIdentifier
+    package static let destinationDomainName = RuntimeCodeSigningPolicy.makeWorkBundleIdentifier
+
+    private enum MarkerState {
+        static let pendingPhase = "pending"
+        static let ready = "ready"
+        static let done = "done"
+        static let declined = "declined"
+    }
+
+    package enum PreferenceValue: Equatable {
+        case bool(Bool)
+        case string(String)
+
+        fileprivate var propertyListObject: Any {
+            switch self {
+            case let .bool(flag):
+                NSNumber(value: flag)
+            case let .string(text):
+                text
+            }
+        }
+    }
+
+    package enum Stage: String, Equatable {
+        case readDestination = "read-destination"
+        case readSource = "read-source"
+        case stagePending = "stage-pending"
+        case validatePending = "validate-pending"
+        case publishValues = "publish-values"
+        case verifyPublished = "verify-published"
+        case markReady = "mark-ready"
+    }
+
+    package enum FailureReason: Equatable {
+        case readFailed
+        case syncFailed
+        case verificationFailed
+        case malformedPending
+        case destinationConflict
+    }
+
+    package struct Failure: Equatable {
+        package let stage: Stage
+        package let reason: FailureReason
+        package let keys: [String]
+
+        package init(stage: Stage, reason: FailureReason, keys: [String]) {
+            self.stage = stage
+            self.reason = reason
+            self.keys = keys
+        }
+    }
+
+    package enum PreparationResult {
+        case normal
+        case inspectionDue(acknowledge: @Sendable () -> Bool)
+        case protectedChooser
+        case failed(Failure, decline: () -> Bool)
+    }
+
+    package struct Store {
+        package var readDomain: @Sendable (_ domain: String, _ keys: [String]?) -> [String: Any]?
+        package var setValue: @Sendable (_ key: String, _ value: Any, _ domain: String) -> Void
+        package var synchronize: @Sendable (_ domain: String) -> Bool
+
+        package init(
+            readDomain: @escaping @Sendable (_ domain: String, _ keys: [String]?) -> [String: Any]?,
+            setValue: @escaping @Sendable (_ key: String, _ value: Any, _ domain: String) -> Void,
+            synchronize: @escaping @Sendable (_ domain: String) -> Bool
+        ) {
+            self.readDomain = readDomain
+            self.setValue = setValue
+            self.synchronize = synchronize
+        }
+
+        package static let live = Store(
+            readDomain: { domain, keys in
+                let cfKeys = keys.map { $0 as CFArray }
+                return CFPreferencesCopyMultiple(
+                    cfKeys,
+                    domain as CFString,
+                    kCFPreferencesCurrentUser,
+                    kCFPreferencesAnyHost
+                ) as? [String: Any]
+            },
+            setValue: { key, value, domain in
+                CFPreferencesSetValue(
+                    key as CFString,
+                    value as CFPropertyList,
+                    domain as CFString,
+                    kCFPreferencesCurrentUser,
+                    kCFPreferencesAnyHost
+                )
+            },
+            synchronize: { domain in
+                CFPreferencesSynchronize(
+                    domain as CFString,
+                    kCFPreferencesCurrentUser,
+                    kCFPreferencesAnyHost
+                )
+            }
+        )
+    }
+
+    private enum MarkerOwnership {
+        case emptyDestination
+        case emptyOrReady
+        case emptyOrStaged([String: Any])
+        case exactMarker(Any)
+        case exactMarkerOrReady(Any)
+    }
+
+    private struct Context {
+        let destinationDomainName: String
+        let eligibleKeys: [String]
+        let store: Store
+
+        func fail(
+            _ stage: Stage,
+            _ reason: FailureReason,
+            keys: [String],
+            ownership: MarkerOwnership
+        ) -> PreparationResult {
+            let domain = destinationDomainName
+            let targetStore = store
+            return .failed(
+                Failure(stage: stage, reason: reason, keys: keys),
+                decline: { attemptDecline(ownership: ownership, destinationDomainName: domain, store: targetStore) }
+            )
+        }
+
+        func makeAcknowledgment() -> @Sendable () -> Bool {
+            let domain = destinationDomainName
+            let targetStore = store
+            return {
+                guard let current = targetStore.readDomain(domain, [markerKey]),
+                      current[markerKey] as? String == MarkerState.ready
+                else { return false }
+                targetStore.setValue(markerKey, MarkerState.done, domain)
+                guard targetStore.synchronize(domain),
+                      let verified = targetStore.readDomain(domain, [markerKey]),
+                      verified[markerKey] as? String == MarkerState.done
+                else { return false }
+                return true
+            }
+        }
+    }
+
+    package static func exactBool(_ value: Any?) -> Bool? {
+        guard let number = value as? NSNumber,
+              CFGetTypeID(number) == CFBooleanGetTypeID()
+        else { return nil }
+        return number.boolValue
+    }
+
+    package static func propertyListEqual(_ lhs: Any, _ rhs: Any) -> Bool {
+        if let lhsBool = exactBool(lhs) { return exactBool(rhs) == lhsBool }
+        if exactBool(rhs) != nil { return false }
+        if let lhsNumber = lhs as? NSNumber, let rhsNumber = rhs as? NSNumber {
+            return CFNumberIsFloatType(lhsNumber) == CFNumberIsFloatType(rhsNumber) && lhsNumber == rhsNumber
+        }
+        if let lhsString = lhs as? String, let rhsString = rhs as? String { return lhsString == rhsString }
+        if let lhsDict = lhs as? [String: Any], let rhsDict = rhs as? [String: Any] {
+            guard lhsDict.count == rhsDict.count else { return false }
+            return lhsDict.allSatisfy { key, value in
+                rhsDict[key].map { propertyListEqual(value, $0) } ?? false
+            }
+        }
+        if let lhsArray = lhs as? [Any], let rhsArray = rhs as? [Any] {
+            return lhsArray.count == rhsArray.count && zip(lhsArray, rhsArray).allSatisfy(propertyListEqual)
+        }
+        if let lhsData = lhs as? Data, let rhsData = rhs as? Data { return lhsData == rhsData }
+        if let lhsDate = lhs as? Date, let rhsDate = rhs as? Date { return lhsDate == rhsDate }
+        return false
+    }
+
+    package static func prepare(
+        bundleIdentifier: String?,
+        isAdmittedBuild: Bool = true,
+        isMakeWorkSigned: () -> Bool,
+        sourceDomainName: String = Self.sourceDomainName,
+        destinationDomainName: String = Self.destinationDomainName,
+        eligibleKeys: [String],
+        normalize: ([String: Any]) -> [String: PreferenceValue],
+        isLocalRestorePairCoherent: ([String: Any]) -> Bool,
+        isRetry: Bool = false,
+        store: Store = .live
+    ) -> PreparationResult {
+        guard isAdmittedBuild,
+              bundleIdentifier == RuntimeCodeSigningPolicy.makeWorkBundleIdentifier,
+              isMakeWorkSigned()
+        else { return .normal }
+
+        let context = Context(
+            destinationDomainName: destinationDomainName,
+            eligibleKeys: eligibleKeys,
+            store: store
+        )
+
+        if isRetry, !store.synchronize(destinationDomainName) {
+            return context.fail(.readDestination, .syncFailed, keys: [markerKey], ownership: .emptyDestination)
+        }
+        guard let destination = store.readDomain(destinationDomainName, nil) else {
+            return context.fail(.readDestination, .readFailed, keys: [markerKey], ownership: .emptyDestination)
+        }
+        if !destination.isEmpty {
+            return handleNonEmptyDestination(
+                destination,
+                normalize: normalize,
+                isLocalRestorePairCoherent: isLocalRestorePairCoherent,
+                context: context
+            )
+        }
+
+        guard let sourceValues = store.readDomain(sourceDomainName, eligibleKeys) else {
+            return context.fail(.readSource, .readFailed, keys: eligibleKeys, ownership: .emptyDestination)
+        }
+        let allowedKeySet = Set(eligibleKeys)
+        let normalized = normalize(sourceValues.filter { allowedKeySet.contains($0.key) })
+
+        // Recheck destination emptiness immediately before the first write.
+        guard let rechecked = store.readDomain(destinationDomainName, nil) else {
+            return context.fail(.readDestination, .readFailed, keys: [markerKey], ownership: .emptyDestination)
+        }
+        if !rechecked.isEmpty {
+            return handleNonEmptyDestination(
+                rechecked,
+                normalize: normalize,
+                isLocalRestorePairCoherent: isLocalRestorePairCoherent,
+                context: context
+            )
+        }
+        if normalized.isEmpty {
+            return markReady(ownership: .emptyOrReady, context: context)
+        }
+
+        let pendingRecord: [String: Any] = [
+            "phase": MarkerState.pendingPhase,
+            "values": normalized.mapValues(\.propertyListObject)
+        ]
+        store.setValue(markerKey, pendingRecord, destinationDomainName)
+        guard store.synchronize(destinationDomainName) else {
+            return context.fail(.stagePending, .syncFailed, keys: [markerKey], ownership: .emptyOrStaged(pendingRecord))
+        }
+        guard let stagedDestination = store.readDomain(destinationDomainName, nil),
+              let persistedMarker = stagedDestination[markerKey],
+              propertyListEqual(persistedMarker, pendingRecord)
+        else {
+            return context.fail(.stagePending, .verificationFailed, keys: [markerKey], ownership: .emptyOrStaged(pendingRecord))
+        }
+
+        return publishAndVerify(
+            values: normalized,
+            observedPendingMarker: pendingRecord,
+            destination: stagedDestination,
+            context: context
+        )
+    }
+
+    private static func handleNonEmptyDestination(
+        _ destination: [String: Any],
+        normalize: ([String: Any]) -> [String: PreferenceValue],
+        isLocalRestorePairCoherent: ([String: Any]) -> Bool,
+        context: Context
+    ) -> PreparationResult {
+        if let markerString = destination[markerKey] as? String {
+            switch markerString {
+            case MarkerState.done:
+                return .normal
+            case MarkerState.ready:
+                return .inspectionDue(acknowledge: context.makeAcknowledgment())
+            case MarkerState.declined:
+                return isLocalRestorePairCoherent(destination) ? .normal : .protectedChooser
+            default:
+                return .normal
+            }
+        }
+
+        if let pendingDict = destination[markerKey] as? [String: Any],
+           pendingDict["phase"] as? String == MarkerState.pendingPhase
+        {
+            guard let stagedValues = validatedPendingValues(from: pendingDict, normalize: normalize, context: context) else {
+                return context.fail(.validatePending, .malformedPending, keys: [markerKey], ownership: .exactMarker(pendingDict))
+            }
+            return publishAndVerify(
+                values: stagedValues,
+                observedPendingMarker: pendingDict,
+                destination: destination,
+                context: context
+            )
+        }
+
+        return .normal
+    }
+
+    private static func validatedPendingValues(
+        from pendingDict: [String: Any],
+        normalize: ([String: Any]) -> [String: PreferenceValue],
+        context: Context
+    ) -> [String: PreferenceValue]? {
+        guard pendingDict.count == 2,
+              pendingDict["phase"] as? String == MarkerState.pendingPhase,
+              let rawValues = pendingDict["values"] as? [String: Any],
+              !rawValues.isEmpty
+        else { return nil }
+
+        let allowedKeys = Set(context.eligibleKeys)
+        var decoded: [String: PreferenceValue] = [:]
+        decoded.reserveCapacity(rawValues.count)
+        for (key, rawValue) in rawValues {
+            guard allowedKeys.contains(key), let typed = preferenceValue(from: rawValue) else { return nil }
+            decoded[key] = typed
+        }
+
+        let normalized = normalize(rawValues)
+        return !normalized.isEmpty && normalized == decoded ? decoded : nil
+    }
+
+    private static func publishAndVerify(
+        values: [String: PreferenceValue],
+        observedPendingMarker: Any,
+        destination: [String: Any],
+        context: Context
+    ) -> PreparationResult {
+        let domain = context.destinationDomainName
+        let ownership = MarkerOwnership.exactMarker(observedPendingMarker)
+        let orderedKeys = context.eligibleKeys.filter { values[$0] != nil }
+        var missingKeys: [String] = []
+        var conflictingKeys: [String] = []
+        for key in orderedKeys {
+            guard let expected = values[key] else { continue }
+            if let existing = destination[key] {
+                if preferenceValue(from: existing) != expected { conflictingKeys.append(key) }
+            } else {
+                missingKeys.append(key)
+            }
+        }
+        guard conflictingKeys.isEmpty else {
+            return context.fail(.publishValues, .destinationConflict, keys: conflictingKeys, ownership: ownership)
+        }
+
+        if !missingKeys.isEmpty {
+            for key in missingKeys {
+                guard let expected = values[key] else { continue }
+                context.store.setValue(key, expected.propertyListObject, domain)
+            }
+            guard context.store.synchronize(domain) else {
+                return context.fail(.publishValues, .syncFailed, keys: missingKeys, ownership: ownership)
+            }
+        }
+
+        guard let verifiedDestination = context.store.readDomain(domain, nil) else {
+            return context.fail(.verifyPublished, .readFailed, keys: orderedKeys, ownership: ownership)
+        }
+        guard let currentMarker = verifiedDestination[markerKey],
+              propertyListEqual(currentMarker, observedPendingMarker)
+        else {
+            return context.fail(.verifyPublished, .destinationConflict, keys: [markerKey], ownership: ownership)
+        }
+        let mismatchedKeys = orderedKeys.filter { key in
+            guard let expected = values[key], let actual = verifiedDestination[key] else { return true }
+            return preferenceValue(from: actual) != expected
+        }
+        guard mismatchedKeys.isEmpty else {
+            return context.fail(.verifyPublished, .verificationFailed, keys: mismatchedKeys, ownership: ownership)
+        }
+
+        return markReady(ownership: .exactMarkerOrReady(observedPendingMarker), context: context)
+    }
+
+    private static func markReady(
+        ownership: MarkerOwnership,
+        context: Context
+    ) -> PreparationResult {
+        let domain = context.destinationDomainName
+        context.store.setValue(markerKey, MarkerState.ready, domain)
+        guard context.store.synchronize(domain) else {
+            return context.fail(.markReady, .syncFailed, keys: [markerKey], ownership: ownership)
+        }
+        guard let persisted = context.store.readDomain(domain, [markerKey]),
+              persisted[markerKey] as? String == MarkerState.ready
+        else {
+            return context.fail(.markReady, .verificationFailed, keys: [markerKey], ownership: ownership)
+        }
+        return .inspectionDue(acknowledge: context.makeAcknowledgment())
+    }
+
+    private static func attemptDecline(
+        ownership: MarkerOwnership,
+        destinationDomainName: String,
+        store: Store
+    ) -> Bool {
+        guard let current = store.readDomain(destinationDomainName, nil) else { return false }
+        let ownsDestination: Bool = switch ownership {
+        case .emptyDestination:
+            current.isEmpty
+        case .emptyOrReady:
+            current.isEmpty || (current.count == 1 && current[markerKey] as? String == MarkerState.ready)
+        case let .emptyOrStaged(staged):
+            current.isEmpty
+                || (current.count == 1 && (current[markerKey].map { propertyListEqual($0, staged) } ?? false))
+        case let .exactMarker(expected):
+            current[markerKey].map { propertyListEqual($0, expected) } ?? false
+        case let .exactMarkerOrReady(expected):
+            current[markerKey].map { propertyListEqual($0, expected) || $0 as? String == MarkerState.ready } ?? false
+        }
+        guard ownsDestination else { return false }
+        store.setValue(markerKey, MarkerState.declined, destinationDomainName)
+        guard store.synchronize(destinationDomainName),
+              let verified = store.readDomain(destinationDomainName, [markerKey]),
+              verified[markerKey] as? String == MarkerState.declined
+        else { return false }
+        return true
+    }
+
+    private static func preferenceValue(from raw: Any) -> PreferenceValue? {
+        if let bool = exactBool(raw) { return .bool(bool) }
+        if let string = raw as? String { return .string(string) }
+        return nil
+    }
+}
