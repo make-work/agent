@@ -2400,12 +2400,28 @@ final class OracleGroupCancellationAdapterTests: XCTestCase {
         let lane0Text = String(repeating: "👨‍👩‍👧‍👦e\u{0301}", count: 4050) + "-lane0-tail-past-8000"
         let lane1Text = sized(8001, tail: "-lane1-tail-8001", fill: "c")
         let lane2Partial = sized(8050, tail: "-lane2-cancelled-partial-tail", fill: "p")
+        let lane2Query = try XCTUnwrap(live.queries[2])
+        let lane2ProgressObserved = expectation(description: "lane 2 partial observed before cancellation")
+        var observedLane2Progress = false
+        let lane2ProgressCancellable = OracleConversationHistory.changes.sink { changedWorkspaceID, change in
+            guard changedWorkspaceID == workspaceID,
+                  case let .turnProgress(sessionID, queryID, text, _) = change,
+                  sessionID == lane2Query.sessionID,
+                  queryID == lane2Query.queryID,
+                  text == lane2Partial,
+                  !observedLane2Progress
+            else { return }
+            observedLane2Progress = true
+            lane2ProgressObserved.fulfill()
+        }
+        defer { lane2ProgressCancellable.cancel() }
 
         streams[.gpt54Mini]?.yield(.init(text: lane0Text, reasoning: nil, tokens: ChatTokenInfo(), terminalOutcome: .completed))
         streams[.gpt54Mini]?.finish()
         streams[.gpt54]?.yield(.init(text: lane1Text, reasoning: nil, tokens: ChatTokenInfo(), terminalOutcome: .completed))
         streams[.gpt54]?.finish()
         streams[.gpt54Nano]?.yield(.init(text: lane2Partial, reasoning: nil, tokens: ChatTokenInfo()))
+        await fulfillment(of: [lane2ProgressObserved], timeout: 3)
 
         try await AsyncTestWait.waitUntil("both completed sibling lanes are collectable while third runs") {
             guard let snap = try? await collect(handle),
