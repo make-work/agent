@@ -62,7 +62,12 @@ private struct AgentQuietCheckInFixture {
 
 final class AgentRunQuietLedgerTests: XCTestCase {
     @MainActor
-    private func declaration(_ fault: String = "", beforeBody: ((inout AgentQuietCheckInFixture) -> Void)? = nil) throws -> (AgentQuietCheckInFixture, AgentChatItem) {
+    private func declaration(
+        _ fault: String = "",
+        beforeBody: ((inout AgentQuietCheckInFixture) -> Void)? = nil,
+        beforeNative: ((inout AgentQuietCheckInFixture) -> Void)? = nil,
+        beforeStop: ((inout AgentQuietCheckInFixture) -> Void)? = nil
+    ) throws -> (AgentQuietCheckInFixture, AgentChatItem) {
         var f = AgentQuietCheckInFixture()
         let owner = f.owner, run = UUID(), host = UUID(), native = UUID(), connection = UUID()
         let endpoint = try DomainAgentSessionLinkEndpointIdentity(
@@ -113,6 +118,7 @@ final class AgentRunQuietLedgerTests: XCTestCase {
         }
         if fault != "missing-result" { tracker(fault == "conflict" ? "{}" : output) }
         if fault == "duplicate-result" { tracker(output) }
+        beforeNative?(&f)
         func send(_ phase: AIStreamResult.AntigravityToolEvidence.Phase, start: Bool = false, raw: String = "\u{e9}") {
             var result = AIStreamResult(
                 type: start ? "tool_call" : "tool_result", text: nil,
@@ -129,6 +135,7 @@ final class AgentRunQuietLedgerTests: XCTestCase {
         if fault == "regression" { send(.update(.pending)) }
         if fault != "no-finish" { send(.completed(hasAcknowledgement: false), raw: fault == "bytes" ? "e\u{301}" : "\u{e9}") }
         if fault == "duplicate-finish" { send(.completed(hasAcknowledgement: false)) }
+        beforeStop?(&f)
         var stop = AIStreamResult(type: "message_stop", text: nil, stopReason: fault == "bad-stop" ? "cancelled" : "end_turn")
         stop.antigravityQuietEvidence = .idleStartEndTurn
         if fault != "no-stop" { f.ledger.noteAcceptedStream(stop, owner: owner) }
@@ -163,21 +170,38 @@ final class AgentRunQuietLedgerTests: XCTestCase {
         let (proved, row) = try declaration()
         for type in ["content", "final_content"] {
             for text in ["", " ", "\u{200B}", "[rp:noop]", "[rp:", "noop]", "\"[rp:noop]\"", "[rp:noop][rp:noop]", "[rp:noop] Warning", "Noted."] {
-                // Leading content before self_noop acceptance vetoes immediately, even if later replaced by empty text.
-                let (provedLeading, leadingRow) = try declaration { fixture in
+                // Leading content before host self_noop acceptance vetoes immediately, even if later replaced by empty text.
+                let (provedLeading, leadingRow) = try declaration(beforeBody: { fixture in
                     fixture.ledger.noteAcceptedStream(.init(type: type, text: text), owner: fixture.owner)
                     fixture.ledger.noteAcceptedStream(.init(type: "final_content", text: ""), owner: fixture.owner)
-                }
+                })
                 var leading = provedLeading
                 XCTAssertEqual(leading.ledger.firstVeto(owner: leading.owner), text.isEmpty ? nil : .assistantText, type)
                 XCTAssertEqual(leading.seal([leadingRow])?.isQuiet, text.isEmpty, type)
 
-                // Closing content after self_noop acceptance certifies quietly.
-                var closing = proved
-                closing.ledger.noteAcceptedStream(.init(type: type, text: text), owner: closing.owner)
-                closing.ledger.noteAcceptedStream(.init(type: "final_content", text: ""), owner: closing.owner)
+                // Host-first acceptance followed by ACP leading content/whitespace before native tool completion still vetoes.
+                let (provedHostFirst, hostFirstRow) = try declaration(beforeNative: { fixture in
+                    fixture.ledger.noteAcceptedStream(.init(type: type, text: text), owner: fixture.owner)
+                    fixture.ledger.noteAcceptedStream(.init(type: "final_content", text: ""), owner: fixture.owner)
+                })
+                var hostFirst = provedHostFirst
+                XCTAssertEqual(hostFirst.ledger.firstVeto(owner: hostFirst.owner), text.isEmpty ? nil : .assistantText, type)
+                XCTAssertEqual(hostFirst.seal([hostFirstRow])?.isQuiet, text.isEmpty, type)
+
+                // Realistic pre-stop closing content after both host acceptance and native tool completion certifies quietly.
+                let (provedClosing, closingRow) = try declaration(beforeStop: { fixture in
+                    fixture.ledger.noteAcceptedStream(.init(type: type, text: text), owner: fixture.owner)
+                    fixture.ledger.noteAcceptedStream(.init(type: "final_content", text: ""), owner: fixture.owner)
+                })
+                var closing = provedClosing
                 XCTAssertNil(closing.ledger.firstVeto(owner: closing.owner), type)
-                XCTAssertEqual(closing.seal([row, AgentChatItem(kind: .assistant, text: text, sequenceIndex: 11)])?.isQuiet, true, type)
+                XCTAssertEqual(closing.seal([closingRow, AgentChatItem(kind: .assistant, text: text, sequenceIndex: 11)])?.isQuiet, true, type)
+
+                // Post-stop content arriving after end_turn still vetoes.
+                var postStop = proved
+                postStop.ledger.noteAcceptedStream(.init(type: type, text: text), owner: postStop.owner)
+                XCTAssertEqual(postStop.ledger.firstVeto(owner: postStop.owner), text.isEmpty ? nil : .assistantText, type)
+                XCTAssertEqual(postStop.seal([row])?.isQuiet, text.isEmpty, type)
             }
         }
         for type in ["tool_call", "tool_result", "tool_progress", "event", "error", "system"] {

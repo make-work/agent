@@ -480,9 +480,22 @@ package struct AgentRunQuietLedger {
         attempt?.owner == owner ? attempt?.declarationBodyEntries : nil
     }
 
+    /// True once the attempt's `self_noop` declaration is accepted (and, on Antigravity,
+    /// its native ACP tool call has completed), allowing closing assistant output.
+    /// Pass `requireOpenTurn: true` at stream ingress so post-`end_turn` text still vetoes,
+    /// and `false` when flushing already-accepted buffered deltas at the terminal barrier.
+    package func allowsClosingAssistantText(owner: AgentRunOwnership, requireOpenTurn: Bool = true) -> Bool {
+        guard let current = attempt, current.owner == owner, current.seal == nil,
+              current.acceptedDeclarationInvocationID != nil else { return false }
+        if current.provider == .antigravity {
+            return current.acp?.completed == true && (!requireOpenTurn || current.acp?.idleEnd == false)
+        }
+        return true
+    }
+
     package mutating func noteDeclarationAssistantText(owner: AgentRunOwnership, text: String) {
         guard isOpen(owner: owner), quietMode(owner: owner) != nil, !text.isEmpty else { return }
-        if attempt?.acceptedDeclarationInvocationID == nil {
+        if !allowsClosingAssistantText(owner: owner) {
             noteOccurrence(owner: owner, reason: attempt?.provider == .antigravity ? .assistantText : .declaration)
         }
     }

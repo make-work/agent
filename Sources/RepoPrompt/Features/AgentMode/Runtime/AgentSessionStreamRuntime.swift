@@ -761,11 +761,11 @@ final class AgentSessionStreamRuntime {
         }
 
         guard AgentDisplayableText.hasDisplayableBody(delta) else {
-            // Leading whitespace before declaration is still assistant output even if display filtering drops it.
+            // Non-closing whitespace is still assistant output even if display filtering drops it.
             if !delta.isEmpty, let owner = session.activeRunOwnership,
                session.isCurrentRunAttemptForCurrentBinding(owner),
                session.quietLedger.provider(owner: owner) == .antigravity,
-               session.quietLedger.acceptedDeclarationInvocationID(owner: owner) == nil
+               !session.quietLedger.allowsClosingAssistantText(owner: owner, requireOpenTurn: false)
             {
                 session.quietLedger.noteOccurrence(owner: owner, reason: .discardedDelta)
             }
