@@ -3,6 +3,8 @@ import Foundation
 package enum CodexContextWindowPreferences {
     package enum Selection: String, CaseIterable {
         case codexDefault = "default"
+        case tokens300K = "300000"
+        case tokens400K = "400000"
         case tokens500K = "500000"
         case tokens600K = "600000"
         case tokens700K = "700000"
