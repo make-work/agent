@@ -307,6 +307,7 @@ typealias AsyncLimiter = MCPDomainAsyncLimiter
 /// Stored only with the existing observation; never a reconstructed or expected catalog.
 struct MCPRunCatalogOfferInputs: Equatable {
     let advertisementRevision: UInt64
+    var sessionAdvertisementRevision: MCPCatalogAdvertisementClock.SessionRevision = .init(global: 0, session: 0)
     let registryID: UUID
     let registryRevision: UInt64
     let selfNoopRegistration: MCPDomainToolRegistrationHandle?
@@ -323,22 +324,53 @@ struct MCPRunCatalogOfferInputs: Equatable {
     }
 
     func matchesSelfNoopClient(_ other: Self) -> Bool {
-        advertisementRevision == other.advertisementRevision && registryID == other.registryID
+        sessionAdvertisementRevision == other.sessionAdvertisementRevision && registryID == other.registryID
             && selfNoopRegistration != nil && selfNoopRegistration == other.selfNoopRegistration
             && connectionIdentity == other.connectionIdentity && clientIdentifier == other.clientIdentifier
     }
 }
 
 final class MCPCatalogAdvertisementClock: @unchecked Sendable {
+    struct SessionRevision: Equatable {
+        let global: UInt64
+        let session: UInt64
+    }
+
+    private static let maxTrackedSessions = 1024
     private let lock = NSLock()
     private var revision: UInt64 = 0
+    private var globalRevision: UInt64 = 0
+    private var sessionRevisions: [UUID: UInt64] = [:]
 
     func read() -> UInt64 {
         lock.withLock { revision }
     }
 
+    func read(for sessionID: UUID) -> SessionRevision {
+        lock.withLock {
+            SessionRevision(global: globalRevision, session: sessionRevisions[sessionID] ?? 0)
+        }
+    }
+
     func advance() {
-        lock.withLock { revision &+= 1 }
+        lock.withLock {
+            revision &+= 1
+            globalRevision = revision
+        }
+    }
+
+    func advance(forSessionIDs sessionIDs: some Sequence<UUID>) {
+        lock.withLock {
+            revision &+= 1
+            let current = revision
+            for sessionID in sessionIDs {
+                sessionRevisions[sessionID] = current
+            }
+            if sessionRevisions.count > Self.maxTrackedSessions {
+                globalRevision = current
+                sessionRevisions.removeAll(keepingCapacity: true)
+            }
+        }
     }
 }
 

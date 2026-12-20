@@ -726,7 +726,7 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
     package var oversight = AgentSessionOversightState() {
         willSet {
             if oversight.overseerActivation != newValue.overseerActivation {
-                AgentRuntimeCatalogAdvertisementSignal.didChange()
+                AgentRuntimeCatalogAdvertisementSignal.didChange(sessionID: activeAgentSessionID)
             }
         }
         didSet {
@@ -1973,7 +1973,7 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
     }
 
     package var createdByOverseerSessionID: UUID? {
-        willSet { if createdByOverseerSessionID != newValue { AgentRuntimeCatalogAdvertisementSignal.didChange() } }
+        willSet { if createdByOverseerSessionID != newValue { AgentRuntimeCatalogAdvertisementSignal.didChange(sessionID: activeAgentSessionID) } }
         didSet {
             if createdByOverseerSessionID != nil { oversight.overseerActivation = nil }
         }

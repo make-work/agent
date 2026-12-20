@@ -126,14 +126,16 @@ extension ServerNetworkManager {
               let route = await authoritativeRunCatalogRouteToken(for: runID), route.hasSameClientIncarnation(as: transport.route),
               let inputs = await runCatalogOfferInputs(route: route), offer.inputs.matchesSelfNoopClient(inputs),
               let live = await liveSelfNoopDefinition(route: route), live.tool == offer.tool,
-              await runCatalogOfferInputs(route: route) == inputs,
+              let revalidatedInputs = await runCatalogOfferInputs(route: route),
+              revalidatedInputs.matchesExceptRegistryAndLinks(inputs),
               let state = runPolicyStateByRunID[runID], state.cleanupReceipt == policy.cleanupReceipt,
               state.workspaceID == route.observerEndpoint.workspaceID, state.restrictedTools == offer.restricted,
               (state.additionalTools ?? []) == offer.additional, state.taskLabelKind == transport.role,
               state.allowsAgentExternalControlTools == transport.allowsControl, state.purpose == .agentModeRun,
               runCatalogListSuccessByConnectionID[route.connectionID] == offer.response,
               deferredRegistrationIsCurrent(policy, client: client), isCurrentCatalogRouteToken(route),
-              isEnabledState, inputs.advertisementRevision == Self.catalogAdvertisementRevision,
+              isEnabledState,
+              inputs.sessionAdvertisementRevision == Self.sessionCatalogAdvertisementRevision(for: route.observerEndpoint.sessionID),
               pendingPolicyApplicationIDByRunID[runID] == nil, pendingPolicyApplicationIDByConnectionID[route.connectionID] == nil,
               runCatalogObservationByRunID[runID] == nil else { return }
         let expiry = [offer.expiresAt, live.expiresAt].compactMap(\.self).min()

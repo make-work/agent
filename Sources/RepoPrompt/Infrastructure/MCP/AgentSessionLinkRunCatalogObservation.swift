@@ -58,6 +58,7 @@ struct AgentSessionLinkRunCatalogProjection: Equatable {
     /// Evidence only, separate from repair fingerprints; cleared on invalidation/overlap/teardown.
     let returnedCatalog: [String: [MCP.Tool]]?
     let selfNoopFence: SelfNoopOfferFence?
+    let upgradedFromDeferredRevision: UInt64?
     private let deferredSelfNoop: MCP.Tool?
     var returnedSelfNoop: [MCP.Tool]? {
         if let returnedCatalog { return returnedCatalog[MCPWindowToolName.selfNoop] ?? [] }
@@ -79,6 +80,7 @@ struct AgentSessionLinkRunCatalogProjection: Equatable {
         returnedCatalog: [String: [MCP.Tool]]? = nil,
         deferredSelfNoop: MCP.Tool? = nil,
         selfNoopFence: SelfNoopOfferFence? = nil,
+        upgradedFromDeferredRevision: UInt64? = nil,
         offerInputs: MCPRunCatalogOfferInputs? = nil,
         offerExpiresAt: Date? = nil
     ) {
@@ -93,6 +95,7 @@ struct AgentSessionLinkRunCatalogProjection: Equatable {
         self.returnedCatalog = returnedCatalog
         self.deferredSelfNoop = deferredSelfNoop
         self.selfNoopFence = selfNoopFence
+        self.upgradedFromDeferredRevision = upgradedFromDeferredRevision
         self.offerInputs = offerInputs
         self.offerExpiresAt = offerExpiresAt
     }
@@ -111,7 +114,10 @@ struct AgentSessionLinkRunCatalogProjection: Equatable {
     }
 
     func hasUnchangedOffer(at date: Date) -> Bool {
-        offerInputs?.advertisementRevision == ServerNetworkManager.catalogAdvertisementRevision
+        guard let sessionID = routeToken?.observerEndpoint.sessionID,
+              let offerInputs
+        else { return false }
+        return offerInputs.sessionAdvertisementRevision == ServerNetworkManager.sessionCatalogAdvertisementRevision(for: sessionID)
             && (offerExpiresAt.map { date < $0 } ?? true)
     }
 
