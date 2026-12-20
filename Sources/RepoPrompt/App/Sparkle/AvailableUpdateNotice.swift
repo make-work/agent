@@ -1,58 +1,6 @@
 import Foundation
 
-struct AppcastCheckRequestIdentity: Equatable {
-    let id: UUID
-    let channel: UpdateChannel
-
-    init(id: UUID = UUID(), channel: UpdateChannel) {
-        self.id = id
-        self.channel = channel
-    }
-}
-
-struct SparkleUserInitiatedObserverState: Equatable {
-    struct Request: Equatable {
-        let id: UUID
-        let channel: UpdateChannel
-    }
-
-    enum UncorrelatedNoUpdateDisposition: Equatable {
-        case preserveNoticeAndRequest
-    }
-
-    private(set) var activeRequest: Request?
-
-    mutating func begin(channel: UpdateChannel, requestID: UUID = UUID()) -> Request {
-        let request = Request(id: requestID, channel: channel)
-        activeRequest = request
-        return request
-    }
-
-    @discardableResult
-    mutating func finish(request: Request) -> Bool {
-        guard activeRequest == request else { return false }
-        activeRequest = nil
-        return true
-    }
-
-    mutating func cancel() {
-        activeRequest = nil
-    }
-
-    func receiveUncorrelatedNoUpdate() -> UncorrelatedNoUpdateDisposition {
-        .preserveNoticeAndRequest
-    }
-
-    func requestToSettle(afterPositiveResultFor channel: UpdateChannel) -> Request? {
-        guard let activeRequest, activeRequest.channel == channel else { return nil }
-        return activeRequest
-    }
-}
-
 /// Immutable identity and presentation for a detected app update.
-///
-/// The channel is captured when the update is detected so a live notice never
-/// changes identity when the user's channel preference changes.
 struct AvailableUpdateNotice: Equatable {
     let channel: UpdateChannel
     let version: String
@@ -118,12 +66,11 @@ struct AvailableUpdateNotice: Equatable {
     }
 
     var availableTooltip: String {
-        let action = hasUpdateDetails ? "click for update details" : "click to install"
-        return "\(detailedVersionLabel) is available — \(action)"
+        "\(detailedVersionLabel) is available — click to update and relaunch"
     }
 
     var notReadyTooltip: String {
-        "\(detailedVersionLabel) is available, but Sparkle is not ready to check for updates yet"
+        "\(detailedVersionLabel) is available, but updates are not ready yet"
     }
 
     var accessibilityLabel: String {
@@ -131,17 +78,14 @@ struct AvailableUpdateNotice: Equatable {
     }
 
     var accessibilityHint: String {
-        if hasUpdateDetails {
-            return "Opens Sparkle's update details and install dialog."
-        }
-        return "Opens Sparkle's update and install dialog."
+        "Opens the update dialog to install this update and relaunch the app."
     }
 
     var menuInstallTitle: String {
         switch channel {
         case .stable:
-            guard let normalizedBuildNumber else { return "Install Update \(versionLabel)…" }
-            return "Install Update \(versionLabel) (build \(normalizedBuildNumber))…"
+            guard let normalizedBuildNumber else { return "Update & Relaunch to \(versionLabel)…" }
+            return "Update & Relaunch to \(versionLabel) (build \(normalizedBuildNumber))…"
         case .tip:
             var context = [versionLabel]
             if let normalizedShortCommitSHA {
@@ -152,30 +96,13 @@ struct AvailableUpdateNotice: Equatable {
         }
     }
 
-    var manualDownloadButtonTitle: String {
-        switch channel {
-        case .stable:
-            "Download Update Manually"
-        case .tip:
-            normalizedBuildNumber.map { "Download Tip Build \($0) Manually" } ?? "Download Tip Update Manually"
-        }
-    }
-
-    var menuManualDownloadTitle: String {
-        switch channel {
-        case .stable:
-            "Download Update \(versionLabel) Manually…"
-        case .tip:
-            normalizedBuildNumber.map { "Download Tip Build \($0) Manually…" } ?? "Download Tip Update Manually…"
-        }
-    }
-
     var installButtonTitle: String {
         switch channel {
         case .stable:
-            "Install Update"
+            guard let normalizedBuildNumber else { return "Update & Relaunch…" }
+            return "Update & Relaunch to \(versionLabel) (build \(normalizedBuildNumber))…"
         case .tip:
-            normalizedBuildNumber.map { "Install Tip Build \($0)" } ?? "Install Tip Update"
+            return normalizedBuildNumber.map { "Install Tip Build \($0)" } ?? "Install Tip Update"
         }
     }
 
@@ -221,12 +148,5 @@ struct AvailableUpdateNotice: Equatable {
         guard let shortCommitSHA = shortCommitSHA?.trimmingCharacters(in: .whitespacesAndNewlines),
               !shortCommitSHA.isEmpty else { return nil }
         return shortCommitSHA
-    }
-
-    private var hasUpdateDetails: Bool {
-        guard let releaseNotes = releaseNotes?.trimmingCharacters(in: .whitespacesAndNewlines) else {
-            return false
-        }
-        return !releaseNotes.isEmpty
     }
 }

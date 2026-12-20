@@ -78,42 +78,27 @@ struct SystemSettingsView: View {
                             // Check for updates button
                             Button(sparkleManager.appcastCheckState == .checking ? "Checking…" : "Check for Updates") {
                                 sparkleManager.checkForUpdates()
-                                if !sparkleManager.isDiscoveryOnly {
-                                    closeAction?()
-                                }
+                                closeAction?()
                             }
                             .buttonStyle(.bordered)
                             .disabled(!sparkleManager.canInitiateUpdateCheck)
                         }
 
-                        if let message = sparkleManager.updateWarningMessage {
+                        if let message = sparkleManager.updatesDisabledMessage {
                             Label(message, systemImage: "exclamationmark.triangle.fill")
                                 .font(.caption)
                                 .foregroundStyle(.orange)
                         }
 
-                        if let recoveryURL = sparkleManager.migrationRecoveryDownloadsURL {
-                            Link("Stable releases / recovery downloads", destination: recoveryURL)
-                                .font(.caption)
-                            Text(SparkleUpdaterManager.recoveryDownloadsCaveat)
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-
                         if let availableUpdate = sparkleManager.availableUpdate {
-                            if sparkleManager.canInstallAvailableUpdate {
-                                Button(availableUpdate.installButtonTitle) {
-                                    sparkleManager.installUpdate()
-                                }
-                                .buttonStyle(.borderedProminent)
-                                .padding(.top, 2)
-                            } else if sparkleManager.manualUpdateDownloadURL != nil {
-                                Button(availableUpdate.manualDownloadButtonTitle) {
-                                    sparkleManager.performAvailableUpdateAction()
-                                }
-                                .buttonStyle(.borderedProminent)
-                                .padding(.top, 2)
+                            Button(availableUpdate.installButtonTitle) {
+                                sparkleManager.installUpdate()
                             }
+                            .buttonStyle(.borderedProminent)
+                            .disabled(!sparkleManager.canInstallAvailableUpdate)
+                            .accessibilityLabel(availableUpdate.accessibilityLabel)
+                            .accessibilityHint(availableUpdate.accessibilityHint)
+                            .padding(.top, 2)
                         }
 
                         // Auto-update toggle (separate row for clarity)
@@ -121,6 +106,7 @@ struct SystemSettingsView: View {
                             "Automatically check for updates",
                             isOn: $sparkleManager.automaticallyChecksForUpdates
                         )
+                        .disabled(!sparkleManager.sparkleConfigurationValid)
                         .padding(.top, 4)
                     }
                 }

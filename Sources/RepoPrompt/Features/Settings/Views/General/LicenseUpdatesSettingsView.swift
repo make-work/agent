@@ -40,79 +40,37 @@ struct LicenseUpdatesSettingsView: View {
 
                             Button(sparkleManager.appcastCheckState == .checking ? "Checking…" : "Check for Updates") {
                                 sparkleManager.checkForUpdates()
-                                if !sparkleManager.isDiscoveryOnly {
-                                    closeAction?()
-                                }
+                                closeAction?()
                             }
                             .buttonStyle(.bordered)
                             .disabled(!sparkleManager.canInitiateUpdateCheck)
                         }
 
-                        if let message = sparkleManager.updateWarningMessage {
+                        if let message = sparkleManager.updatesDisabledMessage {
                             Label(message, systemImage: "exclamationmark.triangle.fill")
                                 .font(.caption)
                                 .foregroundStyle(.orange)
                         }
 
-                        if let recoveryURL = sparkleManager.migrationRecoveryDownloadsURL {
-                            Link("Stable releases / recovery downloads", destination: recoveryURL)
-                                .font(.caption)
-                            Text(SparkleUpdaterManager.recoveryDownloadsCaveat)
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-
                         if let availableUpdate = sparkleManager.availableUpdate {
-                            if sparkleManager.canInstallAvailableUpdate {
-                                Button(availableUpdate.installButtonTitle) {
-                                    sparkleManager.installUpdate()
-                                }
-                                .buttonStyle(.borderedProminent)
-                            } else if sparkleManager.manualUpdateDownloadURL != nil {
-                                Button(availableUpdate.manualDownloadButtonTitle) {
-                                    sparkleManager.performAvailableUpdateAction()
-                                }
-                                .buttonStyle(.borderedProminent)
+                            Button(availableUpdate.installButtonTitle) {
+                                sparkleManager.installUpdate()
                             }
-                        }
-
-                        VStack(alignment: .leading, spacing: 8) {
-                            Picker(
-                                "Update Channel",
-                                selection: Binding(
-                                    get: { sparkleManager.updateChannel },
-                                    set: { sparkleManager.setUpdateChannel($0) }
-                                )
-                            ) {
-                                ForEach(UpdateChannel.allCases) { channel in
-                                    Text(channel.displayName).tag(channel)
-                                }
-                            }
-                            .pickerStyle(.segmented)
-
-                            Text(sparkleManager.updateChannel.shortDescription)
-                                .font(.caption)
-                                .foregroundColor(.secondary)
-
-                            if sparkleManager.updateChannel == .tip {
-                                Text("Tip builds are signed and notarized builds from the latest passing main branch. Returning to Stable takes effect with the next stable release; reinstall Stable to switch immediately.")
-                                    .font(.caption)
-                                    .foregroundColor(.secondary)
-                            }
+                            .buttonStyle(.borderedProminent)
+                            .disabled(!sparkleManager.canInstallAvailableUpdate)
+                            .accessibilityLabel(availableUpdate.accessibilityLabel)
+                            .accessibilityHint(availableUpdate.accessibilityHint)
                         }
 
                         Toggle(
                             "Automatically check for updates",
                             isOn: Binding(
-                                get: { SparkleUpdaterManager.shared.automaticallyChecksForUpdates },
-                                set: { SparkleUpdaterManager.shared.automaticallyChecksForUpdates = $0 }
+                                get: { sparkleManager.automaticallyChecksForUpdates },
+                                set: { sparkleManager.automaticallyChecksForUpdates = $0 }
                             )
                         )
+                        .disabled(!sparkleManager.sparkleConfigurationValid)
                     }
-                }
-
-                if sparkleManager.updateChannel == .tip, let history = sparkleManager.tipHistoryStore {
-                    TipBuildHistoryView(store: history, manager: sparkleManager)
                 }
 
                 Spacer()

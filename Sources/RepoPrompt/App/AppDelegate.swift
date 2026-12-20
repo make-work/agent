@@ -62,10 +62,6 @@ class AppDelegate: NSObject, ObservableObject, NSApplicationDelegate {
     // MARK: - Global references
 
     let sparkleManager: SparkleUpdaterManager
-    let tipHistoryStore: TipHistoryStore
-    private let tipHistoryStagingRegistry: TipHistoryStagingRegistry
-    private var tipHistoryNoticeController: TipHistoryDownloadNoticeController?
-    private var tipHistoryCleanupTask: Task<Void, Never>?
     private let sparkleFeedDelegate: SparkleUpdateFeedDelegate
     private let sparkleVersionDisplay: SparkleVersionDisplay
 
@@ -83,10 +79,11 @@ class AppDelegate: NSObject, ObservableObject, NSApplicationDelegate {
         appDelegateDebugLog("Appcounter \(AppDelegate.appCounter)")
         AppDelegate.appCounter += 1
 
-        // Clean any corrupt Sparkle preferences before initializing
-        SparkleUpdaterManager.cleanCorruptPreferences()
+        // Evaluate Release admission before any preference write or updater setup.
+        let admission = MakeWorkReleasePolicy.currentAdmission()
+        SparkleUpdaterManager.cleanCorruptPreferences(admitted: admission.isAdmitted)
 
-        // Initialize Sparkle updater
+        // Initialize Sparkle updater (stopped until startUpdater() runs on admitted builds)
         let feedDelegate = SparkleUpdateFeedDelegate()
         sparkleFeedDelegate = feedDelegate
         let versionDisplay = SparkleVersionDisplay()
@@ -96,12 +93,12 @@ class AppDelegate: NSObject, ObservableObject, NSApplicationDelegate {
             updaterDelegate: feedDelegate,
             userDriverDelegate: versionDisplay
         )
-        sparkleManager = SparkleUpdaterManager(updaterController: updaterController)
+        sparkleManager = SparkleUpdaterManager(
+            updaterController: updaterController,
+            feedDelegate: feedDelegate,
+            admission: admission
+        )
         SparkleUpdaterManager.shared = sparkleManager
-        let registry = TipHistoryStagingRegistry()
-        tipHistoryStagingRegistry = registry
-        tipHistoryStore = TipHistoryStore(manager: sparkleManager, registry: registry)
-        sparkleManager.tipHistoryStore = tipHistoryStore
 
         // super.init
         super.init()
@@ -233,14 +230,6 @@ class AppDelegate: NSObject, ObservableObject, NSApplicationDelegate {
         signal(SIGPIPE, SIG_IGN)
 
         AppearanceController.shared.applyFromGlobalSettings()
-        if !launchConfiguration.suppressesNonessentialLaunchSideEffects {
-            tipHistoryNoticeController = TipHistoryDownloadNoticeController(store: tipHistoryStore)
-            // Registry-only deferred cleanup. Never enumerate user destinations
-            // or fetch history merely because the application launched.
-            tipHistoryCleanupTask = Task.detached(priority: .utility) { [registry = tipHistoryStagingRegistry] in
-                await registry.removeStaleStaging()
-            }
-        }
 
         // ───────────────────────────────────────────────────
         // Start the runtime and publish both application-scoped MCP services before
@@ -372,10 +361,6 @@ class AppDelegate: NSObject, ObservableObject, NSApplicationDelegate {
         // 3) Shut down agent processes and MCP tools on the main actor WITHOUT blocking.
         // Kill Claude CLI and Codex app-server processes BEFORE stopping MCP servers,
         // so child processes are terminated and reaped rather than orphaned on quit.
-        guard !Task.isCancelled else { return }
-        await tipHistoryStore.shutdown()
-        tipHistoryCleanupTask?.cancel()
-        await tipHistoryCleanupTask?.value
         guard !Task.isCancelled else { return }
         await WindowStatesManager.shared.shutdownAllAgentSessions()
         guard !Task.isCancelled else { return }

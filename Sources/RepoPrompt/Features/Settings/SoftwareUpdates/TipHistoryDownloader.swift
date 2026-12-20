@@ -207,10 +207,16 @@ enum TipHistoryBundleMetadata {
 struct TipHistoryDownloader: TipHistoryArtifactDownloading {
     let services: TipHistoryAcquisitionServices
     let registry: TipHistoryStagingRegistry
+    let repository: TipHistoryRepository
 
-    init(services: TipHistoryAcquisitionServices = .live, registry: TipHistoryStagingRegistry) {
+    init(
+        services: TipHistoryAcquisitionServices = .live,
+        registry: TipHistoryStagingRegistry,
+        repository: TipHistoryRepository
+    ) {
         self.services = services
         self.registry = registry
+        self.repository = repository
     }
 
     func obtain(
@@ -221,7 +227,7 @@ struct TipHistoryDownloader: TipHistoryArtifactDownloading {
         guard entry.metadataProblem == nil, entry.installationType == .application, entry.role != .transition,
               let download = entry.download, let identity = OfficialApplicationIdentity(rawValue: entry.signingIdentity.rawValue),
               identity.bundleIdentifier == entry.bundleIdentifier, identity.teamIdentifier == entry.teamIdentifier,
-              SparkleUpdaterManager.isTrustedTipDownloadURL(download.url, tag: entry.tag, name: download.name),
+              repository.trustsDownload(download.url, tag: entry.tag, name: download.name),
               Data(base64Encoded: publicKey)?.count == 32
         else { throw TipHistoryDownloadError.bundleMismatch }
         try Task.checkCancellation()

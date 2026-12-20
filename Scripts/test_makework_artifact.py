@@ -568,7 +568,8 @@ esac''',
         self.assertIs(clean['default'], False)
         jobs = workflow['jobs']
         steps = jobs['build']['steps']
-        self.assertEqual((steps[0]['if'], steps[0]['run']), ('inputs.publish_release', 'exit 1'))
+        self.assertTrue(steps[0].get('uses', '').startswith('actions/checkout@'))
+        self.assertNotIn('Block releases until app activation', path.read_text())
         caches = [(job, step) for job, config in jobs.items() for step in config['steps']
                   if step.get('uses', '').lower().startswith('actions/cache')]
         pin = '55cc8345863c7cc4c66a329aec7e433d2d1c52a9'
@@ -757,6 +758,7 @@ class UpdateTests(unittest.TestCase):
             for bad in (data+b'x',data+data,data.replace(b'length: ',b'length: 0'),b'x'*up.LIMIT+data):
                 with self.assertRaisesRegex(SystemExit,'framing'): up.verify(bad,*args)
             for old, new in [(b'github.com',b'evil.test'),(b'<item>',b'<item/><item>'),(b'<item>',b'<item><sparkle:channel>tip</sparkle:channel>'),
+                             (b'<item>',b'<channel/><item>'),(b'<item>',b'<item><channel/>'),
                              (b'<rss',b'<!DOCTYPE rss [<!ENTITY x "x">]><rss'),(b'sparkle:version',b'other'),(b'edSignature',b'other'),
                              (b'>51<',b'>52<'),(b'application/octet-stream',b'text/plain'),(b'="application"',b'="package"'),
                              (b'length="',b'length="0'),(b'<enclosure ',b'<enclosure/><enclosure ')]:
@@ -818,6 +820,24 @@ class UpdateTests(unittest.TestCase):
             with patch.object(up, 'read_state', return_value=(dict(state, highWater=44), None)):
                 with self.assertRaisesRegex(SystemExit, 'nonlinear'):
                     up.history(lambda *args: f'head {start} other'.encode(), 'head')
+        for label, mutate, error in [
+            ('abandonment raises highWater', lambda s, f: s.update(highWater=9999, pending=None), 'invalid abandonment'),
+            ('advancement raises highWater', lambda s, f: (f.parent.mkdir(), f.write_bytes(b'x'), s.update(highWater=52, stable=s['pending'], pending=None)), 'invalid advancement'),
+            ('advancement xml hash mismatch', lambda s, f: (f.parent.mkdir(), f.write_bytes(b'y'), s.update(stable=s['pending'], pending=None)), 'stable feed'),
+        ]:
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as sub_tmp:
+                saved_root = self.root
+                self.root = Path(sub_tmp)
+                try:
+                    with self.metadata_repo() as (_, state, save):
+                        state.update(highWater=51, pending=dict(self.record, build=51))
+                        save()
+                        mutate(state, self.root / up.STABLE)
+                        save()
+                        with self.assertRaisesRegex(SystemExit, error):
+                            up.snapshot(53)
+                finally:
+                    self.root = saved_root
 
     def test_reservation_history(self):
         record, feed = self.record, self.root/up.STABLE

@@ -19,27 +19,15 @@ struct UpdateMenu: Commands {
     var body: some Commands {
         CommandGroup(after: .appInfo) {
             if let availableUpdate = sparkleManager.availableUpdate {
-                if sparkleManager.canInstallAvailableUpdate {
-                    Button(shortcutDisplay.title(availableUpdate.menuInstallTitle, for: .checkForUpdates)) {
-                        sparkleManager.installUpdate()
-                    }
-
-                } else if sparkleManager.manualUpdateDownloadURL != nil {
-                    Button(shortcutDisplay.title(availableUpdate.menuManualDownloadTitle, for: .checkForUpdates)) {
-                        sparkleManager.performAvailableUpdateAction()
-                    }
+                Button(shortcutDisplay.title(availableUpdate.menuInstallTitle, for: .checkForUpdates)) {
+                    sparkleManager.installUpdate()
                 }
+                .disabled(!sparkleManager.canInstallAvailableUpdate)
             } else {
                 Button(shortcutDisplay.title(sparkleManager.updateCheckMenuTitle, for: .checkForUpdates)) {
                     sparkleManager.checkForUpdates()
                 }
                 .disabled(!sparkleManager.canInitiateUpdateCheck)
-            }
-
-            if sparkleManager.migrationRecoveryDownloadsURL != nil {
-                Button("Stable releases / recovery downloads…") {
-                    sparkleManager.openMigrationRecoveryDownloads()
-                }
             }
 
             Divider()
@@ -51,6 +39,7 @@ struct UpdateMenu: Commands {
                     set: { sparkleManager.automaticallyChecksForUpdates = $0 }
                 )
             )
+            .disabled(!sparkleManager.sparkleConfigurationValid)
         }
     }
 }

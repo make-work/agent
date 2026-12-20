@@ -57,8 +57,9 @@ def verify(data, tag, build, size, archive=None, version=None, date=None):
         except (UnicodeError, ElementTree.ParseError):
             require(False, 'malformed appcast')
         ns = '{' + SPARKLE + '}'
+        channel = root.find('channel')
         item = root.find('channel/item')
-        require(root.tag == 'rss' and len(root.findall('channel')) == 1 and item is not None
+        require(root.tag == 'rss' and channel is not None and root.findall('.//channel') == [channel] and item is not None
                 and root.findall('.//item') == [item] and root.find('.//' + ns + 'channel') is None, 'feed items')
         version_nodes = item.findall(ns + 'version')
         enclosure = item.find('enclosure')
@@ -141,7 +142,7 @@ def history(git, head):
             require(stable['assets'][XML] == dict(size=len(xml), sha256=hashlib.sha256(xml).hexdigest()), 'stable feed')
             verify(xml, stable['tag'], high, stable['assets'][ZIP]['size'])
         else:
-            require(pending is None and stable == previous['stable'] and current_feed == feed, 'invalid abandonment')
+            require(pending is None and high == old_high and stable == previous['stable'] and current_feed == feed, 'invalid abandonment')
         previous, feed, parent = state, current_feed, sha
     require(parent == head, 'incomplete metadata history')
     return previous

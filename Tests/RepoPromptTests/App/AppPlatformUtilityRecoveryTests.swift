@@ -276,7 +276,7 @@ final class AppPlatformUtilityRecoveryTests: XCTestCase {
             let callerWasOnMainThread = Thread.isMainThread
             // Leave isolation contextual: an explicit @MainActor closure would mask
             // a regression that removes the helper parameter's actor annotation.
-            let predicateWasOnMainThread = await SparkleUpdaterManager.performPassiveAppcastCheck(
+            let predicateWasOnMainThread = await SparkleUpdaterManager.debugPerformPassiveCheckDryRun(
                 check: { Thread.isMainThread },
                 now: now,
                 defaults: defaults
@@ -299,7 +299,7 @@ final class AppPlatformUtilityRecoveryTests: XCTestCase {
 
         for succeeds in [false, true] {
             defaults.set(previousCheck, forKey: key)
-            let result = await SparkleUpdaterManager.performPassiveAppcastCheck(
+            let result = await SparkleUpdaterManager.debugPerformPassiveCheckDryRun(
                 check: {
                     XCTAssertEqual(defaults.double(forKey: key), previousCheck)
                     return succeeds
@@ -313,39 +313,29 @@ final class AppPlatformUtilityRecoveryTests: XCTestCase {
         }
     }
 
-    func testSparkleUpdaterStartDecisionKeepsDiscoveryAvailableDuringIdentityMigrationBlock() {
-        XCTAssertEqual(
-            SparkleUpdaterManager.startDecision(
-                sparkleConfigurationValid: true,
-                discoveryEnabled: false,
-                identityMigrationBlockedMessage: "migration blocked"
-            ),
-            .discoveryOnly
+    func testMakeWorkReleasePinsMatchInfoPlistTemplateAndArtifactPolicy() throws {
+        let checkout = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+        let plistData = try Data(contentsOf: checkout.appendingPathComponent("AppBundle/Info.plist.template"))
+        let plist = try XCTUnwrap(PropertyListSerialization.propertyList(from: plistData, format: nil) as? [String: Any])
+        let artifactScript = try String(
+            contentsOf: checkout.appendingPathComponent("Scripts/makework_artifact.py"),
+            encoding: .utf8
         )
-        XCTAssertEqual(
-            SparkleUpdaterManager.startDecision(
-                sparkleConfigurationValid: true,
-                discoveryEnabled: false,
-                identityMigrationBlockedMessage: nil
-            ),
-            .start
-        )
-        XCTAssertEqual(
-            SparkleUpdaterManager.startDecision(
-                sparkleConfigurationValid: false,
-                discoveryEnabled: false,
-                identityMigrationBlockedMessage: "migration blocked"
-            ),
-            .ignore
-        )
-        XCTAssertEqual(
-            SparkleUpdaterManager.startDecision(
-                sparkleConfigurationValid: true,
-                discoveryEnabled: true,
-                identityMigrationBlockedMessage: "migration blocked"
-            ),
-            .ignore
-        )
+        let policy = MakeWorkReleasePolicy.production
+        XCTAssertEqual(plist["SUFeedURL"] as? String, policy.feedURLString)
+        XCTAssertEqual(plist["SUPublicEDKey"] as? String, policy.publicEd25519)
+        XCTAssertTrue(artifactScript.contains("FEED = '\(policy.feedURLString)'"))
+        XCTAssertTrue(artifactScript.contains("PUBLIC_KEY = '\(policy.publicEd25519)'"))
+        XCTAssertEqual(plist["SUVerifyUpdateBeforeExtraction"] as? Bool, true)
+        XCTAssertEqual(plist["SURequireSignedFeed"] as? Bool, true)
+        XCTAssertEqual((plist["SUSignedFeedFailureExpirationInterval"] as? NSNumber)?.int64Value, 0)
+        XCTAssertEqual(plist["SUEnableAutomaticChecks"] as? Bool, false)
+        XCTAssertEqual(plist["SUAutomaticallyUpdate"] as? Bool, false)
+        XCTAssertEqual(plist["SUAllowsAutomaticUpdates"] as? Bool, false)
     }
 
     func testCanonicalSessionLookupURLRoundTripsAndOmitsMissingWorkspace() throws {
@@ -607,18 +597,78 @@ final class AppPlatformUtilityRecoveryTests: XCTestCase {
         XCTAssertNotNil(version.date)
     }
 
-    func testUpdateChannelDefaultsToStableAndPersistsTipSelection() throws {
-        let suiteName = "UpdateChannelTests-\(UUID().uuidString)"
-        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
-        defer { defaults.removePersistentDomain(forName: suiteName) }
+    func testMakeWorkAdmissionPolicyAndCanonicalAssetPredicate() {
+        let policy = MakeWorkReleasePolicy.production
+        let validInfo: [String: Any] = [
+            "SUFeedURL": policy.feedURLString,
+            "SUPublicEDKey": policy.publicEd25519,
+            "SUVerifyUpdateBeforeExtraction": kCFBooleanTrue as Any,
+            "SURequireSignedFeed": kCFBooleanTrue as Any,
+            "SUSignedFeedFailureExpirationInterval": NSNumber(value: 0),
+            "SUEnableAutomaticChecks": kCFBooleanFalse as Any,
+            "SUAutomaticallyUpdate": kCFBooleanFalse as Any,
+            "SUAllowsAutomaticUpdates": kCFBooleanFalse as Any,
+            "CFBundleVersion": "45"
+        ]
+        XCTAssertEqual(
+            policy.evaluateAdmission(infoDictionary: validInfo, isMakeWorkSigned: true, isDebugBuild: false, isUnitTestProcess: false),
+            .admitted(installedBuild: 45)
+        )
+        XCTAssertFalse(policy.evaluateAdmission(infoDictionary: validInfo, isMakeWorkSigned: true, isDebugBuild: true, isUnitTestProcess: false).isAdmitted)
+        XCTAssertFalse(policy.evaluateAdmission(infoDictionary: validInfo, isMakeWorkSigned: true, isDebugBuild: false, isUnitTestProcess: true).isAdmitted)
+        XCTAssertFalse(policy.evaluateAdmission(infoDictionary: validInfo, isMakeWorkSigned: false, isDebugBuild: false, isUnitTestProcess: false).isAdmitted)
 
-        XCTAssertEqual(UpdateChannel.load(defaults: defaults), .stable)
+        let badInfoMutations: [[String: Any]] = [
+            ["SUFeedURL": "https://github.com/repoprompt/repoprompt-ce-updates/releases/latest/download/appcast.xml"],
+            ["SUFeedURL": policy.feedURLString + " "],
+            ["SUPublicEDKey": policy.publicEd25519 + " "],
+            ["SUVerifyUpdateBeforeExtraction": kCFBooleanFalse as Any],
+            ["SURequireSignedFeed": kCFBooleanFalse as Any],
+            ["SUSignedFeedFailureExpirationInterval": kCFBooleanFalse as Any],
+            ["SUSignedFeedFailureExpirationInterval": NSNumber(value: 0.0)],
+            ["SUSignedFeedFailureExpirationInterval": NSNumber(value: 1)],
+            ["SUEnableAutomaticChecks": kCFBooleanTrue as Any],
+            ["SUAutomaticallyUpdate": kCFBooleanTrue as Any],
+            ["SUAllowsAutomaticUpdates": kCFBooleanTrue as Any],
+            ["CFBundleVersion": "0"],
+            ["CFBundleVersion": "045"],
+            ["CFBundleVersion": "10000"],
+            ["CFBundleVersion": "45.0.0"],
+            ["CFBundleVersion": "45 "]
+        ]
+        for mutation in badInfoMutations {
+            var info = validInfo
+            for (key, value) in mutation {
+                info[key] = value
+            }
+            let result = policy.evaluateAdmission(infoDictionary: info, isMakeWorkSigned: true, isDebugBuild: false, isUnitTestProcess: false)
+            XCTAssertFalse(result.isAdmitted, "Expected rejection for \(mutation)")
+            XCTAssertNotNil(result.disabledReason)
+        }
 
-        UpdateChannel.store(.tip, defaults: defaults)
-
-        XCTAssertEqual(UpdateChannel.load(defaults: defaults), .tip)
-        XCTAssertTrue(UpdateChannel.stable.feedURLString.contains("repoprompt-ce-updates"))
-        XCTAssertTrue(UpdateChannel.tip.feedURLString.contains("repoprompt-ce-tip-updates"))
+        XCTAssertTrue(policy.isCanonicalReleaseAssetURL(URL(string: "https://github.com/make-work/agent/releases/download/v1.10.0-b45-a1b2c3d4/MakeWork-signed.zip")))
+        let invalidAssetURLs = [
+            "http://github.com/make-work/agent/releases/download/v1.10.0-b45-a1b2c3d4/MakeWork-signed.zip",
+            "https://GITHUB.COM/make-work/agent/releases/download/v1.10.0-b45-a1b2c3d4/MakeWork-signed.zip",
+            "https://user@github.com/make-work/agent/releases/download/v1.10.0-b45-a1b2c3d4/MakeWork-signed.zip",
+            "https://github.com:443/make-work/agent/releases/download/v1.10.0-b45-a1b2c3d4/MakeWork-signed.zip",
+            "https://github.com/make-work/agent-evil/releases/download/v1.10.0-b45-a1b2c3d4/MakeWork-signed.zip",
+            "https://github.com/make-work/agent/releases/download/v1.10.0-b45-a1b2c3d4/MakeWork-signed.zip?x=1",
+            "https://github.com/make-work/agent/releases/download/v1.10.0-b45-a1b2c3d4/MakeWork-signed.zip#frag",
+            "https://github.com/make-work/agent/releases/download/v1%2E10/MakeWork-signed.zip",
+            "https://github.com/make-work/agent/releases/download/a/b/MakeWork-signed.zip",
+            "https://github.com/make-work/agent/releases/download/tip-abcdef123456/MakeWork-signed.zip",
+            "https://github.com/make-work/agent/releases/download/TIP-1/MakeWork-signed.zip",
+            "https://github.com/make-work/agent/releases/download/v1.0.0/MakeWork-signed.pkg",
+            "https://github.com/make-work/agent/releases/download/deadbeef/MakeWork-signed.zip",
+            "https://github.com/make-work/agent/releases/download/v1..2/MakeWork-signed.zip",
+            "https://github.com/make-work/agent/releases/download/v1.lock/MakeWork-signed.zip",
+            "https://github.com/make-work/agent/releases/download/HEAD/MakeWork-signed.zip"
+        ]
+        for raw in invalidAssetURLs {
+            XCTAssertFalse(policy.isCanonicalReleaseAssetURL(URL(string: raw)), "Expected rejection for \(raw)")
+        }
+        XCTAssertFalse(policy.isCanonicalReleaseAssetURL(nil))
     }
 
     func testAppcastParserPrefersHighestBuildNumberForSameMarketingVersion() throws {
@@ -662,368 +712,616 @@ final class AppPlatformUtilityRecoveryTests: XCTestCase {
         XCTAssertNil(SparkleBuildVersion("28.7.95.1"))
     }
 
-    func testMigrationRecoveryDownloadsRemainAvailableWithoutDetectedUpdate() throws {
-        let blockedMessage = "migration blocked"
-        let recoveryURL = try XCTUnwrap(SparkleUpdaterManager.recoveryDownloadsURL(
-            identityMigrationBlockedMessage: blockedMessage
-        ))
-
-        XCTAssertEqual(
-            recoveryURL.absoluteString,
-            "https://github.com/repoprompt/repoprompt-ce-updates/releases"
-        )
-        XCTAssertNil(SparkleUpdaterManager.updateChannel(forAppcastItemURL: recoveryURL))
-        XCTAssertNil(SparkleUpdaterManager.manualDownloadURL(
-            for: nil,
-            identityMigrationBlockedMessage: blockedMessage
-        ))
-        XCTAssertEqual(
-            SparkleUpdaterManager.userInitiatedUpdateAction(
-                discoveryEnabled: true,
-                sparkleConfigurationValid: true,
-                identityMigrationBlockedMessage: blockedMessage
-            ),
-            .appcastDiscovery
-        )
-        XCTAssertEqual(
-            SparkleUpdaterManager.updateStatusText(
-                availableUpdate: nil,
-                checkState: .failed
-            ),
-            "Unable to check for updates"
-        )
-        XCTAssertEqual(
-            SparkleUpdaterManager.updateCheckMenuTitle(checkState: .failed),
-            "Check for Updates… (Last Check Failed)"
-        )
-        XCTAssertTrue(SparkleUpdaterManager.recoveryDownloadsCaveat.contains("does not verify"))
-        XCTAssertNil(SparkleUpdaterManager.recoveryDownloadsURL(
-            identityMigrationBlockedMessage: nil
-        ))
-    }
-
-    func testCancelledManualDiscoveryDoesNotClaimCurrentResult() {
-        XCTAssertEqual(
-            SparkleUpdaterManager.checkStateAfterCancellation(
-                currentState: .checking,
-                hadActiveRequest: true
-            ),
-            .notChecked
-        )
-        XCTAssertEqual(
-            SparkleUpdaterManager.updateStatusText(
-                availableUpdate: nil,
-                checkState: .notChecked
-            ),
-            "Updates have not been checked yet"
-        )
-        XCTAssertEqual(
-            SparkleUpdaterManager.checkStateAfterCancellation(
-                currentState: .failed,
-                hadActiveRequest: false
-            ),
-            .failed
-        )
-        XCTAssertEqual(
-            SparkleUpdaterManager.updateCheckMenuTitle(checkState: .checking),
-            "Checking for Updates…"
-        )
-    }
-
-    func testBlockedMigrationDiscoversNewerUpdateButRejectsSparkleInstallation() throws {
-        let downloadURL = try XCTUnwrap(URL(
-            string: "https://github.com/repoprompt/repoprompt-ce-tip-updates/releases/download/tip-repair/RepoPrompt.zip"
-        ))
-        let notice = AvailableUpdateNotice(
-            channel: .tip,
-            version: "1.4.2",
-            buildNumber: "38.1.2",
-            shortCommitSHA: "abcdef123456",
-            date: nil,
-            releaseNotes: "Repair release",
-            downloadURL: downloadURL
-        )
-
-        XCTAssertEqual(
-            SparkleUpdaterManager.userInitiatedUpdateAction(
-                discoveryEnabled: true,
-                sparkleConfigurationValid: true,
-                identityMigrationBlockedMessage: "migration blocked"
-            ),
-            .appcastDiscovery
-        )
-        XCTAssertEqual(
-            SparkleUpdaterManager.manualDownloadURL(
-                for: notice,
-                identityMigrationBlockedMessage: "migration blocked"
-            ),
-            downloadURL
-        )
-        XCTAssertEqual(
-            SparkleUpdaterManager.updateStatusText(
-                availableUpdate: notice,
-                checkState: .succeeded
-            ),
-            notice.availabilityStatus
-        )
-        XCTAssertEqual(
-            SparkleUpdaterManager.userInitiatedUpdateAction(
-                discoveryEnabled: true,
-                sparkleConfigurationValid: true,
-                identityMigrationBlockedMessage: nil
-            ),
-            .sparkle
-        )
-    }
-
     func testUpdateStatusDoesNotClaimLatestBeforeSuccessfulCheck() {
         XCTAssertEqual(
-            SparkleUpdaterManager.updateStatusText(
-                availableUpdate: nil,
-                checkState: .notChecked
-            ),
+            SparkleUpdaterManager.updateStatusText(availableUpdate: nil, checkState: .notChecked),
             "Updates have not been checked yet"
         )
         XCTAssertEqual(
-            SparkleUpdaterManager.updateStatusText(
-                availableUpdate: nil,
-                checkState: .failed
-            ),
+            SparkleUpdaterManager.updateStatusText(availableUpdate: nil, checkState: .failed),
             "Unable to check for updates"
         )
         XCTAssertEqual(
-            SparkleUpdaterManager.updateStatusText(
-                availableUpdate: nil,
-                checkState: .succeeded
-            ),
+            SparkleUpdaterManager.updateStatusText(availableUpdate: nil, checkState: .succeeded),
             "You have the latest version"
         )
+        XCTAssertEqual(SparkleUpdaterManager.updateCheckMenuTitle(checkState: .checking), "Checking for Updates…")
+        XCTAssertEqual(SparkleUpdaterManager.updateCheckMenuTitle(checkState: .failed), "Check for Updates… (Last Check Failed)")
     }
 
-    func testAvailableUpdateNoticeKeepsDetectedChannelAndCentralizesTipCopy() {
-        let notice = AvailableUpdateNotice(
-            channel: .tip,
-            version: "1.0.28",
-            buildNumber: "29.8.52",
-            shortCommitSHA: "abc1234def56",
-            date: nil,
-            releaseNotes: "https://github.com/repoprompt/repoprompt-ce-tip-updates/releases/tag/tip-abc1234def56"
-        )
-
-        XCTAssertEqual(notice.toolbarLabel, "Tip build 29.8.52")
-        XCTAssertEqual(notice.availabilityStatus, "Tip build 29.8.52 · Version v1.0.28 · Commit abc1234def56 is available")
-        XCTAssertEqual(notice.menuInstallTitle, "Install Tip Build 29.8.52 (v1.0.28, commit abc1234def56)…")
-        XCTAssertEqual(notice.installButtonTitle, "Install Tip Build 29.8.52")
-        XCTAssertEqual(notice.accessibilityLabel, "Tip build 29.8.52 · Version v1.0.28 · Commit abc1234def56 update available")
-        XCTAssertEqual(notice.availableTooltip, "Tip build 29.8.52 · Version v1.0.28 · Commit abc1234def56 is available — click for update details")
-        XCTAssertEqual(notice.accessibilityHint, "Opens Sparkle's update details and install dialog.")
-        XCTAssertEqual(notice.channel, .tip)
-    }
-
-    func testStableUpdateNoticeUsesStableCopyWithoutTipLabel() {
+    func testStableUpdateNoticeUsesExplicitUpdateAndRelaunchWording() {
         let notice = AvailableUpdateNotice(
             channel: .stable,
             version: "v1.0.29",
-            buildNumber: "30",
+            buildNumber: "46",
             shortCommitSHA: nil,
             date: nil,
             releaseNotes: nil
         )
 
         XCTAssertEqual(notice.toolbarLabel, "Update v1.0.29")
-        XCTAssertEqual(notice.availabilityStatus, "Version v1.0.29 · Build 30 is available")
-        XCTAssertEqual(notice.menuInstallTitle, "Install Update v1.0.29 (build 30)…")
-        XCTAssertEqual(notice.installButtonTitle, "Install Update")
-        XCTAssertEqual(notice.availableTooltip, "Version v1.0.29 · Build 30 is available — click to install")
-        XCTAssertEqual(notice.accessibilityHint, "Opens Sparkle's update and install dialog.")
-        XCTAssertFalse(notice.availableTooltip.localizedCaseInsensitiveContains("release notes"))
+        XCTAssertEqual(notice.availabilityStatus, "Version v1.0.29 · Build 46 is available")
+        XCTAssertEqual(notice.menuInstallTitle, "Update & Relaunch to v1.0.29 (build 46)…")
+        XCTAssertEqual(notice.installButtonTitle, "Update & Relaunch to v1.0.29 (build 46)…")
+        XCTAssertTrue(notice.availableTooltip.localizedCaseInsensitiveContains("relaunch"))
+        XCTAssertTrue(notice.accessibilityHint.localizedCaseInsensitiveContains("relaunch"))
         XCTAssertFalse(notice.availabilityStatus.contains("Tip"))
     }
 
-    func testUncorrelatedSparkleNoUpdatePreservesNewerRequestAndNoticeDisposition() throws {
-        var observerState = SparkleUserInitiatedObserverState()
-        let olderRequestID = try XCTUnwrap(UUID(uuidString: "11111111-1111-1111-1111-111111111111"))
-        let newerRequestID = try XCTUnwrap(UUID(uuidString: "22222222-2222-2222-2222-222222222222"))
-
-        let olderRequest = observerState.begin(channel: .tip, requestID: olderRequestID)
-        XCTAssertTrue(observerState.finish(request: olderRequest))
-        let newerRequest = observerState.begin(channel: .tip, requestID: newerRequestID)
-
-        let disposition = observerState.receiveUncorrelatedNoUpdate()
-
-        XCTAssertEqual(disposition, .preserveNoticeAndRequest)
-        XCTAssertEqual(observerState.activeRequest, newerRequest)
-        XCTAssertFalse(observerState.finish(request: olderRequest))
-        XCTAssertEqual(observerState.activeRequest, newerRequest)
-    }
-
-    func testSparklePositiveResultTargetsOnlyMatchingActiveRequestForSettlement() throws {
-        var observerState = SparkleUserInitiatedObserverState()
-        let requestID = try XCTUnwrap(UUID(uuidString: "33333333-3333-3333-3333-333333333333"))
-
-        XCTAssertNil(observerState.requestToSettle(afterPositiveResultFor: .tip))
-        let tipRequest = observerState.begin(channel: .tip, requestID: requestID)
-        XCTAssertEqual(observerState.requestToSettle(afterPositiveResultFor: .tip), tipRequest)
-        XCTAssertNil(observerState.requestToSettle(afterPositiveResultFor: .stable))
-        XCTAssertEqual(observerState.activeRequest, tipRequest)
-    }
-
-    func testSparklePositiveResultsCannotDowngradeKnownBuilds() {
-        XCTAssertTrue(SparkleUpdaterManager.sparkleResultIsNotOlderThanKnownUpdate(
-            candidateBuildNumber: "29.8.52",
-            knownBuildNumber: nil
-        ))
-        XCTAssertTrue(SparkleUpdaterManager.sparkleResultIsNotOlderThanKnownUpdate(
-            candidateBuildNumber: "29.8.52",
-            knownBuildNumber: "29.8.52"
-        ))
-        XCTAssertTrue(SparkleUpdaterManager.sparkleResultIsNotOlderThanKnownUpdate(
-            candidateBuildNumber: "29.8.53",
-            knownBuildNumber: "29.8.52"
-        ))
-        XCTAssertFalse(SparkleUpdaterManager.sparkleResultIsNotOlderThanKnownUpdate(
-            candidateBuildNumber: "29.8.51",
-            knownBuildNumber: "29.8.52"
-        ))
-        XCTAssertFalse(SparkleUpdaterManager.sparkleResultIsNotOlderThanKnownUpdate(
-            candidateBuildNumber: "not-a-build",
-            knownBuildNumber: "29.8.52"
-        ))
-    }
-
-    func testSparkleDisplayVersionNormalizationRemovesTipDecoration() {
-        let enrichedTipTitle = "Tip build 29.8.52 · v1.0.28 · commit abc1234def56"
-
-        XCTAssertEqual(
-            AvailableUpdateNotice.marketingVersion(fromTipTitle: enrichedTipTitle),
-            "1.0.28"
-        )
-        XCTAssertNil(AvailableUpdateNotice.marketingVersion(fromTipTitle: "Tip build v1.0.27"))
-        XCTAssertEqual(
-            SparkleUpdaterManager.presentationVersion(
-                channel: .tip,
-                displayVersion: "1.0.28",
-                title: enrichedTipTitle
-            ),
-            "1.0.28"
-        )
-        XCTAssertEqual(
-            SparkleUpdaterManager.presentationVersion(
-                channel: .tip,
-                displayVersion: "Tip build v1.0.27",
-                title: "Tip build v1.0.27"
-            ),
-            "1.0.27"
-        )
-        XCTAssertEqual(
-            SparkleUpdaterManager.presentationVersion(
-                channel: .stable,
-                displayVersion: "v1.0.29",
-                title: enrichedTipTitle
-            ),
-            "1.0.29"
-        )
-
-        let tipIdentities = SparkleVersionDisplay.formattedIdentities(
-            availableDisplayVersion: "1.1.0",
-            availableBuildNumber: "31.11.89",
-            availableTitle: "Tip build 31.11.89 · v1.1.0 · commit abc1234def56",
+    func testSparkleVersionDisplayFormatsIdentities() {
+        let stableIdentities = SparkleVersionDisplay.formattedIdentities(
+            availableDisplayVersion: "1.2.0",
+            availableBuildNumber: "46",
+            availableTitle: "Make Work Agent 1.2.0 (46)",
             installedDisplayVersion: "1.1.0",
-            installedBuildNumber: "31.10.88"
+            installedBuildNumber: "45"
         )
-        XCTAssertEqual(tipIdentities.available, "v1.1.0 (31.11.89)")
-        XCTAssertEqual(tipIdentities.installed, "1.1.0 (31.10.88)")
+        XCTAssertEqual(stableIdentities.available, "v1.2.0 (46)")
+        XCTAssertEqual(stableIdentities.installed, "1.1.0 (45)")
 
         var installedDisplayVersion: NSString = "1.1.0"
         let availableDisplayVersion = SparkleVersionDisplay.apply(
-            tipIdentities,
+            stableIdentities,
             toInstalledDisplayVersion: &installedDisplayVersion
         )
-        XCTAssertEqual(availableDisplayVersion, "v1.1.0 (31.11.89)")
-        XCTAssertEqual(installedDisplayVersion, "1.1.0 (31.10.88)")
-
-        let stableIdentities = SparkleVersionDisplay.formattedIdentities(
-            availableDisplayVersion: "1.2.0",
-            availableBuildNumber: "32",
-            availableTitle: "Version 1.2.0",
-            installedDisplayVersion: "1.1.0",
-            installedBuildNumber: "31"
-        )
-        XCTAssertEqual(stableIdentities.available, "v1.2.0 (32)")
-        XCTAssertEqual(stableIdentities.installed, "1.1.0 (31)")
-
-        let legacyTipIdentities = SparkleVersionDisplay.formattedIdentities(
-            availableDisplayVersion: "Tip build v1.0.27",
-            availableBuildNumber: "29.8.51",
-            availableTitle: "Tip build v1.0.27",
-            installedDisplayVersion: "v1.0.26",
-            installedBuildNumber: "29.8.50"
-        )
-        XCTAssertEqual(legacyTipIdentities.available, "v1.0.27 (29.8.51)")
-        XCTAssertEqual(legacyTipIdentities.installed, "1.0.26 (29.8.50)")
+        XCTAssertEqual(availableDisplayVersion, "v1.2.0 (46)")
+        XCTAssertEqual(installedDisplayVersion, "1.1.0 (45)")
     }
 
-    func testAppcastRequestIdentityRejectsDelayedAndOverlappingResults() throws {
-        let delayedTipRequest = try AppcastCheckRequestIdentity(
-            id: XCTUnwrap(UUID(uuidString: "11111111-1111-1111-1111-111111111111")),
-            channel: .tip
-        )
-        let latestStableRequest = try AppcastCheckRequestIdentity(
-            id: XCTUnwrap(UUID(uuidString: "22222222-2222-2222-2222-222222222222")),
-            channel: .stable
-        )
+    @MainActor
+    func testCleanCorruptPreferencesDoesNotWriteWhenUnadmitted() throws {
+        let suiteName = "SparkleAdmissionCleanPrefsTests-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
 
-        XCTAssertFalse(SparkleUpdaterManager.appcastResultIsCurrent(
-            request: delayedTipRequest,
-            activeRequest: latestStableRequest,
-            selectedChannel: .stable
-        ))
-        XCTAssertTrue(SparkleUpdaterManager.appcastResultIsCurrent(
-            request: latestStableRequest,
-            activeRequest: latestStableRequest,
-            selectedChannel: .stable
-        ))
+        defaults.set(123, forKey: "SUSkippedVersion")
+        SparkleUpdaterManager.cleanCorruptPreferences(admitted: false, defaults: defaults)
+        XCTAssertEqual(defaults.object(forKey: "SUSkippedVersion") as? Int, 123)
 
-        let supersededStableRequest = AppcastCheckRequestIdentity(channel: .stable)
-        XCTAssertFalse(SparkleUpdaterManager.appcastResultIsCurrent(
-            request: supersededStableRequest,
-            activeRequest: latestStableRequest,
-            selectedChannel: .stable
-        ))
-        XCTAssertFalse(SparkleUpdaterManager.appcastResultIsCurrent(
-            request: latestStableRequest,
-            activeRequest: nil,
-            selectedChannel: .stable
-        ))
+        SparkleUpdaterManager.cleanCorruptPreferences(admitted: true, defaults: defaults)
+        XCTAssertNil(defaults.object(forKey: "SUSkippedVersion"))
     }
 
-    func testSparkleAppcastItemURLIdentifiesOnlyExactTrustedUpdateChannels() throws {
-        let tipURL = try XCTUnwrap(URL(
-            string: "https://github.com/repoprompt/repoprompt-ce-tip-updates/releases/download/tip-abc/RepoPrompt.zip"
-        ))
-        let stableURL = try XCTUnwrap(URL(
-            string: "https://github.com/repoprompt/repoprompt-ce-updates/releases/download/v1.0.29/RepoPrompt.zip"
-        ))
-        let lookalikeRepositoryURL = try XCTUnwrap(URL(
-            string: "https://github.com/repoprompt/repoprompt-ce-updates-evil/releases/download/v1/RepoPrompt.zip"
-        ))
-        let queryURL = try XCTUnwrap(URL(
-            string: "https://github.com/repoprompt/repoprompt-ce-updates/releases/download/v1/RepoPrompt.zip?mirror=1"
-        ))
-        let insecureURL = try XCTUnwrap(URL(
-            string: "http://github.com/repoprompt/repoprompt-ce-updates/releases/download/v1/RepoPrompt.zip"
-        ))
-        let malformedDownloadURL = try XCTUnwrap(URL(
-            string: "https://github.com/repoprompt/repoprompt-ce-updates/releases/download/v1"
-        ))
+    @MainActor
+    func testSparkleFrameworkEndToEndSignedFeedAdmissionAndLifecycle() async throws {
+        let harness = try SparkleFrameworkTestHarness()
+        defer { harness.cleanup() }
 
-        XCTAssertEqual(SparkleUpdaterManager.updateChannel(forAppcastItemURL: tipURL), .tip)
-        XCTAssertEqual(SparkleUpdaterManager.updateChannel(forAppcastItemURL: stableURL), .stable)
-        XCTAssertNil(SparkleUpdaterManager.updateChannel(forAppcastItemURL: lookalikeRepositoryURL))
-        XCTAssertNil(SparkleUpdaterManager.updateChannel(forAppcastItemURL: queryURL))
-        XCTAssertNil(SparkleUpdaterManager.updateChannel(forAppcastItemURL: insecureURL))
-        XCTAssertNil(SparkleUpdaterManager.updateChannel(forAppcastItemURL: malformedDownloadURL))
-        XCTAssertNil(SparkleUpdaterManager.updateChannel(forAppcastItemURL: nil))
+        // 1. Unadmitted manager writes no preferences and never calls the feed.
+        let unadmittedSuite = "SparkleUnadmitted-\(UUID().uuidString)"
+        let unadmittedDefaults = try XCTUnwrap(UserDefaults(suiteName: unadmittedSuite))
+        defer { unadmittedDefaults.removePersistentDomain(forName: unadmittedSuite) }
+        unadmittedDefaults.set(true, forKey: "SUEnableAutomaticChecks")
+        unadmittedDefaults.set("tip", forKey: IdentityTransitionDiagnostics.updateChannelUserDefaultsKey)
+        let unadmittedDelegate = SparkleUpdateFeedDelegate(policy: harness.policy)
+        let unadmittedUpdater = SparkleUpdaterType(
+            hostBundle: harness.bundle,
+            applicationBundle: harness.bundle,
+            userDriver: harness.userDriver,
+            delegate: unadmittedDelegate
+        )
+        let unadmittedManager = SparkleUpdaterManager(
+            updater: unadmittedUpdater,
+            feedDelegate: unadmittedDelegate,
+            policy: harness.policy,
+            admission: .rejected("Debug disabled"),
+            defaults: unadmittedDefaults,
+            launchCheckDelay: nil
+        )
+        unadmittedManager.startUpdater()
+        unadmittedManager.automaticallyChecksForUpdates = true
+        unadmittedManager.checkForUpdates(silent: true)
+        unadmittedManager.checkForUpdates(silent: false)
+        XCTAssertFalse(unadmittedManager.sparkleConfigurationValid)
+        XCTAssertFalse(unadmittedManager.automaticallyChecksForUpdates)
+        XCTAssertEqual(unadmittedManager.updatesDisabledMessage, "Debug disabled")
+        XCTAssertNil(unadmittedDefaults.object(forKey: SparkleUpdaterManager.debugPassiveAppcastChecksKey))
+        XCTAssertNil(unadmittedDefaults.object(forKey: SparkleUpdaterManager.debugLastCheckKey))
+        XCTAssertEqual(unadmittedDefaults.object(forKey: "SUEnableAutomaticChecks") as? Bool, true)
+        XCTAssertEqual(harness.server.requestCount, 0)
+        XCTAssertEqual(unadmittedDelegate.feedURLString(for: unadmittedUpdater), harness.policy.feedURLString)
+
+        // 2. Admitted manager ignores stale Tip / SUFeedURL defaults, disables Sparkle scheduling,
+        // rejects automatic background work, and discovers a valid signed Release update.
+        harness.defaults.set("tip", forKey: IdentityTransitionDiagnostics.updateChannelUserDefaultsKey)
+        harness.defaults.set("https://evil.test/appcast.xml", forKey: "SUFeedURL")
+        harness.defaults.set(true, forKey: "SUEnableAutomaticChecks")
+        harness.defaults.set(true, forKey: "SUAutomaticallyUpdate")
+        // Synchronous no-op start releases reservation immediately without wedging.
+        var simulateNoOp = true
+        let manager = harness.makeManager { updater in
+            if !simulateNoOp {
+                updater.checkForUpdateInformation()
+            }
+        }
+        XCTAssertEqual(manager.updateChannel, .stable)
+        XCTAssertTrue(manager.automaticallyChecksForUpdates)
+        XCTAssertFalse(harness.defaults.bool(forKey: "SUEnableAutomaticChecks"))
+        XCTAssertFalse(harness.defaults.bool(forKey: "SUAutomaticallyUpdate"))
+
+        // Before startUpdater(), checks are no-ops and do not wedge.
+        XCTAssertFalse(manager.performPassiveProbe())
+        XCTAssertFalse(manager.beginInteractiveCheck())
+
+        manager.startUpdater()
+        XCTAssertTrue(manager.canInstallAvailableUpdate)
+        XCTAssertThrowsError(try harness.delegate.updater(harness.updater, mayPerform: .updatesInBackground))
+        XCTAssertThrowsError(try harness.delegate.updater(harness.updater, mayPerform: .updateInformation))
+
+        // No-op start (Sparkle returns without starting a session) releases reservation immediately.
+        XCTAssertFalse(manager.performPassiveProbe())
+        XCTAssertFalse(harness.updater.sessionInProgress)
+        XCTAssertEqual(manager.appcastCheckState, .notChecked)
+        XCTAssertTrue(manager.canInitiateUpdateCheck)
+        simulateNoOp = false
+
+        // Activation right after launch is throttled by the launch anchor (no duplicate fetch).
+        manager.performActivationUpdateCheckIfNeeded(now: harness.now)
+        XCTAssertEqual(harness.server.requestCount, 0)
+
+        let firstNow = Date(timeIntervalSince1970: 2_000_000)
+        harness.now = firstNow
+        harness.server.nextBody = harness.signedFeed(items: [harness.releaseItemXML(build: 46, marketing: "1.10.1")])
+        XCTAssertTrue(manager.performPassiveProbe())
+        try await harness.waitUntil { !harness.updater.sessionInProgress && manager.appcastCheckState == .succeeded }
+        XCTAssertEqual(manager.availableUpdate?.channel, .stable)
+        XCTAssertEqual(manager.availableUpdate?.buildNumber, "46")
+        XCTAssertEqual(manager.availableUpdate?.version, "1.10.1")
+        XCTAssertEqual(harness.defaults.double(forKey: SparkleUpdaterManager.debugLastCheckKey), firstNow.timeIntervalSince1970)
+
+        // 3. Unsigned feed fails even with SUSignedFeedFailureExpirationInterval = 0 and preserves notice + timestamp.
+        harness.now = firstNow.addingTimeInterval(4000)
+        harness.server.nextBody = harness.unsignedFeed(items: [harness.releaseItemXML(build: 47, marketing: "1.10.2")])
+        XCTAssertTrue(manager.performPassiveProbe())
+        try await harness.waitUntil { !harness.updater.sessionInProgress && manager.appcastCheckState == .failed }
+        XCTAssertEqual(manager.availableUpdate?.buildNumber, "46")
+        XCTAssertEqual(harness.defaults.double(forKey: SparkleUpdaterManager.debugLastCheckKey), firstNow.timeIntervalSince1970)
+
+        // 4. Malformed, multi-item, empty, named-channel, package, bad-URL, inferred-version, dotted-build,
+        // lower-B-higher-marketing, and stale-replay signed feeds all fail closed and preserve notice 46 + timestamp.
+        let rejectedSignedFeeds: [Data] = [
+            harness.signedFeed(items: []),
+            harness.signedFeed(items: [
+                harness.releaseItemXML(build: 47, marketing: "1.10.2"),
+                harness.releaseItemXML(build: 48, marketing: "1.10.3")
+            ]),
+            harness.signedFeed(items: [harness.releaseItemXML(build: 47, marketing: "1.10.2", extraXML: "<sparkle:channel>tip</sparkle:channel>")]),
+            harness.signedFeed(items: [harness.releaseItemXML(build: 47, marketing: "1.10.2", installationType: "package")]),
+            harness.signedFeed(items: [harness.releaseItemXML(build: 47, marketing: "1.10.2", url: "https://github.com/make-work/agent-evil/releases/download/v1.10.2-b47-12345678/MakeWork-signed.zip")]),
+            harness.signedFeed(items: [harness.releaseItemXML(build: 47, marketing: "1.10.2", includeVersionTag: false)]),
+            harness.signedFeed(items: [harness.releaseItemXML(build: nil, rawVersion: "47.0.0", marketing: "1.10.2")]),
+            harness.signedFeed(items: [harness.releaseItemXML(build: 45, marketing: "9.9.9")]),
+            harness.signedFeed(items: [harness.releaseItemXML(build: 44, marketing: "9.9.9")])
+        ]
+        for badFeed in rejectedSignedFeeds {
+            harness.server.nextBody = badFeed
+            XCTAssertTrue(manager.performPassiveProbe())
+            try await harness.waitUntil { !harness.updater.sessionInProgress && manager.appcastCheckState == .failed }
+            XCTAssertEqual(manager.availableUpdate?.buildNumber, "46")
+            XCTAssertEqual(harness.defaults.double(forKey: SparkleUpdaterManager.debugLastCheckKey), firstNow.timeIntervalSince1970)
+        }
+
+        // Advance verified notice to 47, then verify stale 46 replay preserves 47.
+        let secondNow = firstNow.addingTimeInterval(8000)
+        harness.now = secondNow
+        harness.server.nextBody = harness.signedFeed(items: [harness.releaseItemXML(build: 47, marketing: "1.10.2")])
+        XCTAssertTrue(manager.performPassiveProbe())
+        try await harness.waitUntil { !harness.updater.sessionInProgress && manager.appcastCheckState == .succeeded }
+        XCTAssertEqual(manager.availableUpdate?.buildNumber, "47")
+        XCTAssertEqual(harness.defaults.double(forKey: SparkleUpdaterManager.debugLastCheckKey), secondNow.timeIntervalSince1970)
+
+        harness.now = secondNow.addingTimeInterval(4000)
+        harness.server.nextBody = harness.signedFeed(items: [harness.releaseItemXML(build: 46, marketing: "1.10.1")])
+        XCTAssertTrue(manager.performPassiveProbe())
+        try await harness.waitUntil { !harness.updater.sessionInProgress && manager.appcastCheckState == .failed }
+        XCTAssertEqual(manager.availableUpdate?.buildNumber, "47")
+        XCTAssertEqual(harness.defaults.double(forKey: SparkleUpdaterManager.debugLastCheckKey), secondNow.timeIntervalSince1970)
+
+        // 5. Unsupported OS on signed build 48 clears notice as a verified no-update.
+        let thirdNow = secondNow.addingTimeInterval(8000)
+        harness.now = thirdNow
+        harness.server.nextBody = harness.signedFeed(items: [harness.releaseItemXML(build: 48, marketing: "1.10.3", minOS: "99.0")])
+        XCTAssertTrue(manager.performPassiveProbe())
+        try await harness.waitUntil { !harness.updater.sessionInProgress && manager.appcastCheckState == .succeeded }
+        XCTAssertNil(manager.availableUpdate)
+        XCTAssertEqual(harness.defaults.double(forKey: SparkleUpdaterManager.debugLastCheckKey), thirdNow.timeIntervalSince1970)
+
+        // 6. Opt-out during an in-flight probe invalidates writes while waiting for cycle completion.
+        let fourthNow = thirdNow.addingTimeInterval(8000)
+        harness.now = fourthNow
+        harness.server.holdNextResponse()
+        harness.server.nextBody = harness.signedFeed(items: [harness.releaseItemXML(build: 49, marketing: "1.10.4")])
+        XCTAssertTrue(manager.performPassiveProbe())
+        try await harness.waitUntil { harness.server.isHoldingResponse }
+        XCTAssertFalse(manager.performPassiveProbe())
+        manager.automaticallyChecksForUpdates = false
+        harness.server.releaseHeldResponse()
+        try await harness.waitUntil { !harness.updater.sessionInProgress }
+        XCTAssertNil(manager.availableUpdate)
+        XCTAssertEqual(harness.defaults.double(forKey: SparkleUpdaterManager.debugLastCheckKey), thirdNow.timeIntervalSince1970)
+
+        // 7. Interactive check: manual refocus keeps session, explicit skip clears notice, and passive probe respects skip.
+        manager.automaticallyChecksForUpdates = true
+        harness.server.nextBody = harness.signedFeed(items: [harness.releaseItemXML(build: 49, marketing: "1.10.4")])
+        XCTAssertTrue(manager.beginInteractiveCheck())
+        try await harness.waitUntil { harness.userDriver.pendingChoiceReply != nil }
+        XCTAssertEqual(manager.availableUpdate?.buildNumber, "49")
+        let focusBefore = harness.userDriver.focusCount
+        XCTAssertTrue(manager.beginInteractiveCheck())
+        XCTAssertGreaterThan(harness.userDriver.focusCount, focusBefore)
+        harness.userDriver.reply(.skip)
+        try await harness.waitUntil { !harness.updater.sessionInProgress }
+        XCTAssertNil(manager.availableUpdate)
+
+        // 8. Interactive cancellation settles reservation without error or notice corruption.
+        harness.server.holdNextResponse()
+        harness.server.nextBody = harness.signedFeed(items: [harness.releaseItemXML(build: 50, marketing: "1.10.5")])
+        XCTAssertTrue(manager.beginInteractiveCheck())
+        try await harness.waitUntil { harness.userDriver.pendingCancellation != nil }
+        harness.userDriver.cancel()
+        harness.server.releaseHeldResponse()
+        try await harness.waitUntil { !harness.updater.sessionInProgress }
+        XCTAssertNil(manager.availableUpdate)
+
+        // 9. Resumed / unverified / foreign callbacks never publish or count as verified probe success.
+        let foreignUpdater = SparkleUpdaterType(
+            hostBundle: harness.bundle,
+            applicationBundle: harness.bundle,
+            userDriver: harness.userDriver,
+            delegate: nil
+        )
+        var restartNotifications = 0
+        let restartToken = NotificationCenter.default.addObserver(
+            forName: .appWillRestartForUpdate,
+            object: nil,
+            queue: .main
+        ) { _ in restartNotifications += 1 }
+        defer { NotificationCenter.default.removeObserver(restartToken) }
+        NotificationCenter.default.post(name: .init("SUUpdaterWillRestartNotification"), object: foreignUpdater)
+        XCTAssertEqual(restartNotifications, 0)
+        NotificationCenter.default.post(name: .init("SUUpdaterWillRestartNotification"), object: harness.updater)
+        XCTAssertEqual(restartNotifications, 1)
+
+        // Direct resumed callback without didFinishLoadingAppcast / shouldProceedWithUpdate does not publish or write timestamp.
+        let unverifiedItem = SparkleAppcastItemType.empty()
+        harness.delegate.updater(harness.updater, didFindValidUpdate: unverifiedItem)
+        harness.delegate.updater(foreignUpdater, didFindValidUpdate: unverifiedItem)
+        XCTAssertNil(manager.availableUpdate)
+        XCTAssertEqual(harness.defaults.double(forKey: SparkleUpdaterManager.debugLastCheckKey), thirdNow.timeIntervalSince1970)
+    }
+}
+
+@MainActor
+private final class TestSparkleUserDriver: NSObject, SparkleUserDriverProtocol {
+    var focusCount = 0
+    var pendingChoiceReply: ((SparkleUserUpdateChoiceType) -> Void)?
+    var pendingCancellation: (() -> Void)?
+
+    func reply(_ choice: SparkleUserUpdateChoiceType) {
+        let handler = pendingChoiceReply
+        pendingChoiceReply = nil
+        handler?(choice)
+    }
+
+    func cancel() {
+        let handler = pendingCancellation
+        pendingCancellation = nil
+        handler?()
+    }
+
+    func show(_ request: SparkleUpdatePermissionRequestType, reply: @escaping (SparkleUpdatePermissionResponseType) -> Void) {
+        reply(SparkleUpdatePermissionResponseType(automaticUpdateChecks: false, sendSystemProfile: false))
+    }
+
+    func showUserInitiatedUpdateCheck(cancellation: @escaping () -> Void) {
+        pendingCancellation = cancellation
+    }
+
+    func showUpdateFound(with appcastItem: SparkleAppcastItemType, state: SparkleUserUpdateStateType, reply: @escaping (SparkleUserUpdateChoiceType) -> Void) {
+        pendingCancellation = nil
+        pendingChoiceReply = reply
+    }
+
+    func showUpdateReleaseNotes(with downloadData: SparkleDownloadDataType) {}
+    func showUpdateReleaseNotesFailedToDownloadWithError(_ error: Error) {}
+    func showUpdateNotFoundWithError(_ error: Error, acknowledgement: @escaping () -> Void) {
+        acknowledgement()
+    }
+
+    func showUpdaterError(_ error: Error, acknowledgement: @escaping () -> Void) {
+        acknowledgement()
+    }
+
+    func showDownloadInitiated(cancellation: @escaping () -> Void) {
+        pendingCancellation = cancellation
+    }
+
+    func showDownloadDidReceiveExpectedContentLength(_ expectedContentLength: UInt64) {}
+    func showDownloadDidReceiveData(ofLength length: UInt64) {}
+    func showDownloadDidStartExtractingUpdate() {}
+    func showExtractionReceivedProgress(_ progress: Double) {}
+    func showReady(toInstallAndRelaunch reply: @escaping (SparkleUserUpdateChoiceType) -> Void) {
+        reply(.dismiss)
+    }
+
+    func showInstallingUpdate(withApplicationTerminated applicationTerminated: Bool, retryTerminatingApplication: @escaping () -> Void) {}
+    func showUpdateInstalledAndRelaunched(_ relaunched: Bool, acknowledgement: @escaping () -> Void) {
+        acknowledgement()
+    }
+
+    func dismissUpdateInstallation() {
+        pendingCancellation = nil
+        pendingChoiceReply = nil
+    }
+
+    func showUpdateInFocus() {
+        focusCount += 1
+    }
+}
+
+private final class LoopbackAppcastServer: @unchecked Sendable {
+    private let lock = NSLock()
+    private let listenFD: Int32
+    private var stopped = false
+    private var _requestCount = 0
+    private var _nextBody = Data()
+    private var _holdGate: DispatchSemaphore?
+    private var _isHolding = false
+    let port: UInt16
+
+    var requestCount: Int {
+        lock.withLock { _requestCount }
+    }
+
+    var nextBody: Data {
+        get { lock.withLock { _nextBody } }
+        set { lock.withLock { _nextBody = newValue } }
+    }
+
+    var isHoldingResponse: Bool {
+        lock.withLock { _isHolding }
+    }
+
+    init() throws {
+        let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
+        guard fd >= 0 else { throw POSIXError(.EIO) }
+        var yes: Int32 = 1
+        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_addr.s_addr = inet_addr("127.0.0.1")
+        addr.sin_port = 0
+        let bound = withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        guard bound == 0, Darwin.listen(fd, 8) == 0 else {
+            Darwin.close(fd)
+            throw POSIXError(.EIO)
+        }
+        var boundAddr = sockaddr_in()
+        var addrLen = socklen_t(MemoryLayout<sockaddr_in>.size)
+        _ = withUnsafeMutablePointer(to: &boundAddr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                getsockname(fd, $0, &addrLen)
+            }
+        }
+        listenFD = fd
+        port = UInt16(bigEndian: boundAddr.sin_port)
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            self?.serveLoop()
+        }
+    }
+
+    func holdNextResponse() {
+        lock.withLock {
+            _holdGate = DispatchSemaphore(value: 0)
+            _isHolding = false
+        }
+    }
+
+    func releaseHeldResponse() {
+        let gate = lock.withLock { () -> DispatchSemaphore? in
+            let current = _holdGate
+            _holdGate = nil
+            _isHolding = false
+            return current
+        }
+        gate?.signal()
+    }
+
+    func stop() {
+        releaseHeldResponse()
+        lock.withLock { stopped = true }
+        Darwin.shutdown(listenFD, SHUT_RDWR)
+        Darwin.close(listenFD)
+    }
+
+    private func serveLoop() {
+        while !lock.withLock({ stopped }) {
+            let client = Darwin.accept(listenFD, nil, nil)
+            guard client >= 0 else { break }
+            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                self?.handle(client)
+            }
+        }
+    }
+
+    private func handle(_ client: Int32) {
+        defer { Darwin.close(client) }
+        var buffer = [UInt8](repeating: 0, count: 4096)
+        _ = Darwin.read(client, &buffer, buffer.count)
+        let (body, gate) = lock.withLock { () -> (Data, DispatchSemaphore?) in
+            _requestCount += 1
+            if _holdGate != nil { _isHolding = true }
+            return (_nextBody, _holdGate)
+        }
+        gate?.wait()
+        let header = "HTTP/1.1 200 OK\r\nContent-Type: application/xml; charset=utf-8\r\nContent-Length: \(body.count)\r\nConnection: close\r\n\r\n"
+        var response = Data(header.utf8)
+        response.append(body)
+        response.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return }
+            var sent = 0
+            while sent < raw.count {
+                let n = Darwin.write(client, base.advanced(by: sent), raw.count - sent)
+                if n <= 0 { break }
+                sent += n
+            }
+        }
+    }
+}
+
+@MainActor
+private final class SparkleFrameworkTestHarness {
+    let tempDir: URL
+    let bundle: Bundle
+    let suiteName: String
+    let defaults: UserDefaults
+    let signer: Curve25519.Signing.PrivateKey
+    let server: LoopbackAppcastServer
+    let policy: MakeWorkReleasePolicy
+    let userDriver: TestSparkleUserDriver
+    let delegate: SparkleUpdateFeedDelegate
+    let updater: SparkleUpdaterType
+    var now = Date(timeIntervalSince1970: 1_000_000)
+
+    init(installedBuild: Int = 45) throws {
+        tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("SparkleHarness-\(UUID().uuidString)")
+        let appURL = tempDir.appendingPathComponent("RepoPrompt CE.app")
+        let contentsURL = appURL.appendingPathComponent("Contents")
+        try FileManager.default.createDirectory(at: contentsURL, withIntermediateDirectories: true)
+
+        signer = Curve25519.Signing.PrivateKey()
+        let publicKeyBase64 = signer.publicKey.rawRepresentation.base64EncodedString()
+        server = try LoopbackAppcastServer()
+        let feedURL = "http://127.0.0.1:\(server.port)/stable/appcast.xml"
+        policy = MakeWorkReleasePolicy(
+            feedURLString: feedURL,
+            publicEd25519: publicKeyBase64,
+            releaseDownloadPrefix: MakeWorkReleasePolicy.production.releaseDownloadPrefix,
+            releaseAssetFilename: MakeWorkReleasePolicy.production.releaseAssetFilename
+        )
+        suiteName = "dev.minibrain.agent.test.\(UUID().uuidString)"
+        guard let defaults = UserDefaults(suiteName: suiteName) else {
+            throw NSError(domain: "SparkleHarness", code: 1)
+        }
+        self.defaults = defaults
+
+        let plist: [String: Any] = [
+            "CFBundleIdentifier": suiteName,
+            "CFBundleName": "RepoPrompt CE",
+            "CFBundleExecutable": "RepoPrompt",
+            "CFBundlePackageType": "APPL",
+            "CFBundleShortVersionString": "1.10.0",
+            "CFBundleVersion": String(installedBuild),
+            "LSMinimumSystemVersion": "14.0",
+            "SUFeedURL": feedURL,
+            "SUPublicEDKey": publicKeyBase64,
+            "SUVerifyUpdateBeforeExtraction": true,
+            "SURequireSignedFeed": true,
+            "SUSignedFeedFailureExpirationInterval": 0,
+            "SUEnableAutomaticChecks": false,
+            "SUAutomaticallyUpdate": false,
+            "SUAllowsAutomaticUpdates": false
+        ]
+        let plistData = try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0)
+        try plistData.write(to: contentsURL.appendingPathComponent("Info.plist"))
+        guard let bundle = Bundle(url: appURL) else {
+            throw NSError(domain: "SparkleHarness", code: 2)
+        }
+        self.bundle = bundle
+        userDriver = TestSparkleUserDriver()
+        delegate = SparkleUpdateFeedDelegate(policy: policy)
+        updater = SparkleUpdaterType(
+            hostBundle: bundle,
+            applicationBundle: bundle,
+            userDriver: userDriver,
+            delegate: delegate
+        )
+    }
+
+    func makeManager(
+        installedBuild: Int = 45,
+        invokeProbe: @escaping (SparkleUpdaterType) -> Void = { $0.checkForUpdateInformation() }
+    ) -> SparkleUpdaterManager {
+        SparkleUpdaterManager(
+            updater: updater,
+            feedDelegate: delegate,
+            policy: policy,
+            admission: .admitted(installedBuild: installedBuild),
+            defaults: defaults,
+            clock: { [unowned self] in now },
+            launchCheckDelay: nil,
+            invokeProbe: invokeProbe
+        )
+    }
+
+    func releaseItemXML(
+        build: Int?,
+        rawVersion: String? = nil,
+        marketing: String,
+        url: String? = nil,
+        minOS: String = "14.0",
+        installationType: String = "application",
+        includeVersionTag: Bool = true,
+        extraXML: String = ""
+    ) -> String {
+        let versionString = rawVersion ?? build.map(String.init) ?? "46"
+        let tag = "v\(marketing)-b\(versionString)-12345678"
+        let resolvedURL = url ?? "https://github.com/make-work/agent/releases/download/\(tag)/MakeWork-signed.zip"
+        let dummySignature = Data(repeating: 7, count: 64).base64EncodedString()
+        let versionLine = includeVersionTag ? "<sparkle:version>\(versionString)</sparkle:version>" : ""
+        return """
+        <item>
+        <title>Make Work Agent \(marketing) (\(versionString))</title>
+        <pubDate>Thu, 01 Jan 2026 00:00:00 GMT</pubDate>
+        \(versionLine)
+        <sparkle:shortVersionString>\(marketing)</sparkle:shortVersionString>
+        <sparkle:minimumSystemVersion>\(minOS)</sparkle:minimumSystemVersion>
+        \(extraXML)
+        <enclosure url="\(resolvedURL)" length="12345" type="application/octet-stream" sparkle:installationType="\(installationType)" sparkle:edSignature="\(dummySignature)"/>
+        </item>
+        """
+    }
+
+    func unsignedFeed(items: [String]) -> Data {
+        let body = """
+        <?xml version="1.0" encoding="utf-8"?>
+        <rss version="2.0" xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle">
+        <channel><title>Make Work Agent</title>
+        \(items.joined(separator: "\n"))
+        </channel></rss>
+        """
+        return Data(body.utf8)
+    }
+
+    func signedFeed(items: [String]) -> Data {
+        let prefix = unsignedFeed(items: items)
+        let signature = try! signer.signature(for: prefix).base64EncodedString()
+        let trailer = "<!-- sparkle-signatures:\nedSignature: \(signature)\nlength: \(prefix.count)\n-->\n"
+        var signed = prefix
+        signed.append(Data(trailer.utf8))
+        return signed
+    }
+
+    func waitUntil(timeout: TimeInterval = 5, condition: @escaping @MainActor () -> Bool) async throws {
+        let deadline = Date().addingTimeInterval(timeout)
+        while !condition() {
+            if Date() >= deadline {
+                XCTFail("Timed out waiting for Sparkle test condition")
+                return
+            }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+    }
+
+    func cleanup() {
+        server.stop()
+        defaults.removePersistentDomain(forName: suiteName)
+        try? FileManager.default.removeItem(at: tempDir)
     }
 }
 
@@ -1390,7 +1688,7 @@ final class TipHistoryDownloaderTests: XCTestCase {
         }, assess: { _, _ in }, availableCapacity: { _ in Int64.max })
         // Identity/assessment and capacity are test doubles: real ditto must preserve
         // quarantine and the worker must complete layout/hash/signature checks.
-        let result = try await TipHistoryDownloader(services: services, registry: registry).obtain(entry, destination: destination, publicKey: key.publicKey.rawRepresentation.base64EncodedString(), progress: { _ in }, commit: { payload in
+        let result = try await TipHistoryDownloader(services: services, registry: registry, repository: TipHistoryTestFixture.repository).obtain(entry, destination: destination, publicKey: key.publicKey.rawRepresentation.base64EncodedString(), progress: { _ in }, commit: { payload in
             try TipHistoryOwnedStaging.commit(payload: payload, destination: destination, build: entry.buildNumber, shortSHA: entry.shortSHA)
         })
         let app = result.appendingPathComponent("RepoPrompt CE.app")
@@ -1420,7 +1718,8 @@ final class TipHistoryDownloaderTests: XCTestCase {
         let services = TipHistoryAcquisitionServices(download: { _, target, _, _ in
             try FileManager.default.copyItem(at: source, to: target)
         }, run: TipHistoryAcquisitionServices.live.run, validatesCode: TipHistoryAcquisitionServices.live.validatesCode, assess: TipHistoryAcquisitionServices.live.assess, availableCapacity: TipHistoryAcquisitionServices.live.availableCapacity)
-        let result = try await TipHistoryDownloader(services: services, registry: registry).obtain(entry, destination: destination, publicKey: SparkleUpdaterManager.pinnedPublicEdKey, progress: { _ in }, commit: { payload in
+        let fixturePublicKey = try String(contentsOf: fixture.appendingPathComponent("public_key.txt"), encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines)
+        let result = try await TipHistoryDownloader(services: services, registry: registry, repository: TipHistoryTestFixture.repository).obtain(entry, destination: destination, publicKey: fixturePublicKey, progress: { _ in }, commit: { payload in
             try TipHistoryOwnedStaging.commit(payload: payload, destination: destination, build: entry.buildNumber, shortSHA: entry.shortSHA)
         })
         let app = result.appendingPathComponent("RepoPrompt CE.app")
@@ -1450,7 +1749,7 @@ final class TipHistoryDownloaderTests: XCTestCase {
                     }
                 })
                 do {
-                    _ = try await TipHistoryDownloader(services: services, registry: registry).obtain(entry, destination: destination, publicKey: key, progress: { _ in }, commit: { _ in
+                    _ = try await TipHistoryDownloader(services: services, registry: registry, repository: TipHistoryTestFixture.repository).obtain(entry, destination: destination, publicKey: key, progress: { _ in }, commit: { _ in
                         XCTFail("insufficient capacity reached commit")
                         throw TipHistoryDownloadError.fileSystem
                     })
@@ -1496,7 +1795,7 @@ final class TipHistoryDownloaderTests: XCTestCase {
                 }
             })
             do {
-                _ = try await TipHistoryDownloader(services: services, registry: registry).obtain(entry, destination: destination, publicKey: key.publicKey.rawRepresentation.base64EncodedString(), progress: { _ in }, commit: { _ in
+                _ = try await TipHistoryDownloader(services: services, registry: registry, repository: TipHistoryTestFixture.repository).obtain(entry, destination: destination, publicKey: key.publicKey.rawRepresentation.base64EncodedString(), progress: { _ in }, commit: { _ in
                     XCTFail("insufficient capacity reached commit")
                     throw TipHistoryDownloadError.fileSystem
                 })
@@ -1544,7 +1843,7 @@ final class TipHistoryDownloaderTests: XCTestCase {
                 throw CancellationError()
             }
         }, run: { _, _, _ in XCTFail("cancelled transfer reached extraction") }, validatesCode: { _, _ in false }, assess: { _, _ in XCTFail("cancelled transfer reached assessment") }, availableCapacity: { _ in Int64.max })
-        let worker = TipHistoryDownloader(services: services, registry: registry)
+        let worker = TipHistoryDownloader(services: services, registry: registry, repository: TipHistoryTestFixture.repository)
         let key = Curve25519.Signing.PrivateKey().publicKey.rawRepresentation.base64EncodedString()
         let task = Task {
             try await worker.obtain(entry, destination: destination, publicKey: key, progress: { _ in }, commit: { _ in
@@ -1586,7 +1885,7 @@ final class TipHistoryDownloaderTests: XCTestCase {
             }, run: { _, _, _ in XCTFail("unverified bytes reached extraction") }, validatesCode: { _, _ in XCTFail("unverified bytes reached code validation")
                 return false
             }, assess: { _, _ in XCTFail("unverified bytes reached Gatekeeper") }, availableCapacity: { _ in Int64.max })
-            let worker = TipHistoryDownloader(services: services, registry: registry)
+            let worker = TipHistoryDownloader(services: services, registry: registry, repository: TipHistoryTestFixture.repository)
             do {
                 _ = try await worker.obtain(entry, destination: destination, publicKey: key.publicKey.rawRepresentation.base64EncodedString(), progress: { _ in }, commit: { _ in XCTFail("unverified bytes reached commit")
                     throw TipHistoryDownloadError.fileSystem
@@ -1696,6 +1995,7 @@ final class TipHistoryStoreTests: XCTestCase {
             repository: TipHistoryTestFixture.repository,
             fetcher: TipHistoryControlledFetcher(),
             downloader: TipHistoryControlledDownloader(),
+            publicKey: key.publicKey.rawRepresentation.base64EncodedString(),
             contextProvider: { self.context },
             channelProvider: { self.channel },
             automaticChecksProvider: { true }
