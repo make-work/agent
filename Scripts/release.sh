@@ -39,7 +39,7 @@ STAGE_ARCHIVE_CHECKSUM="$STAGE_ARCHIVE.sha256"
 RELEASE_TAG="${RELEASE_TAG:-}"
 GITHUB_REPOSITORY="${GITHUB_REPOSITORY:-repoprompt/repoprompt-ce}"
 PUBLIC_UPDATE_REPOSITORY="${PUBLIC_UPDATE_REPOSITORY:-repoprompt/repoprompt-ce-updates}"
-EXPECTED_FEED_URL="https://github.com/repoprompt/repoprompt-ce-updates/releases/latest/download/appcast.xml"
+EXPECTED_FEED_URL="https://raw.githubusercontent.com/make-work/agent-updates/main/stable/appcast.xml"
 SPARKLE_FRAMEWORK_INFO="$ROOT_DIR/Vendor/Sparkle/Sparkle.xcframework/macos-arm64_x86_64/Sparkle.framework/Versions/B/Resources/Info.plist"
 TMP_DIR=""
 RUN_WITHOUT_GITHUB_TOKENS="$CONTROL_PLANE_SCRIPTS_DIR/run_without_github_tokens.sh"
@@ -185,7 +185,8 @@ run_source_preflight() {
     sparkle_version="$(plutil -extract CFBundleShortVersionString raw "$SPARKLE_FRAMEWORK_INFO")"
     feed_url="$(plutil -extract SUFeedURL raw "$ROOT_DIR/AppBundle/Info.plist.template")"
     [[ "$sparkle_version" == "2.9.2" ]] || fail "Expected vendored Sparkle 2.9.2, got $sparkle_version"
-    [[ "$feed_url" == "$EXPECTED_FEED_URL" ]] || fail "Expected CE Sparkle feed $EXPECTED_FEED_URL, got $feed_url"
+    [[ "$feed_url" == "$EXPECTED_FEED_URL" ]] || fail "Expected Make Work Sparkle feed $EXPECTED_FEED_URL, got $feed_url"
+    python3 -I "$CONTROL_PLANE_SCRIPTS_DIR/makework_artifact.py" policy "$ROOT_DIR/AppBundle/Info.plist.template"
     python3 "$CONTROL_PLANE_SCRIPTS_DIR/validate_sparkle_installer_launcher.py" \
         --info-plist "$ROOT_DIR/AppBundle/Info.plist.template" \
         --entitlements "$ROOT_DIR/AppBundle/RepoPrompt.entitlements.template" \

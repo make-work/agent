@@ -2,6 +2,7 @@
 """Trusted Make Work driver. Never import, source or execute anything from the stage."""
 from __future__ import annotations
 
+import base64
 import datetime
 import hashlib
 import json
@@ -37,6 +38,31 @@ ZIP = 'MakeWork-signed.zip'
 DMG = 'MakeWork-Agent-arm64.dmg'
 DMG_ID = BUNDLE + '.dmg'
 ARCHS = 'arm64'
+FLOOR = 44
+FEED = 'https://raw.githubusercontent.com/make-work/agent-updates/main/stable/appcast.xml'
+PUBLIC_KEY = 'InA/3RGUrgeUS0JDLAgd2yWPIN6Bp7AMxxKEk+3Eqc8='
+MIN_OS = '14.0'
+
+
+def build_number():
+    number = os.environ.get('GITHUB_RUN_NUMBER', '')
+    require(re.fullmatch('[1-9][0-9]{0,3}', number) and int(number) <= 9999 - FLOOR, 'workflow build number')
+    return str(FLOOR + int(number))
+
+
+def canonical(value, size):
+    raw = base64.b64decode(value, validate=True)
+    require(len(raw) == size and base64.b64encode(raw).decode() == value, 'invalid Sparkle encoding')
+    return value
+
+
+def policy(info):
+    upstream = json.loads((SCRIPTS / 'apple_identity_policy.json').read_bytes())['sparkle'].values()
+    require(canonical(PUBLIC_KEY, 32) not in upstream and FEED not in upstream, 'upstream Sparkle policy')
+    expected = dict(SUFeedURL=FEED, SUPublicEDKey=PUBLIC_KEY, SUBundleName=FINAL, LSMinimumSystemVersion=MIN_OS,
+                    SUVerifyUpdateBeforeExtraction=True, SURequireSignedFeed=True, SUSignedFeedFailureExpirationInterval=0,
+                    SUEnableAutomaticChecks=False, SUAutomaticallyUpdate=False, SUAllowsAutomaticUpdates=False)
+    require(all(type(info.get(k)) is type(v) and info[k] == v for k, v in expected.items()), 'Sparkle policy')
 
 
 def require(ok, reason):
@@ -106,6 +132,7 @@ def check_architectures(app):
 def candidate(app):
     check_architectures(app)
     info = plistlib.loads((app / 'Contents/Info.plist').read_bytes())
+    policy(info)
     require(info['RepoPromptIdentityMigrationPhase'] == 'disabled' and not info['RepoPromptSentryDSN']
             and info['RepoPromptSigningMode'] == 'release-candidate-adhoc', 'candidate markers')
     run('codesign', '--verify', '--deep', '--strict', '--all-architectures', app)
@@ -155,6 +182,9 @@ def signed(app, selected=None):
     check_architectures(app)
     run('codesign', '--verify', '--strict', '--all-architectures', '-R=' + requirement('repoprompt-mcp'), helper)
     info = plistlib.loads((app / 'Contents/Info.plist').read_bytes())
+    policy(info)
+    if os.environ.get('GITHUB_ACTIONS') == 'true':
+        require(info['CFBundleVersion'] == build_number(), 'signed build number')
     require(info['CFBundleIdentifier'] == BUNDLE and info['RepoPromptSigningMode'] == 'makework-developer-id'
             and info['RepoPromptIdentityMigrationPhase'] == 'disabled' and not info['RepoPromptSentryDSN']
             and info['RepoPromptDebugSecureStorageBackend'] == 'keychain', 'signed app metadata')
@@ -214,6 +244,8 @@ def process(archive, commit, checksum, destination=None):
             return
         before = plistlib.loads((base / APP / 'Contents/Info.plist').read_bytes())
         run(SCRIPTS / 'sign_staged_release.sh', '--makework', env=env, umask=0o022)
+        if os.environ.get('GITHUB_ACTIONS') == 'true':
+            before['CFBundleVersion'] = build_number()
         before.update(CFBundleIdentifier=BUNDLE, RepoPromptSigningMode='makework-developer-id',
                       RepoPromptDebugSecureStorageBackend='keychain')
         require(before == plistlib.loads((base / APP / 'Contents/Info.plist').read_bytes()), 'unexpected plist changes')
@@ -291,6 +323,11 @@ def verify_return(directory, commit, stage_hash, receipt_hash):
     files = list(directory.iterdir())
     require({p.name for p in files} == {ZIP, DMG, MANIFEST, 'SHA256SUMS', 'receipt.json'} and
             all(not p.is_symlink() and p.is_file() and p.stat().st_nlink == 1 for p in files), 'unexpected files')
+    if os.environ.get('GITHUB_ACTIONS') == 'true':
+        manifest = json.loads((directory / MANIFEST).read_bytes())
+        require(manifest['bundle'] == dict(identifier=BUNDLE, build_number=build_number(), marketing_version=marketing(),
+                signing_mode='makework-developer-id', architecture_policy='host-native', architectures=[ARCHS],
+                telemetry_enabled=False) and manifest['bundle']['telemetry_enabled'] is False, 'signed manifest')
     path = directory / 'receipt.json'
     receipt_bytes = path.read_bytes()
     require(hashlib.sha256(receipt_bytes).hexdigest() == receipt_hash, 'return digest')
@@ -327,6 +364,10 @@ def verify_dmg(directory):
             run('hdiutil', 'detach', mount)
 
 
+def marketing():
+    return output('bash', '-ec', 'source Scripts/load_release_metadata.sh; load_release_metadata .; echo "$MARKETING_VERSION"').decode().strip()
+
+
 def release_tag(directory, requested):
     if not requested:
         bundle = json.loads((directory / MANIFEST).read_bytes())['bundle']
@@ -337,7 +378,9 @@ def release_tag(directory, requested):
 
 def validate_tag(requested):
     require(re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]{0,63}', requested)
-            and '..' not in requested and not requested.endswith(('.', '.lock')), 'invalid release tag')
+            and '..' not in requested and not requested.lower().endswith(('.', '.lock'))
+            and not requested.lower().startswith('tip-') and requested.upper() not in ('HEAD', 'AUTO_MERGE', 'BISECT_LOG')
+            and not re.fullmatch(r'(?i)[a-f0-9]{4,64}|.*_HEAD', requested), 'invalid release tag')
     return requested
 
 
@@ -355,6 +398,7 @@ def render_cask(directory, requested):
   desc "RepoPrompt CE build for Apple Silicon"
   homepage "https://github.com/make-work/agent"
 
+  auto_updates true
   depends_on arch: :arm64
 
   app "{FINAL}"
@@ -381,6 +425,10 @@ if __name__ == '__main__':
     command, *args = sys.argv[1:]
     if command == 'requirement':
         print(REQUIREMENT)
+    elif command == 'build-number':
+        print(build_number())
+    elif command == 'policy':
+        policy(plistlib.loads(Path(args[0]).read_bytes()))
     elif command == 'context':
         context(os.environ)
         reviewed(os.environ['RELEASE_COMMIT'])

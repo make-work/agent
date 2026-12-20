@@ -91,6 +91,10 @@ if (( makework )); then
     EXPECTED_SIGNING_MODE='makework-developer-id'
     EXPECTED_PROVISIONING_PROFILE_APPLICATION_IDENTIFIER="$SIGNING_TEAM_ID.$BUNDLE_ID"
     plutil -replace CFBundleIdentifier -string "$BUNDLE_ID" "$APP_BUNDLE/Contents/Info.plist"
+    if [[ ${GITHUB_ACTIONS:-} == true ]]; then
+        ci_build=$(python3 -I "$SCRIPT_DIR/makework_artifact.py" build-number)
+        plutil -replace CFBundleVersion -string "$ci_build" "$APP_BUNDLE/Contents/Info.plist"
+    fi
 fi
 
 rm -rf "$STAGED_SPARKLE_FRAMEWORK"

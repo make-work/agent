@@ -118,7 +118,10 @@ PY
     unset auth
     # Both fields are canonical or allowlisted. Never copy Apple text into public logs.
     printf '{"id": "%s", "status": "%s"}\n' "$identifier" "$status"
-    if [[ $status == Timeout ]]; then exit 124; fi
+    if [[ $status == Timeout ]]; then
+        printf 'timeout_submission_id=%s\n' "$identifier" >> "${GITHUB_OUTPUT:?}"
+        exit 124
+    fi
     if (( log_result != 0 )); then exit "$log_result"; fi
     if [[ -s $private/issues.json ]]; then
         python3 -I -B - "$private/issues.json" "$identifier" <<'PY'

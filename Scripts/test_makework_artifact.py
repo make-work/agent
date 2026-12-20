@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Offline policy and boundary checks. All security, CLI and network interfaces are fake."""
+"""Offline policy checks with disposable Sparkle keys, fake Apple services and local Git."""
 import base64
 import datetime
 import hashlib
@@ -20,10 +20,14 @@ if __name__ == '__main__' and sys.flags.isolated:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import makework_artifact as mw
+import makework_updates as up
 import setup_makework_signing as setup
 import write_app_artifact_manifest as manifest
 
 
+TEMPLATE = plistlib.loads((mw.ROOT / 'AppBundle/Info.plist.template').read_bytes())
+
+@patch.dict(os.environ, GITHUB_ACTIONS='false')
 class SigningTests(unittest.TestCase):
     def test_compiled_policy_parity(self):
         policy = (mw.ROOT / 'Sources/RepoPromptSecureStorage/RuntimeCodeSigningPolicy.swift').read_text()
@@ -70,13 +74,40 @@ class SigningTests(unittest.TestCase):
                 with self.assertRaises(SystemExit):
                     mw.context({**env, key: 'bad'})
 
+    def test_build_and_plist_delta(self):
+        for number, expected in [('1','45'), ('9955','9999')]:
+            with patch.dict(os.environ, GITHUB_RUN_NUMBER=number): self.assertEqual(mw.build_number(), expected)
+        for bad in ('', '0', '01', '1\n', '１', '9956', '-1', '+1'):
+            with patch.dict(os.environ, GITHUB_RUN_NUMBER=bad), self.assertRaises(SystemExit): mw.build_number()
+        rp = json.loads((mw.SCRIPTS/'apple_identity_policy.json').read_bytes())['sparkle']
+        for key, val in [('SUPublicEDKey','REPLACE_ME'), ('SUPublicEDKey',rp['sparklePublicEdDSAValue']), ('SUFeedURL',rp['stableFeedURL']),
+                         ('LSMinimumSystemVersion',14), ('SUSignedFeedFailureExpirationInterval',False), ('SURequireSignedFeed',1)]:
+            with self.assertRaises(SystemExit): mw.policy({**TEMPLATE,key:val})
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, GITHUB_ACTIONS='true', GITHUB_RUN_NUMBER='7'):
+            stage = Path(tmp)/'input'
+            stage.write_bytes(b'stage')
+            def fake(tool, *args, **kwargs):
+                if tool == 'python3' and args[0] == mw.SCRIPTS/'extract_staged_release.py':
+                    info = args[2]/mw.APP/'Contents/Info.plist'
+                    info.parent.mkdir(parents=True)
+                    info.write_bytes(plistlib.dumps(dict(TEMPLATE, CFBundleVersion='44')))
+                elif str(tool).endswith('sign_staged_release.sh'):
+                    info = Path(kwargs['env']['REPOPROMPT_RELEASE_SOURCE_ROOT'])/mw.APP/'Contents/Info.plist'
+                    info.write_bytes(plistlib.dumps(dict(TEMPLATE, CFBundleIdentifier=mw.BUNDLE, CFBundleVersion='51',
+                        RepoPromptSigningMode='makework-developer-id', RepoPromptDebugSecureStorageBackend='keychain', **extra)))
+            with patch.object(mw,'reviewed'), patch.object(mw,'context'), patch.object(mw,'run',fake):
+                extra = {}
+                mw.process(stage,'sha',mw.digest(stage),Path(tmp)/'out')
+                extra['Unexpected'] = True
+                with self.assertRaisesRegex(SystemExit,'unexpected plist'): mw.process(stage,'sha',mw.digest(stage),Path(tmp)/'out')
+
     def test_unsigned_metadata_and_extra_code(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(mw, 'run'), patch.object(mw, 'output', return_value=b'arm64'), \
                 patch.object(subprocess, 'check_output', return_value=b'Signature=adhoc\n'):
             app = Path(tmp)
             (app / 'Contents').mkdir()
             info = app / 'Contents/Info.plist'
-            info.write_bytes(plistlib.dumps(dict(RepoPromptSigningMode='release-candidate-adhoc',
+            info.write_bytes(plistlib.dumps(dict(TEMPLATE, RepoPromptSigningMode='release-candidate-adhoc',
                                                  RepoPromptIdentityMigrationPhase='disabled', RepoPromptSentryDSN='')))
             mw.candidate(app)
             with patch.object(subprocess, 'check_output', side_effect=[b'Signature=adhoc', b'Authority=other']):
@@ -223,12 +254,15 @@ class SigningTests(unittest.TestCase):
                 elif tool == mw.SCRIPTS / 'write_app_artifact_manifest.py' and args[0] == 'write':
                     self.assertEqual(umask, 0o022)
                     output = args[args.index('--output') + 1]
-                    output.write_bytes(b'synthetic manifest')
+                    bundle = dict(identifier=mw.BUNDLE, build_number='51', marketing_version=mw.marketing(), signing_mode='makework-developer-id',
+                                  architecture_policy='host-native', architectures=['arm64'], telemetry_enabled=False)
+                    output.write_text(json.dumps(dict(bundle=bundle)))
                     output.chmod(0o666 & ~umask)
                 elif tool == mw.SCRIPTS / 'smoke_packaged_mcp_roundtrip.sh':
                     self.assertEqual(env['REPOPROMPT_EXPECTED_ARCHITECTURES'], 'arm64')
+                    self.assertEqual(json.loads(args[-1].read_bytes())['bundle']['build_number'], '51')
                     smoke.append(args[-1])
-            with patch.object(mw, 'run', run):
+            with patch.object(mw, 'run', run), patch.dict(os.environ, GITHUB_ACTIONS='true', GITHUB_RUN_NUMBER='7'):
                 previous = os.umask(0o077)
                 try:
                     mw.finish(app, root, dict(status='Accepted', id=str(uuid.uuid4())))
@@ -244,6 +278,8 @@ class SigningTests(unittest.TestCase):
                 mw.distribution_modes(app)
                 receipt = mw.digest(root / 'receipt.json')
                 mw.verify_return(root, 'approved', 'stage', receipt)
+                with patch.dict(os.environ, GITHUB_RUN_NUMBER='8'), self.assertRaisesRegex(SystemExit, 'signed manifest'):
+                    mw.verify_return(root, 'approved', 'stage', receipt)
                 extra = root / 'unexpected.log'
                 extra.touch()
                 with self.assertRaisesRegex(SystemExit, 'unexpected files'):
@@ -333,12 +369,12 @@ class SigningTests(unittest.TestCase):
             sha = mw.digest(root / mw.DMG)
             (root / 'receipt.json').write_text(json.dumps(dict(commit='abcd' * 10, dmg=sha)))
             self.assertEqual(mw.release_tag(root, ''), 'v1.2.3-b42-abcdabcd')
-            for invalid in ('-bad', 'a/b', 'a..b', 'a.lock', 'a.', 'a' * 65, 'a\n', 'a$(id)', 'a"'):
+            for invalid in ('TiP-1', 'HEAD', 'deadbeef', 'FETCH_HEAD', '-bad', 'a/b', 'a..b', 'a.lock', 'a.', 'a' * 65, 'a\n', 'a$(id)', 'a"'):
                 with self.assertRaisesRegex(SystemExit, 'invalid release tag'):
                     mw.render_cask(root, invalid)
             cask = mw.render_cask(root, 'v1.0_test-1')
             self.assertEqual(cask, mw.render_cask(root, 'v1.0_test-1'))
-            for line in ('version "v1.0_test-1"', f'sha256 "{sha}"', 'depends_on arch: :arm64',
+            for line in ('auto_updates true', 'version "v1.0_test-1"', f'sha256 "{sha}"', 'depends_on arch: :arm64',
                          'https://github.com/make-work/agent/releases/download/#{version}/MakeWork-Agent-arm64.dmg',
                          'app "RepoPrompt CE.app"'):
                 self.assertIn(line, cask)
@@ -416,46 +452,45 @@ esac''',
                 self.assertFalse(list(root.glob('makework.*')))
             self.assertEqual((root / 'events').read_text().splitlines(), ['restored', 'deleted'] * 2)
 
-    def test_only_two_manual_workflows_and_status_uses_only_notary_secrets(self):
+    def test_release_custody(self):
         workflows = mw.ROOT / '.github/workflows'
-        self.assertEqual(sorted(p.name for p in workflows.iterdir()), ['makework-notary-status.yml', 'makework-qa.yml'])
-        status = (workflows / 'makework-notary-status.yml').read_text()
-        self.assertIn('on:\n  workflow_dispatch:\n    inputs:\n      submission_id:', status)
-        self.assertIn('        required: true\n        type: string\n\npermissions:\n  contents: read', status)
-        self.assertIn("if: github.event_name == 'workflow_dispatch' && github.repository == 'make-work/agent' && "
-                      "github.ref == 'refs/heads/main' && github.ref_protected", status)
-        self.assertIn('runs-on: macos-26\n    timeout-minutes: 15\n    environment: makework-signing', status)
-        self.assertIn('actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd', status)
-        self.assertIn('ref: ${{ github.sha }}\n          persist-credentials: false', status)
-        self.assertEqual(status.count('uses:'), 1)
-        self.assertEqual(status.count('run:'), 1)
-        self.assertIn('run: bash Scripts/makework_ci.sh notary-status', status)
-        self.assertEqual(status.count('inputs.'), 1)
-        self.assertIn('SUBMISSION_ID: ${{ inputs.submission_id }}', status)
-        self.assertEqual(set(re.findall(r'secrets\.(\w+)', status)), set(setup.NAMES[3:]))
-        self.assertNotRegex(status, r'(?i)p12|provision|developer_id|stage_sha|upload-artifact|: write|pull_request|push:')
-
-    def test_qa_workflow_has_one_protected_job(self):
-        workflows = mw.ROOT / '.github/workflows'
+        self.assertEqual([p.name for p in workflows.iterdir()], ['makework-qa.yml'])
         workflow = (workflows / 'makework-qa.yml').read_text()
+        self.assertNotIn('prerelease', workflow.lower())
         build, rest = workflow.split('\n  sign:\n')
-        sign, rest = rest.split('\n  qualify:\n')
+        sign, rest = rest.split('\n  sign_updates:\n')
+        updates, rest = rest.split('\n  qualify:\n')
         qualify, publish = rest.split('\n  publish:\n')
         self.assertIn('on:\n  workflow_dispatch:\n    inputs:\n      clean_cache:', build)
         self.assertIn('permissions:\n  contents: read', build)
-        for gate in ("github.repository == 'make-work/agent'", "github.ref == 'refs/heads/main'", 'github.ref_protected'):
-            self.assertIn(gate, build)
-            self.assertIn(gate, sign)
+        for job in (build, sign, updates, publish):
+            for gate in ("github.event_name == 'workflow_dispatch'", "github.repository == 'make-work/agent'", "github.ref == 'refs/heads/main'", 'github.ref_protected'):
+                self.assertIn(gate, job.split('runs-on:')[0])
+        status = sign.split('Diagnose a client timeout')[1].split('- id: receipt')[0]
+        self.assertIn('failure() && !cancelled()', status)
+        self.assertIn('timeout-minutes: 15', status)
+        self.assertIn('makework_ci.sh notary-status', status)
+        self.assertEqual(set(re.findall(r'secrets\.(\w+)', status)), set(setup.NAMES[3:]))
+        for step in ('app_notary', 'dmg_notary'):
+            self.assertIn('steps.' + step + '.outputs.timeout_submission_id', status)
         self.assertIn('needs: build', sign)
         self.assertIn('timeout-minutes: 220\n', sign)
-        self.assertIn('needs: [build, sign]', qualify)
-        self.assertIn('if: success() && needs.build.outputs.artifact != \'\'', sign)
-        self.assertIn('if: success() && needs.sign.outputs.artifact != \'\'', qualify)
+        self.assertIn('needs: [build, sign]', updates)
+        self.assertIn('success() && inputs.publish_release', updates)
+        self.assertIn('needs: [build, sign, sign_updates]', qualify)
+        self.assertIn("!cancelled() && needs.build.result == 'success' && needs.sign.result == 'success'", qualify)
+        self.assertIn("!inputs.publish_release && needs.sign_updates.result == 'skipped'", qualify)
+        self.assertIn("needs.sign_updates.result == 'success'", qualify)
+        for output in ('artifact', 'digest'):
+            self.assertIn(f"needs.sign_updates.outputs.{output} != ''", qualify)
         self.assertNotIn('always()', workflow)
         self.assertNotIn('continue-on-error', workflow)
         self.assertNotIn('overwrite:', workflow)
         self.assertIn('artifact-ids: ${{ needs.build.outputs.artifact }}', sign)
-        self.assertIn('artifact-ids: ${{ needs.sign.outputs.artifact }}', qualify)
+        self.assertIn('artifact-ids: ${{ needs.sign.outputs.artifact }}', updates)
+        self.assertIn('- *transfer', qualify)
+        self.assertIn('artifact-ids: ${{ needs.sign_updates.outputs.artifact }}', qualify)
+        self.assertIn('- *xml', publish)
         self.assertIn('artifact: ${{ steps.upload.outputs.artifact-id }}', sign)
         self.assertIn('receipt: ${{ steps.receipt.outputs.hash }}', sign)
         self.assertIn('hash=$(shasum -a 256 "$RUNNER_TEMP/return/receipt.json"', sign)
@@ -466,25 +501,30 @@ esac''',
         self.assertIn('STAGE_SHA256: ${{ needs.build.outputs.digest }}', sign)
         self.assertEqual(qualify.count('STAGE_SHA256: ${{ needs.build.outputs.digest }}'), 2)
         self.assertEqual(qualify.count('RECEIPT_SHA256: ${{ needs.sign.outputs.receipt }}'), 2)
-        self.assertEqual(qualify.count('"$GITHUB_SHA" "$STAGE_SHA256" "$RECEIPT_SHA256"'), 2)
-        self.assertLess(qualify.index('artifact.py qualify'), qualify.index('artifact.py verify-return'))
-        self.assertLess(qualify.index('artifact.py verify-return'), qualify.index('upload-artifact'))
-        self.assertEqual(workflow.count('environment:'), 1)
+        self.assertLess(qualify.index('updates.py verify'), qualify.index('artifact.py qualify'))
+        self.assertLess(qualify.index('artifact.py qualify'), qualify.index('updates.py recheck'))
+        self.assertLess(qualify.index('updates.py recheck'), qualify.index('upload-artifact'))
+        self.assertEqual(workflow.count('environment:'), 3)
+        for job, name, secret in [(updates, 'sparkle-signing', 'SPARKLE_SEED'), (publish, 'updates-publish', 'UPDATES_TOKEN')]:
+            self.assertIn('environment: makework-' + name, job)
+            self.assertIn('runs-on: macos-26', job)
+            self.assertEqual(set(re.findall(r'secrets\.(\w+)', job)), {'MAKEWORK_' + secret})
+            self.assertNotRegex(job, r'smoke|hdiutil|stapler|artifact.py (check|qualify)')
         self.assertIn('environment: makework-signing', sign)
         self.assertNotIn('secrets.', build + qualify)
         self.assertEqual(set(re.findall(r'secrets\.(\w+)', sign)), set(setup.NAMES))
         self.assertLess(sign.index('makework_artifact.py check'), sign.index('secrets.'))
         self.assertNotIn('setup_makework_signing.py', workflow)
-        self.assertNotIn(': write', build + sign + qualify)
-        self.assertNotIn('secrets.', publish)
-        self.assertIn('needs: [build, sign, qualify]', publish)
-        self.assertIn("if: success() && github.ref == 'refs/heads/main' && inputs.publish_release == true", publish)
+        self.assertNotIn(': write', build + sign + updates + qualify)
+        self.assertIn('needs: [build, sign, sign_updates, qualify]', publish)
+        self.assertIn('inputs.publish_release &&', publish)
+        self.assertIn('cancel-in-progress: false', publish)
         self.assertIn('artifact-ids: ${{ needs.qualify.outputs.artifact }}', publish)
         self.assertIn('STAGE_SHA256: ${{ needs.build.outputs.digest }}', publish)
         self.assertIn('RECEIPT_SHA256: ${{ needs.sign.outputs.receipt }}', publish)
-        self.assertLess(publish.index('artifact.py verify-return'), publish.index('gh api'))
-        self.assertLess(publish.index('gh api'), publish.index('gh release create'))
-        self.assertIn('--verify-tag', publish)
+        self.assertEqual(re.findall(r'updates.py (\w+)', publish), ['inspect','reserve','release','advance'])
+        for step in publish.split('\n      - '):
+            self.assertFalse('github.token' in step and 'secrets.' in step)
         self.assertIn('contents: write', publish)
         self.assertIn('artifact.py render-cask', publish)
         self.assertLess(sign.index('ci.sh sign-dmg'), sign.index('ci.sh notarize-dmg'))
@@ -494,49 +534,23 @@ esac''',
             self.assertRegex(ref, r'^actions/[\w-]+(?:/(?:restore|save))?@[a-f0-9]{40}$')
 
 
-    def test_publish_refuses_existing_tags_and_only_uploads_qualified_assets(self):
-        workflow = (mw.ROOT / '.github/workflows/makework-qa.yml').read_text()
-        script = workflow.split('  publish:\n', 1)[1].split('        run: |\n')[-1].split('      - uses:', 1)[0]
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            (root / 'return').mkdir()
-            (root / 'make-work-agent.rb').write_text('fixture')
-            gh = root / 'gh'
-            gh.write_text('#!/bin/bash\necho "$@" >> "$RUNNER_TEMP/events"\nif [[ $1 == api ]]; then exit "$RESULT"; fi\n')
-            gh.chmod(0o755)
-            for code in (1, 0):
-                events = root / 'events'
-                events.write_text('')
-                result = subprocess.run(['/bin/bash', '-c', script], capture_output=True,
-                                        env=dict(PATH=tmp + ':/bin', RUNNER_TEMP=tmp, GITHUB_SHA='b' * 40,
-                                                 GITHUB_STEP_SUMMARY=str(root / 'summary'), TAG='v1',
-                                                 PRERELEASE='true', RESULT=str(code)))
-                self.assertEqual(result.returncode, code, result.stderr)
-                calls = events.read_text().splitlines()
-                self.assertIn('ref=refs/tags/v1 -f sha=' + 'b' * 40, calls[0])
-                if code:
-                    self.assertEqual(len(calls), 1)
-                else:
-                    self.assertIn('release create v1 --repo make-work/agent --verify-tag --prerelease=true', calls[1])
-                    self.assertEqual(calls[1].split()[-4:], [mw.DMG, mw.ZIP, 'SHA256SUMS', mw.MANIFEST])
-                    self.assertIn('fixture', (root / 'summary').read_text())
-
     def test_cache_is_confined_to_the_credential_free_build(self):
         path = mw.ROOT / '.github/workflows/makework-qa.yml'
         # macOS ships Ruby's YAML parser. YAML 1.1 reads the key 'on' as true.
         workflow = json.loads(subprocess.check_output([
-            '/usr/bin/ruby', '-ryaml', '-rjson', '-e', 'puts JSON.generate(YAML.safe_load(File.read(ARGV[0])))', path]))
+            '/usr/bin/ruby', '-ryaml', '-rjson', '-e', 'puts JSON.generate(YAML.safe_load(File.read(ARGV[0]), aliases: true))', path]))
         trigger = workflow.get('on', workflow.get('true'))
         self.assertEqual(set(trigger), {'workflow_dispatch'})
         inputs = trigger['workflow_dispatch']['inputs']
         self.assertIs(inputs['publish_release']['default'], False)
-        self.assertIs(inputs['prerelease']['default'], True)
+        self.assertEqual(set(inputs), {'publish_release', 'clean_cache', 'release_tag'})
         self.assertEqual(inputs['release_tag']['default'], '')
         clean = inputs['clean_cache']
         self.assertEqual(clean['type'], 'boolean')
         self.assertIs(clean['default'], False)
         jobs = workflow['jobs']
         steps = jobs['build']['steps']
+        self.assertEqual((steps[0]['if'], steps[0]['run']), ('inputs.publish_release', 'exit 1'))
         caches = [(job, step) for job, config in jobs.items() for step in config['steps']
                   if step.get('uses', '').lower().startswith('actions/cache')]
         pin = '55cc8345863c7cc4c66a329aec7e433d2d1c52a9'
@@ -577,9 +591,11 @@ esac''',
     def test_public_transfers_have_fixed_files_names_and_retention(self):
         workflow = (mw.ROOT / '.github/workflows/makework-qa.yml').read_text()
         build, rest = workflow.split('\n  sign:\n')
-        sign, rest = rest.split('\n  qualify:\n')
+        sign, rest = rest.split('\n  sign_updates:\n')
+        updates, rest = rest.split('\n  qualify:\n')
         qualify, publish = rest.split('\n  publish:\n')
-        self.assertEqual(workflow.count('actions/upload-artifact@'), 4)
+        self.assertEqual(workflow.count('actions/upload-artifact@'), 5)
+        self.assertIn('path: ${{ runner.temp }}/xml/appcast.xml\n          if-no-files-found: error\n          retention-days: 7', updates)
         self.assertIn('path: ${{ runner.temp }}/stage.zip', build)
         self.assertEqual(mw.ZIP, 'MakeWork-signed.zip')
         self.assertEqual(mw.MANIFEST, 'RepoPrompt-artifact-manifest.json')
@@ -595,6 +611,149 @@ esac''',
                 ])
         self.assertNotIn('MakeWork-QA-', sign)
 
+
+class UpdateTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.record = dict(build=51, tag='v1', runId='1', qaId='2', xmlId='3', commit='a'*40, predecessor='c'*40,
+            stageSha256='b'*64, receiptSha256='d'*64, assets={n:dict(size=1, sha256=hashlib.sha256(b'x').hexdigest()) for n in up.FILES})
+
+    def test_dispatch_and_recheck(self):
+        event = self.root/'event'
+        with patch.dict(os.environ, GITHUB_ACTIONS='true', GITHUB_REPOSITORY=up.SOURCE, GITHUB_REF='refs/heads/main', GITHUB_REF_PROTECTED='true',
+                GITHUB_EVENT_NAME='workflow_dispatch', GITHUB_RUN_NUMBER='7', GITHUB_SHA='a'*40, GITHUB_EVENT_PATH=str(event), RUNNER_TEMP=str(self.root),
+                PREDECESSOR='c'*40, STAGE_SHA256='s', RECEIPT_SHA256='r', XML_SHA256='0'*64), patch.object(up,'api',return_value=None), \
+                patch.object(up,'main_ref',return_value='a'*40), patch.object(up,'snapshot',return_value=('c'*40,)), patch.object(up,'emit') as emit:
+            for pub in (False,'false',True,'true'):
+                event.write_text(json.dumps(dict(inputs=dict(publish_release=pub, clean_cache=pub, release_tag='v1'))))
+                os.environ['GH_TOKEN'] = 'fixture'
+                up.main('preflight')
+                emit.assert_called_with('predecessor', 'c'*40 if pub in (True,'true') else '')
+            xml = self.root/'xml'/up.XML
+            xml.parent.mkdir()
+            xml.write_bytes(b'changed')
+            with patch.object(mw,'verify_return') as receipt, patch.object(mw,'output',return_value=b'1'), self.assertRaisesRegex(SystemExit,'XML transfer'):
+                up.main('recheck')
+            receipt.assert_called_once()
+            for bad in [{}, dict(publish_release=False, prerelease=False), dict(publish_release=False, release_tag=1),
+                        *(dict(publish_release=v) for v in (0,1,None,'TRUE',''))]:
+                event.write_text(json.dumps(dict(inputs=bad)))
+                with self.assertRaisesRegex(SystemExit,'dispatch inputs'): up.main('preflight')
+            event.write_text('{"inputs":{"publish_release":true,"publish_release":false}}')
+            with self.assertRaisesRegex(SystemExit,'duplicate'): up.main('preflight')
+
+    @unittest.skipUnless(sys.platform == 'darwin', 'CryptoKit')
+    def test_disposable_signatures(self):
+        helper = ['xcrun','swift',mw.SCRIPTS/'derive_sparkle_public_key.swift']
+        for args, data in [([],b'canary'), (['-','canary'],b''), ([self.root/'canary'],b''), (['-'],b'canary!'),
+                           (['-'],b'canaryAA'), (['-'],b'canary'+b'A'*36+b'B='), (['-'],b'canary'+b' '*1024)]:
+            p = subprocess.run(helper+args, input=data, capture_output=True)
+            self.assertEqual((p.returncode,p.stdout),(1,b''))
+            self.assertNotIn(b'canary',p.stderr)
+        seed = base64.b64encode(os.urandom(32))
+        archive, xml = self.root/mw.ZIP, self.root/'xml'/up.XML
+        with zipfile.ZipFile(archive,'w') as z: z.writestr('fixture','abc')
+        key = subprocess.check_output(helper+['-'],input=seed).decode().strip()
+        args = ('v1',51,archive.stat().st_size,archive,'1.0-rc_1','Thu, 01 Jan 1970 00:00:00 GMT')
+        with patch.object(mw,'PUBLIC_KEY',key), patch.object(up,'emit'):
+            up.sign(seed,archive,xml,*args[:2],*args[4:])
+            data = xml.read_bytes()
+            up.verify(data,*args)
+            up.verify(data,*args[:3])
+            prefix = data.split(b'<!--')[0]
+            for bad in (data+b'x',data+data,data.replace(b'length: ',b'length: 0'),b'x'*up.LIMIT+data):
+                with self.assertRaisesRegex(SystemExit,'framing'): up.verify(bad,*args)
+            for old, new in [(b'github.com',b'evil.test'),(b'<item>',b'<item/><item>'),(b'<item>',b'<item><sparkle:channel>tip</sparkle:channel>'),
+                             (b'<rss',b'<!DOCTYPE rss [<!ENTITY x "x">]><rss'),(b'pubDate',b'other'),(b'edSignature',b'other')]:
+                xml.write_bytes(prefix.replace(old,new))
+                subprocess.run([mw.ROOT/'Vendor/Sparkle/bin/sign_update','--ed-key-file','-','--disable-signing-warning',xml],input=seed,capture_output=True,check=True)
+                with self.assertRaises(SystemExit): up.verify(xml.read_bytes(),*args[:3])
+            with patch.object(mw,'run',lambda *cmd: subprocess.run(cmd,check=True,capture_output=True)):
+                with patch.object(mw,'PUBLIC_KEY',base64.b64encode(os.urandom(32)).decode()), self.assertRaises(subprocess.CalledProcessError): up.verify(data,*args)
+                with self.assertRaises(subprocess.CalledProcessError): up.verify(data.replace(b'github',b'githux'),*args)
+                archive.write_bytes(b'changed')
+                with self.assertRaises(subprocess.CalledProcessError): up.verify(data,*args)
+
+    def test_reservation_history(self):
+        run, record = subprocess.check_output, self.record
+        def git(*args):
+            return run(['git','-c','core.hooksPath=/dev/null','-c','user.name=fixture','-c','user.email=test@example.invalid',*args],cwd=self.root).decode().strip()
+        def local(cmd, **kw):
+            return run([str(self.root) if str(a).startswith('https://') else a for a in cmd],stderr=subprocess.DEVNULL,**kw)
+        git('init','-q','-b','main')
+        state = dict(schema=1,highWater=44,stable=None,pending=None)
+        def save():
+            (self.root/'state.json').write_text(json.dumps(state))
+            git('add','.')
+            git('commit','-qm','metadata')
+            return git('rev-parse','HEAD')
+        start = record['predecessor'] = save()
+        feed = self.root/up.STABLE
+        with patch.object(subprocess,'check_output',local), patch.object(up,'GENESIS',start), patch.object(up,'verify'):
+            self.assertEqual(up.snapshot(51)[0],start)
+            with patch.object(up,'GENESIS','0'*40), self.assertRaises(subprocess.CalledProcessError): up.snapshot(51)
+            with self.assertRaises(SystemExit): up.snapshot(51,'f'*40)
+            with patch.object(up,'api',return_value=dict(full_name=up.META,id=123)), self.assertRaises(SystemExit): up.metadata(start,state,'new',record,feed,False)
+            with patch.multiple(up,token='expired',repo=up.META,create=True), patch.object(up.http,'open',side_effect=up.HTTPError('',403,'denied',{},None)), self.assertRaises(up.HTTPError):
+                up.metadata(start,state,'new',record,feed,False)
+            replies = [dict(full_name=up.META,id=1504312782),dict(object=dict(sha=start)),dict(tree=dict(sha='base')),dict(sha='tree'),dict(sha='child'),OSError()]
+            with patch.object(up,'api',side_effect=replies) as api, self.assertRaises(OSError): up.metadata(start,state,'new',record,feed,False)
+            self.assertEqual(api.call_args.args,('/git/refs/heads/main','PATCH',dict(sha='child',force=False)))
+            save()
+            self.assertEqual(up.snapshot(51,start,record)[2],'resume')
+            with self.assertRaises(SystemExit): up.snapshot(51,start,dict(record,qaId='4'))
+            state.update(pending=None)
+            save()
+            self.assertEqual(up.snapshot(52)[2],'new')
+            for n in (45,50,51):
+                with self.assertRaises(SystemExit): up.snapshot(n)
+            feed.parent.mkdir()
+            feed.write_bytes(b'x')
+            state.update(stable=record)
+            save()
+            head, done, mode = up.snapshot(51,start,record)
+            self.assertEqual(mode,'completed')
+            with patch.object(up,'api',side_effect=[replies[0],dict(object=dict(sha=head))]) as api, patch.object(up.http,'open',return_value=feed.open('rb')):
+                up.metadata(head,done,mode,record,feed,True)
+                self.assertEqual([call.args for call in api.call_args_list], [(),('/git/ref/heads/main',)])
+            feed.unlink()
+            state.update(stable=None)
+            save()
+            with self.assertRaisesRegex(SystemExit,'missing stable'): up.snapshot(52)
+
+    def test_release_recovery(self):
+        record, paths, drafts, writes = self.record, {n:self.root/n for n in up.FILES}, [], []
+        for path in paths.values(): path.write_bytes(b'x')
+        def api(path, method='GET', data=None, **kwargs):
+            if method != 'GET': writes.append(path)
+            if path.startswith('/git/ref/heads/'): return None
+            if path.startswith('/git/ref/tags/'): return dict(object=dict(type='commit',sha=record['commit']))
+            if '?per_page' in path: return [dict(tag_name='old',body='')]*100 if path.endswith('=1') else drafts
+            if path == '/releases': drafts.append(dict(data,id=1,assets=[],immutable=False))
+            if '?name=' in path:
+                if len(drafts[0]['assets']) == 1 and interrupt: raise OSError()
+                drafts[0]['assets'].append(dict(name=data.name,size=1,digest='sha256:'+mw.digest(data),state='uploaded'))
+            if method == 'PATCH': drafts[0].update(data,immutable=True)
+            return drafts[0]
+        publish = lambda mode: up.source('head',mode,record,paths,True)
+        with patch.object(up,'api',api), patch.object(up,'main_ref',return_value=record['commit']), patch.object(up,'snapshot',return_value=('head',)), patch.object(up,'download') as get:
+            with patch.object(up,'main_ref',return_value='stale'), self.assertRaises(SystemExit): publish('resume')
+            interrupt = True
+            with self.assertRaises(OSError): publish('resume')
+            interrupt, draft = False, drafts[0]
+            drafts.append(draft)
+            with self.assertRaises(SystemExit): publish('resume')
+            drafts.pop()
+            with patch.dict(draft,body='foreign'), self.assertRaises(SystemExit): publish('resume')
+            for bad in [dict(state='starter'),dict(digest=None),dict(size=2),dict(name='receipt.json')]:
+                with patch.dict(draft['assets'][0],bad), self.assertRaises(SystemExit): publish('resume')
+            publish('resume')
+            self.assertEqual((len(writes), len(draft['assets'])), (8,5))
+            writes.clear()
+            for mode in ('resume','completed'): publish(mode)
+            self.assertEqual((writes,get.call_count,draft['prerelease']),([],15,False))
 
 class NotaryTests(unittest.TestCase):
     def setUp(self):
@@ -656,8 +815,13 @@ exit "$RESULT"''',
         env.update(overrides)
         env['EXPECTED_ID'] = env.get('SUBMISSION_ID', self.uuid)
         self.events.write_text('')
+        output = self.root / 'output'
+        output.write_text('')
+        env['GITHUB_OUTPUT'] = str(output)
         result = subprocess.run(['/bin/bash', mw.SCRIPTS / 'makework_ci.sh', ('notarize-dmg' if overrides.get('DMG_TEST') else 'notarize') if submit else 'notary-status'],
                                 env=env, capture_output=True, text=True, timeout=10)
+        timeout = submit and code == 124 and result.stdout
+        self.assertEqual(output.read_text(), 'timeout_submission_id=' + json.loads(result.stdout)['id'] + '\n' if timeout else '')
         self.assertNotIn('synthetic', result.stdout + result.stderr)
         self.assertFalse(list(self.root.glob('makework.*')))
         return result, self.events.read_text().splitlines()
@@ -767,6 +931,26 @@ class SetupTests(unittest.TestCase):
                 'repos/' + setup.REPO + '/collaborators?permission=admin&per_page=100': self.admins,
                 setup.BASE: self.env, setup.BASE + '/deployment-branch-policies': dict(total_count=1, branch_policies=[self.policy]),
                 setup.BASE + '/secrets': dict(total_count=len(self.names), secrets=[dict(name=n) for n in self.names])}[path]
+
+    def test_updates_inventory(self):
+        self.names = list(setup.NAMES)
+        extra = {}
+        for i, (name, secret) in enumerate([('makework-sparkle-signing','MAKEWORK_SPARKLE_SEED'), ('makework-updates-publish','MAKEWORK_UPDATES_TOKEN')], 3):
+            base = f'repos/{setup.REPO}/environments/{name}'
+            extra[base] = dict(self.env, id=i, name=name)
+            extra[base + '/deployment-branch-policies'] = self.api(setup.BASE + '/deployment-branch-policies')
+            extra[base + '/secrets'] = dict(total_count=1, secrets=[dict(name=secret)])
+        check = lambda: setup.main(['--check-updates', 'a'*40])
+        with patch.object(setup, 'api', lambda p: extra[p] if p in extra else self.api(p)), patch.object(setup, 'gh') as gh:
+            check()
+            for bad in [dict(id=i) for i in (0, True, 3)] + [dict(name=setup.ENV), dict(can_admins_bypass=True),
+                        dict(protection_rules=[dict(type='required_reviewers', reviewers=[1])]), dict(deployment_branch_policy={})]:
+                with patch.dict(extra[base], bad), self.assertRaises(SystemExit): check()
+            for names in ([], [secret,secret], [secret,'EXTRA'], ['MAKEWORK_SPARKLE_SEED']):
+                with patch.dict(extra[base+'/secrets'], total_count=len(names), secrets=[dict(name=n) for n in names]), self.assertRaises(SystemExit): check()
+            self.names.clear()
+            with self.assertRaises(SystemExit): check()
+            gh.assert_not_called()
 
     def test_write_cli_requires_local_interactive_terminal_and_full_revision(self):
         sha = 'a' * 40
