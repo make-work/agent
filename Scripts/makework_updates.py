@@ -5,7 +5,9 @@ from contextlib import nullcontext
 from email.utils import formatdate
 from pathlib import Path
 from urllib.error import HTTPError
+from urllib.parse import urlparse
 from urllib.request import HTTPRedirectHandler, Request, build_opener
+from xml.etree import ElementTree
 from xml.sax.saxutils import escape
 
 if __name__ == '__main__':
@@ -18,6 +20,7 @@ GENESIS = 'a439da765d6a6c1ae088dadbb4cbc098988ae9bc'
 XML, STABLE, LIMIT = 'appcast.xml', 'stable/appcast.xml', 1 << 20
 FILES = (ZIP, DMG, MANIFEST, 'SHA256SUMS', XML)
 DOWNLOAD = f'https://github.com/{SOURCE}/releases/download/'
+SPARKLE = 'http://www.andymatuschak.org/xml-namespaces/sparkle'
 ENV = os.environ
 
 def emit(name, value):
@@ -26,7 +29,7 @@ def emit(name, value):
 
 def body(tag, build, size, signature, version, date):
     return f'''<?xml version="1.0" encoding="utf-8"?>
-<rss version="2.0" xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle">
+<rss version="2.0" xmlns:sparkle="{SPARKLE}">
 <channel><title>Make Work Agent</title><item>
 <title>Make Work Agent {escape(version)} ({build})</title>
 <pubDate>{date}</pubDate>
@@ -40,22 +43,32 @@ def body(tag, build, size, signature, version, date):
 def verify(data, tag, build, size, archive=None, version=None, date=None):
     prefix, sep, trailer = data.partition(b'<!-- sparkle-signatures:\n')
     match = re.fullmatch(rb'edSignature: (\S+)\nlength: ([1-9][0-9]*)\n-->\n', trailer)
-    require(len(data) <= LIMIT and sep and b'<!' not in prefix and match and str(len(prefix)).encode() == match[2], 'feed framing')
+    require(len(data) <= LIMIT and sep and b'<!' not in prefix and b'\0' not in prefix and match
+            and str(len(prefix)).encode() == match[2], 'feed framing')
     with tempfile.TemporaryDirectory() as tmp:
         key, xml = Path(tmp)/'key', Path(tmp)/XML
         key.write_text(mw.PUBLIC_KEY)
         xml.write_bytes(prefix)
         verifier = ('xcrun', 'swift', mw.SCRIPTS/'verify_sparkle_signature.swift', key)
         mw.run(*verifier, mw.canonical(match[1].decode(), 64), xml)
-        text = prefix.decode()
-        fields = [re.search(pattern, text) for pattern in (r'sparkle:edSignature="([^"]+)"',
-                  r'<sparkle:shortVersionString>([A-Za-z0-9._-]+)<', r'<pubDate>([^<]+)<')]
-        require(all(fields), 'missing feed fields')
-        signature = fields[0][1]
-        if archive is None:
-            version, date = fields[1][1], fields[2][1]
-        require(prefix == body(tag, build, size, signature, version, date), 'unexpected appcast')
-        if archive:
+        # Historical feeds retain their original OS floor and formatting.
+        try:
+            root = ElementTree.fromstring(prefix.decode())
+        except (UnicodeError, ElementTree.ParseError):
+            require(False, 'malformed appcast')
+        ns = '{' + SPARKLE + '}'
+        item = root.find('channel/item')
+        require(root.tag == 'rss' and len(root.findall('channel')) == 1 and item is not None
+                and root.findall('.//item') == [item] and root.find('.//' + ns + 'channel') is None, 'feed items')
+        version_nodes = item.findall(ns + 'version')
+        enclosure = item.find('enclosure')
+        require(len(version_nodes) == 1 and version_nodes[0].text == str(build) and len(version_nodes[0]) == 0
+                and enclosure is not None and root.findall('.//enclosure') == [enclosure]
+                and enclosure.get('url') == f'{DOWNLOAD}{tag}/{ZIP}' and enclosure.get('length') == str(size)
+                and enclosure.get('type') == 'application/octet-stream' and enclosure.get(ns + 'installationType') == 'application', 'feed enclosure')
+        signature = mw.canonical(enclosure.get(ns + 'edSignature', ''), 64)
+        if archive is not None:
+            require(prefix == body(tag, build, size, signature, version, date), 'unexpected appcast')
             mw.run(*verifier, signature, archive)
 
 def sign(seed, archive, xml, tag, build, version, date):
@@ -85,6 +98,54 @@ def validate(record):
         require(set(asset) == {'size', 'sha256'} and type(asset['size']) is int and asset['size'] > 0
                 and re.fullmatch('[0-9a-f]{64}', asset['sha256']), 'asset record')
 
+def read_state(git, sha):
+    files = {}
+    for entry in git('ls-tree', '-r', '-z', sha).split(b'\0')[:-1]:
+        match = re.fullmatch(rb'100644 blob ([a-f0-9]{40})\t(state\.json|stable/appcast\.xml)', entry)
+        require(match and match[2].decode() not in files, 'metadata tree')
+        files[match[2].decode()] = match[1].decode()
+    require('state.json' in files, 'missing state')
+    state = json.loads(read_blob(git, files['state.json']), object_pairs_hook=unique)
+    require(isinstance(state, dict) and set(state) == {'schema', 'highWater', 'stable', 'pending'}
+            and type(state['schema']) is int and state['schema'] == 1 and type(state['highWater']) is int
+            and mw.FLOOR <= state['highWater'] <= 9999, 'state schema')
+    for slot in ('stable', 'pending'):
+        if state[slot] is not None:
+            validate(state[slot])
+    return state, files.get(STABLE)
+
+def read_blob(git, oid):
+    require(0 < int(git('cat-file', '-s', oid)) <= LIMIT, 'metadata blob size')
+    return git('cat-file', 'blob', oid)
+
+def history(git, head):
+    previous, feed = read_state(git, GENESIS)
+    require(previous == dict(schema=1, highWater=mw.FLOOR, stable=None, pending=None) and feed is None, 'metadata genesis')
+    parent = GENESIS
+    # Each reservation consumes at least one build and permits only one closing commit.
+    limit = 2 * (9999 - mw.FLOOR) + 1
+    chain = git('log', '--first-parent', '--reverse', '--format=%H %P', f'--max-count={limit}', f'{GENESIS}..{head}')
+    for line in chain.decode().splitlines():
+        sha, *parents = line.split()
+        require(parents == [parent], 'nonlinear metadata history')
+        state, current_feed = read_state(git, sha)
+        high, stable, pending = state['highWater'], state['stable'], state['pending']
+        old_high, reserved = previous['highWater'], previous['pending']
+        require(high >= old_high, 'metadata highWater decreased')
+        if reserved is None:
+            require(pending is not None and pending['predecessor'] == parent and pending['build'] == high > old_high
+                    and stable == previous['stable'] and current_feed == feed, 'invalid reservation')
+        elif stable == reserved:
+            require(pending is None and high == old_high and current_feed, 'invalid advancement')
+            xml = read_blob(git, current_feed)
+            require(stable['assets'][XML] == dict(size=len(xml), sha256=hashlib.sha256(xml).hexdigest()), 'stable feed')
+            verify(xml, stable['tag'], high, stable['assets'][ZIP]['size'])
+        else:
+            require(pending is None and stable == previous['stable'] and current_feed == feed, 'invalid abandonment')
+        previous, feed, parent = state, current_feed, sha
+    require(parent == head, 'incomplete metadata history')
+    return previous
+
 def snapshot(build, predecessor='', record=None):
     with tempfile.TemporaryDirectory() as tmp:
         def git(*args):
@@ -94,27 +155,10 @@ def snapshot(build, predecessor='', record=None):
         git('clone', '--bare', '--single-branch', '--branch', 'main', '--no-tags', '--filter=blob:none', f'https://github.com/{META}.git', '.')
         head = git('rev-parse', 'refs/heads/main').decode().strip()
         git('merge-base', '--is-ancestor', GENESIS, head)
-        files = {}
-        for entry in git('ls-tree', '-r', '-z', head).split(b'\0')[:-1]:
-            oid, name = re.fullmatch(r'100644 blob ([a-f0-9]{40})\t(state\.json|stable/appcast\.xml)', entry.decode()).groups()
-            require(name not in files and 0 < int(git('cat-file', '-s', oid)) <= LIMIT, 'metadata tree')
-            files[name] = git('cat-file', 'blob', oid)
-        state = json.loads(files['state.json'], object_pairs_hook=unique)
+        state = history(git, head)
         high, stable, pending = state['highWater'], state['stable'], state['pending']
-        require(set(state) == {'schema','highWater','stable','pending'} and type(state['schema']) is int and state['schema'] == 1
-                and type(high) is int and mw.FLOOR <= high <= 9999, 'state schema')
-        if stable is not None:
-            validate(stable)
-            xml, asset = files[STABLE], stable['assets'][XML]
-            require(stable['build'] <= high and asset == dict(size=len(xml), sha256=hashlib.sha256(xml).hexdigest()), 'stable feed')
-            verify(xml, stable['tag'], stable['build'], stable['assets'][ZIP]['size'])
-        else:
-            require(STABLE not in files and (head == GENESIS or (high > mw.FLOOR and not git('log', '-1', '--format=%H', head, '--', STABLE))), 'missing stable feed')
         if pending is not None:
-            validate(pending)
-            require(record == pending and high == build and (stable is None or stable['build'] < build)
-                    and git('show', '-s', '--format=%P', head).decode().strip() == predecessor
-                    and git('diff-tree', '--no-commit-id', '--name-only', '-r', head) == b'state.json\n', 'foreign reservation')
+            require(record == pending and high == build and pending['predecessor'] == predecessor, 'foreign reservation')
             mode = 'resume'
         elif record and stable == record and high == build:
             mode = 'completed'
@@ -242,7 +286,6 @@ def source(head, mode, record, paths, publish):
 
 def main(action):
     global token, repo
-    seed = ENV.pop('MAKEWORK_SPARKLE_SEED', '').encode()
     repo = META if action in ('reserve', 'advance') else SOURCE
     token = ENV.pop('MAKEWORK_UPDATES_TOKEN' if repo == META else 'GH_TOKEN', '')
     inputs = json.loads(Path(ENV['GITHUB_EVENT_PATH']).read_bytes(), object_pairs_hook=unique)['inputs']
@@ -271,7 +314,10 @@ def main(action):
         snapshot(build, predecessor)
     if action in ('prepare', 'sign'):
         mw.run(mw.SCRIPTS/'verify_sparkle_vendor.sh')
-        return sign(seed, archive, xml, tag, build, version, date) if action == 'sign' else None
+        if action == 'sign':
+            seed = ENV.pop('MAKEWORK_SPARKLE_SEED', '').encode()
+            sign(seed, archive, xml, tag, build, version, date)
+        return
     require(list(xml.parent.iterdir()) == [xml] and not xml.is_symlink() and xml.is_file() and xml.stat().st_size <= LIMIT
             and mw.digest(xml) == ENV['XML_SHA256'], 'XML transfer')
     if action == 'recheck': return
@@ -289,8 +335,19 @@ def main(action):
     require(action in ('inspect', 'release'), 'unknown action')
     source(head, mode, record, paths, action == 'release')
 
-if __name__ == '__main__':
+def cli(action):
     try:
-        main(sys.argv[1])
-    except Exception:
-        sys.exit('Make Work update failed; inspect release evidence before retrying.')
+        main(action)
+    except (Exception, SystemExit) as error:
+        if action == 'sign':
+            sys.exit('Make Work update signing failed.')
+        if isinstance(error, SystemExit):
+            raise
+        detail = type(error).__name__
+        if isinstance(error, HTTPError):
+            # Bodyless HTTPError on Python 3.9 sets filename but not url.
+            detail += f' {error.code} {urlparse(error.filename).path!r}'
+        sys.exit(f'Make Work update failed ({detail}); inspect release evidence before retrying.')
+
+if __name__ == '__main__':
+    cli(sys.argv[1])

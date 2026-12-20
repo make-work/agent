@@ -59,6 +59,7 @@ def canonical(value, size):
 def policy(info):
     upstream = json.loads((SCRIPTS / 'apple_identity_policy.json').read_bytes())['sparkle'].values()
     require(canonical(PUBLIC_KEY, 32) not in upstream and FEED not in upstream, 'upstream Sparkle policy')
+    require(len(set(base64.b64decode(PUBLIC_KEY))) > 1, 'degenerate Sparkle key')
     expected = dict(SUFeedURL=FEED, SUPublicEDKey=PUBLIC_KEY, SUBundleName=FINAL, LSMinimumSystemVersion=MIN_OS,
                     SUVerifyUpdateBeforeExtraction=True, SURequireSignedFeed=True, SUSignedFeedFailureExpirationInterval=0,
                     SUEnableAutomaticChecks=False, SUAutomaticallyUpdate=False, SUAllowsAutomaticUpdates=False)
@@ -70,12 +71,19 @@ def require(ok, reason):
         raise SystemExit(f'Make Work validation failed: {reason}')
 
 
+def child_env():
+    # Filter names before looking up values, including during pre-sign checks.
+    return {key: os.environ[key] for key in os.environ if key != 'MAKEWORK_SPARKLE_SEED'}
+
+
 def run(*args, **kwargs):
+    if 'env' not in kwargs:
+        kwargs['env'] = child_env()
     subprocess.run(args, check=True, cwd=ROOT, **kwargs)
 
 
 def output(*args):
-    return subprocess.check_output(args, cwd=ROOT)
+    return subprocess.check_output(args, cwd=ROOT, env=child_env())
 
 
 def digest(path):
@@ -236,7 +244,7 @@ def process(archive, commit, checksum, destination=None):
         # Keep the outer temporary directory private. App directories inside it
         # must be traversable after installation even with a private caller umask.
         run('python3', SCRIPTS / 'extract_staged_release.py', local, base, 'RepoPrompt', umask=0o022)
-        env = dict(os.environ, REPOPROMPT_APPROVED_SOURCE_ROOT=str(ROOT), REPOPROMPT_RELEASE_SOURCE_ROOT=str(base),
+        env = dict(child_env(), REPOPROMPT_APPROVED_SOURCE_ROOT=str(ROOT), REPOPROMPT_RELEASE_SOURCE_ROOT=str(base),
                    RELEASE_COMMIT=commit)
         if destination is None:
             run(SCRIPTS / 'validate_staged_release.sh', '--makework', env=env)

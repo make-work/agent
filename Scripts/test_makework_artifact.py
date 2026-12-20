@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Offline policy checks with disposable Sparkle keys, fake Apple services and local Git."""
 import base64
+from contextlib import contextmanager
 import datetime
 import hashlib
 import json
@@ -74,6 +75,12 @@ class SigningTests(unittest.TestCase):
                 with self.assertRaises(SystemExit):
                     mw.context({**env, key: 'bad'})
 
+    def test_degenerate_trust_pins(self):
+        for byte in (0, 0x5a):
+            pin = base64.b64encode(bytes([byte]) * 32).decode()
+            with patch.object(mw, 'PUBLIC_KEY', pin), self.assertRaisesRegex(SystemExit, 'degenerate'):
+                mw.policy(dict(TEMPLATE, SUPublicEDKey=pin))
+
     def test_build_and_plist_delta(self):
         for number, expected in [('1','45'), ('9955','9999')]:
             with patch.dict(os.environ, GITHUB_RUN_NUMBER=number): self.assertEqual(mw.build_number(), expected)
@@ -92,8 +99,11 @@ class SigningTests(unittest.TestCase):
                     info.parent.mkdir(parents=True)
                     info.write_bytes(plistlib.dumps(dict(TEMPLATE, CFBundleVersion='44')))
                 elif str(tool).endswith('sign_staged_release.sh'):
-                    info = Path(kwargs['env']['REPOPROMPT_RELEASE_SOURCE_ROOT'])/mw.APP/'Contents/Info.plist'
-                    info.write_bytes(plistlib.dumps(dict(TEMPLATE, CFBundleIdentifier=mw.BUNDLE, CFBundleVersion='51',
+                    env = kwargs['env']
+                    self.assertEqual((env['GITHUB_ACTIONS'], env['GITHUB_RUN_NUMBER']), ('true', '7'))
+                    info = Path(env['REPOPROMPT_RELEASE_SOURCE_ROOT'])/mw.APP/'Contents/Info.plist'
+                    self.assertEqual(plistlib.loads(info.read_bytes())['CFBundleVersion'], '44')
+                    info.write_bytes(plistlib.dumps(dict(TEMPLATE, CFBundleIdentifier=mw.BUNDLE, CFBundleVersion=mw.build_number(),
                         RepoPromptSigningMode='makework-developer-id', RepoPromptDebugSecureStorageBackend='keychain', **extra)))
             with patch.object(mw,'reviewed'), patch.object(mw,'context'), patch.object(mw,'run',fake):
                 extra = {}
@@ -280,6 +290,14 @@ class SigningTests(unittest.TestCase):
                 mw.verify_return(root, 'approved', 'stage', receipt)
                 with patch.dict(os.environ, GITHUB_RUN_NUMBER='8'), self.assertRaisesRegex(SystemExit, 'signed manifest'):
                     mw.verify_return(root, 'approved', 'stage', receipt)
+                manifest_path = root / mw.MANIFEST
+                original = manifest_path.read_bytes()
+                bundle = json.loads(original)['bundle']
+                for key in bundle:
+                    with self.subTest(key=key), self.assertRaisesRegex(SystemExit, 'signed manifest'):
+                        manifest_path.write_text(json.dumps(dict(bundle={**bundle, key: 0 if key == 'telemetry_enabled' else None})))
+                        mw.verify_return(root, 'approved', 'stage', receipt)
+                manifest_path.write_bytes(original)
                 extra = root / 'unexpected.log'
                 extra.touch()
                 with self.assertRaisesRegex(SystemExit, 'unexpected files'):
@@ -644,6 +662,73 @@ class UpdateTests(unittest.TestCase):
             event.write_text('{"inputs":{"publish_release":true,"publish_release":false}}')
             with self.assertRaisesRegex(SystemExit,'duplicate'): up.main('preflight')
 
+    @contextmanager
+    def release_inputs(self):
+        event = self.root / 'event'
+        event.write_text(json.dumps(dict(inputs=dict(publish_release=True, release_tag='v1'))))
+        for name in up.FILES:
+            path = self.root / ('xml' if name == up.XML else 'return') / name
+            path.parent.mkdir(exist_ok=True)
+            path.write_bytes(b'x')
+        r = self.record
+        with patch.dict(os.environ, GITHUB_ACTIONS='true', GITHUB_REPOSITORY=up.SOURCE, GITHUB_REF='refs/heads/main', GITHUB_REF_PROTECTED='true',
+                GITHUB_EVENT_NAME='workflow_dispatch', GITHUB_RUN_NUMBER='7', GITHUB_SHA=r['commit'], GITHUB_EVENT_PATH=str(event), RUNNER_TEMP=str(self.root),
+                PREDECESSOR=r['predecessor'], STAGE_SHA256=r['stageSha256'], RECEIPT_SHA256=r['receiptSha256'], XML_SHA256=r['assets'][up.XML]['sha256'],
+                GITHUB_RUN_ID=r['runId'], QA_ID=r['qaId'], XML_ID=r['xmlId']), patch.object(mw, 'verify_return'), patch.object(up, 'verify'), \
+                patch.object(subprocess, 'check_output', return_value=b'1') as output, patch.object(up,'snapshot') as snapshot:
+            yield output, snapshot
+
+    def test_publish_steps(self):
+        with self.release_inputs() as (_, snapshot), patch.object(up, 'source') as source, patch.object(up, 'metadata') as metadata:
+            def invoke(action, mode, head='head'):
+                snapshot.return_value = ('head', {}, mode)
+                with patch.dict(os.environ, GH_TOKEN='source', MAKEWORK_UPDATES_TOKEN='metadata', EXPECTED_HEAD=head):
+                    up.main(action)
+            for action in ('inspect', 'reserve', 'release', 'advance'):
+                with self.subTest(action=action):
+                    target, other = (source, metadata) if action in ('inspect','release') else (metadata, source)
+                    source.reset_mock()
+                    metadata.reset_mock()
+                    if action != 'inspect':
+                        with self.assertRaisesRegex(SystemExit, 'publication head'): invoke(action, 'resume', 'stale')
+                    if action in ('release','advance'):
+                        with self.assertRaisesRegex(SystemExit, 'publication head'): invoke(action, 'new')
+                    invoke(action, 'new' if action in ('inspect','reserve') else 'resume')
+                    self.assertEqual((up.repo, up.token), (up.SOURCE,'source') if target is source else (up.META,'metadata'))
+                    snapshot.assert_called_with(51, self.record['predecessor'], self.record)
+                    other.assert_not_called()
+                    target.assert_called_once()
+                    self.assertIs(target.call_args.args[-1], action in ('release','advance'))
+
+    def test_seed_lifetime(self):
+        name = 'MAKEWORK_SPARKLE_SEED'
+        with self.release_inputs() as (output, snapshot), patch.object(subprocess,'run') as vendor, patch.object(up,'sign') as signer:
+            os.environ[name] = 'fixture'
+            snapshot.side_effect = OSError()
+            with self.assertRaises(OSError): up.main('sign')
+            self.assertIn(name, os.environ)
+            vendor.assert_not_called()
+            snapshot.side_effect = None
+            vendor.side_effect = OSError()
+            with self.assertRaises(OSError): up.main('sign')
+            self.assertIn(name, os.environ)
+            signer.assert_not_called()
+            vendor.side_effect = None
+            up.main('sign')
+            for call in output.call_args_list + vendor.call_args_list:
+                self.assertNotIn(name, call.kwargs['env'])
+            self.assertNotIn(name, os.environ)
+            self.assertEqual(signer.call_args.args[0], b'fixture')
+
+    def test_diagnostics(self):
+        error = up.HTTPError('https://user:secret@example.org/repos/foo?token=secret',403,'secret',{'secret':'secret'},None)
+        for action, expected in [('sign','signing failed'), ('advance',"HTTPError 403 '/repos/foo'")]:
+            with patch.object(up,'main',side_effect=error), self.assertRaises(SystemExit) as stopped:
+                up.cli(action)
+            self.assertIn(expected, str(stopped.exception))
+            self.assertNotIn('secret', str(stopped.exception))
+            if action == 'sign': self.assertNotIn('HTTPError', str(stopped.exception))
+
     @unittest.skipUnless(sys.platform == 'darwin', 'CryptoKit')
     def test_disposable_signatures(self):
         helper = ['xcrun','swift',mw.SCRIPTS/'derive_sparkle_public_key.swift']
@@ -662,11 +747,19 @@ class UpdateTests(unittest.TestCase):
             data = xml.read_bytes()
             up.verify(data,*args)
             up.verify(data,*args[:3])
+            historical = self.root/'older'/up.XML
+            with patch.object(mw, 'MIN_OS', '13.0'):
+                up.sign(seed, archive, historical, *args[:2], *args[4:])
+            up.verify(historical.read_bytes(), *args[:3])
+            with self.assertRaisesRegex(SystemExit, 'unexpected appcast'):
+                up.verify(historical.read_bytes(), *args)
             prefix = data.split(b'<!--')[0]
             for bad in (data+b'x',data+data,data.replace(b'length: ',b'length: 0'),b'x'*up.LIMIT+data):
                 with self.assertRaisesRegex(SystemExit,'framing'): up.verify(bad,*args)
             for old, new in [(b'github.com',b'evil.test'),(b'<item>',b'<item/><item>'),(b'<item>',b'<item><sparkle:channel>tip</sparkle:channel>'),
-                             (b'<rss',b'<!DOCTYPE rss [<!ENTITY x "x">]><rss'),(b'pubDate',b'other'),(b'edSignature',b'other')]:
+                             (b'<rss',b'<!DOCTYPE rss [<!ENTITY x "x">]><rss'),(b'sparkle:version',b'other'),(b'edSignature',b'other'),
+                             (b'>51<',b'>52<'),(b'application/octet-stream',b'text/plain'),(b'="application"',b'="package"'),
+                             (b'length="',b'length="0'),(b'<enclosure ',b'<enclosure/><enclosure ')]:
                 xml.write_bytes(prefix.replace(old,new))
                 subprocess.run([mw.ROOT/'Vendor/Sparkle/bin/sign_update','--ed-key-file','-','--disable-signing-warning',xml],input=seed,capture_output=True,check=True)
                 with self.assertRaises(SystemExit): up.verify(xml.read_bytes(),*args[:3])
@@ -676,13 +769,15 @@ class UpdateTests(unittest.TestCase):
                 archive.write_bytes(b'changed')
                 with self.assertRaises(subprocess.CalledProcessError): up.verify(data,*args)
 
-    def test_reservation_history(self):
+    @contextmanager
+    def metadata_repo(self):
         run, record = subprocess.check_output, self.record
         def git(*args):
             return run(['git','-c','core.hooksPath=/dev/null','-c','user.name=fixture','-c','user.email=test@example.invalid',*args],cwd=self.root).decode().strip()
         def local(cmd, **kw):
-            return run([str(self.root) if str(a).startswith('https://') else a for a in cmd],stderr=subprocess.DEVNULL,**kw)
+            return run([self.root.as_uri() if str(a).startswith('https://') else a for a in cmd],stderr=subprocess.DEVNULL,**kw)
         git('init','-q','-b','main')
+        git('config','--local','uploadpack.allowFilter','true')
         state = dict(schema=1,highWater=44,stable=None,pending=None)
         def save():
             (self.root/'state.json').write_text(json.dumps(state))
@@ -690,8 +785,43 @@ class UpdateTests(unittest.TestCase):
             git('commit','-qm','metadata')
             return git('rev-parse','HEAD')
         start = record['predecessor'] = save()
-        feed = self.root/up.STABLE
         with patch.object(subprocess,'check_output',local), patch.object(up,'GENESIS',start), patch.object(up,'verify'):
+            yield start, state, save
+
+    def test_lowered_floor_cannot_be_reused(self):
+        with self.metadata_repo() as (_, state, save):
+            state.update(highWater=70, pending=dict(self.record, build=70))
+            save()
+            state.update(highWater=45, pending=None)
+            lowered = save()
+            with self.assertRaisesRegex(SystemExit, 'highWater decreased'):
+                up.snapshot(51)
+            state.update(highWater=50, pending=dict(self.record, build=50, predecessor=lowered))
+            save()
+            state.update(pending=None)
+            save()
+            with self.assertRaisesRegex(SystemExit, 'highWater decreased'):
+                up.snapshot(51)
+
+    def test_invalid_history(self):
+        with self.metadata_repo() as (start, state, save):
+            state.update(highWater=51, pending=dict(self.record, predecessor='f'*40))
+            save()
+            state.update(pending=None)
+            save()
+            with self.assertRaisesRegex(SystemExit, 'invalid reservation'):
+                up.snapshot(52)
+            with patch.object(up, 'read_blob', return_value=b'{"schema":1,"schema":1}'):
+                with self.assertRaisesRegex(SystemExit, 'duplicate JSON keys'): up.snapshot(52)
+            with patch.object(up, 'read_blob', return_value=json.dumps(state)):
+                with self.assertRaisesRegex(SystemExit, 'metadata genesis'): up.snapshot(52)
+            with patch.object(up, 'read_state', return_value=(dict(state, highWater=44), None)):
+                with self.assertRaisesRegex(SystemExit, 'nonlinear'):
+                    up.history(lambda *args: f'head {start} other'.encode(), 'head')
+
+    def test_reservation_history(self):
+        record, feed = self.record, self.root/up.STABLE
+        with self.metadata_repo() as (start, state, save):
             self.assertEqual(up.snapshot(51)[0],start)
             with patch.object(up,'GENESIS','0'*40), self.assertRaises(subprocess.CalledProcessError): up.snapshot(51)
             with self.assertRaises(SystemExit): up.snapshot(51,'f'*40)
@@ -705,15 +835,29 @@ class UpdateTests(unittest.TestCase):
             self.assertEqual(up.snapshot(51,start,record)[2],'resume')
             with self.assertRaises(SystemExit): up.snapshot(51,start,dict(record,qaId='4'))
             state.update(pending=None)
-            save()
+            parent = save()
             self.assertEqual(up.snapshot(52)[2],'new')
             for n in (45,50,51):
                 with self.assertRaises(SystemExit): up.snapshot(n)
+            record = dict(record, predecessor=parent, build=52, tag='v2')
+            state.update(highWater=52, pending=record)
+            reservation = save()
             feed.parent.mkdir()
             feed.write_bytes(b'x')
-            state.update(stable=record)
-            save()
-            head, done, mode = up.snapshot(51,start,record)
+            done = dict(state, stable=record, pending=None)
+            state.update(done)
+            head = save()
+            calls = [replies[0], dict(object=dict(sha=reservation)), replies[2], replies[3], dict(sha=head), {}, dict(object=dict(sha=head))]
+            with patch.object(up,'api',side_effect=calls) as api, patch.object(up.http,'open',return_value=feed.open('rb')) as raw:
+                up.metadata(reservation, dict(done, stable=None, pending=record), 'resume', record, feed, True)
+                tree, commit, ref = [c.args for c in api.call_args_list[3:6]]
+                self.assertEqual(tree[:2], ('/git/trees','POST'))
+                self.assertEqual(tree[2]['base_tree'], 'base')
+                self.assertEqual({f['path']:f['content'] for f in tree[2]['tree']}, {up.STABLE:'x', 'state.json':json.dumps(done, sort_keys=True)+'\n'})
+                self.assertEqual(commit, ('/git/commits','POST',dict(message='Release v2', tree='tree', parents=[reservation])))
+                self.assertEqual(ref, ('/git/refs/heads/main','PATCH',dict(sha=head,force=False)))
+                raw.assert_called_once_with(mw.FEED, timeout=30)
+            head, done, mode = up.snapshot(52,parent,record)
             self.assertEqual(mode,'completed')
             with patch.object(up,'api',side_effect=[replies[0],dict(object=dict(sha=head))]) as api, patch.object(up.http,'open',return_value=feed.open('rb')):
                 up.metadata(head,done,mode,record,feed,True)
@@ -721,15 +865,21 @@ class UpdateTests(unittest.TestCase):
             feed.unlink()
             state.update(stable=None)
             save()
-            with self.assertRaisesRegex(SystemExit,'missing stable'): up.snapshot(52)
+            with self.assertRaisesRegex(SystemExit,'invalid reservation'): up.snapshot(53)
 
     def test_release_recovery(self):
         record, paths, drafts, writes = self.record, {n:self.root/n for n in up.FILES}, [], []
+        tag = dict(object=dict(type='commit',sha=record['commit']))
         for path in paths.values(): path.write_bytes(b'x')
         def api(path, method='GET', data=None, **kwargs):
+            nonlocal tag
             if method != 'GET': writes.append(path)
             if path.startswith('/git/ref/heads/'): return None
-            if path.startswith('/git/ref/tags/'): return dict(object=dict(type='commit',sha=record['commit']))
+            if path.startswith('/git/ref/tags/'): return tag
+            if path == '/git/refs':
+                self.assertEqual((method, data), ('POST', dict(ref='refs/tags/v1', sha=record['commit'])))
+                tag = dict(object=dict(type='commit',sha=data['sha']))
+                return tag
             if '?per_page' in path: return [dict(tag_name='old',body='')]*100 if path.endswith('=1') else drafts
             if path == '/releases': drafts.append(dict(data,id=1,assets=[],immutable=False))
             if '?name=' in path:
@@ -754,6 +904,19 @@ class UpdateTests(unittest.TestCase):
             writes.clear()
             for mode in ('resume','completed'): publish(mode)
             self.assertEqual((writes,get.call_count,draft['prerelease']),([],15,False))
+            for moved in (True, False):
+                tag = None
+                drafts.clear()
+                writes.clear()
+                if moved:
+                    with patch.object(up,'snapshot',return_value=('other',)), self.assertRaisesRegex(SystemExit,'reservation changed'):
+                        publish('resume')
+                    self.assertTrue(drafts[0]['draft'])
+                else:
+                    publish('resume')
+                    self.assertFalse(drafts[0]['draft'])
+                expected = ['/git/refs', '/releases'] + ['/releases/1/assets?name=' + n for n in sorted(paths)]
+                self.assertEqual(writes, expected if moved else expected + ['/releases/1'])
 
 class NotaryTests(unittest.TestCase):
     def setUp(self):
@@ -935,7 +1098,8 @@ class SetupTests(unittest.TestCase):
     def test_updates_inventory(self):
         self.names = list(setup.NAMES)
         extra = {}
-        for i, (name, secret) in enumerate([('makework-sparkle-signing','MAKEWORK_SPARKLE_SEED'), ('makework-updates-publish','MAKEWORK_UPDATES_TOKEN')], 3):
+        pairs = [('makework-sparkle-signing','MAKEWORK_SPARKLE_SEED'), ('makework-updates-publish','MAKEWORK_UPDATES_TOKEN')]
+        for i, (name, secret) in enumerate(pairs, 3):
             base = f'repos/{setup.REPO}/environments/{name}'
             extra[base] = dict(self.env, id=i, name=name)
             extra[base + '/deployment-branch-policies'] = self.api(setup.BASE + '/deployment-branch-policies')
@@ -943,11 +1107,16 @@ class SetupTests(unittest.TestCase):
         check = lambda: setup.main(['--check-updates', 'a'*40])
         with patch.object(setup, 'api', lambda p: extra[p] if p in extra else self.api(p)), patch.object(setup, 'gh') as gh:
             check()
-            for bad in [dict(id=i) for i in (0, True, 3)] + [dict(name=setup.ENV), dict(can_admins_bypass=True),
-                        dict(protection_rules=[dict(type='required_reviewers', reviewers=[1])]), dict(deployment_branch_policy={})]:
-                with patch.dict(extra[base], bad), self.assertRaises(SystemExit): check()
-            for names in ([], [secret,secret], [secret,'EXTRA'], ['MAKEWORK_SPARKLE_SEED']):
-                with patch.dict(extra[base+'/secrets'], total_count=len(names), secrets=[dict(name=n) for n in names]), self.assertRaises(SystemExit): check()
+            for index, (name, secret) in enumerate(pairs):
+                base = f'repos/{setup.REPO}/environments/{name}'
+                for bad in [dict(id=i) for i in (0, True, 2, 4-index)] + [dict(name=setup.ENV), dict(can_admins_bypass=True),
+                            dict(protection_rules=[dict(type='required_reviewers', reviewers=[1])]), dict(deployment_branch_policy={})]:
+                    with self.subTest(env=name, invalid=bad), patch.dict(extra[base], bad), self.assertRaises(SystemExit): check()
+                for policy in [dict(type='tag', name='main'), dict(type='branch', name='other')]:
+                    with patch.dict(extra[base+'/deployment-branch-policies'], branch_policies=[policy]), self.assertRaises(SystemExit): check()
+                for names in ([], [secret,secret], [secret,'EXTRA'], [pairs[1-index][1]]):
+                    inventory = dict(total_count=len(names), secrets=[dict(name=n) for n in names])
+                    with self.subTest(env=name, names=names), patch.dict(extra[base+'/secrets'], inventory), self.assertRaises(SystemExit): check()
             self.names.clear()
             with self.assertRaises(SystemExit): check()
             gh.assert_not_called()
