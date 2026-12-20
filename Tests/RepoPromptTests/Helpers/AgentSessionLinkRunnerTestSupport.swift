@@ -1172,7 +1172,7 @@ enum AgentSessionLinkACPServerScript {
                     })
                 text = json.dumps(params)
                 if os.environ.get("ACP_QUIET_SELF_NOOP") == "1":
-                    if "call self_noop once and end without text." in text:
+                    if "call self_noop once, then reply briefly." in text:
                         notify_update(params.get("sessionId"), {
                             "sessionUpdate": "tool_call",
                             "toolCallId": f"quiet-self-noop-{prompt_count}",

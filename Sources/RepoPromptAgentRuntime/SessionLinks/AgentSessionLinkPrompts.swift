@@ -41,7 +41,7 @@ package enum AgentSessionLinkPrompts {
     package static func routineQuietWakeInstruction(for provider: AgentSessionLinkPromptProviderContext) -> String {
         switch provider {
         case .antigravity:
-            "This replaces earlier routine wake instructions. If no action or reply is needed, call self_noop once and end without text."
+            "This replaces earlier routine wake instructions. If no action or reply is needed, call self_noop once, then reply briefly."
         case .claudeCode:
             "Nothing needed? Call self_noop, then reply briefly."
         case .codexExec:

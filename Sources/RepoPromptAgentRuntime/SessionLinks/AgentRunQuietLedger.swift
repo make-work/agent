@@ -482,10 +482,8 @@ package struct AgentRunQuietLedger {
 
     package mutating func noteDeclarationAssistantText(owner: AgentRunOwnership, text: String) {
         guard isOpen(owner: owner), quietMode(owner: owner) != nil, !text.isEmpty else { return }
-        if attempt?.provider == .antigravity {
-            noteOccurrence(owner: owner, reason: .assistantText)
-        } else if attempt?.acceptedDeclarationInvocationID == nil {
-            noteOccurrence(owner: owner, reason: .declaration)
+        if attempt?.acceptedDeclarationInvocationID == nil {
+            noteOccurrence(owner: owner, reason: attempt?.provider == .antigravity ? .assistantText : .declaration)
         }
     }
 
@@ -749,9 +747,10 @@ package struct AgentRunQuietLedger {
                     sawResult = true
                     continue
                 }
-                guard row.kind == .thinking || row.kind == .system,
-                      row.toolName == nil, row.toolInvocationID == nil, row.toolArgsJSON == nil,
-                      row.toolResultJSON == nil, row.toolIsError == nil else { return false }
+                guard row.kind == .thinking || row.kind == .system
+                    || (sawResult && (row.kind == .assistant || row.kind == .assistantInline)),
+                    row.toolName == nil, row.toolInvocationID == nil, row.toolArgsJSON == nil,
+                    row.toolResultJSON == nil, row.toolIsError == nil else { return false }
             }
             switch row.kind {
             case .toolCall, .toolResult:

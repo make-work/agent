@@ -62,7 +62,7 @@ private struct AgentQuietCheckInFixture {
 
 final class AgentRunQuietLedgerTests: XCTestCase {
     @MainActor
-    private func declaration(_ fault: String = "") throws -> (AgentQuietCheckInFixture, AgentChatItem) {
+    private func declaration(_ fault: String = "", beforeBody: ((inout AgentQuietCheckInFixture) -> Void)? = nil) throws -> (AgentQuietCheckInFixture, AgentChatItem) {
         var f = AgentQuietCheckInFixture()
         let owner = f.owner, run = UUID(), host = UUID(), native = UUID(), connection = UUID()
         let endpoint = try DomainAgentSessionLinkEndpointIdentity(
@@ -97,6 +97,7 @@ final class AgentRunQuietLedgerTests: XCTestCase {
         if fault == "duplicate-request" { f.ledger.observeACPRequest(owner: owner, kind: .provisionalEmptySelfNoop) }
         if fault != "orphan", fault != "lag" { tracker(nil) }
         if fault != "missing-body" {
+            beforeBody?(&f)
             let body = fault == "other-body" ? UUID() : host
             f.ledger.enterDeclarationBody(owner: owner, hostInvocationID: body)
             f.ledger.acceptDeclarationBody(
@@ -161,11 +162,22 @@ final class AgentRunQuietLedgerTests: XCTestCase {
     func testAntigravityEvenDiscardedOrReplacedContentVetoes() throws {
         let (proved, row) = try declaration()
         for type in ["content", "final_content"] {
-            for text in ["", " ", "\u{200B}", "[rp:noop]", "[rp:", "noop]", "\"[rp:noop]\"", "[rp:noop][rp:noop]", "[rp:noop] Warning"] {
-                var f = proved
-                f.ledger.noteAcceptedStream(.init(type: type, text: text), owner: f.owner)
-                f.ledger.noteAcceptedStream(.init(type: "final_content", text: ""), owner: f.owner)
-                XCTAssertEqual(f.seal([row])?.isQuiet, text.isEmpty, type)
+            for text in ["", " ", "\u{200B}", "[rp:noop]", "[rp:", "noop]", "\"[rp:noop]\"", "[rp:noop][rp:noop]", "[rp:noop] Warning", "Noted."] {
+                // Leading content before self_noop acceptance vetoes immediately, even if later replaced by empty text.
+                let (provedLeading, leadingRow) = try declaration { fixture in
+                    fixture.ledger.noteAcceptedStream(.init(type: type, text: text), owner: fixture.owner)
+                    fixture.ledger.noteAcceptedStream(.init(type: "final_content", text: ""), owner: fixture.owner)
+                }
+                var leading = provedLeading
+                XCTAssertEqual(leading.ledger.firstVeto(owner: leading.owner), text.isEmpty ? nil : .assistantText, type)
+                XCTAssertEqual(leading.seal([leadingRow])?.isQuiet, text.isEmpty, type)
+
+                // Closing content after self_noop acceptance certifies quietly.
+                var closing = proved
+                closing.ledger.noteAcceptedStream(.init(type: type, text: text), owner: closing.owner)
+                closing.ledger.noteAcceptedStream(.init(type: "final_content", text: ""), owner: closing.owner)
+                XCTAssertNil(closing.ledger.firstVeto(owner: closing.owner), type)
+                XCTAssertEqual(closing.seal([row, AgentChatItem(kind: .assistant, text: text, sequenceIndex: 11)])?.isQuiet, true, type)
             }
         }
         for type in ["tool_call", "tool_result", "tool_progress", "event", "error", "system"] {
@@ -181,6 +193,10 @@ final class AgentRunQuietLedgerTests: XCTestCase {
         for variant in [
             "large",
             "valid",
+            "assistant",
+            "inline",
+            "leading-assistant",
+            "leading-inline",
             "streaming",
             "gap",
             "duplicate",
@@ -192,8 +208,6 @@ final class AgentRunQuietLedgerTests: XCTestCase {
             "result",
             "error",
             "stray",
-            "assistant",
-            "inline",
             "wrong-id",
             "successor"
         ] {
@@ -218,10 +232,18 @@ final class AgentRunQuietLedgerTests: XCTestCase {
             case "stray": rows[1].toolInvocationID = UUID()
             case "assistant": rows[1].kind = .assistant
             case "inline": rows[1].kind = .assistantInline
+            case "leading-assistant":
+                var shifted = row
+                shifted.sequenceIndex = 11
+                rows = [AgentChatItem(kind: .assistant, text: "Before", sequenceIndex: 10), shifted]
+            case "leading-inline":
+                var shifted = row
+                shifted.sequenceIndex = 11
+                rows = [AgentChatItem(kind: .assistantInline, text: "Before", sequenceIndex: 10), shifted]
             case "wrong-id": rows[0].toolInvocationID = UUID()
             default: break
             }
-            XCTAssertEqual(f.seal(rows, successor: variant == "successor")?.isQuiet, ["large", "valid"].contains(variant), variant)
+            XCTAssertEqual(f.seal(rows, successor: variant == "successor")?.isQuiet, ["large", "valid", "assistant", "inline"].contains(variant), variant)
         }
     }
 

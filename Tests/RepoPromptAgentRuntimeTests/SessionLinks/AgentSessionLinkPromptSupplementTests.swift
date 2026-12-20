@@ -3243,7 +3243,7 @@ extension AgentSessionLinkPromptClaimStoreTests {
             let routine = try XCTUnwrap(store.claim(dispatchID: dispatch, epoch: epoch, inventory: live, passiveNotices: batch, routineQuietMode: epoch.providerContext.quietMode, render: render))
             let supports = provider.quietMode != nil
             XCTAssertEqual(routine.routineQuietMode, provider.quietMode)
-            XCTAssertEqual(routine.fragment.contains("This replaces earlier routine wake instructions. If no action or reply is needed, call self_noop once and end without text."), provider == .antigravity)
+            XCTAssertEqual(routine.fragment.contains("This replaces earlier routine wake instructions. If no action or reply is needed, call self_noop once, then reply briefly."), provider == .antigravity)
             XCTAssertFalse(routine.fragment.contains("[rp:noop]"))
             XCTAssertEqual(routine.fragment.contains("Nothing needed? Call self_noop."), provider == .codexExec)
             XCTAssertEqual(routine.fragment.contains("Nothing needed? Call self_noop, then reply briefly."), provider == .claudeCode)
@@ -3312,7 +3312,7 @@ extension AgentSessionLinkPromptClaimStoreTests {
         let antigravity = AgentSessionLinkPromptEpoch(endpoint: endpoint, allowsSupplement: true, providerContext: .antigravity)
         let offered = try XCTUnwrap(store.claim(dispatchID: dispatch, epoch: antigravity, inventory: live, passiveNotices: batch, routineQuietMode: .selfNoopTool, render: render))
         XCTAssertEqual(offered.routineQuietMode, .selfNoopTool)
-        XCTAssertTrue(offered.fragment.contains("end without text."))
+        XCTAssertTrue(offered.fragment.contains("This replaces earlier routine wake instructions. If no action or reply is needed, call self_noop once, then reply briefly."))
         let withdrawn = try XCTUnwrap(store.claim(dispatchID: dispatch, epoch: antigravity, inventory: live, passiveNotices: batch, render: render))
         XCTAssertNil(withdrawn.routineQuietMode)
         XCTAssertFalse(withdrawn.fragment.contains("self_noop"))
@@ -3321,7 +3321,7 @@ extension AgentSessionLinkPromptClaimStoreTests {
         let claude = AgentSessionLinkPromptEpoch(endpoint: endpoint, allowsSupplement: true, providerContext: .claudeCode)
         let legacy = try XCTUnwrap(store.claim(dispatchID: dispatch, epoch: claude, inventory: live, passiveNotices: batch, routineQuietMode: .selfNoopTool, render: render))
         XCTAssertEqual(legacy.routineQuietMode, .selfNoopTool)
-        XCTAssertFalse(legacy.fragment.contains("end without text."))
+        XCTAssertFalse(legacy.fragment.contains("This replaces earlier routine wake instructions."))
         XCTAssertTrue(legacy.fragment.contains("Nothing needed? Call self_noop, then reply briefly."))
         XCTAssertNotEqual(offered.epochToken, legacy.epochToken)
     }

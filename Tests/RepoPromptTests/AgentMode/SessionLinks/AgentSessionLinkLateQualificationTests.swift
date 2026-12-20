@@ -1208,7 +1208,7 @@ import XCTest
                 XCTAssertEqual(released.routineQuietMode, .selfNoopTool)
                 let renderedPrompt = try XCTUnwrap(released.claim?.fragment)
                 XCTAssertTrue(
-                    renderedPrompt.contains("This replaces earlier routine wake instructions. If no action or reply is needed, call self_noop once and end without text."),
+                    renderedPrompt.contains("This replaces earlier routine wake instructions. If no action or reply is needed, call self_noop once, then reply briefly."),
                     "Warm Turn 2 routine wake must receive exact Antigravity self_noop cue without waiting for Turn 2 tools/list"
                 )
 
