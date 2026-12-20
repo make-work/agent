@@ -1,6 +1,6 @@
 # Make Work QA signing
 
-This local seed starts at upstream `00bd90a416359119c87ceaa95e6dee99f7c4e05a`. Its only intended destination is `make-work/agent`. The 13 upstream workflows live as inert fixtures in `.github/upstream-workflows`. Keep that separation during upstream syncs. The two active workflows, Make Work QA and Make Work Notary Status, are manual and restricted to protected `main`. Upstream release instructions, publishers and the local self-signed installer do not apply to these builds.
+This local seed starts at upstream `00bd90a416359119c87ceaa95e6dee99f7c4e05a`. Its only intended destination is `make-work/agent`. The 13 upstream workflows live as inert fixtures in `.github/upstream-workflows`. Keep that separation during upstream syncs. Make Work QA is the only active workflow. Dispatch it manually on reviewed, protected `main`. **PR 1 rejects `publish_release=true` in `build`, before any environment job.** Keep the release block until PR 2 activates the app. Upstream release instructions, publishers and the local self-signed installer do not apply to these builds.
 
 ## Apple Silicon builds and cache
 
@@ -30,7 +30,7 @@ export SIGN_IDENTITY='Developer ID Application: Make Work Ltd (USTGZADT6L)'
 python3 -I Scripts/makework_artifact.py sign "$OUT/stage.zip" "$REVIEWED_SHA" "$STAGE_SHA256" "$OUT/RepoPrompt CE.app"
 ```
 
-This stops before notarization. Use only the qualified QA artifact for distribution.
+This stops before notarization and keeps the local stage build number. Never distribute a local stage. In CI only, after validating the candidate and before signing, both QA and Release use `CFBundleVersion = 44 + GITHUB_RUN_NUMBER`. Retries retain B, gaps are fine. Stop on a counter reset or before exceeding 9999; review a forward-only offset before replacing this workflow. Neither marketing versions nor attempts order updates.
 
 ## Public test builds
 
@@ -41,6 +41,7 @@ This stops before notarization. Use only the qualified QA artifact for distribut
 | `unsigned-<run>-<attempt>` | 1 day | Ad-hoc stage for signing only |
 | `MakeWork-UNVERIFIED-<run>-<attempt>` | 1 day | Signed transfer awaiting isolated qualification |
 | `MakeWork-QA-<run>-<attempt>` | 7 days | Test build uploaded only after successful qualification |
+| `MakeWork-XML-<run>-<attempt>` | 7 days | Release only; signed `appcast.xml` alone, not evidence of qualification |
 
 Use only the QA artifact for testing. Both signed artifacts contain the same five files, `MakeWork-signed.zip`, `MakeWork-Agent-arm64.dmg`, `RepoPrompt-artifact-manifest.json`, `SHA256SUMS` and `receipt.json`. Check the outer artifact name and successful run before installing. The inner ZIP name alone cannot establish qualification.
 
@@ -50,7 +51,9 @@ Use `python3 -I Scripts/setup_makework_signing.py --check "$REVIEWED_SHA"` with 
 
 A nonzero exit identifies the evidence category without printing responses, secret names or input values. An empty repository cannot pass the protected `main` and SHA check. Missing API access also blocks the check. Investigate the named category before relying on the result.
 
-## First-time setup
+For Release, run `python3 -I Scripts/setup_makework_signing.py --check-updates "$REVIEWED_SHA"` on the approved merged SHA after setup and again before every release. It checks three distinct environment IDs, exact names, policy and complete, unique inventories (6 / 1 / 1). No empty sets. This does not check secret contents, PAT permissions or expiry.
+
+## First-time Apple setup only
 
 1. Review the entire immutable revision including the workflow, action pins, dependencies, signing scripts and setup helper. Record its full 40-character lowercase commit SHA independently of the live branch query. Never derive the approval value from the current remote head during setup.
 2. Require public `make-work/agent`, default branch `main`, and `crstdr` as sole repository administrator. The helper supports [classic branch protection](https://docs.github.com/en/rest/branches/branch-protection) on `main`. Enforce it for admins, disable force pushes and deletion, require a pull request for every change including workflows, leave PR bypass users, teams and apps empty and restrict pushes and merges to `crstdr` alone. Set the required approving review count to exactly zero and turn off mandatory approval of the most recent reviewable push. Both REST fields must be present. Only when REST omits `bypass_pull_request_allowances` does the helper query the effective GraphQL branch protection rule. It requires the exact repository, default branch `main`, reviewed commit OID and a bypass allowance count of zero. Missing rules, errors and partial results fail the check. Review changes before merging. There is no per-run approval. Ruleset-only protection, missing API fields and unreadable policy evidence stop setup.
@@ -73,21 +76,42 @@ GitHub secret writes are separate operations. Setup rechecks inventory before ea
 
 Dispatch Make Work QA only for reviewed protected `main`. The signing job starts automatically after a successful build and has a 220-minute limit. It revalidates the stage, removes its disposable Keychain before notarization and never launches the app. The client waits up to 90 minutes per submission. After stapling the app and creating the installer-compatible ZIP, the signer copies the app and an Applications link into a compressed read-only HFS+ disk image. A fresh disposable Keychain signs the image with the same Developer ID certificate. The image gets its own notarization and staple. Only a successful `Accepted` response with a submission UUID permits stapling. Rejections with a valid ID trigger an issue report and fail the job.
 
-### Check an existing submission
+### Client timeout
 
-On client timeout (exit 124), the job prints the validated submission UUID and `Timeout` when Apple returns an ID, even if the response omits `status`. Apple may still be processing the submission. Before resubmitting, dispatch **Make Work Notary Status** (`makework-notary-status.yml`) on `main` with the original `submission_id` UUID. The 15-minute job uses only the three notary credentials. A successful lookup does not resume a timed-out job, staple an app or upload artifacts.
+On client timeout (exit 124), the job prints the validated submission UUID and `Timeout` when Apple returns an ID, even if the response omits `status`. Apple may still be processing the submission. On either app or DMG timeout, the failed, uncancelled signing job runs one `notary-status` lookup with only the three notary credentials (15 minutes maximum). Even an Accepted lookup leaves the job failed: no resubmit, staple or upload. The standalone `makework-notary-status.yml` is retired. There is no later workflow lookup. Escalate the validated UUID to the Apple team operator for a private status check before attempting another submission.
 
 Public output includes only the UUID and validated status. For `Invalid` or `Rejected`, a report with a matching job ID can also include the rejection status, numeric status code and issue counts by severity. Raw diagnostics, messages and paths stay private and are deleted during cleanup.
 
 The signer checks the five regular files, checksums, reviewed SHA and stage digest before uploading the UNVERIFIED artifact. The qualification job downloads that immutable artifact by ID. It obtains the receipt SHA-256 from the signing job and the stage SHA-256 from the build job independently of the download. A separate runner without signing credentials checks the receipt, ZIP and manifest hashes, extracted bundle, signatures, entitlements, profile, staple and Gatekeeper before running MCP smoke. The arm64 helper must be signed as `repoprompt-mcp` with the app certificate and team and carry no entitlements. The job rechecks the file set and hashes after smoke before uploading QA. The same receipt pins the stapled image digest (`dmg`) and its submission UUID (`dmg_notary`). Before smoke, qualification checks the image signature, staple and Gatekeeper, mounts it read-only, checks the Applications link and signed app, and compares the full mounted app manifest including executable SHA-256 values. It detaches the image even on verification failure.
 
-## Optional GitHub Release
+## Release custody and setup
 
-QA alone creates no tag or release. Obtain explicit authorization for the new tag and public release before enabling `publish_release` on protected `main`. Leave `prerelease` enabled unless a regular release is intended. An empty `release_tag` selects `v<marketing_version>-b<build_number>-<first eight commit digits>`. Custom tags must match `^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$` and cannot contain `..` or end in `.` or `.lock`.
+Use the restricted **Make Work Signing** 1Password vault. Exact titles follow `<Scope> — <Asset>`:
 
-Only the separate publish job has repository contents write access. It downloads the qualified artifact by ID, checks it against the signing receipt digest and build stage digest, then creates a new tag at the reviewed commit. Existing tags stop publication. If publication fails after tag creation, inspect the tag and any draft before planning recovery. The workflow never replaces or deletes a tag. The release includes the DMG, ZIP, manifest and `SHA256SUMS`. Download all four together to run `shasum -a 256 -c SHA256SUMS`.
+| Job · GitHub Environment | Secret inventory | Vault items |
+| --- | --- | --- |
+| `sign` · `makework-signing` | Six Apple names above; leave them untouched | `Make Work — Apple Developer ID Certificate (.p12)`, `Make Work — Apple App Store Connect Notarization API Key (.p8)`, `Make Work Agent — Developer ID Provisioning Profile` |
+| `sign_updates` · `makework-sparkle-signing` | `MAKEWORK_SPARKLE_SEED` only | `Make Work Agent — Sparkle Ed25519 Seed` (Document `seed.b64`) |
+| `publish` · `makework-updates-publish` | `MAKEWORK_UPDATES_TOKEN` only | `Make Work Agent — Updates GitHub Token` (Password) |
 
-For manual installation, open the DMG and drag `RepoPrompt CE.app` to Applications. The publish summary and seven-day `MakeWork-Cask-<run>-<attempt>` artifact provide `make-work-agent.rb` for review in `make-work/homebrew-tap/Casks/`. Reproduce it from the verified QA directory with `python3 -I Scripts/makework_artifact.py render-cask "$OUT/return" "$TAG" > make-work-agent.rb`. No tap or update feed is changed.
+1. Before merge, audit the distributed floor (44). Require immutable releases on `make-work/agent` and an active **all tags** ruleset: restrict updates and deletion, allow creation, no bypass. Verify generated and custom tags are covered. On public `make-work/agent-updates` (ID `1504312782`), disable Actions. Verify genesis `a439da765d6a6c1ae088dadbb4cbc098988ae9bc` contains only `state.json` with `{"schema":1,"highWater":44,"stable":null,"pending":null}`. Protect `main` including admins, restrict pushes to the token owner, allow direct fast-forwards only, no force or deletion. Audit admins and inherited rules.
+2. Use a trusted private Mac with tracing, core dumps and recording disabled. Independently review the stdin helper at `233d8bf9c0d1615c5a80cc59f745dc59cf3ed22a` (SHA-256 `78bd5fffda301f84c22812873e43e9b027eadd6ecd89e667b48d826b0f316f95`) and verify the vendored signer. Generate 32 random bytes once, canonical base64 without newline, directly into the Document by stdin. Restore twice by ID into `xcrun swift Scripts/derive_sparkle_public_key.swift -`. Compare the public results and record the public key, feed URL and date in Notes. Pin the derived public key in the template and Python policy. Protect recovery access: losing this seed can require manual bootstrap.
+3. **Merge PR 1 before uploading new secrets.** Confirm Apple inventory with `--check`; do not reprovision. Create the two empty environments in `make-work/agent`. All three need Selected branches and tags, one Branch rule `main`, zero tags, zero reviewers, admin bypass off. Use an expiring fine-grained PAT owned by `make-work` for `agent-updates` alone, Contents read/write and implicit Metadata read. Verify approval, record scope and schedule renewal. No source, workflow or tap access.
+4. From the clean reviewed revision, verify the helper hash and restored public pin again. Pipe each nonempty value by ID via stdin to `gh secret set` with explicit repository and environment, once, only after checking the name is absent. Never use arguments, files, logs, clipboard, repository or organization secrets. On interruption inspect inventory before resuming. Run `--check-updates`.
+
+## Release-only publication (after activation)
+
+Default `publish_release=false` uses Apple only. Test cached and `clean_cache=true` runs, then use `install-makework-agent.sh --download-only <run-id>` on a green run. No tags, releases, feed or tap writes. For a Release, obtain explicit tag and publication approval immediately before a **fresh** `publish_release=true` dispatch on the vetted SHA. Omit the retired prerelease input. Default tag: `v<marketing>-b<B>-<sha8>`. Custom tags match `[A-Za-z0-9][A-Za-z0-9._-]{0,63}`; avoid `..`, terminal dots or `.lock`, case-insensitive `tip-`, ambiguous refs, branch names and hex IDs.
+
+The isolated update signer signs the opaque final ZIP and single-item default-channel feed. Qualification verifies both signatures and the exact enclosure against independent evidence before extraction, then rechecks the five root files and separate XML after smoke. Only the serialized macOS publisher has source contents write. It consumes the qualified and XML artifact IDs, not another run's files. Record the SHA, B, tag, run and artifact IDs, stage/receipt/XML hashes and metadata commits.
+
+1. Reserve B in `state.json` (`highWater` and `pending`) with the metadata PAT, retaining the old feed. The approved source main and pinned predecessor must still match.
+2. With the source workflow token, create the tag and regular draft, upload ZIP, DMG, manifest, `SHA256SUMS` and signed `appcast.xml`, **not** `receipt.json`. Verify all digests, publish with prerelease false, check the immutable release and anonymous downloads.
+3. With the PAT, move the identical reservation to `stable`, clear `pending` and advance XML together. Verify commit and propagation at `https://raw.githubusercontent.com/make-work/agent-updates/main/stable/appcast.xml`. CDN lag warrants read retries, not another write. Review the resulting `auto_updates true` cask in the summary or seven-day `MakeWork-Cask-<run>-<attempt>` artifact. No tap credentials in CI.
+
+On interruption inspect first. Rerun **only publish** within seven days with identical artifacts. A matching reservation can resume an orphan tag, missing draft uploads or a public release awaiting feed advancement. A completed match repeats reads and cask rendering only. Stop on conflicting work, unknown drafts, partial `starter` uploads, changed bytes or superseding heads. Never overwrite, re-sign, delete, force or lower the floor. After expiry an operator may complete an already public release only with matching immutable assets, verified signatures, approved SHA and successful QA evidence. Otherwise abandon by reviewed forward commit preserving high water and the old feed, burn the tag and use a higher build.
+
+Bootstrap manually from the DMG (`RepoPrompt CE.app` in Applications). Prove a second higher release updates in-app before a separate `make-work/homebrew-tap` cask PR.
 
 ## Installation checks
 

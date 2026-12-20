@@ -15,10 +15,6 @@ on:
         type: string
         required: false
         default: ''
-      prerelease:
-        description: Mark the GitHub Release as a prerelease
-        type: boolean
-        default: true
 
 permissions:
   contents: read
@@ -31,16 +27,20 @@ jobs:
     outputs:
       artifact: ${{ steps.upload.outputs.artifact-id }}
       digest: ${{ steps.stage.outputs.digest }}
+      predecessor: ${{ steps.preflight.outputs.predecessor }}
     steps:
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+      - name: Block releases until app activation
+        if: inputs.publish_release
+        run: exit 1
+      - &checkout
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
-      - name: Check custom tag syntax before building
-        if: inputs.publish_release && inputs.release_tag != ''
+      - id: preflight
         env:
-          REQUESTED_TAG: ${{ inputs.release_tag }}
-        run: python3 -I Scripts/makework_artifact.py validate-tag "$REQUESTED_TAG"
+          GH_TOKEN: ${{ inputs.publish_release && github.token || '' }}
+        run: python3 -I -B Scripts/makework_updates.py preflight
       - id: compatibility
         if: ${{ !inputs.clean_cache }}
         run: |
@@ -89,7 +89,7 @@ jobs:
 
   sign:
     needs: build
-    if: success() && needs.build.outputs.artifact != '' && needs.build.outputs.digest != '' && github.repository == 'make-work/agent' && github.ref == 'refs/heads/main' && github.ref_protected
+    if: success() && github.event_name == 'workflow_dispatch' && needs.build.outputs.artifact != '' && needs.build.outputs.digest != '' && github.repository == 'make-work/agent' && github.ref == 'refs/heads/main' && github.ref_protected
     environment: makework-signing
     runs-on: macos-26
     timeout-minutes: 220
@@ -117,6 +117,7 @@ jobs:
           REPOPROMPT_CE_PROVISIONING_PROFILE_BASE64: ${{ secrets.REPOPROMPT_CE_PROVISIONING_PROFILE_BASE64 }}
         run: bash Scripts/makework_ci.sh sign
       - name: Notarize and staple
+        id: app_notary
         env:
           NOTARYTOOL_PRIVATE_KEY_BASE64: ${{ secrets.NOTARYTOOL_PRIVATE_KEY_BASE64 }}
           NOTARYTOOL_KEY_ID: ${{ secrets.NOTARYTOOL_KEY_ID }}
@@ -128,11 +129,21 @@ jobs:
           DEVELOPER_ID_APPLICATION_P12_PASSWORD: ${{ secrets.DEVELOPER_ID_APPLICATION_P12_PASSWORD }}
         run: bash Scripts/makework_ci.sh sign-dmg
       - name: Notarize and staple the disk image
+        id: dmg_notary
         env:
           NOTARYTOOL_PRIVATE_KEY_BASE64: ${{ secrets.NOTARYTOOL_PRIVATE_KEY_BASE64 }}
           NOTARYTOOL_KEY_ID: ${{ secrets.NOTARYTOOL_KEY_ID }}
           NOTARYTOOL_ISSUER_ID: ${{ secrets.NOTARYTOOL_ISSUER_ID }}
         run: bash Scripts/makework_ci.sh notarize-dmg
+      - name: Diagnose a client timeout without resubmitting
+        if: failure() && !cancelled() && (steps.app_notary.outputs.timeout_submission_id != '' || steps.dmg_notary.outputs.timeout_submission_id != '')
+        timeout-minutes: 15
+        env:
+          SUBMISSION_ID: ${{ steps.app_notary.outputs.timeout_submission_id || steps.dmg_notary.outputs.timeout_submission_id }}
+          NOTARYTOOL_PRIVATE_KEY_BASE64: ${{ secrets.NOTARYTOOL_PRIVATE_KEY_BASE64 }}
+          NOTARYTOOL_KEY_ID: ${{ secrets.NOTARYTOOL_KEY_ID }}
+          NOTARYTOOL_ISSUER_ID: ${{ secrets.NOTARYTOOL_ISSUER_ID }}
+        run: bash Scripts/makework_ci.sh notary-status
       - id: receipt
         run: |
           set -euo pipefail
@@ -155,9 +166,57 @@ jobs:
           compression-level: 0
           retention-days: 1
 
-  qualify:
+  sign_updates:
     needs: [build, sign]
-    if: success() && needs.sign.outputs.artifact != '' && needs.sign.outputs.receipt != '' && needs.build.outputs.digest != ''
+    if: >-
+      success() && inputs.publish_release && github.event_name == 'workflow_dispatch' && github.repository == 'make-work/agent' &&
+      github.ref == 'refs/heads/main' && github.ref_protected && needs.build.outputs.predecessor != '' &&
+      needs.build.outputs.artifact != '' && needs.build.outputs.digest != '' && needs.sign.outputs.artifact != '' && needs.sign.outputs.receipt != ''
+    runs-on: macos-26
+    environment: makework-sparkle-signing
+    timeout-minutes: 20
+    env:
+      PREDECESSOR: ${{ needs.build.outputs.predecessor }}
+      STAGE_SHA256: ${{ needs.build.outputs.digest }}
+      RECEIPT_SHA256: ${{ needs.sign.outputs.receipt }}
+    outputs:
+      artifact: ${{ steps.upload.outputs.artifact-id }}
+      digest: ${{ steps.sign.outputs.digest }}
+    steps:
+      - *checkout
+      - &transfer
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
+        with:
+          artifact-ids: ${{ needs.sign.outputs.artifact }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/return
+      - run: python3 -I -B Scripts/makework_updates.py prepare
+      - id: sign
+        env:
+          MAKEWORK_SPARKLE_SEED: ${{ secrets.MAKEWORK_SPARKLE_SEED }}
+        run: |
+          set +x
+          ulimit -c 0
+          exec python3 -I -B Scripts/makework_updates.py sign
+      - id: upload
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: MakeWork-XML-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/xml/appcast.xml
+          if-no-files-found: error
+          retention-days: 7
+
+  qualify:
+    needs: [build, sign, sign_updates]
+    if: >-
+      !cancelled() && needs.build.result == 'success' && needs.sign.result == 'success' &&
+      needs.build.outputs.artifact != '' && needs.build.outputs.digest != '' && needs.sign.outputs.artifact != '' && needs.sign.outputs.receipt != '' &&
+      ((inputs.publish_release && needs.build.outputs.predecessor != '' && needs.sign_updates.result == 'success' &&
+      needs.sign_updates.outputs.artifact != '' && needs.sign_updates.outputs.digest != '') ||
+      (!inputs.publish_release && needs.sign_updates.result == 'skipped'))
+    env:
+      PREDECESSOR: ${{ needs.build.outputs.predecessor }}
+      XML_SHA256: ${{ needs.sign_updates.outputs.digest }}
     runs-on: macos-26
     timeout-minutes: 30
     outputs:
@@ -167,21 +226,26 @@ jobs:
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
-      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
+      - *transfer
+      - &xml
+        if: inputs.publish_release
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
         with:
-          artifact-ids: ${{ needs.sign.outputs.artifact }}
+          artifact-ids: ${{ needs.sign_updates.outputs.artifact }}
           merge-multiple: true
-          path: ${{ runner.temp }}/return
+          path: ${{ runner.temp }}/xml
       - name: Verify signed bytes and smoke MCP without keys
         env:
           STAGE_SHA256: ${{ needs.build.outputs.digest }}
           RECEIPT_SHA256: ${{ needs.sign.outputs.receipt }}
-        run: python3 -I Scripts/makework_artifact.py qualify "$RUNNER_TEMP/return" "$GITHUB_SHA" "$STAGE_SHA256" "$RECEIPT_SHA256"
+        run: |
+          if [[ -n "$PREDECESSOR" ]]; then python3 -I -B Scripts/makework_updates.py verify; fi
+          python3 -I Scripts/makework_artifact.py qualify "$RUNNER_TEMP/return" "$GITHUB_SHA" "$STAGE_SHA256" "$RECEIPT_SHA256"
       - name: Recheck exact output against the signer receipt after smoke
         env:
           STAGE_SHA256: ${{ needs.build.outputs.digest }}
           RECEIPT_SHA256: ${{ needs.sign.outputs.receipt }}
-        run: python3 -I Scripts/makework_artifact.py verify-return "$RUNNER_TEMP/return" "$GITHUB_SHA" "$STAGE_SHA256" "$RECEIPT_SHA256"
+        run: python3 -I -B Scripts/makework_updates.py recheck
       - id: upload
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         with:
@@ -197,12 +261,26 @@ jobs:
           retention-days: 7
 
   publish:
-    needs: [build, sign, qualify]
-    if: success() && github.ref == 'refs/heads/main' && inputs.publish_release == true && github.repository == 'make-work/agent' && github.ref_protected && needs.qualify.outputs.artifact != ''
+    needs: [build, sign, sign_updates, qualify]
+    if: >-
+      success() && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.publish_release &&
+      github.repository == 'make-work/agent' && github.ref_protected && needs.qualify.outputs.artifact != '' &&
+      needs.build.outputs.artifact != '' && needs.build.outputs.digest != '' && needs.build.outputs.predecessor != '' &&
+      needs.sign.outputs.artifact != '' && needs.sign.outputs.receipt != '' &&
+      needs.sign_updates.outputs.artifact != '' && needs.sign_updates.outputs.digest != ''
+    environment: makework-updates-publish
+    concurrency: {group: makework-updates-publish, cancel-in-progress: false}
+    env:
+      PREDECESSOR: ${{ needs.build.outputs.predecessor }}
+      STAGE_SHA256: ${{ needs.build.outputs.digest }}
+      RECEIPT_SHA256: ${{ needs.sign.outputs.receipt }}
+      XML_SHA256: ${{ needs.sign_updates.outputs.digest }}
+      XML_ID: ${{ needs.sign_updates.outputs.artifact }}
+      QA_ID: ${{ needs.qualify.outputs.artifact }}
     permissions:
       contents: write
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
+    runs-on: macos-26
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
         with:
@@ -213,11 +291,21 @@ jobs:
           artifact-ids: ${{ needs.qualify.outputs.artifact }}
           merge-multiple: true
           path: ${{ runner.temp }}/return
+      - *xml
+      - id: inspect
+        env: {GH_TOKEN: '${{ github.token }}'}
+        run: python3 -I -B Scripts/makework_updates.py inspect
+      - id: reserve
+        env: {MAKEWORK_UPDATES_TOKEN: '${{ secrets.MAKEWORK_UPDATES_TOKEN }}', EXPECTED_HEAD: '${{ steps.inspect.outputs.head }}'}
+        run: python3 -I -B Scripts/makework_updates.py reserve
+      - name: Create a new tag and publish qualified files
+        env: {GH_TOKEN: '${{ github.token }}', EXPECTED_HEAD: '${{ steps.reserve.outputs.head }}'}
+        run: python3 -I -B Scripts/makework_updates.py release
+      - id: advance
+        env: {MAKEWORK_UPDATES_TOKEN: '${{ secrets.MAKEWORK_UPDATES_TOKEN }}', EXPECTED_HEAD: '${{ steps.reserve.outputs.head }}'}
+        run: python3 -I -B Scripts/makework_updates.py advance
       - name: Verify qualified assets and render the cask
-        id: prepare
         env:
-          STAGE_SHA256: ${{ needs.build.outputs.digest }}
-          RECEIPT_SHA256: ${{ needs.sign.outputs.receipt }}
           REQUESTED_TAG: ${{ inputs.release_tag }}
         run: |
           set -euo pipefail
@@ -225,21 +313,6 @@ jobs:
           python3 -I Scripts/makework_artifact.py verify-return "$assets" "$GITHUB_SHA" "$STAGE_SHA256" "$RECEIPT_SHA256"
           tag=$(python3 -I Scripts/makework_artifact.py release-tag "$assets" "$REQUESTED_TAG")
           python3 -I Scripts/makework_artifact.py render-cask "$assets" "$tag" > "$RUNNER_TEMP/make-work-agent.rb"
-          echo "tag=$tag" >> "$GITHUB_OUTPUT"
-      - name: Create a new tag and publish qualified files
-        env:
-          GH_TOKEN: ${{ github.token }}
-          TAG: ${{ steps.prepare.outputs.tag }}
-          PRERELEASE: ${{ inputs.prerelease }}
-        run: |
-          set -euo pipefail
-          cd "$RUNNER_TEMP/return"
-          # Creating the ref atomically fails if the tag already exists.
-          gh api --method POST repos/make-work/agent/git/refs -f ref="refs/tags/$TAG" -f sha="$GITHUB_SHA" --silent
-          gh release create "$TAG" --repo make-work/agent --verify-tag --prerelease="$PRERELEASE" \
-            --title "Make Work Agent $TAG" \
-            --notes "Apple Silicon (arm64) only. Shares RepoPrompt CE Application Support state. Back up your data and avoid concurrent writers. Licensed under Apache 2.0. Source commit $GITHUB_SHA." \
-            MakeWork-Agent-arm64.dmg MakeWork-signed.zip SHA256SUMS RepoPrompt-artifact-manifest.json
           {
             echo '### make-work/homebrew-tap — Casks/make-work-agent.rb'
             echo '```ruby'
