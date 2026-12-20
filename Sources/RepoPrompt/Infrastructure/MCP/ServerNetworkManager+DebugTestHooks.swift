@@ -785,6 +785,14 @@ import SwiftUI
             debugBeforeSessionLinkCatalogRevalidationForTesting = hook
         }
 
+        func debugSetAfterLiveSelfNoopGrantReadForTesting(_ hook: (@Sendable () async -> Void)?) {
+            debugAfterLiveSelfNoopGrantReadForTesting = hook
+        }
+
+        func debugSetBetweenRunCatalogOfferInputSamplesForTesting(_ hook: (@Sendable () async -> Void)?) {
+            debugBetweenRunCatalogOfferInputSamplesForTesting = hook
+        }
+
         func debugHasRunCatalogState(for runID: UUID) -> Bool {
             runCatalogObservationByRunID[runID] != nil || runCatalogWaitersByRunID[runID] != nil
                 || runCatalogCausalWatermarkByRunID[runID] != nil

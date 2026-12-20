@@ -607,31 +607,40 @@ extension ServerNetworkManager {
         guard let currentRoute = await authoritativeRunCatalogRouteToken(for: routeToken.runID),
               currentRoute.hasSameClientIncarnation(as: routeToken) else { return false }
         let enabled = await MainActor.run { ToolAvailabilityStore.shared.isEnabled(definition.name) }
-        let inputs = await runCatalogOfferInputs(route: currentRoute)
+        let isSelfNoop = definition.name == MCPWindowToolName.selfNoop
+        let inputs = await runCatalogOfferInputs(route: currentRoute, sessionScopedAdvertisementClock: isSelfNoop)
         guard enabled, isEnabledState, isCurrentCatalogRouteToken(currentRoute),
               let observation = runCatalogObservationByRunID[routeToken.runID],
-              observation.origin == .completeList || (observation.origin == .deferredSelfNoop && definition.name == MCPWindowToolName.selfNoop),
+              observation.origin == .completeList || (observation.origin == .deferredSelfNoop && isSelfNoop),
               case let projection = observation.projection,
-              projection.projectionRevision == projectionRevision,
+              projection.projectionRevision == projectionRevision
+              || (isSelfNoop && observation.origin == .completeList && observation.upgradedFromDeferredRevision == projectionRevision),
               projection.routeToken == routeToken,
               let inputs, let offered = projection.offerInputs,
-              inputs.advertisementRevision == Self.catalogAdvertisementRevision,
+              isSelfNoop
+              ? inputs.sessionAdvertisementRevision == Self.sessionCatalogAdvertisementRevision(for: currentRoute.observerEndpoint.sessionID)
+              : inputs.advertisementRevision == Self.catalogAdvertisementRevision,
               projection.hasUnchangedOffer, projection.containsReturnedTool(definition)
         else { return false }
-        guard definition.name == MCPWindowToolName.selfNoop else { return offered == inputs }
+        guard isSelfNoop else { return offered == inputs }
 
         // A persistent client may keep a direct self_noop offer across unrelated catalog churn.
         // Reprove only its original definition against live policy, without treating the old list as current.
         guard offered.matchesExceptRegistryAndLinks(inputs),
               let current = await liveSelfNoopDefinition(route: currentRoute), current.tool == definition,
-              await runCatalogOfferInputs(route: currentRoute) == inputs,
+              let revalidatedInputs = await runCatalogOfferInputs(route: currentRoute, sessionScopedAdvertisementClock: true),
+              revalidatedInputs.matchesLiveSelfNoopSample(inputs),
               isEnabledState, isCurrentCatalogRouteToken(currentRoute),
-              inputs.advertisementRevision == Self.catalogAdvertisementRevision,
-              runCatalogObservationByRunID[routeToken.runID]?.projectionRevision == projection.projectionRevision
+              revalidatedInputs.sessionAdvertisementRevision == Self.sessionCatalogAdvertisementRevision(for: currentRoute.observerEndpoint.sessionID),
+              let latest = runCatalogObservationByRunID[routeToken.runID],
+              latest.projectionRevision == projection.projectionRevision
+              || (latest.origin == .completeList && latest.upgradedFromDeferredRevision == projection.projectionRevision)
         else { return false }
         let now = Date()
-        observation.selfNoopFence?.shorten(to: current.expiresAt)
-        return projection.hasUnchangedOffer(at: now) && observation.selfNoopFence?.live(at: now) == true
+        latest.selfNoopFence?.shorten(to: current.expiresAt)
+        return latest.projection.containsReturnedTool(definition)
+            && latest.projection.hasUnchangedOffer(at: now)
+            && latest.selfNoopFence?.live(at: now) == true
     }
 
     func liveSelfNoopDefinition(route: AgentSessionLinkRunCatalogRouteToken) async -> (tool: MCP.Tool, expiresAt: Date?)? {
@@ -640,8 +649,13 @@ extension ServerNetworkManager {
         let scopeExpiry = await Self.runCatalogScopeOfferExpiry(grantedTo: route.observerEndpoint.sessionID)
         let expiresAt = [scopeExpiry, linkExpiry].compactMap(\.self).min()
         guard expiresAt.map({ Date() < $0 }) ?? true,
-              let grants = await liveSessionLinkGrantSnapshot(connectionID: connectionID),
+              let grants = await liveSessionLinkGrantSnapshot(connectionID: connectionID, sessionScopedAdvertisementClock: true),
               grants.routeToken == route, grants.hasActiveOutboundLink else { return nil }
+        #if DEBUG
+            if let hook = debugAfterLiveSelfNoopGrantReadForTesting {
+                await hook()
+            }
+        #endif
         let policy = effectivePolicyState(for: connectionID)
         let disabled = await MainActor.run { ToolAvailabilityStore.shared.effectiveDisabledTools }
         let domainPolicy = MCPToolAdmissionPolicy.clientPolicySnapshot(
@@ -674,14 +688,38 @@ extension ServerNetworkManager {
     /// Two bounded revision collections establish a coherent sample across the input owners.
     /// No retry, convergence wait, catalog scan, or inventory scan on send. A mutation after the
     /// shared sample point linearizes after this proof, not as an atomic cross-actor send.
-    func runCatalogOfferInputs(route: AgentSessionLinkRunCatalogRouteToken) async -> MCPRunCatalogOfferInputs? {
-        guard let first = await collectRunCatalogOfferInputs(route: route),
-              let second = await collectRunCatalogOfferInputs(route: route), first == second else { return nil }
+    func runCatalogOfferInputs(
+        route: AgentSessionLinkRunCatalogRouteToken,
+        sessionScopedAdvertisementClock: Bool = false
+    ) async -> MCPRunCatalogOfferInputs? {
+        guard let first = await collectRunCatalogOfferInputs(
+            route: route,
+            sessionScopedAdvertisementClock: sessionScopedAdvertisementClock
+        ) else { return nil }
+        #if DEBUG
+            if let hook = debugBetweenRunCatalogOfferInputSamplesForTesting {
+                await hook()
+            }
+        #endif
+        guard let second = await collectRunCatalogOfferInputs(
+            route: route,
+            sessionScopedAdvertisementClock: sessionScopedAdvertisementClock
+        ) else { return nil }
+        if sessionScopedAdvertisementClock {
+            guard first.matchesLiveSelfNoopSample(second) else { return nil }
+            return second
+        }
+        guard first == second else { return nil }
         return second
     }
 
-    private func collectRunCatalogOfferInputs(route: AgentSessionLinkRunCatalogRouteToken) async -> MCPRunCatalogOfferInputs? {
+    private func collectRunCatalogOfferInputs(
+        route: AgentSessionLinkRunCatalogRouteToken,
+        sessionScopedAdvertisementClock: Bool
+    ) async -> MCPRunCatalogOfferInputs? {
+        let sessionID = route.observerEndpoint.sessionID
         let revision = Self.catalogAdvertisementRevision
+        let sessionRevision = Self.sessionCatalogAdvertisementRevision(for: sessionID)
         let registry = domainHost.registry
         let scope = MCPDomainToolRegistrationScope.window(id: route.observerEndpoint.windowID)
         let registryRevision = await registry.scopePresence(requiredToolNames: [], scope: scope).revision
@@ -691,9 +729,12 @@ extension ServerNetworkManager {
         let outbound = surface.outboundLinkSetRevision
         let inbound = surface.inboundLinkSetRevision
         let communication = surface.derivedSurface == .full ? 0 : surface.communicationRevision
-        guard revision == Self.catalogAdvertisementRevision, isCurrentCatalogRouteToken(route) else { return nil }
+        guard sessionRevision == Self.sessionCatalogAdvertisementRevision(for: sessionID),
+              sessionScopedAdvertisementClock || revision == Self.catalogAdvertisementRevision,
+              isCurrentCatalogRouteToken(route) else { return nil }
         return MCPRunCatalogOfferInputs(
-            advertisementRevision: revision, registryID: registry.registryID, registryRevision: registryRevision,
+            advertisementRevision: revision, sessionAdvertisementRevision: sessionRevision,
+            registryID: registry.registryID, registryRevision: registryRevision,
             selfNoopRegistration: selfNoopRegistration, outboundRevision: outbound, inboundRevision: inbound,
             communicationRevision: communication,
             policyRevision: runPolicyStateByRunID[route.runID]?.admissionRevision,
@@ -781,6 +822,34 @@ extension ServerNetworkManager {
     ) -> AgentSessionLinkRunCatalogProjection {
         advanceRunCatalogCausalWatermark(for: runID)
         runCatalogProjectionRevision &+= 1
+        let previous = runCatalogObservationByRunID[runID]
+        let previousSelfNoop = previous?.projection.returnedSelfNoop
+        let candidateSelfNoop: [MCP.Tool]? = returnedCatalog.map { $0[MCPWindowToolName.selfNoop] ?? [] }
+            ?? deferredSelfNoop.map { [$0] }
+        let now = Date()
+        let upgradesDeferredSelfNoop = if let previous,
+                                          previous.origin == .deferredSelfNoop,
+                                          origin == .completeList,
+                                          let routeToken, previous.routeToken == routeToken,
+                                          previous.hasActiveOutboundLink == true, hasActiveOutboundLink == true,
+                                          let offerInputs, let previousInputs = previous.offerInputs,
+                                          previous.projection.hasUnchangedOffer(at: now),
+                                          previousInputs.matchesLiveSelfNoopSample(offerInputs),
+                                          previousSelfNoop != nil, candidateSelfNoop == previousSelfNoop,
+                                          previous.selfNoopFence?.live(at: now) == true
+        {
+            true
+        } else {
+            false
+        }
+        let selfNoopFence: SelfNoopOfferFence?
+        if upgradesDeferredSelfNoop, let sharedFence = previous?.selfNoopFence {
+            sharedFence.shorten(to: offerExpiresAt)
+            selfNoopFence = sharedFence
+        } else {
+            previous?.selfNoopFence?.shorten(to: .distantPast)
+            selfNoopFence = offerInputs == nil ? nil : SelfNoopOfferFence(expiry: offerExpiresAt)
+        }
         let observation = RunCatalogObservation(
             origin: origin,
             runID: runID,
@@ -795,12 +864,12 @@ extension ServerNetworkManager {
             returnedSurface: returnedSurface,
             returnedCatalog: returnedCatalog,
             deferredSelfNoop: deferredSelfNoop,
-            selfNoopFence: offerInputs == nil ? nil : SelfNoopOfferFence(expiry: offerExpiresAt),
+            selfNoopFence: selfNoopFence,
+            upgradedFromDeferredRevision: upgradesDeferredSelfNoop ? previous?.projectionRevision : nil,
             offerInputs: offerInputs,
             offerExpiresAt: offerExpiresAt,
             projectionRevision: runCatalogProjectionRevision
         )
-        runCatalogObservationByRunID[runID]?.selfNoopFence?.shorten(to: .distantPast)
         runCatalogObservationByRunID[runID] = observation
         catalogDiagnosticsSink.record(.catalogPublished(
             runID: runID,

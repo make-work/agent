@@ -934,6 +934,8 @@ actor ServerNetworkManager: MCPServerConnectionHost {
         var debugAnyActiveSessionLinkEndpointsForTesting: Set<DomainAgentSessionLinkEndpointIdentity>?
         var debugOutboundSessionLinkEndpointsForTesting: Set<DomainAgentSessionLinkEndpointIdentity>?
         var debugBeforeSessionLinkCatalogRevalidationForTesting: (@Sendable () async -> Void)?
+        var debugAfterLiveSelfNoopGrantReadForTesting: (@Sendable () async -> Void)?
+        var debugBetweenRunCatalogOfferInputSamplesForTesting: (@Sendable () async -> Void)?
     #endif
 
     /// Invalidates queued internal-management admission only for this connection.
@@ -1187,6 +1189,7 @@ actor ServerNetworkManager: MCPServerConnectionHost {
         let returnedCatalog: [String: [MCP.Tool]]?
         var deferredSelfNoop: MCP.Tool?
         var selfNoopFence: SelfNoopOfferFence?
+        var upgradedFromDeferredRevision: UInt64?
         let offerInputs: MCPRunCatalogOfferInputs?
         let offerExpiresAt: Date?
         let projectionRevision: UInt64
@@ -1219,6 +1222,7 @@ actor ServerNetworkManager: MCPServerConnectionHost {
                 returnedCatalog: returnedCatalog,
                 deferredSelfNoop: deferredSelfNoop,
                 selfNoopFence: selfNoopFence,
+                upgradedFromDeferredRevision: upgradedFromDeferredRevision,
                 offerInputs: offerInputs,
                 offerExpiresAt: offerExpiresAt
             )
@@ -1233,8 +1237,22 @@ actor ServerNetworkManager: MCPServerConnectionHost {
         catalogAdvertisementClock.advance()
     }
 
+    nonisolated static func catalogAdvertisementDidChange(forSessionID sessionID: UUID) {
+        catalogAdvertisementClock.advance(forSessionIDs: [sessionID])
+    }
+
+    nonisolated static func catalogAdvertisementDidChange(forSessionIDs sessionIDs: some Sequence<UUID>) {
+        catalogAdvertisementClock.advance(forSessionIDs: sessionIDs)
+    }
+
     nonisolated static var catalogAdvertisementRevision: UInt64 {
         catalogAdvertisementClock.read()
+    }
+
+    nonisolated static func sessionCatalogAdvertisementRevision(
+        for sessionID: UUID
+    ) -> MCPCatalogAdvertisementClock.SessionRevision {
+        catalogAdvertisementClock.read(for: sessionID)
     }
 
     struct RunCatalogWaiter {

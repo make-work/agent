@@ -160,9 +160,7 @@ final class DelegationScopeRuntime: ObservableObject {
     private(set) lazy var authorization = OverseerAuthorizationEngine(scopes: self)
 
     /// Bumped on every authority change so presentation can refresh.
-    @Published private(set) var revision: UInt64 = 0 {
-        willSet { if revision != newValue { ServerNetworkManager.catalogAdvertisementDidChange() } }
-    }
+    @Published private(set) var revision: UInt64 = 0
 
     /// Separate continuity result. Grants save asynchronously; terminal decisions attempt a
     /// synchronous transaction before returning, without undoing the live denial on failure.
@@ -504,6 +502,7 @@ final class DelegationScopeRuntime: ObservableObject {
                 waiter.resume(returning: overseeWaitInterrupted(requestID: id))
             }
         }
+        ServerNetworkManager.catalogAdvertisementDidChange()
         revision &+= 1
         for grant in active {
             confirmations.invalidate(scopeID: grant.id)
@@ -1496,6 +1495,7 @@ final class DelegationScopeRuntime: ObservableObject {
         linkConsent.replace(authority.liveRecords(now: now()).map(\.grant))
         if !invalidated.isEmpty { scopesDidInvalidate?(Set(invalidated)) }
         liveScopesDidChange?()
+        ServerNetworkManager.catalogAdvertisementDidChange(forSessionIDs: grantees)
         revision &+= 1
         for scopeID in invalidated {
             confirmations.invalidate(scopeID: scopeID)

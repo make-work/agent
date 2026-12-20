@@ -151,7 +151,7 @@ final class AgentSessionDeletionRegistry {
         let token = AttemptToken(sessionID: sessionID, attemptID: UUID(), origin: origin)
         activeAttemptIDsBySession[sessionID, default: []].insert(token.attemptID)
         guard statesBySession[sessionID] != .committed else { return token }
-        if statesBySession[sessionID] == nil { ServerNetworkManager.catalogAdvertisementDidChange() }
+        if statesBySession[sessionID] == nil { ServerNetworkManager.catalogAdvertisementDidChange(forSessionID: sessionID) }
         statesBySession[sessionID] = .inProgress(attemptID: token.attemptID)
         AgentSessionRuntimeStore.shared.invalidateWriterRunState(sessionID: sessionID)
         #if DEBUG
@@ -175,7 +175,7 @@ final class AgentSessionDeletionRegistry {
             return
         }
         activeAttemptIDsBySession.removeValue(forKey: token.sessionID)
-        ServerNetworkManager.catalogAdvertisementDidChange()
+        ServerNetworkManager.catalogAdvertisementDidChange(forSessionID: token.sessionID)
         statesBySession.removeValue(forKey: token.sessionID)
         AgentSessionRuntimeStore.shared.invalidateWriterRunState(sessionID: token.sessionID)
         resumeSettlementWaiters(for: token.sessionID)
@@ -200,7 +200,7 @@ final class AgentSessionDeletionRegistry {
             return
         }
         guard activeAttemptIDsBySession[token.sessionID]?.contains(token.attemptID) == true else { return }
-        ServerNetworkManager.catalogAdvertisementDidChange()
+        ServerNetworkManager.catalogAdvertisementDidChange(forSessionID: token.sessionID)
         statesBySession[token.sessionID] = .committed
         activeAttemptIDsBySession[token.sessionID]?.remove(token.attemptID)
         if activeAttemptIDsBySession[token.sessionID]?.isEmpty == true {

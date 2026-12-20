@@ -1240,7 +1240,7 @@ extension AgentSessionLinkExecutionRuntime {
             runID: route.runID, connectionID: route.connectionID, provider: provider, endpoint: endpoint,
             catalogIsCurrent: { [weak self] in
                 guard let current = self?.agentSessionLinkRunCatalogProjectionByEndpoint[endpoint] else { return false }
-                return current.routeToken == route && current.projectionRevision == revision
+                return current.routeToken == route && (current.projectionRevision == revision || current.upgradedFromDeferredRevision == revision)
             }
         )
         guard await ServerNetworkManager.shared.hasCurrentReturnedTool(
