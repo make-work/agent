@@ -183,6 +183,7 @@ extension AgentSessionRuntimeHost {
         context.toolSettlement = scope.execution?.oracleToolSettlementCallbacks(session: session, invocationID: invocation.invocationID, toolName: MCPWindowToolName.askOracle, isOwnerCurrent: {
             origin.command.isCurrent
         })
+        context.worktreeScopeIsCurrent = origin.worktreeScopeIsCurrent
         return context
     }
 }
