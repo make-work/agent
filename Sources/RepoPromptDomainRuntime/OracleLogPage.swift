@@ -412,7 +412,9 @@ package enum OracleLogPage {
                       let firstItemUUID = canonicalUUID(parts[5]),
                       let startRow = strictNonNegativeInt(parts[6]),
                       let remainingCount = strictNonNegativeInt(parts[7]),
-                      remainingCount >= 1 && remainingCount <= maxDiscoveryLimit,
+                      remainingCount >= 1,
+                      remainingCount <= maxDiscoveryLimit,
+                      startRow <= maxDiscoveryLimit - remainingCount,
                       isCanonicalSHA256Hex(parts[8])
                 else {
                     throw MCPError.invalidParams("Invalid page.id discovery locator.")
@@ -428,7 +430,9 @@ package enum OracleLogPage {
                       let firstItemUUID = canonicalUUID(parts[3]),
                       let startRow = strictNonNegativeInt(parts[4]),
                       let remainingCount = strictNonNegativeInt(parts[5]),
-                      remainingCount >= 1 && remainingCount <= maxDiscoveryLimit,
+                      remainingCount >= 1,
+                      remainingCount <= maxDiscoveryLimit,
+                      startRow <= maxDiscoveryLimit - remainingCount,
                       isCanonicalSHA256Hex(parts[6])
                 else {
                     throw MCPError.invalidParams("Invalid page.id discovery locator.")
@@ -817,6 +821,12 @@ package enum OracleLogPage {
         return finalResponse
     }
 
+    package static func verifyCompactEnvelopeFits(_ fields: [String: Value]) throws {
+        guard encodedJSONStringByteCount(encodeCompactJSON(.object(fields))) <= maxEncodedJSONStringBytes else {
+            throw MCPError.invalidParams("Paged discovery envelope exceeds maximum size.")
+        }
+    }
+
     package static func buildDiscoveryResponse(
         items: [DiscoveryItem],
         startRow: Int,
@@ -825,6 +835,12 @@ package enum OracleLogPage {
         continuationBaseArguments: [String: Value],
         makeContinuationLocator: (_ remaining: ArraySlice<DiscoveryItem>, _ nextStartRow: Int) -> DiscoveryLocator
     ) throws -> [String: Value] {
+        guard startRow >= 0,
+              items.count <= maxDiscoveryLimit,
+              startRow <= maxDiscoveryLimit - items.count
+        else {
+            throw MCPError.invalidParams("Paged discovery window exceeds maximum size.")
+        }
         func makeResponse(count: Int, continuation: DiscoveryLocator?) -> [String: Value] {
             let actions = items.prefix(count).enumerated().map { offset, item in
                 ActionEntry(

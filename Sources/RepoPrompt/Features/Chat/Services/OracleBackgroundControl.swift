@@ -270,6 +270,11 @@ struct OracleBackgroundControl {
                 ? Self.pagedBackgroundFailure(.notFound, caller: caller)
                 : Self.backgroundEnvelope(.notFound, caller: caller)
         } catch {
+            guard caller.isCurrent else {
+                return pageRequest != nil
+                    ? Self.pagedBackgroundFailure(.notFound, caller: caller)
+                    : Self.backgroundEnvelope(.notFound, caller: caller)
+            }
             return pageRequest != nil
                 ? Self.pagedBackgroundFailure(.unavailable, caller: caller)
                 : Self.backgroundEnvelope(.unavailable, caller: caller)
@@ -278,7 +283,8 @@ struct OracleBackgroundControl {
               let turn = turnID.flatMap({ id in document.turns.first { $0.id == id } }) ?? (turnID == nil ? document.turns.last : nil),
               let provenance = turn.backgroundExecution,
               provenance.agentSessionID == caller.owner.binding.sessionID,
-              await projectionMatches(document, provenance, caller)
+              await projectionMatches(document, provenance, caller),
+              caller.isCurrent
         else {
             return pageRequest != nil
                 ? Self.pagedBackgroundFailure(.notFound, caller: caller)
@@ -552,10 +558,187 @@ struct OracleBackgroundControl {
         }.value
     }
 
-    private static func exactPinnedRetryArguments(from rawArgs: [String: Value]) -> [String: Value] {
+    private static func exactPinnedRetryArguments(
+        from rawArgs: [String: Value],
+        pageRequest: OracleLogPage.CollectRequest
+    ) -> [String: Value]? {
+        guard case let .slice(locator?, _, _, _) = pageRequest else { return nil }
+        _ = locator
         var copy = rawArgs.filter { !$0.key.hasPrefix("_") }
         copy["op"] = .string("collect")
         return copy
+    }
+
+    private static func pagedTargetIndices(
+        members: [OracleGroupMember],
+        selectedChatID: String?,
+        pageRequest: OracleLogPage.CollectRequest
+    ) -> [Int] {
+        if case let .slice(locator?, _, _, _) = pageRequest,
+           let laneIndex = locator.laneIndex,
+           members.indices.contains(laneIndex)
+        {
+            return [laneIndex]
+        }
+        if let selectedChatID,
+           let idx = members.firstIndex(where: { $0.publicChatID == selectedChatID })
+        {
+            return [idx]
+        }
+        return Array(members.indices)
+    }
+
+    private static func pagedDiscoveryLaneSummary(_ item: ExtractedLaneSource) -> Value {
+        var lane: [String: Value] = [
+            "lane_index": .int(item.member.laneID.index),
+            "chat_id": .string(item.member.publicChatID),
+            "status": .string(item.status),
+            "answer_ready": .bool(item.answerReady),
+            "partial": .bool(item.partial)
+        ]
+        if item.unavailable {
+            lane["unavailable"] = .bool(true)
+        }
+        return .object(lane)
+    }
+
+    private static func buildPagedGroupDiscoveryObject(
+        reference: OracleBackgroundInvocationRegistry.Reference,
+        turn: OracleTurnRecord,
+        caller: OracleBackgroundCaller,
+        status: String,
+        selectedChatID: String?,
+        extracted: [ExtractedLaneSource],
+        actions: [Value]
+    ) throws -> Value {
+        var object = Self.backgroundIdentity(reference, caller: caller)
+        object["status"] = .string(status)
+        object["mode"] = .string(turn.input.mode.rawValue)
+        object["chat_id"] = .string(selectedChatID ?? reference.members[0].publicChatID)
+        object["next_action"] = .null
+        object["page"] = .object([
+            "actions": .array(actions),
+            "lanes": .array(extracted.map(Self.pagedDiscoveryLaneSummary))
+        ])
+        try OracleLogPage.verifyCompactEnvelopeFits(object)
+        return .object(object)
+    }
+
+    private static func buildPagedGroupSlice(
+        chosen: ExtractedLaneSource,
+        document: OracleGroupDocument,
+        turn: OracleTurnRecord,
+        reference: OracleBackgroundInvocationRegistry.Reference,
+        caller: OracleBackgroundCaller,
+        locator: OracleLogPage.BodyLocator?,
+        offset: Int,
+        maxBytes: Int,
+        explicitMaxBytes: Bool
+    ) async throws -> [String: Value]? {
+        guard let source = chosen.source, let text = chosen.text else { return nil }
+        let groupID = document.group.id.rawValue
+        let turnID = turn.id.rawValue
+        var baseFields = Self.backgroundIdentity(reference, caller: caller)
+        baseFields["chat_id"] = .string(chosen.member.publicChatID)
+        baseFields["lane_index"] = .int(chosen.member.laneID.index)
+        baseFields["mode"] = .string(turn.input.mode.rawValue)
+        baseFields["status"] = .string(chosen.status)
+        baseFields["answer_ready"] = .bool(chosen.answerReady)
+        baseFields["partial"] = .bool(chosen.partial)
+        let nextBaseArgs: [String: Value] = [
+            "op": .string("collect"),
+            "oracle_group_id": .string(groupID.uuidString),
+            "oracle_turn_id": .string(turnID.uuidString)
+        ]
+        let chosenLaneIndex = chosen.member.laneID.index
+        let chosenMemberID = chosen.member.memberID.rawValue
+        let chosenPublicChatID = chosen.member.publicChatID
+        let chosenStatus = chosen.status
+        return try await Task.detached(priority: .userInitiated) { () throws -> [String: Value] in
+            let expected = OracleLogPage.makeAppBackgroundGroupLocator(
+                groupID: groupID,
+                laneIndex: chosenLaneIndex,
+                memberID: chosenMemberID,
+                publicChatID: chosenPublicChatID,
+                turnID: turnID,
+                source: source,
+                outcome: chosenStatus,
+                text: text
+            )
+            if let locator, expected != locator {
+                throw MCPError.invalidParams("Paged background lane changed; run fresh discovery with page:{}.")
+            }
+            return try OracleLogPage.sliceBody(
+                text: text, locator: expected, role: .assistant, source: source, outcome: chosenStatus,
+                offset: offset, maxBytes: maxBytes, explicitMaxBytes: explicitMaxBytes,
+                baseFields: baseFields,
+                extraPageFields: ["lane_index": .int(chosenLaneIndex)],
+                nextActionBaseArguments: nextBaseArgs
+            )
+        }.value
+    }
+
+    private static func selectPagedSliceLane(
+        extracted: [ExtractedLaneSource],
+        hasExplicitTarget: Bool,
+        reference: OracleBackgroundInvocationRegistry.Reference,
+        caller: OracleBackgroundCaller,
+        retryArgs: [String: Value]?
+    ) throws -> (lane: ExtractedLaneSource?, failure: Value?) {
+        if hasExplicitTarget {
+            guard let single = extracted.first else {
+                return (nil, pagedBackgroundFailure(.notFound, caller: caller))
+            }
+            guard single.source != nil, single.text != nil else {
+                let transient = single.status == "running" || single.status == "cancelling" || single.unavailable
+                return (nil, pagedBackgroundFailure(.unavailable, reference: reference, caller: caller, retryArguments: transient ? retryArgs : nil))
+            }
+            return (single, nil)
+        }
+        let recoverable = extracted.filter { $0.source != nil && $0.text != nil }
+        if recoverable.isEmpty {
+            return (nil, pagedBackgroundFailure(.unavailable, reference: reference, caller: caller, retryArguments: retryArgs))
+        }
+        guard recoverable.count == 1, let single = recoverable.first else {
+            throw MCPError.invalidParams("Multiple recoverable lanes exist; pass chat_id or page.id from page:{}.")
+        }
+        return (single, nil)
+    }
+
+    private func revalidateLiveGroupOrRespond(
+        reference: OracleBackgroundInvocationRegistry.Reference,
+        baseline: OracleBackgroundInvocationRegistry.Snapshot,
+        baselineVersion: (epoch: UUID?, generation: UInt64),
+        checkedLaneIndices: [Int],
+        caller: OracleBackgroundCaller,
+        pageRequest: OracleLogPage.CollectRequest,
+        selectedChatID: String?,
+        rawArgs: [String: Value],
+        retryArgs: [String: Value]?
+    ) async throws -> (latest: OracleBackgroundInvocationRegistry.Snapshot?, response: Value?) {
+        guard caller.isCurrent else {
+            return (nil, Self.pagedBackgroundFailure(.notFound, caller: caller))
+        }
+        let ownerSnapshot = backgroundRegistry.snapshot(for: caller.owner)
+        guard let latest = ownerSnapshot.invocations.first(where: { $0.reference == reference }),
+              latest.groupStatus == nil, latest.phase.isLive
+        else {
+            let reloaded = try await backgroundReloadPublished(
+                reference: reference, caller: caller, pageRequest: pageRequest,
+                selectedChatID: selectedChatID, rawArgs: rawArgs
+            )
+            return (nil, reloaded)
+        }
+        let unchanged = ownerSnapshot.epoch == baselineVersion.epoch
+            && ownerSnapshot.generation == baselineVersion.generation
+            && checkedLaneIndices.allSatisfy { idx in
+                latest.queries[idx] == baseline.queries[idx]
+                    && latest.laneOutcomes[idx] == baseline.laneOutcomes[idx]
+            }
+        guard unchanged else {
+            return (nil, Self.pagedBackgroundFailure(.unavailable, reference: reference, caller: caller, retryArguments: retryArgs))
+        }
+        return (latest, nil)
     }
 
     private func pagedGroupCollect(
@@ -568,7 +751,7 @@ struct OracleBackgroundControl {
         pageRequest: OracleLogPage.CollectRequest,
         rawArgs: [String: Value]
     ) async throws -> Value {
-        let retryArgs = Self.exactPinnedRetryArguments(from: rawArgs)
+        let retryArgs = Self.exactPinnedRetryArguments(from: rawArgs, pageRequest: pageRequest)
         if case let .slice(locator?, _, _, _) = pageRequest {
             guard let laneIndex = locator.laneIndex, document.members.indices.contains(laneIndex) else {
                 throw MCPError.invalidParams("page.id lane index is out of bounds for this group.")
@@ -577,198 +760,78 @@ struct OracleBackgroundControl {
                 throw MCPError.invalidParams("page.id and chat_id refer to different group members.")
             }
         }
-        let targetIndices: [Int] = switch pageRequest {
-        case .discover:
-            if let selectedChatID, let idx = document.members.firstIndex(where: { $0.publicChatID == selectedChatID }) {
-                [idx]
-            } else {
-                Array(document.members.indices)
-            }
-        case let .slice(locator, _, _, _):
-            if let laneIndex = locator?.laneIndex {
-                [laneIndex]
-            } else if let selectedChatID, let idx = document.members.firstIndex(where: { $0.publicChatID == selectedChatID }) {
-                [idx]
-            } else {
-                Array(document.members.indices)
-            }
-        }
+        let targetIndices = Self.pagedTargetIndices(
+            members: document.members, selectedChatID: selectedChatID, pageRequest: pageRequest
+        )
 
         if turn.state == .terminal {
             return try await pagedTerminalGroupCollect(
-                document: document,
-                turn: turn,
-                reference: reference,
-                caller: caller,
-                selectedChatID: selectedChatID,
-                targetIndices: targetIndices,
-                pageRequest: pageRequest
+                document: document, turn: turn, reference: reference, caller: caller,
+                selectedChatID: selectedChatID, targetIndices: targetIndices, pageRequest: pageRequest
             )
         }
         if current?.groupStatus != nil {
             return try await backgroundReloadPublished(
-                reference: reference,
-                caller: caller,
-                pageRequest: pageRequest,
-                selectedChatID: selectedChatID,
-                rawArgs: rawArgs
+                reference: reference, caller: caller, pageRequest: pageRequest,
+                selectedChatID: selectedChatID, rawArgs: rawArgs
             )
         }
         guard let current, current.phase.isLive else {
             if current?.phase == .orphaned {
                 return Self.pagedBackgroundFailure(.unavailable, reference: reference, caller: caller)
             }
-            if case .discover = pageRequest {
-                var object = Self.backgroundIdentity(reference, caller: caller)
-                object["status"] = .string("interrupted")
-                object["code"] = .string("oracle_background_interrupted")
-                object["message"] = .string(OracleBackgroundContract.ResultCode.interrupted.message)
-                object["mode"] = .string(turn.input.mode.rawValue)
-                object["chat_id"] = .string(selectedChatID ?? reference.members[0].publicChatID)
-                object["next_action"] = .null
-                let laneSummaries: [Value] = targetIndices.map { idx in
-                    var lane = Self.backgroundLane(reference.members[idx], status: "interrupted")
-                    lane["answer_ready"] = .bool(false)
-                    lane["partial"] = .bool(false)
-                    return .object(lane)
-                }
-                object["page"] = .object(["actions": .array([]), "lanes": .array(laneSummaries)])
-                return .object(object)
-            }
             return Self.pagedBackgroundFailure(.interrupted, reference: reference, caller: caller)
         }
 
+        let baselineVersion = backgroundRegistry.awarenessVersion(for: caller.owner)
         let extracted = await extractLiveGroupLanes(
-            document: document,
-            reference: reference,
-            current: current,
-            caller: caller,
-            memberIndices: targetIndices
+            document: document, reference: reference, current: current, caller: caller, memberIndices: targetIndices
         )
-        guard caller.isCurrent else { return Self.pagedBackgroundFailure(.notFound, caller: caller) }
-        let latest = backgroundRegistry.snapshot(for: caller.owner).invocations.first { $0.reference == reference }
-        if latest?.groupStatus != nil || latest?.phase.isLive != true {
-            return try await backgroundReloadPublished(
-                reference: reference,
-                caller: caller,
-                pageRequest: pageRequest,
-                selectedChatID: selectedChatID,
-                rawArgs: rawArgs
-            )
-        }
-        for item in extracted {
-            let idx = item.member.laneID.index
-            if latest?.queries[idx] != current.queries[idx] {
-                return Self.pagedBackgroundFailure(.unavailable, reference: reference, caller: caller, retryArguments: retryArgs)
-            }
-        }
+        let checkedIndices = extracted.map(\.member.laneID.index)
+        let initialCheck = try await revalidateLiveGroupOrRespond(
+            reference: reference, baseline: current, baselineVersion: baselineVersion,
+            checkedLaneIndices: checkedIndices, caller: caller, pageRequest: pageRequest,
+            selectedChatID: selectedChatID, rawArgs: rawArgs, retryArgs: retryArgs
+        )
+        if let early = initialCheck.response { return early }
 
         switch pageRequest {
         case .discover:
             let actions = await Self.buildGroupCollectActions(
-                groupID: document.group.id.rawValue,
-                turnID: turn.id.rawValue,
-                lanes: extracted
+                groupID: document.group.id.rawValue, turnID: turn.id.rawValue, lanes: extracted
             )
-            guard caller.isCurrent else { return Self.pagedBackgroundFailure(.notFound, caller: caller) }
-            let postHashLatest = backgroundRegistry.snapshot(for: caller.owner).invocations.first { $0.reference == reference }
-            if postHashLatest?.groupStatus != nil || postHashLatest?.phase.isLive != true {
-                return try await backgroundReloadPublished(
-                    reference: reference, caller: caller, pageRequest: pageRequest,
-                    selectedChatID: selectedChatID, rawArgs: rawArgs
-                )
-            }
-            let laneSummaries: [Value] = extracted.map { item in
-                var lane = Self.backgroundLane(item.member, status: item.status)
-                lane["answer_ready"] = .bool(item.answerReady)
-                lane["partial"] = .bool(item.partial)
-                if item.unavailable { lane["unavailable"] = .bool(true) }
-                return .object(lane)
-            }
-            var object = Self.backgroundIdentity(reference, caller: caller)
-            object["status"] = .string(postHashLatest?.phase == .cancelling ? "cancelling" : "running")
-            object["mode"] = .string(turn.input.mode.rawValue)
-            object["chat_id"] = .string(selectedChatID ?? reference.members[0].publicChatID)
-            object["next_action"] = .null
-            object["page"] = .object(["actions": .array(actions), "lanes": .array(laneSummaries)])
-            return .object(object)
+            let postHash = try await revalidateLiveGroupOrRespond(
+                reference: reference, baseline: current, baselineVersion: baselineVersion,
+                checkedLaneIndices: checkedIndices, caller: caller, pageRequest: pageRequest,
+                selectedChatID: selectedChatID, rawArgs: rawArgs, retryArgs: retryArgs
+            )
+            if let early = postHash.response { return early }
+            return try Self.buildPagedGroupDiscoveryObject(
+                reference: reference, turn: turn, caller: caller,
+                status: postHash.latest?.phase == .cancelling ? "cancelling" : "running",
+                selectedChatID: selectedChatID, extracted: extracted, actions: actions
+            )
 
         case let .slice(locator, offset, maxBytes, explicitMaxBytes):
-            let recoverable = extracted.filter { $0.source != nil && $0.text != nil }
-            let chosen: ExtractedLaneSource
-            if locator != nil || selectedChatID != nil {
-                guard let single = extracted.first else {
-                    return Self.pagedBackgroundFailure(.notFound, caller: caller)
-                }
-                guard single.source != nil, single.text != nil else {
-                    if single.status == "running" || single.status == "cancelling" || single.unavailable {
-                        return Self.pagedBackgroundFailure(.unavailable, reference: reference, caller: caller, retryArguments: retryArgs)
-                    }
-                    return Self.pagedBackgroundFailure(.unavailable, reference: reference, caller: caller)
-                }
-                chosen = single
-            } else {
-                if recoverable.isEmpty {
-                    return Self.pagedBackgroundFailure(.unavailable, reference: reference, caller: caller, retryArguments: retryArgs)
-                }
-                guard recoverable.count == 1, let single = recoverable.first else {
-                    throw MCPError.invalidParams("Multiple recoverable lanes exist; pass chat_id or page.id from page:{}.")
-                }
-                chosen = single
+            let selection = try Self.selectPagedSliceLane(
+                extracted: extracted, hasExplicitTarget: locator != nil || selectedChatID != nil,
+                reference: reference, caller: caller, retryArgs: retryArgs
+            )
+            guard let chosen = selection.lane else {
+                return selection.failure ?? Self.pagedBackgroundFailure(.unavailable, reference: reference, caller: caller)
             }
-            guard let source = chosen.source, let text = chosen.text else {
+            guard let response = try await Self.buildPagedGroupSlice(
+                chosen: chosen, document: document, turn: turn, reference: reference, caller: caller,
+                locator: locator, offset: offset, maxBytes: maxBytes, explicitMaxBytes: explicitMaxBytes
+            ) else {
                 return Self.pagedBackgroundFailure(.unavailable, reference: reference, caller: caller)
             }
-            let groupID = document.group.id.rawValue
-            let turnID = turn.id.rawValue
-            let mode = turn.input.mode.rawValue
-            var baseFields = Self.backgroundIdentity(reference, caller: caller)
-            baseFields["chat_id"] = .string(chosen.member.publicChatID)
-            baseFields["lane_index"] = .int(chosen.member.laneID.index)
-            baseFields["mode"] = .string(mode)
-            baseFields["status"] = .string(chosen.status)
-            baseFields["answer_ready"] = .bool(chosen.answerReady)
-            baseFields["partial"] = .bool(chosen.partial)
-            let nextBaseArgs: [String: Value] = [
-                "op": .string("collect"),
-                "oracle_group_id": .string(groupID.uuidString),
-                "oracle_turn_id": .string(turnID.uuidString)
-            ]
-            let chosenLaneIndex = chosen.member.laneID.index
-            let chosenMemberID = chosen.member.memberID.rawValue
-            let chosenPublicChatID = chosen.member.publicChatID
-            let chosenStatus = chosen.status
-            let response = try await Task.detached(priority: .userInitiated) { () throws -> [String: Value] in
-                let expected = OracleLogPage.makeAppBackgroundGroupLocator(
-                    groupID: groupID,
-                    laneIndex: chosenLaneIndex,
-                    memberID: chosenMemberID,
-                    publicChatID: chosenPublicChatID,
-                    turnID: turnID,
-                    source: source,
-                    outcome: chosenStatus,
-                    text: text
-                )
-                if let locator, expected != locator {
-                    throw MCPError.invalidParams("Paged background lane changed; run fresh discovery with page:{}.")
-                }
-                return try OracleLogPage.sliceBody(
-                    text: text, locator: expected, role: .assistant, source: source, outcome: chosenStatus,
-                    offset: offset, maxBytes: maxBytes, explicitMaxBytes: explicitMaxBytes,
-                    baseFields: baseFields,
-                    extraPageFields: ["lane_index": .int(chosenLaneIndex)],
-                    nextActionBaseArguments: nextBaseArgs
-                )
-            }.value
-            guard caller.isCurrent else { return Self.pagedBackgroundFailure(.notFound, caller: caller) }
-            let postHashLatest = backgroundRegistry.snapshot(for: caller.owner).invocations.first { $0.reference == reference }
-            if postHashLatest?.groupStatus != nil || postHashLatest?.phase.isLive != true {
-                return try await backgroundReloadPublished(
-                    reference: reference, caller: caller, pageRequest: pageRequest,
-                    selectedChatID: selectedChatID, rawArgs: rawArgs
-                )
-            }
-            return .object(response)
+            let postHash = try await revalidateLiveGroupOrRespond(
+                reference: reference, baseline: current, baselineVersion: baselineVersion,
+                checkedLaneIndices: [chosen.member.laneID.index], caller: caller, pageRequest: pageRequest,
+                selectedChatID: selectedChatID, rawArgs: rawArgs, retryArgs: retryArgs
+            )
+            return postHash.response ?? .object(response)
         }
     }
 
@@ -784,90 +847,40 @@ struct OracleBackgroundControl {
         guard let groupStatus = turn.status, turn.results.count == document.members.count else {
             return Self.pagedBackgroundFailure(.unavailable, reference: reference, caller: caller)
         }
+        let baselineEpoch = backgroundRegistry.awarenessVersion(for: caller.owner).epoch
         let extracted = Self.extractTerminalGroupLanes(document: document, turn: turn, memberIndices: targetIndices)
         switch pageRequest {
         case .discover:
             let actions = await Self.buildGroupCollectActions(
-                groupID: document.group.id.rawValue,
-                turnID: turn.id.rawValue,
-                lanes: extracted
+                groupID: document.group.id.rawValue, turnID: turn.id.rawValue, lanes: extracted
             )
             guard caller.isCurrent else { return Self.pagedBackgroundFailure(.notFound, caller: caller) }
-            let laneSummaries: [Value] = extracted.map { item in
-                var lane = Self.backgroundLane(item.member, status: item.status)
-                lane["answer_ready"] = .bool(item.answerReady)
-                lane["partial"] = .bool(item.partial)
-                return .object(lane)
-            }
-            var object = Self.backgroundIdentity(reference, caller: caller)
-            object["status"] = .string(groupStatus.rawValue)
-            object["mode"] = .string(turn.input.mode.rawValue)
-            object["chat_id"] = .string(selectedChatID ?? reference.members[0].publicChatID)
-            object["next_action"] = .null
-            object["page"] = .object(["actions": .array(actions), "lanes": .array(laneSummaries)])
-            return .object(object)
-
-        case let .slice(locator, offset, maxBytes, explicitMaxBytes):
-            let recoverable = extracted.filter { $0.source != nil && $0.text != nil }
-            let chosen: ExtractedLaneSource
-            if locator != nil || selectedChatID != nil {
-                guard let single = extracted.first, single.source != nil, single.text != nil else {
-                    return Self.pagedBackgroundFailure(.unavailable, reference: reference, caller: caller)
-                }
-                chosen = single
-            } else {
-                if recoverable.isEmpty {
-                    return Self.pagedBackgroundFailure(.unavailable, reference: reference, caller: caller)
-                }
-                guard recoverable.count == 1, let single = recoverable.first else {
-                    throw MCPError.invalidParams("Multiple recoverable lanes exist; pass chat_id or page.id from page:{}.")
-                }
-                chosen = single
-            }
-            guard let source = chosen.source, let text = chosen.text else {
+            if let baselineEpoch, backgroundRegistry.awarenessVersion(for: caller.owner).epoch != baselineEpoch {
                 return Self.pagedBackgroundFailure(.unavailable, reference: reference, caller: caller)
             }
-            let groupID = document.group.id.rawValue
-            let turnID = turn.id.rawValue
-            var baseFields = Self.backgroundIdentity(reference, caller: caller)
-            baseFields["chat_id"] = .string(chosen.member.publicChatID)
-            baseFields["lane_index"] = .int(chosen.member.laneID.index)
-            baseFields["mode"] = .string(turn.input.mode.rawValue)
-            baseFields["status"] = .string(chosen.status)
-            baseFields["answer_ready"] = .bool(chosen.answerReady)
-            baseFields["partial"] = .bool(chosen.partial)
-            let nextBaseArgs: [String: Value] = [
-                "op": .string("collect"),
-                "oracle_group_id": .string(groupID.uuidString),
-                "oracle_turn_id": .string(turnID.uuidString)
-            ]
-            let chosenLaneIndex = chosen.member.laneID.index
-            let chosenMemberID = chosen.member.memberID.rawValue
-            let chosenPublicChatID = chosen.member.publicChatID
-            let chosenStatus = chosen.status
-            let response = try await Task.detached(priority: .userInitiated) { () throws -> [String: Value] in
-                let expected = OracleLogPage.makeAppBackgroundGroupLocator(
-                    groupID: groupID,
-                    laneIndex: chosenLaneIndex,
-                    memberID: chosenMemberID,
-                    publicChatID: chosenPublicChatID,
-                    turnID: turnID,
-                    source: source,
-                    outcome: chosenStatus,
-                    text: text
-                )
-                if let locator, expected != locator {
-                    throw MCPError.invalidParams("Paged background lane changed; run fresh discovery with page:{}.")
-                }
-                return try OracleLogPage.sliceBody(
-                    text: text, locator: expected, role: .assistant, source: source, outcome: chosenStatus,
-                    offset: offset, maxBytes: maxBytes, explicitMaxBytes: explicitMaxBytes,
-                    baseFields: baseFields,
-                    extraPageFields: ["lane_index": .int(chosenLaneIndex)],
-                    nextActionBaseArguments: nextBaseArgs
-                )
-            }.value
+            return try Self.buildPagedGroupDiscoveryObject(
+                reference: reference, turn: turn, caller: caller,
+                status: groupStatus.rawValue, selectedChatID: selectedChatID, extracted: extracted, actions: actions
+            )
+
+        case let .slice(locator, offset, maxBytes, explicitMaxBytes):
+            let selection = try Self.selectPagedSliceLane(
+                extracted: extracted, hasExplicitTarget: locator != nil || selectedChatID != nil,
+                reference: reference, caller: caller, retryArgs: nil
+            )
+            guard let chosen = selection.lane else {
+                return selection.failure ?? Self.pagedBackgroundFailure(.unavailable, reference: reference, caller: caller)
+            }
+            guard let response = try await Self.buildPagedGroupSlice(
+                chosen: chosen, document: document, turn: turn, reference: reference, caller: caller,
+                locator: locator, offset: offset, maxBytes: maxBytes, explicitMaxBytes: explicitMaxBytes
+            ) else {
+                return Self.pagedBackgroundFailure(.unavailable, reference: reference, caller: caller)
+            }
             guard caller.isCurrent else { return Self.pagedBackgroundFailure(.notFound, caller: caller) }
+            if let baselineEpoch, backgroundRegistry.awarenessVersion(for: caller.owner).epoch != baselineEpoch {
+                return Self.pagedBackgroundFailure(.unavailable, reference: reference, caller: caller)
+            }
             return .object(response)
         }
     }
@@ -879,7 +892,7 @@ struct OracleBackgroundControl {
         selectedChatID: String? = nil,
         rawArgs: [String: Value] = [:]
     ) async throws -> Value {
-        let retryArgs = pageRequest != nil ? Self.exactPinnedRetryArguments(from: rawArgs) : nil
+        let retryArgs = pageRequest.flatMap { Self.exactPinnedRetryArguments(from: rawArgs, pageRequest: $0) }
         do {
             let owner = try OracleConversationOwner.appTab(workspaceID: caller.owner.workspaceID, tabID: caller.owner.binding.tabID)
             guard let groupID = reference.groupID else {
@@ -893,24 +906,25 @@ struct OracleBackgroundControl {
                     ? Self.pagedBackgroundFailure(.notFound, caller: caller)
                     : Self.backgroundEnvelope(.notFound, caller: caller)
             }
-            guard let document = loaded, let turn = document.turns.first(where: { $0.id == reference.turnID }),
+            guard let document = loaded,
+                  let turn = document.turns.first(where: { $0.id == reference.turnID }),
                   turn.backgroundExecution == reference.provenance,
-                  await projectionMatches(document, reference.provenance, caller), turn.state == .terminal
+                  await projectionMatches(document, reference.provenance, caller),
+                  caller.isCurrent
             else {
+                return pageRequest != nil
+                    ? Self.pagedBackgroundFailure(.notFound, caller: caller)
+                    : Self.backgroundEnvelope(.unavailable, reference: reference, caller: caller)
+            }
+            guard turn.state == .terminal else {
                 return pageRequest != nil
                     ? Self.pagedBackgroundFailure(.unavailable, reference: reference, caller: caller, retryArguments: retryArgs)
                     : Self.backgroundEnvelope(.unavailable, reference: reference, caller: caller)
             }
             if let pageRequest {
-                let targetIndices: [Int] = switch pageRequest {
-                case .discover:
-                    if let selectedChatID, let idx = document.members.firstIndex(where: { $0.publicChatID == selectedChatID }) { [idx] }
-                    else { Array(document.members.indices) }
-                case let .slice(locator, _, _, _):
-                    if let laneIndex = locator?.laneIndex, document.members.indices.contains(laneIndex) { [laneIndex] }
-                    else if let selectedChatID, let idx = document.members.firstIndex(where: { $0.publicChatID == selectedChatID }) { [idx] }
-                    else { Array(document.members.indices) }
-                }
+                let targetIndices = Self.pagedTargetIndices(
+                    members: document.members, selectedChatID: selectedChatID, pageRequest: pageRequest
+                )
                 return try await pagedTerminalGroupCollect(
                     document: document,
                     turn: turn,
@@ -924,9 +938,18 @@ struct OracleBackgroundControl {
             return try await backgroundTerminalValue(document: document, turn: turn, reference: reference, caller: caller)
         } catch let error as MCPError {
             throw error
-        } catch {
+        } catch OraclePersistenceError.ownerMismatch, OraclePersistenceError.ambiguousMemberAlias {
             return pageRequest != nil
-                ? Self.pagedBackgroundFailure(.unavailable, reference: reference, caller: caller, retryArguments: retryArgs)
+                ? Self.pagedBackgroundFailure(.notFound, caller: caller)
+                : Self.backgroundEnvelope(.notFound, caller: caller)
+        } catch {
+            guard caller.isCurrent else {
+                return pageRequest != nil
+                    ? Self.pagedBackgroundFailure(.notFound, caller: caller)
+                    : Self.backgroundEnvelope(.notFound, caller: caller)
+            }
+            return pageRequest != nil
+                ? Self.pagedBackgroundFailure(.unavailable, reference: reference, caller: caller)
                 : Self.backgroundEnvelope(.unavailable, reference: reference, caller: caller)
         }
     }
@@ -947,6 +970,37 @@ struct OracleBackgroundControl {
         return .object(object)
     }
 
+    private func standaloneLiveCollectResponse(
+        _ item: OracleBackgroundInvocationRegistry.Snapshot,
+        handle: OracleBackgroundInvocationRegistry.SingleHandle,
+        caller: OracleBackgroundCaller,
+        pageRequest: OracleLogPage.CollectRequest?,
+        retryArgs: [String: Value]?
+    ) async throws -> Value {
+        if let pageRequest {
+            return try await pagedStandaloneLiveSnapshot(
+                item, handle: handle, caller: caller, pageRequest: pageRequest, retryArgs: retryArgs
+            )
+        }
+        var object = Self.standaloneBackgroundSnapshot(item, caller: caller, includeAnswer: true)
+        if case .settled = item.phase, case let .completed(answer, _)? = item.singleOutcome {
+            let action = await Self.buildStandaloneCollectAction(
+                chatID: handle.chatID, turnID: handle.turnID,
+                source: .answer, outcome: "completed", text: answer
+            )
+            guard caller.isCurrent else { return Self.backgroundEnvelope(.notFound, caller: caller) }
+            guard let latest = backgroundRegistry.singleSnapshot(handle, owner: caller.owner),
+                  case .settled = latest.phase,
+                  case let .completed(latestAnswer, _)? = latest.singleOutcome,
+                  latestAnswer.utf8.elementsEqual(answer.utf8)
+            else {
+                return Self.backgroundEnvelope(.unavailable, caller: caller)
+            }
+            object["actions"] = .array([action])
+        }
+        return .object(object)
+    }
+
     private func controlStandaloneBackground(
         _ handle: OracleBackgroundInvocationRegistry.SingleHandle,
         caller: OracleBackgroundCaller,
@@ -955,24 +1009,12 @@ struct OracleBackgroundControl {
         rawArgs: [String: Value] = [:]
     ) async throws -> Value {
         let registry = backgroundRegistry
-        let retryArgs = pageRequest != nil ? Self.exactPinnedRetryArguments(from: rawArgs) : nil
+        let retryArgs = pageRequest.flatMap { Self.exactPinnedRetryArguments(from: rawArgs, pageRequest: $0) }
         if let item = registry.singleSnapshot(handle, owner: caller.owner) {
             if !cancel {
-                if let pageRequest {
-                    return try await pagedStandaloneLiveSnapshot(
-                        item, handle: handle, caller: caller, pageRequest: pageRequest, retryArgs: retryArgs
-                    )
-                }
-                var object = Self.standaloneBackgroundSnapshot(item, caller: caller, includeAnswer: true)
-                if case .settled = item.phase, case let .completed(answer, _)? = item.singleOutcome {
-                    let action = await Self.buildStandaloneCollectAction(
-                        chatID: handle.chatID, turnID: handle.turnID,
-                        source: .answer, outcome: "completed", text: answer
-                    )
-                    guard caller.isCurrent else { return Self.backgroundEnvelope(.notFound, caller: caller) }
-                    object["actions"] = .array([action])
-                }
-                return .object(object)
+                return try await standaloneLiveCollectResponse(
+                    item, handle: handle, caller: caller, pageRequest: pageRequest, retryArgs: retryArgs
+                )
             }
             guard item.phase.isLive else { return Self.backgroundEnvelope(.notRunning, reference: item.reference, caller: caller) }
             guard (try? registry.cancel(owner: caller.owner, reference: item.reference)) == true else {
@@ -998,21 +1040,9 @@ struct OracleBackgroundControl {
                 : Self.backgroundEnvelope(.notFound, caller: caller)
         }
         if let item = registry.singleSnapshot(handle, owner: caller.owner) {
-            if let pageRequest {
-                return try await pagedStandaloneLiveSnapshot(
-                    item, handle: handle, caller: caller, pageRequest: pageRequest, retryArgs: retryArgs
-                )
-            }
-            var object = Self.standaloneBackgroundSnapshot(item, caller: caller, includeAnswer: true)
-            if case .settled = item.phase, case let .completed(answer, _)? = item.singleOutcome {
-                let action = await Self.buildStandaloneCollectAction(
-                    chatID: handle.chatID, turnID: handle.turnID,
-                    source: .answer, outcome: "completed", text: answer
-                )
-                guard caller.isCurrent else { return Self.backgroundEnvelope(.notFound, caller: caller) }
-                object["actions"] = .array([action])
-            }
-            return .object(object)
+            return try await standaloneLiveCollectResponse(
+                item, handle: handle, caller: caller, pageRequest: pageRequest, retryArgs: retryArgs
+            )
         }
         let identity: [String: Value] = [
             "chat_id": .string(handle.chatID.uuidString),
@@ -1028,19 +1058,7 @@ struct OracleBackgroundControl {
                 ? Self.pagedBackgroundFailure(.notFound, caller: caller)
                 : Self.backgroundEnvelope(.notFound, caller: caller)
         case .interrupted:
-            if let pageRequest {
-                if case .discover = pageRequest {
-                    var result = identity
-                    result["status"] = .string("interrupted")
-                    result["code"] = .string("oracle_background_interrupted")
-                    result["message"] = .string(OracleBackgroundContract.ResultCode.interrupted.message)
-                    result["next_action"] = .null
-                    result["page"] = .object([
-                        "actions": .array([]),
-                        "unavailable": .array([.object(["row": .int(0), "status": .string("interrupted")])])
-                    ])
-                    return .object(result)
-                }
+            if pageRequest != nil {
                 guard case var .object(failure) = Self.pagedBackgroundFailure(.interrupted, caller: caller) else { preconditionFailure() }
                 failure["chat_id"] = .string(handle.chatID.uuidString)
                 failure["oracle_turn_id"] = .string(handle.turnID.uuidString)
@@ -1071,7 +1089,7 @@ struct OracleBackgroundControl {
                 source: .savedText, outcome: "recovered", text: text
             )
             guard caller.isCurrent else { return Self.backgroundEnvelope(.notFound, caller: caller) }
-            var result: [String: Value] = [
+            let result: [String: Value] = [
                 "chat_id": .string(handle.chatID.uuidString),
                 "oracle_turn_id": .string(handle.turnID.uuidString),
                 "answer_ready": .bool(false),
@@ -1104,7 +1122,16 @@ struct OracleBackgroundControl {
                 text: answer,
                 baseFields: baseFields,
                 caller: caller,
-                pageRequest: pageRequest
+                pageRequest: pageRequest,
+                revalidateRetained: { [backgroundRegistry] in
+                    guard let latest = backgroundRegistry.singleSnapshot(handle, owner: caller.owner),
+                          case .settled = latest.phase,
+                          case let .completed(latestAnswer, _)? = latest.singleOutcome
+                    else {
+                        return false
+                    }
+                    return latestAnswer.utf8.elementsEqual(answer.utf8)
+                }
             )
         }
         let status = switch item.phase {
@@ -1124,6 +1151,7 @@ struct OracleBackgroundControl {
                 "actions": .array([]),
                 "unavailable": .array([.object(["row": .int(0), "status": .string(status)])])
             ])
+            try OracleLogPage.verifyCompactEnvelopeFits(result)
             return .object(result)
         }
         let isTransient = item.phase.isLive
@@ -1142,7 +1170,8 @@ struct OracleBackgroundControl {
         text: String,
         baseFields: [String: Value],
         caller: OracleBackgroundCaller,
-        pageRequest: OracleLogPage.CollectRequest
+        pageRequest: OracleLogPage.CollectRequest,
+        revalidateRetained: (@MainActor () -> Bool)? = nil
     ) async throws -> Value {
         switch pageRequest {
         case .discover:
@@ -1151,9 +1180,13 @@ struct OracleBackgroundControl {
                 source: source, outcome: outcome, text: text
             )
             guard caller.isCurrent else { return Self.pagedBackgroundFailure(.notFound, caller: caller) }
+            if let revalidateRetained, !revalidateRetained() {
+                return Self.pagedBackgroundFailure(.unavailable, caller: caller)
+            }
             var result = baseFields
             result["next_action"] = .null
             result["page"] = .object(["actions": .array([action])])
+            try OracleLogPage.verifyCompactEnvelopeFits(result)
             return .object(result)
 
         case let .slice(locator, offset, maxBytes, explicitMaxBytes):
@@ -1178,6 +1211,9 @@ struct OracleBackgroundControl {
                 )
             }.value
             guard caller.isCurrent else { return Self.pagedBackgroundFailure(.notFound, caller: caller) }
+            if let revalidateRetained, !revalidateRetained() {
+                return Self.pagedBackgroundFailure(.unavailable, caller: caller)
+            }
             return .object(response)
         }
     }

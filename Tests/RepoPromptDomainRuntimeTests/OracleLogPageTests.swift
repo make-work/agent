@@ -362,4 +362,82 @@ final class OracleLogPageTests: XCTestCase {
         )
         XCTAssertNotEqual(afterDeletion, cont)
     }
+
+    func testRejectsOutOfWindowStartRowAndIntMaxBeforeStorageAccess() throws {
+        let chatID = UUID()
+        let groupID = UUID()
+        let itemID = UUID()
+        let digest = String(repeating: "a", count: 64)
+
+        let invalidDiscoveryIDs = [
+            "v1.da.ar.\(itemID.uuidString).50.1.\(digest)",
+            "v1.da.ar.\(itemID.uuidString).49.2.\(digest)",
+            "v1.da.ar.\(itemID.uuidString).\(Int.max).1.\(digest)",
+            "v1.da.ar.\(itemID.uuidString).99999999999999999999.1.\(digest)",
+            "v1.dg.\(groupID.uuidString).0.gr.\(itemID.uuidString).50.1.\(digest)",
+            "v1.dg.\(groupID.uuidString).0.gr.\(itemID.uuidString).49.2.\(digest)",
+            "v1.dg.\(groupID.uuidString).0.gr.\(itemID.uuidString).\(Int.max).1.\(digest)"
+        ]
+        for rawID in invalidDiscoveryIDs {
+            XCTAssertThrowsError(try OracleLogPage.parseLocator(rawID), "Expected out-of-window startRow to fail: \(rawID)")
+            XCTAssertThrowsError(
+                try OracleLogPage.parseReadRequest([
+                    "chat_id": .string(chatID.uuidString),
+                    "page": .object(["id": .string(rawID), "offset": .int(0)])
+                ], headless: false),
+                "Expected parseReadRequest to reject out-of-window startRow before storage access: \(rawID)"
+            )
+        }
+
+        // Exact window upper boundary (startRow=49, remainingCount=1 -> 49 + 1 == 50) remains valid for both kinds.
+        let validBoundaryID = "v1.da.ar.\(itemID.uuidString).49.1.\(digest)"
+        guard case let .discovery(parsedBoundary) = try OracleLogPage.parseLocator(validBoundaryID) else {
+            return XCTFail("Expected valid boundary discovery locator to parse")
+        }
+        XCTAssertEqual(parsedBoundary.startRow, 49)
+        XCTAssertEqual(parsedBoundary.remainingCount, 1)
+
+        let validGroupBoundaryID = "v1.dg.\(groupID.uuidString).0.gr.\(itemID.uuidString).49.1.\(digest)"
+        guard case let .discovery(parsedGroupBoundary) = try OracleLogPage.parseLocator(validGroupBoundaryID) else {
+            return XCTFail("Expected valid group boundary discovery locator to parse")
+        }
+        XCTAssertEqual(parsedGroupBoundary.startRow, 49)
+        XCTAssertEqual(parsedGroupBoundary.remainingCount, 1)
+
+        // Builder guards startRow + items.count <= 50 against overflow.
+        let singleLocator = OracleLogPage.makeAppStandaloneRowLocator(
+            chatID: chatID, rowID: itemID, role: .assistant, text: "hello"
+        )
+        let singleItem = OracleLogPage.DiscoveryItem(
+            locator: singleLocator,
+            role: .assistant,
+            source: .text,
+            totalBytes: 5,
+            nextActionArguments: [
+                "op": .string("read"),
+                "chat_id": .string(chatID.uuidString),
+                "page": .object(["id": .string(singleLocator.rawValue), "offset": .int(0)])
+            ]
+        )
+        for badStartRow in [-1, 50, Int.max] {
+            XCTAssertThrowsError(
+                try OracleLogPage.buildDiscoveryResponse(
+                    items: [singleItem],
+                    startRow: badStartRow,
+                    baseFields: ["chat_id": .string(chatID.uuidString)],
+                    continuationBaseArguments: ["op": .string("read"), "chat_id": .string(chatID.uuidString)],
+                    makeContinuationLocator: { remaining, nextStartRow in
+                        OracleLogPage.makeDiscoveryLocator(
+                            kind: .appStandaloneDiscovery,
+                            chatBinding: [chatID.uuidString],
+                            includeUser: false,
+                            startRow: nextStartRow,
+                            remainingLocators: remaining.map(\.locator)
+                        )
+                    }
+                ),
+                "Expected buildDiscoveryResponse to reject out-of-window startRow \(badStartRow)"
+            )
+        }
+    }
 }

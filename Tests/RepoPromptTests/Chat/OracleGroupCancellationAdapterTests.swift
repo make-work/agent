@@ -3172,7 +3172,7 @@ final class StandaloneOracleBackgroundTests: XCTestCase {
         XCTAssertNil(revoked.objectValue?["next_action"])
         callerCurrent = true
 
-        // (b) Evict unsaved result & simulate interrupted recovery -> paged failure omits page, text, next_action
+        // (b) Evict unsaved result & simulate interrupted recovery -> both slice and discovery omit page, text, next_action
         await registry.close(owner).value
         try registry.remove(owner)
         recoveryResult = .interrupted
@@ -3182,6 +3182,18 @@ final class StandaloneOracleBackgroundTests: XCTestCase {
         XCTAssertNil(interrupted.objectValue?["page"])
         XCTAssertNil(interrupted.objectValue?["text"])
         XCTAssertNil(interrupted.objectValue?["next_action"])
+
+        let interruptedDiscover = try await control.executeBackgroundOracleControl(args: [
+            "op": .string("collect"),
+            "chat_id": .string(chatID.uuidString),
+            "oracle_turn_id": .string(turnID.uuidString),
+            "page": .object([:])
+        ], caller: caller, cancel: false)
+        XCTAssertEqual(interruptedDiscover.objectValue?["status"]?.stringValue, "interrupted")
+        XCTAssertEqual(interruptedDiscover.objectValue?["code"]?.stringValue, "oracle_background_interrupted")
+        XCTAssertNil(interruptedDiscover.objectValue?["page"])
+        XCTAssertNil(interruptedDiscover.objectValue?["text"])
+        XCTAssertNil(interruptedDiscover.objectValue?["next_action"])
 
         // (c) Simulate restart recovery with saved_text -> old "answer" pin fails closed (changed evidence!)
         recoveryResult = .saved(answerText)
@@ -3373,5 +3385,243 @@ final class StandaloneOracleBackgroundTests: XCTestCase {
         XCTAssertEqual(replayedPartial["page"]?.objectValue?["source"]?.stringValue, "partial_response")
         XCTAssertEqual(replayedPartial["page"]?.objectValue?["outcome"]?.stringValue, "failed")
         XCTAssertNil(replayedPartial["oracle_turn_id"])
+    }
+
+    @MainActor
+    func testGroupPagingPreservesCanonicalUnicodeByteDifferencesAndSendActionsUseCanonicalTurnPins() async throws {
+        let storageRoot = FileManager.default.temporaryDirectory.appendingPathComponent("OracleUnicodePaging-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: storageRoot) }
+        let workspaceDir = storageRoot.appendingPathComponent("Workspaces", isDirectory: true)
+        let oracleDir = storageRoot.appendingPathComponent("OracleDomain", isDirectory: true)
+        let identity = DomainRuntimeIdentity(runtimeID: UUID(), lifecycleGeneration: 1, processID: 43, mode: .standalone, createdAt: Date())
+        let persistence = DomainPersistenceCoordinator(
+            configuration: DomainRuntimeConfiguration(
+                mode: .standalone, profileIdentifier: "unicode-paging-tests", storageDirectory: oracleDir,
+                eventDirectory: oracleDir.appendingPathComponent("Events"), temporaryDirectory: oracleDir.appendingPathComponent("Temporary"), externalReloadInterval: nil
+            ), identity: identity
+        )
+        let store = DomainOracleConversationStore(persistence: persistence, identity: identity)
+        let workspace = WorkspaceModel(name: "UnicodeWS", repoPaths: [storageRoot.path])
+        let tabID = UUID()
+        let sessionID = UUID()
+        let runID = UUID()
+        let chatData = ChatDataService(workspaceStorageDirectory: workspaceDir)
+        let history = OracleConversationHistory(workspace: workspace, data: chatData, tabID: tabID, sessionID: sessionID, runID: runID)
+
+        let composed = "caf\u{00E9}" // 5 UTF-8 bytes
+        let decomposed = "cafe\u{0301}" // 6 UTF-8 bytes (Swift String == true, UTF-8 bytes differ)
+        XCTAssertEqual(composed, decomposed)
+        XCTAssertFalse(composed.utf8.elementsEqual(decomposed.utf8))
+
+        let owner = try OracleConversationOwner.appTab(workspaceID: workspace.id, tabID: tabID)
+        let models = try [OracleModelReference(providerID: "openai", modelID: "m0"), OracleModelReference(providerID: "openai", modelID: "m1")]
+        let roster = try OracleRoster(primary: models[0], additional: [models[1]])
+        let groupDesc = try OracleGroupDescriptor(size: 2)
+        let replyID = UUID()
+        var proj0 = ChatSession(
+            workspaceID: workspace.id, composeTabID: tabID, agentModeSessionID: sessionID, agentModeRunID: runID,
+            oracleGroupID: groupDesc.id.rawValue, oracleLaneIndex: 0, oracleGroupSize: 2, oracleModelRaw: "m0",
+            name: "Group", messages: []
+        )
+        var proj1 = ChatSession(
+            workspaceID: workspace.id, composeTabID: tabID, agentModeSessionID: sessionID, agentModeRunID: runID,
+            oracleGroupID: groupDesc.id.rawValue, oracleLaneIndex: 1, oracleGroupSize: 2, oracleModelRaw: "m1",
+            name: "Group · Oracle 2",
+            messages: [StoredMessage(id: replyID, isUser: false, rawText: composed, timestamp: Date(timeIntervalSince1970: 100), sequenceIndex: 0)]
+        )
+        proj0 = try await chatData.saveOracleSession(proj0, for: workspace, requireCurrent: {})
+        proj1 = try await chatData.saveOracleSession(proj1, for: workspace, requireCurrent: {})
+        let members = try [
+            OracleGroupMember(laneID: OracleLaneID(index: 0), memberID: .init(rawValue: proj0.id), publicChatID: proj0.shortID, model: models[0]),
+            OracleGroupMember(laneID: OracleLaneID(index: 1), memberID: .init(rawValue: proj1.id), publicChatID: proj1.shortID, model: models[1])
+        ]
+        let turn = try OracleTurnRecord(
+            input: OracleInput(mode: .chat, userMessage: "Q"), state: .terminal,
+            startedAt: Date(timeIntervalSince1970: 95), finishedAt: Date(timeIntervalSince1970: 100),
+            status: .completed, warnings: [],
+            results: [
+                OracleLaneResult(laneIndex: 0, chatID: proj0.shortID, providerID: "openai", modelID: "m0", status: .completed, response: "Lane 0"),
+                OracleLaneResult(laneIndex: 1, chatID: proj1.shortID, providerID: "openai", modelID: "m1", status: .completed, response: decomposed, assistantReplyID: replyID)
+            ]
+        )
+        let prepDoc = try OracleGroupDocument(
+            group: groupDesc, owner: owner, name: "Group", revision: 1,
+            createdAt: Date(timeIntervalSince1970: 90), updatedAt: Date(timeIntervalSince1970: 90),
+            roster: roster, members: members,
+            turns: [OracleTurnRecord(id: turn.id, input: turn.input, state: .prepared, startedAt: turn.startedAt)]
+        )
+        try await store.create(prepDoc)
+        let termDoc = try OracleGroupDocument(
+            group: groupDesc, owner: owner, name: "Group", revision: 2,
+            createdAt: prepDoc.createdAt, updatedAt: Date(timeIntervalSince1970: 100),
+            roster: roster, members: members, turns: [turn]
+        )
+        try await store.save(termDoc, expectedRevision: 1)
+
+        // Canonical-equivalent but UTF-8-byte-different row and canonical response must NOT collapse.
+        let discovered = try await history.readLog(args: ["chat_id": .string(proj1.shortID), "page": .object([:])], store: store)
+        let actions = try XCTUnwrap(discovered["page"]?.objectValue?["actions"]?.arrayValue)
+        XCTAssertEqual(actions.count, 2, "NFC row and NFD canonical response have distinct UTF-8 bytes and must not collapse")
+        var byteSets: [[UInt8]] = []
+        for action in actions {
+            let args = try XCTUnwrap(action.objectValue?["next_action"]?.objectValue?["arguments"]?.objectValue)
+            let page = try await history.readLog(args: args, store: store)
+            let text = try XCTUnwrap(page["text"]?.stringValue)
+            byteSets.append(Array(text.utf8))
+        }
+        XCTAssertTrue(byteSets.contains(Array(composed.utf8)))
+        XCTAssertTrue(byteSets.contains(Array(decomposed.utf8)))
+
+        // Send-time foreground group actions emit canonical turn pins that replay exact canonical bytes even when projection bytes differ.
+        let sendActions = await OracleConversationHistory.buildForegroundGroupActions(document: termDoc)
+        XCTAssertEqual(sendActions.count, 2)
+        let lane1SendAction = sendActions[1]
+        XCTAssertEqual(lane1SendAction.objectValue?["source"]?.stringValue, "response")
+        let lane1Args = try XCTUnwrap(lane1SendAction.objectValue?["next_action"]?.objectValue?["arguments"]?.objectValue)
+        let replayedCanonical = try await history.readLog(args: lane1Args, store: store)
+        let replayedText = try XCTUnwrap(replayedCanonical["text"]?.stringValue)
+        XCTAssertEqual(Array(replayedText.utf8), Array(decomposed.utf8))
+
+        // Legacy group read still runs final revalidate even when optional group snapshot is absent.
+        let emptyStore = DomainOracleConversationStore(
+            persistence: DomainPersistenceCoordinator(
+                configuration: DomainRuntimeConfiguration(
+                    mode: .standalone, profileIdentifier: "empty-oracle", storageDirectory: storageRoot.appendingPathComponent("EmptyOracle"),
+                    eventDirectory: storageRoot.appendingPathComponent("EmptyEvents"), temporaryDirectory: storageRoot.appendingPathComponent("EmptyTemp"), externalReloadInterval: nil
+                ), identity: identity
+            ), identity: identity
+        )
+        var revalidationCalls = 0
+        _ = try await history.readLog(
+            args: ["chat_id": .string(proj1.shortID)],
+            store: emptyStore,
+            revalidate: { revalidationCalls += 1 }
+        )
+        XCTAssertEqual(revalidationCalls, 2, "Legacy group read must still revalidate after optional group snapshot failure")
+    }
+
+    @MainActor
+    func testGroupCollectDiscoveryOmitsModelIDAndInterruptedDiscoveryOmitsPageAndNextAction() async throws {
+        let storageRoot = FileManager.default.temporaryDirectory.appendingPathComponent("OracleCollectDiscovery-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: storageRoot) }
+        let oracleDir = storageRoot.appendingPathComponent("OracleDomain", isDirectory: true)
+        let identity = DomainRuntimeIdentity(runtimeID: UUID(), lifecycleGeneration: 1, processID: 44, mode: .standalone, createdAt: Date())
+        let persistence = DomainPersistenceCoordinator(
+            configuration: DomainRuntimeConfiguration(
+                mode: .standalone, profileIdentifier: "collect-discovery-tests", storageDirectory: oracleDir,
+                eventDirectory: oracleDir.appendingPathComponent("Events"), temporaryDirectory: oracleDir.appendingPathComponent("Temporary"), externalReloadInterval: nil
+            ), identity: identity
+        )
+        let store = DomainOracleConversationStore(persistence: persistence, identity: identity)
+        let workspaceID = UUID()
+        let tabID = UUID()
+        let sessionID = UUID()
+        let runID = UUID()
+        let owner = try OracleConversationOwner.appTab(workspaceID: workspaceID, tabID: tabID)
+        let bgOwner = OracleBackgroundInvocationRegistry.Owner(
+            workspaceID: workspaceID,
+            binding: .init(tabID: tabID, sessionID: sessionID)
+        )
+        let caller = OracleBackgroundCaller(
+            owner: bgOwner,
+            runID: runID,
+            validate: { true },
+            bindingIsCurrent: { true },
+            admitsStart: { true },
+            installStopOwner: { true },
+            settled: {}
+        )
+        let control = OracleBackgroundControl(
+            store: store,
+            projectionMatches: { _, _, _ in true },
+            querySnapshot: { _, _ in .init(outcome: nil, finalized: false, text: nil) },
+            recoverStandalone: { _, _ in .notFound }
+        )
+
+        let provenance = OracleBackgroundExecution(
+            agentSessionID: sessionID,
+            agentRunID: runID,
+            invocationID: UUID()
+        )
+        let longModelID = String(repeating: "m\"\\", count: 25)
+        let models = try [
+            OracleModelReference(providerID: "openai", modelID: longModelID),
+            OracleModelReference(providerID: "openai", modelID: longModelID)
+        ]
+        let roster = try OracleRoster(primary: models[0], additional: [models[1]])
+        let groupDesc = try OracleGroupDescriptor(size: 2)
+        let members = try [
+            OracleGroupMember(laneID: OracleLaneID(index: 0), memberID: .init(rawValue: UUID()), publicChatID: "pub-0", model: models[0]),
+            OracleGroupMember(laneID: OracleLaneID(index: 1), memberID: .init(rawValue: UUID()), publicChatID: "pub-1", model: models[1])
+        ]
+        let terminalTurn = try OracleTurnRecord(
+            input: OracleInput(mode: .chat, userMessage: "Q1"), state: .terminal,
+            startedAt: Date(timeIntervalSince1970: 95), finishedAt: Date(timeIntervalSince1970: 100),
+            status: .completed, warnings: [],
+            results: [
+                OracleLaneResult(laneIndex: 0, chatID: "pub-0", providerID: "openai", modelID: longModelID, status: .completed, response: "Lane 0 answer"),
+                OracleLaneResult(laneIndex: 1, chatID: "pub-1", providerID: "openai", modelID: longModelID, status: .completed, response: "Lane 1 answer")
+            ],
+            backgroundExecution: provenance
+        )
+        let interruptedTurn = try OracleTurnRecord(
+            input: OracleInput(mode: .chat, userMessage: "Q2"), state: .prepared,
+            startedAt: Date(timeIntervalSince1970: 150),
+            backgroundExecution: OracleBackgroundExecution(
+                agentSessionID: sessionID,
+                agentRunID: runID,
+                invocationID: UUID()
+            )
+        )
+        let doc1 = try OracleGroupDocument(
+            group: groupDesc, owner: owner, name: "Group", revision: 1,
+            createdAt: Date(timeIntervalSince1970: 90), updatedAt: Date(timeIntervalSince1970: 90),
+            roster: roster, members: members,
+            turns: [OracleTurnRecord(id: terminalTurn.id, input: terminalTurn.input, state: .prepared, startedAt: terminalTurn.startedAt, backgroundExecution: provenance)]
+        )
+        try await store.create(doc1)
+        let doc2 = try OracleGroupDocument(
+            group: groupDesc, owner: owner, name: "Group", revision: 2,
+            createdAt: doc1.createdAt, updatedAt: Date(timeIntervalSince1970: 100),
+            roster: roster, members: members,
+            turns: [terminalTurn]
+        )
+        try await store.save(doc2, expectedRevision: 1)
+        let doc3 = try OracleGroupDocument(
+            group: groupDesc, owner: owner, name: "Group", revision: 3,
+            createdAt: doc1.createdAt, updatedAt: Date(timeIntervalSince1970: 150),
+            roster: roster, members: members,
+            turns: [terminalTurn, interruptedTurn]
+        )
+        try await store.save(doc3, expectedRevision: 2)
+
+        // Terminal discovery succeeds with next_action: null, bounded size, and no free-form model_id.
+        let discovered = try await control.executeBackgroundOracleControl(args: [
+            "op": .string("collect"),
+            "oracle_group_id": .string(groupDesc.id.rawValue.uuidString),
+            "oracle_turn_id": .string(terminalTurn.id.rawValue.uuidString),
+            "page": .object([:])
+        ], caller: caller, cancel: false)
+        XCTAssertEqual(discovered.objectValue?["next_action"], .null)
+        let lanes = try XCTUnwrap(discovered.objectValue?["page"]?.objectValue?["lanes"]?.arrayValue)
+        XCTAssertEqual(lanes.count, 2)
+        for lane in lanes {
+            XCTAssertNil(lane.objectValue?["model_id"], "Paged group discovery must omit free-form model_id labels")
+        }
+        let encoded = OracleLogPage.encodeCompactJSON(discovered)
+        XCTAssertLessThanOrEqual(OracleLogPage.encodedJSONStringByteCount(encoded), OracleLogPage.maxEncodedJSONStringBytes)
+
+        // Interrupted discovery returns an error envelope omitting page, text, and next_action.
+        let interrupted = try await control.executeBackgroundOracleControl(args: [
+            "op": .string("collect"),
+            "oracle_group_id": .string(groupDesc.id.rawValue.uuidString),
+            "oracle_turn_id": .string(interruptedTurn.id.rawValue.uuidString),
+            "page": .object([:])
+        ], caller: caller, cancel: false)
+        XCTAssertEqual(interrupted.objectValue?["status"]?.stringValue, "interrupted")
+        XCTAssertEqual(interrupted.objectValue?["code"]?.stringValue, "oracle_background_interrupted")
+        XCTAssertNil(interrupted.objectValue?["page"])
+        XCTAssertNil(interrupted.objectValue?["text"])
+        XCTAssertNil(interrupted.objectValue?["next_action"])
     }
 }

@@ -325,12 +325,17 @@ struct OracleConversationHistory {
         return result
     }
 
-    private static func uniqueRowSnapshots(_ messages: [StoredMessage]) -> (snapshots: [RowSnapshot], counts: [UUID: Int]) {
+    private static func messageIDCounts(_ messages: [StoredMessage]) -> [UUID: Int] {
         var counts: [UUID: Int] = [:]
         counts.reserveCapacity(messages.count)
         for msg in messages {
             counts[msg.id, default: 0] += 1
         }
+        return counts
+    }
+
+    private static func uniqueRowSnapshots(_ messages: [StoredMessage]) -> (snapshots: [RowSnapshot], counts: [UUID: Int]) {
+        let counts = messageIDCounts(messages)
         let snapshots = messages.compactMap { msg -> RowSnapshot? in
             guard counts[msg.id] == 1 else { return nil }
             return RowSnapshot(id: msg.id, isUser: msg.isUser, text: projectedRowText(msg), timestamp: msg.timestamp)
@@ -357,7 +362,7 @@ struct OracleConversationHistory {
             if laneResult.status == .completed {
                 guard let response = laneResult.response else { continue }
                 if let replyID = laneResult.assistantReplyID, let linkedRow = assistantRowsByID[replyID] {
-                    if linkedRow.text == response {
+                    if linkedRow.text.utf8.elementsEqual(response.utf8) {
                         continue
                     }
                 }
@@ -462,7 +467,7 @@ struct OracleConversationHistory {
                 guard let rawLimit = args["limit"]?.intValue else { return 8 }
                 return min(max(rawLimit, 1), 50)
             }()
-            let (_, counts) = Self.uniqueRowSnapshots(resolvedSession.messages)
+            let counts = Self.messageIDCounts(resolvedSession.messages)
             let filteredMessages = resolvedSession.messages.filter { includeUser || !$0.isUser }
             let trimmedMessages = Array(filteredMessages.suffix(limit))
             let trimmedSnapshots: [(index: Int, snapshot: RowSnapshot)] = trimmedMessages.enumerated().compactMap { idx, msg in
@@ -497,7 +502,6 @@ struct OracleConversationHistory {
                         ).toValue()
                     }
                 }.value
-                try await revalidate?()
                 if !actions.isEmpty {
                     result["actions"] = .array(actions)
                 }
@@ -550,20 +554,22 @@ struct OracleConversationHistory {
                         ).toValue()
                     }
                 }.value
-                try await revalidate?()
                 if !actions.isEmpty {
                     result["actions"] = .array(actions)
                 }
             }
+            try await revalidate?()
             return result
 
         case let .discover(limit):
             let resolvedSession = try await lookup(rawChatID)
             try await revalidate?()
             if resolvedSession.oracleGroupID == nil {
-                let (uniqueRows, _) = Self.uniqueRowSnapshots(resolvedSession.messages)
-                let filtered = uniqueRows.filter { includeUser || !$0.isUser }
-                let tail = Array(filtered.suffix(limit))
+                let counts = Self.messageIDCounts(resolvedSession.messages)
+                let filtered = resolvedSession.messages.filter { counts[$0.id] == 1 && (includeUser || !$0.isUser) }
+                let tail = filtered.suffix(limit).map {
+                    RowSnapshot(id: $0.id, isUser: $0.isUser, text: Self.projectedRowText($0), timestamp: $0.timestamp)
+                }
                 let chatUUID = resolvedSession.id
                 let baseFields = baseMetadata(chatID: chatUUID.uuidString, session: resolvedSession)
                 let response = try await Task.detached(priority: .userInitiated) { () throws -> [String: Value] in
@@ -668,14 +674,16 @@ struct OracleConversationHistory {
                     throw MCPError.invalidParams("Paged Oracle source is unavailable or stale.")
                 }
                 try await revalidate?()
-                let (uniqueRows, _) = Self.uniqueRowSnapshots(session.messages)
-                let filtered = uniqueRows.filter { includeUser || !$0.isUser }
+                let counts = Self.messageIDCounts(session.messages)
+                let filtered = session.messages.filter { counts[$0.id] == 1 && (includeUser || !$0.isUser) }
                 guard let startIndex = filtered.firstIndex(where: { $0.id == locator.firstItemUUID }),
                       startIndex + locator.remainingCount <= filtered.count
                 else {
                     throw MCPError.invalidParams("Discovery batch is stale; run page:{} again.")
                 }
-                let window = Array(filtered[startIndex ..< (startIndex + locator.remainingCount)])
+                let window = filtered[startIndex ..< (startIndex + locator.remainingCount)].map {
+                    RowSnapshot(id: $0.id, isUser: $0.isUser, text: Self.projectedRowText($0), timestamp: $0.timestamp)
+                }
                 let baseFields = baseMetadata(chatID: chatUUID.uuidString, session: session)
                 let response = try await Task.detached(priority: .userInitiated) { () throws -> [String: Value] in
                     let items = window.map { row -> OracleLogPage.DiscoveryItem in
@@ -1030,7 +1038,6 @@ struct OracleConversationHistory {
         let laneIndex: Int
         let memberID: UUID
         let publicChatID: String
-        let assistantReplyID: UUID?
         let source: OracleLogPage.SourceKind
         let outcome: String
         let text: String
@@ -1051,8 +1058,7 @@ struct OracleConversationHistory {
                     laneIndex: index,
                     memberID: member.memberID.rawValue,
                     publicChatID: member.publicChatID,
-                    assistantReplyID: laneResult.assistantReplyID,
-                    source: laneResult.assistantReplyID != nil ? .text : .response,
+                    source: .response,
                     outcome: laneResult.status.rawValue,
                     text: response
                 )
@@ -1061,7 +1067,6 @@ struct OracleConversationHistory {
                     laneIndex: index,
                     memberID: member.memberID.rawValue,
                     publicChatID: member.publicChatID,
-                    assistantReplyID: nil,
                     source: .partialResponse,
                     outcome: laneResult.status.rawValue,
                     text: partial
@@ -1071,18 +1076,11 @@ struct OracleConversationHistory {
         }
         return await Task.detached(priority: .userInitiated) {
             seeds.map { seed in
-                let locator: OracleLogPage.BodyLocator = if let replyID = seed.assistantReplyID {
-                    OracleLogPage.makeAppGroupRowLocator(
-                        groupID: groupID, laneIndex: seed.laneIndex, memberID: seed.memberID,
-                        publicChatID: seed.publicChatID, rowID: replyID, role: .assistant, text: seed.text
-                    )
-                } else {
-                    OracleLogPage.makeAppGroupTurnResultLocator(
-                        groupID: groupID, laneIndex: seed.laneIndex, memberID: seed.memberID,
-                        publicChatID: seed.publicChatID, turnID: turnID,
-                        source: seed.source, outcome: seed.outcome, text: seed.text
-                    )
-                }
+                let locator = OracleLogPage.makeAppGroupTurnResultLocator(
+                    groupID: groupID, laneIndex: seed.laneIndex, memberID: seed.memberID,
+                    publicChatID: seed.publicChatID, turnID: turnID,
+                    source: seed.source, outcome: seed.outcome, text: seed.text
+                )
                 return OracleLogPage.ActionEntry(
                     index: .laneIndex(seed.laneIndex),
                     role: .assistant,

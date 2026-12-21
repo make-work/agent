@@ -1624,6 +1624,13 @@ extension ServerNetworkManager {
                                         guard allowedOps.contains(requestedOp) else {
                                             throw MCPError.invalidRequest("oracle_chat_log paging is unavailable for this connection or route.")
                                         }
+                                        if let wake {
+                                            guard resolvedTool.registrationHandle == wake.toolHandle,
+                                                  await self.isCurrentWake(wake)
+                                            else {
+                                                throw MCPError.invalidRequest("The authorized window or policy changed before dispatch.")
+                                            }
+                                        }
                                     }
                                     let diagnosticAdapter = MCPInvocationDiagnosticAdapter()
                                     let value = try await MCPDomainMutationCall.$current.withValue(mutationCall) {
@@ -1652,6 +1659,13 @@ extension ServerNetworkManager {
                                                 ? resolvedTool.registrationHandle
                                                 : nil
                                         )
+                                        if let wake {
+                                            guard resolvedTool.registrationHandle == wake.toolHandle,
+                                                  await self.isCurrentWake(wake)
+                                            else {
+                                                return OracleLogPage.stripActions(from: value)
+                                            }
+                                        }
                                         return OracleLogPage.filterActions(in: value, allowOperation: { allowedOps.contains($0) })
                                     }
                                     return value
@@ -1896,17 +1910,19 @@ extension ServerNetworkManager {
         windowID: Int?,
         expectedRegistrationHandle: MCPDomainToolRegistrationHandle?
     ) async -> Set<String> {
-        let policy = effectivePolicyState(for: connectionID)
         let disabled = await MainActor.run { ToolAvailabilityStore.shared.effectiveDisabledTools }
+        let targetWindowID = presentationWindowByConnection[connectionID] ?? windowID
+        let routeSupport = await resolvedRouteToolSupport(
+            forConnection: connectionID,
+            windowID: targetWindowID
+        )
+        let policy = effectivePolicyState(for: connectionID)
+        let isGloballyEnabled = isEnabledState
         let domainPolicy = MCPToolAdmissionPolicy.clientPolicySnapshot(
             restricted: policy.restricted,
             additional: policy.additional,
             taskLabelKind: policy.taskLabelKind,
             allowsAgentExternalControlTools: policy.allowsAgentExternalControlTools
-        )
-        let routeSupport = await resolvedRouteToolSupport(
-            forConnection: connectionID,
-            windowID: presentationWindowByConnection[connectionID] ?? windowID
         )
         if let expectedRegistrationHandle {
             guard let resolved = try? await domainHost.resolve(toolName: MCPWindowToolName.oracleChatLog, scope: scope),
@@ -1919,7 +1935,7 @@ extension ServerNetworkManager {
             named: MCPWindowToolName.oracleChatLog,
             scope: scope,
             request: MCPDomainCatalogAdvertisementRequest(
-                isGloballyEnabled: isEnabledState,
+                isGloballyEnabled: isGloballyEnabled,
                 disabledToolNames: disabled,
                 policy: domainPolicy,
                 routeToolSupport: routeSupport
@@ -1927,10 +1943,21 @@ extension ServerNetworkManager {
         ) else {
             return []
         }
+        let freshPolicy = effectivePolicyState(for: connectionID)
+        guard isEnabledState == isGloballyEnabled,
+              (presentationWindowByConnection[connectionID] ?? windowID) == targetWindowID,
+              freshPolicy.restricted == policy.restricted,
+              freshPolicy.additional == policy.additional,
+              freshPolicy.taskLabelKind == policy.taskLabelKind,
+              freshPolicy.allowsAgentExternalControlTools == policy.allowsAgentExternalControlTools,
+              freshPolicy.purpose == policy.purpose
+        else {
+            return []
+        }
         let projectedSchema = Self.projectedToolSchema(
             current.inputSchema,
             toolName: current.name,
-            purpose: policy.purpose
+            purpose: freshPolicy.purpose
         )
         guard let properties = projectedSchema.objectValue?["properties"]?.objectValue,
               properties["page"] != nil
