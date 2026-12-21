@@ -217,13 +217,19 @@ package enum MakeWorkDefaultsMigration {
             _ stage: Stage,
             _ reason: FailureReason,
             keys: [String],
-            ownership: MarkerOwnership
+            ownership: MarkerOwnership,
+            fallbackDecline: (() -> Bool)? = nil
         ) -> PreparationResult {
             let domain = destinationDomainName
             let targetStore = store
             return .failed(
                 Failure(stage: stage, reason: reason, keys: keys),
-                decline: { attemptDecline(ownership: ownership, destinationDomainName: domain, store: targetStore) }
+                decline: {
+                    if attemptDecline(ownership: ownership, destinationDomainName: domain, store: targetStore) {
+                        return true
+                    }
+                    return fallbackDecline?() ?? false
+                }
             )
         }
 
@@ -282,6 +288,7 @@ package enum MakeWorkDefaultsMigration {
         normalize: ([String: Any]) -> [String: PreferenceValue],
         isLocalRestorePairCoherent: ([String: Any]) -> Bool,
         isRetry: Bool = false,
+        previousDecline: (() -> Bool)? = nil,
         store: Store = .live
     ) -> PreparationResult {
         guard isAdmittedBuild,
@@ -297,10 +304,22 @@ package enum MakeWorkDefaultsMigration {
 
         if isRetry, !store.synchronize(destinationDomainName) {
             let ownership = retryFailureOwnership(normalize: normalize, context: context)
-            return context.fail(.readDestination, .syncFailed, keys: [markerKey], ownership: ownership)
+            return context.fail(
+                .readDestination,
+                .syncFailed,
+                keys: [markerKey],
+                ownership: ownership,
+                fallbackDecline: previousDecline
+            )
         }
         guard let destination = store.readDomain(destinationDomainName, nil) else {
-            return context.fail(.readDestination, .readFailed, keys: [markerKey], ownership: .emptyDestination)
+            return context.fail(
+                .readDestination,
+                .readFailed,
+                keys: [markerKey],
+                ownership: .emptyDestination,
+                fallbackDecline: isRetry ? previousDecline : nil
+            )
         }
         if !destination.isEmpty {
             return handleNonEmptyDestination(

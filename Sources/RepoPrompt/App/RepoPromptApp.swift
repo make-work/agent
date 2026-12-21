@@ -411,17 +411,23 @@ public enum RepoPromptApplication {
     }
 
     private static func prepareMakeWorkDefaultsMigration() {
+        var previousDecline: (() -> Bool)?
         guard let disposition = runMakeWorkMigrationLoop(
             prepare: { isRetry in
-                MakeWorkDefaultsMigration.prepare(
+                let result = MakeWorkDefaultsMigration.prepare(
                     bundleIdentifier: Bundle.main.bundleIdentifier,
                     isAdmittedBuild: isAdmittedMakeWorkMigrationLaunch,
                     isMakeWorkSigned: { SecureKeyValueStorageFactory.isMakeWorkDeveloperIDSigned },
                     eligibleKeys: makeWorkImportKeys,
                     normalize: normalizeMakeWorkImportValues,
                     isLocalRestorePairCoherent: hasCoherentMakeWorkLocalRestorePair,
-                    isRetry: isRetry
+                    isRetry: isRetry,
+                    previousDecline: isRetry ? previousDecline : nil
                 )
+                if case let .failed(_, decline) = result {
+                    previousDecline = decline
+                }
+                return result
             },
             promptRecovery: presentMakeWorkImportFailureAlert,
             notifyRunOnlyDecline: presentMakeWorkRunOnlyDeclineAlert,

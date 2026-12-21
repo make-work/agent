@@ -896,6 +896,75 @@ final class BundleIdentityDefaultsStartupTests: XCTestCase {
                 "Competing ready domain must remain untouched (\(label))"
             )
         }
+
+        // 5. Failed markReady sync (#3) -> failed Retry sync (#4) -> Continue Without Import
+        // retains `.exactMarkerOrReady` ownership, cleans all migration-owned keys, sets declined,
+        // and leaves the next launch clean (while still rejecting a competing domain).
+        do {
+            let mock = MockPreferencesStore()
+            mock.seed(source, values: rpceSource)
+            // Fail sync #3 (markReady) AND sync #4 (Retry synchronize), then allow sync #5 (decline).
+            mock.syncHook = { _, count in count != 3 && count != 4 }
+            let first = MakeWorkDefaultsMigration.prepare(
+                bundleIdentifier: MakeWorkDefaultsMigration.destinationDomainName,
+                isMakeWorkSigned: { true },
+                sourceDomainName: source,
+                destinationDomainName: dest,
+                eligibleKeys: Self.testKeys,
+                normalize: Self.testNormalize,
+                isLocalRestorePairCoherent: Self.testCoherentPair,
+                store: mock.store
+            )
+            guard case let .failed(firstFailure, firstDecline) = first else {
+                XCTFail("Expected markReady sync failure")
+                return
+            }
+            XCTAssertEqual(firstFailure.stage, .markReady)
+            XCTAssertEqual(firstFailure.reason, .syncFailed)
+            XCTAssertEqual(mock.domain(dest)[MakeWorkDefaultsMigration.markerKey] as? String, "ready")
+
+            let retry = MakeWorkDefaultsMigration.prepare(
+                bundleIdentifier: MakeWorkDefaultsMigration.destinationDomainName,
+                isMakeWorkSigned: { true },
+                sourceDomainName: source,
+                destinationDomainName: dest,
+                eligibleKeys: Self.testKeys,
+                normalize: Self.testNormalize,
+                isLocalRestorePairCoherent: Self.testCoherentPair,
+                isRetry: true,
+                previousDecline: firstDecline,
+                store: mock.store
+            )
+            guard case let .failed(retryFailure, retryDecline) = retry else {
+                XCTFail("Expected Retry sync failure")
+                return
+            }
+            XCTAssertEqual(retryFailure.stage, .readDestination)
+            XCTAssertEqual(retryFailure.reason, .syncFailed)
+            XCTAssertTrue(retryDecline(), "Decline after markReady failure + failed Retry must clean all migration-owned keys")
+            XCTAssertEqual(mock.domain(dest)[MakeWorkDefaultsMigration.markerKey] as? String, "declined")
+            for key in rpceSource.keys {
+                XCTAssertNil(mock.domain(dest)[key], "Staged key \(key) must be removed after post-retry decline")
+            }
+
+            let relaunch = MakeWorkDefaultsMigration.prepare(
+                bundleIdentifier: MakeWorkDefaultsMigration.destinationDomainName,
+                isMakeWorkSigned: { true },
+                sourceDomainName: source,
+                destinationDomainName: dest,
+                eligibleKeys: Self.testKeys,
+                normalize: Self.testNormalize,
+                isLocalRestorePairCoherent: Self.testCoherentPair,
+                store: mock.store
+            )
+            guard case .normal = relaunch else {
+                XCTFail("Relaunch after clean post-retry decline must return .normal")
+                return
+            }
+            for key in rpceSource.keys {
+                XCTAssertNil(mock.domain(dest)[key])
+            }
+        }
     }
 
     private func compileFixture(_ source: String, domain: String, in root: URL) throws -> URL {
