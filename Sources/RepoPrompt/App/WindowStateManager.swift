@@ -884,7 +884,7 @@ class WindowStatesManager: ObservableObject {
         if firstInspectionAcknowledge != nil { launchMigration = .normal }
         if launchMigration.isProtectedChooser {
             restoreCoordinator.beginLoading(awaitNativeRestoration: false)
-            restoreCoordinator.finishLoading(entries: [], policy: policy)
+            restoreCoordinator.finishLoading(entries: [], policy: policy, snapshotInventoryUnknown: true)
             updateWindowRestoreConsumers()
             return
         }
@@ -921,11 +921,10 @@ class WindowStatesManager: ObservableObject {
                 case .unreadable: 2
                 case .unsupportedVersion: 3
                 }
-                if case .unreadable(nil) = loadResult { self.suppressSessionWritesForRun = true }
-                if case .unsupportedVersion = loadResult { self.suppressSessionWritesForRun = true }
+                if loadResult.suppressesSessionWrites { self.suppressSessionWritesForRun = true }
                 let entries = snapshot?.windows ?? []
                 if firstInspectionAcknowledge != nil, policy == .workspaceChooser, !entries.isEmpty { self.suppressSessionWritesForRun = true }
-                if let firstInspectionAcknowledge, loadStatusCode <= 1, !firstInspectionAcknowledge() { self.suppressSessionWritesForRun = true }
+                if let firstInspectionAcknowledge, loadResult.acknowledgesFirstInspection, !firstInspectionAcknowledge() { self.suppressSessionWritesForRun = true }
                 #if DEBUG
                     if let loadStartMS {
                         WorkspaceRestorePerfLog.log(
@@ -937,7 +936,7 @@ class WindowStatesManager: ObservableObject {
                 if policy.restoresSavedWindows {
                     self.preseedInstanceNumberState(from: snapshot)
                 }
-                self.restoreCoordinator.finishLoading(entries: entries, policy: policy)
+                self.restoreCoordinator.finishLoading(entries: entries, policy: policy, snapshotInventoryUnknown: loadResult.isInventoryUnknown)
                 loadSpan.end(extraFields: [
                     "status": loadStatusCode,
                     "entries": entries.count,

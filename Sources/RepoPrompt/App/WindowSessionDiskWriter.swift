@@ -18,6 +18,7 @@ enum WindowSessionLaunchMigration {
 
 actor WindowSessionDiskWriter {
     private static let rpceCompatibleVersion = 5
+    private static let rpceDowngradeSourceVersion = 6
 
     private let fileURL: URL
     private let readBytes: @Sendable (URL) throws -> Data
@@ -79,9 +80,9 @@ actor WindowSessionDiskWriter {
     }
 
     private static func encodedSnapshot(for snapshot: WindowSessionSnapshot) -> WindowSessionSnapshot {
-        // Keep ordinary v6 captures readable by upstream RPCE (ceiling v5) without stripping `sceneID`
-        // or relabeling future formats.
-        guard snapshot.version == WindowSessionSnapshotBuilder.currentVersion else {
+        // Pin v5 compatibility downgrade strictly to schema version 6 so future formats (v7+)
+        // are never mislabeled v5 even if `currentVersion` advances later.
+        guard snapshot.version == rpceDowngradeSourceVersion else {
             return snapshot
         }
         var compatible = snapshot
@@ -145,7 +146,7 @@ actor WindowSessionDiskWriter {
                 #endif
                 return .missing
             }
-            return handleUnreadable(error, quarantine: quarantineUnreadable, startMS: startMS)
+            return handleUnreadable(error, kind: .readFailure, quarantine: quarantineUnreadable, startMS: startMS)
         }
 
         do {
@@ -172,11 +173,16 @@ actor WindowSessionDiskWriter {
             #endif
             return .loaded(snapshot)
         } catch {
-            return handleUnreadable(error, quarantine: quarantineUnreadable, startMS: startMS)
+            return handleUnreadable(error, kind: .decodeFailure, quarantine: quarantineUnreadable, startMS: startMS)
         }
     }
 
-    private func handleUnreadable(_ error: Error, quarantine: Bool, startMS: Double?) -> WindowSessionLoadResult {
+    private func handleUnreadable(
+        _ error: Error,
+        kind: WindowSessionLoadResult.UnreadableKind,
+        quarantine: Bool,
+        startMS: Double?
+    ) -> WindowSessionLoadResult {
         let backupURL = quarantine ? moveAsideUnreadableSessionFile() : nil
         #if DEBUG
             if let startMS {
@@ -185,7 +191,7 @@ actor WindowSessionDiskWriter {
                 )
             }
         #endif
-        return .unreadable(backupURL: backupURL)
+        return .unreadable(backupURL: backupURL, kind: kind)
     }
 
     func load() -> WindowSessionSnapshot? {

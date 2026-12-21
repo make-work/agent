@@ -9,16 +9,46 @@ struct WindowSessionSnapshot: Codable, Equatable {
 /// file may lead to the session file being written; a file this build cannot safely replace is
 /// never overwritten.
 enum WindowSessionLoadResult: Equatable {
+    enum UnreadableKind: Equatable {
+        case readFailure
+        case decodeFailure
+    }
+
     case missing
     case loaded(WindowSessionSnapshot)
     /// Unreadable or undecodable. The file was moved aside to `backupURL` (restore starts empty);
     /// when it could not be moved, `backupURL` is nil and this run never writes the session.
-    case unreadable(backupURL: URL?)
+    case unreadable(backupURL: URL?, kind: UnreadableKind = .decodeFailure)
     /// Written by a newer build. Left untouched, and this run never writes the session.
     case unsupportedVersion(Int)
 
     var snapshot: WindowSessionSnapshot? {
         if case let .loaded(snapshot) = self { snapshot } else { nil }
+    }
+
+    var suppressesSessionWrites: Bool {
+        switch self {
+        case .unreadable(nil, _), .unsupportedVersion: true
+        case .missing, .loaded, .unreadable(.some, _): false
+        }
+    }
+
+    /// Corrupt JSON on first inspection preserves bytes on Launch 1 and acknowledges `ready -> done`
+    /// so Launch 2 quarantines non-destructively and resumes normal saving. Transient I/O read
+    /// failures and future versions leave `ready` unconsumed so Launch 2 retries cleanly.
+    var acknowledgesFirstInspection: Bool {
+        switch self {
+        case .missing, .loaded, .unreadable(_, .decodeFailure): true
+        case .unreadable(_, .readFailure), .unsupportedVersion: false
+        }
+    }
+
+    /// Failed or unsupported snapshot loads cannot prove saved windows are absent.
+    var isInventoryUnknown: Bool {
+        switch self {
+        case .missing, .loaded: false
+        case .unreadable, .unsupportedVersion: true
+        }
     }
 }
 

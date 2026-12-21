@@ -158,12 +158,12 @@ package enum MakeWorkDefaultsMigration {
 
     package struct Store {
         package var readDomain: @Sendable (_ domain: String, _ keys: [String]?) -> [String: Any]?
-        package var setValue: @Sendable (_ key: String, _ value: Any, _ domain: String) -> Void
+        package var setValue: @Sendable (_ key: String, _ value: Any?, _ domain: String) -> Void
         package var synchronize: @Sendable (_ domain: String) -> Bool
 
         package init(
             readDomain: @escaping @Sendable (_ domain: String, _ keys: [String]?) -> [String: Any]?,
-            setValue: @escaping @Sendable (_ key: String, _ value: Any, _ domain: String) -> Void,
+            setValue: @escaping @Sendable (_ key: String, _ value: Any?, _ domain: String) -> Void,
             synchronize: @escaping @Sendable (_ domain: String) -> Bool
         ) {
             self.readDomain = readDomain
@@ -184,7 +184,7 @@ package enum MakeWorkDefaultsMigration {
             setValue: { key, value, domain in
                 CFPreferencesSetValue(
                     key as CFString,
-                    value as CFPropertyList,
+                    value.map { $0 as CFPropertyList },
                     domain as CFString,
                     kCFPreferencesCurrentUser,
                     kCFPreferencesAnyHost
@@ -204,8 +204,8 @@ package enum MakeWorkDefaultsMigration {
         case emptyDestination
         case emptyOrReady
         case emptyOrStaged([String: Any])
-        case exactMarker(Any)
-        case exactMarkerOrReady(Any)
+        case exactMarker(Any, stagedValues: [String: PreferenceValue])
+        case exactMarkerOrReady(Any, stagedValues: [String: PreferenceValue])
     }
 
     private struct Context {
@@ -296,7 +296,8 @@ package enum MakeWorkDefaultsMigration {
         )
 
         if isRetry, !store.synchronize(destinationDomainName) {
-            return context.fail(.readDestination, .syncFailed, keys: [markerKey], ownership: .emptyDestination)
+            let ownership = retryFailureOwnership(normalize: normalize, context: context)
+            return context.fail(.readDestination, .syncFailed, keys: [markerKey], ownership: ownership)
         }
         guard let destination = store.readDomain(destinationDomainName, nil) else {
             return context.fail(.readDestination, .readFailed, keys: [markerKey], ownership: .emptyDestination)
@@ -378,7 +379,12 @@ package enum MakeWorkDefaultsMigration {
            pendingDict["phase"] as? String == MarkerState.pendingPhase
         {
             guard let stagedValues = validatedPendingValues(from: pendingDict, normalize: normalize, context: context) else {
-                return context.fail(.validatePending, .malformedPending, keys: [markerKey], ownership: .exactMarker(pendingDict))
+                return context.fail(
+                    .validatePending,
+                    .malformedPending,
+                    keys: [markerKey],
+                    ownership: .exactMarker(pendingDict, stagedValues: [:])
+                )
             }
             return publishAndVerify(
                 values: stagedValues,
@@ -421,7 +427,7 @@ package enum MakeWorkDefaultsMigration {
         context: Context
     ) -> PreparationResult {
         let domain = context.destinationDomainName
-        let ownership = MarkerOwnership.exactMarker(observedPendingMarker)
+        let ownership = MarkerOwnership.exactMarker(observedPendingMarker, stagedValues: values)
         let orderedKeys = context.eligibleKeys.filter { values[$0] != nil }
         var missingKeys: [String] = []
         var conflictingKeys: [String] = []
@@ -463,7 +469,7 @@ package enum MakeWorkDefaultsMigration {
             return context.fail(.verifyPublished, .verificationFailed, keys: mismatchedKeys, ownership: ownership)
         }
 
-        return markReady(ownership: .exactMarkerOrReady(observedPendingMarker), context: context)
+        return markReady(ownership: .exactMarkerOrReady(observedPendingMarker, stagedValues: values), context: context)
     }
 
     private static func markReady(
@@ -483,30 +489,84 @@ package enum MakeWorkDefaultsMigration {
         return .inspectionDue(acknowledge: context.makeAcknowledgment())
     }
 
+    private static func retryFailureOwnership(
+        normalize: ([String: Any]) -> [String: PreferenceValue],
+        context: Context
+    ) -> MarkerOwnership {
+        guard let current = context.store.readDomain(context.destinationDomainName, nil) else {
+            return .emptyDestination
+        }
+        if let pendingDict = current[markerKey] as? [String: Any],
+           pendingDict["phase"] as? String == MarkerState.pendingPhase
+        {
+            let stagedValues = validatedPendingValues(from: pendingDict, normalize: normalize, context: context) ?? [:]
+            return .exactMarker(pendingDict, stagedValues: stagedValues)
+        }
+        return .emptyDestination
+    }
+
+    private static func matchesExactStagedDomain(
+        _ current: [String: Any],
+        stagedValues: [String: PreferenceValue]
+    ) -> Bool {
+        guard !stagedValues.isEmpty, current.count == stagedValues.count + 1 else { return false }
+        return stagedValues.allSatisfy { key, expected in
+            current[key].map { propertyListEqual($0, expected.propertyListObject) } ?? false
+        }
+    }
+
     private static func attemptDecline(
         ownership: MarkerOwnership,
         destinationDomainName: String,
         store: Store
     ) -> Bool {
         guard let current = store.readDomain(destinationDomainName, nil) else { return false }
-        let ownsDestination: Bool = switch ownership {
+        let stagedValuesToClean: [String: PreferenceValue]
+        switch ownership {
         case .emptyDestination:
-            current.isEmpty
+            guard current.isEmpty else { return false }
+            stagedValuesToClean = [:]
         case .emptyOrReady:
-            current.isEmpty || (current.count == 1 && current[markerKey] as? String == MarkerState.ready)
+            guard current.isEmpty || (current.count == 1 && current[markerKey] as? String == MarkerState.ready) else {
+                return false
+            }
+            stagedValuesToClean = [:]
         case let .emptyOrStaged(staged):
-            current.isEmpty
+            guard current.isEmpty
                 || (current.count == 1 && (current[markerKey].map { propertyListEqual($0, staged) } ?? false))
-        case let .exactMarker(expected):
-            current[markerKey].map { propertyListEqual($0, expected) } ?? false
-        case let .exactMarkerOrReady(expected):
-            current[markerKey].map { propertyListEqual($0, expected) || $0 as? String == MarkerState.ready } ?? false
+            else { return false }
+            stagedValuesToClean = [:]
+        case let .exactMarker(expected, stagedValues):
+            guard current[markerKey].map({ propertyListEqual($0, expected) }) == true else { return false }
+            stagedValuesToClean = stagedValues
+        case let .exactMarkerOrReady(expected, stagedValues):
+            if current[markerKey].map({ propertyListEqual($0, expected) }) == true {
+                stagedValuesToClean = stagedValues
+            } else if current[markerKey] as? String == MarkerState.ready,
+                      matchesExactStagedDomain(current, stagedValues: stagedValues)
+            {
+                stagedValuesToClean = stagedValues
+            } else {
+                return false
+            }
         }
-        guard ownsDestination else { return false }
+
+        // Remove only keys whose current value still equals this migration's staged value;
+        // never delete unrelated or externally modified preferences.
+        let keysToRemove = stagedValuesToClean.keys.sorted().filter { key in
+            guard let expected = stagedValuesToClean[key],
+                  let existing = current[key]
+            else { return false }
+            return propertyListEqual(existing, expected.propertyListObject)
+        }
+        for key in keysToRemove {
+            store.setValue(key, nil, destinationDomainName)
+        }
         store.setValue(markerKey, MarkerState.declined, destinationDomainName)
         guard store.synchronize(destinationDomainName),
-              let verified = store.readDomain(destinationDomainName, [markerKey]),
-              verified[markerKey] as? String == MarkerState.declined
+              let verified = store.readDomain(destinationDomainName, [markerKey] + keysToRemove),
+              verified[markerKey] as? String == MarkerState.declined,
+              keysToRemove.allSatisfy({ verified[$0] == nil })
         else { return false }
         return true
     }

@@ -129,7 +129,11 @@ final class BundleIdentityDefaultsStartupTests: XCTestCase {
                     guard let self else { return }
                     lock.lock()
                     var current = cached[domain] ?? [:]
-                    current[key] = value
+                    if let value {
+                        current[key] = value
+                    } else {
+                        current.removeValue(forKey: key)
+                    }
                     cached[domain] = current
                     writeCounts[domain] = (writeCounts[domain] ?? 0) + 1
                     writeLog.append((domain, key))
@@ -438,7 +442,8 @@ final class BundleIdentityDefaultsStartupTests: XCTestCase {
             XCTAssertEqual(failure.keys, ["autoRestoreWorkspacesEnabled_v2"])
         }
 
-        // 5. Surviving true from lastActiveWindow + changed path must fail before publishing and stay protected after decline.
+        // 5. Surviving true from lastActiveWindow + changed path conflicts before publishing;
+        // decline removes the migration-owned true while preserving the externally changed path.
         do {
             let mock = MockPreferencesStore()
             mock.seed(dest, values: [
@@ -465,7 +470,34 @@ final class BundleIdentityDefaultsStartupTests: XCTestCase {
             XCTAssertEqual(failure.keys, ["GlobalCustomStorageURL"])
             XCTAssertNil(mock.domain(dest)["startupRestorePolicy_v1"])
             XCTAssertTrue(decline())
-            // Next launch sees declined + torn legacy true -> protectedChooser (never opens all windows).
+            XCTAssertEqual(mock.domain(dest)[MakeWorkDefaultsMigration.markerKey] as? String, "declined")
+            XCTAssertEqual(mock.domain(dest)["GlobalCustomStorageURL"] as? String, "/Volumes/ChangedByUser/Workspaces")
+            XCTAssertNil(mock.domain(dest)["autoRestoreWorkspacesEnabled_v2"])
+            XCTAssertNil(mock.domain(dest)["startupRestorePolicy_v1"])
+            let relaunch = MakeWorkDefaultsMigration.prepare(
+                bundleIdentifier: MakeWorkDefaultsMigration.destinationDomainName,
+                isMakeWorkSigned: { true },
+                sourceDomainName: source,
+                destinationDomainName: dest,
+                eligibleKeys: Self.testKeys,
+                normalize: Self.testNormalize,
+                isLocalRestorePairCoherent: Self.testCoherentPair,
+                store: mock.store
+            )
+            guard case .normal = relaunch else {
+                XCTFail("Decline cleaned migration-owned legacy true; relaunch should use clean local settings")
+                return
+            }
+            XCTAssertNil(mock.domain(dest)["autoRestoreWorkspacesEnabled_v2"])
+        }
+
+        // 5b. A pre-existing torn legacy true under declined still enforces protectedChooser.
+        do {
+            let mock = MockPreferencesStore()
+            mock.seed(dest, values: [
+                MakeWorkDefaultsMigration.markerKey: "declined",
+                "autoRestoreWorkspacesEnabled_v2": NSNumber(value: true)
+            ])
             let relaunch = MakeWorkDefaultsMigration.prepare(
                 bundleIdentifier: MakeWorkDefaultsMigration.destinationDomainName,
                 isMakeWorkSigned: { true },
@@ -681,6 +713,188 @@ final class BundleIdentityDefaultsStartupTests: XCTestCase {
             XCTAssertEqual(mock.domain(dest)["startupRestorePolicy_v1"] as? String, "allSavedWindows")
             XCTAssertEqual(MakeWorkDefaultsMigration.exactBool(mock.domain(dest)["autoRestoreWorkspacesEnabled_v2"]), true)
             XCTAssertEqual(mock.domain(dest)[MakeWorkDefaultsMigration.markerKey] as? String, "done")
+        }
+    }
+
+    func testMakeWorkDeclineAfterPublicationCleansStagedKeysPreservesExternalAndRejectsStaleReady() {
+        let source = "test.rpce"
+        let dest = "test.makework"
+        let rpceSource: [String: Any] = [
+            "GlobalCustomStorageURL": "/Volumes/Imported/Workspaces",
+            "agentOnboardingHasSeen": NSNumber(value: true),
+            "startupRestorePolicy_v1": "allSavedWindows",
+            "autoRestoreWorkspacesEnabled_v2": NSNumber(value: true)
+        ]
+
+        // 1. Failed sync after partial publication (publishValues) or full publication (markReady)
+        // -> decline removes all migration-owned keys, preserves unrelated/modified keys, and relaunch is clean.
+        for (failingSync, expectedStage) in [
+            (2, MakeWorkDefaultsMigration.Stage.publishValues),
+            (3, MakeWorkDefaultsMigration.Stage.markReady)
+        ] {
+            let mock = MockPreferencesStore()
+            mock.seed(source, values: rpceSource)
+            mock.syncHook = { _, count in count != failingSync }
+            let result = MakeWorkDefaultsMigration.prepare(
+                bundleIdentifier: MakeWorkDefaultsMigration.destinationDomainName,
+                isMakeWorkSigned: { true },
+                sourceDomainName: source,
+                destinationDomainName: dest,
+                eligibleKeys: Self.testKeys,
+                normalize: Self.testNormalize,
+                isLocalRestorePairCoherent: Self.testCoherentPair,
+                store: mock.store
+            )
+            guard case let .failed(failure, decline) = result else {
+                XCTFail("Expected failure at \(expectedStage)")
+                continue
+            }
+            XCTAssertEqual(failure.stage, expectedStage)
+            XCTAssertTrue(decline(), "Decline after \(expectedStage) must succeed once sync works")
+            let afterDecline = mock.domain(dest)
+            XCTAssertEqual(afterDecline[MakeWorkDefaultsMigration.markerKey] as? String, "declined")
+            for key in rpceSource.keys {
+                XCTAssertNil(afterDecline[key], "Staged key \(key) must be removed after decline from \(expectedStage)")
+            }
+
+            // Relaunch never runs with imported settings and never re-reads RPCE.
+            let readsBeforeRelaunch = mock.reads(for: source)
+            let relaunch = MakeWorkDefaultsMigration.prepare(
+                bundleIdentifier: MakeWorkDefaultsMigration.destinationDomainName,
+                isMakeWorkSigned: { true },
+                sourceDomainName: source,
+                destinationDomainName: dest,
+                eligibleKeys: Self.testKeys,
+                normalize: Self.testNormalize,
+                isLocalRestorePairCoherent: Self.testCoherentPair,
+                store: mock.store
+            )
+            guard case .normal = relaunch else {
+                XCTFail("Clean declined relaunch should return .normal")
+                continue
+            }
+            XCTAssertEqual(mock.reads(for: source), readsBeforeRelaunch)
+            for key in rpceSource.keys {
+                XCTAssertNil(mock.domain(dest)[key])
+            }
+        }
+
+        // 2. Failed retry (`isRetry: true` sync failure) preserves staged ownership for subsequent decline.
+        do {
+            let mock = MockPreferencesStore()
+            mock.seed(source, values: rpceSource)
+            // Fail sync #2 (publishValues) AND sync #3 (retry synchronize), then allow sync #4 (decline).
+            mock.syncHook = { _, count in count != 2 && count != 3 }
+            let first = MakeWorkDefaultsMigration.prepare(
+                bundleIdentifier: MakeWorkDefaultsMigration.destinationDomainName,
+                isMakeWorkSigned: { true },
+                sourceDomainName: source,
+                destinationDomainName: dest,
+                eligibleKeys: Self.testKeys,
+                normalize: Self.testNormalize,
+                isLocalRestorePairCoherent: Self.testCoherentPair,
+                store: mock.store
+            )
+            guard case .failed = first else {
+                XCTFail("Expected publishValues failure")
+                return
+            }
+            let failedRetry = MakeWorkDefaultsMigration.prepare(
+                bundleIdentifier: MakeWorkDefaultsMigration.destinationDomainName,
+                isMakeWorkSigned: { true },
+                sourceDomainName: source,
+                destinationDomainName: dest,
+                eligibleKeys: Self.testKeys,
+                normalize: Self.testNormalize,
+                isLocalRestorePairCoherent: Self.testCoherentPair,
+                isRetry: true,
+                store: mock.store
+            )
+            guard case let .failed(retryFailure, retryDecline) = failedRetry else {
+                XCTFail("Expected retry sync failure")
+                return
+            }
+            XCTAssertEqual(retryFailure.stage, .readDestination)
+            XCTAssertEqual(retryFailure.reason, .syncFailed)
+            XCTAssertTrue(retryDecline(), "Decline after failed retry must still own staged pending record and clean keys")
+            XCTAssertEqual(mock.domain(dest)[MakeWorkDefaultsMigration.markerKey] as? String, "declined")
+            for key in rpceSource.keys {
+                XCTAssertNil(mock.domain(dest)[key])
+            }
+        }
+
+        // 3. Unverifiable cleanup (removed key still reads back) must return false (run-only opt-out).
+        do {
+            let mock = MockPreferencesStore()
+            mock.seed(source, values: rpceSource)
+            mock.syncHook = { _, count in count != 2 }
+            let result = MakeWorkDefaultsMigration.prepare(
+                bundleIdentifier: MakeWorkDefaultsMigration.destinationDomainName,
+                isMakeWorkSigned: { true },
+                sourceDomainName: source,
+                destinationDomainName: dest,
+                eligibleKeys: Self.testKeys,
+                normalize: Self.testNormalize,
+                isLocalRestorePairCoherent: Self.testCoherentPair,
+                store: mock.store
+            )
+            guard case let .failed(_, decline) = result else {
+                XCTFail("Expected publishValues failure")
+                return
+            }
+            mock.readHook = { domain, keys, _, current in
+                guard domain == dest, keys != nil else { return current }
+                var stale = current
+                stale["GlobalCustomStorageURL"] = "/Volumes/Imported/Workspaces"
+                return stale
+            }
+            XCTAssertFalse(decline(), "Unverified key removal must report run-only decline")
+        }
+
+        // 4. Stale `.exactMarkerOrReady` decline callback must NEVER wipe a competing migration's `ready` domain.
+        let competingReadyDomains: [(String, [String: Any])] = [
+            ("empty-ready", [MakeWorkDefaultsMigration.markerKey: "ready"]),
+            ("different-values", [
+                MakeWorkDefaultsMigration.markerKey: "ready",
+                "GlobalCustomStorageURL": "/Volumes/OtherMigration/Workspaces",
+                "agentOnboardingHasSeen": NSNumber(value: true),
+                "startupRestorePolicy_v1": "allSavedWindows",
+                "autoRestoreWorkspacesEnabled_v2": NSNumber(value: true)
+            ]),
+            ("extra-key", [
+                MakeWorkDefaultsMigration.markerKey: "ready",
+                "GlobalCustomStorageURL": "/Volumes/Imported/Workspaces",
+                "agentOnboardingHasSeen": NSNumber(value: true),
+                "startupRestorePolicy_v1": "allSavedWindows",
+                "autoRestoreWorkspacesEnabled_v2": NSNumber(value: true),
+                "unrelatedCompetingKey": "preserve-me"
+            ])
+        ]
+        for (label, competingDomain) in competingReadyDomains {
+            let mock = MockPreferencesStore()
+            mock.seed(source, values: rpceSource)
+            mock.syncHook = { _, count in count != 3 } // Fail markReady -> produces .exactMarkerOrReady decline callback.
+            let result = MakeWorkDefaultsMigration.prepare(
+                bundleIdentifier: MakeWorkDefaultsMigration.destinationDomainName,
+                isMakeWorkSigned: { true },
+                sourceDomainName: source,
+                destinationDomainName: dest,
+                eligibleKeys: Self.testKeys,
+                normalize: Self.testNormalize,
+                isLocalRestorePairCoherent: Self.testCoherentPair,
+                store: mock.store
+            )
+            guard case let .failed(failure, staleDecline) = result else {
+                XCTFail("Expected markReady failure for \(label)")
+                continue
+            }
+            XCTAssertEqual(failure.stage, .markReady)
+            mock.seed(dest, values: competingDomain)
+            XCTAssertFalse(staleDecline(), "Stale ready decline must reject competing domain (\(label))")
+            XCTAssertTrue(
+                MakeWorkDefaultsMigration.propertyListEqual(mock.domain(dest), competingDomain),
+                "Competing ready domain must remain untouched (\(label))"
+            )
         }
     }
 

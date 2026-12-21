@@ -2922,7 +2922,9 @@ final class WindowRestoreCoordinatorTests: XCTestCase {
         XCTAssertEqual(retryAcks.withLock { $0 }, 1)
         XCTAssertEqual(try Data(contentsOf: sessionURL), validBytes)
 
-        // 2. First inspection preserves undecodable bytes; ordinary load quarantines them.
+        // 2. Two-consecutive-launches corrupt-JSON test:
+        // Launch 1 (first inspection) preserves exact bytes untouched, suppresses writes, AND acknowledges ready -> done.
+        // Launch 2 (ordinary launch after done) quarantines non-destructively and resumes normal window saving.
         let corruptURL = tempDir.appendingPathComponent("corruptSessions.json")
         let corruptBytes = Data("{ undecodable".utf8)
         try corruptBytes.write(to: corruptURL, options: .atomic)
@@ -2941,8 +2943,11 @@ final class WindowRestoreCoordinatorTests: XCTestCase {
         try await waitUntil("first inspection corrupt settles") {
             corruptFirst.restoreCoordinatorPhaseForTesting == .settled(.nothingToRestore)
         }
-        XCTAssertEqual(corruptFirstAcks.withLock { $0 }, 0)
+        XCTAssertEqual(corruptFirstAcks.withLock { $0 }, 1, "Corrupt JSON on Launch 1 must acknowledge ready -> done")
         XCTAssertTrue(corruptFirst.isSessionWritesSuppressedForTesting)
+        await corruptFirst.persistWindowSessionImmediately(reason: "blockedOnLaunch1")
+        corruptFirst.signalTermination(oracleInvocations: OracleBackgroundInvocationRegistry())
+        await corruptFirst.persistFrozenWindowSession()
         XCTAssertEqual(try Data(contentsOf: corruptURL), corruptBytes)
         XCTAssertTrue(
             try FileManager.default.contentsOfDirectory(at: tempDir, includingPropertiesForKeys: nil)
@@ -2963,6 +2968,13 @@ final class WindowRestoreCoordinatorTests: XCTestCase {
         let backupsAfterOrdinary = try FileManager.default.contentsOfDirectory(at: tempDir, includingPropertiesForKeys: nil)
             .filter { $0.lastPathComponent.contains("corruptSessions.corrupt-") }
         XCTAssertEqual(backupsAfterOrdinary.count, 1)
+        if let backup = backupsAfterOrdinary.first {
+            XCTAssertEqual(try Data(contentsOf: backup), corruptBytes)
+        }
+        XCTAssertFalse(ordinaryCorrupt.isSessionWritesSuppressedForTesting)
+        await ordinaryCorrupt.persistWindowSessionImmediately(reason: "resumedSavingOnLaunch2")
+        let resumedSnapshot = try JSONDecoder().decode(WindowSessionSnapshot.self, from: Data(contentsOf: corruptURL))
+        XCTAssertEqual(resumedSnapshot.version, 5)
 
         // 3. Acknowledgment failure keeps writes suppressed even for an enabled restore policy.
         let ackFailURL = tempDir.appendingPathComponent("ackFailSessions.json")
@@ -3175,6 +3187,181 @@ final class WindowRestoreCoordinatorTests: XCTestCase {
         await noRelabelWriter.writeImmediately(WindowSessionSnapshot(version: 7, windows: []))
         let noRelabelProbe = try JSONDecoder().decode(WindowSessionSnapshot.self, from: Data(contentsOf: noRelabelURL))
         XCTAssertEqual(noRelabelProbe.version, 7)
+    }
+
+    func testFailedAndSkippedSnapshotInspectionNeverMarksSavedOversightMissing() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("OversightInspectionUnknown-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        func verifyOversightPreservation(
+            label: String,
+            topology: AgentSessionOversightRestoreTopologyState,
+            expectMissing: Bool
+        ) async throws {
+            let storeDir = tempDir.appendingPathComponent("store-\(label)-\(UUID().uuidString)", isDirectory: true)
+            try FileManager.default.createDirectory(at: storeDir, withIntermediateDirectories: true)
+            let pair = AgentSessionOversightIntent(
+                observerSessionID: UUID(),
+                targetSessionID: UUID(),
+                level: .manage
+            )
+            let document = AgentSessionOversightIntentDocument(links: [pair])
+            try JSONEncoder().encode(document).write(
+                to: storeDir.appendingPathComponent(AgentSessionOversightIntentStore.filename),
+                options: .atomic
+            )
+            let mode: AgentSessionOversightPersistenceMode = topology == .dormantAutoRestoreDisabled ? .dormant : .enabled
+            let store = AgentSessionOversightIntentStore(
+                fileURL: storeDir.appendingPathComponent(AgentSessionOversightIntentStore.filename),
+                backupsDirectoryURL: storeDir.appendingPathComponent("Backups", isDirectory: true),
+                mode: mode
+            )
+            let authority = DomainAgentSessionLinkAuthority(
+                identity: DomainRuntimeIdentity(
+                    runtimeID: UUID(),
+                    lifecycleGeneration: 1,
+                    processID: 1,
+                    mode: .app,
+                    createdAt: Date(timeIntervalSince1970: 0)
+                ),
+                now: { Date(timeIntervalSince1970: 1000) }
+            )
+            let host = TestAgentSessionLinkEndpointHost(topology: topology)
+            host.discovery = [
+                AgentSessionLinkDiscoveryState(
+                    epoch: AgentSessionLinkDiscoveryEpoch(windowID: 1, workspaceID: UUID(), generation: 1),
+                    isComplete: true
+                )
+            ]
+            let bridge = AgentSessionLinkRuntimeBridge(
+                authority: authority,
+                host: host,
+                toolAdvertisementInvalidator: { _ in }
+            )
+            await bridge.bootstrapIntentStore(store)
+            await bridge.test_settleLaunchReconciliation()
+
+            let state = bridge.test_launchEntryState(for: pair)
+            if expectMissing {
+                XCTAssertTrue(topology.provesAbsence, "\(label) should prove absence")
+                XCTAssertEqual(state, .terminal(.missing), "\(label) should classify absent pair as missing")
+            } else {
+                XCTAssertFalse(topology.provesAbsence, "\(label) must not prove absence")
+                XCTAssertNotEqual(state, .terminal(.missing), "\(label) must never mark saved oversight terminally missing")
+                let remaining = await store.allIntents()
+                XCTAssertEqual(remaining, [pair], "\(label) must preserve saved oversight intent")
+            }
+        }
+
+        // 1. Transient I/O read failure.
+        let readFailURL = tempDir.appendingPathComponent("readFail.json")
+        try Data("{}".utf8).write(to: readFailURL)
+        let readFailManager = WindowStatesManager.makeForTesting(
+            windowSessionFileURL: readFailURL,
+            windowSessionReadBytes: { _ in throw POSIXError(.EIO) },
+            startupRestorePolicy: .allSavedWindows,
+            launchMigration: .firstInspection(acknowledge: { true }),
+            restoreConfiguration: fastConfig()
+        )
+        readFailManager.loadWindowRestoreSessionIfNeeded()
+        try await waitUntil("readFail settles") {
+            readFailManager.restoreCoordinatorPhaseForTesting == .settled(.nothingToRestore)
+        }
+        try await verifyOversightPreservation(
+            label: "transientReadFailure",
+            topology: readFailManager.agentSessionOversightRestoreTopologyState,
+            expectMissing: false
+        )
+
+        // 2. First-inspection corrupt JSON.
+        let corruptFirstURL = tempDir.appendingPathComponent("corruptFirst.json")
+        try Data("{ corrupt".utf8).write(to: corruptFirstURL)
+        let corruptFirstManager = WindowStatesManager.makeForTesting(
+            windowSessionFileURL: corruptFirstURL,
+            startupRestorePolicy: .allSavedWindows,
+            launchMigration: .firstInspection(acknowledge: { true }),
+            restoreConfiguration: fastConfig()
+        )
+        corruptFirstManager.loadWindowRestoreSessionIfNeeded()
+        try await waitUntil("corruptFirst settles") {
+            corruptFirstManager.restoreCoordinatorPhaseForTesting == .settled(.nothingToRestore)
+        }
+        try await verifyOversightPreservation(
+            label: "firstInspectionCorrupt",
+            topology: corruptFirstManager.agentSessionOversightRestoreTopologyState,
+            expectMissing: false
+        )
+
+        // 3. Ordinary quarantined corrupt JSON.
+        let corruptOrdinaryURL = tempDir.appendingPathComponent("corruptOrdinary.json")
+        try Data("{ corrupt".utf8).write(to: corruptOrdinaryURL)
+        let corruptOrdinaryManager = WindowStatesManager.makeForTesting(
+            windowSessionFileURL: corruptOrdinaryURL,
+            startupRestorePolicy: .allSavedWindows,
+            launchMigration: .normal,
+            restoreConfiguration: fastConfig()
+        )
+        corruptOrdinaryManager.loadWindowRestoreSessionIfNeeded()
+        try await waitUntil("corruptOrdinary settles") {
+            corruptOrdinaryManager.restoreCoordinatorPhaseForTesting == .settled(.nothingToRestore)
+        }
+        try await verifyOversightPreservation(
+            label: "ordinaryQuarantinedCorrupt",
+            topology: corruptOrdinaryManager.agentSessionOversightRestoreTopologyState,
+            expectMissing: false
+        )
+
+        // 4. Unsupported future version (v7).
+        let v7URL = tempDir.appendingPathComponent("v7.json")
+        try Data(#"{"version": 7, "windows": []}"#.utf8).write(to: v7URL)
+        let v7Manager = WindowStatesManager.makeForTesting(
+            windowSessionFileURL: v7URL,
+            startupRestorePolicy: .allSavedWindows,
+            launchMigration: .firstInspection(acknowledge: { true }),
+            restoreConfiguration: fastConfig()
+        )
+        v7Manager.loadWindowRestoreSessionIfNeeded()
+        try await waitUntil("v7 settles") {
+            v7Manager.restoreCoordinatorPhaseForTesting == .settled(.nothingToRestore)
+        }
+        try await verifyOversightPreservation(
+            label: "unsupportedV7",
+            topology: v7Manager.agentSessionOversightRestoreTopologyState,
+            expectMissing: false
+        )
+
+        // 5. Failure protected chooser (bypassed snapshot read).
+        let chooserManager = WindowStatesManager.makeForTesting(
+            windowSessionFileURL: tempDir.appendingPathComponent("unused.json"),
+            startupRestorePolicy: .allSavedWindows,
+            launchMigration: .protectedChooser,
+            restoreConfiguration: fastConfig()
+        )
+        chooserManager.loadWindowRestoreSessionIfNeeded()
+        try await verifyOversightPreservation(
+            label: "failureProtectedChooser",
+            topology: chooserManager.agentSessionOversightRestoreTopologyState,
+            expectMissing: false
+        )
+
+        // 6. Control: genuinely missing snapshot under allSavedWindows still proves absence.
+        let missingManager = WindowStatesManager.makeForTesting(
+            windowSessionFileURL: tempDir.appendingPathComponent("does-not-exist.json"),
+            startupRestorePolicy: .allSavedWindows,
+            launchMigration: .normal,
+            restoreConfiguration: fastConfig()
+        )
+        missingManager.loadWindowRestoreSessionIfNeeded()
+        try await waitUntil("missing settles") {
+            missingManager.restoreCoordinatorPhaseForTesting == .settled(.nothingToRestore)
+        }
+        try await verifyOversightPreservation(
+            label: "confirmedMissingControl",
+            topology: missingManager.agentSessionOversightRestoreTopologyState,
+            expectMissing: true
+        )
     }
 }
 
