@@ -2,13 +2,13 @@ import Combine
 import RepoPromptDesignSystem
 import SwiftUI
 
-private enum UpdateAvailableToolbarSnapshot: Equatable {
+enum UpdateAvailableToolbarSnapshot: Equatable {
     case hidden
     case available(notice: AvailableUpdateNotice, canPerformAction: Bool)
 }
 
 @MainActor
-private final class UpdateAvailableToolbarStateObserver: ObservableObject {
+final class UpdateAvailableToolbarStateObserver: ObservableObject {
     @Published private(set) var snapshot: UpdateAvailableToolbarSnapshot
 
     private var cancellables = Set<AnyCancellable>()
@@ -16,17 +16,23 @@ private final class UpdateAvailableToolbarStateObserver: ObservableObject {
     init(sparkleManager: SparkleUpdaterManager) {
         snapshot = Self.makeSnapshot(
             availableUpdate: sparkleManager.availableUpdate,
-            canCheckForUpdates: sparkleManager.canInstallAvailableUpdate
+            canPerformAction: sparkleManager.canInstallAvailableUpdate
         )
 
-        Publishers.CombineLatest(
+        Publishers.CombineLatest4(
             sparkleManager.$availableUpdate.removeDuplicates(),
+            sparkleManager.$updaterStarted.removeDuplicates(),
+            sparkleManager.$sparkleConfigurationValid.removeDuplicates(),
             sparkleManager.$canCheckForUpdates.removeDuplicates()
         )
-        .map { [weak sparkleManager] availableUpdate, _ in
+        .map { availableUpdate, updaterStarted, sparkleConfigurationValid, canCheckForUpdates in
             Self.makeSnapshot(
                 availableUpdate: availableUpdate,
-                canCheckForUpdates: sparkleManager?.canInstallAvailableUpdate ?? false
+                canPerformAction: SparkleUpdaterManager.canInstallAvailableUpdate(
+                    updaterStarted: updaterStarted,
+                    sparkleConfigurationValid: sparkleConfigurationValid,
+                    canCheckForUpdates: canCheckForUpdates
+                )
             )
         }
         .removeDuplicates()
@@ -40,12 +46,12 @@ private final class UpdateAvailableToolbarStateObserver: ObservableObject {
 
     private nonisolated static func makeSnapshot(
         availableUpdate: AvailableUpdateNotice?,
-        canCheckForUpdates: Bool
+        canPerformAction: Bool
     ) -> UpdateAvailableToolbarSnapshot {
         guard let availableUpdate else { return .hidden }
         return .available(
             notice: availableUpdate,
-            canPerformAction: canCheckForUpdates
+            canPerformAction: canPerformAction
         )
     }
 }
@@ -78,6 +84,7 @@ struct UpdateAvailableToolbarPill: View {
                     Text(notice.toolbarLabel)
                         .font(.system(size: 12, weight: .semibold))
                         .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
                 }
                 .padding(.horizontal, 10)
                 .padding(.vertical, 5)

@@ -115,7 +115,6 @@ final class SparkleUpdaterManager: ObservableObject {
     private let invokeProbe: (SPUUpdater) -> Void
     private let installedBuildNumber: Int?
     private var cancellables = Set<AnyCancellable>()
-    private var updaterStarted = false
     private var startAttempted = false
     private var periodicCheckTimer: Timer?
     private var launchCheckWorkItem: DispatchWorkItem?
@@ -146,6 +145,7 @@ final class SparkleUpdaterManager: ObservableObject {
 
     @Published var canCheckForUpdates = false
     @Published private(set) var availableUpdate: AvailableUpdateNotice?
+    @Published private(set) var updaterStarted = false
     @Published private(set) var sparkleConfigurationValid = false
     @Published private(set) var updatesDisabledMessage: String?
     @Published private(set) var appcastCheckState = SparkleAppcastCheckState.notChecked
@@ -171,6 +171,18 @@ final class SparkleUpdaterManager: ObservableObject {
     }
 
     var canInstallAvailableUpdate: Bool {
+        Self.canInstallAvailableUpdate(
+            updaterStarted: updaterStarted,
+            sparkleConfigurationValid: sparkleConfigurationValid,
+            canCheckForUpdates: canCheckForUpdates
+        )
+    }
+
+    nonisolated static func canInstallAvailableUpdate(
+        updaterStarted: Bool,
+        sparkleConfigurationValid: Bool,
+        canCheckForUpdates: Bool
+    ) -> Bool {
         updaterStarted && sparkleConfigurationValid && canCheckForUpdates
     }
 
@@ -674,6 +686,7 @@ final class SparkleUpdaterManager: ObservableObject {
     }
 
     private func publishAvailableUpdate(from item: SUAppcastItem, fileURL: URL) {
+        let installedMarketingVersion = updater.hostBundle.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
         let notice = AvailableUpdateNotice(
             channel: .stable,
             version: Self.sanitizeVersionString(item.displayVersionString),
@@ -681,7 +694,8 @@ final class SparkleUpdaterManager: ObservableObject {
             shortCommitSHA: nil,
             date: item.date,
             releaseNotes: item.releaseNotesURL?.absoluteString ?? item.itemDescription,
-            downloadURL: fileURL
+            downloadURL: fileURL,
+            installedVersion: installedMarketingVersion
         )
         if availableUpdate != notice {
             availableUpdate = notice
@@ -746,10 +760,10 @@ final class SparkleUpdaterManager: ObservableObject {
 
     private func setupObservers() {
         updater.publisher(for: \.canCheckForUpdates)
-            .sink { [weak self] canCheck in
+            .sink { [weak self] _ in
                 DispatchQueue.main.async { [weak self] in
                     guard let self else { return }
-                    let effective = sparkleConfigurationValid && updaterStarted && canCheck
+                    let effective = sparkleConfigurationValid && updaterStarted && updater.canCheckForUpdates
                     if canCheckForUpdates != effective {
                         canCheckForUpdates = effective
                     }

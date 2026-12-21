@@ -756,6 +756,96 @@ final class AppPlatformUtilityRecoveryTests: XCTestCase {
         XCTAssertFalse(notice.availabilityStatus.contains("Tip"))
     }
 
+    func testAvailableUpdateNoticeToolbarLabelDistinguishesSameMarketingVersionBuilds() {
+        let sameMarketing = AvailableUpdateNotice(
+            channel: .stable,
+            version: "1.10.0",
+            buildNumber: "64",
+            shortCommitSHA: nil,
+            date: nil,
+            releaseNotes: nil,
+            installedVersion: "1.10.0"
+        )
+        XCTAssertEqual(sameMarketing.toolbarLabel, "Update v1.10.0 (64)")
+
+        let sameMarketingPrefixed = AvailableUpdateNotice(
+            channel: .stable,
+            version: " v1.10.0 ",
+            buildNumber: " 65 ",
+            shortCommitSHA: nil,
+            date: nil,
+            releaseNotes: nil,
+            installedVersion: "1.10.0"
+        )
+        XCTAssertEqual(sameMarketingPrefixed.toolbarLabel, "Update v1.10.0 (65)")
+
+        let sameMarketingWithoutBuild = AvailableUpdateNotice(
+            channel: .stable,
+            version: "1.10.0",
+            buildNumber: "   ",
+            shortCommitSHA: nil,
+            date: nil,
+            releaseNotes: nil,
+            installedVersion: "1.10.0"
+        )
+        XCTAssertEqual(sameMarketingWithoutBuild.toolbarLabel, "Update v1.10.0")
+
+        let newerMarketing = AvailableUpdateNotice(
+            channel: .stable,
+            version: "1.11.0",
+            buildNumber: "65",
+            shortCommitSHA: nil,
+            date: nil,
+            releaseNotes: nil,
+            installedVersion: "1.10.0"
+        )
+        XCTAssertEqual(newerMarketing.toolbarLabel, "Update v1.11.0")
+        XCTAssertEqual(newerMarketing.toolbarLabel(installedMarketingVersion: "v1.11.0"), "Update v1.11.0 (65)")
+
+        let unknownInstalled = AvailableUpdateNotice(
+            channel: .stable,
+            version: "1.10.0",
+            buildNumber: "64",
+            shortCommitSHA: nil,
+            date: nil,
+            releaseNotes: nil
+        )
+        XCTAssertEqual(unknownInstalled.toolbarLabel, "Update v1.10.0")
+
+        let emptyVersion = AvailableUpdateNotice(
+            channel: .stable,
+            version: "",
+            buildNumber: "64",
+            shortCommitSHA: nil,
+            date: nil,
+            releaseNotes: nil,
+            installedVersion: ""
+        )
+        XCTAssertEqual(emptyVersion.toolbarLabel, "Update Unknown")
+
+        let tipSameMarketing = AvailableUpdateNotice(
+            channel: .tip,
+            version: "1.10.0",
+            buildNumber: "64",
+            shortCommitSHA: "abcdef1",
+            date: nil,
+            releaseNotes: nil,
+            installedVersion: "1.10.0"
+        )
+        XCTAssertEqual(tipSameMarketing.toolbarLabel, "Tip build 64")
+
+        let tipWithoutBuild = AvailableUpdateNotice(
+            channel: .tip,
+            version: "1.10.0",
+            buildNumber: nil,
+            shortCommitSHA: nil,
+            date: nil,
+            releaseNotes: nil,
+            installedVersion: "1.10.0"
+        )
+        XCTAssertEqual(tipWithoutBuild.toolbarLabel, "Tip v1.10.0")
+    }
+
     func testSparkleVersionDisplayFormatsIdentities() {
         let stableIdentities = SparkleVersionDisplay.formattedIdentities(
             availableDisplayVersion: "1.2.0",
@@ -1088,6 +1178,110 @@ final class AppPlatformUtilityRecoveryTests: XCTestCase {
         harness.delegate.updater(foreignUpdater, didFindValidUpdate: unverifiedItem)
         XCTAssertNil(manager.availableUpdate)
         XCTAssertEqual(harness.defaults.double(forKey: SparkleUpdaterManager.debugLastCheckKey), upToDateNow.timeIntervalSince1970)
+    }
+
+    @MainActor
+    func testUpdateAvailableToolbarStateObserverEnablesAfterPassiveProbeAndTracksTransitions() async throws {
+        XCTAssertTrue(
+            SparkleUpdaterManager.canInstallAvailableUpdate(
+                updaterStarted: true,
+                sparkleConfigurationValid: true,
+                canCheckForUpdates: true
+            )
+        )
+        XCTAssertFalse(
+            SparkleUpdaterManager.canInstallAvailableUpdate(
+                updaterStarted: false,
+                sparkleConfigurationValid: true,
+                canCheckForUpdates: true
+            )
+        )
+        XCTAssertFalse(
+            SparkleUpdaterManager.canInstallAvailableUpdate(
+                updaterStarted: true,
+                sparkleConfigurationValid: false,
+                canCheckForUpdates: true
+            )
+        )
+        XCTAssertFalse(
+            SparkleUpdaterManager.canInstallAvailableUpdate(
+                updaterStarted: true,
+                sparkleConfigurationValid: true,
+                canCheckForUpdates: false
+            )
+        )
+
+        let harness = try SparkleFrameworkTestHarness(installedBuild: 62)
+        defer { harness.cleanup() }
+
+        let manager = harness.makeManager(installedBuild: 62)
+        let observer = UpdateAvailableToolbarStateObserver(sparkleManager: manager)
+        XCTAssertEqual(observer.snapshot, .hidden)
+
+        // Before startUpdater(), updaterStarted is false so install remains disabled even if canCheckForUpdates is toggled.
+        manager.canCheckForUpdates = true
+        XCTAssertFalse(manager.canInstallAvailableUpdate)
+
+        manager.startUpdater()
+        XCTAssertTrue(manager.updaterStarted)
+        XCTAssertTrue(manager.canInstallAvailableUpdate)
+
+        // Reproduce the live passive-probe race: availableUpdate is published while canCheckForUpdates == false,
+        // then canCheckForUpdates flips false -> true as the probe finishes.
+        harness.server.holdNextResponse()
+        harness.server.nextBody = harness.signedFeed(items: [harness.releaseItemXML(build: 64, marketing: "1.10.0")])
+        XCTAssertTrue(manager.performPassiveProbe())
+        try await harness.waitUntil { harness.server.isHoldingResponse && !manager.canCheckForUpdates }
+        harness.server.releaseHeldResponse()
+
+        try await harness.waitUntil {
+            !harness.updater.sessionInProgress && manager.appcastCheckState == .succeeded && manager.canCheckForUpdates
+        }
+        let sameMarketingNotice = try XCTUnwrap(manager.availableUpdate)
+        XCTAssertEqual(sameMarketingNotice.version, "1.10.0")
+        XCTAssertEqual(sameMarketingNotice.buildNumber, "64")
+        XCTAssertEqual(sameMarketingNotice.installedVersion, "1.10.0")
+        XCTAssertEqual(sameMarketingNotice.toolbarLabel, "Update v1.10.0 (64)")
+
+        try await harness.waitUntil {
+            observer.snapshot == .available(notice: sameMarketingNotice, canPerformAction: true)
+        }
+        XCTAssertEqual(observer.snapshot, .available(notice: sameMarketingNotice, canPerformAction: true))
+
+        // Flipping canCheckForUpdates false -> true must disable and re-enable the pill reliably.
+        manager.canCheckForUpdates = false
+        try await harness.waitUntil {
+            observer.snapshot == .available(notice: sameMarketingNotice, canPerformAction: false)
+        }
+        XCTAssertEqual(observer.snapshot, .available(notice: sameMarketingNotice, canPerformAction: false))
+
+        manager.canCheckForUpdates = true
+        try await harness.waitUntil {
+            observer.snapshot == .available(notice: sameMarketingNotice, canPerformAction: true)
+        }
+        XCTAssertEqual(observer.snapshot, .available(notice: sameMarketingNotice, canPerformAction: true))
+
+        // A newer marketing version hides the build suffix on the stable pill.
+        harness.server.nextBody = harness.signedFeed(items: [harness.releaseItemXML(build: 65, marketing: "1.11.0")])
+        XCTAssertTrue(manager.performPassiveProbe())
+        try await harness.waitUntil {
+            !harness.updater.sessionInProgress && manager.availableUpdate?.buildNumber == "65" && manager.canCheckForUpdates
+        }
+        let newerMarketingNotice = try XCTUnwrap(manager.availableUpdate)
+        XCTAssertEqual(newerMarketingNotice.toolbarLabel, "Update v1.11.0")
+        try await harness.waitUntil {
+            observer.snapshot == .available(notice: newerMarketingNotice, canPerformAction: true)
+        }
+        XCTAssertEqual(observer.snapshot, .available(notice: newerMarketingNotice, canPerformAction: true))
+
+        // Clearing availableUpdate returns the pill to .hidden.
+        harness.server.nextBody = harness.signedFeed(items: [harness.releaseItemXML(build: 66, marketing: "1.12.0", minOS: "99.0")])
+        XCTAssertTrue(manager.performPassiveProbe())
+        try await harness.waitUntil {
+            !harness.updater.sessionInProgress && manager.availableUpdate == nil
+        }
+        try await harness.waitUntil { observer.snapshot == .hidden }
+        XCTAssertEqual(observer.snapshot, .hidden)
     }
 }
 
