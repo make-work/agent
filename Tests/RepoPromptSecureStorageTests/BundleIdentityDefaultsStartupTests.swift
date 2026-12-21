@@ -1419,6 +1419,207 @@ final class BundleIdentityDefaultsStartupTests: XCTestCase {
         }
     }
 
+    func testMakeWorkReadyOwnershipAndAcknowledgmentRevalidation() {
+        let source = "test.rpce"
+        let dest = "test.makework"
+        let rpceSourceA: [String: Any] = [
+            "GlobalCustomStorageURL": "/Volumes/ProfileA/Workspaces",
+            "agentOnboardingHasSeen": NSNumber(value: true),
+            "startupRestorePolicy_v1": "allSavedWindows",
+            "autoRestoreWorkspacesEnabled_v2": NSNumber(value: true)
+        ]
+        let competingReadyB: [String: Any] = [
+            MakeWorkDefaultsMigration.markerKey: "ready",
+            "GlobalCustomStorageURL": "/Volumes/ProfileB/Workspaces",
+            "agentOnboardingHasSeen": NSNumber(value: false),
+            "startupRestorePolicy_v1": "lastActiveWindow",
+            "autoRestoreWorkspacesEnabled_v2": NSNumber(value: true)
+        ]
+
+        // 1. Retry after failed A markReady (#3) encountering competing ready profile B
+        // refuses with .readDestination/.destinationConflict (0 writes), decline returns false (0 writes), B stays ready.
+        do {
+            let mock = MockPreferencesStore()
+            mock.seed(source, values: rpceSourceA)
+            mock.syncHook = { _, count in count != 3 }
+            let retryState = MakeWorkDefaultsMigration.RetryState()
+            let first = MakeWorkDefaultsMigration.prepare(
+                bundleIdentifier: MakeWorkDefaultsMigration.destinationDomainName,
+                isMakeWorkSigned: { true },
+                sourceDomainName: source,
+                destinationDomainName: dest,
+                eligibleKeys: Self.testKeys,
+                normalize: Self.testNormalize,
+                isLocalRestorePairCoherent: Self.testCoherentPair,
+                retryState: retryState,
+                store: mock.store
+            )
+            guard case let .failed(firstFailure, _) = first else {
+                XCTFail("Expected markReady failure")
+                return
+            }
+            XCTAssertEqual(firstFailure.stage, .markReady)
+
+            mock.seed(dest, values: competingReadyB)
+            let writesBeforeRetry = mock.writes(for: dest)
+            let retry = MakeWorkDefaultsMigration.prepare(
+                bundleIdentifier: MakeWorkDefaultsMigration.destinationDomainName,
+                isMakeWorkSigned: { true },
+                sourceDomainName: source,
+                destinationDomainName: dest,
+                eligibleKeys: Self.testKeys,
+                normalize: Self.testNormalize,
+                isLocalRestorePairCoherent: Self.testCoherentPair,
+                isRetry: true,
+                retryState: retryState,
+                store: mock.store
+            )
+            guard case let .failed(retryFailure, retryDecline) = retry else {
+                XCTFail("Retry must refuse competing ready profile B")
+                return
+            }
+            XCTAssertEqual(retryFailure.stage, .readDestination)
+            XCTAssertEqual(retryFailure.reason, .destinationConflict)
+            XCTAssertEqual(retryFailure.keys, [MakeWorkDefaultsMigration.markerKey])
+            XCTAssertEqual(mock.writes(for: dest), writesBeforeRetry)
+            XCTAssertFalse(retryDecline())
+            XCTAssertEqual(mock.writes(for: dest), writesBeforeRetry)
+            XCTAssertTrue(MakeWorkDefaultsMigration.propertyListEqual(mock.domain(dest), competingReadyB))
+        }
+
+        // 2. Recheck after observing empty destination encountering competing ready profile B
+        // refuses with .readDestination/.destinationConflict (0 writes), leaving B untouched.
+        do {
+            let mock = MockPreferencesStore()
+            mock.seed(source, values: rpceSourceA)
+            mock.readHook = { domain, _, _, current in
+                if domain == source {
+                    mock.seed(dest, values: competingReadyB)
+                }
+                return current
+            }
+            let first = MakeWorkDefaultsMigration.prepare(
+                bundleIdentifier: MakeWorkDefaultsMigration.destinationDomainName,
+                isMakeWorkSigned: { true },
+                sourceDomainName: source,
+                destinationDomainName: dest,
+                eligibleKeys: Self.testKeys,
+                normalize: Self.testNormalize,
+                isLocalRestorePairCoherent: Self.testCoherentPair,
+                store: mock.store
+            )
+            guard case let .failed(failure, decline) = first else {
+                XCTFail("Recheck must refuse competing ready profile B")
+                return
+            }
+            XCTAssertEqual(failure.stage, .readDestination)
+            XCTAssertEqual(failure.reason, .destinationConflict)
+            XCTAssertEqual(mock.writes(for: dest), 0)
+            XCTAssertFalse(decline())
+            XCTAssertEqual(mock.writes(for: dest), 0)
+            XCTAssertTrue(MakeWorkDefaultsMigration.propertyListEqual(mock.domain(dest), competingReadyB))
+        }
+
+        // 3. Legitimate .inspectionDue for A, replaced by competing ready profile B before acknowledge()
+        // -> acknowledge() returns false with 0 writes, leaving B ready and untouched.
+        do {
+            let mock = MockPreferencesStore()
+            mock.seed(source, values: rpceSourceA)
+            let result = MakeWorkDefaultsMigration.prepare(
+                bundleIdentifier: MakeWorkDefaultsMigration.destinationDomainName,
+                isMakeWorkSigned: { true },
+                sourceDomainName: source,
+                destinationDomainName: dest,
+                eligibleKeys: Self.testKeys,
+                normalize: Self.testNormalize,
+                isLocalRestorePairCoherent: Self.testCoherentPair,
+                store: mock.store
+            )
+            guard case let .inspectionDue(ack) = result else {
+                XCTFail("Expected .inspectionDue for profile A")
+                return
+            }
+            mock.seed(dest, values: competingReadyB)
+            let writesBeforeAck = mock.writes(for: dest)
+            XCTAssertFalse(ack(), "Acknowledgment must refuse to consume competing ready profile B")
+            XCTAssertEqual(mock.writes(for: dest), writesBeforeAck)
+            XCTAssertTrue(MakeWorkDefaultsMigration.propertyListEqual(mock.domain(dest), competingReadyB))
+        }
+
+        // 4. Positive control: unrelated startup key (NSWindow Frame Main) added before acknowledge()
+        // still allows acknowledge() to transition ready -> done.
+        do {
+            let mock = MockPreferencesStore()
+            mock.seed(source, values: rpceSourceA)
+            let result = MakeWorkDefaultsMigration.prepare(
+                bundleIdentifier: MakeWorkDefaultsMigration.destinationDomainName,
+                isMakeWorkSigned: { true },
+                sourceDomainName: source,
+                destinationDomainName: dest,
+                eligibleKeys: Self.testKeys,
+                normalize: Self.testNormalize,
+                isLocalRestorePairCoherent: Self.testCoherentPair,
+                store: mock.store
+            )
+            guard case let .inspectionDue(ack) = result else {
+                XCTFail("Expected .inspectionDue for profile A")
+                return
+            }
+            var withAppKitKey = mock.domain(dest)
+            withAppKitKey["NSWindow Frame Main"] = "0 0 1280 900 0 0 2560 1440"
+            mock.seed(dest, values: withAppKitKey)
+            XCTAssertTrue(ack(), "Unrelated AppKit/SwiftUI/Sparkle startup keys must not block acknowledgment")
+            XCTAssertEqual(mock.domain(dest)[MakeWorkDefaultsMigration.markerKey] as? String, "done")
+            XCTAssertEqual(mock.domain(dest)["NSWindow Frame Main"] as? String, "0 0 1280 900 0 0 2560 1440")
+        }
+
+        // 5. Positive control: legitimate Retry after failed A markReady where A's own ready persisted
+        // returns .inspectionDue and acknowledge() succeeds.
+        do {
+            let mock = MockPreferencesStore()
+            mock.seed(source, values: rpceSourceA)
+            mock.syncHook = { _, count in count != 3 }
+            let retryState = MakeWorkDefaultsMigration.RetryState()
+            let first = MakeWorkDefaultsMigration.prepare(
+                bundleIdentifier: MakeWorkDefaultsMigration.destinationDomainName,
+                isMakeWorkSigned: { true },
+                sourceDomainName: source,
+                destinationDomainName: dest,
+                eligibleKeys: Self.testKeys,
+                normalize: Self.testNormalize,
+                isLocalRestorePairCoherent: Self.testCoherentPair,
+                retryState: retryState,
+                store: mock.store
+            )
+            guard case let .failed(firstFailure, _) = first else {
+                XCTFail("Expected markReady failure")
+                return
+            }
+            XCTAssertEqual(firstFailure.stage, .markReady)
+            XCTAssertEqual(mock.domain(dest)[MakeWorkDefaultsMigration.markerKey] as? String, "ready")
+
+            let retry = MakeWorkDefaultsMigration.prepare(
+                bundleIdentifier: MakeWorkDefaultsMigration.destinationDomainName,
+                isMakeWorkSigned: { true },
+                sourceDomainName: source,
+                destinationDomainName: dest,
+                eligibleKeys: Self.testKeys,
+                normalize: Self.testNormalize,
+                isLocalRestorePairCoherent: Self.testCoherentPair,
+                isRetry: true,
+                retryState: retryState,
+                store: mock.store
+            )
+            guard case let .inspectionDue(ack) = retry else {
+                XCTFail("Legitimate Retry observing own persisted ready profile A must return .inspectionDue")
+                return
+            }
+            XCTAssertTrue(ack())
+            XCTAssertEqual(mock.domain(dest)[MakeWorkDefaultsMigration.markerKey] as? String, "done")
+            XCTAssertEqual(mock.domain(dest)["GlobalCustomStorageURL"] as? String, "/Volumes/ProfileA/Workspaces")
+        }
+    }
+
     private func compileFixture(_ source: String, domain: String, in root: URL) throws -> URL {
         let app = root.appendingPathComponent("StartupFixture.app/Contents")
         let executable = app.appendingPathComponent("MacOS/StartupFixture")

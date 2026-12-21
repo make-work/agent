@@ -226,6 +226,74 @@ package enum MakeWorkDefaultsMigration {
                 propertyListEqual(pendingDict, expected)
             }
         }
+        func allowsReady(_ destination: [String: Any]) -> Bool {
+            switch self {
+            case .unobserved:
+                true
+            case .emptyDestination, .emptyOrStaged, .exactMarker:
+                false
+            case .emptyOrReady:
+                destination.count == 1 && destination[markerKey] as? String == MarkerState.ready
+            case let .exactMarkerOrReady(_, stagedValues):
+                destination[markerKey] as? String == MarkerState.ready
+                    && matchesExactStagedDomain(destination, stagedValues: stagedValues)
+            }
+        }
+    }
+
+    private enum PropertyListSnapshot: Equatable, Sendable {
+        case bool(Bool)
+        case int(Int64)
+        case uint(UInt64)
+        case double(Double)
+        case string(String)
+        case data(Data)
+        case date(Date)
+        case array([PropertyListSnapshot])
+        case dictionary([String: PropertyListSnapshot])
+
+        init?(_ raw: Any) {
+            if let bool = exactBool(raw) {
+                self = .bool(bool)
+            } else if let number = raw as? NSNumber {
+                if CFNumberIsFloatType(number) {
+                    self = .double(number.doubleValue)
+                } else if number.compare(NSNumber(value: Int64.max)) == .orderedDescending {
+                    self = .uint(number.uint64Value)
+                } else {
+                    self = .int(number.int64Value)
+                }
+            } else if let string = raw as? String {
+                self = .string(string)
+            } else if let data = raw as? Data {
+                self = .data(data)
+            } else if let date = raw as? Date {
+                self = .date(date)
+            } else if let array = raw as? [Any] {
+                let items = array.compactMap(Self.init)
+                guard items.count == array.count else { return nil }
+                self = .array(items)
+            } else if let dict = raw as? [String: Any] {
+                let entries = dict.compactMapValues(Self.init)
+                guard entries.count == dict.count else { return nil }
+                self = .dictionary(entries)
+            } else {
+                return nil
+            }
+        }
+    }
+
+    private static func captureEligibleProfile(
+        from domain: [String: Any],
+        keys: [String]
+    ) -> [String: PropertyListSnapshot]? {
+        var snapshot: [String: PropertyListSnapshot] = [:]
+        for key in keys {
+            guard let raw = domain[key] else { continue }
+            guard let value = PropertyListSnapshot(raw) else { return nil }
+            snapshot[key] = value
+        }
+        return snapshot
     }
 
     private struct Context {
@@ -249,12 +317,18 @@ package enum MakeWorkDefaultsMigration {
             )
         }
 
-        func makeAcknowledgment() -> @Sendable () -> Bool {
+        func makeAcknowledgment(expectedProfile: [String: Any]) -> @Sendable () -> Bool {
             let domain = destinationDomainName
+            let trackedKeys = eligibleKeys
+            let keysToCheck = [markerKey] + trackedKeys
+            guard let expected = captureEligibleProfile(from: expectedProfile, keys: trackedKeys) else {
+                return { false }
+            }
             let targetStore = store
             return {
-                guard let current = targetStore.readDomain(domain, [markerKey]),
-                      current[markerKey] as? String == MarkerState.ready
+                guard let current = targetStore.readDomain(domain, keysToCheck),
+                      current[markerKey] as? String == MarkerState.ready,
+                      captureEligibleProfile(from: current, keys: trackedKeys) == expected
                 else { return false }
                 targetStore.setValue(markerKey, MarkerState.done, domain)
                 guard targetStore.synchronize(domain),
@@ -274,24 +348,10 @@ package enum MakeWorkDefaultsMigration {
     }
 
     package static func propertyListEqual(_ lhs: Any, _ rhs: Any) -> Bool {
-        if let lhsBool = exactBool(lhs) { return exactBool(rhs) == lhsBool }
-        if exactBool(rhs) != nil { return false }
-        if let lhsNumber = lhs as? NSNumber, let rhsNumber = rhs as? NSNumber {
-            return CFNumberIsFloatType(lhsNumber) == CFNumberIsFloatType(rhsNumber) && lhsNumber == rhsNumber
-        }
-        if let lhsString = lhs as? String, let rhsString = rhs as? String { return lhsString == rhsString }
-        if let lhsDict = lhs as? [String: Any], let rhsDict = rhs as? [String: Any] {
-            guard lhsDict.count == rhsDict.count else { return false }
-            return lhsDict.allSatisfy { key, value in
-                rhsDict[key].map { propertyListEqual(value, $0) } ?? false
-            }
-        }
-        if let lhsArray = lhs as? [Any], let rhsArray = rhs as? [Any] {
-            return lhsArray.count == rhsArray.count && zip(lhsArray, rhsArray).allSatisfy(propertyListEqual)
-        }
-        if let lhsData = lhs as? Data, let rhsData = rhs as? Data { return lhsData == rhsData }
-        if let lhsDate = lhs as? Date, let rhsDate = rhs as? Date { return lhsDate == rhsDate }
-        return false
+        guard let lhsSnapshot = PropertyListSnapshot(lhs),
+              let rhsSnapshot = PropertyListSnapshot(rhs)
+        else { return false }
+        return lhsSnapshot == rhsSnapshot
     }
 
     package static func prepare(
@@ -397,7 +457,15 @@ package enum MakeWorkDefaultsMigration {
             case MarkerState.done:
                 return .normal
             case MarkerState.ready:
-                return .inspectionDue(acknowledge: context.makeAcknowledgment())
+                guard priorOwnership.allowsReady(destination) else {
+                    return context.fail(
+                        .readDestination,
+                        .destinationConflict,
+                        keys: [markerKey],
+                        ownership: priorOwnership
+                    )
+                }
+                return .inspectionDue(acknowledge: context.makeAcknowledgment(expectedProfile: destination))
             case MarkerState.declined:
                 return isLocalRestorePairCoherent(destination) ? .normal : .protectedChooser
             default:
@@ -519,12 +587,13 @@ package enum MakeWorkDefaultsMigration {
         guard context.store.synchronize(domain) else {
             return context.fail(.markReady, .syncFailed, keys: [markerKey], ownership: ownership)
         }
-        guard let persisted = context.store.readDomain(domain, [markerKey]),
-              persisted[markerKey] as? String == MarkerState.ready
+        guard let persisted = context.store.readDomain(domain, nil),
+              persisted[markerKey] as? String == MarkerState.ready,
+              ownership.allowsReady(persisted)
         else {
             return context.fail(.markReady, .verificationFailed, keys: [markerKey], ownership: ownership)
         }
-        return .inspectionDue(acknowledge: context.makeAcknowledgment())
+        return .inspectionDue(acknowledge: context.makeAcknowledgment(expectedProfile: persisted))
     }
 
     private static func matchesExactStagedDomain(
