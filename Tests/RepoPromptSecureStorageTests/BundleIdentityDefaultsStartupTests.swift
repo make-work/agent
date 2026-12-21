@@ -678,6 +678,7 @@ final class BundleIdentityDefaultsStartupTests: XCTestCase {
             let mock = MockPreferencesStore()
             mock.seed(source, values: rpceSource)
             mock.syncHook = { _, count in count > 1 } // Fail first sync (stagePending), succeed on retry.
+            let retryState = MakeWorkDefaultsMigration.RetryState()
             let first = MakeWorkDefaultsMigration.prepare(
                 bundleIdentifier: MakeWorkDefaultsMigration.destinationDomainName,
                 isMakeWorkSigned: { true },
@@ -686,6 +687,7 @@ final class BundleIdentityDefaultsStartupTests: XCTestCase {
                 eligibleKeys: Self.testKeys,
                 normalize: Self.testNormalize,
                 isLocalRestorePairCoherent: Self.testCoherentPair,
+                retryState: retryState,
                 store: mock.store
             )
             guard case let .failed(failure, _) = first else { XCTFail("Expected first attempt failure")
@@ -703,6 +705,7 @@ final class BundleIdentityDefaultsStartupTests: XCTestCase {
                 normalize: Self.testNormalize,
                 isLocalRestorePairCoherent: Self.testCoherentPair,
                 isRetry: true,
+                retryState: retryState,
                 store: mock.store
             )
             guard case let .inspectionDue(ack) = retry else { XCTFail("Expected retry success")
@@ -785,6 +788,7 @@ final class BundleIdentityDefaultsStartupTests: XCTestCase {
             mock.seed(source, values: rpceSource)
             // Fail sync #2 (publishValues) AND sync #3 (retry synchronize), then allow sync #4 (decline).
             mock.syncHook = { _, count in count != 2 && count != 3 }
+            let retryState = MakeWorkDefaultsMigration.RetryState()
             let first = MakeWorkDefaultsMigration.prepare(
                 bundleIdentifier: MakeWorkDefaultsMigration.destinationDomainName,
                 isMakeWorkSigned: { true },
@@ -793,6 +797,7 @@ final class BundleIdentityDefaultsStartupTests: XCTestCase {
                 eligibleKeys: Self.testKeys,
                 normalize: Self.testNormalize,
                 isLocalRestorePairCoherent: Self.testCoherentPair,
+                retryState: retryState,
                 store: mock.store
             )
             guard case .failed = first else {
@@ -808,6 +813,7 @@ final class BundleIdentityDefaultsStartupTests: XCTestCase {
                 normalize: Self.testNormalize,
                 isLocalRestorePairCoherent: Self.testCoherentPair,
                 isRetry: true,
+                retryState: retryState,
                 store: mock.store
             )
             guard case let .failed(retryFailure, retryDecline) = failedRetry else {
@@ -905,6 +911,7 @@ final class BundleIdentityDefaultsStartupTests: XCTestCase {
             mock.seed(source, values: rpceSource)
             // Fail sync #3 (markReady) AND sync #4 (Retry synchronize), then allow sync #5 (decline).
             mock.syncHook = { _, count in count != 3 && count != 4 }
+            let retryState = MakeWorkDefaultsMigration.RetryState()
             let first = MakeWorkDefaultsMigration.prepare(
                 bundleIdentifier: MakeWorkDefaultsMigration.destinationDomainName,
                 isMakeWorkSigned: { true },
@@ -913,9 +920,10 @@ final class BundleIdentityDefaultsStartupTests: XCTestCase {
                 eligibleKeys: Self.testKeys,
                 normalize: Self.testNormalize,
                 isLocalRestorePairCoherent: Self.testCoherentPair,
+                retryState: retryState,
                 store: mock.store
             )
-            guard case let .failed(firstFailure, firstDecline) = first else {
+            guard case let .failed(firstFailure, _) = first else {
                 XCTFail("Expected markReady sync failure")
                 return
             }
@@ -932,7 +940,7 @@ final class BundleIdentityDefaultsStartupTests: XCTestCase {
                 normalize: Self.testNormalize,
                 isLocalRestorePairCoherent: Self.testCoherentPair,
                 isRetry: true,
-                previousDecline: firstDecline,
+                retryState: retryState,
                 store: mock.store
             )
             guard case let .failed(retryFailure, retryDecline) = retry else {
@@ -972,6 +980,7 @@ final class BundleIdentityDefaultsStartupTests: XCTestCase {
             let mock = MockPreferencesStore()
             mock.seed(source, values: rpceSource)
             mock.syncHook = { _, count in count != 3 && count != 4 }
+            let retryState = MakeWorkDefaultsMigration.RetryState()
             let first = MakeWorkDefaultsMigration.prepare(
                 bundleIdentifier: MakeWorkDefaultsMigration.destinationDomainName,
                 isMakeWorkSigned: { true },
@@ -980,9 +989,10 @@ final class BundleIdentityDefaultsStartupTests: XCTestCase {
                 eligibleKeys: Self.testKeys,
                 normalize: Self.testNormalize,
                 isLocalRestorePairCoherent: Self.testCoherentPair,
+                retryState: retryState,
                 store: mock.store
             )
-            guard case let .failed(firstFailure, firstDecline) = first else {
+            guard case let .failed(firstFailure, _) = first else {
                 XCTFail("Expected markReady sync failure")
                 return
             }
@@ -1014,7 +1024,7 @@ final class BundleIdentityDefaultsStartupTests: XCTestCase {
                 normalize: Self.testNormalize,
                 isLocalRestorePairCoherent: Self.testCoherentPair,
                 isRetry: true,
-                previousDecline: firstDecline,
+                retryState: retryState,
                 store: mock.store
             )
             guard case let .failed(retryFailure, retryDecline) = retry else {
@@ -1028,6 +1038,384 @@ final class BundleIdentityDefaultsStartupTests: XCTestCase {
                 MakeWorkDefaultsMigration.propertyListEqual(mock.domain(dest), competingPendingB),
                 "Competing pending B domain must remain untouched"
             )
+        }
+    }
+
+    func testMakeWorkRetryAndRecheckRejectCompetingPendingAndPreserveLegitimateResume() {
+        let source = "test.rpce"
+        let dest = "test.makework"
+        let rpceSource: [String: Any] = [
+            "GlobalCustomStorageURL": "/Volumes/ImportedA/Workspaces",
+            "agentOnboardingHasSeen": NSNumber(value: true),
+            "startupRestorePolicy_v1": "allSavedWindows",
+            "autoRestoreWorkspacesEnabled_v2": NSNumber(value: true)
+        ]
+
+        // 1. Failed A markReady (#3) -> competing valid pending B -> Retry sync #4 succeeds (sync #5 armed to fail):
+        // Retry must refuse with .destinationConflict (0 writes, never adopts B), and Continue must return false (0 writes).
+        do {
+            let mock = MockPreferencesStore()
+            mock.seed(source, values: rpceSource)
+            mock.syncHook = { _, count in count != 3 && count != 5 }
+            let retryState = MakeWorkDefaultsMigration.RetryState()
+            let first = MakeWorkDefaultsMigration.prepare(
+                bundleIdentifier: MakeWorkDefaultsMigration.destinationDomainName,
+                isMakeWorkSigned: { true },
+                sourceDomainName: source,
+                destinationDomainName: dest,
+                eligibleKeys: Self.testKeys,
+                normalize: Self.testNormalize,
+                isLocalRestorePairCoherent: Self.testCoherentPair,
+                retryState: retryState,
+                store: mock.store
+            )
+            guard case let .failed(firstFailure, _) = first else {
+                XCTFail("Expected markReady sync failure")
+                return
+            }
+            XCTAssertEqual(firstFailure.stage, .markReady)
+
+            let competingValuesB: [String: Any] = [
+                "GlobalCustomStorageURL": "/Volumes/CompetingB/Workspaces",
+                "agentOnboardingHasSeen": NSNumber(value: false),
+                "startupRestorePolicy_v1": "lastActiveWindow",
+                "autoRestoreWorkspacesEnabled_v2": NSNumber(value: true)
+            ]
+            let competingPendingB: [String: Any] = [
+                MakeWorkDefaultsMigration.markerKey: [
+                    "phase": "pending",
+                    "values": competingValuesB
+                ],
+                "GlobalCustomStorageURL": "/Volumes/CompetingB/Workspaces",
+                "agentOnboardingHasSeen": NSNumber(value: false),
+                "startupRestorePolicy_v1": "lastActiveWindow",
+                "autoRestoreWorkspacesEnabled_v2": NSNumber(value: true)
+            ]
+            mock.seed(dest, values: competingPendingB)
+            let writesBeforeRetry = mock.writes(for: dest)
+            let syncsBeforeRetry = mock.syncs(for: dest)
+
+            let retry = MakeWorkDefaultsMigration.prepare(
+                bundleIdentifier: MakeWorkDefaultsMigration.destinationDomainName,
+                isMakeWorkSigned: { true },
+                sourceDomainName: source,
+                destinationDomainName: dest,
+                eligibleKeys: Self.testKeys,
+                normalize: Self.testNormalize,
+                isLocalRestorePairCoherent: Self.testCoherentPair,
+                isRetry: true,
+                retryState: retryState,
+                store: mock.store
+            )
+            guard case let .failed(retryFailure, retryDecline) = retry else {
+                XCTFail("Expected competing pending B to be refused on Retry")
+                return
+            }
+            XCTAssertEqual(retryFailure.stage, .readDestination)
+            XCTAssertEqual(retryFailure.reason, .destinationConflict)
+            XCTAssertEqual(retryFailure.keys, [MakeWorkDefaultsMigration.markerKey])
+            XCTAssertEqual(mock.writes(for: dest), writesBeforeRetry, "Retry must perform zero writes when refusing competing pending B")
+            XCTAssertEqual(mock.syncs(for: dest), syncsBeforeRetry + 1, "Retry must stop after sync #4 without advancing to markReady")
+            XCTAssertFalse(retryDecline(), "Continue must reject competing pending B instead of adopting it")
+            XCTAssertEqual(mock.writes(for: dest), writesBeforeRetry, "Continue must perform zero writes to competing pending B")
+            XCTAssertTrue(
+                MakeWorkDefaultsMigration.propertyListEqual(mock.domain(dest), competingPendingB),
+                "Competing pending B marker, GlobalCustomStorageURL, and onboarding must remain untouched"
+            )
+        }
+
+        // 2. Failed A markReady (#3) -> competing pending B with conflicting onboarding (no later I/O fault):
+        // Retry sync #4 succeeds and must refuse with .destinationConflict (0 writes), and Continue returns false (0 writes).
+        do {
+            let mock = MockPreferencesStore()
+            mock.seed(source, values: rpceSource)
+            mock.syncHook = { _, count in count != 3 }
+            let retryState = MakeWorkDefaultsMigration.RetryState()
+            let first = MakeWorkDefaultsMigration.prepare(
+                bundleIdentifier: MakeWorkDefaultsMigration.destinationDomainName,
+                isMakeWorkSigned: { true },
+                sourceDomainName: source,
+                destinationDomainName: dest,
+                eligibleKeys: Self.testKeys,
+                normalize: Self.testNormalize,
+                isLocalRestorePairCoherent: Self.testCoherentPair,
+                retryState: retryState,
+                store: mock.store
+            )
+            guard case let .failed(firstFailure, _) = first else {
+                XCTFail("Expected markReady sync failure")
+                return
+            }
+            XCTAssertEqual(firstFailure.stage, .markReady)
+
+            let conflictingPendingB: [String: Any] = [
+                MakeWorkDefaultsMigration.markerKey: [
+                    "phase": "pending",
+                    "values": [
+                        "GlobalCustomStorageURL": "/Volumes/CompetingB/Workspaces",
+                        "agentOnboardingHasSeen": NSNumber(value: true)
+                    ]
+                ],
+                "GlobalCustomStorageURL": "/Volumes/CompetingB/Workspaces",
+                "agentOnboardingHasSeen": NSNumber(value: false)
+            ]
+            mock.seed(dest, values: conflictingPendingB)
+            let writesBeforeRetry = mock.writes(for: dest)
+
+            let retry = MakeWorkDefaultsMigration.prepare(
+                bundleIdentifier: MakeWorkDefaultsMigration.destinationDomainName,
+                isMakeWorkSigned: { true },
+                sourceDomainName: source,
+                destinationDomainName: dest,
+                eligibleKeys: Self.testKeys,
+                normalize: Self.testNormalize,
+                isLocalRestorePairCoherent: Self.testCoherentPair,
+                isRetry: true,
+                retryState: retryState,
+                store: mock.store
+            )
+            guard case let .failed(retryFailure, retryDecline) = retry else {
+                XCTFail("Expected conflicting competing pending B to be refused on Retry")
+                return
+            }
+            XCTAssertEqual(retryFailure.stage, .readDestination)
+            XCTAssertEqual(retryFailure.reason, .destinationConflict)
+            XCTAssertEqual(retryFailure.keys, [MakeWorkDefaultsMigration.markerKey])
+            XCTAssertEqual(mock.writes(for: dest), writesBeforeRetry)
+            XCTAssertFalse(retryDecline(), "Continue must reject competing pending B even with no later I/O fault")
+            XCTAssertEqual(mock.writes(for: dest), writesBeforeRetry)
+            XCTAssertTrue(
+                MakeWorkDefaultsMigration.propertyListEqual(mock.domain(dest), conflictingPendingB),
+                "Competing pending B must remain untouched"
+            )
+        }
+
+        // 3. Recheck race: Attempt 1 reads empty destination -> competing pending B arrives before rechecked:
+        // Recheck must refuse with .destinationConflict (0 writes), and both initial Continue and subsequent Retry/Continue leave B untouched.
+        do {
+            let mock = MockPreferencesStore()
+            mock.seed(source, values: rpceSource)
+            let competingPendingB: [String: Any] = [
+                MakeWorkDefaultsMigration.markerKey: [
+                    "phase": "pending",
+                    "values": [
+                        "GlobalCustomStorageURL": "/Volumes/RecheckRaceB/Workspaces",
+                        "agentOnboardingHasSeen": NSNumber(value: true)
+                    ]
+                ],
+                "GlobalCustomStorageURL": "/Volumes/RecheckRaceB/Workspaces"
+            ]
+            mock.readHook = { domain, _, _, current in
+                if domain == source {
+                    mock.seed(dest, values: competingPendingB)
+                }
+                return current
+            }
+            let retryState = MakeWorkDefaultsMigration.RetryState()
+            let first = MakeWorkDefaultsMigration.prepare(
+                bundleIdentifier: MakeWorkDefaultsMigration.destinationDomainName,
+                isMakeWorkSigned: { true },
+                sourceDomainName: source,
+                destinationDomainName: dest,
+                eligibleKeys: Self.testKeys,
+                normalize: Self.testNormalize,
+                isLocalRestorePairCoherent: Self.testCoherentPair,
+                retryState: retryState,
+                store: mock.store
+            )
+            guard case let .failed(firstFailure, firstDecline) = first else {
+                XCTFail("Expected recheck race to refuse competing pending B")
+                return
+            }
+            XCTAssertEqual(firstFailure.stage, .readDestination)
+            XCTAssertEqual(firstFailure.reason, .destinationConflict)
+            XCTAssertEqual(firstFailure.keys, [MakeWorkDefaultsMigration.markerKey])
+            XCTAssertEqual(mock.writes(for: dest), 0)
+            XCTAssertFalse(firstDecline(), "Continue after recheck race must leave competing pending B untouched")
+            XCTAssertEqual(mock.writes(for: dest), 0)
+            XCTAssertTrue(MakeWorkDefaultsMigration.propertyListEqual(mock.domain(dest), competingPendingB))
+
+            mock.readHook = nil
+            let retry = MakeWorkDefaultsMigration.prepare(
+                bundleIdentifier: MakeWorkDefaultsMigration.destinationDomainName,
+                isMakeWorkSigned: { true },
+                sourceDomainName: source,
+                destinationDomainName: dest,
+                eligibleKeys: Self.testKeys,
+                normalize: Self.testNormalize,
+                isLocalRestorePairCoherent: Self.testCoherentPair,
+                isRetry: true,
+                retryState: retryState,
+                store: mock.store
+            )
+            guard case let .failed(retryFailure, retryDecline) = retry else {
+                XCTFail("Expected Retry after recheck race to keep refusing competing pending B")
+                return
+            }
+            XCTAssertEqual(retryFailure.stage, .readDestination)
+            XCTAssertEqual(retryFailure.reason, .destinationConflict)
+            XCTAssertEqual(mock.writes(for: dest), 0)
+            XCTAssertFalse(retryDecline())
+            XCTAssertEqual(mock.writes(for: dest), 0)
+            XCTAssertTrue(MakeWorkDefaultsMigration.propertyListEqual(mock.domain(dest), competingPendingB))
+        }
+
+        // 4. Control: unobserved initial readDestination failure still allows Retry to resume a crashed prior launch's pending record.
+        do {
+            let mock = MockPreferencesStore()
+            let crashedPending: [String: Any] = [
+                MakeWorkDefaultsMigration.markerKey: [
+                    "phase": "pending",
+                    "values": [
+                        "GlobalCustomStorageURL": "/Volumes/PriorCrash/Workspaces",
+                        "agentOnboardingHasSeen": NSNumber(value: true)
+                    ]
+                ]
+            ]
+            mock.seed(dest, values: crashedPending)
+            mock.readHook = { domain, _, count, current in
+                domain == dest && count == 1 ? nil : current
+            }
+            let retryState = MakeWorkDefaultsMigration.RetryState()
+            let first = MakeWorkDefaultsMigration.prepare(
+                bundleIdentifier: MakeWorkDefaultsMigration.destinationDomainName,
+                isMakeWorkSigned: { true },
+                sourceDomainName: source,
+                destinationDomainName: dest,
+                eligibleKeys: Self.testKeys,
+                normalize: Self.testNormalize,
+                isLocalRestorePairCoherent: Self.testCoherentPair,
+                retryState: retryState,
+                store: mock.store
+            )
+            guard case let .failed(firstFailure, _) = first else {
+                XCTFail("Expected initial readDestination failure")
+                return
+            }
+            XCTAssertEqual(firstFailure.stage, .readDestination)
+            XCTAssertEqual(firstFailure.reason, .readFailed)
+
+            let retry = MakeWorkDefaultsMigration.prepare(
+                bundleIdentifier: MakeWorkDefaultsMigration.destinationDomainName,
+                isMakeWorkSigned: { true },
+                sourceDomainName: source,
+                destinationDomainName: dest,
+                eligibleKeys: Self.testKeys,
+                normalize: Self.testNormalize,
+                isLocalRestorePairCoherent: Self.testCoherentPair,
+                isRetry: true,
+                retryState: retryState,
+                store: mock.store
+            )
+            guard case let .inspectionDue(ack) = retry else {
+                XCTFail("Expected Retry after unobserved initial read failure to resume crashed pending record")
+                return
+            }
+            XCTAssertTrue(ack())
+            XCTAssertEqual(mock.domain(dest)["GlobalCustomStorageURL"] as? String, "/Volumes/PriorCrash/Workspaces")
+            XCTAssertEqual(MakeWorkDefaultsMigration.exactBool(mock.domain(dest)["agentOnboardingHasSeen"]), true)
+            XCTAssertEqual(mock.domain(dest)[MakeWorkDefaultsMigration.markerKey] as? String, "done")
+        }
+
+        // 5. Control: legitimate Retry of own pending A after publishValues failure succeeds, or declines cleanly on repeated failure.
+        for declineOnRetryFailure in [false, true] {
+            let mock = MockPreferencesStore()
+            mock.seed(source, values: rpceSource)
+            mock.syncHook = { _, count in
+                if declineOnRetryFailure {
+                    return count != 2 && count != 4
+                }
+                return count != 2
+            }
+            let retryState = MakeWorkDefaultsMigration.RetryState()
+            let first = MakeWorkDefaultsMigration.prepare(
+                bundleIdentifier: MakeWorkDefaultsMigration.destinationDomainName,
+                isMakeWorkSigned: { true },
+                sourceDomainName: source,
+                destinationDomainName: dest,
+                eligibleKeys: Self.testKeys,
+                normalize: Self.testNormalize,
+                isLocalRestorePairCoherent: Self.testCoherentPair,
+                retryState: retryState,
+                store: mock.store
+            )
+            guard case let .failed(firstFailure, _) = first else {
+                XCTFail("Expected publishValues failure")
+                continue
+            }
+            XCTAssertEqual(firstFailure.stage, .publishValues)
+
+            let retry = MakeWorkDefaultsMigration.prepare(
+                bundleIdentifier: MakeWorkDefaultsMigration.destinationDomainName,
+                isMakeWorkSigned: { true },
+                sourceDomainName: source,
+                destinationDomainName: dest,
+                eligibleKeys: Self.testKeys,
+                normalize: Self.testNormalize,
+                isLocalRestorePairCoherent: Self.testCoherentPair,
+                isRetry: true,
+                retryState: retryState,
+                store: mock.store
+            )
+            if declineOnRetryFailure {
+                guard case let .failed(retryFailure, retryDecline) = retry else {
+                    XCTFail("Expected repeated markReady failure on own pending A")
+                    continue
+                }
+                XCTAssertEqual(retryFailure.stage, .markReady)
+                XCTAssertTrue(retryDecline(), "Declining own pending A after repeated failure must succeed")
+                XCTAssertEqual(mock.domain(dest)[MakeWorkDefaultsMigration.markerKey] as? String, "declined")
+                for key in rpceSource.keys {
+                    XCTAssertNil(mock.domain(dest)[key])
+                }
+            } else {
+                guard case let .inspectionDue(ack) = retry else {
+                    XCTFail("Expected legitimate Retry of own pending A to succeed")
+                    continue
+                }
+                XCTAssertTrue(ack())
+                XCTAssertEqual(mock.domain(dest)["GlobalCustomStorageURL"] as? String, "/Volumes/ImportedA/Workspaces")
+                XCTAssertEqual(mock.domain(dest)[MakeWorkDefaultsMigration.markerKey] as? String, "done")
+            }
+        }
+
+        // 6. Fail-closed: `isRetry: true` with nil or uninitialized `retryState` refuses a foreign pending record.
+        for retryState in [nil, MakeWorkDefaultsMigration.RetryState()] as [MakeWorkDefaultsMigration.RetryState?] {
+            let mock = MockPreferencesStore()
+            let foreignPending: [String: Any] = [
+                MakeWorkDefaultsMigration.markerKey: [
+                    "phase": "pending",
+                    "values": [
+                        "GlobalCustomStorageURL": "/Volumes/Foreign/Workspaces",
+                        "agentOnboardingHasSeen": NSNumber(value: true)
+                    ]
+                ],
+                "GlobalCustomStorageURL": "/Volumes/Foreign/Workspaces"
+            ]
+            mock.seed(dest, values: foreignPending)
+            let retry = MakeWorkDefaultsMigration.prepare(
+                bundleIdentifier: MakeWorkDefaultsMigration.destinationDomainName,
+                isMakeWorkSigned: { true },
+                sourceDomainName: source,
+                destinationDomainName: dest,
+                eligibleKeys: Self.testKeys,
+                normalize: Self.testNormalize,
+                isLocalRestorePairCoherent: Self.testCoherentPair,
+                isRetry: true,
+                retryState: retryState,
+                store: mock.store
+            )
+            guard case let .failed(retryFailure, retryDecline) = retry else {
+                XCTFail("Expected retry without recorded ownership to refuse foreign pending record")
+                continue
+            }
+            XCTAssertEqual(retryFailure.stage, .readDestination)
+            XCTAssertEqual(retryFailure.reason, .destinationConflict)
+            XCTAssertEqual(retryFailure.keys, [MakeWorkDefaultsMigration.markerKey])
+            XCTAssertEqual(mock.writes(for: dest), 0)
+            XCTAssertFalse(retryDecline())
+            XCTAssertEqual(mock.writes(for: dest), 0)
+            XCTAssertTrue(MakeWorkDefaultsMigration.propertyListEqual(mock.domain(dest), foreignPending))
         }
     }
 

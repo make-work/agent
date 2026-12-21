@@ -200,17 +200,38 @@ package enum MakeWorkDefaultsMigration {
         )
     }
 
-    private enum MarkerOwnership {
+    package final class RetryState {
+        fileprivate var ownership: MarkerOwnership?
+
+        package init() {}
+    }
+
+    fileprivate enum MarkerOwnership {
+        case unobserved
         case emptyDestination
         case emptyOrReady
         case emptyOrStaged([String: Any])
         case exactMarker(Any, stagedValues: [String: PreferenceValue])
         case exactMarkerOrReady(Any, stagedValues: [String: PreferenceValue])
+
+        func allowsPending(_ pendingDict: [String: Any]) -> Bool {
+            switch self {
+            case .unobserved:
+                true
+            case .emptyDestination, .emptyOrReady:
+                false
+            case let .emptyOrStaged(expected):
+                propertyListEqual(pendingDict, expected)
+            case let .exactMarker(expected, _), let .exactMarkerOrReady(expected, _):
+                propertyListEqual(pendingDict, expected)
+            }
+        }
     }
 
     private struct Context {
         let destinationDomainName: String
         let eligibleKeys: [String]
+        let retryState: RetryState?
         let store: Store
 
         func fail(
@@ -219,6 +240,7 @@ package enum MakeWorkDefaultsMigration {
             keys: [String],
             ownership: MarkerOwnership
         ) -> PreparationResult {
+            retryState?.ownership = ownership
             let domain = destinationDomainName
             let targetStore = store
             return .failed(
@@ -282,7 +304,7 @@ package enum MakeWorkDefaultsMigration {
         normalize: ([String: Any]) -> [String: PreferenceValue],
         isLocalRestorePairCoherent: ([String: Any]) -> Bool,
         isRetry: Bool = false,
-        previousDecline: (() -> Bool)? = nil,
+        retryState: RetryState? = nil,
         store: Store = .live
     ) -> PreparationResult {
         guard isAdmittedBuild,
@@ -290,34 +312,27 @@ package enum MakeWorkDefaultsMigration {
               isMakeWorkSigned()
         else { return .normal }
 
+        if !isRetry {
+            retryState?.ownership = nil
+        }
+        let priorOwnership = isRetry ? (retryState?.ownership ?? .emptyDestination) : .unobserved
         let context = Context(
             destinationDomainName: destinationDomainName,
             eligibleKeys: eligibleKeys,
+            retryState: retryState,
             store: store
         )
 
         if isRetry, !store.synchronize(destinationDomainName) {
-            if let previousDecline {
-                return .failed(
-                    Failure(stage: .readDestination, reason: .syncFailed, keys: [markerKey]),
-                    decline: previousDecline
-                )
-            }
-            let ownership = retryFailureOwnership(normalize: normalize, context: context)
-            return context.fail(.readDestination, .syncFailed, keys: [markerKey], ownership: ownership)
+            return context.fail(.readDestination, .syncFailed, keys: [markerKey], ownership: priorOwnership)
         }
         guard let destination = store.readDomain(destinationDomainName, nil) else {
-            if isRetry, let previousDecline {
-                return .failed(
-                    Failure(stage: .readDestination, reason: .readFailed, keys: [markerKey]),
-                    decline: previousDecline
-                )
-            }
-            return context.fail(.readDestination, .readFailed, keys: [markerKey], ownership: .emptyDestination)
+            return context.fail(.readDestination, .readFailed, keys: [markerKey], ownership: priorOwnership)
         }
         if !destination.isEmpty {
             return handleNonEmptyDestination(
                 destination,
+                priorOwnership: priorOwnership,
                 normalize: normalize,
                 isLocalRestorePairCoherent: isLocalRestorePairCoherent,
                 context: context
@@ -337,6 +352,7 @@ package enum MakeWorkDefaultsMigration {
         if !rechecked.isEmpty {
             return handleNonEmptyDestination(
                 rechecked,
+                priorOwnership: .emptyDestination,
                 normalize: normalize,
                 isLocalRestorePairCoherent: isLocalRestorePairCoherent,
                 context: context
@@ -371,6 +387,7 @@ package enum MakeWorkDefaultsMigration {
 
     private static func handleNonEmptyDestination(
         _ destination: [String: Any],
+        priorOwnership: MarkerOwnership,
         normalize: ([String: Any]) -> [String: PreferenceValue],
         isLocalRestorePairCoherent: ([String: Any]) -> Bool,
         context: Context
@@ -391,6 +408,14 @@ package enum MakeWorkDefaultsMigration {
         if let pendingDict = destination[markerKey] as? [String: Any],
            pendingDict["phase"] as? String == MarkerState.pendingPhase
         {
+            guard priorOwnership.allowsPending(pendingDict) else {
+                return context.fail(
+                    .readDestination,
+                    .destinationConflict,
+                    keys: [markerKey],
+                    ownership: priorOwnership
+                )
+            }
             guard let stagedValues = validatedPendingValues(from: pendingDict, normalize: normalize, context: context) else {
                 return context.fail(
                     .validatePending,
@@ -502,22 +527,6 @@ package enum MakeWorkDefaultsMigration {
         return .inspectionDue(acknowledge: context.makeAcknowledgment())
     }
 
-    private static func retryFailureOwnership(
-        normalize: ([String: Any]) -> [String: PreferenceValue],
-        context: Context
-    ) -> MarkerOwnership {
-        guard let current = context.store.readDomain(context.destinationDomainName, nil) else {
-            return .emptyDestination
-        }
-        if let pendingDict = current[markerKey] as? [String: Any],
-           pendingDict["phase"] as? String == MarkerState.pendingPhase
-        {
-            let stagedValues = validatedPendingValues(from: pendingDict, normalize: normalize, context: context) ?? [:]
-            return .exactMarker(pendingDict, stagedValues: stagedValues)
-        }
-        return .emptyDestination
-    }
-
     private static func matchesExactStagedDomain(
         _ current: [String: Any],
         stagedValues: [String: PreferenceValue]
@@ -536,7 +545,7 @@ package enum MakeWorkDefaultsMigration {
         guard let current = store.readDomain(destinationDomainName, nil) else { return false }
         let stagedValuesToClean: [String: PreferenceValue]
         switch ownership {
-        case .emptyDestination:
+        case .unobserved, .emptyDestination:
             guard current.isEmpty else { return false }
             stagedValuesToClean = [:]
         case .emptyOrReady:
