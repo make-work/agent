@@ -1728,7 +1728,7 @@ package enum MCPDomainCanonicalToolDefinitions {
                 name: definition.name,
                 description: definition.description.replacingOccurrences(
                     of: "Available only during agent mode runs.",
-                    with: "Available only during agent mode runs. In app-backed Agent Mode, only legacy reads of chats created by the current Agent run are allowed; chats from an earlier run (for example before Stop, Clear chat, or an app relaunch) are refused. The direct headless backend does not apply this run limit."
+                    with: "Available only during agent mode runs. In app-backed Agent Mode, `op=\"read\"` (including `page:{}` discovery and `page:{id,offset,max_bytes?}` byte paging) works only for chats created by the current Agent run; chats from an earlier run (for example before Stop, Clear chat, or an app relaunch) are refused. The direct headless backend does not apply this run limit."
                 ),
                 inputSchema: definition.inputSchema,
                 annotations: definition.annotations,

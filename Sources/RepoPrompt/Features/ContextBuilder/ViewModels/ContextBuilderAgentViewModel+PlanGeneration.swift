@@ -588,12 +588,14 @@ extension ContextBuilderAgentViewModel {
                 await runTestHooks?.afterOracleArtifactReservationReleased?(generation)
             #endif
             try requireCurrentOracleRun(session: session, generation: generation)
+            let actions = await OracleConversationHistory.buildForegroundGroupActions(document: completion.terminalDocument)
+            try requireCurrentOracleRun(session: session, generation: generation)
             let reply = try session.completeOracleGroupReply(
                 groupReply,
                 generation: generation,
                 originWorkspaceID: originWorkspaceID,
                 mode: mode
-            )
+            ).withActions(actions.isEmpty ? nil : actions)
             clearPendingBackgroundPlanUIRefresh(for: tabID)
             applyPlanPreview(to: session)
             updateRuntimeBindings(from: session)
@@ -815,12 +817,37 @@ extension ContextBuilderAgentViewModel {
                 throw CancellationError()
             }
 
+            let actions: [Value]? = await {
+                guard let workspace = workspaceManager?.workspaces.first(where: { $0.id == originWorkspaceID }),
+                      let persisted = try? await oracleViewModel.chatData.oracleSession(id: createdSession.id, workspace: workspace),
+                      persisted.oracleGroupID == nil,
+                      persisted.workspaceID == workspace.id,
+                      persisted.composeTabID == tabID,
+                      OracleConversationHistory.sessionMatchesOracleOwnerForExplicitContinuation(
+                          persisted,
+                          agentModeSessionID: agentModeSessionID,
+                          agentModeRunID: agentModeRunID
+                      )
+                else { return nil }
+                let matches = persisted.messages.filter { $0.id == queryId }
+                guard matches.count == 1, let row = matches.first, !row.isUser else { return nil }
+                let rowText = OracleConversationHistory.projectedRowText(row)
+                guard rowText == responseText.trimmingCharacters(in: .whitespacesAndNewlines) else { return nil }
+                return await [OracleConversationHistory.buildStandaloneRowAction(
+                    chatID: createdSession.id, rowID: queryId, text: rowText
+                )]
+            }()
+            guard session.isBackgroundPlanGenerating else {
+                throw CancellationError()
+            }
+
             let reply = ChatSendReply(
                 chatId: createdSession.id,
                 shortId: createdSession.shortID,
                 mode: modeName,
                 response: responseText,
-                errors: nil
+                errors: nil,
+                actions: actions
             )
 
             session.isBackgroundPlanGenerating = false

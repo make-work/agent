@@ -1612,8 +1612,21 @@ extension ServerNetworkManager {
                                             throw MCPError.invalidRequest("The authorized window or policy changed before dispatch.")
                                         }
                                     }
+                                    let isExplicitOraclePage = toolName == MCPWindowToolName.oracleChatLog && effectiveArgs["page"] != nil
+                                    if isExplicitOraclePage {
+                                        let requestedOp = try OracleBackgroundContract.operation(effectiveArgs, read: true)
+                                        let allowedOps = await self.advertisedOracleLogPagingOperations(
+                                            connectionID: connectionID,
+                                            scope: resolvedTool.scope,
+                                            windowID: chosenID,
+                                            expectedRegistrationHandle: resolvedTool.registrationHandle
+                                        )
+                                        guard allowedOps.contains(requestedOp) else {
+                                            throw MCPError.invalidRequest("oracle_chat_log paging is unavailable for this connection or route.")
+                                        }
+                                    }
                                     let diagnosticAdapter = MCPInvocationDiagnosticAdapter()
-                                    return try await MCPDomainMutationCall.$current.withValue(mutationCall) {
+                                    let value = try await MCPDomainMutationCall.$current.withValue(mutationCall) {
                                         try await resolvedInvocation.invoke(
                                             context: invocationContext,
                                             providerEntry: providerEntryBridge,
@@ -1627,6 +1640,21 @@ extension ServerNetworkManager {
                                             }
                                         )
                                     }
+                                    if !isExplicitOraclePage,
+                                       Self.oracleActionBearingTools.contains(toolName),
+                                       Self.valueContainsOracleActions(value)
+                                    {
+                                        let allowedOps = await self.advertisedOracleLogPagingOperations(
+                                            connectionID: connectionID,
+                                            scope: resolvedTool.scope,
+                                            windowID: chosenID,
+                                            expectedRegistrationHandle: toolName == MCPWindowToolName.oracleChatLog
+                                                ? resolvedTool.registrationHandle
+                                                : nil
+                                        )
+                                        return OracleLogPage.filterActions(in: value, allowOperation: { allowedOps.contains($0) })
+                                    }
+                                    return value
                                 }
 
                                 let completionPublisher = MCPToolCompletionPublisher(
@@ -1842,5 +1870,78 @@ extension ServerNetworkManager {
             } // withPermit wrapper
         } // LimiterEnvelope wrapper
         return await finalizeToolResult(result)
+    }
+
+    private static let oracleActionBearingTools: Set<String> = [
+        MCPWindowToolName.askOracle,
+        MCPWindowToolName.oracleSend,
+        MCPWindowToolName.contextBuilder,
+        MCPWindowToolName.oracleChatLog
+    ]
+
+    private nonisolated static func valueContainsOracleActions(_ value: Value) -> Bool {
+        guard case let .object(obj) = value else { return false }
+        if obj["actions"] != nil { return true }
+        for nested in ["plan", "review"] {
+            if let child = obj[nested], valueContainsOracleActions(child) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private func advertisedOracleLogPagingOperations(
+        connectionID: UUID,
+        scope: MCPDomainToolRegistrationScope,
+        windowID: Int?,
+        expectedRegistrationHandle: MCPDomainToolRegistrationHandle?
+    ) async -> Set<String> {
+        let policy = effectivePolicyState(for: connectionID)
+        let disabled = await MainActor.run { ToolAvailabilityStore.shared.effectiveDisabledTools }
+        let domainPolicy = MCPToolAdmissionPolicy.clientPolicySnapshot(
+            restricted: policy.restricted,
+            additional: policy.additional,
+            taskLabelKind: policy.taskLabelKind,
+            allowsAgentExternalControlTools: policy.allowsAgentExternalControlTools
+        )
+        let routeSupport = await resolvedRouteToolSupport(
+            forConnection: connectionID,
+            windowID: presentationWindowByConnection[connectionID] ?? windowID
+        )
+        if let expectedRegistrationHandle {
+            guard let resolved = try? await domainHost.resolve(toolName: MCPWindowToolName.oracleChatLog, scope: scope),
+                  resolved.registrationHandle == expectedRegistrationHandle
+            else {
+                return []
+            }
+        }
+        guard let current = await domainHost.advertisedTool(
+            named: MCPWindowToolName.oracleChatLog,
+            scope: scope,
+            request: MCPDomainCatalogAdvertisementRequest(
+                isGloballyEnabled: isEnabledState,
+                disabledToolNames: disabled,
+                policy: domainPolicy,
+                routeToolSupport: routeSupport
+            )
+        ) else {
+            return []
+        }
+        let projectedSchema = Self.projectedToolSchema(
+            current.inputSchema,
+            toolName: current.name,
+            purpose: policy.purpose
+        )
+        guard let properties = projectedSchema.objectValue?["properties"]?.objectValue,
+              properties["page"] != nil
+        else {
+            return []
+        }
+        let advertisedOps: Set<String> = if let enumValues = properties["op"]?.objectValue?["enum"]?.arrayValue {
+            Set(enumValues.compactMap(\.stringValue))
+        } else {
+            ["read", "collect"]
+        }
+        return Set(advertisedOps.filter { routeSupport.supports(toolName: MCPWindowToolName.oracleChatLog, operation: $0) })
     }
 }
