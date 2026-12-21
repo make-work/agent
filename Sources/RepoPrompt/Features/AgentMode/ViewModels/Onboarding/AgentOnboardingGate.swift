@@ -12,7 +12,7 @@ import Foundation
 /// Determines whether the Agent Mode onboarding wizard should be presented.
 /// Shows only if the user has never seen it.
 enum AgentOnboardingGate {
-    private static let hasSeenOnboardingKey = "agentOnboardingHasSeen"
+    static let hasSeenOnboardingKey = "agentOnboardingHasSeen"
 
     @MainActor static func shouldShow() -> Bool {
         !UserDefaults.standard.bool(forKey: hasSeenOnboardingKey)

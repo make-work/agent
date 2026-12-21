@@ -11,6 +11,7 @@ import RepoPromptProviderQuota
 import RepoPromptSecureStorage
 import RepoPromptSettingsCore
 import RepoPromptShared
+import RepoPromptWorkspaceCore
 import Sparkle
 import SwiftUI
 
@@ -243,6 +244,196 @@ private struct CommandCenterSceneRootView: View {
 
 @MainActor
 public enum RepoPromptApplication {
+    enum MakeWorkImportRecoveryChoice: Equatable {
+        case retry
+        case continueWithoutImport
+        case quit
+    }
+
+    private static var pendingWindowSessionLaunchMigration: WindowSessionLaunchMigration = .normal
+
+    static func takeWindowSessionLaunchMigration() -> WindowSessionLaunchMigration {
+        let disposition = pendingWindowSessionLaunchMigration
+        pendingWindowSessionLaunchMigration = .normal
+        return disposition
+    }
+
+    nonisolated static let makeWorkImportKeys: [String] = [
+        WorkspaceStoragePreference.key,
+        AgentOnboardingGate.hasSeenOnboardingKey,
+        SettingKeys.agentModeShowComposeTabsWithoutAgentSessions,
+        WindowStatesManager.startupRestorePolicyDefaultsKey,
+        WindowStatesManager.autoRestoreDefaultsKey
+    ]
+
+    nonisolated static func normalizeMakeWorkImportValues(
+        _ raw: [String: Any]
+    ) -> [String: MakeWorkDefaultsMigration.PreferenceValue] {
+        var normalized: [String: MakeWorkDefaultsMigration.PreferenceValue] = [:]
+
+        if let path = normalizedAbsoluteFilesystemPath(raw[WorkspaceStoragePreference.key]) {
+            normalized[WorkspaceStoragePreference.key] = .string(path)
+        }
+        if let onboardingSeen = MakeWorkDefaultsMigration.exactBool(raw[AgentOnboardingGate.hasSeenOnboardingKey]) {
+            normalized[AgentOnboardingGate.hasSeenOnboardingKey] = .bool(onboardingSeen)
+        }
+        if let showComposeTabs = MakeWorkDefaultsMigration.exactBool(raw[SettingKeys.agentModeShowComposeTabsWithoutAgentSessions]) {
+            normalized[SettingKeys.agentModeShowComposeTabsWithoutAgentSessions] = .bool(showComposeTabs)
+        }
+
+        if let policy = WindowStatesManager.resolveStartupRestorePolicy(
+            policyRawValue: raw[WindowStatesManager.startupRestorePolicyDefaultsKey] as? String,
+            legacyAutoRestoreEnabled: MakeWorkDefaultsMigration.exactBool(raw[WindowStatesManager.autoRestoreDefaultsKey])
+        ) {
+            normalized[WindowStatesManager.startupRestorePolicyDefaultsKey] = .string(policy.rawValue)
+            normalized[WindowStatesManager.autoRestoreDefaultsKey] = .bool(policy.restoresSavedWindows)
+        }
+
+        return normalized
+    }
+
+    nonisolated static func hasCoherentMakeWorkLocalRestorePair(_ domain: [String: Any]) -> Bool {
+        let rawPolicy = domain[WindowStatesManager.startupRestorePolicyDefaultsKey]
+        let rawLegacy = domain[WindowStatesManager.autoRestoreDefaultsKey]
+        if rawPolicy == nil, rawLegacy == nil {
+            return true
+        }
+        guard let policyRaw = rawPolicy as? String,
+              let policy = WindowStartupRestorePolicy(rawValue: policyRaw),
+              let legacyEnabled = MakeWorkDefaultsMigration.exactBool(rawLegacy)
+        else {
+            return false
+        }
+        return policy.restoresSavedWindows == legacyEnabled
+    }
+
+    private nonisolated static func normalizedAbsoluteFilesystemPath(_ raw: Any?) -> String? {
+        guard let path = raw as? String,
+              !path.isEmpty,
+              path.hasPrefix("/"),
+              !path.hasPrefix("//"),
+              !path.utf8.contains(0)
+        else {
+            return nil
+        }
+        return path
+    }
+
+    private static var isAdmittedMakeWorkMigrationLaunch: Bool {
+        #if DEBUG
+            let isDebugBuild = true
+        #else
+            let isDebugBuild = false
+        #endif
+        let launch = AppLaunchConfiguration.current
+        let isTestRun = AppLaunchConfiguration.isUnitTestProcess
+            || Bundle.main.bundleURL.pathExtension == "xctest"
+            || ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
+            || ProcessInfo.processInfo.environment["XCInjectBundleInto"] != nil
+            || ProcessInfo.processInfo.arguments.contains(where: { $0.hasPrefix("-XCTest") })
+            || NSClassFromString("XCTestCase") != nil
+        return !isDebugBuild
+            && !isTestRun
+            && !launch.isUITestSession
+            && !launch.suppressesWindowRestore
+            && !launch.suppressesWindowPersistence
+            && !launch.suppressesNonessentialLaunchSideEffects
+    }
+
+    static func runMakeWorkMigrationLoop(
+        prepare: (_ isRetry: Bool) -> MakeWorkDefaultsMigration.PreparationResult,
+        promptRecovery: (MakeWorkDefaultsMigration.Failure) -> MakeWorkImportRecoveryChoice,
+        notifyRunOnlyDecline: () -> Void,
+        terminate: () -> Void
+    ) -> WindowSessionLaunchMigration? {
+        var isRetry = false
+        while true {
+            switch prepare(isRetry) {
+            case .normal:
+                return .normal
+            case let .inspectionDue(acknowledge):
+                return .firstInspection(acknowledge: acknowledge)
+            case .protectedChooser:
+                return .protectedChooser
+            case let .failed(failure, decline):
+                switch promptRecovery(failure) {
+                case .retry:
+                    isRetry = true
+                case .continueWithoutImport:
+                    if !decline() {
+                        notifyRunOnlyDecline()
+                    }
+                    return .protectedChooser
+                case .quit:
+                    terminate()
+                    return nil
+                }
+            }
+        }
+    }
+
+    private static func presentMakeWorkImportFailureAlert(
+        _ failure: MakeWorkDefaultsMigration.Failure
+    ) -> MakeWorkImportRecoveryChoice {
+        let alert = NSAlert()
+        alert.messageText = "Could not import RepoPrompt CE launch settings"
+        let keySummary = failure.keys.isEmpty ? MakeWorkDefaultsMigration.markerKey : failure.keys.joined(separator: ", ")
+        alert.informativeText = """
+        Transfer stopped during stage “\(failure.stage.rawValue)” for keys: \(keySummary).
+        Your RepoPrompt CE settings and saved window layout were not modified.
+
+        Retry reloads preferences and attempts the transfer again.
+        Continue Without Import opens the workspace chooser while keeping your saved window layout protected for this run.
+        Quit closes the app without touching saved windows.
+        """
+        alert.addButton(withTitle: "Retry")
+        alert.addButton(withTitle: "Continue Without Import")
+        alert.addButton(withTitle: "Quit")
+        switch alert.runModal() {
+        case .alertFirstButtonReturn:
+            return .retry
+        case .alertSecondButtonReturn:
+            return .continueWithoutImport
+        default:
+            return .quit
+        }
+    }
+
+    private static func presentMakeWorkRunOnlyDeclineAlert() {
+        let alert = NSAlert()
+        alert.messageText = "Import opt-out applies to this run only"
+        alert.informativeText = """
+        Preferences could not be saved right now, so this choice applies only to this launch.
+        Your saved window layout remains protected, and the next launch will check preferences again.
+        """
+        alert.addButton(withTitle: "OK")
+        alert.runModal()
+    }
+
+    private static func prepareMakeWorkDefaultsMigration() {
+        let retryState = MakeWorkDefaultsMigration.RetryState()
+        guard let disposition = runMakeWorkMigrationLoop(
+            prepare: { isRetry in
+                MakeWorkDefaultsMigration.prepare(
+                    bundleIdentifier: Bundle.main.bundleIdentifier,
+                    isAdmittedBuild: isAdmittedMakeWorkMigrationLaunch,
+                    isMakeWorkSigned: { SecureKeyValueStorageFactory.isMakeWorkDeveloperIDSigned },
+                    eligibleKeys: makeWorkImportKeys,
+                    normalize: normalizeMakeWorkImportValues,
+                    isLocalRestorePairCoherent: hasCoherentMakeWorkLocalRestorePair,
+                    isRetry: isRetry,
+                    retryState: retryState
+                )
+            },
+            promptRecovery: presentMakeWorkImportFailureAlert,
+            notifyRunOnlyDecline: presentMakeWorkRunOnlyDeclineAlert,
+            terminate: { exit(EXIT_FAILURE) }
+        ) else {
+            return
+        }
+        pendingWindowSessionLaunchMigration = disposition
+    }
+
     /// Reuse initialized debug state, importing production only into an empty profile.
     /// Failed preparation never opens app stores over a partial profile.
     private static func checkDebugStateBoundary() {
@@ -340,6 +531,8 @@ public enum RepoPromptApplication {
                 "preserved": defaultsReport.preservedKeyCount
             ]
         )
+
+        Self.prepareMakeWorkDefaultsMigration()
 
         // Capture after the defaults migration attempt because it may copy a persisted Codex
         // selection, but before bootstrap can create Settings or provider clients.

@@ -473,6 +473,8 @@ final class WindowRestoreCoordinator {
     private var openingLoopFinished = false
     private(set) var isTerminating = false
     private var skippedEntryCount = 0
+    /// True when snapshot inspection failed or was bypassed, so an empty slot list cannot prove absence.
+    private var snapshotInventoryUnknown = false
 
     init(configuration: Configuration = Configuration()) {
         self.configuration = configuration
@@ -616,9 +618,11 @@ final class WindowRestoreCoordinator {
 
     func finishLoading(
         entries loaded: [WindowSessionEntry],
-        policy: WindowStartupRestorePolicy = .allSavedWindows
+        policy: WindowStartupRestorePolicy = .allSavedWindows,
+        snapshotInventoryUnknown: Bool = false
     ) {
         guard !isTerminating, phase == .loading else { return }
+        self.snapshotInventoryUnknown = snapshotInventoryUnknown
         defer {
             earlyScenes.removeAll()
             closedEarlyScenes.removeAll()
@@ -1023,9 +1027,11 @@ final class WindowRestoreCoordinator {
             return .dormantAutoRestoreDisabled
         case .settled(.nothingToRestore), .settled(.complete), .settled(.incomplete):
             guard !hasPendingWindowExecution, !persistenceGate.isRestoreInProgress else { return .pending }
-            // A launch that restores only one window cannot prove the omitted windows' sessions are gone.
+            // A launch that restores only one window, or whose snapshot could not be inspected,
+            // cannot prove omitted or unobserved windows' sessions are gone.
             let unobservedEntryCount = failedSlotCount + windowAbandonedCount + skippedEntryCount
                 + provisional.count + synchronizing.count + synchronizationFailures.count
+                + (snapshotInventoryUnknown ? 1 : 0)
             let shells = dormantCount + wakeDemand.count
             if shells > 0 {
                 return .settledWithDormantShells(dormant: shells, abandoned: unobservedEntryCount)
