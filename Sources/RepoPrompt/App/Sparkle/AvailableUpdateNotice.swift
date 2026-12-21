@@ -9,6 +9,7 @@ struct AvailableUpdateNotice: Equatable {
     let date: Date?
     let releaseNotes: String?
     let downloadURL: URL?
+    let installedVersion: String?
 
     init(
         channel: UpdateChannel,
@@ -17,7 +18,8 @@ struct AvailableUpdateNotice: Equatable {
         shortCommitSHA: String?,
         date: Date?,
         releaseNotes: String?,
-        downloadURL: URL? = nil
+        downloadURL: URL? = nil,
+        installedVersion: String? = nil
     ) {
         self.channel = channel
         self.version = version
@@ -26,6 +28,7 @@ struct AvailableUpdateNotice: Equatable {
         self.date = date
         self.releaseNotes = releaseNotes
         self.downloadURL = downloadURL
+        self.installedVersion = installedVersion
     }
 
     var versionLabel: String {
@@ -53,11 +56,20 @@ struct AvailableUpdateNotice: Equatable {
     }
 
     var toolbarLabel: String {
+        toolbarLabel(installedMarketingVersion: installedVersion)
+    }
+
+    func toolbarLabel(installedMarketingVersion: String?) -> String {
         switch channel {
         case .stable:
-            "Update \(versionLabel)"
+            if let normalizedBuildNumber,
+               matchesInstalledMarketingVersion(installedMarketingVersion)
+            {
+                return "Update \(versionLabel) (\(normalizedBuildNumber))"
+            }
+            return "Update \(versionLabel)"
         case .tip:
-            normalizedBuildNumber.map { "Tip build \($0)" } ?? "Tip \(versionLabel)"
+            return normalizedBuildNumber.map { "Tip build \($0)" } ?? "Tip \(versionLabel)"
         }
     }
 
@@ -136,6 +148,24 @@ struct AvailableUpdateNotice: Equatable {
               candidate.unicodeScalars.allSatisfy({ CharacterSet(charactersIn: "0123456789abcdefABCDEF").contains($0) })
         else { return nil }
         return candidate
+    }
+
+    private func matchesInstalledMarketingVersion(_ installedMarketingVersion: String?) -> Bool {
+        guard let candidate = Self.normalizedMarketingVersion(version),
+              let installed = Self.normalizedMarketingVersion(installedMarketingVersion)
+        else { return false }
+        return candidate == installed
+    }
+
+    private static func normalizedMarketingVersion(_ raw: String?) -> String? {
+        guard var trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty
+        else { return nil }
+        if trimmed.lowercased().hasPrefix("v") {
+            trimmed.removeFirst()
+            trimmed = trimmed.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        return trimmed.isEmpty ? nil : trimmed.lowercased()
     }
 
     private var normalizedBuildNumber: String? {
