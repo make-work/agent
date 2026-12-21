@@ -215,10 +215,18 @@ extension MCPServerViewModel {
                 #endif
                 if let context = tabContext, context.origin == .askOracle {
                     let window = try requireTargetWindow()
+                    let scopeCheck = context.worktreeScopeIsCurrent
                     let execution = try oracleVM.agentOracleExecution(context: context) {
+                        try Task.checkCancellation()
+                        if let scopeCheck, await !scopeCheck() {
+                            throw MCPFileToolAuthorityFailure.worktreeScopeUnavailable
+                        }
                         try await requireCaller()
                         try Task.checkCancellation()
                         guard !window.isClosing, window.workspaceManager.activeWorkspaceID == context.workspaceID else { throw MCPFileToolAuthorityFailure.superseded }
+                        if let scopeCheck, await !scopeCheck() {
+                            throw MCPFileToolAuthorityFailure.worktreeScopeUnavailable
+                        }
                     }
                     return try await execution.send(args, context: context)
                 }

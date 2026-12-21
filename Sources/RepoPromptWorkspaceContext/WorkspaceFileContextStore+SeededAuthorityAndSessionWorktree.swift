@@ -1334,9 +1334,9 @@ extension WorkspaceFileContextStore {
                         standardizedPhysicalPath: pending.standardizedPath
                     )
                     commit(pending.indexes)
+                    rootLifetimeTokensByID.updateValue(WorkspaceContextRootLifetimeToken(), forKey: root.id)?.revoke()
                     rootIDsByStandardizedPath[pending.standardizedPath] = root.id
                     rootStatesByID[root.id] = pending.state
-                    rootLifetimeTokensByID.updateValue(WorkspaceContextRootLifetimeToken(), forKey: root.id)?.revoke()
                     rootLoadConfigurationsByPath[pending.standardizedPath] = pending.loadConfiguration
                     rootLoadOrder.append(root.id)
                     appliedIndexGenerationsByRootID[root.id] = 0
@@ -1396,7 +1396,6 @@ extension WorkspaceFileContextStore {
                         rootCrawlCountsByRootID[root.id] = 0
                     #endif
                 }
-                sessionRootLifetimeClock.advance()
                 sessionWorktreeOwnershipRecordsByToken[preparation.token] = SessionWorktreeOwnershipRecord(
                     bindingFingerprint: preparation.bindingFingerprint,
                     roots: installedRoots,

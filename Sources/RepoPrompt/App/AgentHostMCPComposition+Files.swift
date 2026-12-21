@@ -25,6 +25,7 @@ extension AgentSessionRuntimeHost {
         let requireRetainedWorkspace: @MainActor @Sendable () async throws -> DomainWorkspaceSnapshot
         let selectionCommit: HostSelectionCommitReceipt
         let currentWorkspace: @MainActor @Sendable () async throws -> DomainWorkspaceSnapshot
+        var worktreeScopeIsCurrent: (@MainActor @Sendable () async -> Bool)?
 
         func mutationController(_ outer: DomainMutationCommitController) -> DomainMutationCommitController {
             DomainMutationCommitController(
@@ -73,11 +74,28 @@ extension AgentSessionRuntimeHost {
         let savedContextRevision = activation.savedContextRevision
         let store = lease.resources.files
         let lookup = try await lease.lookupContext(for: connection.lookupSource)
+        let boundWorktreeScopeProof: OracleBoundWorktreeScopeProof?
         let lifetime: WorkspaceSessionRootLifetimeSnapshot?
-        if let projection = lookup.bindingProjection {
-            lifetime = await store.sessionBoundRootScopeValidationSnapshot(lookup.rootScope, expectedPhysicalRoots: projection.physicalRootRefs)
+        if invocation.toolName == MCPWindowToolName.askOracle {
+            boundWorktreeScopeProof = try await OracleBoundWorktreeScopeProof.capture(
+                lookup: lookup,
+                expectedSessionID: connection.lookupSource.activeAgentSessionID,
+                expectedBindings: connection.lookupSource.worktreeBindings,
+                store: store
+            )
+            lifetime = boundWorktreeScopeProof?.lifetime
+        } else if let projection = lookup.bindingProjection {
+            boundWorktreeScopeProof = nil
+            lifetime = await store.sessionBoundRootScopeValidationSnapshot(
+                lookup.rootScope,
+                expectedPhysicalRoots: projection.physicalRootRefs
+            )
             guard lifetime != nil else { throw MCPFileToolAuthorityFailure.worktreeScopeUnavailable }
-        } else { lifetime = nil }
+        } else {
+            boundWorktreeScopeProof = nil
+            lifetime = nil
+        }
+        let isBoundWorktreeScope = boundWorktreeScopeProof != nil || lifetime != nil
         let selectionCommit = HostSelectionCommitReceipt()
         let originalPaths = Set(lease.roots.compactMap { StandardizedPath.canonicalWorkspaceRootPath($0.fullPath) })
         let handle = route.catalogHandle
@@ -86,38 +104,118 @@ extension AgentSessionRuntimeHost {
         let requiresActiveCatalog = frozenOrigin || isFileAction
         let requiresWritableWorkspace = isFileAction || lease.snapshot.health.acceptsMutations
         let stopFence = AgentRunStartStopFence(session: command.writer.session)
+        let worktreeScopeIsCurrent: (@MainActor @Sendable () async -> Bool)? = boundWorktreeScopeProof.map { proof in
+            { [weak self] in
+                guard let self,
+                      connection.lookupSource.worktreeBindings == command.writer.session.worktreeBindings,
+                      await lease.retainedRootsAreCurrent(),
+                      await proof.isScopeCurrent(requireOpenWatcherIngress: false),
+                      let current = await activation.authority.canonicalWorkspaceSnapshot(command.identity.workspaceID),
+                      current.health != .removed,
+                      current.document.fileURL == lease.snapshot.document.fileURL,
+                      current.document.metadata.canonicalLoadableRepoPathSet == originalPaths,
+                      current.document.metadata.customStoragePath == lease.snapshot.document.metadata.customStoragePath,
+                      current.document.metadata.consolidatedIntoWorkspaceID == nil,
+                      activation.executionTab(in: current, command: command) != nil,
+                      workspaceActivation === activation,
+                      await store.validateSessionRootAuthorizations(
+                          proof.authorizations,
+                          requireOpenWatcherIngress: false
+                      ) == nil
+                else { return false }
+                return proof.isGenerationCurrent
+                    && lease.rootsAreCurrent
+                    && workspaceActivation === activation
+                    && connection.lookupSource.worktreeBindings == command.writer.session.worktreeBindings
+            }
+        }
         let validate: @MainActor @Sendable (Bool) async throws -> DomainWorkspaceSnapshot = { [weak self] requiresConnection in
             try Task.checkCancellation()
-            guard let self, await lease.retainedRootsAreCurrent() else { throw MCPFileToolAuthorityFailure.superseded }
+            guard let self else { throw MCPFileToolAuthorityFailure.superseded }
+            if isBoundWorktreeScope,
+               connection.lookupSource.worktreeBindings != command.writer.session.worktreeBindings
+            {
+                throw MCPFileToolAuthorityFailure.worktreeScopeUnavailable
+            }
+            if await !lease.retainedRootsAreCurrent() {
+                throw isBoundWorktreeScope
+                    ? MCPFileToolAuthorityFailure.worktreeScopeUnavailable
+                    : MCPFileToolAuthorityFailure.superseded
+            }
+            if let boundWorktreeScopeProof {
+                guard await boundWorktreeScopeProof.isScopeCurrent(requireOpenWatcherIngress: false) else {
+                    throw MCPFileToolAuthorityFailure.worktreeScopeUnavailable
+                }
+            } else if let lifetime, await !lifetime.isCurrent() {
+                throw MCPFileToolAuthorityFailure.worktreeScopeUnavailable
+            }
             if requiresActiveCatalog, await !route.hasActiveCatalog() { throw MCPFileToolAuthorityFailure.superseded }
             if requiresConnection, await !ServerNetworkManager.shared.validateToolInvocationContext(
                 invocation, expectedWindowID: routeID, expectedServerViewModelIdentity: ObjectIdentifier(route)
             ) { throw MCPFileToolAuthorityFailure.superseded }
-            if let lifetime, await !lifetime.isCurrent() { throw MCPFileToolAuthorityFailure.worktreeScopeUnavailable }
             // Presentation can publish a different read overlay or save unrelated fields when
             // leaving this workspace. Neither changes the admitted execution incarnation.
-            guard let current = await activation.authority.canonicalWorkspaceSnapshot(command.identity.workspaceID),
-                  !Task.isCancelled, lease.rootsAreCurrent, workspaceActivation === activation,
-                  command.isCurrent, !requiresConnection || hostFileCommand(connection)?.identity == command.identity,
+            let current = await activation.authority.canonicalWorkspaceSnapshot(command.identity.workspaceID)
+            try Task.checkCancellation()
+            if isBoundWorktreeScope {
+                guard connection.lookupSource.worktreeBindings == command.writer.session.worktreeBindings,
+                      lease.rootsAreCurrent,
+                      let current,
+                      current.health != .removed,
+                      current.document.fileURL == lease.snapshot.document.fileURL,
+                      current.document.metadata.canonicalLoadableRepoPathSet == originalPaths,
+                      !frozenOrigin || current.document.metadata.customStoragePath == lease.snapshot.document.metadata.customStoragePath,
+                      !frozenOrigin || current.document.metadata.consolidatedIntoWorkspaceID == nil
+                else {
+                    throw MCPFileToolAuthorityFailure.worktreeScopeUnavailable
+                }
+            }
+            if let boundWorktreeScopeProof {
+                guard await store.validateSessionRootAuthorizations(
+                    boundWorktreeScopeProof.authorizations,
+                    requireOpenWatcherIngress: false
+                ) == nil else {
+                    throw MCPFileToolAuthorityFailure.worktreeScopeUnavailable
+                }
+            }
+            try Task.checkCancellation()
+            if let boundWorktreeScopeProof {
+                guard boundWorktreeScopeProof.isGenerationCurrent,
+                      lease.rootsAreCurrent,
+                      connection.lookupSource.worktreeBindings == command.writer.session.worktreeBindings
+                else {
+                    throw MCPFileToolAuthorityFailure.worktreeScopeUnavailable
+                }
+            } else if let lifetime {
+                guard lifetime.isGenerationCurrent(),
+                      lease.rootsAreCurrent,
+                      connection.lookupSource.worktreeBindings == command.writer.session.worktreeBindings
+                else {
+                    throw MCPFileToolAuthorityFailure.worktreeScopeUnavailable
+                }
+            }
+            guard let current,
+                  lease.rootsAreCurrent,
+                  workspaceActivation === activation,
+                  command.isCurrent,
+                  !requiresConnection || hostFileCommand(connection)?.identity == command.identity,
                   !requiresActiveCatalog || (route.catalogHandle == handle && !route.isClosing && stopFence.permitsStart(of: command.writer.session)),
                   connection.lookupSource.worktreeBindings == command.writer.session.worktreeBindings,
                   !frozenOrigin || current.document.metadata.customStoragePath == lease.snapshot.document.metadata.customStoragePath,
                   !frozenOrigin || current.document.metadata.consolidatedIntoWorkspaceID == nil,
-                  current.health != .removed, !requiresWritableWorkspace || current.health.acceptsMutations,
+                  current.health != .removed,
+                  !requiresWritableWorkspace || current.health.acceptsMutations,
                   current.document.fileURL == lease.snapshot.document.fileURL,
                   current.document.metadata.canonicalLoadableRepoPathSet == originalPaths,
                   let currentTab = activation.executionTab(in: current, command: command),
                   frozenOrigin || currentTab.selection == (selectionCommit.selection ?? tab.selection)
             else { throw MCPFileToolAuthorityFailure.superseded }
-            // isCurrent() also checks disk before this last authority read. The lifetime
-            // generation check below closes the extra suspension without replacing roots.
-            if let lifetime, !lifetime.isGenerationCurrent() { throw MCPFileToolAuthorityFailure.worktreeScopeUnavailable }
             return current
         }
         let currentWorkspace: @MainActor @Sendable () async throws -> DomainWorkspaceSnapshot = { try await validate(true) }
         let retainedWorkspace: @MainActor @Sendable () async throws -> DomainWorkspaceSnapshot = { try await validate(false) }
         _ = try await currentWorkspace()
-        return .init(lease: lease, tab: tab, lookup: lookup, command: command, connection: connection, savedContextRevision: savedContextRevision, requireRetainedWorkspace: retainedWorkspace, selectionCommit: selectionCommit, currentWorkspace: currentWorkspace)
+        return .init(lease: lease, tab: tab, lookup: lookup, command: command, connection: connection, savedContextRevision: savedContextRevision, requireRetainedWorkspace: retainedWorkspace, selectionCommit: selectionCommit, currentWorkspace: currentWorkspace, worktreeScopeIsCurrent: worktreeScopeIsCurrent)
     }
 
     func executeHostApplyEdits(_ args: [String: Value], invocation: ToolInvocationContext) async throws -> Value {

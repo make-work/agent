@@ -251,6 +251,11 @@ struct OracleConversationExecution {
                 let streamed = try await executeStreamingLane(lane, queryID: queryID, message: message, context: context, ticket: prepared.ticket, tolerateFinalSaveFailure: job != nil)
                 response = streamed.text
                 saved = streamed.saved
+                if !saved {
+                    try await requireCurrent()
+                    try OracleHistoryAdmission.shared.require(prepared.ticket, sessionID: lane.session.id)
+                    try Task.checkCancellation()
+                }
                 if let job { job.recordSingleOutcome(.completed(response, saved: streamed.saved)) }
             } catch {
                 if let job { job.recordSingleOutcome(job.isCancellationRequested ? .cancelled : .failed) }
@@ -423,6 +428,12 @@ struct OracleConversationExecution {
             )
             return .init(response: streamed.text, executionProfile: profile, capturedModelName: capturedModelName, assistantReplyID: queryID)
         } catch {
+            if let authorityFailure = error as? MCPFileToolAuthorityFailure {
+                throw authorityFailure
+            }
+            if let scopeCheck = context.worktreeScopeIsCurrent, await !scopeCheck() {
+                throw MCPFileToolAuthorityFailure.worktreeScopeUnavailable
+            }
             if var text = partial {
                 _ = ChatNameExtractor.extractAndRemove(from: &text)
                 text = text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -431,7 +442,6 @@ struct OracleConversationExecution {
             if error is CancellationError || Task.isCancelled {
                 throw OracleLaneCancellation(partialResponse: partial, executionProfile: profile, capturedModelName: capturedModelName)
             }
-            if error is MCPFileToolAuthorityFailure { throw error }
             throw OracleLaneFailure(message: error.localizedDescription, partialResponse: partial, executionProfile: profile, capturedModelName: capturedModelName)
         }
     }
@@ -490,6 +500,9 @@ struct OracleConversationExecution {
             _ = try await history.save(session, ticket: ticket, requireCurrent: requireCurrent)
         } catch {
             if tolerateFinalSaveFailure, !(error is CancellationError), !Task.isCancelled, !(error is MCPFileToolAuthorityFailure) {
+                try await requireCurrent()
+                try OracleHistoryAdmission.shared.require(ticket, sessionID: session.id, groupID: session.oracleGroupID)
+                try Task.checkCancellation()
                 return StreamedLaneResult(text: reply, saved: false)
             }
             throw error
