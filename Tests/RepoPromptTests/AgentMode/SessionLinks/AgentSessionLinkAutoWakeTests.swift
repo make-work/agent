@@ -13292,7 +13292,7 @@ final class AgentSessionLinkAutoWakeTests: XCTestCase {
                 let released = runtime.agentSessionLinkHandoffProviderInput(for: fixture.session, dispatchID: rawID, claim: nil, proof: proof)
                 XCTAssertEqual(released.routineQuietMode, .selfNoopTool)
                 let body = released.text(AgentSessionLinkExecutionRuntime.periodicWakeMessage)
-                XCTAssertTrue(body.contains("This replaces earlier routine wake instructions. If no action or reply is needed, call self_noop once and end without text."))
+                XCTAssertTrue(body.contains("This replaces earlier routine wake instructions. If no action or reply is needed, call self_noop once, then reply briefly."))
                 XCTAssertFalse(body.contains("[rp:noop]"))
                 XCTAssertEqual(fixture.session.quietLedger.routineWakeID(owner: owner), wakeID)
                 XCTAssertFalse(fixture.session.liveItemIDs.contains(wakeID))
@@ -13491,7 +13491,7 @@ final class AgentSessionLinkAutoWakeTests: XCTestCase {
                     let wakeID = try reservePeriodic(fixture, clock: clock, endpoint: endpoint)
                     let startup = try startPeriodicACP(fixture, harness: harness, wakeID: wakeID, endpoint: endpoint)
                     let prompt = try await control.waitForPrompt(ordinal)
-                    XCTAssertTrue(prompt.text.contains("This replaces earlier routine wake instructions. If no action or reply is needed, call self_noop once and end without text."))
+                    XCTAssertTrue(prompt.text.contains("This replaces earlier routine wake instructions. If no action or reply is needed, call self_noop once, then reply briefly."))
                     XCTAssertFalse(prompt.text.contains("[rp:noop]"))
                     func emitNative() throws {
                         let callID = "periodic-native-\(ordinal)"
@@ -14386,7 +14386,7 @@ extension AgentSessionLinkAutoWakeTests {
                     XCTAssertTrue(fixture.viewModel.linkExecutionRuntime.selfNoopHintIsCurrent(for: fixture.session))
                     let claim = try reserveQuietWake(fixture)
                     XCTAssertEqual(claim.routineQuietMode, .selfNoopTool)
-                    XCTAssertTrue(claim.fragment.contains("This replaces earlier routine wake instructions. If no action or reply is needed, call self_noop once and end without text."))
+                    XCTAssertTrue(claim.fragment.contains("This replaces earlier routine wake instructions. If no action or reply is needed, call self_noop once, then reply briefly."))
                     XCTAssertFalse(claim.fragment.contains("[rp:noop]"))
                     let owner = fixture.session.beginRunAttempt(source: "test.quiet.offered")
                     fixture.session.runState = .running

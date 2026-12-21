@@ -62,7 +62,12 @@ private struct AgentQuietCheckInFixture {
 
 final class AgentRunQuietLedgerTests: XCTestCase {
     @MainActor
-    private func declaration(_ fault: String = "") throws -> (AgentQuietCheckInFixture, AgentChatItem) {
+    private func declaration(
+        _ fault: String = "",
+        beforeBody: ((inout AgentQuietCheckInFixture) -> Void)? = nil,
+        beforeNative: ((inout AgentQuietCheckInFixture) -> Void)? = nil,
+        beforeStop: ((inout AgentQuietCheckInFixture) -> Void)? = nil
+    ) throws -> (AgentQuietCheckInFixture, AgentChatItem) {
         var f = AgentQuietCheckInFixture()
         let owner = f.owner, run = UUID(), host = UUID(), native = UUID(), connection = UUID()
         let endpoint = try DomainAgentSessionLinkEndpointIdentity(
@@ -97,6 +102,7 @@ final class AgentRunQuietLedgerTests: XCTestCase {
         if fault == "duplicate-request" { f.ledger.observeACPRequest(owner: owner, kind: .provisionalEmptySelfNoop) }
         if fault != "orphan", fault != "lag" { tracker(nil) }
         if fault != "missing-body" {
+            beforeBody?(&f)
             let body = fault == "other-body" ? UUID() : host
             f.ledger.enterDeclarationBody(owner: owner, hostInvocationID: body)
             f.ledger.acceptDeclarationBody(
@@ -112,6 +118,7 @@ final class AgentRunQuietLedgerTests: XCTestCase {
         }
         if fault != "missing-result" { tracker(fault == "conflict" ? "{}" : output) }
         if fault == "duplicate-result" { tracker(output) }
+        beforeNative?(&f)
         func send(_ phase: AIStreamResult.AntigravityToolEvidence.Phase, start: Bool = false, raw: String = "\u{e9}") {
             var result = AIStreamResult(
                 type: start ? "tool_call" : "tool_result", text: nil,
@@ -128,6 +135,7 @@ final class AgentRunQuietLedgerTests: XCTestCase {
         if fault == "regression" { send(.update(.pending)) }
         if fault != "no-finish" { send(.completed(hasAcknowledgement: false), raw: fault == "bytes" ? "e\u{301}" : "\u{e9}") }
         if fault == "duplicate-finish" { send(.completed(hasAcknowledgement: false)) }
+        beforeStop?(&f)
         var stop = AIStreamResult(type: "message_stop", text: nil, stopReason: fault == "bad-stop" ? "cancelled" : "end_turn")
         stop.antigravityQuietEvidence = .idleStartEndTurn
         if fault != "no-stop" { f.ledger.noteAcceptedStream(stop, owner: owner) }
@@ -161,11 +169,39 @@ final class AgentRunQuietLedgerTests: XCTestCase {
     func testAntigravityEvenDiscardedOrReplacedContentVetoes() throws {
         let (proved, row) = try declaration()
         for type in ["content", "final_content"] {
-            for text in ["", " ", "\u{200B}", "[rp:noop]", "[rp:", "noop]", "\"[rp:noop]\"", "[rp:noop][rp:noop]", "[rp:noop] Warning"] {
-                var f = proved
-                f.ledger.noteAcceptedStream(.init(type: type, text: text), owner: f.owner)
-                f.ledger.noteAcceptedStream(.init(type: "final_content", text: ""), owner: f.owner)
-                XCTAssertEqual(f.seal([row])?.isQuiet, text.isEmpty, type)
+            for text in ["", " ", "\u{200B}", "[rp:noop]", "[rp:", "noop]", "\"[rp:noop]\"", "[rp:noop][rp:noop]", "[rp:noop] Warning", "Noted."] {
+                // Leading content before host self_noop acceptance vetoes immediately, even if later replaced by empty text.
+                let (provedLeading, leadingRow) = try declaration(beforeBody: { fixture in
+                    fixture.ledger.noteAcceptedStream(.init(type: type, text: text), owner: fixture.owner)
+                    fixture.ledger.noteAcceptedStream(.init(type: "final_content", text: ""), owner: fixture.owner)
+                })
+                var leading = provedLeading
+                XCTAssertEqual(leading.ledger.firstVeto(owner: leading.owner), text.isEmpty ? nil : .assistantText, type)
+                XCTAssertEqual(leading.seal([leadingRow])?.isQuiet, text.isEmpty, type)
+
+                // Host-first acceptance followed by ACP leading content/whitespace before native tool completion still vetoes.
+                let (provedHostFirst, hostFirstRow) = try declaration(beforeNative: { fixture in
+                    fixture.ledger.noteAcceptedStream(.init(type: type, text: text), owner: fixture.owner)
+                    fixture.ledger.noteAcceptedStream(.init(type: "final_content", text: ""), owner: fixture.owner)
+                })
+                var hostFirst = provedHostFirst
+                XCTAssertEqual(hostFirst.ledger.firstVeto(owner: hostFirst.owner), text.isEmpty ? nil : .assistantText, type)
+                XCTAssertEqual(hostFirst.seal([hostFirstRow])?.isQuiet, text.isEmpty, type)
+
+                // Realistic pre-stop closing content after both host acceptance and native tool completion certifies quietly.
+                let (provedClosing, closingRow) = try declaration(beforeStop: { fixture in
+                    fixture.ledger.noteAcceptedStream(.init(type: type, text: text), owner: fixture.owner)
+                    fixture.ledger.noteAcceptedStream(.init(type: "final_content", text: ""), owner: fixture.owner)
+                })
+                var closing = provedClosing
+                XCTAssertNil(closing.ledger.firstVeto(owner: closing.owner), type)
+                XCTAssertEqual(closing.seal([closingRow, AgentChatItem(kind: .assistant, text: text, sequenceIndex: 11)])?.isQuiet, true, type)
+
+                // Post-stop content arriving after end_turn still vetoes.
+                var postStop = proved
+                postStop.ledger.noteAcceptedStream(.init(type: type, text: text), owner: postStop.owner)
+                XCTAssertEqual(postStop.ledger.firstVeto(owner: postStop.owner), text.isEmpty ? nil : .assistantText, type)
+                XCTAssertEqual(postStop.seal([row])?.isQuiet, text.isEmpty, type)
             }
         }
         for type in ["tool_call", "tool_result", "tool_progress", "event", "error", "system"] {
@@ -181,6 +217,10 @@ final class AgentRunQuietLedgerTests: XCTestCase {
         for variant in [
             "large",
             "valid",
+            "assistant",
+            "inline",
+            "leading-assistant",
+            "leading-inline",
             "streaming",
             "gap",
             "duplicate",
@@ -192,8 +232,6 @@ final class AgentRunQuietLedgerTests: XCTestCase {
             "result",
             "error",
             "stray",
-            "assistant",
-            "inline",
             "wrong-id",
             "successor"
         ] {
@@ -218,10 +256,18 @@ final class AgentRunQuietLedgerTests: XCTestCase {
             case "stray": rows[1].toolInvocationID = UUID()
             case "assistant": rows[1].kind = .assistant
             case "inline": rows[1].kind = .assistantInline
+            case "leading-assistant":
+                var shifted = row
+                shifted.sequenceIndex = 11
+                rows = [AgentChatItem(kind: .assistant, text: "Before", sequenceIndex: 10), shifted]
+            case "leading-inline":
+                var shifted = row
+                shifted.sequenceIndex = 11
+                rows = [AgentChatItem(kind: .assistantInline, text: "Before", sequenceIndex: 10), shifted]
             case "wrong-id": rows[0].toolInvocationID = UUID()
             default: break
             }
-            XCTAssertEqual(f.seal(rows, successor: variant == "successor")?.isQuiet, ["large", "valid"].contains(variant), variant)
+            XCTAssertEqual(f.seal(rows, successor: variant == "successor")?.isQuiet, ["large", "valid", "assistant", "inline"].contains(variant), variant)
         }
     }
 

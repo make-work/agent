@@ -761,10 +761,11 @@ final class AgentSessionStreamRuntime {
         }
 
         guard AgentDisplayableText.hasDisplayableBody(delta) else {
-            // Even whitespace discarded by display filtering is assistant output.
+            // Non-closing whitespace is still assistant output even if display filtering drops it.
             if !delta.isEmpty, let owner = session.activeRunOwnership,
                session.isCurrentRunAttemptForCurrentBinding(owner),
-               session.quietLedger.provider(owner: owner) == .antigravity
+               session.quietLedger.provider(owner: owner) == .antigravity,
+               !session.quietLedger.allowsClosingAssistantText(owner: owner, requireOpenTurn: false)
             {
                 session.quietLedger.noteOccurrence(owner: owner, reason: .discardedDelta)
             }

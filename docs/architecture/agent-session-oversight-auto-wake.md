@@ -1056,8 +1056,8 @@ watchdog completion and replay onto a new owner remain ordinary.
 
 Antigravity uses `self_noop` when the current client has received the authorized tool definition,
 and delivers an ordinary wake without a fallback protocol otherwise. Its instruction—`This replaces
-earlier routine wake instructions. If no action or reply is needed, call self_noop once and end
-without text.`—uses only space left after selecting the owed lane batch, and a periodic wake can
+earlier routine wake instructions. If no action or reply is needed, call self_noop once, then reply
+briefly.`—uses only space left after selecting the owed lane batch, and a periodic wake can
 carry it without a lane claim. The provider must start idle and finish with `end_turn` and a known
 empty tool inventory. The ACP controller tracks open tools across warm prompts and load replay;
 uncertainty lasts until a fresh session. Certification proves one independent no-argument `self_noop`
@@ -1065,10 +1065,11 @@ declaration across both the host stream (one provisional empty raw request befor
 accepted body, and one exact tracker call/result on the bound catalog route) and the pre-normalization
 ACP native stream (one qualified start, optional progress transitions on the same raw ID bytes, and
 one completed finish) in either arrival order, bound to one indexed transcript row without heuristic
-fallback. Any other host or native tool activity, any nonempty assistant text (including whitespace
-or post-declaration prose), or any dropped/malformed update vetoes immediately. Valid candidates
-stage hidden locally and unveil immediately on veto across active and detached viewers without
-requiring a source edit. The canonical transcript retains the declaration.
+fallback. Any other host or native tool activity, any leading nonempty assistant text (including
+whitespace) before the declaration, or any dropped/malformed update vetoes immediately; closing
+assistant text after the declaration is allowed and locally omitted on certification. Valid
+candidates stage hidden locally and unveil immediately on veto across active and detached viewers
+without requiring a source edit. The canonical transcript retains the declaration and closing text.
 
 The prompt owner rechecks the captured provider, attempt, local opt-out, returned catalog offer, and
 rendered attention at handoff. Claude Code and Codex require one accepted same-run `self_noop`
