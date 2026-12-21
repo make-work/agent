@@ -788,6 +788,7 @@ class WindowStatesManager: ObservableObject {
             }
             return AppWindowOpener.shared.isAvailable
         }
+        restoreCoordinator.hasPendingMainWindowRequest = { AppWindowOpener.shared.hasPendingMainWindowRequest }
         restoreCoordinator.onRestoreProgress = { [weak self] in
             guard let self else { return }
             flushDeferredWindowSessionPersistIfRestoreIdle()
@@ -875,6 +876,10 @@ class WindowStatesManager: ObservableObject {
     }
 
     func loadWindowRestoreSessionIfNeeded() {
+        loadWindowRestoreSessionIfNeeded(awaitNativeRestoration: touchesProcessWideState && usesNativeWindowRestoration)
+    }
+
+    private func loadWindowRestoreSessionIfNeeded(awaitNativeRestoration: Bool) {
         guard !hasLoadedRestoreSession else { return }
         hasLoadedRestoreSession = true
         // Even the chooser launch persists its live windows. Inspect the existing file before
@@ -893,9 +898,8 @@ class WindowStatesManager: ObservableObject {
             let loadStartMS = WorkspaceRestorePerfLog.timestampMSIfEnabled()
         #endif
         let loadSpan = StartupPhaseLog.begin(.restoreSessionLoad)
-        let native = touchesProcessWideState && usesNativeWindowRestoration
-        restoreCoordinator.beginLoading(awaitNativeRestoration: native)
-        if native {
+        restoreCoordinator.beginLoading(awaitNativeRestoration: awaitNativeRestoration)
+        if touchesProcessWideState, awaitNativeRestoration {
             AppWindowOpener.shared.retainingLaunchIntents = true
             restoreInteractionMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown, .keyDown]) { event in
                 MainActor.assumeIsolated {
@@ -1097,7 +1101,7 @@ class WindowStatesManager: ObservableObject {
         clearInstanceAssignment(forWindowID: host.windowID)
     }
 
-    func registerWindowState(_ state: WindowState, host: MainWindowSceneHost? = nil, alreadyClaimed: Bool = false) {
+    func registerWindowState(_ state: WindowState, host: MainWindowSceneHost? = nil, alreadyClaimed: Bool = false, verifiedLaunch: Bool = false) {
         guard !isTerminating else {
             state.beginClose()
             return
@@ -1186,7 +1190,7 @@ class WindowStatesManager: ObservableObject {
             intent: state.openIntent,
             matchingRestoreWorkspaceID: restoreWorkspaceID,
             sceneID: state.sceneID,
-            verifiedLaunch: scene.sceneSample?.decoded == true
+            verifiedLaunch: verifiedLaunch
         )
 
         if !claimed {
@@ -1570,6 +1574,10 @@ class WindowStatesManager: ObservableObject {
 
         var restoreCoordinatorPhaseForTesting: WindowRestoreCoordinator.Phase {
             restoreCoordinator.phase
+        }
+
+        func loadNativeWindowRestoreSessionForTesting() {
+            loadWindowRestoreSessionIfNeeded(awaitNativeRestoration: !touchesProcessWideState && startupRestorePolicy == .allSavedWindows)
         }
 
         var restoreCoordinatorSlotsForTesting: [WindowRestoreCoordinator.Slot] {

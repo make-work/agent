@@ -148,7 +148,7 @@ final class MainWindowSceneHost: ObservableObject {
         manager.unregisterHost(self)
     }
 
-    func materialize(_ manager: WindowStatesManager, alreadyClaimed: Bool = false) {
+    func materialize(_ manager: WindowStatesManager, alreadyClaimed: Bool = false, verifiedLaunch: Bool = false) {
         guard state == nil, !isClosing, !manager.isTerminating else { return }
         #if DEBUG
             let automaticDiscovery = automaticProviderModelDiscoveryEnabledForTesting
@@ -171,14 +171,20 @@ final class MainWindowSceneHost: ObservableObject {
         state.restoredTabOrderIndex = restoredTabOrderIndex
         state.attachWindow(nsWindow)
         if !waking {
-            publish(state, manager: manager, claimed: alreadyClaimed, reveal: true)
+            publish(state, manager: manager, claimed: alreadyClaimed, reveal: true, verifiedLaunch: verifiedLaunch)
         }
     }
 
-    private func publish(_ state: WindowState, manager: WindowStatesManager, claimed: Bool, reveal: Bool) {
+    private func publish(
+        _ state: WindowState,
+        manager: WindowStatesManager,
+        claimed: Bool,
+        reveal: Bool,
+        verifiedLaunch: Bool = false
+    ) {
         guard readyState == nil, !isClosing, !manager.isTerminating else { return }
         readyState = state
-        manager.registerWindowState(state, host: self, alreadyClaimed: claimed)
+        manager.registerWindowState(state, host: self, alreadyClaimed: claimed, verifiedLaunch: verifiedLaunch)
         sceneID = state.sceneID
         guard !isClosing, !manager.isTerminating else { return }
         // Never unmount the Agent route on hide, tab switches or re-minimization.
@@ -249,16 +255,20 @@ final class MainWindowSceneHost: ObservableObject {
         let opener = AppWindowOpener.shared
         let issued = key.flatMap { opener.pendingIntent(for: $0) }
         sample.issued = issued
-        // An anonymous candidate needs a witnessed decode for this exact NSWindow.
+        let decoded = decodedWindow === window
+        // An anonymous launch candidate needs either a witnessed decode on this NSWindow
+        // or the sole undecoded native-launch fallback while this host's proxy owns it.
         let decision: WindowRestoreCoordinator.SceneDecision = if adopt {
             .ordinary
         } else if sample.conflicts(with: key) {
             .blocked
         } else {
-            coordinator.sceneDecision(windowID: windowID, key: key, decoded: decodedWindow === window, issued: issued)
+            coordinator.sceneDecision(windowID: windowID, key: key, decoded: decoded, issued: issued)
         }
+        let undecodedNativeLaunch = decision == .launch && !decoded && coordinator.nativeLaunch
+        let proxyInstalled = proxy != nil && window.delegate === proxy
         if decision == .launch || decision == .retire,
-           sceneInteracted || window.attachedSheet != nil
+           sceneInteracted || window.attachedSheet != nil || (undecodedNativeLaunch && !proxyInstalled)
         {
             sceneBlocked = true
             return
@@ -286,15 +296,21 @@ final class MainWindowSceneHost: ObservableObject {
         }
 
         retiringWindow = nil
-        let intent: MainWindowOpenIntent? = if adopt {
-            .empty
+        let intent: MainWindowOpenIntent?
+        let resolvedIssued: MainWindowOpenIntent?
+        if adopt {
+            intent = .empty
+            resolvedIssued = nil
         } else if decision == .launch {
-            nil
+            intent = nil
+            resolvedIssued = nil
         } else {
-            opener.claimPendingIntent(for: key) ?? .empty
+            let claimed = opener.claimPendingIntent(for: key)
+            intent = claimed ?? .empty
+            resolvedIssued = issued != nil ? claimed : nil
         }
         coordinator.willSynchronize(windowID)
-        coordinator.resolveScene(windowID, issued: issued)
+        coordinator.resolveScene(windowID, issued: resolvedIssued)
         if !adopt, let key { sceneID = key }
         openIntent = intent
         sceneBinding = nil
@@ -304,7 +320,7 @@ final class MainWindowSceneHost: ObservableObject {
         default: false
         }
         if !claimFirst || !coordinator.windowRegistered(windowID: windowID, intent: intent, sceneID: sceneID) {
-            materialize(manager)
+            materialize(manager, verifiedLaunch: decision == .launch)
         }
         opener.mainWindowRegistered()
         guard !isClosing else { return }

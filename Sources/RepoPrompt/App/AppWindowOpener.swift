@@ -159,6 +159,12 @@ final class AppWindowOpener: ObservableObject {
         openMainWindowImpl != nil
     }
 
+    /// Read-only check for any queued, in-flight, or retained main-window request,
+    /// including expired or discarded tokens.
+    var hasPendingMainWindowRequest: Bool {
+        !pendingIntents.isEmpty || pendingDockWindowRequestCount > 0 || pendingURLWindowRequest || queuedURLWindowInFlight
+    }
+
     #if DEBUG
         init(commandCenter: CommandCenterWindowOpener) {
             self.commandCenter = commandCenter

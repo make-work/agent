@@ -1,4 +1,5 @@
 import AppKit
+import RepoPromptAgentRuntime
 @testable import RepoPromptApp
 import RepoPromptSettingsCore
 import SwiftUI
@@ -257,6 +258,13 @@ final class WindowStateAttachmentAdmissionTests: XCTestCase {
         }
     }
 
+    private final class SheetWindow: NSWindow {
+        var stubAttachedSheet: NSWindow?
+        override var attachedSheet: NSWindow? {
+            stubAttachedSheet
+        }
+    }
+
     func testRetirementRevalidatesAfterForwardingAndRejectsAChangedAttachment() async {
         let owner = WindowStatesManager.makeForTesting(
             windowSessionFileURL: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -367,6 +375,529 @@ final class WindowStateAttachmentAdmissionTests: XCTestCase {
 
     func testDeadlineBeforeNativeCompletionLeavesAnonymousSceneAdoptable() async {
         await verifyBlockedSceneRecovery(deadlineBeforeNativeCompletion: true)
+    }
+
+    func testUndecodedLaunchProtectsAmbiguousScenes() async throws {
+        _ = NSApplication.shared
+        let opener = AppWindowOpener.shared
+        opener.resetForTesting()
+        let previousAutoStart = GlobalSettingsStore.shared.mcpAutoStart()
+        GlobalSettingsStore.shared.setMCPAutoStart(false, commit: false)
+        defer {
+            opener.resetForTesting()
+            GlobalSettingsStore.shared.setMCPAutoStart(previousAutoStart, commit: false)
+        }
+
+        enum AmbiguousCase: CaseIterable {
+            case twoUnknowns
+            case mismatchedKey
+            case conflictingKeys
+            case appearanceKey
+            case decodeOnReplacedWindow
+            case replacedDelegate
+            case interaction
+            case attachedSheet
+            case queuedDock
+            case queuedURL
+            case outstandingMCPToken
+            case discardedMCPToken
+        }
+
+        for testCase in AmbiguousCase.allCases {
+            opener.resetForTesting()
+            let sessionURL = FileManager.default.temporaryDirectory
+                .appendingPathComponent("AmbiguousLaunch-\(UUID().uuidString).json")
+            defer {
+                opener.resetForTesting()
+                try? FileManager.default.removeItem(at: sessionURL)
+            }
+
+            var savedRow = WindowSessionEntry(
+                windowKind: .standard,
+                workspaceID: UUID(),
+                workspaceName: "Protected",
+                isEphemeral: false,
+                primaryRepoPath: nil,
+                lastFocused: true,
+                mcpToolsEnabled: false,
+                restoreFailureCount: 2
+            )
+            savedRow.sceneID = UUID()
+            let initialBytes = try JSONEncoder().encode(WindowSessionSnapshot(version: 6, windows: [savedRow]))
+            try initialBytes.write(to: sessionURL, options: .atomic)
+
+            let owner = WindowStatesManager.makeForTesting(
+                windowSessionFileURL: sessionURL,
+                startupRestorePolicy: .allSavedWindows,
+                restoreConfiguration: .init(launchWindowGrace: .zero, settleDeadline: .seconds(3), pollInterval: .milliseconds(5)),
+                openMainWindow: { _ in XCTFail("Ambiguous scene must fence cold opens: \(testCase)") },
+                isOpenerAvailable: { true }
+            )
+            let coordinator = owner.restoreCoordinator
+            let settled = expectation(description: "ambiguous \(testCase) settled")
+            let priorOnPhaseChange = coordinator.onPhaseChange
+            coordinator.onPhaseChange = { phase in
+                priorOnPhaseChange?(phase)
+                if case .settled = phase { settled.fulfill() }
+            }
+
+            owner.loadNativeWindowRestoreSessionForTesting()
+
+            let initialKey: UUID? = switch testCase {
+            case .mismatchedKey, .conflictingKeys: UUID()
+            default: nil
+            }
+            let primarySample = WindowRestoreCoordinator.SceneSample(initial: initialKey, stateInitial: initialKey)
+            if testCase == .appearanceKey {
+                primarySample.appearance = UUID()
+            }
+            let primaryHost = MainWindowSceneHost(sceneSample: primarySample, windowStatesManager: owner)
+            primaryHost.automaticProviderModelDiscoveryEnabledForTesting = false
+
+            var retainedWindows: [NSWindow] = []
+            var retainedDelegates: [NSWindowDelegate] = []
+            var hosts: [MainWindowSceneHost] = [primaryHost]
+
+            let primaryWindow: NSWindow
+            if testCase == .attachedSheet {
+                let sheetHostWindow = SheetWindow(contentRect: .zero, styleMask: [.titled, .closable], backing: .buffered, defer: true)
+                let sheet = NSWindow(contentRect: .zero, styleMask: [.titled], backing: .buffered, defer: true)
+                sheetHostWindow.stubAttachedSheet = sheet
+                retainedWindows.append(sheet)
+                primaryWindow = sheetHostWindow
+            } else {
+                primaryWindow = NSWindow(contentRect: .zero, styleMask: [.titled, .closable], backing: .buffered, defer: true)
+            }
+            retainedWindows.append(primaryWindow)
+
+            if testCase == .decodeOnReplacedWindow {
+                let priorWindow = NSWindow(contentRect: .zero, styleMask: [.titled, .closable], backing: .buffered, defer: true)
+                retainedWindows.append(priorWindow)
+                primaryHost.observeSceneMove(priorWindow)
+                primaryHost.attachWindow(priorWindow)
+                let proxy = try XCTUnwrap(priorWindow.delegate as? InterceptingWindowDelegateProxy)
+                proxy.window(priorWindow, didDecodeRestorableState: NSKeyedArchiver(requiringSecureCoding: false))
+                primaryHost.attachWindow(primaryWindow)
+            } else {
+                primaryHost.observeSceneMove(primaryWindow)
+                primaryHost.attachWindow(primaryWindow)
+            }
+
+            if testCase == .replacedDelegate {
+                let replacement = Forwarder()
+                retainedDelegates.append(replacement)
+                primaryWindow.delegate = replacement
+            }
+            if testCase == .interaction {
+                primaryHost.sceneInteracted = true
+            }
+
+            let startingBindingKey: UUID? = switch testCase {
+            case .mismatchedKey: initialKey
+            case .conflictingKeys: UUID()
+            default: nil
+            }
+            var primaryBindingKey = startingBindingKey
+            let primaryBinding = Binding<UUID?>(get: { primaryBindingKey }, set: { primaryBindingKey = $0 })
+            primaryHost.receiveScene(primaryBinding, attached: true)
+
+            if testCase == .twoUnknowns {
+                let secondHost = MainWindowSceneHost(
+                    sceneSample: .init(initial: nil, stateInitial: nil), windowStatesManager: owner
+                )
+                secondHost.automaticProviderModelDiscoveryEnabledForTesting = false
+                let secondWindow = NSWindow(contentRect: .zero, styleMask: [.titled, .closable], backing: .buffered, defer: true)
+                var secondBindingKey: UUID?
+                let secondBinding = Binding<UUID?>(get: { secondBindingKey }, set: { secondBindingKey = $0 })
+                secondHost.observeSceneMove(secondWindow)
+                secondHost.attachWindow(secondWindow)
+                secondHost.receiveScene(secondBinding, attached: true)
+                hosts.append(secondHost)
+                retainedWindows.append(secondWindow)
+            }
+
+            switch testCase {
+            case .queuedDock:
+                opener.requestEmptyMainWindow()
+            case .queuedURL:
+                opener.requestWindowForQueuedURLs(hasLiveWindows: false, hasPendingURLs: true)
+            case .outstandingMCPToken:
+                opener.install { _ in }
+                try opener.openMainWindow(intent: .mcp(requestID: UUID()))
+            case .discardedMCPToken:
+                opener.install { _ in }
+                let requestID = UUID()
+                try opener.openMainWindow(intent: .mcp(requestID: requestID))
+                opener.discardPendingIntent(.mcp(requestID: requestID))
+            default:
+                break
+            }
+
+            owner.nativeRestorationFinished()
+            await fulfillment(of: [settled], timeout: 3)
+
+            XCTAssertEqual(owner.restoreCoordinatorPhaseForTesting, .settled(.incomplete(unopened: 1)), "\(testCase)")
+            XCTAssertTrue(primaryHost.sceneBlocked, "\(testCase)")
+            XCTAssertFalse(primaryHost.isClosing, "\(testCase)")
+            XCTAssertFalse(primaryHost.sceneReady, "\(testCase)")
+            XCTAssertNil(primaryHost.state, "\(testCase)")
+            XCTAssertEqual(primaryBindingKey, startingBindingKey, "\(testCase)")
+            XCTAssertTrue(owner.allWindows.isEmpty, "\(testCase)")
+            XCTAssertEqual(coordinator.preservedEntries, [savedRow], "\(testCase)")
+            XCTAssertEqual(coordinator.preservedEntries.first?.lastFocused, true, "\(testCase)")
+            XCTAssertEqual(coordinator.preservedEntries.first?.restoreFailureCount, 2, "\(testCase)")
+            XCTAssertEqual(coordinator.blockedSlotCount, 1, "\(testCase)")
+            XCTAssertEqual(coordinator.identityFields(checkpoint: 3)["failed"], 0, "\(testCase)")
+            XCTAssertEqual(try Data(contentsOf: sessionURL), initialBytes, "\(testCase)")
+
+            // Explicit adoption turns the blocked shell into an independent .empty window while keeping saved rows on disk.
+            primaryHost.reconcileScene(adopt: true)
+            XCTAssertEqual(primaryHost.openIntent, .empty, "\(testCase)")
+            XCTAssertTrue(primaryHost.sceneReady, "\(testCase)")
+            XCTAssertEqual(owner.allWindows.map(\.windowID), [primaryHost.windowID], "\(testCase)")
+            XCTAssertFalse(primaryHost.state?.restoreLifetime.hasAcceptedRestore ?? true, "\(testCase)")
+            await owner.persistWindowSessionImmediately(reason: "afterAdoption-\(testCase)")
+            let retainedOnDisk = try JSONDecoder().decode(WindowSessionSnapshot.self, from: Data(contentsOf: sessionURL))
+            XCTAssertEqual(retainedOnDisk.windows, [savedRow], "\(testCase)")
+
+            owner.signalTermination(oracleInvocations: OracleBackgroundInvocationRegistry())
+            for window in retainedWindows {
+                window.delegate = nil
+            }
+            for host in hosts {
+                host.attachWindow(nil)
+            }
+            for state in hosts.compactMap(\.state) {
+                owner.unregisterWindowState(state)
+                await state.tearDown()
+            }
+            _ = retainedDelegates
+        }
+    }
+
+    func testUndecodedLaunchAlongsideIssuedWindow() async throws {
+        _ = NSApplication.shared
+        let opener = AppWindowOpener.shared
+        opener.resetForTesting()
+        let previousAutoStart = GlobalSettingsStore.shared.mcpAutoStart()
+        GlobalSettingsStore.shared.setMCPAutoStart(false, commit: false)
+        defer {
+            opener.resetForTesting()
+            GlobalSettingsStore.shared.setMCPAutoStart(previousAutoStart, commit: false)
+        }
+
+        func makeSavedRows() -> [WindowSessionEntry] {
+            var first = WindowSessionEntry(
+                windowKind: .standard, workspaceID: UUID(), workspaceName: "Preferred",
+                isEphemeral: false, primaryRepoPath: nil, lastFocused: true,
+                mcpToolsEnabled: false, lastFocusedAt: Date(timeIntervalSince1970: 2000)
+            )
+            first.sceneID = UUID()
+            var second = WindowSessionEntry(
+                windowKind: .standard, workspaceID: UUID(), workspaceName: "Secondary",
+                isEphemeral: false, primaryRepoPath: nil, lastFocused: false,
+                mcpToolsEnabled: false, lastFocusedAt: Date(timeIntervalSince1970: 1000)
+            )
+            second.sceneID = UUID()
+            return [first, second]
+        }
+
+        func tearDown(
+            manager: WindowStatesManager,
+            hosts: [MainWindowSceneHost],
+            windows: [NSWindow],
+            extraStates: [WindowState] = []
+        ) async {
+            manager.signalTermination(oracleInvocations: OracleBackgroundInvocationRegistry())
+            for window in windows {
+                window.delegate = nil
+            }
+            for host in hosts {
+                host.attachWindow(nil)
+            }
+            var seen: Set<Int> = []
+            let states = (hosts.compactMap(\.state) + extraStates + manager.allWindows).filter {
+                seen.insert($0.windowID).inserted
+            }
+            for state in states {
+                state.attachWindow(nil)
+                manager.unregisterWindowState(state)
+                await state.tearDown()
+            }
+        }
+
+        // 1. Separate .empty and slot-free .mcp resolved before grace stay independent while untouched launch restores with N-1 opens.
+        for isMCP in [false, true] {
+            opener.resetForTesting()
+            let sessionURL = FileManager.default.temporaryDirectory
+                .appendingPathComponent("IssuedAlongside-\(UUID().uuidString).json")
+            defer {
+                opener.resetForTesting()
+                try? FileManager.default.removeItem(at: sessionURL)
+            }
+
+            let rows = makeSavedRows()
+            try JSONEncoder().encode(WindowSessionSnapshot(version: 6, windows: rows))
+                .write(to: sessionURL, options: .atomic)
+
+            var issuedRequestKey: UUID?
+            opener.install { issuedRequestKey = $0 }
+
+            var openedSlotIDs: [UUID] = []
+            var childStates: [WindowState] = []
+            weak var weakManager: WindowStatesManager?
+            let manager = WindowStatesManager.makeForTesting(
+                windowSessionFileURL: sessionURL,
+                startupRestorePolicy: .allSavedWindows,
+                restoreConfiguration: .init(slotOpenTimeout: .seconds(3), launchWindowGrace: .zero, settleDeadline: .seconds(5), pollInterval: .milliseconds(5)),
+                openMainWindow: { intent in
+                    if case let .restore(slotID) = intent { openedSlotIDs.append(slotID) }
+                    guard let owner = weakManager else { return }
+                    let child = WindowState(openRequestID: UUID(), openIntentOverride: .some(intent), windowStatesManager: owner)
+                    childStates.append(child)
+                    owner.registerWindowState(child)
+                },
+                isOpenerAvailable: { true }
+            )
+            weakManager = manager
+
+            let enteredOpening = expectation(description: "entered opening (\(isMCP ? "mcp" : "empty"))")
+            let settled = expectation(description: "settled complete (\(isMCP ? "mcp" : "empty"))")
+            let priorOnPhaseChange = manager.restoreCoordinator.onPhaseChange
+            manager.restoreCoordinator.onPhaseChange = { phase in
+                priorOnPhaseChange?(phase)
+                if phase == .opening {
+                    enteredOpening.fulfill()
+                } else if case .settled = phase {
+                    settled.fulfill()
+                }
+            }
+
+            manager.loadNativeWindowRestoreSessionForTesting()
+            await fulfillment(of: [enteredOpening], timeout: 3)
+
+            let launchHost = MainWindowSceneHost(sceneSample: .init(initial: nil, stateInitial: nil), windowStatesManager: manager)
+            launchHost.automaticProviderModelDiscoveryEnabledForTesting = false
+            let launchWindow = NSWindow(contentRect: .zero, styleMask: [.titled, .closable], backing: .buffered, defer: true)
+            var launchBindingKey: UUID?
+            let launchBinding = Binding<UUID?>(get: { launchBindingKey }, set: { launchBindingKey = $0 })
+            launchHost.observeSceneMove(launchWindow)
+            launchHost.attachWindow(launchWindow)
+            launchHost.receiveScene(launchBinding, attached: true)
+
+            let expectedIntent: MainWindowOpenIntent
+            if isMCP {
+                let mcpID = UUID()
+                expectedIntent = .mcp(requestID: mcpID)
+                try opener.openMainWindow(intent: expectedIntent)
+            } else {
+                expectedIntent = .empty
+                opener.requestEmptyMainWindow()
+            }
+            let key = try XCTUnwrap(issuedRequestKey)
+            let issuedHost = MainWindowSceneHost(sceneSample: .init(initial: key, stateInitial: key), windowStatesManager: manager)
+            issuedHost.automaticProviderModelDiscoveryEnabledForTesting = false
+            let issuedWindow = NSWindow(contentRect: .zero, styleMask: [.titled, .closable], backing: .buffered, defer: true)
+            issuedHost.observeSceneMove(issuedWindow)
+            issuedHost.attachWindow(issuedWindow)
+            issuedHost.receiveScene(.constant(key), attached: true)
+
+            XCTAssertTrue(issuedHost.sceneReady)
+            XCTAssertEqual(issuedHost.openIntent, expectedIntent)
+            XCTAssertFalse(issuedHost.state?.restoreLifetime.hasAcceptedRestore ?? true)
+            XCTAssertFalse(opener.hasPendingMainWindowRequest)
+            XCTAssertFalse(launchHost.sceneReady)
+
+            manager.nativeRestorationFinished()
+            await fulfillment(of: [settled], timeout: 5)
+
+            XCTAssertEqual(manager.restoreCoordinatorPhaseForTesting, .settled(.complete))
+            XCTAssertTrue(launchHost.sceneReady)
+            XCTAssertNil(launchHost.openIntent)
+            try XCTAssertEqual(manager.restoreCoordinator.ownerWindowID(for: XCTUnwrap(rows[0].sceneID)), launchHost.windowID)
+            XCTAssertEqual(launchBindingKey, rows[0].sceneID)
+            try XCTAssertEqual(openedSlotIDs, [XCTUnwrap(rows[1].sceneID)])
+            XCTAssertEqual(manager.allWindows.count, 3)
+            XCTAssertFalse(issuedHost.state?.restoreLifetime.hasAcceptedRestore ?? true)
+
+            await tearDown(manager: manager, hosts: [launchHost, issuedHost], windows: [launchWindow, issuedWindow], extraStates: childStates)
+        }
+
+        // 2 & 3. Delayed attachment vetoes reuse when request was pending at grace (even if consumed by another host)
+        // or when a new request becomes pending before attachment.
+        for pendingAtGrace in [true, false] {
+            opener.resetForTesting()
+            let sessionURL = FileManager.default.temporaryDirectory
+                .appendingPathComponent("DelayedAttachVeto-\(UUID().uuidString).json")
+            defer {
+                opener.resetForTesting()
+                try? FileManager.default.removeItem(at: sessionURL)
+            }
+
+            let rows = makeSavedRows()
+            try JSONEncoder().encode(WindowSessionSnapshot(version: 6, windows: rows))
+                .write(to: sessionURL, options: .atomic)
+
+            var issuedRequestKey: UUID?
+            opener.install { issuedRequestKey = $0 }
+
+            let enteredOpening = expectation(description: "delayed attach entered opening (\(pendingAtGrace))")
+            let postGraceSignal = expectation(description: "waitForOpener called after grace (\(pendingAtGrace))")
+            let settled = expectation(description: "delayed attach settled (\(pendingAtGrace))")
+            var signaledPostGrace = false
+
+            let manager = WindowStatesManager.makeForTesting(
+                windowSessionFileURL: sessionURL,
+                startupRestorePolicy: .allSavedWindows,
+                restoreConfiguration: .init(slotOpenTimeout: .seconds(3), launchWindowGrace: .zero, settleDeadline: .seconds(5), pollInterval: .milliseconds(5)),
+                openMainWindow: { _ in XCTFail("Vetoed launch must not open replacement slots") },
+                isOpenerAvailable: {
+                    if !signaledPostGrace {
+                        signaledPostGrace = true
+                        postGraceSignal.fulfill()
+                    }
+                    return true
+                }
+            )
+            let priorOnPhaseChange = manager.restoreCoordinator.onPhaseChange
+            manager.restoreCoordinator.onPhaseChange = { phase in
+                priorOnPhaseChange?(phase)
+                if phase == .opening {
+                    enteredOpening.fulfill()
+                } else if case .settled = phase {
+                    settled.fulfill()
+                }
+            }
+
+            manager.loadNativeWindowRestoreSessionForTesting()
+            await fulfillment(of: [enteredOpening], timeout: 3)
+
+            // Hold the launch host moved before attachment so awaitingSceneCallback keeps the loop waiting past grace.
+            let launchHost = MainWindowSceneHost(sceneSample: .init(initial: nil, stateInitial: nil), windowStatesManager: manager)
+            launchHost.automaticProviderModelDiscoveryEnabledForTesting = false
+            let launchWindow = NSWindow(contentRect: .zero, styleMask: [.titled, .closable], backing: .buffered, defer: true)
+            var launchBindingKey: UUID?
+            let launchBinding = Binding<UUID?>(get: { launchBindingKey }, set: { launchBindingKey = $0 })
+            launchHost.observeSceneMove(launchWindow)
+
+            if pendingAtGrace {
+                opener.requestEmptyMainWindow()
+                XCTAssertTrue(opener.hasPendingMainWindowRequest)
+            }
+
+            manager.nativeRestorationFinished()
+            await fulfillment(of: [postGraceSignal], timeout: 3)
+
+            var hosts = [launchHost]
+            var windows = [launchWindow]
+            if pendingAtGrace {
+                // Another host consumes the pending request after grace, so the fresh check is now false.
+                let key = try XCTUnwrap(issuedRequestKey)
+                let consumerHost = MainWindowSceneHost(sceneSample: .init(initial: key, stateInitial: key), windowStatesManager: manager)
+                consumerHost.automaticProviderModelDiscoveryEnabledForTesting = false
+                let consumerWindow = NSWindow(contentRect: .zero, styleMask: [.titled, .closable], backing: .buffered, defer: true)
+                consumerHost.observeSceneMove(consumerWindow)
+                consumerHost.attachWindow(consumerWindow)
+                consumerHost.receiveScene(.constant(key), attached: true)
+                XCTAssertEqual(consumerHost.openIntent, .empty)
+                XCTAssertFalse(opener.hasPendingMainWindowRequest)
+                hosts.append(consumerHost)
+                windows.append(consumerWindow)
+            } else {
+                // Grace saw no pending request, but a new request arrives before the held host attaches.
+                opener.requestEmptyMainWindow()
+                XCTAssertTrue(opener.hasPendingMainWindowRequest)
+            }
+
+            launchHost.attachWindow(launchWindow)
+            launchHost.receiveScene(launchBinding, attached: true)
+
+            await fulfillment(of: [settled], timeout: 3)
+
+            XCTAssertTrue(launchHost.sceneBlocked)
+            XCTAssertFalse(launchHost.sceneReady)
+            XCTAssertNil(launchHost.state)
+            XCTAssertNil(launchBindingKey)
+            XCTAssertEqual(manager.restoreCoordinatorPhaseForTesting, .settled(.incomplete(unopened: 2)))
+            XCTAssertEqual(manager.restoreCoordinator.preservedEntries, rows)
+
+            await tearDown(manager: manager, hosts: hosts, windows: windows)
+        }
+
+        // 4. Key-down (such as Cmd+N) delivered to the launch shell itself during grace keeps it protected even if the new chooser resolves.
+        do {
+            opener.resetForTesting()
+            let sessionURL = FileManager.default.temporaryDirectory
+                .appendingPathComponent("ShellKeyDownProtected-\(UUID().uuidString).json")
+            defer {
+                opener.resetForTesting()
+                try? FileManager.default.removeItem(at: sessionURL)
+            }
+
+            let rows = makeSavedRows()
+            try JSONEncoder().encode(WindowSessionSnapshot(version: 6, windows: rows))
+                .write(to: sessionURL, options: .atomic)
+
+            var chooserKey: UUID?
+            opener.install { chooserKey = $0 }
+
+            let enteredOpening = expectation(description: "key-down entered opening")
+            let settled = expectation(description: "key-down settled")
+            let manager = WindowStatesManager.makeForTesting(
+                windowSessionFileURL: sessionURL,
+                startupRestorePolicy: .allSavedWindows,
+                restoreConfiguration: .init(slotOpenTimeout: .seconds(3), launchWindowGrace: .zero, settleDeadline: .seconds(5), pollInterval: .milliseconds(5)),
+                openMainWindow: { _ in XCTFail("Interacted shell must fence opens") },
+                isOpenerAvailable: { true }
+            )
+            let priorOnPhaseChange = manager.restoreCoordinator.onPhaseChange
+            manager.restoreCoordinator.onPhaseChange = { phase in
+                priorOnPhaseChange?(phase)
+                if phase == .opening {
+                    enteredOpening.fulfill()
+                } else if case .settled = phase {
+                    settled.fulfill()
+                }
+            }
+
+            manager.loadNativeWindowRestoreSessionForTesting()
+            await fulfillment(of: [enteredOpening], timeout: 3)
+
+            let launchHost = MainWindowSceneHost(sceneSample: .init(initial: nil, stateInitial: nil), windowStatesManager: manager)
+            launchHost.automaticProviderModelDiscoveryEnabledForTesting = false
+            let launchWindow = NSWindow(contentRect: .zero, styleMask: [.titled, .closable], backing: .buffered, defer: true)
+            var launchBindingKey: UUID?
+            let launchBinding = Binding<UUID?>(get: { launchBindingKey }, set: { launchBindingKey = $0 })
+            launchHost.observeSceneMove(launchWindow)
+            launchHost.attachWindow(launchWindow)
+            launchHost.receiveScene(launchBinding, attached: true)
+
+            // Key-down on the shell marks it interacted before its Cmd+N chooser window resolves.
+            launchHost.sceneInteracted = true
+            opener.requestEmptyMainWindow()
+            let key = try XCTUnwrap(chooserKey)
+            let chooserHost = MainWindowSceneHost(sceneSample: .init(initial: key, stateInitial: key), windowStatesManager: manager)
+            chooserHost.automaticProviderModelDiscoveryEnabledForTesting = false
+            let chooserWindow = NSWindow(contentRect: .zero, styleMask: [.titled, .closable], backing: .buffered, defer: true)
+            chooserHost.observeSceneMove(chooserWindow)
+            chooserHost.attachWindow(chooserWindow)
+            chooserHost.receiveScene(.constant(key), attached: true)
+
+            XCTAssertEqual(chooserHost.openIntent, .empty)
+            XCTAssertFalse(opener.hasPendingMainWindowRequest)
+
+            manager.nativeRestorationFinished()
+            await fulfillment(of: [settled], timeout: 3)
+
+            XCTAssertTrue(launchHost.sceneBlocked)
+            XCTAssertFalse(launchHost.sceneReady)
+            XCTAssertNil(launchHost.state)
+            XCTAssertNil(launchBindingKey)
+            XCTAssertEqual(manager.restoreCoordinatorPhaseForTesting, .settled(.incomplete(unopened: 2)))
+            XCTAssertEqual(manager.restoreCoordinator.preservedEntries, rows)
+
+            await tearDown(manager: manager, hosts: [launchHost, chooserHost], windows: [launchWindow, chooserWindow])
+        }
     }
 
     private func verifyBlockedSceneRecovery(deadlineBeforeNativeCompletion: Bool) async {
