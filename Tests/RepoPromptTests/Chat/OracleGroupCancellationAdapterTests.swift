@@ -612,9 +612,18 @@ final class OracleGroupCancellationAdapterTests: XCTestCase {
                 guard scopeCurrent else { throw MCPFileToolAuthorityFailure.worktreeScopeUnavailable }
             }
             var capturedGroupID: UUID?
+            var observedPartials = Set<String>()
+            let expectedPartials = Set(["PARTIAL_WITNESS_TEXT", "PARTIAL_ADVISER_TEXT"])
             let subscription = OracleConversationHistory.changes.sink { workspaceID, change in
-                guard workspaceID == workspace.id, case let .group(doc, _) = change else { return }
-                capturedGroupID = doc.group.id.rawValue
+                guard workspaceID == workspace.id else { return }
+                switch change {
+                case let .group(doc, _):
+                    capturedGroupID = doc.group.id.rawValue
+                case let .turnProgress(_, _, text, _):
+                    observedPartials.insert(text)
+                default:
+                    break
+                }
             }
             defer { subscription.cancel() }
 
@@ -628,7 +637,9 @@ final class OracleGroupCancellationAdapterTests: XCTestCase {
             try await AsyncTestWait.waitUntil("both lanes started for partial check", timeout: 5) { outputs.count == 2 }
             outputs[.gpt54Mini]?.yield(.init(text: "PARTIAL_WITNESS_TEXT", reasoning: nil, tokens: .init()))
             outputs[.gpt54]?.yield(.init(text: "PARTIAL_ADVISER_TEXT", reasoning: nil, tokens: .init()))
-            try await Task.sleep(for: .milliseconds(100))
+            try await AsyncTestWait.waitUntil("both lanes delivered partials", timeout: 5) {
+                expectedPartials.isSubset(of: observedPartials)
+            }
 
             if revokeScope {
                 scopeCurrent = false

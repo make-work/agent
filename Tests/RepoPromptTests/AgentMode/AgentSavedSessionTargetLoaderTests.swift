@@ -815,8 +815,7 @@ final class AgentSavedSessionRuntimeLoadingTests: XCTestCase {
         let oracleTransport = ControlledHostOracleTransport()
         for tag in [
             "LOSS_UNBIND_WATCHDOG", "LOSS_REBIND_IMMEDIATE", "LOSS_SECONDARY_ROOT",
-            "LOSS_RETARGET_SAME_PATH", "LOSS_DELETE_DIR", "LOSS_CANONICAL_LEASE",
-            "LOSS_BG_STANDALONE", "LOSS_BG_GROUP_PARTIAL"
+            "LOSS_DELETE_DIR", "LOSS_CANONICAL_LEASE", "LOSS_BG_STANDALONE"
         ] {
             await oracleTransport.registerHeldTag(tag)
         }
@@ -1117,7 +1116,11 @@ final class AgentSavedSessionRuntimeLoadingTests: XCTestCase {
                             invocation: makeInvocation()
                         )
                         XCTFail("Deleted checkout directory must fail before provider dispatch")
-                    } catch {}
+                    } catch let failure as MCPFileToolAuthorityFailure {
+                        XCTAssertEqual(failure, .worktreeScopeUnavailable)
+                    } catch {
+                        XCTFail("Pre-dispatch directory deletion threw unexpected error: \(type(of: error)): \(error)")
+                    }
                     let countAfterDelete = await oracleTransport.count
                     XCTAssertEqual(countAfterDelete, countBefore, "Pre-dispatch directory deletion must not call provider")
                 }

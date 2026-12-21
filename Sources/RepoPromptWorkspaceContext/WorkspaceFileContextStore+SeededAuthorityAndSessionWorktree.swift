@@ -600,8 +600,45 @@ extension WorkspaceFileContextStore {
            let installedRecord = sessionWorktreeOwnershipRecordsByToken[installedToken],
            installedRecord.bindingFingerprint == bindingFingerprint,
            installedRecord.roots.map(\.standardizedPhysicalPath).sorted() == standardizedPaths,
-           sessionWorktreeOwnershipRecordIsCurrent(installedRecord)
+           sessionWorktreeOwnershipRecordIsCurrent(
+               installedRecord,
+               ownedBy: installedToken,
+               requireOpenWatcherIngress: false
+           )
         {
+            if !sessionWorktreeOwnershipRecordIsCurrent(
+                installedRecord,
+                ownedBy: installedToken,
+                requireOpenWatcherIngress: true
+            ) {
+                // Installed ownership identity is intact; only watcher ingress is temporarily
+                // closed (for example during wrapped watcher recovery). Join recovery without
+                // advancing owner generation so already-admitted turns keep their authority.
+                let observedLatestGeneration = latestSessionWorktreeOwnershipGenerationByOwnerID[ownerID]
+                for root in installedRecord.roots {
+                    try Task.checkCancellation()
+                    guard latestSessionWorktreeOwnershipGenerationByOwnerID[ownerID] == observedLatestGeneration,
+                          installedSessionWorktreeOwnershipTokenByOwnerID[ownerID] == installedToken
+                    else {
+                        throw WorkspaceSessionWorktreeOwnershipError.staleUpdate
+                    }
+                    try await reconcileAggregateWatcherDemand(rootID: root.rootID)
+                }
+                try Task.checkCancellation()
+                guard latestSessionWorktreeOwnershipGenerationByOwnerID[ownerID] == observedLatestGeneration,
+                      installedSessionWorktreeOwnershipTokenByOwnerID[ownerID] == installedToken,
+                      let currentRecord = sessionWorktreeOwnershipRecordsByToken[installedToken],
+                      currentRecord.bindingFingerprint == bindingFingerprint,
+                      currentRecord.roots == installedRecord.roots,
+                      sessionWorktreeOwnershipRecordIsCurrent(
+                          currentRecord,
+                          ownedBy: installedToken,
+                          requireOpenWatcherIngress: true
+                      )
+                else {
+                    throw WorkspaceSessionWorktreeOwnershipError.staleUpdate
+                }
+            }
             #if DEBUG
                 if let startupContext {
                     receiptConsumptionDecision.ownershipReused = true
@@ -1013,7 +1050,7 @@ extension WorkspaceFileContextStore {
         if preparation.reusesInstalledOwnership {
             guard installedSessionWorktreeOwnershipTokenByOwnerID[preparation.token.ownerID] == preparation.token,
                   let record = sessionWorktreeOwnershipRecordsByToken[preparation.token],
-                  sessionWorktreeOwnershipRecordIsCurrent(record)
+                  sessionWorktreeOwnershipRecordIsCurrent(record, ownedBy: preparation.token)
             else {
                 throw WorkspaceSessionWorktreeOwnershipError.staleUpdate
             }

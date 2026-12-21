@@ -73,7 +73,12 @@ extension AgentSessionRuntimeHost {
         }
         let savedContextRevision = activation.savedContextRevision
         let store = lease.resources.files
-        let lookup = try await lease.lookupContext(for: connection.lookupSource)
+        let lookup: WorkspaceLookupContext
+        do {
+            lookup = try await lease.lookupContext(for: connection.lookupSource)
+        } catch is AgentWorkspaceLookupContextResolutionError {
+            throw MCPFileToolAuthorityFailure.worktreeScopeUnavailable
+        }
         let boundWorktreeScopeProof: OracleBoundWorktreeScopeProof?
         let lifetime: WorkspaceSessionRootLifetimeSnapshot?
         if invocation.toolName == MCPWindowToolName.askOracle {
