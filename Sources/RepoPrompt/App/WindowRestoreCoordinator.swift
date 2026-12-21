@@ -161,6 +161,8 @@ final class WindowRestoreCoordinator {
     var applyEntry: ApplyEntry?
     /// Whether the SwiftUI window-opening action is installed yet (it arrives with the first window).
     var isOpenerAvailable: (@MainActor () -> Bool)?
+    /// Read-only check for queued, in-flight, or retained main-window requests.
+    var hasPendingMainWindowRequest: (@MainActor () -> Bool)?
     var onPhaseChange: (@MainActor (Phase) -> Void)?
     /// Called when a restoring window finishes or state changes, so deferred persistence & consumers update.
     var onRestoreProgress: (@MainActor () -> Void)?
@@ -294,8 +296,8 @@ final class WindowRestoreCoordinator {
     private var originalKeys = Set<UUID>()
     private var identityCounts: [String: Int] = [:]
     private(set) var internalHandoff = false
-    private var nativeLaunch = false
-    private var graceEnded = false
+    private(set) var nativeLaunch = false
+    private var requestPendingAtGraceEnd: Bool?
     // Late claims reopen progress tracking after startup interaction monitoring has ended.
     private var startupSettled = false
     private var synchronizing = Set<Int>()
@@ -342,12 +344,67 @@ final class WindowRestoreCoordinator {
         }
         guard nativeLaunch, !slots.isEmpty, provisional[windowID] != nil else { return .ordinary }
         guard !startupSettled, phase == .opening, !deadlineExpired else { return .blocked }
-        guard graceEnded else { return .wait }
-        guard decoded else { return .blocked }
-        if key == nil, !launchWindowClaimed, slots.contains(where: { $0.state == .awaitingWindow }) {
-            return .launch
+        guard let requestPendingAtGraceEnd else { return .wait }
+        if decoded {
+            if key == nil, !launchWindowClaimed, slots.contains(where: { $0.state == .awaitingWindow }) {
+                return .launch
+            }
+            return retirement(proven: true)
         }
-        return retirement(proven: decoded)
+        return canReuseUndecodedLaunchScene(
+            windowID: windowID,
+            key: key,
+            requestPendingAtGraceEnd: requestPendingAtGraceEnd
+        ) ? .launch : .blocked
+    }
+
+    private func canReuseUndecodedLaunchScene(
+        windowID: Int,
+        key: UUID?,
+        requestPendingAtGraceEnd: Bool
+    ) -> Bool {
+        guard !requestPendingAtGraceEnd,
+              hasPendingMainWindowRequest?() == false,
+              key == nil,
+              !launchWindowClaimed,
+              !slots.isEmpty,
+              slots.allSatisfy({ $0.state == .awaitingWindow }),
+              provisional.count == 1,
+              provisional[windowID] != nil,
+              let candidate = samples[windowID],
+              candidate.moved,
+              candidate.attached,
+              candidate.observedKey == nil,
+              candidate.appearance == nil,
+              !candidate.conflicts(with: nil),
+              !candidate.decoded,
+              !candidate.closed,
+              !candidate.retiring,
+              !candidate.retirementRefused,
+              !candidate.claimed,
+              candidate.issued == nil
+        else { return false }
+
+        for (otherID, other) in samples where otherID != windowID {
+            let allowedIssued = switch other.issued {
+            case .empty, .mcp: true
+            case .restore, .nativeRestored, .expiredProgrammatic, nil: false
+            }
+            guard allowedIssued,
+                  provisional[otherID] == nil,
+                  other.synchronized,
+                  !synchronizing.contains(otherID),
+                  !synchronizationFailures.contains(otherID),
+                  !other.decoded,
+                  !other.claimed,
+                  !other.retiring,
+                  !other.retirementRefused,
+                  let otherKey = other.observedKey,
+                  !other.conflicts(with: otherKey),
+                  other.appearance == nil || other.appearance == otherKey
+            else { return false }
+        }
+        return true
     }
 
     func resolveScene(_ id: Int, issued: MainWindowOpenIntent? = nil) {
@@ -1117,7 +1174,7 @@ final class WindowRestoreCoordinator {
         }
         guard phase == .opening, !Task.isCancelled else { return }
         waitingForKeyedScenes = false
-        graceEnded = true
+        requestPendingAtGraceEnd = hasPendingMainWindowRequest?() ?? true
         reconcileScenes()
         logIdentity(2)
         assignLaunchWindowIfNeeded()

@@ -1291,6 +1291,544 @@ final class WindowRestoreCoordinatorTests: XCTestCase {
         XCTAssertNil(coordinator.takeFlushableDeferredReason())
     }
 
+    func testUndecodedLaunchRestoresSavedSession() async throws {
+        _ = NSApplication.shared
+        let opener = AppWindowOpener.shared
+        opener.resetForTesting()
+        let previousAutoStart = GlobalSettingsStore.shared.mcpAutoStart()
+        GlobalSettingsStore.shared.setMCPAutoStart(false, commit: false)
+        defer {
+            opener.resetForTesting()
+            GlobalSettingsStore.shared.setMCPAutoStart(previousAutoStart, commit: false)
+        }
+
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("UndecodedLaunchRestore-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        func pairMultiplicity(_ entries: [WindowSessionEntry]) -> [String: Int] {
+            entries.reduce(into: [:]) { counts, entry in
+                let ws = entry.workspaceID?.uuidString ?? "nil"
+                let instance = entry.workspaceInstanceNumber.map(String.init) ?? "nil"
+                counts["\(ws):\(instance)", default: 0] += 1
+            }
+        }
+
+        func tearDownHostAndWindows(
+            manager: WindowStatesManager,
+            hosts: [MainWindowSceneHost],
+            windows: [NSWindow],
+            extraStates: [WindowState]
+        ) async {
+            for window in windows {
+                window.delegate = nil
+            }
+            for host in hosts {
+                host.attachWindow(nil)
+            }
+            var seen: Set<Int> = []
+            let states = (hosts.compactMap(\.state) + extraStates + manager.allWindows).filter {
+                seen.insert($0.windowID).inserted
+            }
+            for state in states {
+                state.attachWindow(nil)
+                manager.unregisterWindowState(state)
+                await state.tearDown()
+            }
+        }
+
+        // 1. v5 legacy row on first inspection; nativeRestorationFinished() delivered after entering .opening.
+        do {
+            opener.resetForTesting()
+            let sessionURL = tempDir.appendingPathComponent("v5-first-inspection.json")
+            let wsLegacy = UUID()
+            let legacyEntry = makeEntry(
+                id: wsLegacy,
+                name: "Legacy",
+                lastFocused: true,
+                lastFocusedAt: Date(timeIntervalSince1970: 1500),
+                instanceNumber: 2,
+                mcpToolsEnabled: false
+            )
+            XCTAssertNil(legacyEntry.sceneID)
+            try JSONEncoder().encode(WindowSessionSnapshot(version: 5, windows: [legacyEntry]))
+                .write(to: sessionURL, options: .atomic)
+
+            let acks = OSAllocatedUnfairLock(initialState: 0)
+            var openedSlotIDs: [UUID] = []
+            var childStates: [WindowState] = []
+            weak var weakManager: WindowStatesManager?
+            let manager = WindowStatesManager.makeForTesting(
+                windowSessionFileURL: sessionURL,
+                startupRestorePolicy: .allSavedWindows,
+                launchMigration: .firstInspection(acknowledge: {
+                    acks.withLock { $0 += 1 }
+                    return true
+                }),
+                restoreConfiguration: fastConfig(slotOpenTimeout: .seconds(3), launchWindowGrace: .zero, settleDeadline: .seconds(5)),
+                openMainWindow: { intent in
+                    if case let .restore(slotID) = intent { openedSlotIDs.append(slotID) }
+                    guard let owner = weakManager else { return }
+                    let child = WindowState(openRequestID: UUID(), openIntentOverride: .some(intent), windowStatesManager: owner)
+                    childStates.append(child)
+                    owner.registerWindowState(child)
+                },
+                isOpenerAvailable: { true }
+            )
+            weakManager = manager
+
+            let host = MainWindowSceneHost(sceneSample: .init(initial: nil, stateInitial: nil), windowStatesManager: manager)
+            host.automaticProviderModelDiscoveryEnabledForTesting = false
+            let window = NSWindow(contentRect: .zero, styleMask: [.titled, .closable, .miniaturizable], backing: .buffered, defer: true)
+            var bindingKey: UUID?
+            let binding = Binding<UUID?>(get: { bindingKey }, set: { bindingKey = $0 })
+
+            let enteredOpening = expectation(description: "v5 entered opening")
+            let settled = expectation(description: "v5 settled complete")
+            let priorOnPhaseChange = manager.restoreCoordinator.onPhaseChange
+            manager.restoreCoordinator.onPhaseChange = { phase in
+                priorOnPhaseChange?(phase)
+                if phase == .opening {
+                    XCTAssertEqual(acks.withLock { $0 }, 1)
+                    XCTAssertTrue(manager.allWindows.isEmpty)
+                    XCTAssertNil(host.state)
+                    enteredOpening.fulfill()
+                } else if case .settled = phase {
+                    settled.fulfill()
+                }
+            }
+
+            manager.loadNativeWindowRestoreSessionForTesting()
+            host.observeSceneMove(window)
+            host.attachWindow(window)
+            host.receiveScene(binding, attached: true)
+
+            await fulfillment(of: [enteredOpening], timeout: 3)
+            XCTAssertEqual(acks.withLock { $0 }, 1)
+            XCTAssertTrue(manager.allWindows.isEmpty)
+            XCTAssertNil(host.state)
+            XCTAssertTrue(openedSlotIDs.isEmpty)
+
+            manager.nativeRestorationFinished()
+            await fulfillment(of: [settled], timeout: 5)
+
+            XCTAssertEqual(manager.restoreCoordinatorPhaseForTesting, .settled(.complete))
+            XCTAssertEqual(manager.allWindows.count, 1)
+            XCTAssertEqual(host.state?.windowID, host.windowID)
+            XCTAssertNil(host.openIntent)
+            let slotID = try XCTUnwrap(manager.restoreCoordinatorSlotsForTesting.first?.id)
+            XCTAssertEqual(manager.restoreCoordinator.ownerWindowID(for: slotID), host.windowID)
+            let syncedKey = try XCTUnwrap(bindingKey)
+            XCTAssertEqual(syncedKey, host.sceneID)
+            XCTAssertEqual(syncedKey, host.state?.sceneID)
+            XCTAssertTrue(openedSlotIDs.isEmpty)
+            let fields = manager.restoreCoordinator.identityFields(checkpoint: 3)
+            XCTAssertEqual(fields["launchReuse"], 1)
+            XCTAssertEqual(fields["decodeSeen"], 0)
+            XCTAssertEqual(fields["pending"], 0)
+            XCTAssertEqual(fields["failed"], 0)
+            XCTAssertEqual(fields["blocked"], 0)
+
+            manager.signalTermination(oracleInvocations: OracleBackgroundInvocationRegistry())
+            await manager.persistFrozenWindowSession()
+            await tearDownHostAndWindows(manager: manager, hosts: [host], windows: [window], extraStates: childStates)
+
+            let reloaded = try JSONDecoder().decode(WindowSessionSnapshot.self, from: Data(contentsOf: sessionURL))
+            XCTAssertEqual(reloaded.version, 5)
+            XCTAssertEqual(pairMultiplicity(reloaded.windows), pairMultiplicity([legacyEntry]))
+            XCTAssertEqual(reloaded.windows.first?.sceneID, syncedKey)
+        }
+
+        // 2. Three keyed v6 rows on ordinary launch; nativeRestorationFinished() delivered while loading.
+        do {
+            opener.resetForTesting()
+            let sessionURL = tempDir.appendingPathComponent("v6-ordinary-launch.json")
+            let wsShared = UUID()
+            let wsOther = UUID()
+            let key0 = UUID()
+            let key1 = UUID()
+            let key2 = UUID()
+            var row0 = makeEntry(
+                id: wsShared, name: "Shared", lastFocused: false,
+                lastFocusedAt: Date(timeIntervalSince1970: 1000), instanceNumber: 1, mcpToolsEnabled: false
+            )
+            row0.sceneID = key0
+            var row1 = makeEntry(
+                id: wsShared, name: "Shared", lastFocused: true,
+                lastFocusedAt: Date(timeIntervalSince1970: 2000), instanceNumber: 2, mcpToolsEnabled: false
+            )
+            row1.sceneID = key1
+            var row2 = makeEntry(
+                id: wsOther, name: "Other", lastFocused: false,
+                lastFocusedAt: Date(timeIntervalSince1970: 1500), instanceNumber: 1, mcpToolsEnabled: false
+            )
+            row2.sceneID = key2
+            let savedRows = [row0, row1, row2]
+            try JSONEncoder().encode(WindowSessionSnapshot(version: 6, windows: savedRows))
+                .write(to: sessionURL, options: .atomic)
+
+            let readEnteredLock = OSAllocatedUnfairLock<(entered: Bool, continuation: CheckedContinuation<Void, Never>?)>(
+                initialState: (false, nil)
+            )
+            let releaseRead = DispatchSemaphore(value: 0)
+            defer { releaseRead.signal() }
+
+            var openedSlotIDs: [UUID] = []
+            var childStates: [WindowState] = []
+            weak var weakManager: WindowStatesManager?
+            let manager = WindowStatesManager.makeForTesting(
+                windowSessionFileURL: sessionURL,
+                windowSessionReadBytes: { url in
+                    let pending: CheckedContinuation<Void, Never>? = readEnteredLock.withLock { state in
+                        state.entered = true
+                        let continuation = state.continuation
+                        state.continuation = nil
+                        return continuation
+                    }
+                    pending?.resume()
+                    releaseRead.wait()
+                    return try Data(contentsOf: url)
+                },
+                startupRestorePolicy: .allSavedWindows,
+                launchMigration: .normal,
+                restoreConfiguration: fastConfig(slotOpenTimeout: .seconds(3), launchWindowGrace: .zero, settleDeadline: .seconds(5)),
+                openMainWindow: { intent in
+                    if case let .restore(slotID) = intent { openedSlotIDs.append(slotID) }
+                    guard let owner = weakManager else { return }
+                    let child = WindowState(openRequestID: UUID(), openIntentOverride: .some(intent), windowStatesManager: owner)
+                    childStates.append(child)
+                    owner.registerWindowState(child)
+                },
+                isOpenerAvailable: { true }
+            )
+            weakManager = manager
+
+            let host = MainWindowSceneHost(sceneSample: .init(initial: nil, stateInitial: nil), windowStatesManager: manager)
+            host.automaticProviderModelDiscoveryEnabledForTesting = false
+            let window = NSWindow(contentRect: .zero, styleMask: [.titled, .closable, .miniaturizable], backing: .buffered, defer: true)
+            var bindingKey: UUID?
+            let binding = Binding<UUID?>(get: { bindingKey }, set: { bindingKey = $0 })
+
+            let settled = expectation(description: "v6 settled complete")
+            let priorOnPhaseChange = manager.restoreCoordinator.onPhaseChange
+            manager.restoreCoordinator.onPhaseChange = { phase in
+                priorOnPhaseChange?(phase)
+                if case .settled = phase { settled.fulfill() }
+            }
+
+            manager.loadNativeWindowRestoreSessionForTesting()
+            await withCheckedContinuation { continuation in
+                let alreadyEntered = readEnteredLock.withLock { state -> Bool in
+                    if state.entered { return true }
+                    state.continuation = continuation
+                    return false
+                }
+                if alreadyEntered { continuation.resume() }
+            }
+            XCTAssertEqual(manager.restoreCoordinatorPhaseForTesting, .loading)
+            host.observeSceneMove(window)
+            host.attachWindow(window)
+            host.receiveScene(binding, attached: true)
+            manager.nativeRestorationFinished()
+            releaseRead.signal()
+
+            await fulfillment(of: [settled], timeout: 5)
+
+            XCTAssertEqual(manager.restoreCoordinatorPhaseForTesting, .settled(.complete))
+            XCTAssertEqual(manager.allWindows.count, 3)
+            XCTAssertEqual(manager.restoreCoordinator.ownerWindowID(for: key1), host.windowID)
+            XCTAssertNil(host.openIntent)
+            XCTAssertEqual(bindingKey, key1)
+            XCTAssertEqual(host.sceneID, key1)
+            XCTAssertEqual(host.state?.sceneID, key1)
+            XCTAssertEqual(openedSlotIDs.count, 2)
+            XCTAssertEqual(Set(openedSlotIDs), Set([key0, key2]))
+            let fields = manager.restoreCoordinator.identityFields(checkpoint: 3)
+            XCTAssertEqual(fields["launchReuse"], 1)
+            XCTAssertEqual(fields["decodeSeen"], 0)
+            XCTAssertEqual(fields["pending"], 0)
+            XCTAssertEqual(fields["failed"], 0)
+            XCTAssertEqual(fields["blocked"], 0)
+
+            manager.signalTermination(oracleInvocations: OracleBackgroundInvocationRegistry())
+            await manager.persistFrozenWindowSession()
+            await tearDownHostAndWindows(manager: manager, hosts: [host], windows: [window], extraStates: childStates)
+
+            let reloaded = try JSONDecoder().decode(WindowSessionSnapshot.self, from: Data(contentsOf: sessionURL))
+            XCTAssertEqual(reloaded.version, 5)
+            XCTAssertEqual(reloaded.windows.count, 3)
+            XCTAssertEqual(pairMultiplicity(reloaded.windows), pairMultiplicity(savedRows))
+            XCTAssertEqual(Set(reloaded.windows.compactMap(\.sceneID)), Set([key0, key1, key2]))
+        }
+
+        // 3. Mid-open quit retains unopened rows and tab selection.
+        do {
+            opener.resetForTesting()
+            let sessionURL = tempDir.appendingPathComponent("mid-open-quit.json")
+            let keyPreferred = UUID()
+            let keyTabUnselected = UUID()
+            let keyTabSelected = UUID()
+            var preferred = makeEntry(
+                id: UUID(), name: "Preferred", lastFocused: true,
+                lastFocusedAt: Date(timeIntervalSince1970: 3000), instanceNumber: 1, mcpToolsEnabled: false
+            )
+            preferred.sceneID = keyPreferred
+            var tabUnselected = makeEntry(
+                id: UUID(), name: "TabA", lastFocused: false,
+                lastFocusedAt: Date(timeIntervalSince1970: 1000), instanceNumber: 1, mcpToolsEnabled: false, tabGroup: 7
+            )
+            tabUnselected.sceneID = keyTabUnselected
+            tabUnselected.isSelectedTab = false
+            var tabSelected = makeEntry(
+                id: UUID(), name: "TabB", lastFocused: false,
+                lastFocusedAt: Date(timeIntervalSince1970: 2000), instanceNumber: 1, mcpToolsEnabled: false, tabGroup: 7
+            )
+            tabSelected.sceneID = keyTabSelected
+            tabSelected.isSelectedTab = true
+            let rows = [preferred, tabUnselected, tabSelected]
+            try JSONEncoder().encode(WindowSessionSnapshot(version: 6, windows: rows))
+                .write(to: sessionURL, options: .atomic)
+
+            let openedFirst = expectation(description: "first child open requested")
+            var requestedOnce = false
+            let manager = WindowStatesManager.makeForTesting(
+                windowSessionFileURL: sessionURL,
+                startupRestorePolicy: .allSavedWindows,
+                restoreConfiguration: fastConfig(slotOpenTimeout: .seconds(5), launchWindowGrace: .zero, settleDeadline: .seconds(5)),
+                openMainWindow: { _ in
+                    if !requestedOnce {
+                        requestedOnce = true
+                        openedFirst.fulfill()
+                    }
+                },
+                isOpenerAvailable: { true }
+            )
+            let host = MainWindowSceneHost(sceneSample: .init(initial: nil, stateInitial: nil), windowStatesManager: manager)
+            host.automaticProviderModelDiscoveryEnabledForTesting = false
+            let window = NSWindow(contentRect: .zero, styleMask: [.titled, .closable, .miniaturizable], backing: .buffered, defer: true)
+            var bindingKey: UUID?
+            let binding = Binding<UUID?>(get: { bindingKey }, set: { bindingKey = $0 })
+
+            manager.loadNativeWindowRestoreSessionForTesting()
+            host.observeSceneMove(window)
+            host.attachWindow(window)
+            host.receiveScene(binding, attached: true)
+            manager.nativeRestorationFinished()
+
+            await fulfillment(of: [openedFirst], timeout: 5)
+            XCTAssertEqual(manager.restoreCoordinatorPhaseForTesting, .opening)
+            XCTAssertEqual(manager.restoreCoordinator.ownerWindowID(for: keyPreferred), host.windowID)
+
+            manager.signalTermination(oracleInvocations: OracleBackgroundInvocationRegistry())
+            await manager.persistFrozenWindowSession()
+            await tearDownHostAndWindows(manager: manager, hosts: [host], windows: [window], extraStates: [])
+
+            let reloaded = try JSONDecoder().decode(WindowSessionSnapshot.self, from: Data(contentsOf: sessionURL))
+            XCTAssertEqual(reloaded.windows.count, 3)
+            XCTAssertEqual(pairMultiplicity(reloaded.windows), pairMultiplicity(rows))
+            XCTAssertEqual(Set(reloaded.windows.compactMap(\.sceneID)), Set([keyPreferred, keyTabUnselected, keyTabSelected]))
+            let reloadedUnselected = try XCTUnwrap(reloaded.windows.first { $0.sceneID == keyTabUnselected })
+            let reloadedSelected = try XCTUnwrap(reloaded.windows.first { $0.sceneID == keyTabSelected })
+            XCTAssertNotNil(reloadedSelected.tabGroup)
+            XCTAssertEqual(reloadedUnselected.tabGroup, reloadedSelected.tabGroup)
+            XCTAssertEqual(reloadedUnselected.isSelectedTab, false)
+            XCTAssertEqual(reloadedSelected.isSelectedTab, true)
+        }
+
+        // 4. Quit during loading and quit under write suppression keep disk bytes byte-identical.
+        do {
+            opener.resetForTesting()
+            let loadingURL = tempDir.appendingPathComponent("during-loading.json")
+            var entry = makeEntry(id: UUID(), name: "Protected", lastFocused: true, instanceNumber: 1, mcpToolsEnabled: false)
+            entry.sceneID = UUID()
+            let priorBytes = try JSONEncoder().encode(WindowSessionSnapshot(version: 6, windows: [entry]))
+            try priorBytes.write(to: loadingURL, options: .atomic)
+
+            let readEnteredLock = OSAllocatedUnfairLock<(entered: Bool, continuation: CheckedContinuation<Void, Never>?)>(
+                initialState: (false, nil)
+            )
+            let releaseRead = DispatchSemaphore(value: 0)
+            defer { releaseRead.signal() }
+
+            let loadingManager = WindowStatesManager.makeForTesting(
+                windowSessionFileURL: loadingURL,
+                windowSessionReadBytes: { url in
+                    let pending: CheckedContinuation<Void, Never>? = readEnteredLock.withLock { state in
+                        state.entered = true
+                        let continuation = state.continuation
+                        state.continuation = nil
+                        return continuation
+                    }
+                    pending?.resume()
+                    releaseRead.wait()
+                    return try Data(contentsOf: url)
+                },
+                startupRestorePolicy: .allSavedWindows,
+                restoreConfiguration: fastConfig(launchWindowGrace: .zero)
+            )
+            loadingManager.loadNativeWindowRestoreSessionForTesting()
+            await withCheckedContinuation { continuation in
+                let alreadyEntered = readEnteredLock.withLock { state -> Bool in
+                    if state.entered { return true }
+                    state.continuation = continuation
+                    return false
+                }
+                if alreadyEntered { continuation.resume() }
+            }
+            loadingManager.signalTermination(oracleInvocations: OracleBackgroundInvocationRegistry())
+            releaseRead.signal()
+            await loadingManager.persistFrozenWindowSession()
+            XCTAssertEqual(try Data(contentsOf: loadingURL), priorBytes)
+
+            let suppressedURL = tempDir.appendingPathComponent("write-suppressed.json")
+            try priorBytes.write(to: suppressedURL, options: .atomic)
+            let suppressedManager = WindowStatesManager.makeForTesting(
+                windowSessionFileURL: suppressedURL,
+                startupRestorePolicy: .allSavedWindows,
+                launchMigration: .firstInspection(acknowledge: { false }),
+                restoreConfiguration: fastConfig(launchWindowGrace: .zero, settleDeadline: .seconds(5)),
+                isOpenerAvailable: { true }
+            )
+            let host = MainWindowSceneHost(sceneSample: .init(initial: nil, stateInitial: nil), windowStatesManager: suppressedManager)
+            host.automaticProviderModelDiscoveryEnabledForTesting = false
+            let window = NSWindow(contentRect: .zero, styleMask: [.titled, .closable, .miniaturizable], backing: .buffered, defer: true)
+            var bindingKey: UUID?
+            let binding = Binding<UUID?>(get: { bindingKey }, set: { bindingKey = $0 })
+            let settled = expectation(description: "write-suppressed restore settled")
+            let priorOnPhaseChange = suppressedManager.restoreCoordinator.onPhaseChange
+            suppressedManager.restoreCoordinator.onPhaseChange = { phase in
+                priorOnPhaseChange?(phase)
+                if case .settled = phase { settled.fulfill() }
+            }
+            suppressedManager.loadNativeWindowRestoreSessionForTesting()
+            host.observeSceneMove(window)
+            host.attachWindow(window)
+            host.receiveScene(binding, attached: true)
+            suppressedManager.nativeRestorationFinished()
+            await fulfillment(of: [settled], timeout: 5)
+            XCTAssertTrue(suppressedManager.isSessionWritesSuppressedForTesting)
+            await suppressedManager.persistWindowSessionImmediately(reason: "suppressedAfterRestore")
+            suppressedManager.signalTermination(oracleInvocations: OracleBackgroundInvocationRegistry())
+            await suppressedManager.persistFrozenWindowSession()
+            await tearDownHostAndWindows(manager: suppressedManager, hosts: [host], windows: [window], extraStates: [])
+            XCTAssertEqual(try Data(contentsOf: suppressedURL), priorBytes)
+        }
+    }
+
+    func testUndecodedLaunchRestoresFiftyOneEligibleRows() async throws {
+        let eligible: [WindowSessionEntry] = (0 ..< 51).map { index in
+            let isGrouped = index >= 2 && index <= 4
+            let isPreferred = index == 3
+            var entry = makeEntry(
+                id: UUID(),
+                name: "Workspace \(index)",
+                lastFocused: isPreferred,
+                lastFocusedAt: Date(timeIntervalSince1970: Double(1000 + (isPreferred ? 500 : index))),
+                instanceNumber: 1,
+                frame: "{{\(index), 40}, {900, 650}}",
+                tabGroup: isGrouped ? 7 : nil
+            )
+            entry.sceneID = UUID()
+            entry.isMiniaturized = index.isMultiple(of: 5) && !isGrouped
+            if isGrouped {
+                entry.isSelectedTab = index == 4
+            }
+            return entry
+        }
+        let systemEntry = makeEntry(name: "Default", isSystem: true)
+        let ephemeralEntry = makeEntry(name: "Scratch", isEphemeral: true)
+        let allRows = [systemEntry] + eligible + [ephemeralEntry]
+
+        let coordinator = WindowRestoreCoordinator(configuration: fastConfig(launchWindowGrace: .zero))
+        defer { coordinator.cancelForTermination() }
+
+        let launchWindowID = 1
+        var nextChildWindowID = 100
+        var openedSlotIDs: [UUID] = []
+        var appliedOrder: [(windowID: Int, entry: WindowSessionEntry)] = []
+        var launchResolved = false
+
+        coordinator.isOpenerAvailable = { true }
+        coordinator.hasPendingMainWindowRequest = { false }
+        coordinator.openWindow = { [weak coordinator] slotID in
+            openedSlotIDs.append(slotID)
+            let childWindowID = nextChildWindowID
+            nextChildWindowID += 1
+            XCTAssertEqual(
+                coordinator?.windowRegistered(windowID: childWindowID, intent: .restore(slotID: slotID), sceneID: slotID),
+                true
+            )
+        }
+        coordinator.applyEntry = { windowID, entry, _, completion in
+            appliedOrder.append((windowID, entry))
+            completion()
+        }
+        let settled = expectation(description: "51 eligible rows settled")
+        coordinator.onPhaseChange = { if case .settled = $0 { settled.fulfill() } }
+
+        coordinator.beginLoading(awaitNativeRestoration: true)
+        let sample = WindowRestoreCoordinator.SceneSample(initial: nil, stateInitial: nil)
+        sample.moved = true
+        sample.attached = true
+        coordinator.observeScene(sample, windowID: launchWindowID) { [weak coordinator] in
+            guard let coordinator, !launchResolved else { return }
+            switch coordinator.sceneDecision(windowID: launchWindowID, key: nil, decoded: false) {
+            case .wait:
+                break
+            case .launch:
+                launchResolved = true
+                coordinator.resolveScene(launchWindowID)
+                XCTAssertTrue(coordinator.windowRegistered(windowID: launchWindowID, intent: nil, verifiedLaunch: true))
+            case let other:
+                XCTFail("Unexpected decision for sole undecoded launch scene: \(other)")
+            }
+        }
+        coordinator.finishLoading(entries: allRows, policy: .allSavedWindows)
+        XCTAssertFalse(launchResolved)
+        XCTAssertTrue(openedSlotIDs.isEmpty)
+
+        coordinator.nativeRestorationFinished()
+        await fulfillment(of: [settled], timeout: 5)
+
+        XCTAssertEqual(coordinator.phase, .settled(.complete))
+        XCTAssertTrue(launchResolved)
+        XCTAssertEqual(coordinator.slots.count, 51)
+        XCTAssertFalse(coordinator.slots.contains { $0.entry.isSystemWorkspace || $0.entry.isEphemeral })
+        XCTAssertEqual(openedSlotIDs.count, 50)
+        XCTAssertEqual(Set(openedSlotIDs).count, 50)
+        XCTAssertEqual(appliedOrder.count, 51)
+        XCTAssertEqual(Set(appliedOrder.map(\.windowID)).count, 51)
+        XCTAssertEqual(Set(coordinator.slots.compactMap(\.state.owner)).count, 51)
+
+        let expectedFirstKey = try XCTUnwrap(eligible[4].sceneID)
+        XCTAssertEqual(appliedOrder.first?.windowID, launchWindowID)
+        XCTAssertEqual(appliedOrder.first?.entry.sceneID, expectedFirstKey)
+        XCTAssertEqual(appliedOrder.first?.entry.workspaceID, eligible[4].workspaceID)
+        XCTAssertEqual(appliedOrder.first?.entry.isSelectedTab, true)
+        XCTAssertFalse(openedSlotIDs.contains(expectedFirstKey))
+
+        let appliedByKey = Dictionary(uniqueKeysWithValues: appliedOrder.compactMap { item in
+            item.entry.sceneID.map { ($0, item.entry) }
+        })
+        for row in eligible {
+            let key = try XCTUnwrap(row.sceneID)
+            XCTAssertEqual(appliedByKey[key]?.workspaceID, row.workspaceID)
+            XCTAssertEqual(appliedByKey[key]?.isMiniaturized, row.isMiniaturized)
+            XCTAssertEqual(appliedByKey[key]?.tabGroup, row.tabGroup)
+            XCTAssertEqual(appliedByKey[key]?.isSelectedTab, row.isSelectedTab)
+        }
+
+        let fields = coordinator.identityFields(checkpoint: 3)
+        XCTAssertEqual(fields["launchReuse"], 1)
+        XCTAssertEqual(fields["decodeSeen"], 0)
+        XCTAssertEqual(fields["coldRequested"], 50)
+        XCTAssertEqual(fields["coldAccepted"], 50)
+        XCTAssertEqual(fields["pending"], 0)
+        XCTAssertEqual(fields["failed"], 0)
+        XCTAssertEqual(fields["blocked"], 0)
+    }
+
     func testLateExactClaimCannotReopenStartupAdmissionOrRetirement() async throws {
         let coordinator = WindowRestoreCoordinator(configuration: fastConfig(slotOpenTimeout: .zero, launchWindowGrace: .zero))
         defer { coordinator.cancelForTermination() }
