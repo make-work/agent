@@ -265,25 +265,50 @@ package final class AgentRunDispatchObservation {
         case dispatched, queued, notAttempted, unconfirmed
     }
 
+    /// The only text an announcement-classified launch may send. Without it that launch must refuse.
+    package let announcement: OperatorPresenceAnnouncement?
     private let sink = AgentSessionLinkManagedSteerSink()
     private var attempted = false
+    private var onDispatch: (() -> Void)?
+    private var revokeWrite: (() -> Void)?
+    package private(set) var isWithdrawn = false
 
-    package init() {}
+    package init(announcement: OperatorPresenceAnnouncement? = nil, onDispatch: (() -> Void)? = nil) {
+        self.announcement = announcement
+        self.onDispatch = onDispatch
+    }
 
     package func beginAttempt() {
         attempted = true
     }
 
+    /// Stops the write if the transport has not claimed it. An already claimed write settles normally.
+    package func withdraw() {
+        isWithdrawn = true
+        revokeWrite?()
+        revokeWrite = nil
+    }
+
+    package func installRevocation(_ revoke: @escaping () -> Void) {
+        guard !isWithdrawn else { return revoke() }
+        revokeWrite = revoke
+    }
+
     package func confirmDispatch() {
+        let confirmed = onDispatch
+        onDispatch = nil
+        confirmed?()
         sink.resolve(.delivered(.runStarted))
     }
 
     /// Use only when the transport guarantees that this input did not reach its write boundary.
     package func confirmNotAttempted() {
+        revokeWrite = nil
         sink.resolve(.notAccepted(message: "Initial provider dispatch was not attempted."))
     }
 
     package func finish() {
+        revokeWrite = nil
         if attempted {
             sink.resolve(.unconfirmed(message: "Initial provider dispatch was not confirmed."))
         } else {

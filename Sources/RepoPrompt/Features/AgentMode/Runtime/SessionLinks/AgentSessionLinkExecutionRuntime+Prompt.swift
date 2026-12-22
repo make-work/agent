@@ -1375,8 +1375,8 @@ extension AgentSessionLinkExecutionRuntime {
         }
         // An auto-wake can own the claim even when the delivery is an MCP tool result.
         guard !isInstructionResult, !released.mustAbortDispatch else { return released }
-        if operatorIsHere(for: session, dispatchID: dispatchID) { released = released.withOperatorHere() }
-        return released.withTabNamingCue(tabNamingCue(for: session, dispatchID: dispatchID))
+        return released.withOperatorPresence(operatorPresence(for: session, dispatchID: dispatchID))
+            .withTabNamingCue(tabNamingCue(for: session, dispatchID: dispatchID))
     }
 
     /// Sample the live title and returned tool list at handoff. A missing catalog skips the cue.

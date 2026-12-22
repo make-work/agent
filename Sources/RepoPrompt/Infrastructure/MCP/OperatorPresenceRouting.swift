@@ -4,7 +4,7 @@ import RepoPromptShared
 @MainActor
 enum OperatorPresenceRouting {
     private static func lookup(_ target: OperatorPresence.Target) -> WindowOperatorPresence? {
-        if let id = target.sessionID { return WindowOperatorPresence.lookup(sessionID: id) }
+        if let id = target.sessionID { return WindowOperatorPresence.displayed(sessionID: id) }
         if let id = target.windowID { return WindowOperatorPresence.lookup(windowID: id) }
         return nil
     }
@@ -38,9 +38,14 @@ enum OperatorPresenceRouting {
                 results.append(.init(index: index, error: "stale"))
                 continue
             }
+            guard presence.participates else {
+                results.append(.init(index: index, error: "unavailable"))
+                continue
+            }
             let wake: String
             if request.action == .announce {
-                wake = await presence.announce()
+                let result = await presence.announce()
+                wake = result == "unconfirmed" ? "unavailable" : result
             } else {
                 presence.setHere(request.action == .here)
                 wake = "none"

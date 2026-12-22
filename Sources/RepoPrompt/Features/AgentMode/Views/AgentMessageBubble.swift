@@ -649,6 +649,14 @@ struct AgentMessageBubble: View {
                 )
                 .background(systemBubbleBackground)
                 .overlay(systemBubbleOutline)
+            } else if let presence = item.operatorPresenceLabel {
+                Text(verbatim: presence)
+                    .font(fontPreset.swiftUIFont(sizeAtNormal: 11, weight: .medium))
+                    .foregroundColor(.secondary)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 3)
+                    .background(Capsule().fill(BubbleColors.toolResultBackground(colorScheme: colorScheme)))
+                    .accessibilityLabel(Text(verbatim: "Operator presence: \(presence)"))
             } else if let laneUpdate = laneUpdatePresentation {
                 laneUpdateRow(laneUpdate)
             } else {

@@ -28,42 +28,95 @@ struct AgentStatusIconButton: View {
 }
 
 struct AgentOperatorPresencePill: View {
+    /// What one displayed chat shows. Its actions do nothing once that chat is replaced.
+    @MainActor
+    struct Presentation {
+        fileprivate let presence: WindowOperatorPresence
+        let target: WindowOperatorPresence.Target
+        /// Nil when this chat does not share presence. It is never shown as Away.
+        let state: OperatorPresenceState?
+        fileprivate let isCurrent: @MainActor () -> Bool
+
+        var status: String {
+            state.map { $0 == .here ? "Here" : "Away" } ?? "Off for this chat"
+        }
+
+        var systemImage: String {
+            state == .here ? "person.fill" : state == .away ? "person.slash" : "person"
+        }
+
+        func perform(_ action: (WindowOperatorPresence) -> Void) {
+            if isCurrent() { action(presence) }
+        }
+    }
+
     @ObservedObject var presence: WindowOperatorPresence
     let tabID: UUID
-    @State private var noWakeGeneration: UInt64?
+    @State private var showPopover = false
+    @State private var feedback: String?
 
     var body: some View {
-        if let (target, button) = presentation(lookup: WindowOperatorPresence.lookup(windowID:)) {
-            let status = button.isActive ? (noWakeGeneration == presence.generation ? "Here · no wake" : "Here") : "Away"
-            let next = button.isActive ? "Away" : "Here"
-            button
-                .hoverTooltip("Operator presence: \(status) — click to mark \(next). Right-click to announce presence and request a wake when idle.", .top)
+        if let shown = presentation(lookup: WindowOperatorPresence.lookup(windowID:)) {
+            AgentStatusIconButton(systemImage: shown.systemImage, isActive: shown.state == .here) { showPopover.toggle() }
+                .hoverTooltip("Operator presence: \(shown.status)", .top)
                 .accessibilityLabel("Operator presence")
-                .accessibilityValue(status)
-                .accessibilityHint("Mark \(next) without waking the agent.")
-                .contextMenu {
-                    Button("Announce presence") { announce(target) }
+                .accessibilityValue(shown.status)
+                .popover(isPresented: $showPopover, arrowEdge: .top) { controls(shown).padding(12) }
+                .onChange(of: shown.target) { _, _ in showPopover = false }
+                .onChange(of: showPopover) { _, _ in feedback = nil }
+        }
+    }
+
+    func presentation(lookup: @escaping @MainActor (Int) -> WindowOperatorPresence?) -> Presentation? {
+        guard let target = presence.target, target.tabID == tabID, lookup(target.windowID) === presence, presence.isEligible else { return nil }
+        return Presentation(
+            presence: presence, target: target,
+            state: presence.participates ? OperatorPresenceState(rawValue: presence.state) : nil,
+            isCurrent: { [presence] in presence.target == target && lookup(target.windowID) === presence }
+        )
+    }
+
+    private func controls(_ shown: Presentation) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Label(shown.status, systemImage: shown.systemImage).font(.headline)
+            if let state = shown.state {
+                if state == .here {
+                    TimelineView(.periodic(from: .now, by: 5)) { _ in
+                        Text(Self.countdown(presence.remaining)).font(.caption).foregroundStyle(.secondary)
+                    }
                 }
-                .accessibilityAction(named: Text("Announce presence")) { announce(target) }
+                Button(state == .here ? "Set Away" : "Set Here") { shown.perform { $0.setHere(state == .away) } }
+                Button("Set Here & Announce") { announce(.here, shown) }
+                Button("Set Away & Announce") { announce(.away, shown) }
+                if let feedback { Text(feedback).font(.caption).foregroundStyle(.secondary) }
+            }
+            Picker("This chat", selection: Binding(get: { presence.mode }, set: { mode in shown.perform { mode.map($0.setMode) } })) {
+                ForEach(OperatorPresencePreferences.Mode.allCases, id: \.self) { Text($0.rawValue.capitalized).tag(Optional($0)) }
+            }
+            .pickerStyle(.segmented)
+            .disabled(presence.mode == nil)
+            Text(shown.state == nil ? "This agent does not see your presence." : "This agent sees your presence.")
+                .font(.caption).foregroundStyle(.secondary)
         }
     }
 
-    func presentation(lookup: @escaping @MainActor (Int) -> WindowOperatorPresence?) -> (target: WindowOperatorPresence.Target, button: AgentStatusIconButton)? {
-        guard let target = presence.target, target.tabID == tabID, lookup(target.windowID) === presence else { return nil }
-        let here = presence.state == "here"
-        let button = AgentStatusIconButton(systemImage: here ? "person.fill" : "person.slash", isActive: here) {
-            guard presence.target == target, lookup(target.windowID) === presence else { return }
-            presence.setHere(!here)
-        }
-        return (target, button)
+    static func countdown(_ remaining: Duration?) -> String {
+        remaining.map { "Away in \(max(1, Int(($0 / .seconds(60)).rounded(.up)))) min" } ?? "Until you set Away"
     }
 
-    private func announce(_ target: WindowOperatorPresence.Target) {
-        Task { @MainActor in
-            guard presence.target == target else { return }
-            let wake = await presence.announce()
-            guard presence.target == target, wake != "stale" else { return }
-            noWakeGeneration = wake == "busy" ? presence.generation : nil
+    private func announce(_ state: OperatorPresenceState, _ shown: Presentation) {
+        shown.perform { presence in
+            let deliver = presence.beginAnnouncement(state)
+            Task { @MainActor in
+                let result = await deliver()
+                guard presence.target == shown.target else { return }
+                feedback = switch result {
+                case "started": "Announced"
+                case "busy": "Chat busy"
+                case "unconfirmed": "Announcement not confirmed"
+                default: "Announcement unavailable"
+                }
+            }
         }
     }
 }

@@ -765,10 +765,18 @@ extension CodexAgentModeCoordinator {
             setRunningStatus("Sending message…", source: .transport, session: session, urgent: true)
             switch dispatchPlan {
             case .start:
-                let hookGateDispatchOwnerToken = isSelfNote ? nil : try await gateFirstTurnForProjectHooks(
-                    session: session,
-                    controller: controller
-                )
+                let hookGateDispatchOwnerToken: UUID?
+                if isSelfNote {
+                    hookGateDispatchOwnerToken = nil
+                } else if announcing {
+                    // An announcement never waits for, or asks for, a hook decision.
+                    guard let interactions, let origin = providerLaunchInput?.origin else { throw CancellationError() }
+                    hookGateDispatchOwnerToken = try await interactions.gateFirstTurnForProjectHooks(
+                        command: origin, controller: controller, executionCWD: nil
+                    )
+                } else {
+                    hookGateDispatchOwnerToken = try await gateFirstTurnForProjectHooks(session: session, controller: controller)
+                }
                 var dispatched = false
                 do {
                     defer {
@@ -831,6 +839,7 @@ extension CodexAgentModeCoordinator {
                                   ownsPhysicalSendAfterProof(allowSelfNote: false) else { throw CancellationError() }
                         }
                         let proof = await linkExecutionRuntime?.agentSessionLinkProveProviderInput(for: session, claim: monitoring?.claim)
+                        if announcing, await providerLaunchInput?.dispatchFence?.revalidate?() == false { throw CancellationError() }
                         guard ownsPhysicalSendAfterProof(allowSelfNote: isSelfNote)
                         else { throw CancellationError() }
                         // Read proof can suspend after acquisition. Assert the same frozen switch
@@ -855,13 +864,15 @@ extension CodexAgentModeCoordinator {
                         let receipt: CodexTurnStartReceipt
                         do {
                             let released: AgentSessionLinkProviderInputRelease.ReleasedDispatchContext? = if announcing {
-                                .operatorAnnouncement
+                                providerLaunchInput?.dispatchObservation?.announcement.map(
+                                    AgentSessionLinkProviderInputRelease.ReleasedDispatchContext.operatorAnnouncement
+                                )
                             } else if isSelfNote {
                                 nil
                             } else {
                                 proof.flatMap { linkExecutionRuntime?.agentSessionLinkHandoffProviderInput(for: session, dispatchID: promptDispatchID, claim: monitoring?.claim, proof: $0) }
                             }
-                            guard released?.mustAbortDispatch != true else {
+                            guard released?.mustAbortDispatch != true, !announcing || released != nil else {
                                 if let noteDispatchID {
                                     releaseParkedNoteBeforeDispatch(noteDispatchID)
                                 }
@@ -890,12 +901,13 @@ extension CodexAgentModeCoordinator {
                                 }
                                 let baseline = released.retryText(
                                     text, baseline: releasedMonitoringClaim,
-                                    operatorHere: linkExecutionRuntime.operatorIsHere(for: session, dispatchID: promptDispatchID),
+                                    operatorPresence: linkExecutionRuntime.operatorPresence(for: session, dispatchID: promptDispatchID),
                                     tabNamingCue: linkExecutionRuntime.tabNamingCue(for: session, dispatchID: promptDispatchID)
                                 )
                                 let retry = parkedNote.map { $0.frame + "\n\n" + baseline } ?? baseline
                                 return oracleAwareness?.decorating(retry) ?? retry
                             }
+                            if announcing { providerLaunchInput?.dispatchObservation?.confirmDispatch() }
                             session.oracleBackgroundAwareness.accept(oracleAwareness)
                         } catch {
                             if let noteDispatchID {

@@ -119,6 +119,7 @@ public struct AgentTranscriptActivity: Codable, Identifiable, Sendable, Equatabl
     /// fields above: the summary extraction reads it before the activity is trimmed.
     public var recoveryDiagnostic: AgentTranscriptRecoveryDiagnostic?
     public var quietCheckInWakeID: UUID?
+    package var operatorPresenceReceipt: OperatorPresenceAnnouncement?
 
     public init(
         id: UUID,
@@ -194,13 +195,14 @@ public struct AgentTranscriptActivity: Codable, Identifiable, Sendable, Equatabl
         laneUpdateDisplayAttribution = item.laneUpdateDisplayAttribution?.validated
         recoveryDiagnostic = item.recoveryDiagnostic
         quietCheckInWakeID = item.quietCheckInWakeID
+        operatorPresenceReceipt = item.operatorPresenceReceipt
         // The activity is the authoritative carrier once inside a turn: re-key the record
         // to this activity so sequence rewrites at append time cannot desync it.
         recoveryDiagnostic?.align(to: id, timestamp: timestamp, sequenceIndex: sequenceIndex)
     }
 
     public func toItem(text overrideText: String? = nil, isStreaming overrideStreaming: Bool? = nil) -> AgentChatItem {
-        AgentChatItem(
+        var item = AgentChatItem(
             id: id,
             timestamp: timestamp,
             kind: itemKind,
@@ -228,13 +230,15 @@ public struct AgentTranscriptActivity: Codable, Identifiable, Sendable, Equatabl
             recoveryDiagnostic: recoveryDiagnostic,
             quietCheckInWakeID: quietCheckInWakeID
         )
+        item.operatorPresenceReceipt = operatorPresenceReceipt
+        return item
     }
 
     private enum CodingKeys: String, CodingKey {
         case id, timestamp, sequenceIndex, role, itemKind, text, attachments, taggedFileAttachments
         case workflow, codexGoalMode, isLocalControlPlaneEcho, isStreaming, toolExecution, reasoning
         case isSubstantiveAssistant, sealsAssistantBoundary, userInputOrigin, delegationDecisionBatch, crossSessionAttribution, externalInputMetadata
-        case laneUpdateDisplayAttribution, recoveryDiagnostic, quietCheckInWakeID
+        case laneUpdateDisplayAttribution, recoveryDiagnostic, quietCheckInWakeID, operatorPresenceReceipt
     }
 
     public init(from decoder: Decoder) throws {
@@ -262,6 +266,7 @@ public struct AgentTranscriptActivity: Codable, Identifiable, Sendable, Equatabl
         laneUpdateDisplayAttribution = try c.decodeIfPresent(AgentLaneUpdateDisplayAttribution.self, forKey: .laneUpdateDisplayAttribution)?.validated
         recoveryDiagnostic = try c.decodeIfPresent(AgentTranscriptRecoveryDiagnostic.self, forKey: .recoveryDiagnostic)
         quietCheckInWakeID = try? c.decodeIfPresent(UUID.self, forKey: .quietCheckInWakeID)
+        operatorPresenceReceipt = try? c.decode(OperatorPresenceAnnouncement.self, forKey: .operatorPresenceReceipt)
     }
 
     package static func defaultRole(for item: AgentChatItem) -> AgentTranscriptActivityRole {

@@ -1,31 +1,525 @@
 import AppKit
 import Combine
 import RepoPromptAgentRuntime
+import RepoPromptAIContracts
 import RepoPromptDomainRuntime
+import RepoPromptSettingsCore
+
+struct OperatorPresencePreferences: Equatable {
+    enum Scope: String { case overseersAndOptedIn, optedInOnly }
+    enum Mode: String, CaseIterable { case auto, on, off }
+
+    static let scopeKey = "agentModeOperatorPresenceScope"
+    static let inactivityKey = "agentModeOperatorPresenceInactivityMinutes"
+    static let announcesAwayKey = "agentModeOperatorPresenceAnnounceAutomaticAway"
+    static let sessionModesKey = "agentModeOperatorPresenceSessionModes"
+    static let defaultInactivityMinutes = 25
+
+    let enabled: Bool
+    let scope: Scope
+    /// Nil means Never.
+    let inactivityMinutes: Int?
+    let announcesAway: Bool
+
+    init(_ defaults: UserDefaults) {
+        enabled = defaults.bool(forKey: SettingKeys.agentModeOperatorPresenceEnabled)
+        scope = Scope(rawValue: defaults.string(forKey: Self.scopeKey) ?? "") ?? .overseersAndOptedIn
+        let minutes = Self.normalizedMinutes(defaults.object(forKey: Self.inactivityKey) as? Int)
+        inactivityMinutes = minutes == 0 ? nil : minutes
+        announcesAway = defaults.bool(forKey: Self.announcesAwayKey)
+    }
+
+    static func normalizedMinutes(_ stored: Int?) -> Int {
+        guard let stored, stored == 0 || OperatorPresenceAnnouncement.inactivityMinutes.contains(stored) else { return defaultInactivityMinutes }
+        return stored
+    }
+
+    /// Nil when stored data is not a mode map. It is never replaced, and no chat shares presence.
+    static func sessionModes(in defaults: UserDefaults) -> [String: String]? {
+        guard let stored = defaults.object(forKey: sessionModesKey) else { return [:] }
+        return stored as? [String: String]
+    }
+}
 
 @MainActor
-final class WindowOperatorPresence: ObservableObject {
+protocol OperatorPresenceReading: AnyObject {
+    var state: String { get }
+}
+
+/// The one live presence owner. State belongs to an exact writer, not to the window showing it.
+/// It is informational: it grants nothing, and it is never persisted.
+@MainActor
+final class OperatorPresenceCoordinator {
+    typealias Endpoint = DomainAgentSessionLinkEndpointIdentity
+
+    /// Evidence for one current writer. It holds no window, host or session.
+    struct Carrier {
+        let writer: AgentSessionRuntimeStore.WriterIdentity
+        let endpoint: Endpoint
+        weak var runtime: AgentSessionLinkExecutionRuntime?
+        /// Canonical open-tab read for a writer that no pane presents. Nil when it is unknown.
+        var openTab: @MainActor () async -> (isOpen: Bool, revision: UInt64)? = { nil }
+        var stillCarriesOpenTab: @MainActor (UInt64) -> Bool = { _ in false }
+    }
+
+    enum Resolution {
+        case live(Carrier)
+        /// The claim may return unchanged. Suppress sharing but keep its deadline.
+        case suspended
+        case gone
+    }
+
+    @MainActor
+    final class Record: OperatorPresenceReading {
+        let carrier: Carrier
+        let sessionID: UUID
+        fileprivate let now: () -> ContinuousClock.Instant
+        fileprivate var isHere = false
+        fileprivate var lastActivity: ContinuousClock.Instant
+        fileprivate var deadline: ContinuousClock.Instant?
+        fileprivate(set) var generation: UInt64
+        fileprivate var timer: Task<Void, Never>?
+        fileprivate var occupancy: AnyCancellable?
+        fileprivate var outbound: Set<DomainAgentSessionLinkReference> = []
+        fileprivate var role: DomainAgentSessionLinkOutboundCommit?
+        fileprivate var parkable: [DomainAgentSessionLinkReference: AgentSessionLinkRuntimeBridge.ReferenceBookkeeping] = [:]
+        fileprivate var openTabRevision: UInt64?
+        /// The one unsettled announcement. Withdrawing it does not free the slot; settling does.
+        fileprivate(set) var pending: AgentRunDispatchObservation?
+
+        fileprivate init(_ carrier: Carrier, generation: UInt64, now: @escaping () -> ContinuousClock.Instant) {
+            self.carrier = carrier
+            self.generation = generation
+            self.now = now
+            sessionID = carrier.endpoint.sessionID
+            lastActivity = now()
+        }
+
+        deinit { timer?.cancel() }
+
+        fileprivate var isOverdue: Bool {
+            isHere && deadline.map { now() >= $0 } ?? false
+        }
+
+        /// An elapsed Here reads Away. Reading never settles it.
+        var state: String {
+            current.rawValue
+        }
+
+        fileprivate var current: OperatorPresenceState {
+            isHere && !isOverdue ? .here : .away
+        }
+    }
+
+    private let defaults: UserDefaults
+    private let now: () -> ContinuousClock.Instant
+    private let sleep: @Sendable (ContinuousClock.Instant) async throws -> Void
+    private let grantCommit: @MainActor (Endpoint) async -> DomainAgentSessionLinkOutboundCommit
+    private let customResolve: (@MainActor (UUID) -> Resolution)?
+    private weak var manager: WindowStatesManager?
+    private(set) var preferences: OperatorPresencePreferences
+    private var sessionModes: [String: String]?
+    private(set) var records: [UUID: Record] = [:]
+    fileprivate var windows: [UUID: Set<Int>] = [:]
+    fileprivate var presenters: [UUID: NSHashTable<WindowOperatorPresence>] = [:]
+    private var lastGeneration: UInt64 = 0
+    private var isAsleep = false
+    private var preferenceChanges: AnyCancellable?
+    private var observations: Set<AnyCancellable> = []
+    private var inputMonitor: Any?
+
+    init(
+        defaults: UserDefaults = .standard,
+        now: @escaping () -> ContinuousClock.Instant = { .now },
+        sleep: @escaping @Sendable (ContinuousClock.Instant) async throws -> Void = { try await ContinuousClock().sleep(until: $0) },
+        grantCommit: @escaping @MainActor (Endpoint) async -> DomainAgentSessionLinkOutboundCommit = {
+            await AgentSessionLinkRuntimeBridge.shared.authority.outboundGrantCommit(observerEndpoint: $0)
+        },
+        resolve: (@MainActor (UUID) -> Resolution)? = nil
+    ) {
+        self.defaults = defaults
+        self.now = now
+        self.sleep = sleep
+        self.grantCommit = grantCommit
+        customResolve = resolve
+        preferences = .init(defaults)
+        sessionModes = OperatorPresencePreferences.sessionModes(in: defaults)
+    }
+
+    func start(in manager: WindowStatesManager) {
+        self.manager = manager
+        preferenceChanges = NotificationCenter.default.publisher(for: UserDefaults.didChangeNotification, object: defaults)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in MainActor.assumeIsolated { self?.preferencesChanged() } }
+        if preferences.enabled { activate() }
+    }
+
+    func preferencesChanged() {
+        let old = preferences
+        preferences = .init(defaults)
+        guard preferences != old else { return }
+        guard preferences.enabled == old.enabled else { return preferences.enabled ? activate() : deactivate() }
+        for record in records.values {
+            if !preferences.announcesAway { withdrawAutomatic(record) }
+            reconcile(record)
+            guard record.isHere, !settleIfOverdue(record) else { continue }
+            schedule(record)
+            settleIfOverdue(record)
+        }
+    }
+
+    private func activate() {
+        guard let manager else { return }
+        manager.agentRuntimeStore.writerRunStateChanges.sink { [weak self] ids in
+            MainActor.assumeIsolated { ids.forEach { self?.refresh($0) } }
+        }.store(in: &observations)
+        GlobalSettingsStore.shared.automaticWakePauseChanges.sink { [weak self] paused in
+            MainActor.assumeIsolated { self?.automaticWakePauseChanged(paused) }
+        }.store(in: &observations)
+        let workspace = NSWorkspace.shared.notificationCenter
+        workspace.publisher(for: NSWorkspace.willSleepNotification).map { _ in true }
+            .merge(with: workspace.publisher(for: NSWorkspace.didWakeNotification).map { _ in false })
+            .sink { [weak self] asleep in MainActor.assumeIsolated { self?.systemSleepChanged(asleep) } }
+            .store(in: &observations)
+        inputMonitor = NSEvent.addLocalMonitorForEvents(
+            matching: [.keyDown, .leftMouseDown, .rightMouseDown, .otherMouseDown, .scrollWheel]
+        ) { [weak self] event in
+            MainActor.assumeIsolated { self?.noteInput(event) }
+            return event
+        }
+        manager.allWindows.forEach { $0.refreshOperatorPresence() }
+        let sessions = manager.agentRuntimeStore.retainedExecutionHosts.flatMap(\.scope.sessions.values)
+        Set(sessions.compactMap(\.activeAgentSessionID)).forEach(refresh)
+    }
+
+    private func deactivate() {
+        observations.removeAll()
+        inputMonitor.map(NSEvent.removeMonitor)
+        inputMonitor = nil
+        Array(records.keys).forEach(drop)
+        manager?.allWindows.forEach { $0.operatorPresence.clear() }
+    }
+
+    func uniqueWindow(for sessionID: UUID) -> Int? {
+        guard let ids = windows[sessionID], ids.count == 1 else { return nil }
+        return ids.first
+    }
+
+    // MARK: Eligibility
+
+    static func supports(_ session: AgentTabSession) -> Bool {
+        let agent = session.selectedAgent
+        return agent == .codexExec || agent.usesClaudeNativeRuntime || agent.acpProviderID != nil
+    }
+
+    private func resolve(_ sessionID: UUID) -> Resolution {
+        if let customResolve { return customResolve(sessionID) }
+        guard let manager, !manager.isTerminating else { return .gone }
+        switch manager.agentRuntimeStore.resolveWriter(sessionID: sessionID) {
+        case .unavailable(.bindingTransition): return .suspended
+        case .conflicting, .unavailable: return .gone
+        case let .unique(writer):
+            guard Self.supports(writer.session) else { return .gone }
+            let tabID = writer.session.tabID
+            guard let activation = writer.currentCanonicalHost?.workspaceActivation,
+                  let runtime = writer.scope.linkExecution, runtime.commands.isAvailable(),
+                  let endpoint = runtime.agentSessionLinkObserverEndpoint(tabID: tabID), runtime.admit(endpoint: endpoint) != nil
+            else { return .suspended }
+            return .live(.init(writer: writer.identity, endpoint: endpoint, runtime: runtime, openTab: { [weak activation] in
+                await activation?.authority.agentCarrierPlacement(
+                    .init(workspaceID: endpoint.workspaceID, contextID: tabID), sessionID: sessionID
+                ).map { ($0.placement == .openTab, $0.workspaceRevision) }
+            }, stillCarriesOpenTab: { [weak activation] revision in
+                activation?.stillCarriesOpenTab(tabID: tabID, sessionID: sessionID, provenAt: revision) == true
+            }))
+        }
+    }
+
+    /// One changed writer. A replacement always starts Away.
+    func refresh(_ sessionID: UUID) {
+        guard preferences.enabled else { return }
+        switch resolve(sessionID) {
+        case .suspended: break
+        case .gone: drop(sessionID)
+        case let .live(carrier):
+            if let record = records[sessionID], record.carrier.writer == carrier.writer, record.carrier.endpoint == carrier.endpoint {
+                proveOpenTabIfHidden(record)
+            } else {
+                drop(sessionID)
+                let record = Record(carrier, generation: nextGeneration(), now: now)
+                records[sessionID] = record
+                if let props = carrier.runtime?.scope?.presentation.monitorProps(for: carrier.endpoint) {
+                    outboundLinksChanged(props, endpoint: carrier.endpoint)
+                }
+                proveOpenTabIfHidden(record)
+            }
+        }
+        publish(sessionID)
+    }
+
+    private func drop(_ sessionID: UUID) {
+        records.removeValue(forKey: sessionID).map(endSharing)
+    }
+
+    /// Also stops an unwritten Away message, which `set` alone would let through.
+    private func endSharing(_ record: Record) {
+        record.pending?.withdraw()
+        set(.away, record)
+    }
+
+    fileprivate func isLive(_ record: Record) -> Bool {
+        guard preferences.enabled, records[record.sessionID] === record, case let .live(carrier) = resolve(record.sessionID),
+              carrier.writer == record.carrier.writer, carrier.endpoint == record.carrier.endpoint else { return false }
+        return isPresented(record) || record.openTabRevision.map(carrier.stillCarriesOpenTab) == true
+    }
+
+    private func isPresented(_ record: Record) -> Bool {
+        presenters[record.sessionID]?.allObjects.isEmpty == false
+    }
+
+    fileprivate func proveOpenTabIfHidden(_ record: Record) {
+        guard !isPresented(record), record.openTabRevision.map(record.carrier.stillCarriesOpenTab) != true else { return }
+        Task { [weak self, weak record] in
+            guard let self, let record, !isPresented(record) else { return }
+            _ = await proveOpenTab(record)
+            publish(record.sessionID)
+        }
+    }
+
+    private func proveOpenTab(_ record: Record) async -> Bool {
+        let proof = await record.carrier.openTab()
+        guard records[record.sessionID] === record else { return false }
+        record.openTabRevision = proof?.isOpen == true ? proof?.revision : nil
+        // Unknown evidence only suppresses. A closed or stashed tab withdraws this Here.
+        if proof?.isOpen == false, !isPresented(record) { endSharing(record) }
+        return record.openTabRevision != nil
+    }
+
+    /// Nil when stored data cannot be interpreted. Such a chat never shares.
+    func mode(for sessionID: UUID) -> OperatorPresencePreferences.Mode? {
+        guard let sessionModes else { return nil }
+        return sessionModes[sessionID.uuidString].map(OperatorPresencePreferences.Mode.init) ?? .auto
+    }
+
+    fileprivate func setMode(_ mode: OperatorPresencePreferences.Mode, _ record: Record) {
+        guard isLive(record), mode != self.mode(for: record.sessionID) else { return }
+        sessionModes = OperatorPresencePreferences.sessionModes(in: defaults)
+        guard sessionModes != nil else { return publish(record.sessionID) }
+        sessionModes?[record.sessionID.uuidString] = mode == .auto ? nil : mode.rawValue
+        defaults.set(sessionModes, forKey: OperatorPresencePreferences.sessionModesKey)
+        reconcile(record)
+        publish(record.sessionID)
+    }
+
+    private func participates(_ record: Record) -> Bool {
+        switch mode(for: record.sessionID) {
+        case .on: true
+        case .off, nil: false
+        case .auto:
+            preferences.scope == .overseersAndOptedIn
+                && (record.role?.withLiveGrant { true } == true || record.parkable.contains { isParked($0.key, $0.value) })
+        }
+    }
+
+    func shares(_ record: Record) -> Bool {
+        participates(record) && isLive(record)
+    }
+
+    private func reconcile(_ record: Record) {
+        if !participates(record) { endSharing(record) }
+    }
+
+    /// Monitor projections only say when to ask again. The link authority decides the role.
+    func outboundLinksChanged(_ props: AgentMonitorPillProps, endpoint: Endpoint) {
+        let outbound = Set(props.outbound.map { DomainAgentSessionLinkReference(linkID: $0.linkID, generation: $0.generation) })
+        guard let record = records[endpoint.sessionID], record.carrier.endpoint == endpoint, record.outbound != outbound else { return }
+        record.outbound = outbound
+        Task { [weak self, weak record, grantCommit] in
+            let commit = await grantCommit(endpoint)
+            guard let self, let record, records[record.sessionID] === record, record.outbound == outbound else { return }
+            record.role = commit
+            if commit.withLiveGrant({ true }) == true {
+                let bookkeeping = AgentSessionLinkRuntimeBridge.shared.bookkeepingByReference
+                record.parkable = Dictionary(uniqueKeysWithValues: outbound.compactMap { reference in
+                    bookkeeping[reference].flatMap { $0.observerEndpoint == endpoint ? (reference, $0) : nil }
+                })
+            }
+            reconcile(record)
+            publish(record.sessionID)
+        }
+    }
+
+    /// A switch or close parks a live link before revoking it. Honor only that exact parked reference
+    /// while its peer is still open and any scoped consent stands. This never resumes a link.
+    private func isParked(
+        _ reference: DomainAgentSessionLinkReference, _ link: AgentSessionLinkRuntimeBridge.ReferenceBookkeeping
+    ) -> Bool {
+        let bridge = AgentSessionLinkRuntimeBridge.shared
+        let peer = link.targetEndpoint
+        guard let token = link.token, let generation = link.assertionGeneration,
+              bridge.launchCoordinator?.parkedReference(for: link.pair, token: token, assertedAt: generation) == reference,
+              let lane = records[peer.sessionID], lane.carrier.endpoint == peer, isLive(lane)
+        else { return false }
+        return link.pair.sourceScopeID.map {
+            bridge.delegationScopes.linkConsent.permits(
+                scopeID: $0, observer: link.pair.observerSessionID, target: link.pair.targetSessionID, at: Date()
+            )
+        } ?? true
+    }
+
+    // MARK: State and time
+
+    func sample(_ session: AgentTabSession) -> OperatorPresenceState? {
+        guard let id = session.activeAgentSessionID, let record = records[id],
+              record.carrier.endpoint.tabID == session.tabID, shares(record) else { return nil }
+        return record.current
+    }
+
+    fileprivate func set(_ state: OperatorPresenceState, _ record: Record) {
+        guard state == .away || shares(record) else { return }
+        if record.pending?.announcement?.state != state { record.pending?.withdraw() }
+        let changed = record.current != state || (state == .away && record.isHere)
+        // Away outranks any composer submission already in flight, even when repeated.
+        if changed || state == .away { record.generation = nextGeneration() }
+        record.isHere = state == .here
+        if record.isHere {
+            record.lastActivity = now()
+            schedule(record)
+        } else {
+            record.timer?.cancel()
+            (record.timer, record.deadline, record.occupancy) = (nil, nil, nil)
+        }
+        if changed { publish(record.sessionID) }
+    }
+
+    /// Later activity only moves the deadline; the one sleeper checks it again when it wakes.
+    private func schedule(_ record: Record) {
+        let previous = record.deadline
+        record.deadline = preferences.inactivityMinutes.map { record.lastActivity.advanced(by: .seconds($0 * 60)) }
+        guard let deadline = record.deadline else {
+            record.timer?.cancel()
+            (record.timer, record.occupancy) = (nil, nil)
+            return
+        }
+        if record.occupancy == nil, let session = record.carrier.runtime?.sessions[record.carrier.endpoint.tabID] {
+            // A blocker that changes after the deadline must not turn a late expiry into a message.
+            record.occupancy = session.monitorReadinessChangePublisher.merge(with: session.operatorPresenceOccupancySignal)
+                .sink { [weak self, weak record] in MainActor.assumeIsolated { _ = record.map { self?.settleIfOverdue($0) } } }
+        }
+        if record.timer != nil, let previous, previous <= deadline { return }
+        record.timer?.cancel()
+        record.timer = Task { [weak self, weak record, sleep] in
+            while let next = record?.deadline {
+                do { try await sleep(next) } catch { return }
+                guard !Task.isCancelled, let self, let record else { return }
+                if record.isOverdue { return expire(record) }
+            }
+        }
+    }
+
+    private func expire(_ record: Record) {
+        let minutes = preferences.announcesAway && !isAsleep && !GlobalSettingsStore.shared.automaticWakesPaused()
+            ? preferences.inactivityMinutes : nil
+        record.timer = nil // This runs on that task; cancelling it would refuse the message below.
+        set(.away, record)
+        guard let minutes else { return }
+        let deliver = beginAnnouncement(.away, origin: .inactivity(minutes: minutes), record)
+        Task { _ = await deliver() }
+    }
+
+    @discardableResult
+    private func settleIfOverdue(_ record: Record) -> Bool {
+        guard record.isOverdue else { return false }
+        set(.away, record)
+        return true
+    }
+
+    func systemSleepChanged(_ asleep: Bool) {
+        isAsleep = asleep
+        if !asleep { records.values.forEach { settleIfOverdue($0) } }
+    }
+
+    func automaticWakePauseChanged(_ paused: Bool) {
+        if paused { records.values.forEach(withdrawAutomatic) }
+    }
+
+    private func withdrawAutomatic(_ record: Record) {
+        if case .inactivity = record.pending?.announcement?.origin { record.pending?.withdraw() }
+    }
+
+    private func noteInput(_ event: NSEvent) {
+        // Scroll momentum is not input.
+        guard event.type != .scrollWheel || event.momentumPhase.isEmpty && (event.scrollingDeltaX != 0 || event.scrollingDeltaY != 0),
+              let proxy = event.window?.delegate as? InterceptingWindowDelegateProxy,
+              let window = proxy.windowState ?? proxy.host?.state else { return }
+        window.operatorPresence.record.map(noteActivity)
+    }
+
+    /// Renews a current Here. Activity alone never turns Away into Here.
+    private func noteActivity(_ record: Record) {
+        guard record.isHere, !settleIfOverdue(record) else { return }
+        record.lastActivity = now()
+        schedule(record)
+    }
+
+    private func nextGeneration() -> UInt64 {
+        lastGeneration += 1
+        return lastGeneration
+    }
+
+    private func publish(_ sessionID: UUID) {
+        presenters[sessionID]?.allObjects.forEach { $0.objectWillChange.send() }
+    }
+
+    // MARK: Announcement
+
+    /// Checks idleness and reserves now; the returned step launches. Busy never retries.
+    func beginAnnouncement(
+        _ state: OperatorPresenceState, origin: OperatorPresenceAnnouncement.Origin, _ record: Record
+    ) -> @MainActor () async -> String {
+        guard shares(record), let runtime = record.carrier.runtime else { return { "unavailable" } }
+        guard record.pending == nil else { return { "busy" } }
+        let (pending, deliver) = runtime.beginOperatorAnnouncement(
+            .init(state: state, origin: origin), endpoint: record.carrier.endpoint,
+            revalidate: { [weak self, weak record] in
+                guard let self, let record else { return false }
+                if isPresented(record) { return true }
+                return await proveOpenTab(record)
+            },
+            stillCurrent: { [weak self, weak record] in
+                record.map { $0.current == state && self?.shares($0) == true } ?? false
+            }
+        )
+        record.pending = pending
+        return {
+            defer { if record.pending === pending { record.pending = nil } }
+            return await deliver()
+        }
+    }
+}
+
+/// One window's observable view of the record for its displayed chat.
+@MainActor
+final class WindowOperatorPresence: ObservableObject, OperatorPresenceReading {
     struct Target: Equatable {
         let windowID: Int
         let workspaceID, tabID, sessionID, bindingGeneration: UUID
         let presentationGeneration: UInt64
     }
 
-    @MainActor
-    final class Index {
-        fileprivate var windows: [UUID: Set<Int>] = [:]
-
-        func uniqueWindow(for sessionID: UUID) -> Int? {
-            guard let ids = windows[sessionID], ids.count == 1 else { return nil }
-            return ids.first
-        }
-    }
-
     static var enabled: Bool {
         UserDefaults.standard.bool(forKey: SettingKeys.agentModeOperatorPresenceEnabled)
     }
 
-    static func lookup(sessionID: UUID) -> WindowOperatorPresence? {
+    /// Read-only. A displayed chat answers through its window; a hidden live writer through its record.
+    static func lookup(sessionID: UUID) -> (any OperatorPresenceReading)? {
+        let index = WindowStatesManager.shared.operatorPresenceIndex
+        guard enabled, let record = index.records[sessionID], index.shares(record) else { return nil }
+        return index.windows[sessionID] == nil ? record : displayed(sessionID: sessionID)
+    }
+
+    /// The v1 mutation surface reaches only a chat that exactly one unminimized window displays.
+    static func displayed(sessionID: UUID) -> WindowOperatorPresence? {
         guard enabled, let id = WindowStatesManager.shared.operatorPresenceIndex.uniqueWindow(for: sessionID),
               let presence = lookup(windowID: id), presence.target?.sessionID == sessionID else { return nil }
         return presence
@@ -34,7 +528,7 @@ final class WindowOperatorPresence: ObservableObject {
     static func lookup(windowID: Int) -> WindowOperatorPresence? {
         guard enabled, let window = WindowStatesManager.shared.indexedRegisteredWindow(withID: windowID),
               let pane = window.operatorPresence.pane, pane == window.agentModeViewModel.ui.transcript.snapshot.paneTarget,
-              window.displaysOperatorPane(pane) else { return nil }
+              window.nsWindow?.isMiniaturized == false, window.presentsOperatorPane(pane) else { return nil }
         return window.operatorPresence
     }
 
@@ -49,73 +543,113 @@ final class WindowOperatorPresence: ObservableObject {
         return native.isMiniaturized ? "minimized" : "not_displayed"
     }
 
-    private let index: Index
+    private let index: OperatorPresenceCoordinator
     private var display: (windowID: Int, sessionID: UUID)?
     private(set) weak var viewModel: AgentModeViewModel?
     fileprivate var pane: AgentTranscriptPaneTarget?
     @Published private(set) var target: Target?
-    private(set) var generation: UInt64 = 0
-    private let now: () -> ContinuousClock.Instant
-    private let sleep: @Sendable (ContinuousClock.Instant) async throws -> Void
-    private var expiry: Task<Void, Never>?
-    @Published private var deadline: ContinuousClock.Instant?
-    var state: String {
-        if let deadline, now() < deadline { "here" } else { "away" }
-    }
+    private var presentationGeneration: UInt64 = 0
 
-    init(
-        index: Index,
-        viewModel: AgentModeViewModel? = nil,
-        now: @escaping () -> ContinuousClock.Instant = { .now },
-        sleep: @escaping @Sendable (ContinuousClock.Instant) async throws -> Void = { try await ContinuousClock().sleep(until: $0) }
-    ) {
+    init(index: OperatorPresenceCoordinator, viewModel: AgentModeViewModel? = nil) {
         self.index = index
         self.viewModel = viewModel
-        self.now = now
-        self.sleep = sleep
     }
 
-    deinit { expiry?.cancel() }
+    fileprivate var record: OperatorPresenceCoordinator.Record? {
+        guard let target, let record = index.records[target.sessionID] else { return nil }
+        let endpoint = record.carrier.endpoint
+        return endpoint.tabID == target.tabID && endpoint.workspaceID == target.workspaceID
+            && endpoint.persistentBindingGeneration == target.bindingGeneration ? record : nil
+    }
 
+    var state: String {
+        record?.state ?? OperatorPresenceState.away.rawValue
+    }
+
+    var generation: UInt64 {
+        record?.generation ?? 0
+    }
+
+    /// Nil when Here has no deadline.
+    var remaining: Duration? {
+        record.flatMap { record in record.deadline.map { record.now().duration(to: $0) } }
+    }
+
+    var isEligible: Bool {
+        record.map(index.isLive) ?? false
+    }
+
+    var participates: Bool {
+        record.map(index.shares) ?? false
+    }
+
+    /// Nil when the stored choice cannot be interpreted.
+    var mode: OperatorPresencePreferences.Mode? {
+        target.flatMap { index.mode(for: $0.sessionID) }
+    }
+
+    func setMode(_ mode: OperatorPresencePreferences.Mode) {
+        if let record { index.setMode(mode, record) }
+    }
+
+    /// Ends this presentation. The writer keeps its state and deadline.
     func clear() {
+        removeDisplay()
+        guard let sessionID = target?.sessionID else { return }
+        pane = nil
+        target = nil
+        index.presenters[sessionID]?.remove(self)
+        guard index.presenters[sessionID]?.allObjects.isEmpty != false else { return }
+        index.presenters[sessionID] = nil
+        index.records[sessionID].map(index.proveOpenTabIfHidden)
+    }
+
+    private func removeDisplay() {
         guard let display else { return }
         index.windows[display.sessionID]?.remove(display.windowID)
         if index.windows[display.sessionID]?.isEmpty == true { index.windows[display.sessionID] = nil }
         self.display = nil
-        pane = nil
-        target = nil
-        setHere(false)
+    }
+
+    private func addDisplay(windowID: Int, sessionID: UUID) {
+        removeDisplay()
+        display = (windowID, sessionID)
+        index.windows[sessionID, default: []].insert(windowID)
     }
 
     /// Shared transcript readers count toward ambiguity but do not acquire a writable target.
     func indexDisplay(windowID: Int, sessionID: UUID) {
         clear()
-        display = (windowID, sessionID)
-        index.windows[sessionID, default: []].insert(windowID)
+        addDisplay(windowID: windowID, sessionID: sessionID)
     }
 
-    func install(windowID: Int, pane: AgentTranscriptPaneTarget) {
-        guard self.pane != pane else { return }
+    /// A minimized window keeps its pane but leaves the v1 display index.
+    func install(windowID: Int, pane: AgentTranscriptPaneTarget, isVisible: Bool = true) {
         guard let scope = pane.scope, let workspaceID = scope.owner.workspaceID, let binding = scope.binding,
               binding.workspaceID == workspaceID, binding.tabID == pane.tabID
-        else { clear()
-            return
+        else { return clear() }
+        if self.pane != pane {
+            clear()
+            presentationGeneration &+= 1
+            self.pane = pane
+            target = Target(
+                windowID: windowID,
+                workspaceID: workspaceID,
+                tabID: binding.tabID,
+                sessionID: binding.sessionID,
+                bindingGeneration: binding.generation,
+                presentationGeneration: presentationGeneration
+            )
+            let presenters = index.presenters[binding.sessionID] ?? .weakObjects()
+            presenters.add(self)
+            index.presenters[binding.sessionID] = presenters
         }
-        indexDisplay(windowID: windowID, sessionID: binding.sessionID)
-        generation &+= 1
-        self.pane = pane
-        target = Target(
-            windowID: windowID,
-            workspaceID: workspaceID,
-            tabID: binding.tabID,
-            sessionID: binding.sessionID,
-            bindingGeneration: binding.generation,
-            presentationGeneration: generation
-        )
+        if isVisible { addDisplay(windowID: windowID, sessionID: binding.sessionID) } else { removeDisplay() }
+        index.refresh(binding.sessionID)
     }
 
     func miniaturizationChanged(_ name: Notification.Name, redisplay: () -> Void) {
-        if name == NSWindow.didMiniaturizeNotification { clear() }
+        if name == NSWindow.didMiniaturizeNotification { removeDisplay() }
         if name == NSWindow.didDeminiaturizeNotification { redisplay() }
     }
 
@@ -136,7 +670,7 @@ final class WindowOperatorPresence: ObservableObject {
 
     func focusGained(userInitiated: Bool, autoHere: Bool, restoring: Bool, navigating: Bool) {
         guard userInitiated, autoHere, !restoring, !navigating, target != nil else { return }
-        renewHere()
+        setHere(true)
     }
 
     /// A claim can still be blocked or withdrawn. Never let its eventual result override a later Away.
@@ -145,35 +679,27 @@ final class WindowOperatorPresence: ObservableObject {
         setHere(true)
     }
 
+    /// Repeating Here only renews it, so an already reserved launch stays valid.
     func setHere(_ here: Bool) {
-        generation &+= 1
-        if here { return refreshHereDeadline() }
-        expiry?.cancel()
-        expiry = nil
-        deadline = nil
+        if let record { index.set(here ? .here : .away, record) }
     }
 
-    /// Focus and repeated Announce must not invalidate an already reserved launch.
-    func renewHere() {
-        if state == "here" { refreshHereDeadline() } else { setHere(true) }
+    /// Applies the state and checks idleness now. Run the returned step to launch.
+    func beginAnnouncement(_ state: OperatorPresenceState) -> @MainActor () async -> String {
+        guard let record else { return { "unavailable" } }
+        index.set(state, record)
+        return index.beginAnnouncement(state, origin: .window, record)
     }
 
-    private func refreshHereDeadline() {
-        guard target != nil else { return }
-        expiry?.cancel()
-        let end = now().advanced(by: .seconds(25 * 60))
-        deadline = end
-        expiry = Task { [weak self, sleep, generation] in
-            do { try await sleep(end) } catch { return }
-            guard !Task.isCancelled, let self, self.generation == generation else { return }
-            setHere(false)
-        }
+    func announce() async -> String {
+        guard let target, Self.displayed(sessionID: target.sessionID) === self else { return "stale" }
+        return await beginAnnouncement(.here)()
     }
 }
 
 extension WindowState {
-    fileprivate func displaysOperatorPane(_ pane: AgentTranscriptPaneTarget) -> Bool {
-        guard !isClosing, nsWindow?.isMiniaturized == false, agentModeViewModel.isAgentModeActive,
+    fileprivate func presentsOperatorPane(_ pane: AgentTranscriptPaneTarget) -> Bool {
+        guard !isClosing, nsWindow != nil, agentModeViewModel.isAgentModeActive,
               pane.sessionActivationGeneration == agentModeViewModel.sessionActivationGeneration,
               let scope = pane.scope, pane.owner == .owner(scope.owner), scope.owner.workspaceID == workspaceManager.activeWorkspaceID,
               let tabID = pane.tabID, tabID == promptManager.activeComposeTabID,
@@ -191,7 +717,7 @@ extension WindowState {
         readOnly: (tabID: UUID, transcript: AgentRunningSessionTranscript?)?,
         current: AgentWindowSessionProjection?
     ) {
-        guard WindowOperatorPresence.enabled, !isClosing, nsWindow?.isMiniaturized == false, agentModeViewModel.isAgentModeActive,
+        guard WindowOperatorPresence.enabled, !isClosing, let nsWindow, agentModeViewModel.isAgentModeActive,
               let tabID = promptManager.activeComposeTabID
         else { operatorPresence.clear()
             return
@@ -201,14 +727,15 @@ extension WindowState {
             guard let writer = transcript?.writerIdentity, writer.workspaceID == workspaceManager.activeWorkspaceID else { operatorPresence.clear()
                 return
             }
-            operatorPresence.indexDisplay(windowID: windowID, sessionID: writer.sessionID)
+            if nsWindow.isMiniaturized { operatorPresence.clear() }
+            else { operatorPresence.indexDisplay(windowID: windowID, sessionID: writer.sessionID) }
             return
         }
         let pane = incoming ?? agentModeViewModel.ui.transcript.snapshot.paneTarget
-        guard displaysOperatorPane(pane) else { operatorPresence.clear()
+        guard presentsOperatorPane(pane) else { operatorPresence.clear()
             return
         }
-        operatorPresence.install(windowID: windowID, pane: pane)
+        operatorPresence.install(windowID: windowID, pane: pane, isVisible: !nsWindow.isMiniaturized)
     }
 
     func operatorPresenceFocusGained(userInitiated: Bool) {
@@ -219,5 +746,76 @@ extension WindowState {
             restoring: hasUnfinishedRestoreExecution || windowStatesManager?.restoreCoordinator.isRestoreInProgress == true,
             navigating: isProcessingCommandQueue || workspaceManager.isSwitchingWorkspace
         )
+    }
+}
+
+extension AgentSessionLinkExecutionRuntime {
+    func operatorPresence(for session: TabSession, dispatchID: AgentSessionLinkPromptDispatchID) -> OperatorPresenceState? {
+        guard commands.isAvailable(), !dispatchID.isHeadlessRun, sessions[session.tabID] === session else { return nil }
+        return operatorPresenceOwner()?.sample(session)
+    }
+
+    /// Checks idleness now; `deliver` launches. A nil observation means nothing was admitted.
+    func beginOperatorAnnouncement(
+        _ event: OperatorPresenceAnnouncement, endpoint: DomainAgentSessionLinkEndpointIdentity,
+        revalidate: @escaping @MainActor () async -> Bool = { true }, stillCurrent: @escaping @MainActor () -> Bool
+    ) -> (AgentRunDispatchObservation?, deliver: @MainActor () async -> String) {
+        guard commands.isAvailable(), let command = admit(endpoint: endpoint), stillCurrent() else { return (nil, { "stale" }) }
+        let session = command.writer.session
+        let agent = session.selectedAgent
+        guard OperatorPresenceCoordinator.supports(session), session.pendingHandoff.providerSwitchDelivery == nil else {
+            return (nil, { "unavailable" })
+        }
+        let stop = AgentRunStartStopFence(session: session)
+        var attempt: AgentRunOwnership?
+        var placement: AgentSessionLinkHostMarkerPlacement?
+        let observation = AgentRunDispatchObservation(announcement: event) { [weak self] in
+            // A late confirmation may record history, but only on the binding that sent it.
+            guard let self, let placement, sessions[endpoint.tabID] === session,
+                  agentSessionLinkObserverEndpoint(tabID: endpoint.tabID) == endpoint else { return }
+            session.appendOperatorPresenceReceipt(event, placement: placement)
+            requestUIRefresh(tabID: endpoint.tabID, urgent: true)
+            scheduleSave(for: session)
+        }
+        func current() -> Bool {
+            !Task.isCancelled && !observation.isWithdrawn && command.isCurrent && stillCurrent() && session.selectedAgent == agent
+                && stop.permitsStart(of: session) && session.pendingHandoff.providerSwitchDelivery == nil
+        }
+        /// Before ownership transfers, repeat both idle gates. After transfer only our own
+        /// active attempt is allowed; new composer work, interactions and wakes still win.
+        func ready() -> Bool {
+            guard current(), !session.hasLinkedWakeDraft, !session.isComposerSubmissionInFlight,
+                  session.oversight.pendingAutoWake == nil, !session.oversight.autoWakeReevaluationOwed,
+                  !session.mcpFollowUpRunPending, session.waitingPrompt == nil,
+                  session.codexFallbackQueue.isEmpty, session.codexFallbackDispatchInFlight == nil,
+                  agentSessionLinkPeriodicPreparationIsUnblocked(session) else { return false }
+            if let attempt { return session.isCurrentRunAttemptForCurrentBinding(attempt) }
+            return session.activeRunOwnership == nil && agentSessionLinkAutoWakeRoute(session) == .idleFollowUp
+                && Self.agentSessionLinkPeriodicWakeSessionIsIdle(session)
+        }
+        guard ready() else { return (nil, current() ? { "busy" } : { "stale" }) }
+        placement = session.reserveHostMarkerPlacement()
+        let options = AgentDirectRunStartOptions(
+            skipsSlashExpansion: true, ignoresPendingHandoff: true, stopFence: stop,
+            externalInputFence: AgentDispatchFence(isOperatorAnnouncement: true, ready, revalidate: revalidate)
+        )
+        let recorder = AgentRunStartOutcomeRecorder(allowsStartup: ready, attemptStarted: { attempt = $0 })
+        recorder.dispatchObservation = observation
+        return (observation, { [self] in
+            let native = await startAgentRun(
+                command: command, initialMessage: "", directStartOptions: options,
+                startOutcome: recorder, providerSwitchPreparation: nil
+            )
+            if native != nil {
+                observation.finish()
+            } else if !recorder.outcome.didStart || attempt == nil {
+                return current() ? "unavailable" : "stale"
+            }
+            switch await observation.outcome() {
+            case .dispatched: return "started"
+            case .unconfirmed: return "unconfirmed"
+            case .queued, .notAttempted: return current() ? "unavailable" : "stale"
+            }
+        })
     }
 }

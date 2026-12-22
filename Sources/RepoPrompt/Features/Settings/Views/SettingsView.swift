@@ -826,7 +826,7 @@ enum SettingsTab: String, CaseIterable {
         case .experimental:
             [
                 "toolbar buttons", "interview", "re-prompt", "reprompt", "model router", "auto effort", "code maps", "computer use",
-                "command center", "@-mention", "mention menu", "operator presence", "auto-set presence", "here", "away"
+                "command center", "@-mention", "mention menu"
             ]
         case .telemetry:
             ["telemetry", "privacy", "crash", "diagnostics", "sentry"]
@@ -1190,6 +1190,7 @@ enum SettingsTab: String, CaseIterable {
             ]
         case .agentMode:
             [
+                "operator presence", "auto-set presence", "here", "away", "inactivity", "announce away",
                 "agent mode",
                 "overview",
                 "behavior",

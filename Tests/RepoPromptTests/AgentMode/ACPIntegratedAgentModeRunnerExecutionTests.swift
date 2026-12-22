@@ -522,6 +522,14 @@ final class ACPToolObservationCorrelationTests: XCTestCase {
 @MainActor
 final class ACPIntegratedAgentModeRunnerExecutionTests: XCTestCase {
     func testACPAnnouncementDispatchesOnPromptWriteBeforeTerminalFailure() async throws {
+        try await runACPAnnouncement(withdrawn: false)
+    }
+
+    func testACPAnnouncementWithdrawnBeforeWriteSendsNothing() async throws {
+        try await runACPAnnouncement(withdrawn: true)
+    }
+
+    private func runACPAnnouncement(withdrawn: Bool) async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -537,7 +545,8 @@ final class ACPIntegratedAgentModeRunnerExecutionTests: XCTestCase {
         )
         let session = try harness.makeBoundSession(agent: .devin)
         let origin = try harness.startCommand(for: session)
-        let observation = AgentRunDispatchObservation()
+        let observation = AgentRunDispatchObservation(announcement: .init(state: .here, origin: .window))
+        if withdrawn { observation.withdraw() }
         let recorder = AgentRunStartOutcomeRecorder()
         recorder.dispatchObservation = observation
         let launch = try AgentProviderLaunchInput(
@@ -550,6 +559,16 @@ final class ACPIntegratedAgentModeRunnerExecutionTests: XCTestCase {
         let controller = try XCTUnwrap(session.acpController)
         addTeardownBlock { await controller.shutdown() }
         let run = try XCTUnwrap(session.agentTask)
+        if withdrawn {
+            gate.release()
+            await run.value
+            observation.finish()
+            let outcome = await observation.outcome()
+            XCTAssertEqual(outcome, .notAttempted)
+            XCTAssertEqual(session.runState, .cancelled)
+            session.saveDebounceTask?.cancel()
+            return
+        }
         try await gate.waitUntilEntered()
         let dispatched = expectation(description: "Announce returns while session/prompt is held")
         Task {

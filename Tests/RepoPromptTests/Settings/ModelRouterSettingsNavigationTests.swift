@@ -34,10 +34,40 @@ final class ExperimentalSettingsNavigationTests: XCTestCase {
         XCTAssertTrue(SettingsTab.experimental.searchTags.contains("re-prompt"))
         XCTAssertTrue(SettingsTab.experimental.searchTags.contains("computer use"))
         XCTAssertTrue(SettingsTab.experimental.searchTags.contains("code maps"))
-        XCTAssertEqual(SettingsTab.allCases.filter { $0.searchTags.contains("operator presence") }, [.experimental])
+        for term in ["operator presence", "here", "away", "inactivity"] {
+            XCTAssertEqual(SettingsTab.allCases.filter { $0.searchTags.contains(term) }, [.agentMode], term)
+        }
     }
 
-    func testOperatorPresenceDefaultsOffAndReadsExistingPreferencesInExperimental() {
+    func testOperatorPresencePreferencesAreClosedAndNeverReplaceUnreadableChatModes() throws {
+        typealias Preferences = OperatorPresencePreferences
+        let suite = "OperatorPresencePreferencesTests"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        XCTAssertEqual(Preferences(defaults).inactivityMinutes, 25)
+        XCTAssertEqual(Preferences(defaults).scope, .overseersAndOptedIn)
+        XCTAssertFalse(Preferences(defaults).announcesAway)
+        for (stored, minutes) in [(5, 5), (10, 10), (15, 15), (25, 25), (45, 45), (60, 60), (0, nil), (7, 25), (-1, 25)] as [(Int, Int?)] {
+            defaults.set(stored, forKey: Preferences.inactivityKey)
+            XCTAssertEqual(Preferences(defaults).inactivityMinutes, minutes)
+        }
+        defaults.set("everyone", forKey: Preferences.scopeKey)
+        XCTAssertEqual(Preferences(defaults).scope, .overseersAndOptedIn)
+
+        let known = UUID(), unknown = UUID()
+        defaults.set([known.uuidString: "on", unknown.uuidString: "later"], forKey: Preferences.sessionModesKey)
+        let index = OperatorPresenceCoordinator(defaults: defaults)
+        XCTAssertEqual(index.mode(for: known), .on)
+        XCTAssertNil(index.mode(for: unknown))
+        XCTAssertEqual(index.mode(for: UUID()), .auto, "Another session never inherits On")
+        XCTAssertTrue(index.records.isEmpty)
+        defaults.set("damaged", forKey: Preferences.sessionModesKey)
+        let damaged = OperatorPresenceCoordinator(defaults: defaults)
+        XCTAssertNil(damaged.mode(for: known))
+        XCTAssertEqual(defaults.string(forKey: Preferences.sessionModesKey), "damaged")
+    }
+
+    func testOperatorPresenceDefaultsOffAndReadsExistingPreferences() {
         let defaults = UserDefaults.standard
         let enabledKey = "agentModeOperatorPresenceEnabled"
         let focusKey = "agentModeOperatorPresenceAutoHereOnFocus"
@@ -50,17 +80,17 @@ final class ExperimentalSettingsNavigationTests: XCTestCase {
 
         defaults.removeObject(forKey: enabledKey)
         defaults.removeObject(forKey: focusKey)
-        let fresh = ExperimentalSettingsView()
-        XCTAssertFalse(fresh.presenceEnabled)
+        let fresh = OperatorPresenceSettingsSection()
+        XCTAssertFalse(fresh.enabled)
         XCTAssertFalse(fresh.autoHereOnFocus)
         XCTAssertFalse(WindowOperatorPresence.enabled)
 
         defaults.set(true, forKey: focusKey)
-        let disabled = ExperimentalSettingsView()
+        let disabled = OperatorPresenceSettingsSection()
         XCTAssertTrue(disabled.autoHereOnFocus, "Disabling presence must retain the focus preference")
-        XCTAssertFalse(disabled.presenceEnabled)
+        XCTAssertFalse(disabled.enabled)
         defaults.set(true, forKey: enabledKey)
-        XCTAssertTrue(ExperimentalSettingsView().presenceEnabled)
+        XCTAssertTrue(OperatorPresenceSettingsSection().enabled)
         XCTAssertTrue(WindowOperatorPresence.enabled)
     }
 }

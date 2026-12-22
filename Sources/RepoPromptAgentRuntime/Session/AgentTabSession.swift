@@ -241,7 +241,11 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
         composerState.hasDraft || hasDraftIntake
     }
 
+    /// Occupancy edges that `monitorReadinessChangePublisher` omits. It carries no draft content.
+    package let operatorPresenceOccupancySignal = PassthroughSubject<Void, Never>()
+
     private func noteDraftOccupancyChanged() {
+        operatorPresenceOccupancySignal.send(())
         if oversight.pendingAutoWake != nil || oversight.autoWakeReevaluationOwed {
             onLinkedWakeComposerChange?(self)
         }
@@ -737,6 +741,9 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
                 || oldValue.autoWakeSnoozes != oversight.autoWakeSnoozes
             {
                 noteMonitorObservationInputsChanged()
+            }
+            if oldValue.autoWakeReevaluationOwed != oversight.autoWakeReevaluationOwed {
+                operatorPresenceOccupancySignal.send(())
             }
         }
     }

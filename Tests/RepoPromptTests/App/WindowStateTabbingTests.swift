@@ -1,6 +1,7 @@
 import AppKit
 import Combine
 import CoreSpotlight
+import os
 import RepoPromptAgentRuntime
 @testable import RepoPromptApp
 import RepoPromptDomainRuntime
@@ -626,67 +627,91 @@ final class WindowOperatorPresenceTests: XCTestCase {
     private let workspaceID = UUID()
     private let tabID = UUID()
 
+    private let suite = "WindowOperatorPresenceTests"
+    private var carriers: [UUID: OperatorPresenceCoordinator.Carrier] = [:]
+
+    override func tearDown() {
+        UserDefaults.standard.removePersistentDomain(forName: suite)
+        super.tearDown()
+    }
+
+    /// The newest pane for a session is also its live writer.
     private func pane(_ sessionID: UUID, generation: UUID = UUID()) -> AgentTranscriptPaneTarget {
         let owner = AgentWorkspaceSessionIndexStore.SessionIndexOwner(workspaceID: workspaceID, activationEpoch: 1)
         let binding = AgentPersistentSessionBindingIdentity(tabID: tabID, sessionID: sessionID, generation: generation, workspaceID: workspaceID)
+        carriers[sessionID] = .init(
+            writer: .init(
+                scopeID: workspaceID, incarnationID: tabID, workspaceID: workspaceID,
+                restoration: .init(bindingIdentity: binding, bindingTransitionGeneration: 1)
+            ),
+            endpoint: .init(
+                windowID: 1, workspaceID: workspaceID, tabID: tabID, sessionID: sessionID,
+                persistentBindingGeneration: generation, bindingTransitionGeneration: 1
+            ),
+            openTab: { (true, 1) }, stillCarriesOpenTab: { $0 == 1 }
+        )
         return .init(owner: .owner(owner), tabID: tabID, sessionActivationGeneration: 1, scope: .init(
             owner: owner, tabID: tabID, sessionIdentity: ObjectIdentifier(self), binding: binding, bindingTransitionGeneration: 1
         ))
     }
 
-    func testStatusPillTogglesTheDisplayedTabBetweenAwayAndHere() throws {
-        let presence = WindowOperatorPresence(index: .init())
-        defer { presence.clear() }
-        let pill = AgentOperatorPresencePill(presence: presence, tabID: tabID)
-        let lookup: @MainActor (Int) -> WindowOperatorPresence? = { $0 == 1 ? presence : nil }
-        XCTAssertNil(pill.presentation(lookup: lookup))
-        presence.install(windowID: 1, pane: pane(UUID()))
-        XCTAssertNil(AgentOperatorPresencePill(presence: presence, tabID: UUID()).presentation(lookup: lookup))
-
-        let away = try XCTUnwrap(pill.presentation(lookup: lookup)?.button)
-        XCTAssertEqual(away.systemImage, "person.slash")
-        XCTAssertFalse(away.isActive)
-        away.action()
-        XCTAssertEqual(presence.state, "here")
-        let here = try XCTUnwrap(pill.presentation(lookup: lookup)?.button)
-        XCTAssertEqual(here.systemImage, "person.fill")
-        XCTAssertTrue(here.isActive)
-        here.action()
-        XCTAssertEqual(presence.state, "away")
-        XCTAssertEqual(pill.presentation(lookup: lookup)?.button.systemImage, "person.slash")
+    private func makeIndex(
+        sharing sessions: UUID..., now: @escaping () -> ContinuousClock.Instant = { .now },
+        sleep: @escaping @Sendable (ContinuousClock.Instant) async throws -> Void = { try await ContinuousClock().sleep(until: $0) }
+    ) throws -> OperatorPresenceCoordinator {
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defaults.set(true, forKey: SettingKeys.agentModeOperatorPresenceEnabled)
+        defaults.set(Dictionary(uniqueKeysWithValues: sessions.map { ($0.uuidString, "on") }), forKey: OperatorPresencePreferences.sessionModesKey)
+        return .init(defaults: defaults, now: now, sleep: sleep) { [weak self] in
+            self?.carriers[$0].map(OperatorPresenceCoordinator.Resolution.live) ?? .gone
+        }
     }
 
-    func testStatusPillHidesWhenDisabledAndRejectsClicksAfterDisableOrRebind() throws {
-        let presence = WindowOperatorPresence(index: .init())
-        defer { presence.clear() }
+    func testStatusPillShowsAnExcludedChatAsOffAndRejectsStaleActions() throws {
         let session = UUID()
-        presence.install(windowID: 1, pane: pane(session))
+        let presence = try WindowOperatorPresence(index: makeIndex())
         let pill = AgentOperatorPresencePill(presence: presence, tabID: tabID)
         var displayed: WindowOperatorPresence? = presence
-        let lookup: @MainActor (Int) -> WindowOperatorPresence? = { _ in displayed }
-        let button = try XCTUnwrap(pill.presentation(lookup: lookup)?.button)
+        let lookup: @MainActor (Int) -> WindowOperatorPresence? = { $0 == 1 ? displayed : nil }
+        XCTAssertNil(pill.presentation(lookup: lookup))
+        presence.install(windowID: 1, pane: pane(session))
+        XCTAssertNil(AgentOperatorPresencePill(presence: presence, tabID: UUID()).presentation(lookup: lookup))
 
-        // Disabling the setting revokes lookup even before the window clears its target.
+        let excluded = try XCTUnwrap(pill.presentation(lookup: lookup))
+        XCTAssertEqual(excluded.status, "Off for this chat")
+        excluded.perform { $0.setHere(true) }
+        XCTAssertEqual(presence.state, "away")
+        excluded.perform { $0.setMode(.on) }
+        let shared = try XCTUnwrap(pill.presentation(lookup: lookup))
+        XCTAssertEqual(shared.status, "Away")
+        shared.perform { $0.setHere(true) }
+        XCTAssertEqual(pill.presentation(lookup: lookup)?.status, "Here")
+        XCTAssertEqual(AgentOperatorPresencePill.countdown(.seconds(61)), "Away in 2 min")
+        XCTAssertEqual(AgentOperatorPresencePill.countdown(nil), "Until you set Away")
+
         displayed = nil
         XCTAssertNil(pill.presentation(lookup: lookup))
-        button.action()
-        XCTAssertEqual(presence.state, "away")
-
+        shared.perform { $0.setHere(false) }
+        XCTAssertEqual(presence.state, "here", "A disabled or hidden pill cannot act")
         displayed = presence
         presence.install(windowID: 1, pane: pane(session))
-        button.action()
-        XCTAssertEqual(presence.state, "away", "An old button must not mark the replacement binding Here")
+        XCTAssertEqual(presence.state, "away", "A replacement binding starts Away")
+        shared.perform { $0.setHere(true) }
+        XCTAssertEqual(presence.state, "away", "An old popover must not mark the replacement binding Here")
+        carriers[session] = nil
+        XCTAssertNil(pill.presentation(lookup: lookup), "No writer, no control")
     }
 
-    func testClockReadsExpireAtRefreshedDeadlineWithoutWaitingForTimerDelivery() {
+    func testClockReadsExpireAtRefreshedDeadlineWithoutWaitingForTimerDelivery() throws {
         var now = ContinuousClock.now
-        let presence = WindowOperatorPresence(index: .init(), now: { now })
-        presence.install(windowID: 1, pane: pane(UUID()))
+        let session = UUID()
+        let presence = try WindowOperatorPresence(index: makeIndex(sharing: session, now: { now }))
+        presence.install(windowID: 1, pane: pane(session))
         XCTAssertEqual(presence.state, "away")
         presence.setHere(true)
         let generation = presence.generation
         now += .seconds(60)
-        presence.renewHere()
+        presence.setHere(true)
         XCTAssertEqual(presence.generation, generation, "Re-announcing must not cancel a reserved launch")
         now += .seconds(1499)
         XCTAssertEqual(presence.state, "here")
@@ -700,45 +725,80 @@ final class WindowOperatorPresenceTests: XCTestCase {
         presence.clear()
     }
 
-    func testClearingPresentationCancelsTheScheduledExpiry() async {
-        let now = ContinuousClock.now
-        let cancelled = expectation(description: "Expiry cancelled on teardown")
-        let presence = WindowOperatorPresence(index: .init(), now: { now }, sleep: { deadline in
-            XCTAssertEqual(deadline, now + .seconds(1500))
-            if Task.isCancelled { cancelled.fulfill() }
-            try Task.checkCancellation()
-        })
-        presence.install(windowID: 1, pane: pane(UUID()))
+    func testActivityKeepsOneSleeperAndDisablingCancelsIt() async throws {
+        let start = ContinuousClock.now
+        var now = start
+        let deadlines = OSAllocatedUnfairLock(initialState: [ContinuousClock.Instant]())
+        let session = UUID()
+        let index = try makeIndex(sharing: session, now: { now }) { deadline in
+            deadlines.withLock { $0.append(deadline) }
+            try await Task.sleep(for: .seconds(3600))
+        }
+        let presence = WindowOperatorPresence(index: index)
+        presence.install(windowID: 1, pane: pane(session))
         presence.setHere(true)
-        // Both mutations are synchronous on the main actor, before the task gets its turn.
-        presence.clear()
-        await fulfillment(of: [cancelled], timeout: 2)
-        XCTAssertNil(presence.target)
+        try await AsyncTestWait.waitUntil("the sleeper starts") { deadlines.withLock { $0 } == [start + .seconds(1500)] }
+        now += .seconds(60)
+        presence.setHere(true)
+        XCTAssertEqual(presence.remaining, .seconds(1500))
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defaults.set(5, forKey: OperatorPresencePreferences.inactivityKey)
+        index.preferencesChanged()
+        try await AsyncTestWait.waitUntil("a shorter interval, from the last activity, replaces the sleeper") {
+            deadlines.withLock { $0 } == [start + .seconds(1500), start + .seconds(360)]
+        }
+        now += .seconds(300)
+        defaults.set(60, forKey: OperatorPresencePreferences.inactivityKey)
+        index.preferencesChanged()
+        XCTAssertEqual(presence.state, "away", "A longer interval cannot revive an elapsed Here")
+        presence.setHere(true)
+        defaults.set(0, forKey: OperatorPresencePreferences.inactivityKey)
+        index.preferencesChanged()
+        now += .seconds(86400)
+        XCTAssertEqual(presence.state, "here", "Never keeps an unexpired Here")
+        XCTAssertNil(presence.remaining)
+        defaults.set(false, forKey: SettingKeys.agentModeOperatorPresenceEnabled)
+        index.preferencesChanged()
+        XCTAssertTrue(index.records.isEmpty)
     }
 
-    func testMinimizeRevokesTargetAndRestoreReindexesAway() {
-        let index = WindowOperatorPresence.Index()
-        let presence = WindowOperatorPresence(index: index)
+    func testMinimizeAndDetachKeepHereForTheSameWriterOnly() async throws {
+        var now = ContinuousClock.now
         let session = UUID()
+        let index = try makeIndex(sharing: session, now: { now })
+        let presence = WindowOperatorPresence(index: index)
         let original = pane(session)
         presence.install(windowID: 1, pane: original)
         presence.setHere(true)
-        let pending = presence.generation
+        now += .seconds(60)
         presence.miniaturizationChanged(NSWindow.didMiniaturizeNotification) { XCTFail("Minimize must not redisplay") }
-        XCTAssertNil(index.uniqueWindow(for: session))
-        XCTAssertNil(presence.target)
-        XCTAssertEqual(presence.state, "away")
+        XCTAssertNil(index.uniqueWindow(for: session), "The v1 mutation surface still reports minimized")
+        XCTAssertEqual(presence.state, "here")
         presence.miniaturizationChanged(NSWindow.didDeminiaturizeNotification) {
             presence.install(windowID: 1, pane: original)
         }
         XCTAssertEqual(index.uniqueWindow(for: session), 1)
-        presence.composerFinished(.submitted, manualGeneration: pending)
+        XCTAssertEqual(presence.remaining, .seconds(1440))
+
+        presence.clear()
+        let record = try XCTUnwrap(index.records[session])
+        XCTAssertFalse(index.shares(record), "A hidden writer shares nothing until its open tab is proven")
+        for _ in 0 ..< 100 where !index.shares(record) {
+            await Task.yield()
+        }
+        XCTAssertTrue(index.shares(record))
+        XCTAssertEqual(record.state, "here")
+        presence.install(windowID: 2, pane: original)
+        XCTAssertEqual(presence.remaining, .seconds(1440))
+        presence.install(windowID: 2, pane: pane(session))
         XCTAssertEqual(presence.state, "away")
+        XCTAssertFalse(index.shares(record))
     }
 
-    func testOnlyOptedInUserFocusRefreshesHere() {
-        let presence = WindowOperatorPresence(index: .init())
-        presence.install(windowID: 1, pane: pane(UUID()))
+    func testOnlyOptedInUserFocusRefreshesHere() throws {
+        let session = UUID()
+        let presence = try WindowOperatorPresence(index: makeIndex(sharing: session))
+        presence.install(windowID: 1, pane: pane(session))
         let original = presence.generation
         presence.focusGained(userInitiated: true, autoHere: false, restoring: false, navigating: false)
         presence.focusGained(userInitiated: true, autoHere: true, restoring: true, navigating: false)
@@ -774,21 +834,23 @@ final class WindowOperatorPresenceTests: XCTestCase {
         XCTAssertFalse(try WindowOperatorPresence.isUserFocus(key("`", .command), windowNumber: 2))
     }
 
-    func testDuplicateDisplayIsAmbiguousUntilReplacementOrTeardown() {
-        let index = WindowOperatorPresence.Index()
+    func testDuplicateDisplayIsAmbiguousUntilReplacementOrTeardown() throws {
+        let original = UUID(), replacement = UUID()
+        let index = try makeIndex(sharing: original, replacement)
         let first = WindowOperatorPresence(index: index)
         let second = WindowOperatorPresence(index: index)
-        let original = UUID(), replacement = UUID()
-        first.install(windowID: 1, pane: pane(original))
+        let shared = pane(original)
+        first.install(windowID: 1, pane: shared)
         XCTAssertEqual(index.uniqueWindow(for: original), 1)
         second.indexDisplay(windowID: 2, sessionID: original)
         XCTAssertNil(second.target, "Shared readers are not interactive presence targets")
         XCTAssertNil(index.uniqueWindow(for: original))
         second.clear()
         XCTAssertEqual(index.uniqueWindow(for: original), 1)
-        second.install(windowID: 2, pane: pane(original))
+        second.install(windowID: 2, pane: shared)
         XCTAssertNil(index.uniqueWindow(for: original))
         second.setHere(true)
+        XCTAssertEqual(first.state, "here", "Two windows on one writer share one state")
         second.install(windowID: 2, pane: pane(replacement))
         XCTAssertEqual(second.state, "away")
         XCTAssertEqual(index.uniqueWindow(for: original), 1)
@@ -800,9 +862,9 @@ final class WindowOperatorPresenceTests: XCTestCase {
         XCTAssertNil(second.target)
     }
 
-    func testOnlyAcceptedDirectInputRefreshesAndLateCompletionCannotUndoAwayOrRebind() {
-        let presence = WindowOperatorPresence(index: .init())
+    func testOnlyAcceptedDirectInputRefreshesAndLateCompletionCannotUndoAwayOrRebind() throws {
         let session = UUID()
+        let presence = try WindowOperatorPresence(index: makeIndex(sharing: session))
         let original = pane(session)
         presence.install(windowID: 1, pane: original)
         let initial = presence.generation

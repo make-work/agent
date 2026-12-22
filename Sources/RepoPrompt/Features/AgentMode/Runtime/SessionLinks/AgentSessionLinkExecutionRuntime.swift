@@ -90,7 +90,7 @@ final class AgentSessionLinkExecutionRuntime {
     var agentSessionLinkNextPromptInventoryHoldToken: UInt64 = 0
     var agentSessionLinkPassiveNoticesBySessionID: [UUID: AgentSessionLinkPassiveStatusNotices.Snapshot] = [:]
     let agentSessionLinkPromptClaimStore = AgentSessionLinkOutboundPromptClaimStore()
-    var operatorPresenceLookup: @MainActor (UUID) -> WindowOperatorPresence? = { WindowOperatorPresence.lookup(sessionID: $0) }
+    var operatorPresenceOwner: @MainActor () -> OperatorPresenceCoordinator? = { WindowStatesManager.shared.operatorPresenceIndex }
     var agentSessionLinkPeriodicObserverIsLive: (DomainAgentSessionLinkEndpointIdentity) -> Bool = {
         AgentSessionLinkRuntimeBridge.shared.isPeriodicWakeObserverLive(for: $0)
     }
@@ -152,6 +152,7 @@ final class AgentSessionLinkExecutionRuntime {
               let session = scope.sessions[endpoint.tabID],
               scope.presentation.storeMonitorProjection(props, for: endpoint)
         else { return }
+        operatorPresenceOwner()?.outboundLinksChanged(props, endpoint: endpoint)
         scope.presentation.oversightProjectionChanged(session)
     }
 

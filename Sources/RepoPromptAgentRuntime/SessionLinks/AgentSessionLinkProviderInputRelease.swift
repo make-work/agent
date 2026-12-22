@@ -1,6 +1,50 @@
 import Foundation
 import RepoPromptDomainRuntime
 
+package enum OperatorPresenceState: String, Codable {
+    case here, away
+
+    package func prefixing(_ text: String) -> String {
+        #"<operator_presence state="\#(rawValue)" />"# + "\n" + text
+    }
+}
+
+/// One immutable announcement. Its ID is also the ID of the transcript row that records it.
+package struct OperatorPresenceAnnouncement: Codable, Equatable {
+    package enum Origin: Codable, Equatable {
+        case window
+        case inactivity(minutes: Int)
+    }
+
+    package static let inactivityMinutes = [5, 10, 15, 25, 45, 60]
+    package static let receiptText = "Operator presence was announced."
+
+    package let id: UUID
+    package let state: OperatorPresenceState
+    package let origin: Origin
+
+    package init(id: UUID = UUID(), state: OperatorPresenceState, origin: Origin) {
+        self.id = id
+        self.state = state
+        self.origin = origin
+    }
+
+    /// Nil when persisted metadata does not describe an announcement this app can make.
+    package var receiptLabel: String? {
+        guard case let .inactivity(minutes) = origin else { return state == .here ? "Here · Announced" : "Away · Announced" }
+        guard state == .away, Self.inactivityMinutes.contains(minutes) else { return nil }
+        return "Away · Inactive for \(minutes) min"
+    }
+
+    fileprivate var tag: String {
+        let detail = switch origin {
+        case .window: #"scope="window""#
+        case let .inactivity(minutes): #"reason="inactivity" idle_minutes="\#(minutes)""#
+        }
+        return #"<operator_presence state="\#(state.rawValue)" announced="true" \#(detail) />"#
+    }
+}
+
 /// Proof is not release: callers must complete their existing stop/route fences after the await,
 /// then synchronously obtain this typed handoff and invoke the provider without an app-owned hop.
 @MainActor
@@ -268,8 +312,8 @@ package enum AgentSessionLinkProviderInputRelease {
             )
         }
 
-        private var operatorHere = false
-        private var announced = false
+        private var operatorPresence: OperatorPresenceState?
+        private var announcement: OperatorPresenceAnnouncement?
         private var tabNamingCue: String?
 
         package func withTabNamingCue(_ cue: String?) -> Self {
@@ -279,35 +323,36 @@ package enum AgentSessionLinkProviderInputRelease {
             return copy
         }
 
-        package func withOperatorHere() -> Self {
+        package func withOperatorPresence(_ state: OperatorPresenceState?) -> Self {
             var copy = self
-            copy.operatorHere = true
+            copy.operatorPresence = state
             return copy
         }
 
-        package static var operatorAnnouncement: Self {
+        package static func operatorAnnouncement(_ event: OperatorPresenceAnnouncement) -> Self {
             var result = Self(claim: nil, fragment: nil, mustAbortDispatch: false, disclosedLocalInputs: false)
-            result.announced = true
+            result.announcement = event
             return result
         }
 
         package func text(_ undecorated: String) -> String {
-            if announced { return #"<operator_presence state="here" announced="true" />"# }
-            return text(undecorated, fragment: fragment, operatorHere: operatorHere)
+            if let announcement { return announcement.tag }
+            return text(undecorated, fragment: fragment, operatorPresence: operatorPresence)
         }
 
         /// Keep the released quiet instruction, but resample presence and the live tab title.
         package func retryText(
-            _ undecorated: String, baseline: AgentSessionLinkOutboundPromptClaim?, operatorHere: Bool, tabNamingCue: String? = nil
+            _ undecorated: String, baseline: AgentSessionLinkOutboundPromptClaim?, operatorPresence: OperatorPresenceState?,
+            tabNamingCue: String? = nil
         ) -> String {
-            withTabNamingCue(tabNamingCue).text(undecorated, fragment: baseline?.fragment, operatorHere: operatorHere)
+            withTabNamingCue(tabNamingCue).text(undecorated, fragment: baseline?.fragment, operatorPresence: operatorPresence)
         }
 
-        private func text(_ undecorated: String, fragment: String?, operatorHere: Bool) -> String {
-            let prefix = operatorHere ? #"<operator_presence state="here" />"# + "\n" : ""
+        private func text(_ undecorated: String, fragment: String?, operatorPresence: OperatorPresenceState?) -> String {
             let composed = fragment.map { AgentSessionLinkPromptComposer.decorated(undecorated, fragment: $0) } ?? undecorated
             let naming = tabNamingCue.map { $0 + "\n" } ?? ""
-            return prefix + naming + composed + (periodicQuietInstruction ?? "")
+            let text = naming + composed + (periodicQuietInstruction ?? "")
+            return operatorPresence?.prefixing(text) ?? text
         }
 
         package func message(_ undecorated: AgentMessage) -> AgentMessage {

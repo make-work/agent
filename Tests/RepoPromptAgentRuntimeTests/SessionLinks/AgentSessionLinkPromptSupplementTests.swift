@@ -3156,6 +3156,45 @@ final class AgentSessionLinkPromptEligibilityTests: XCTestCase {
     }
 }
 
+extension AgentSessionLinkPromptEligibilityTests {
+    func testOperatorPresenceReceiptIsTypedLocalAndSurvivesStorage() throws {
+        typealias Event = OperatorPresenceAnnouncement
+        typealias Release = AgentSessionLinkProviderInputRelease.ReleasedDispatchContext
+        func stored(_ item: AgentChatItem, edit: (String) -> String = { $0 }) throws -> AgentChatItem {
+            let json = try XCTUnwrap(String(data: JSONEncoder().encode(AgentChatItemPersist(from: item)), encoding: .utf8))
+            return try JSONDecoder().decode(AgentChatItemPersist.self, from: Data(edit(json).utf8)).toItem()
+        }
+        for (state, origin, label, tag) in [
+            (.here, .window, "Here · Announced", #"<operator_presence state="here" announced="true" scope="window" />"#),
+            (.away, .window, "Away · Announced", #"<operator_presence state="away" announced="true" scope="window" />"#),
+            (
+                .away,
+                .inactivity(minutes: 45),
+                "Away · Inactive for 45 min",
+                #"<operator_presence state="away" announced="true" reason="inactivity" idle_minutes="45" />"#
+            )
+        ] as [(OperatorPresenceState, Event.Origin, String, String)] {
+            let event = Event(state: state, origin: origin)
+            XCTAssertEqual(Release.operatorAnnouncement(event).text("must not leak"), tag)
+            let item = AgentChatItem.operatorPresence(event, acceptedAt: Date())
+            let restored = try stored(item)
+            XCTAssertEqual(restored.operatorPresenceLabel, label)
+            let replayed = AgentTranscriptActivity(from: restored).toItem()
+            XCTAssertEqual(replayed.operatorPresenceLabel, label)
+            XCTAssertEqual(replayed.text, "Operator presence was announced.", "Replayed text never asserts a current state")
+            XCTAssertNil(item.replacingID(UUID()).operatorPresenceLabel)
+            var foreign = AgentChatItem(kind: .system, text: Event.receiptText)
+            foreign.operatorPresenceReceipt = event
+            XCTAssertNil(foreign.operatorPresenceLabel, "A receipt labels only its own row")
+        }
+        let unknown = try stored(.operatorPresence(.init(state: .away, origin: .window), acceptedAt: Date())) {
+            $0.replacingOccurrences(of: #""away""#, with: #""elsewhere""#)
+        }
+        XCTAssertEqual(unknown.text, Event.receiptText)
+        XCTAssertNil(unknown.operatorPresenceLabel)
+    }
+}
+
 extension AgentSessionLinkPromptClaimStoreTests {
     func testOperatorPresenceIsReleaseOnlyAndNeverBecomesAWakeClaim() async throws {
         typealias Release = AgentSessionLinkProviderInputRelease
@@ -3175,14 +3214,14 @@ extension AgentSessionLinkPromptClaimStoreTests {
             let input = AgentMessage(systemPrompt: "system", userMessage: original == nil ? "user" : "", resumeSessionID: "resume")
             let ordinary = baseline.text(input.userMessage)
             XCTAssertEqual(ordinary, original == nil ? "user" : claim.fragment.trimmingCharacters(in: .whitespacesAndNewlines))
-            let here = baseline.withOperatorHere().withOperatorHere()
+            let here = baseline.withOperatorPresence(.away).withOperatorPresence(.here)
             XCTAssertEqual(here.text(input.userMessage), prefix + ordinary)
             XCTAssertEqual(here.message(input), AgentMessage(systemPrompt: "system", userMessage: prefix + ordinary, resumeSessionID: "resume"))
             XCTAssertEqual(here.claim, original)
             XCTAssertEqual(baseline.text(input.userMessage), ordinary)
         }
-        let announced = Release.ReleasedDispatchContext.operatorAnnouncement
-        let expected = #"<operator_presence state="here" announced="true" />"#
+        let announced = Release.ReleasedDispatchContext.operatorAnnouncement(.init(state: .here, origin: .window))
+        let expected = #"<operator_presence state="here" announced="true" scope="window" />"#
         XCTAssertEqual(announced.text(""), expected)
         XCTAssertEqual(announced.message(.init(userMessage: "must not leak")).userMessage, expected)
         XCTAssertNil(announced.claim)

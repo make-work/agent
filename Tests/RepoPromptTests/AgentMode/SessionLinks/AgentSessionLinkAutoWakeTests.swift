@@ -53,6 +53,58 @@ private actor AutoWakeCatalogAuthorityGate {
 }
 
 /// Runtime ownership without constructing a presentation or a window-backed execution host.
+/// Displays one writer to its runtime, over isolated preferences. The chat is opted in unless stated.
+@MainActor
+func displayOperatorPresence(
+    _ session: AgentTabSession, _ endpoint: DomainAgentSessionLinkEndpointIdentity, _ runtime: AgentSessionLinkExecutionRuntime,
+    in test: XCTestCase, mode: String? = "on", announcesAway: Bool = false, now: @escaping () -> ContinuousClock.Instant = { .now },
+    sleep: @escaping @Sendable (ContinuousClock.Instant) async throws -> Void = { try await ContinuousClock().sleep(until: $0) },
+    grantCommit: @escaping @MainActor (DomainAgentSessionLinkEndpointIdentity) async -> DomainAgentSessionLinkOutboundCommit = { _ in
+        .init(records: [], scopeConsent: nil, now: { .now })
+    }
+) throws -> (index: OperatorPresenceCoordinator, presence: WindowOperatorPresence) {
+    let suite = "OperatorPresence-\(UUID().uuidString)"
+    let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+    defaults.set(true, forKey: SettingKeys.agentModeOperatorPresenceEnabled)
+    defaults.set(announcesAway, forKey: OperatorPresencePreferences.announcesAwayKey)
+    defaults.set(mode.map { [endpoint.sessionID.uuidString: $0] }, forKey: OperatorPresencePreferences.sessionModesKey)
+    let binding = try XCTUnwrap(session.persistentSessionBindingIdentity)
+    let owner = AgentWorkspaceSessionIndexStore.SessionIndexOwner(workspaceID: endpoint.workspaceID, activationEpoch: 1)
+    let carrier = OperatorPresenceCoordinator.Carrier(
+        writer: .init(scopeID: UUID(), incarnationID: UUID(), workspaceID: endpoint.workspaceID, restoration: .init(
+            bindingIdentity: binding, bindingTransitionGeneration: session.bindingTransitionGeneration
+        )), endpoint: endpoint, runtime: runtime
+    )
+    let index = OperatorPresenceCoordinator(defaults: defaults, now: now, sleep: sleep, grantCommit: grantCommit) {
+        $0 == endpoint.sessionID ? .live(carrier) : .gone
+    }
+    let presence = WindowOperatorPresence(index: index)
+    presence.install(windowID: endpoint.windowID, pane: .init(
+        owner: .owner(owner), tabID: endpoint.tabID, sessionActivationGeneration: 1, scope: .init(
+            owner: owner, tabID: endpoint.tabID, sessionIdentity: ObjectIdentifier(session), binding: binding,
+            bindingTransitionGeneration: session.bindingTransitionGeneration
+        )
+    ))
+    runtime.operatorPresenceOwner = { index }
+    test.addTeardownBlock { @MainActor in
+        presence.clear()
+        defaults.removePersistentDomain(forName: suite)
+    }
+    return (index, presence)
+}
+
+@MainActor
+func displayOperatorHere(
+    _ session: AgentTabSession, _ viewModel: AgentModeViewModel, in test: XCTestCase, now: @escaping () -> ContinuousClock.Instant = { .now }
+) throws -> WindowOperatorPresence {
+    let endpoint = try AgentSessionLinkEndpointTestSupport.endpoint(viewModel, tabID: session.tabID)
+    let runtime = viewModel.linkExecutionRuntime
+    let presence = try displayOperatorPresence(session, endpoint, runtime, in: test, now: now).presence
+    presence.setHere(true)
+    XCTAssertEqual(runtime.operatorPresence(for: session, dispatchID: .acpPromptTurn(runAttemptID: UUID())), .here)
+    return presence
+}
+
 @MainActor
 final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
     func testProviderInputBuildsHistoryAndStagesOnlyCurrentHandoffWithoutPresentation() async throws {
@@ -5149,59 +5201,134 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
         return Fixture(scope: scope, session: session, runtime: runtime, endpoint: endpoint)
     }
 
-    func testOperatorPresenceIsSampledAtHandoffOnlyForTheDisplayedBinding() async throws {
+    func testOperatorPresenceIsSampledAtHandoffOnlyForAParticipatingWriter() async throws {
         let f = try fixture()
-        let binding = try XCTUnwrap(f.session.persistentSessionBindingIdentity)
-        let owner = AgentWorkspaceSessionIndexStore.SessionIndexOwner(workspaceID: f.endpoint.workspaceID, activationEpoch: 1)
-        let presence = WindowOperatorPresence(index: .init())
-        defer { presence.clear() }
-        func display(_ binding: AgentPersistentSessionBindingIdentity) {
-            presence.install(windowID: f.endpoint.windowID, pane: .init(
-                owner: .owner(owner), tabID: binding.tabID, sessionActivationGeneration: 1,
-                scope: .init(
-                    owner: owner,
-                    tabID: binding.tabID,
-                    sessionIdentity: ObjectIdentifier(f.session),
-                    binding: binding,
-                    bindingTransitionGeneration: f.session.bindingTransitionGeneration
-                )
-            ))
-        }
-        display(binding)
-        f.runtime.operatorPresenceLookup = { $0 == binding.sessionID ? presence : nil }
+        let (_, presence) = try displayOperatorPresence(f.session, f.endpoint, f.runtime, in: self)
         let proof = await f.runtime.agentSessionLinkProveProviderInput(for: f.session, claim: nil)
         func release(_ dispatch: AgentSessionLinkPromptDispatchID) -> String {
             f.runtime.agentSessionLinkHandoffProviderInput(for: f.session, dispatchID: dispatch, claim: nil, proof: proof).text("input")
         }
         let turn = AgentSessionLinkPromptDispatchID.acpPromptTurn(runAttemptID: UUID())
-        XCTAssertEqual(release(turn), "input")
+        let away = #"<operator_presence state="away" />"# + "\ninput"
+        XCTAssertEqual(release(turn), away)
         presence.setHere(true)
         for dispatch in [turn, .claudeNativeSend(UUID()), .codexNativeSend(UUID())] {
             XCTAssertEqual(release(dispatch), #"<operator_presence state="here" />"# + "\ninput")
         }
         XCTAssertEqual(release(.headlessRun(runID: UUID())), "input")
-        display(.init(tabID: binding.tabID, sessionID: binding.sessionID, generation: UUID(), workspaceID: binding.workspaceID))
-        presence.setHere(true)
+        presence.setMode(.off)
         XCTAssertEqual(release(turn), "input")
-        display(binding)
-        presence.setHere(true)
-        f.runtime.operatorPresenceLookup = { _ in nil }
+        presence.setMode(.on)
+        XCTAssertEqual(release(turn), away, "Opting out ends this Here")
+        f.runtime.operatorPresenceOwner = { nil }
         XCTAssertEqual(release(turn), "input")
+    }
+
+    func testOperatorPresenceAutoFollowsOnlyALiveOutboundGrant() async throws {
+        let f = try fixture()
+        let target = AgentSessionLinkIdentityTestSupport.endpoint(sessionID: UUID())
+        let authority = DomainAgentSessionLinkAuthority(identity: .init(
+            runtimeID: UUID(), lifecycleGeneration: 1, processID: 1, mode: .app, createdAt: Date()
+        ))
+        guard case let .reserved(reservation, _) = await authority.reserveLink(observer: f.endpoint, target: target),
+              case let .activated(link) = await authority.activateLink(reservation: reservation, initialSnapshot: .init(
+                  sessionID: target.sessionID, displayName: "Lane", providerDisplayName: nil, status: .idle, board: .empty, idleForSend: true,
+                  pendingInteractionKind: nil, latestVisibleAssistantPreview: nil, visibleRowCount: 0, lastActivityAt: Date()
+              ), sourcePublicationSequence: 1)
+        else { return XCTFail("Expected a live link") }
+        let (index, presence) = try displayOperatorPresence(f.session, f.endpoint, f.runtime, in: self, mode: nil) {
+            await authority.outboundGrantCommit(observerEndpoint: $0)
+        }
+        presence.setHere(true)
+        XCTAssertEqual(presence.state, "away", "An ordinary chat cannot be Here in Auto")
+        index.outboundLinksChanged(.init(sessionID: f.endpoint.sessionID, outbound: [.init(
+            linkID: link.grant.id, generation: link.grant.generation, targetSessionID: target.sessionID, targetEndpoint: target,
+            displayName: "Lane", providerDisplayName: nil, locationLabel: nil, status: .idle
+        )], inbound: [], recentNotices: [], canAddReason: nil), endpoint: f.endpoint)
+        try await AsyncTestWait.waitUntil("the live grant is sampled") { @MainActor in presence.participates }
+        presence.setHere(true)
+        XCTAssertEqual(index.sample(f.session), .here)
+        _ = await authority.revoke(linkID: link.grant.id, generation: link.grant.generation, reason: .userRequested)
+        XCTAssertNil(index.sample(f.session), "Revocation stops sharing before any projection arrives")
+    }
+
+    func testAutomaticAwayAnnouncesOneGenuineExpiryAndNothingElse() async throws {
+        enum Case: CaseIterable { case idle, optionOff, drafting, draftedLate, paused, asleep, woke, pausedInFlight, optedOut, returned }
+        let settings = GlobalSettingsStore.shared
+        let previous = settings.scalarPreferences.agentMode?.automaticWakesPaused
+        defer { settings.updateAgentModeScalar(commit: false) { $0.automaticWakesPaused = previous } }
+        for scenario in Case.allCases {
+            settings.setAutomaticWakesPaused(scenario == .paused, commit: false)
+            var now = ContinuousClock.now
+            let expiry = AsyncStream<Void>.makeStream()
+            var starts = 0
+            var control: (index: OperatorPresenceCoordinator, presence: WindowOperatorPresence)?
+            defer { control = nil }
+            let f = try fixture(start: { session, _, recorder in
+                starts += 1
+                XCTAssertEqual(recorder?.dispatchObservation?.announcement?.origin, .inactivity(minutes: 25))
+                if scenario == .pausedInFlight { control?.index.automaticWakePauseChanged(true) }
+                if scenario == .optedOut { control?.presence.setMode(.off) }
+                if scenario == .returned { control?.presence.setHere(true) }
+                XCTAssertEqual(recorder?.dispatchObservation?.isWithdrawn, scenario != .idle, "\(scenario)")
+                guard scenario == .idle else {
+                    return XCTAssertEqual(recorder?.allowsStartup(), false, "\(scenario) must withdraw an unwritten message")
+                }
+                recorder?.recordNewAttempt(session.beginRunAttempt(source: "acp"))
+                XCTAssertEqual(recorder?.allowsStartup(), true)
+                recorder?.recordAccepted()
+                recorder?.dispatchObservation?.confirmDispatch()
+            })
+            control = try displayOperatorPresence(
+                f.session, f.endpoint, f.runtime, in: self, announcesAway: scenario != .optionOff, now: { now },
+                sleep: { _ in
+                    for await _ in expiry.stream {
+                        return
+                    }
+                    throw CancellationError()
+                }
+            )
+            let (index, presence) = try XCTUnwrap(control)
+            presence.setHere(true)
+            if scenario == .drafting { f.session.draftText = "reply" }
+            if scenario == .asleep || scenario == .woke { index.systemSleepChanged(true) }
+            now += .seconds(1500)
+            if scenario == .draftedLate {
+                f.session.draftText = "reply"
+                f.session.draftText = ""
+                XCTAssertNil(presence.remaining, "The late blocker settles this expiry silently")
+            }
+            if scenario == .woke { index.systemSleepChanged(false) }
+            expiry.continuation.yield()
+            try await AsyncTestWait.waitUntil("\(scenario) settles") { @MainActor in
+                (presence.remaining == nil || scenario == .returned && starts == 1)
+                    && index.records[f.endpoint.sessionID]?.pending == nil
+            }
+            XCTAssertEqual(presence.state, scenario == .returned ? "here" : "away")
+            XCTAssertEqual(starts, [.idle, .pausedInFlight, .optedOut, .returned].contains(scenario) ? 1 : 0, "\(scenario)")
+            XCTAssertEqual(f.session.items.map(\.operatorPresenceLabel), scenario == .idle ? ["Away · Inactive for 25 min"] : [])
+        }
+    }
+
+    private func announce(_ f: Fixture, stillCurrent: @escaping @MainActor () -> Bool = { true }) async -> String {
+        await f.runtime.beginOperatorAnnouncement(
+            .init(state: .here, origin: .window), endpoint: f.endpoint, stillCurrent: stillCurrent
+        ).deliver()
     }
 
     func testOperatorAnnouncementRefusesDraftWaitingAndQueuedWakeWithoutStarting() async throws {
         let f = try fixture()
         f.session.draftText = " "
-        let drafting = await f.runtime.announceOperatorPresence(endpoint: f.endpoint) { true }
+        let drafting = await announce(f)
         XCTAssertEqual(drafting, "busy")
         XCTAssertEqual(f.session.draftText, " ")
         f.session.draftText = ""
         f.session.runState = .waitingForUser
-        let waiting = await f.runtime.announceOperatorPresence(endpoint: f.endpoint) { true }
+        let waiting = await announce(f)
         XCTAssertEqual(waiting, "busy")
         f.session.runState = .idle
         f.session.oversight.autoWakeReevaluationOwed = true
-        let queued = await f.runtime.announceOperatorPresence(endpoint: f.endpoint) { true }
+        let queued = await announce(f)
         XCTAssertEqual(queued, "busy")
         XCTAssertTrue(f.session.oversight.autoWakeReevaluationOwed)
     }
@@ -5224,13 +5351,12 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
             recorder?.recordAccepted()
             recorder?.dispatchObservation?.confirmDispatch()
         })
-        repeatAnnouncement = { [weak runtime = f.runtime, endpoint = f.endpoint] in
-            await runtime?.announceOperatorPresence(endpoint: endpoint) { true } ?? "missing"
-        }
-        let result = await f.runtime.announceOperatorPresence(endpoint: f.endpoint) { true }
+        let presence = try displayOperatorPresence(f.session, f.endpoint, f.runtime, in: self).presence
+        repeatAnnouncement = { [weak presence] in await presence?.beginAnnouncement(.here)() ?? "missing" }
+        let result = await presence.beginAnnouncement(.here)()
         XCTAssertEqual(result, "started")
         XCTAssertEqual(starts, 1)
-        XCTAssertTrue(f.session.items.isEmpty)
+        XCTAssertEqual(f.session.items.map(\.operatorPresenceLabel), ["Here · Announced"])
         XCTAssertTrue(f.session.draftText.isEmpty)
         XCTAssertNil(f.session.oversight.pendingAutoWake)
     }
@@ -5256,12 +5382,13 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
             }
             fence = nil
         })
-        let stale = await f.runtime.announceOperatorPresence(endpoint: f.endpoint) { here }
+        let stale = await announce(f) { here }
         XCTAssertEqual(stale, "stale")
         here = true
-        let unsent = await f.runtime.announceOperatorPresence(endpoint: f.endpoint) { here }
+        let unsent = await announce(f) { here }
         XCTAssertEqual(unsent, "unavailable")
         XCTAssertEqual(launches, 2)
+        XCTAssertTrue(f.session.items.isEmpty, "Nothing written, nothing recorded")
     }
 
     func testPausedPeriodicPreparationCannotCancelSuccessorOnLateRefusal() async throws {
@@ -10787,29 +10914,9 @@ final class AgentSessionLinkAutoWakeTests: XCTestCase {
         XCTAssertFalse(session.items.contains { $0.recoveryDiagnostic?.reason == "providerSwitch" && $0.recoveryDiagnostic?.outcome == "sent" })
     }
 
-    private func installOperatorHere(_ fixture: Fixture) throws -> WindowOperatorPresence {
-        let endpoint = try AgentSessionLinkEndpointTestSupport.endpoint(fixture.viewModel, tabID: fixture.tabID)
-        let binding = try XCTUnwrap(fixture.session.persistentSessionBindingIdentity)
-        let owner = AgentWorkspaceSessionIndexStore.SessionIndexOwner(workspaceID: endpoint.workspaceID, activationEpoch: 1)
-        let presence = WindowOperatorPresence(index: .init())
-        presence.install(windowID: endpoint.windowID, pane: .init(
-            owner: .owner(owner), tabID: binding.tabID, sessionActivationGeneration: 1,
-            scope: .init(
-                owner: owner, tabID: binding.tabID, sessionIdentity: ObjectIdentifier(fixture.session),
-                binding: binding, bindingTransitionGeneration: fixture.session.bindingTransitionGeneration
-            )
-        ))
-        presence.setHere(true)
-        let runtime = fixture.viewModel.linkExecutionRuntime
-        runtime.operatorPresenceLookup = { $0 == binding.sessionID ? presence : nil }
-        XCTAssertTrue(runtime.operatorIsHere(for: fixture.session, dispatchID: .acpPromptTurn(runAttemptID: UUID())))
-        return presence
-    }
-
     func testQueuedInstructionOmitsOperatorPresenceAndAcceptsOversightClaim() async throws {
         let fixture = try makeFixture()
-        let presence = try installOperatorHere(fixture)
-        defer { presence.clear() }
+        _ = try displayOperatorHere(fixture.session, fixture.viewModel, in: self)
         try publishInventory(fixture, revision: 1)
         fixture.session.pendingInstructions = [.providerOnly("queued instruction")]
 
@@ -10828,8 +10935,7 @@ final class AgentSessionLinkAutoWakeTests: XCTestCase {
         // This assertion also covers Claude's non-Codex token accounting; the generic fixture uses
         // OpenCode only to keep unrelated exact-catalog readiness out of admission tests.
         fixture.session.selectedAgent = .claudeCode
-        let presence = try installOperatorHere(fixture)
-        defer { presence.clear() }
+        _ = try displayOperatorHere(fixture.session, fixture.viewModel, in: self)
         #if DEBUG
             let projection = try publishCatalogProjection(
                 fixture,
@@ -16214,7 +16320,7 @@ extension AgentSessionLinkAutoWakeTests {
             proof: proof
         )
         XCTAssertNil(retriedBaseline, "stale E1+M2 baseline must be rejected when E1 is excluded before passive snapshot catches up")
-        let retriedPrompt = firstRelease.retryText("User turn", baseline: retriedBaseline, operatorHere: false)
+        let retriedPrompt = firstRelease.retryText("User turn", baseline: retriedBaseline, operatorPresence: nil)
         XCTAssertFalse(retriedPrompt.contains("EXCLUDED-E1-SECRET-BYTES"), "zero excluded E1 bytes may appear in retried Codex prompt")
 
         // 2. Also verify accepted-replay (`canReuseAcceptedClaim` + `agentSessionLinkHandoffAcceptedReplay`)

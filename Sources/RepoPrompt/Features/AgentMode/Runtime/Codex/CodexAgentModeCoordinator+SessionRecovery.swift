@@ -1764,20 +1764,24 @@ extension CodexAgentModeCoordinator {
                       replayTurn.externalInputFence?.isCurrent() != false,
                       computerUseActivationID == nil || session.activeRunAttemptID == computerUseRecoveryAttemptID
                 else { throw CancellationError() }
-                var finalReplayText = replayText
-                var releasedReplayClaim: AgentSessionLinkOutboundPromptClaim?
+                @MainActor func composedReplay(_ released: AgentSessionLinkProviderInputRelease.ReleasedDispatchContext?) -> String {
+                    let presence = linkExecutionRuntime?.operatorPresence(for: session, dispatchID: replayDispatchID)
+                    if let released { return released.withOperatorPresence(presence).text(replayTurn.text) }
+                    return presence?.prefixing(replayText) ?? replayText
+                }
+                var releasedReplay: AgentSessionLinkProviderInputRelease.ReleasedDispatchContext?
                 let requiresLaneBatch = replayTurn.monitoringDispatchContext?.isPeriodic != true
                     && originalMonitoringDispatchID?.isAutoWakeFamily == true
                 if let replayClaim {
                     guard let released = linkExecutionRuntime?.agentSessionLinkHandoffAcceptedReplay(
                         for: session, claim: replayClaim, proof: replayProof, requiresLaneBatch: requiresLaneBatch
                     ), !released.mustAbortDispatch else { throw CancellationError() }
-                    releasedReplayClaim = released.claim
-                    finalReplayText = released.text(replayTurn.text)
+                    releasedReplay = released
                 }
                 let oracle = session.oracleBackgroundAwareness.reserve(session: session, providerID: ObjectIdentifier(controller))
                 defer { session.oracleBackgroundAwareness.release(oracle) }
                 guard replayTurn.externalInputFence?.isCurrent() != false else { throw CancellationError() }
+                let finalReplayText = composedReplay(releasedReplay)
                 let receipt = try await controller.startUserTurnWithPreparedPermissions(
                     text: oracle?.decorating(finalReplayText) ?? finalReplayText,
                     attachments: replayTurn.attachments,
@@ -1786,13 +1790,16 @@ extension CodexAgentModeCoordinator {
                     serviceTier: replayTurn.serviceTier
                 ) {
                     guard replayTurn.externalInputFence?.isCurrent() != false else { throw CancellationError() }
-                    guard let claim = releasedReplayClaim, claim.requiresProviderInputProof else { return nil }
+                    guard let claim = releasedReplay?.claim, claim.requiresProviderInputProof else {
+                        let baseline = composedReplay(releasedReplay)
+                        return oracle?.decorating(baseline) ?? baseline
+                    }
                     guard ownsReplayInput(),
                           session.activeRunAttemptID == computerUseRecoveryAttemptID,
                           let retry = linkExecutionRuntime?.agentSessionLinkHandoffAcceptedReplay(
                               for: session, claim: claim, proof: replayProof, requiresLaneBatch: requiresLaneBatch
                           ), !retry.mustAbortDispatch else { throw CancellationError() }
-                    let baseline = retry.text(replayTurn.text)
+                    let baseline = composedReplay(retry)
                     return oracle?.decorating(baseline) ?? baseline
                 }
                 session.oracleBackgroundAwareness.accept(oracle)

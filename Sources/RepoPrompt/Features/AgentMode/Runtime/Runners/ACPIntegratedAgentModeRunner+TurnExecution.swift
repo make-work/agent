@@ -125,6 +125,7 @@ extension ACPIntegratedAgentModeRunner {
                 return .cancelled
             }
             inputProof = await hooks.providerInput.proveAgentSessionLinkProviderInput(session, decorated.claim)
+            let targetIsCurrent = if announcing { await providerLaunchInput?.dispatchFence?.revalidate?() ?? true } else { true }
             #if DEBUG
                 testAtStartupBoundary?(.providerInputProved)
             #endif
@@ -143,7 +144,7 @@ extension ACPIntegratedAgentModeRunner {
             let currentInput = startOutcome?.acpInitialProvenance?.allSatisfy { intent in
                 intent.managed.map { session.admitsManagedACPSteering($0) } != false && intent.runtimeInputAdmission?.isCurrent() != false
             }
-            guard disposition == .current, providerLaunchInput?.isCurrent(for: session) != false,
+            guard disposition == .current, targetIsCurrent, providerLaunchInput?.isCurrent(for: session) != false,
                   startOutcome?.allowsPostStartDispatch() != false,
                   currentInput != false, antigravityPermissionIsCurrent()
             else {
@@ -182,11 +183,14 @@ extension ACPIntegratedAgentModeRunner {
 
         validateQuietProvider()
         log("controller.prompt begin", runID: runID)
-        let released = inputProof.map {
-            announcing ? AgentSessionLinkProviderInputRelease.ReleasedDispatchContext.operatorAnnouncement
-                : hooks.providerInput.handoffAgentSessionLinkProviderInput(session, oversightDispatch, monitoring?.claim, $0)
-        }
-        guard released?.mustAbortDispatch != true,
+        let released = announcing
+            ? providerLaunchInput?.dispatchObservation?.announcement.map(
+                AgentSessionLinkProviderInputRelease.ReleasedDispatchContext.operatorAnnouncement
+            )
+            : inputProof.map {
+                hooks.providerInput.handoffAgentSessionLinkProviderInput(session, oversightDispatch, monitoring?.claim, $0)
+            }
+        guard released?.mustAbortDispatch != true, !announcing || released != nil,
               startOutcome?.allowsPostStartDispatch() != false
         else {
             recordUnwrittenPrompt(session: session, carry: carry, oversightDispatch: oversightDispatch)
@@ -244,6 +248,7 @@ extension ACPIntegratedAgentModeRunner {
                 }
             }
             startOutcome?.acpInitialDelivery?.receipt = writeReceipt
+            dispatchObservation?.installRevocation { _ = writeReceipt.tryRevokeBeforeWrite() }
             dispatchObservation?.beginAttempt()
             let acknowledge = reserveWakeMarkerAcknowledgment(session: session, monitoring: monitoring, claim: released?.claim)
             do {
@@ -263,6 +268,9 @@ extension ACPIntegratedAgentModeRunner {
                     consumeTask.cancel()
                     dispatchObservation?.confirmNotAttempted()
                     recordUnwrittenPrompt(session: session, carry: carry, oversightDispatch: oversightDispatch)
+                    if announcing, writeReceipt.isRevokedBeforeWrite {
+                        return retainsControllerOnRefusal ? .cancelledBeforeSend : .cancelled
+                    }
                 } else {
                     // A fast failure can reach the main actor before the write callback above.
                     if writeReceipt.wasWritten {
