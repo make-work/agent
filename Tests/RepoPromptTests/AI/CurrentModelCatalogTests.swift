@@ -194,6 +194,23 @@ final class CurrentModelCatalogTests: XCTestCase {
         }
     }
 
+    func testClaudeCodePickerListsOpus56BetweenOpusLatestAndOpus55() throws {
+        let picker = ClaudeCodeAIModelCatalog.modelsForPicker()
+        let opusLatest = try XCTUnwrap(picker.firstIndex(of: .claudeCodeOpus))
+        let opus56 = try XCTUnwrap(picker.firstIndex(of: .claudeCodeModel(specifier: "claude-opus-5-6")))
+        let opus55 = try XCTUnwrap(picker.firstIndex(of: .claudeCodeModel(specifier: "claude-opus-5-5")))
+        XCTAssertLessThan(opusLatest, opus56)
+        XCTAssertLessThan(opus56, opus55)
+
+        let specifiers = ["claude-opus-5-6"] + ["low", "medium", "high", "xhigh", "max"].map { "claude-opus-5-6:\($0)" }
+        XCTAssertEqual(picker[opus56 ..< opus55].compactMap { ClaudeCodeAIModelCatalog.runtimeSpecifierRaw(for: $0) }, specifiers)
+        for model in picker[opus56 ..< opus55] {
+            XCTAssertEqual(AIModel.fromModelName(model.rawValue), model, model.rawValue)
+        }
+        XCTAssertEqual(ClaudeCodeAIModelCatalog.displayName(for: "claude-opus-5-6:high"), "Claude Code Opus 5.6 High")
+        XCTAssertEqual(ClaudeCodeAIModelCatalog.runtimeSpecifierRaw(for: .claudeCodeOpus), "opus")
+    }
+
     // MARK: Defaults
 
     func testPriorityListsPromoteGPT61SolAheadOfGPT56Sol() throws {
