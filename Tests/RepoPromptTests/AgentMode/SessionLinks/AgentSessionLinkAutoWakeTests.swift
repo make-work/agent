@@ -663,6 +663,37 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
         tools.endAgentRunWaitScope(unrelatedWait.token, completion: completion)
     }
 
+    func testCompletedTurnUnblocksProviderSwitchAfterFailedSelfCompaction() async throws {
+        let (host, f, resources, provider, _, _, _) = try await hostStartupFixture()
+        let session = f.session
+        provider.environment["ACP_ASSISTANT_TEXT_ON_PROMPT"] = "Carrying on."
+        provider.usesDefaultNormalizer = true
+        session.selfCompactState = .init(latest: .malformedRecovery())
+        let settled = session.selfCompactState
+        XCTAssertEqual(host.scope.handoff.providerSwitchTransitionAdmission(session), .hard("pending_self_compact"))
+
+        let prompt = "Carry on"
+        let row = AgentChatItem.user(prompt, sequenceIndex: session.nextSequenceIndex)
+        session.appendItem(row)
+        let outcome = AgentRunStartOutcomeRecorder()
+        _ = try await host.scope.startup.start(
+            session: session, initialMessage: prompt, directStartOptions: .init(initialUserItemID: row.id), startOutcome: outcome,
+            claudeCoordinator: host.claudeCoordinator, links: f.runtime,
+            environment: host.makeStartupEnvironment(resources: resources)
+        )
+        XCTAssertTrue(outcome.outcome.didStart)
+        XCTAssertEqual(host.scope.handoff.providerSwitchTransitionAdmission(session), .hard("pending_self_compact"))
+        let producer = try XCTUnwrap(session.agentTask)
+        try await routeScriptedHostProvider(session)
+        await producer.value
+
+        XCTAssertEqual(session.runState, .completed)
+        try await AsyncTestWait.waitUntil("provider switch clears once the turn settles") {
+            host.scope.handoff.providerSwitchTransitionAdmission(session) == .clear
+        }
+        XCTAssertEqual(session.selfCompactState, settled)
+    }
+
     func testCanonicalProviderSwitchSummarySettlesWithoutPresenter() async throws {
         let (host, fixture, _, provider, _, _, _) = try await hostStartupFixture(
             canonicalWorkspace: true, boundCanonicalCarrier: true, canonicalInput: true

@@ -1,5 +1,6 @@
 import CryptoKit
 @testable import RepoPromptAgentRuntime
+import RepoPromptDomainRuntime
 import XCTest
 
 final class AgentSelfCompactStateTests: XCTestCase {
@@ -345,6 +346,70 @@ final class AgentSelfCompactStateTests: XCTestCase {
         XCTAssertEqual(restored.selfCompactState?.latest?.recoveryNote, "exact body")
         var retry = try XCTUnwrap(restored.selfCompactState)
         XCTAssertEqual(retry.reserve(note: "exact body", idempotencyKey: "same", maximumNoteUTF8Bytes: AgentSessionSelfCompactNotePolicy.fallbackMaximumUTF8Bytes), .duplicate(attempt.id))
+    }
+
+    /// Offsets are seconds from the settlement.
+    private static let settledAt = Date(timeIntervalSince1970: 1_762_100_000)
+
+    private static func transcript(
+        _ rows: [(offset: TimeInterval, kind: AgentChatItemKind)], _ state: AgentSessionRunState
+    ) -> AgentTranscript {
+        AgentTranscriptIO.buildTranscript(from: rows.enumerated().map { index, row in
+            AgentChatItem(
+                timestamp: settledAt.addingTimeInterval(row.offset), kind: row.kind,
+                text: "row \(index)", sequenceIndex: index
+            )
+        }, terminalState: state)
+    }
+
+    private static func settlement(
+        _ outcome: AgentSelfCompactSettlement.Outcome, _ delivery: AgentSelfCompactSettlement.NoteDelivery
+    ) -> AgentSelfCompactSettlement {
+        .init(
+            requestID: UUID(), idempotencyKey: "latched",
+            noteDigest: AgentSessionSelfCompactNotePolicy.digest(of: teardownNote),
+            outcome: outcome, noteDelivery: delivery, completionVerified: false,
+            settledAt: settledAt, recoveryNote: teardownNote
+        )
+    }
+
+    func testOnlyALaterAnsweredTurnResolvesAFailedSettlementAcrossReload() throws {
+        let straddling: [(TimeInterval, AgentChatItemKind)] = [(-10, .user), (5, .assistant)]
+        let failed: [(TimeInterval, AgentChatItemKind)] = [(10, .user), (11, .assistant), (12, .error)]
+        let answered: [(TimeInterval, AgentChatItemKind)] = [(10, .user), (11, .assistant)]
+        let cases: [(name: String, transcript: AgentTranscript, resolved: Bool)] = [
+            ("no turns", .empty, false),
+            ("the interrupted turn itself ended after the settlement", Self.transcript(straddling, .completed), false),
+            ("later turn still running", Self.transcript(answered, .running), false),
+            ("later turn cancelled", Self.transcript(answered, .cancelled), false),
+            ("later turn failed", Self.transcript(failed, .failed), false),
+            ("later turn failed, next one running", Self.transcript(failed + [(20, .user)], .running), false),
+            ("local row that never got a reply", Self.transcript(straddling + [(10, .user)], .completed), false),
+            ("later turn answered", Self.transcript(straddling + answered, .completed), true),
+            ("later turn answered, then a notice", Self.transcript(answered + [(12, .system)], .completed), true),
+            ("later turn answered, next one running", Self.transcript(answered + [(20, .user)], .running), true),
+            ("later turn answered, next one failed", Self.transcript(answered + [(20, .user), (21, .error)], .failed), true)
+        ]
+        for latest in [
+            Self.settlement(.recoveryRequired, .deliveryUnknown), Self.settlement(.recoveryRequired, .notSent),
+            Self.settlement(.deliveryUnknown, .deliveryUnknown)
+        ] {
+            for item in cases {
+                let state = AgentSelfCompactState(latest: latest)
+                XCTAssertEqual(state.hasUnresolvedSettlement(in: item.transcript), !item.resolved, item.name)
+
+                let saved = AgentSession(name: "Latched", transcript: item.transcript, autoEditEnabled: true, selfCompactState: state)
+                let restored = try JSONDecoder().decode(AgentSession.self, from: JSONEncoder().encode(saved))
+                let restoredState = try XCTUnwrap(restored.selfCompactState)
+                XCTAssertEqual(
+                    try restoredState.hasUnresolvedSettlement(in: XCTUnwrap(restored.transcript)), !item.resolved,
+                    "\(item.name), reloaded"
+                )
+                XCTAssertEqual(restoredState.status?.recoveryNote, Self.teardownNote, "The note stays readable")
+            }
+        }
+        XCTAssertFalse(AgentSelfCompactState().hasUnresolvedSettlement(in: .empty))
+        XCTAssertFalse(AgentSelfCompactState(latest: Self.settlement(.cancelled, .notSent)).hasUnresolvedSettlement(in: .empty))
     }
 
     func testMalformedRecordIsBackedUpBeforeRepair() async throws {

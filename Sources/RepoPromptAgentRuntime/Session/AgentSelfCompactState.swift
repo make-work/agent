@@ -451,6 +451,18 @@ package struct AgentSelfCompactState: Codable, Equatable {
         active != nil
     }
 
+    /// A settlement that could not confirm its save or its note stays unresolved until a later turn
+    /// ends with a reply. This is derived from saved turns, so records written before this rule
+    /// existed resolve on load, and `latest` keeps its recovery note either way.
+    package func hasUnresolvedSettlement(in transcript: AgentTranscript) -> Bool {
+        guard let latest,
+              latest.outcome == .recoveryRequired || latest.outcome == .deliveryUnknown
+              || latest.noteDelivery == .deliveryUnknown
+        else { return false }
+        // A turn already open at settlement can end later without proving anything, so compare starts.
+        return !transcript.turns.reversed().prefix { $0.startedAt > latest.settledAt }.contains(where: \.endedWithReply)
+    }
+
     /// Runtime evidence only: decoded attempts are reconciled to inert recovery before admission.
     package var verifiedParkedNoteOwner: AgentSelfCompactOwner? {
         guard let attempt = active, attempt.phase == .parked,
@@ -488,6 +500,25 @@ package struct AgentSelfCompactState: Codable, Equatable {
             noteDelivery: latest.noteDelivery,
             recoveryNote: latest.recoveryNote
         )
+    }
+}
+
+private extension AgentTranscriptTurn {
+    /// The next user row closes a turn without recording how its run ended. Its conclusion does:
+    /// that is set only when the reply was the last thing in the turn, never after an error.
+    var endedWithReply: Bool {
+        guard completedAt != nil else { return false }
+        switch terminalState {
+        case nil:
+            return conclusionActivityID != nil
+        case .completed:
+            // A host notice can follow the reply and clear the conclusion.
+            return conclusionActivityID != nil || responseSpans.contains { span in
+                span.activities.contains { $0.itemKind == .assistant || $0.itemKind == .assistantInline }
+            }
+        default:
+            return false
+        }
     }
 }
 

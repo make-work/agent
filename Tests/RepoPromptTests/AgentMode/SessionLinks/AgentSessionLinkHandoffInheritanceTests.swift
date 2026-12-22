@@ -4326,6 +4326,30 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
             }
         }
 
+        func testLiveSelfCompactStillBlocksSwitchWhateverAnEarlierSettlementSays() async throws {
+            try await withFixture { fixture in
+                let vm = fixture.viewModel
+                let session = fixture.sourceSession
+                let settledAt = Date(timeIntervalSinceNow: -100)
+                session.transcript = AgentTranscriptIO.buildTranscript(from: [
+                    .init(timestamp: settledAt.addingTimeInterval(1), kind: .user, text: "next", sequenceIndex: 0),
+                    .init(timestamp: settledAt.addingTimeInterval(2), kind: .assistant, text: "done", sequenceIndex: 1)
+                ], terminalState: .completed)
+                let provider = session.selectedAgent.displayName
+                for phase in AgentSelfCompactAttempt.Phase.allCases {
+                    session.selfCompactState = .init(
+                        active: .init(idempotencyKey: "live", note: "Keep going.", phase: phase),
+                        latest: .malformedRecovery(at: settledAt)
+                    )
+                    let admission = vm.providerSwitchTransitionAdmission(session)
+                    XCTAssertEqual(admission, .forceable(.compaction), phase.rawValue)
+                    XCTAssertFalse(admission.isAdmissible(forcing: false), phase.rawValue)
+                    XCTAssertEqual(admission.message(provider: provider), "\(provider) is still finishing a compaction.", phase.rawValue)
+                    XCTAssertEqual(session.selfCompactState.active?.note, "Keep going.", phase.rawValue)
+                }
+            }
+        }
+
         func testForceSwitchWithdrawsQueuedWorkWithNoActiveRun() async throws {
             // Queued producers with no live run are withdrawn through the same claim-time path an
             // explicit Stop runs — nothing stays armed to dispatch under the new provider.

@@ -99,6 +99,43 @@ final class AgentSessionRestorationAdmissionTests: XCTestCase {
         }
     }
 
+    func testSavedSessionLatchedByOldCompactionCanSwitchProviderOnReopen() async throws {
+        let settledAt = Date(timeIntervalSince1970: 1_762_100_000)
+        for answeredSince in [false, true] {
+            let root = try makeRoot()
+            let tabID = UUID(), sessionID = UUID()
+            let workspace = makeWorkspace(root: root, tabID: tabID, sessionID: sessionID)
+            let offsets: [TimeInterval] = answeredSince ? [-100, 100, 200] : [-100]
+            let items = offsets.enumerated().flatMap { index, offset -> [AgentChatItem] in
+                [
+                    .init(timestamp: settledAt.addingTimeInterval(offset), kind: .user, text: "Question", sequenceIndex: index * 2),
+                    .init(timestamp: settledAt.addingTimeInterval(offset + 1), kind: .assistant, text: "Answer", sequenceIndex: index * 2 + 1)
+                ]
+            }
+            let attempt = AgentSelfCompactAttempt(idempotencyKey: "interrupted", note: "Continue the task.", phase: .parked)
+            let saved = AgentSession(
+                id: sessionID, workspaceID: workspace.id, composeTabID: tabID, name: "Latched",
+                transcript: AgentTranscriptIO.buildTranscript(from: items, terminalState: .completed),
+                agentKind: AgentProviderKind.claudeCode.rawValue,
+                lastRunState: AgentSessionRunState.completed.rawValue, autoEditEnabled: false,
+                selfCompactState: .init(latest: .recoveryRequired(from: attempt, at: settledAt))
+            )
+            let url = sessionFile(root: root, sessionID: sessionID)
+            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try JSONEncoder().encode(saved).write(to: url)
+
+            let fixture = try await makeFixture(root: root, workspace: workspace)
+            let restored = await fixture.vm.ensureSessionReady(tabID: tabID)
+            XCTAssertTrue(restored.qualifiedRestorationReadiness.isAuthoritative)
+            XCTAssertEqual(
+                fixture.vm.providerSwitchTransitionAdmission(restored),
+                answeredSince ? .clear : .hard(AgentModeViewModel.SendBlocker.pendingSelfCompact.rawValue)
+            )
+            XCTAssertEqual(restored.selfCompactState, saved.selfCompactState, "Reopening must keep the recovery record")
+            XCTAssertTrue(fixture.providerRequests.events.isEmpty, "Unblocking must not need a new turn")
+        }
+    }
+
     func testRebindPreparationRejectsReacquiredBoundAndUnboundMembers() async throws {
         for loss in ["none", "boundSuccess", "unboundTarget", "boundTarget", "source"] {
             let fixture = try await makeFixture()
