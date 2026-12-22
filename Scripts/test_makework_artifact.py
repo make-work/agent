@@ -82,9 +82,9 @@ class SigningTests(unittest.TestCase):
                 mw.policy(dict(TEMPLATE, SUPublicEDKey=pin))
 
     def test_update_dialog_name_is_not_the_bundle_filename(self):
-        self.assertEqual(TEMPLATE['SUBundleName'], 'Make Work Agent')
+        self.assertEqual(TEMPLATE['SUBundleName'], 'Minibrain Agent')
         mw.policy(TEMPLATE)
-        for bad in ('RepoPrompt CE.app', 'RepoPrompt CE', 'Make Work Agent.app', '', None):
+        for bad in ('RepoPrompt CE.app', 'RepoPrompt CE', 'Make Work Agent', 'Minibrain Agent.app', '', None):
             with self.subTest(name=bad), self.assertRaisesRegex(SystemExit, 'Sparkle policy'):
                 mw.policy({**TEMPLATE, 'SUBundleName': bad})
         with self.assertRaisesRegex(SystemExit, 'Sparkle policy'):
@@ -403,7 +403,7 @@ class SigningTests(unittest.TestCase):
             self.assertEqual(cask, mw.render_cask(root, 'v1.0_test-1'))
             for line in ('auto_updates true', 'version "v1.0_test-1"', f'sha256 "{sha}"', 'depends_on arch: :arm64',
                          'https://github.com/make-work/agent/releases/download/#{version}/MakeWork-Agent-arm64.dmg',
-                         'app "RepoPrompt CE.app"'):
+                         'name "Minibrain Agent"', 'app "RepoPrompt CE.app"'):
                 self.assertIn(line, cask)
             (root / mw.DMG).write_bytes(b'changed')
             with self.assertRaisesRegex(SystemExit, 'image digest'):
@@ -688,6 +688,11 @@ class UpdateTests(unittest.TestCase):
                 patch.object(subprocess, 'check_output', return_value=b'1') as output, patch.object(up,'snapshot') as snapshot:
             yield output, snapshot
 
+    def test_appcast_titles(self):
+        feed = up.body('v1', 51, 1, base64.b64encode(bytes(64)).decode(), '1.0', 'Thu, 01 Jan 1970 00:00:00 GMT')
+        channel = up.ElementTree.fromstring(feed).find('channel')
+        self.assertEqual((channel.findtext('title'), channel.findtext('item/title')), ('Minibrain Agent', 'Minibrain Agent 1.0 (51)'))
+
     def test_publish_steps(self):
         with self.release_inputs() as (_, snapshot), patch.object(up, 'source') as source, patch.object(up, 'metadata') as metadata:
             def invoke(action, mode, head='head'):
@@ -922,6 +927,7 @@ class UpdateTests(unittest.TestCase):
             interrupt = True
             with self.assertRaises(OSError): publish('resume')
             interrupt, draft = False, drafts[0]
+            self.assertEqual(draft['name'], 'Minibrain Agent v1')
             drafts.append(draft)
             with self.assertRaises(SystemExit): publish('resume')
             drafts.pop()
