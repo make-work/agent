@@ -101,8 +101,6 @@ final class WindowRestoreCoordinator {
     enum SlotState: Equatable {
         case awaitingWindow
         case opening
-        case dormant(windowID: Int)
-        case waking(windowID: Int)
         case applying(windowID: Int)
         case applied(windowID: Int)
         case closedByUser
@@ -110,15 +108,14 @@ final class WindowRestoreCoordinator {
 
         var owner: Int? {
             switch self {
-            case let .dormant(id), let .waking(id), let .applying(id), let .applied(id): id
+            case let .applying(id), let .applied(id): id
             case .awaitingWindow, .opening, .closedByUser, .failed: nil
             }
         }
 
-        /// Terminal for startup accounting, not necessarily for workspace discovery.
         var isTerminal: Bool {
             switch self {
-            case .dormant, .waking, .applied, .closedByUser, .failed: true
+            case .applied, .closedByUser, .failed: true
             case .awaitingWindow, .opening, .applying: false
             }
         }
@@ -157,7 +154,6 @@ final class WindowRestoreCoordinator {
 
     var openWindow: OpenWindow?
     var onDispatchDeadline: (() -> Void)?
-    var acceptDormant: ((Int, WindowSessionEntry, Int) -> Bool)?
     var applyEntry: ApplyEntry?
     /// Whether the SwiftUI window-opening action is installed yet (it arrives with the first window).
     var isOpenerAvailable: (@MainActor () -> Bool)?
@@ -167,10 +163,6 @@ final class WindowRestoreCoordinator {
     /// Called when a restoring window finishes or state changes, so deferred persistence & consumers update.
     var onRestoreProgress: (@MainActor () -> Void)?
 
-    var wakeTimeout: Duration {
-        configuration.settleDeadline
-    }
-
     private let configuration: Configuration
     private struct DispatchWaiter {
         let id: UUID
@@ -179,14 +171,13 @@ final class WindowRestoreCoordinator {
         let continuation: CheckedContinuation<Bool, Never>
     }
 
-    private enum Priority: Int { case interactive, visible, background }
     private var dispatches: [(windowID: Int, background: Bool)] = []
     private(set) var deadlineExpired = false
     private var dispatchWaiters: [DispatchWaiter] = []
 
     /// A deadline releases persistence while the switch can still publish a workspace.
     var hasEagerDispatch: Bool {
-        dispatches.contains { ownedSlot[$0.windowID] != nil && !isWaking(windowID: $0.windowID) }
+        dispatches.contains { ownedSlot[$0.windowID] != nil }
     }
 
     #if DEBUG
@@ -207,7 +198,7 @@ final class WindowRestoreCoordinator {
             await withCheckedContinuation { continuation in
                 dispatchWaiters.append(DispatchWaiter(id: id, windowID: windowID, minimized: minimized, continuation: continuation))
                 admitWaiters()
-                if deadlineExpired, !isWaking(windowID: windowID) {
+                if deadlineExpired {
                     cancelWaiters { $0.id == id }
                 }
             }
@@ -216,17 +207,12 @@ final class WindowRestoreCoordinator {
         }
     }
 
-    private func priority(_ waiter: DispatchWaiter) -> Priority {
-        if let interactive = wakeDemand[waiter.windowID] { return interactive ? .interactive : .background }
-        return waiter.minimized ? .background : .visible
-    }
-
     private func admitWaiters() {
         let limit = min(2, configuration.maxConcurrentApplies)
         while !isTerminating, dispatches.count < limit,
-              let next = dispatchWaiters.indices.min(by: { priority(dispatchWaiters[$0]).rawValue < priority(dispatchWaiters[$1]).rawValue })
+              let next = dispatchWaiters.firstIndex(where: { !$0.minimized }) ?? dispatchWaiters.indices.first
         {
-            let background = priority(dispatchWaiters[next]) == .background
+            let background = dispatchWaiters[next].minimized
             if background, dispatches.contains(where: \.background) { return }
             let waiter = dispatchWaiters.remove(at: next)
             dispatches.append((waiter.windowID, background))
@@ -328,7 +314,7 @@ final class WindowRestoreCoordinator {
         if let issued {
             if case let .restore(slot) = issued, let index = sceneIndex[slot] {
                 switch slots[index].state {
-                case .dormant, .waking, .applying, .applied, .closedByUser: return retirement(proven: true)
+                case .applying, .applied, .closedByUser: return retirement(proven: true)
                 default: break
                 }
             }
@@ -447,7 +433,6 @@ final class WindowRestoreCoordinator {
         fields["checkpoint"] = checkpoint
         fields["slots"] = slots.count
         fields["pending"] = persistenceGate.pendingRestoreEntryCount
-        fields["dormant"] = dormantCount
         fields["failed"] = failedSlotCount - blockedKeys.count
         fields["blocked"] = blockedKeys.count
         fields["protected"] = provisional.count
@@ -576,7 +561,7 @@ final class WindowRestoreCoordinator {
                 entry.tabGroup = nil
                 entry.isSelectedTab = nil
                 return entry
-            case .dormant, .waking, .applying, .applied, .closedByUser:
+            case .applying, .applied, .closedByUser:
                 return nil
             }
         }
@@ -793,40 +778,8 @@ final class WindowRestoreCoordinator {
         return slots[index].state.owner
     }
 
-    var dormantCount: Int {
-        slots.count { if case .dormant = $0.state { true } else { false } }
-    }
-
     func savedEntry(windowID: Int) -> WindowSessionEntry? {
         ownedSlot[windowID].map { slots[$0].entry }
-    }
-
-    private var wakeDemand: [Int: Bool] = [:]
-
-    func isWaking(windowID: Int) -> Bool {
-        wakeDemand[windowID] != nil
-    }
-
-    func beginWake(windowID: Int, interactive: Bool) -> Bool {
-        guard !isTerminating, let index = ownedSlot[windowID], slots[index].state == .dormant(windowID: windowID) else { return false }
-        slots[index].state = .waking(windowID: windowID)
-        wakeDemand[windowID] = interactive
-        onRestoreProgress?()
-        return true
-    }
-
-    func updateWake(windowID: Int, interactive: Bool) {
-        guard !isTerminating, isWaking(windowID: windowID) else { return }
-        wakeDemand[windowID] = interactive
-        admitWaiters()
-    }
-
-    func endWake(windowID: Int, ready: Bool) {
-        guard !isTerminating, let index = ownedSlot[windowID], slots[index].state == .waking(windowID: windowID) else { return }
-        cancelDispatch(windowID: windowID)
-        wakeDemand[windowID] = nil
-        slots[index].state = ready ? .applied(windowID: windowID) : .dormant(windowID: windowID)
-        onRestoreProgress?()
     }
 
     /// Called for every registered main window. Returns true when the window was (or, for a
@@ -922,7 +875,6 @@ final class WindowRestoreCoordinator {
             pendingLaunchWindowID = nil
             launchWindowClaimed = false
         }
-        wakeDemand[windowID] = nil
         var freedCapacity = false
         if let index = ownedSlot.removeValue(forKey: windowID) {
             if case .applying = slots[index].state { freedCapacity = true }
@@ -978,10 +930,6 @@ final class WindowRestoreCoordinator {
             switch slot.state {
             case .awaitingWindow, .opening, .failed:
                 if settledLeftovers == nil { pendingGroups.insert(group) }
-            case let .dormant(id), let .waking(id):
-                if !closed.contains(id), live[id]?.entry == nil || live[id]?.awaitingTabPlacement == true {
-                    pendingGroups.insert(group)
-                }
             case let .applying(id), let .applied(id):
                 if live[id]?.awaitingTabPlacement == true { pendingGroups.insert(group) }
             case .closedByUser: break
@@ -1015,10 +963,9 @@ final class WindowRestoreCoordinator {
                     entry.restoreFailureCount = (entry.restoreFailureCount ?? 0) + 1
                     entry.lastFocused = false
                 }
-            case let .dormant(id), let .waking(id), let .applying(id), let .applied(id):
-                guard !closed.contains(id) else { return nil }
-                if live[id] == nil, slot.state == .applying(windowID: id) || slot.state == .applied(windowID: id) { return nil }
-                if let candidate = live[id], let current = candidate.entry {
+            case let .applying(id), let .applied(id):
+                guard !closed.contains(id), let candidate = live[id] else { return nil }
+                if let current = candidate.entry {
                     guard pendingGroup != nil,
                           candidate.awaitingTabPlacement || id == hostID ||
                           (host?.tabGroup != nil && current.tabGroup == host?.tabGroup)
@@ -1089,10 +1036,6 @@ final class WindowRestoreCoordinator {
             let unobservedEntryCount = failedSlotCount + windowAbandonedCount + skippedEntryCount
                 + provisional.count + synchronizing.count + synchronizationFailures.count
                 + (snapshotInventoryUnknown ? 1 : 0)
-            let shells = dormantCount + wakeDemand.count
-            if shells > 0 {
-                return .settledWithDormantShells(dormant: shells, abandoned: unobservedEntryCount)
-            }
             guard unobservedEntryCount == 0 else {
                 return .incompleteLeftoversAbandoned(count: unobservedEntryCount)
             }
@@ -1123,17 +1066,6 @@ final class WindowRestoreCoordinator {
         let slot = slots[index]
         if consumePendingEntry {
             persistenceGate.consumePendingRestoreEntry()
-        }
-        if let acceptDormant {
-            // Reserve ownership before placement can synchronously report a close or reveal.
-            slots[index].state = .dormant(windowID: windowID)
-            let accepted = acceptDormant(windowID, slot.entry, slot.snapshotIndex)
-            guard !isTerminating, slots[index].state == .dormant(windowID: windowID) else { return }
-            if accepted {
-                onRestoreProgress?()
-                checkSettled()
-                return
-            }
         }
         slots[index].state = .applying(windowID: windowID)
         persistenceGate.beginRestoringWindow(windowID)
@@ -1318,7 +1250,7 @@ final class WindowRestoreCoordinator {
             guard !Task.isCancelled, let self, phase == .opening else { return }
             openingTask?.cancel()
             deadlineExpired = true
-            cancelWaiters { !isWaking(windowID: $0.windowID) }
+            cancelWaiters { _ in true }
             if !provisional.isEmpty { preserveBlockedSlots() }
             for index in slots.indices where !slots[index].state.isTerminal {
                 markFailed(slotIndex: index)

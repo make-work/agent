@@ -973,8 +973,7 @@ extension ServerNetworkManager {
     /// publication contracts. It never grants Domain scope or session-link authority.
     func toolPolicyAdmissionSnapshot(
         connectionID: UUID,
-        toolName: String,
-        requiresWakeFence: Bool = false
+        toolName: String
     ) -> ToolPolicyAdmissionSnapshot? {
         let policy = effectivePolicyState(for: connectionID)
         let requiresPolicyFence = switch MCPDomainToolCatalog.entry(named: toolName)?.capability {
@@ -984,7 +983,7 @@ extension ServerNetworkManager {
         default:
             false
         }
-        guard requiresPolicyFence || requiresWakeFence else { return ToolPolicyAdmissionSnapshot(policy: policy, token: nil) }
+        guard requiresPolicyFence else { return ToolPolicyAdmissionSnapshot(policy: policy, token: nil) }
         guard let resolution = connectionCallLimiterResolution(for: connectionID),
               isCurrentConnectionCallLimiterResolution(resolution, connectionID: connectionID)
         else { return nil }
