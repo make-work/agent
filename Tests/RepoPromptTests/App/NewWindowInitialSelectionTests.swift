@@ -848,6 +848,125 @@ import XCTest
             }
         }
 
+        /// The mismatch log is only useful as evidence if ordinary window changes never trigger it.
+        func testPlacementIndexAgreesWithWindowsThroughSwitchStashCloseAndASecondWindow() async throws {
+            let tabs = ["A", "B", "C"].map { ComposeTabState(name: $0, activeAgentSessionID: UUID()) }
+            let otherTab = ComposeTabState(name: "Other", activeAgentSessionID: UUID())
+            var workspace = Fixture.model(id: Fixture.requestedID, name: "Linked project")
+            workspace.composeTabs = tabs
+            workspace.activeComposeTabID = tabs[0].id
+            var other = Fixture.model(id: Fixture.aardvarkID, name: "Aardvark")
+            other.composeTabs = [otherTab]
+            other.activeComposeTabID = otherTab.id
+            let system = Fixture.model(id: Fixture.defaultID, name: "Default", isSystem: true)
+            try await Fixture.run(seeds: [system, other, workspace]) { f in
+                let registry = WindowStatesManager.makeForTesting(
+                    windowSessionFileURL: FileManager.default.temporaryDirectory.appendingPathComponent("placements-\(UUID()).json")
+                )
+                // Samples throughout every step, and more often than the app does.
+                var samples = 0
+                var alarms: [SessionLinkPlacementIndex.Difference] = []
+                let index = SessionLinkPlacementIndex(
+                    sampleInterval: .milliseconds(250), report: { differences, _ in alarms += differences }
+                )
+                index.start(store: f.runtime.workspaceStore) { [weak registry] snapshot in
+                    samples += 1
+                    return registry?.sessionLinkWindowReports(against: snapshot)
+                }
+                defer {
+                    index.stop()
+                    registry.allWindows = []
+                }
+
+                @MainActor func openWindow() async throws -> WindowState {
+                    let window = f.makeWindow()
+                    await window.workspaceManager.awaitInitialized()
+                    try await f.awaitCaughtUpWithCatalogBaseline(window)
+                    registry.allWindows.append(window)
+                    return window
+                }
+                @MainActor func enter(_ target: WorkspaceModel, in window: WindowState) async throws {
+                    let model = try XCTUnwrap(window.workspaceManager.workspace(withID: target.id))
+                    let switched = await window.workspaceManager.requestWorkspaceSwitch(to: model, silent: true)
+                    XCTAssertTrue(switched.didSwitch)
+                }
+                @MainActor func assertAgreement(after step: String, showing expected: [ComposeTabState]) async throws {
+                    try await AsyncTestWait.waitUntil("windows and index settle after \(step)", timeout: 15) {
+                        guard let windows = registry.sessionLinkWindowReports(against: index.snapshot),
+                              windows.count == registry.allWindows.count else { return false }
+                        let comparison = SessionLinkPlacementIndex.compare(index.snapshot, windows: windows)
+                        return comparison.unsettledWindowIDs.isEmpty && comparison.unknownWorkspaceIDs.isEmpty
+                    }
+                    let windows = try XCTUnwrap(registry.sessionLinkWindowReports(against: index.snapshot))
+                    XCTAssertEqual(SessionLinkPlacementIndex.compare(index.snapshot, windows: windows).differences, [], step)
+                    XCTAssertEqual(
+                        windows.flatMap(\.placements).map(\.tabID.uuidString).sorted(),
+                        expected.map(\.id.uuidString).sorted(), step
+                    )
+                }
+
+                let first = try await openWindow()
+                let manager = first.workspaceManager
+                for (id, saved) in [(other.id, [otherTab]), (workspace.id, tabs)] {
+                    let model = try XCTUnwrap(manager.workspace(withID: id))
+                    for tab in saved {
+                        let payload = try AgentSession(
+                            id: XCTUnwrap(tab.activeAgentSessionID), workspaceID: id, composeTabID: tab.id, name: tab.name
+                        )
+                        _ = try await AgentSessionDataService.shared.saveAgentSession(payload, for: model)
+                    }
+                }
+                try await enter(other, in: first)
+                try await assertAgreement(after: "opening a window", showing: [otherTab])
+                try await enter(workspace, in: first)
+                let vm = first.agentModeViewModel
+                let adopted = await vm.awaitWorkspaceRuntimeAdoption(expectedWorkspaceID: workspace.id)
+                try f.ownAgentHostForCleanup(XCTUnwrap(adopted ? vm.runtimeHost : nil))
+                try await assertAgreement(after: "switching projects", showing: tabs)
+
+                for tab in tabs {
+                    let session = await vm.ensureSessionReady(
+                        tabID: tab.id, reconnectActiveProviders: false, expectedWorkspaceID: workspace.id
+                    )
+                    XCTAssertTrue(session.permitsBoundOperationAndSave)
+                }
+                let stashed = await first.promptManager.stashTab(tabs[1].id)
+                XCTAssertTrue(stashed.rejections.isEmpty, "\(stashed.rejections)")
+                await manager.pollAndSaveStateAsync()
+                try await assertAgreement(after: "stashing a tab", showing: [tabs[0], tabs[2]])
+                let archived = index.snapshot.entries[workspace.id]?.placements.filter { !$0.isOpen }
+                XCTAssertEqual(archived?.map(\.tabID), [tabs[1].id])
+
+                let closed = await first.promptManager.closeComposeTab(tabs[2].id)
+                XCTAssertTrue(closed.rejections.isEmpty, "\(closed.rejections)")
+                await manager.pollAndSaveStateAsync()
+                try await assertAgreement(after: "closing a tab", showing: [tabs[0]])
+
+                var tampered = index.snapshot
+                let entry = try XCTUnwrap(tampered.entries[workspace.id])
+                tampered.entries[workspace.id] = .init(contentDigest: entry.contentDigest, placements: [], isReadable: true)
+                let mismatch = try SessionLinkPlacementIndex.compare(
+                    tampered, windows: XCTUnwrap(registry.sessionLinkWindowReports(against: tampered))
+                )
+                XCTAssertEqual(mismatch.differences.map(\.kind), [.missingFromIndex], "A saved window can expose a wrong index")
+                XCTAssertEqual(mismatch.differences.map(\.placement?.tabID), [tabs[0].id])
+
+                let second = try await openWindow()
+                try await enter(workspace, in: second)
+                try await assertAgreement(after: "opening the same project twice", showing: [tabs[0], tabs[0]])
+                let windows = try XCTUnwrap(registry.sessionLinkWindowReports(against: index.snapshot))
+                let sessionID = try XCTUnwrap(tabs[0].activeAgentSessionID)
+                XCTAssertEqual(
+                    SessionLinkPlacementIndex.compare(index.snapshot, windows: windows).duplicateOpenCounts[sessionID], 2
+                )
+
+                let sampled = samples
+                index.scheduleComparison()
+                try await AsyncTestWait.waitUntil("the sampler compares the final windows") { samples > sampled }
+                XCTAssertEqual(alarms, [], "No step may raise a false mismatch")
+            }
+        }
+
         func testTablessSessionLinksNavigateSavedThenLiveSessionAndIgnoreUnknownTargets() async throws {
             let tabs = [ComposeTabState(name: "Selected"), ComposeTabState(name: "Destination")]
             var workspace = Fixture.model(id: Fixture.requestedID, name: "Saved workspace")
@@ -9388,5 +9507,395 @@ final class WorkspaceChooserPublicationTests: XCTestCase {
         XCTAssertTrue(fired)
         XCTAssertEqual(emitted, [newest])
         XCTAssertEqual(owner.presentation, newest)
+    }
+}
+
+@MainActor
+final class SessionLinkPlacementIndexTests: XCTestCase {
+    private typealias Index = SessionLinkPlacementIndex
+
+    func testAChangeReadsOnlyItsWorkspaceAndKeepsThePreviousEntryUntilTheReadFinishes() async throws {
+        let fixture = try await makeFixture()
+        var changed = makeWorkspace("Changed", open: [UUID()])
+        let unrelated = makeWorkspace("Unrelated", open: [UUID()])
+        try await fixture.create([changed, unrelated])
+        let probe = ReadProbe()
+        let index = Index(read: { await probe.read($0) })
+        let events = await index.load(from: fixture.store)
+        let initialReads = await probe.takeReads()
+        XCTAssertEqual(initialReads.sorted { $0.uuidString < $1.uuidString }, [changed.id, unrelated.id].sorted { $0.uuidString < $1.uuidString })
+        let before = index.snapshot
+        XCTAssertTrue(before.isCatalogComplete)
+
+        let added = UUID()
+        changed.composeTabs.append(ComposeTabState(name: "Added", activeAgentSessionID: added))
+        let entered = expectation(description: "replacement read started")
+        await probe.hold(changed.id, entered: entered)
+        try await fixture.commit(changed)
+        let update = Task { await self.drain(events, into: index, store: fixture.store) }
+        await fulfillment(of: [entered], timeout: 5)
+        XCTAssertEqual(index.snapshot, before, "Nothing may be cleared while the replacement is being read")
+        await probe.release()
+        await update.value
+
+        XCTAssertEqual(openSessions(index, changed.id), Set(changed.composeTabs.compactMap(\.activeAgentSessionID)))
+        XCTAssertTrue(openSessions(index, changed.id).contains(added))
+        XCTAssertEqual(index.snapshot.entries[unrelated.id], before.entries[unrelated.id])
+        let reads = await probe.takeReads()
+        XCTAssertEqual(reads, [changed.id])
+    }
+
+    func testDroppedEventsRecoverWithoutRereadingUnchangedWorkspaces() async throws {
+        let fixture = try await makeFixture()
+        var first = makeWorkspace("First", open: [UUID()])
+        var second = makeWorkspace("Second", open: [UUID()])
+        let untouched = makeWorkspace("Untouched", open: [UUID()])
+        try await fixture.create([first, second, untouched])
+        let probe = ReadProbe()
+        let index = Index(read: { await probe.read($0) })
+        let events = await index.load(from: fixture.store)
+        _ = await probe.takeReads()
+
+        first.composeTabs[0].activeAgentSessionID = UUID()
+        second.composeTabs[0].activeAgentSessionID = UUID()
+        try await fixture.commit(first)
+        try await fixture.commit(second)
+        let target = await fixture.store.snapshot().publicationSequence
+        var iterator = events.makeAsyncIterator()
+        var last = await iterator.next()
+        while let event = last, event.sequence < target {
+            last = await iterator.next()
+        }
+        // Only the newest event arrives, as when a slow consumer overflows its buffer.
+        try await index.consume(XCTUnwrap(last), from: fixture.store)
+
+        XCTAssertEqual(openSessions(index, first.id), Set(first.composeTabs.compactMap(\.activeAgentSessionID)))
+        XCTAssertEqual(openSessions(index, second.id), Set(second.composeTabs.compactMap(\.activeAgentSessionID)))
+        let reads = await probe.takeReads()
+        XCTAssertEqual(Set(reads), [first.id, second.id])
+        XCTAssertEqual(reads.count, 2)
+    }
+
+    func testANewProjectIsUnknownUntilItsFirstReadFinishes() async throws {
+        let fixture = try await makeFixture()
+        let probe = ReadProbe()
+        let index = Index(read: { await probe.read($0) })
+        let events = await index.load(from: fixture.store)
+        let created = makeWorkspace("Created", open: [UUID()])
+        let entered = expectation(description: "first read started")
+        await probe.hold(created.id, entered: entered)
+        try await fixture.create([created])
+        let update = Task { await self.drain(events, into: index, store: fixture.store) }
+        await fulfillment(of: [entered], timeout: 5)
+        let pending = Index.compare(index.snapshot, windows: [report(1, created)])
+        await probe.release()
+        await update.value
+
+        XCTAssertEqual(pending.unknownWorkspaceIDs, [created.id])
+        XCTAssertEqual(pending.differences, [], "A window may show the project before the index has read it")
+        XCTAssertEqual(Index.compare(index.snapshot, windows: [report(1, created)]), .init())
+    }
+
+    func testAnUnavailableProjectAddedByAnotherProcessBecomesUnknown() async throws {
+        let fixture = try await makeFixture()
+        var healthy = makeWorkspace("Healthy", open: [UUID()])
+        try await fixture.create([healthy])
+        let index = Index()
+        let events = await index.load(from: fixture.store)
+
+        let otherProcess = try await makeFixture(sharing: fixture)
+        let missing = makeWorkspace("Missing", open: [UUID()])
+        try await otherProcess.create([missing])
+        try FileManager.default.removeItem(at: otherProcess.fileURL(missing))
+        await fixture.store.reloadExternalChanges()
+        let catalog = await fixture.store.snapshot()
+        XCTAssertEqual(catalog.unavailableWorkspaceIDs, [missing.id])
+
+        // The store announces nothing for the missing project; an unrelated change reveals it.
+        healthy.composeTabs[0].activeAgentSessionID = UUID()
+        try await fixture.commit(healthy)
+        await drain(events, into: index, store: fixture.store)
+        XCTAssertEqual(index.snapshot.entries[missing.id], Index.Entry(contentDigest: nil, placements: [], isReadable: false))
+        XCTAssertEqual(openSessions(index, healthy.id), Set(healthy.composeTabs.compactMap(\.activeAgentSessionID)))
+    }
+
+    func testCoversOpenAndStashedTabsInAProjectWithoutAWindow() async throws {
+        let fixture = try await makeFixture()
+        let open = UUID()
+        let stashed = UUID()
+        let windowless = makeWorkspace("Windowless", open: [open], stashed: [stashed])
+        try await fixture.create([windowless])
+        let index = Index()
+        let events = await index.load(from: fixture.store)
+
+        XCTAssertEqual(index.snapshot.entries[windowless.id]?.placements, [
+            .init(workspaceID: windowless.id, tabID: windowless.composeTabs[0].id, sessionID: open, isOpen: true),
+            .init(workspaceID: windowless.id, tabID: windowless.stashedTabs[0].tab.id, sessionID: stashed, isOpen: false)
+        ])
+        XCTAssertEqual(Index.compare(index.snapshot, windows: []), .init(), "A project without a window is not a mismatch")
+
+        let record = await fixture.store.canonicalWorkspaceSnapshot(windowless.id)
+        let deleted = try await fixture.client.delete(
+            workspaceID: windowless.id, expectedCatalogRevision: fixture.store.snapshot().catalogRevision,
+            expectedWorkspaceRevision: XCTUnwrap(record).revisions.workingRevision
+        )
+        XCTAssertEqual(deleted.disposition, .applied)
+        await drain(events, into: index, store: fixture.store)
+        XCTAssertNil(index.snapshot.entries[windowless.id])
+    }
+
+    func testDuplicatesStayVisibleAcrossWindowsAndProjects() async throws {
+        let fixture = try await makeFixture()
+        let shared = UUID()
+        let shown = makeWorkspace("Shown twice", open: [shared, UUID()])
+        let windowless = makeWorkspace("Windowless copy", open: [shared])
+        try await fixture.create([shown, windowless])
+        let index = Index()
+        _ = await index.load(from: fixture.store)
+
+        let placements = index.snapshot.entries.values.flatMap(\.placements).filter { $0.sessionID == shared }
+        XCTAssertEqual(Set(placements.map(\.workspaceID)), [shown.id, windowless.id])
+        let comparison = Index.compare(index.snapshot, windows: [report(1, shown), report(2, shown)])
+        XCTAssertEqual(comparison.differences, [])
+        XCTAssertEqual(comparison.duplicateOpenCounts[shared], 3, "Two windows and one windowless project")
+    }
+
+    func testAnUnreadableWorkspaceBecomesUnknownWhileOthersStayFresh() async throws {
+        let fixture = try await makeFixture()
+        let damaged = makeWorkspace("Damaged", open: [UUID()])
+        var healthy = makeWorkspace("Healthy", open: [UUID()])
+        try await fixture.create([damaged, healthy])
+        let index = Index()
+        let events = await index.load(from: fixture.store)
+        let before = try XCTUnwrap(index.snapshot.entries[damaged.id])
+        let file = fixture.fileURL(damaged)
+        let original = try Data(contentsOf: file)
+
+        try Data("not a workspace".utf8).write(to: file, options: .atomic)
+        await fixture.store.reloadExternalChanges()
+        healthy.composeTabs[0].activeAgentSessionID = UUID()
+        try await fixture.commit(healthy)
+        await drain(events, into: index, store: fixture.store)
+
+        let entry = try XCTUnwrap(index.snapshot.entries[damaged.id])
+        XCTAssertFalse(entry.isReadable)
+        XCTAssertEqual(entry.placements, before.placements, "Last known placements remain available")
+        XCTAssertEqual(index.snapshot.entries[healthy.id]?.isReadable, true)
+        XCTAssertEqual(openSessions(index, healthy.id), Set(healthy.composeTabs.compactMap(\.activeAgentSessionID)))
+        // The window contradicts the last known placements, but an unknown workspace proves nothing.
+        let comparison = Index.compare(index.snapshot, windows: [
+            .init(windowID: 1, workspaceID: damaged.id, placements: [], isSettled: true), report(2, healthy)
+        ])
+        XCTAssertEqual(comparison.unknownWorkspaceIDs, [damaged.id])
+        XCTAssertEqual(comparison.differences, [])
+
+        try original.write(to: file, options: .atomic)
+        await fixture.store.reloadExternalChanges()
+        await drain(events, into: index, store: fixture.store)
+        XCTAssertEqual(index.snapshot.entries[damaged.id], before)
+    }
+
+    func testComparisonFlagsOnlyContradictionsFromSettledWindows() throws {
+        let workspace = makeWorkspace("Project", open: [UUID()], stashed: [UUID()])
+        let openTab = try XCTUnwrap(report(1, workspace).placements.first)
+        let stash = workspace.stashedTabs[0].tab
+        let stashedSession = try XCTUnwrap(stash.activeAgentSessionID)
+        let stashedTab = Index.Placement(workspaceID: workspace.id, tabID: stash.id, sessionID: stashedSession, isOpen: false)
+        let stashShownOpen = Index.Placement(workspaceID: workspace.id, tabID: stash.id, sessionID: stashedSession, isOpen: true)
+        var snapshot = Index.Snapshot(
+            entries: [workspace.id: .init(contentDigest: "digest", placements: [openTab, stashedTab], isReadable: true)],
+            isCatalogComplete: true
+        )
+        func compare(_ placements: [Index.Placement], isSettled: Bool = true) -> Index.Comparison {
+            Index.compare(snapshot, windows: [
+                .init(windowID: 1, workspaceID: workspace.id, placements: placements, isSettled: isSettled)
+            ])
+        }
+        func difference(_ kind: Index.Difference.Kind, _ placement: Index.Placement? = nil) -> Index.Difference {
+            .init(kind: kind, windowID: 1, workspaceID: workspace.id, placement: placement)
+        }
+
+        XCTAssertEqual(compare([openTab]).differences, [], "The stashed tab is expected to be missing")
+        XCTAssertEqual(compare([]).differences, [difference(.missingFromWindow, openTab)])
+        XCTAssertEqual(compare([openTab, stashShownOpen]).differences, [difference(.missingFromIndex, stashShownOpen)])
+        XCTAssertEqual(compare([openTab, openTab]).differences, [difference(.missingFromIndex, openTab)], "A one-sided duplicate differs")
+        XCTAssertEqual(compare([], isSettled: false).differences, [])
+        XCTAssertEqual(compare([], isSettled: false).unsettledWindowIDs, [1])
+        XCTAssertEqual(compare([openTab], isSettled: false).unsettledWindowIDs, [], "Agreement needs no settling")
+
+        snapshot.entries = [:]
+        XCTAssertEqual(compare([openTab]).differences, [difference(.workspaceNotIndexed)])
+        snapshot.isCatalogComplete = false
+        XCTAssertEqual(compare([openTab]).differences, [])
+        XCTAssertEqual(compare([openTab]).unknownWorkspaceIDs, [workspace.id])
+    }
+
+    func testAMismatchIsReportedOnceAfterTwoConsecutiveSamples() {
+        var reports: [Set<Index.Difference>] = []
+        let index = Index(report: { differences, _ in reports.append(differences) })
+        let transient = Index.Difference(kind: .workspaceNotIndexed, windowID: 1, workspaceID: UUID())
+        let lasting = Index.Difference(kind: .workspaceNotIndexed, windowID: 2, workspaceID: UUID())
+
+        XCTAssertTrue(index.record(.init(differences: [transient, lasting])), "A new difference needs a second sample")
+        XCTAssertEqual(reports, [])
+        XCTAssertFalse(index.record(.init(differences: [lasting])))
+        XCTAssertEqual(reports, [[lasting]])
+        XCTAssertFalse(index.record(.init(differences: [lasting])))
+        XCTAssertEqual(reports, [[lasting]])
+        XCTAssertTrue(index.record(.init(unsettledWindowIDs: [1])), "An unsettled window is sampled again")
+    }
+
+    func testStartedIndexReportsAnInjectedMismatchOnlyOnce() async throws {
+        let fixture = try await makeFixture()
+        var workspace = makeWorkspace("Project", open: [UUID()])
+        try await fixture.create([workspace])
+        let expected = try XCTUnwrap(report(7, workspace).placements.first)
+        var reports: [Set<Index.Difference>] = []
+        let index = Index(sampleInterval: .milliseconds(1), report: { differences, _ in reports.append(differences) })
+        defer { index.stop() }
+        index.start(store: fixture.store) { [id = workspace.id] _ in
+            [.init(windowID: 7, workspaceID: id, placements: [], isSettled: true)]
+        }
+        try await AsyncTestWait.waitUntil("the lasting mismatch is reported") { !reports.isEmpty }
+        XCTAssertEqual(reports, [[.init(kind: .missingFromWindow, windowID: 7, workspaceID: workspace.id, placement: expected)]])
+
+        let added = UUID()
+        workspace.composeTabs.append(ComposeTabState(name: "Added", activeAgentSessionID: added))
+        try await fixture.commit(workspace)
+        try await AsyncTestWait.waitUntil("the later mismatch is reported") { reports.count > 1 }
+        XCTAssertEqual(reports.last?.compactMap(\.placement?.sessionID), [added], "The first mismatch is not repeated")
+    }
+
+    func testAMismatchFirstSeenByTheLastSampleIsStillConfirmed() async throws {
+        let fixture = try await makeFixture()
+        let workspace = makeWorkspace("Project", open: [UUID()])
+        try await fixture.create([workspace])
+        var samples = 0
+        var reports: [Set<Index.Difference>] = []
+        let index = Index(sampleInterval: .milliseconds(1), report: { differences, _ in reports.append(differences) })
+        defer { index.stop() }
+        index.start(store: fixture.store) { [id = workspace.id] _ in
+            samples += 1
+            return [.init(windowID: 7, workspaceID: id, placements: [], isSettled: samples > 2)]
+        }
+        try await AsyncTestWait.waitUntil("the late mismatch is reported") { !reports.isEmpty }
+        XCTAssertEqual(samples, 4)
+    }
+
+    // MARK: - Support
+
+    /// Counts strict reads and can hold one open, without replacing the real decoder.
+    private actor ReadProbe {
+        private var reads: [UUID] = []
+        private var held: (id: UUID, entered: XCTestExpectation)?
+        private var continuation: CheckedContinuation<Void, Never>?
+
+        func read(_ row: DomainWorkspaceSnapshot) async -> [DormantOversightObservation.SessionTab]? {
+            reads.append(row.document.workspaceID)
+            if let held, held.id == row.document.workspaceID {
+                self.held = nil
+                await withCheckedContinuation {
+                    continuation = $0
+                    held.entered.fulfill()
+                }
+            }
+            return await DormantOversightObservation.readSessionTabs(row)
+        }
+
+        func hold(_ id: UUID, entered: XCTestExpectation) {
+            held = (id, entered)
+        }
+
+        /// Also disarms a hold that no read reached, so a failed expectation cannot hang the test.
+        func release() {
+            held = nil
+            continuation?.resume()
+            continuation = nil
+        }
+
+        func takeReads() -> [UUID] {
+            defer { reads = [] }
+            return reads
+        }
+    }
+
+    private struct RejectedChange: Error {}
+
+    @MainActor
+    private struct Fixture {
+        let root: URL
+        let profile: String
+        let directory: URL
+        let client: DomainWorkspaceAuthorityClient
+        var store: DomainWorkspaceStore {
+            client.store
+        }
+
+        func fileURL(_ workspace: WorkspaceModel) -> URL {
+            directory.appendingPathComponent(DomainWorkspaceStoragePath.directoryName(name: workspace.name, id: workspace.id))
+                .appendingPathComponent("workspace.json")
+        }
+
+        func create(_ workspaces: [WorkspaceModel]) async throws {
+            for workspace in workspaces {
+                let outcome = try await client.create(workspace, fileURL: fileURL(workspace))
+                guard outcome.disposition == .applied else { throw RejectedChange() }
+            }
+        }
+
+        func commit(_ workspace: WorkspaceModel) async throws {
+            let current = await store.canonicalWorkspaceSnapshot(workspace.id)
+            let record = try XCTUnwrap(current)
+            let outcome = try await client.replaceWorkingFailClosed(
+                workspace, fileURL: record.document.fileURL, expectedWorkspaceRevision: record.revisions.workingRevision
+            )
+            guard outcome.disposition == .applied else { throw RejectedChange() }
+        }
+    }
+
+    private func makeFixture(sharing owner: Fixture? = nil) async throws -> Fixture {
+        let directory = owner?.root ?? FileManager.default.temporaryDirectory.appendingPathComponent("PlacementIndex-\(UUID())")
+        let profile = owner?.profile ?? "placement-index-\(UUID())"
+        let ownsDirectory = owner == nil
+        let workspaces = directory.appendingPathComponent("workspaces", isDirectory: true)
+        try FileManager.default.createDirectory(at: workspaces, withIntermediateDirectories: true)
+        let runtime = MCPDomainRuntime(configuration: .init(
+            mode: .app, profileIdentifier: profile, storageDirectory: directory,
+            workspaceStorageDirectory: workspaces, eventDirectory: directory.appendingPathComponent("events"),
+            temporaryDirectory: directory.appendingPathComponent("temporary"), externalReloadInterval: nil
+        ))
+        try await runtime.start()
+        addTeardownBlock {
+            _ = await runtime.shutdown()
+            if ownsDirectory { try? FileManager.default.removeItem(at: directory) }
+        }
+        return Fixture(root: directory, profile: profile, directory: workspaces, client: DomainWorkspaceAuthorityClient(store: runtime.workspaceStore, windowID: 0))
+    }
+
+    private func makeWorkspace(_ name: String, open: [UUID], stashed: [UUID] = []) -> WorkspaceModel {
+        var workspace = WorkspaceModel(name: name, repoPaths: [])
+        workspace.composeTabs = open.map { ComposeTabState(name: "Open", activeAgentSessionID: $0) }
+        workspace.activeComposeTabID = workspace.composeTabs.first?.id
+        workspace.stashedTabs = stashed.map { StashedTab(tab: ComposeTabState(name: "Stashed", activeAgentSessionID: $0)) }
+        return workspace
+    }
+
+    private func report(_ windowID: Int, _ workspace: WorkspaceModel) -> Index.WindowReport {
+        .init(windowID: windowID, workspaceID: workspace.id, placements: workspace.composeTabs.compactMap { tab in
+            tab.activeAgentSessionID.map { .init(workspaceID: workspace.id, tabID: tab.id, sessionID: $0, isOpen: true) }
+        }, isSettled: true)
+    }
+
+    private func openSessions(_ index: Index, _ workspaceID: UUID) -> Set<UUID> {
+        Set(index.snapshot.entries[workspaceID]?.placements.filter(\.isOpen).map(\.sessionID) ?? [])
+    }
+
+    /// Delivers every event already published, so no assertion depends on a delay.
+    private func drain(_ events: AsyncStream<DomainWorkspaceEvent>, into index: Index, store: DomainWorkspaceStore) async {
+        let target = await store.snapshot().publicationSequence
+        var iterator = events.makeAsyncIterator()
+        while index.sequence < target, let event = await iterator.next() {
+            await index.consume(event, from: store)
+        }
     }
 }

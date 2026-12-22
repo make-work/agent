@@ -66,6 +66,9 @@ final class AppDomainRuntimeComposition: Sendable {
     @MainActor private var codeMapSubscriptions: [UUID: AnyCancellable] = [:]
     @MainActor private var workspaceRuntimeRegistryShutdownHookIDsByRuntimeID: [UUID: UUID] = [:]
 
+    /// Compare-only record of saved session placements. Nothing may route or link through it.
+    @MainActor private(set) lazy var sessionLinkPlacementIndex = SessionLinkPlacementIndex()
+
     @MainActor
     func workspaceCatalogStore(for targetRuntime: MCPDomainRuntime? = nil) -> WorkspaceCatalogStore {
         let resolvedRuntime = targetRuntime ?? runtime
