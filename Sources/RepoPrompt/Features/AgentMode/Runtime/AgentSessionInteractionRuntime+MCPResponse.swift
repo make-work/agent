@@ -21,6 +21,8 @@ extension AgentSessionInteractionRuntime {
             throw MCPError.invalidParams("The requested agent run is no longer active.")
         }
 
+        let registration = session.mcpControlContext?.registration
+        let delivery: AgentMCPInstructionDispatch?
         let kind: AgentRunMCPSnapshot.Interaction.Kind
         if session.pendingApproval(matching: interactionID) != nil {
             kind = .approval
@@ -45,7 +47,7 @@ extension AgentSessionInteractionRuntime {
             guard !text.isEmpty else {
                 throw MCPError.invalidParams("response is required for instruction prompts.")
             }
-            return try await dispatchInstruction(text)
+            delivery = try await dispatchInstruction(text)
         case .question, .mcpElicitation, .userInput, .approval:
             let resolution = try mcpPendingInteractionResolution(
                 for: session,
@@ -54,8 +56,7 @@ extension AgentSessionInteractionRuntime {
                 payload: payload
             )
             try applyPendingInteractionResolution(resolution, command: command)
-            scope.mcp.handleObservedMCPStateChange(for: session)
-            return nil
+            delivery = nil
         case .hookApproval:
             guard let request = session.pendingCodexHookReview,
                   request.id == interactionID
@@ -145,8 +146,14 @@ extension AgentSessionInteractionRuntime {
             } catch {
                 throw MCPError.invalidParams("The hook approval operation could not be completed. Review the current interaction and retry.")
             }
-            return nil
+            delivery = nil
         }
+        // The stored snapshot still shows the answered prompt. Replace it before returning, or a
+        // caller that waits next would wake immediately on the prompt it just answered.
+        if command.isCurrent, session.mcpControlContext?.registration == registration {
+            await scope.mcp.publishObservedMCPStateChange(for: session)
+        }
+        return delivery
     }
 
     private typealias MCPCodexHookAction = AgentSessionMCPRuntime.MCPCodexHookAction

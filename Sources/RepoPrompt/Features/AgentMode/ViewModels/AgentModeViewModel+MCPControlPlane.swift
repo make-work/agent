@@ -1156,7 +1156,8 @@ extension AgentModeViewModel {
         preserveRequestedReasoningEffort: Bool = false,
         remoteAttachments: [AgentFileAttachment]? = nil,
         remoteInterviewFirst: Bool? = nil,
-        validateInitialStart: (@MainActor () throws -> Void)? = nil
+        validateInitialStart: (@MainActor () throws -> Void)? = nil,
+        waitingInstructionReceipt: ((AgentSessionLinkManagedSteerSink) -> Void)? = nil
     ) async throws -> MCPInstructionDispatch {
         guard let originalWriter = mcpRuntime.controlledWriter(sessionID: sessionID),
               originalWriter.ownsPersistentClaim, !originalWriter.scope.isRetiring
@@ -1313,7 +1314,8 @@ extension AgentModeViewModel {
                     isLocalComposerInput: false,
                     remoteAttachments: remoteAttachments,
                     remoteInterviewFirst: remoteInterviewFirst,
-                    scheduledProviderSwitchSubmission: { pendingSwitchSubmission = $0 }
+                    scheduledProviderSwitchSubmission: { pendingSwitchSubmission = $0 },
+                    waitingInstructionReceipt: waitingInstructionReceipt
                 )
             }
             if let pendingSwitchSubmission {
@@ -1421,7 +1423,20 @@ extension AgentModeViewModel {
         }
 
         return try await interactionRuntime.resolveMCPResponse(command: command, interactionID: interactionID, payload: payload) { text in
-            try await mcpDispatchInstruction(sessionID: sessionID, text: text, allowStartingRun: false, workflow: workflow)
+            var receipt: AgentSessionLinkManagedSteerSink?
+            let delivery = try await mcpDispatchInstruction(
+                sessionID: sessionID, text: text, allowStartingRun: false, workflow: workflow,
+                waitingInstructionReceipt: { receipt = $0 }
+            )
+            // The reply can still be queued behind earlier input. Until the waiting turn takes it,
+            // the prompt is unanswered and a following wait would return that same prompt.
+            let outcome = await receipt?.awaitOutcome(
+                timeoutSeconds: AgentSessionLinkExecutionRuntime.agentSessionLinkManagedSteerOutcomeTimeoutSeconds
+            )
+            switch outcome {
+            case .delivered, nil: return delivery
+            case let .notAccepted(message), let .unconfirmed(message): throw MCPError.invalidParams(message)
+            }
         }
     }
 }

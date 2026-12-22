@@ -628,6 +628,38 @@ extension AgentRunMCPToolService {
         let hasNormalizedFieldNames: Bool
     }
 
+    /// A nil timeout answers without waiting.
+    struct RespondWait {
+        let timeoutSeconds: TimeInterval?
+        let warning: String?
+    }
+
+    /// Wait controls belong to `agent_run`, not to the answer. They are checked before anything is
+    /// applied, so a malformed wait never consumes the pending prompt.
+    static func parseRunResponse(
+        args: [String: Value]
+    ) throws -> (payload: AgentModeViewModel.MCPInteractionResponsePayload, wait: RespondWait) {
+        let requested = AgentMCPToolHelpers.parseBool(args["wait"])
+        if let raw = args["wait"], raw != .null, requested == nil {
+            throw MCPError.invalidParams("wait must be a boolean.")
+        }
+        let rawTimeout = args["timeout_seconds"]
+        let timeout = try resolvedSteerTimeoutSeconds(
+            rawTimeout, capturedDefaultWaitSeconds: capturedDefaultWaitTimeoutSeconds()
+        )
+        let wait: RespondWait = if requested ?? (rawTimeout != nil) {
+            .init(timeoutSeconds: timeout, warning: nil)
+        } else {
+            .init(
+                timeoutSeconds: nil,
+                warning: rawTimeout == nil
+                    ? nil : "Ignoring timeout_seconds because wait=false; the response was accepted without waiting."
+            )
+        }
+        let answer = args.filter { $0.key != "wait" && $0.key != "timeout_seconds" }
+        return try (parseResponsePayload(args: answer), wait)
+    }
+
     /// Shared with `agent_session_link respond`, so both surfaces accept exactly the same answers.
     static func parseResponsePayload(args: [String: Value]) throws -> AgentModeViewModel.MCPInteractionResponsePayload {
         let parsedAnswers: ParsedAnswers = if let rawAnswers = args["answers"] {

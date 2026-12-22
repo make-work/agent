@@ -428,22 +428,22 @@ extension AgentSessionLinkExecutionRuntime {
     func dispatchLocalWaitingInstruction(
         session: TabSession, text: String, row: AgentChatItem, providerTaggedFiles: [AgentTaggedFileAttachment],
         rollback: AgentTurnUserAnchorRollbackState, draftText: String, workflow: AgentWorkflowDefinition?, workflowGeneration: UInt64?,
-        localComposerCandidate: UUID?, skipsSlashExpansion: Bool, managedTurn: AgentNoncomposerTurn? = nil,
+        localComposerCandidate: UUID?, skipsSlashExpansion: Bool, sink: AgentSessionLinkManagedSteerSink? = nil,
         rejectedPresentation: ((String) -> Void)? = nil
     ) {
         guard let owner = scope, let membership = owner.membership(of: session) else { return }
         let command = instructionCommand(for: session)
         let reject: (String) -> Void = { message in
             guard membership.isCurrent, command?.writer.ownsPersistentClaim ?? true else {
-                managedTurn?.sink.resolve(.unconfirmed(message: message))
+                sink?.resolve(.unconfirmed(message: message))
                 return
             }
             if let index = session.items.firstIndex(where: { $0.id == row.id }) { _ = session.removeItem(at: index) }
             owner.turnTiming.rollbackAgentTurnUserAnchor(rollback, session: session)
             owner.presentation.requestUIRefresh(for: session, urgent: true)
             owner.persistence.scheduleSave(for: session)
-            if let managedTurn {
-                managedTurn.sink.resolve(.notAccepted(message: message))
+            if let sink {
+                sink.resolve(.notAccepted(message: message))
                 return
             }
             _ = owner.drafts.restoreRejectedSubmission(
@@ -461,7 +461,7 @@ extension AgentSessionLinkExecutionRuntime {
             command: command, text: text, attachments: row.attachments, taggedFiles: providerTaggedFiles,
             skipsSlashExpansion: skipsSlashExpansion, localComposerCandidate: localComposerCandidate,
             environment: commands.managedInputEnvironment(session), rejectInput: reject,
-            acceptInput: { managedTurn?.sink.resolve(.delivered(.deliveredToWaitingInstruction)) }
+            acceptInput: { sink?.resolve(.delivered(.deliveredToWaitingInstruction)) }
         )
     }
 

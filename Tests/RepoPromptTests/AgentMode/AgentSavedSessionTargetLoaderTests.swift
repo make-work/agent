@@ -2107,10 +2107,30 @@ final class AgentSavedSessionRuntimeLoadingTests: XCTestCase {
                         XCTAssertEqual(childRuntime.mcpPendingInteraction(for: childSession)?.id, childInteraction.id)
                     }
                     responseArgs["interaction_id"] = .string(childInteraction.id.uuidString)
-                    let controlResponse = try await invoke(MCPWindowToolName.agentRun, responseArgs)
-                    XCTAssertEqual(controlResponse.objectValue?["session_id"], reference)
+                    let waitingArgs = responseArgs.merging(["wait": .bool(true), "timeout_seconds": .int(10)]) { _, new in new }
+                    let respondAndWait = Task { @MainActor in try await invoke(MCPWindowToolName.agentRun, waitingArgs) }
+                    defer { respondAndWait.cancel() }
                     let childAnswer = try await childQuestion.value
                     XCTAssertTrue(String(describing: childAnswer).contains("Continue child"), "\(childAnswer)")
+                    XCTAssertNil(childRuntime.mcpPendingInteraction(for: childSession))
+                    try await AsyncTestWait.waitUntil("the answering parent waits on the child") {
+                        host.route.toolExecutionRuntime.hasActiveChildAgentRunWaits(runID: receipt.runID)
+                    }
+                    let nextQuestion = Task { @MainActor in
+                        try await invoke(
+                            "ask_user",
+                            ["question": .string("Continue again?"), "timeout_seconds": .int(10)],
+                            asChild: (childMetadata, childReceipt.runID)
+                        )
+                    }
+                    defer { nextQuestion.cancel() }
+                    let controlResponse = try await respondAndWait.value
+                    XCTAssertEqual(controlResponse.objectValue?["session_id"], reference)
+                    let nextID = try XCTUnwrap(childRuntime.mcpPendingInteraction(for: childSession)?.id)
+                    XCTAssertEqual(controlResponse.objectValue?["interaction_id"], .string(nextID.uuidString))
+                    responseArgs["interaction_id"] = .string(nextID.uuidString)
+                    _ = try await invoke(MCPWindowToolName.agentRun, responseArgs)
+                    _ = try await nextQuestion.value
                     XCTAssertNil(childRuntime.mcpPendingInteraction(for: childSession))
                     @MainActor func assertUnavailable(_ op: String, interactionID: UUID? = nil) async {
                         for (key, selector, missingTool) in [
