@@ -5224,14 +5224,25 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
         XCTAssertEqual(release(turn), "input")
     }
 
-    func testStoredChoicesWrittenThroughAnotherDefaultsInstanceStopTheNextHandoff() async throws {
+    func testStoredChoicesWrittenThroughAnotherDefaultsInstanceApplyBeforeAnyYield() async throws {
         let owner = WindowStatesManager.makeForTesting(
             windowSessionFileURL: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         )
-        for stored in ["off", 17] as [Any] {
-            let f = try fixture()
+        for (change, inFlight) in ["off", 17, false].flatMap({ [($0 as Any, false), ($0 as Any, true)] }) {
+            let label = "\(change), in flight: \(inFlight)"
             let suite = "OperatorPresence-\(UUID().uuidString)"
             let other = try XCTUnwrap(UserDefaults(suiteName: suite))
+            var write = {}
+            let f = try fixture(start: { _, _, recorder in
+                XCTAssertTrue(inFlight, label)
+                XCTAssertEqual(recorder?.allowsStartup(), true, label)
+                write()
+                XCTAssertEqual(recorder?.allowsStartup(), false, "\(label): a reserved launch must stop at once")
+            })
+            let isSwitch = change is Bool
+            let key = isSwitch ? SettingKeys.agentModeOperatorPresenceEnabled : OperatorPresencePreferences.sessionModesKey
+            let stored = isSwitch ? change : [f.endpoint.sessionID.uuidString: change]
+            write = { other.set(stored, forKey: key) }
             let (index, presence) = try displayOperatorPresence(f.session, f.endpoint, f.runtime, in: self, suite: suite)
             index.start(in: owner)
             defer {
@@ -5245,11 +5256,20 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
                     .text("sample")
             }
             XCTAssertEqual(sample(), #"<operator_presence state="here" />"# + "\nsample")
-            let map = [f.endpoint.sessionID.uuidString: stored]
-            other.set(map, forKey: OperatorPresencePreferences.sessionModesKey)
-            try await AsyncTestWait.waitUntil("\(stored) stops sharing") { @MainActor in sample() == "sample" }
-            XCTAssertEqual(presence.state, "away")
-            XCTAssertEqual(other.dictionary(forKey: OperatorPresencePreferences.sessionModesKey) as NSDictionary?, map as NSDictionary)
+            if inFlight {
+                let result = await presence.beginAnnouncement(.here)()
+                XCTAssertNotEqual(result, "started", label)
+            } else {
+                // Nothing here may yield: the change notification has not been handled yet.
+                write()
+                XCTAssertEqual(sample(), "sample", label)
+                let refused = index.records[f.endpoint.sessionID].map { index.beginAnnouncement(.here, origin: .window, $0) }
+                XCTAssertNil(index.records[f.endpoint.sessionID]?.pending, "\(label): nothing is reserved")
+                let result = await refused?()
+                XCTAssertEqual(result, "unavailable", label)
+            }
+            try await AsyncTestWait.waitUntil("\(label): the change also ends Here") { @MainActor in presence.state == "away" }
+            XCTAssertEqual(other.object(forKey: key) as? NSObject, stored as? NSObject, label)
         }
     }
 
@@ -5282,7 +5302,7 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
     }
 
     func testAutomaticAwayAnnouncesOneGenuineExpiryAndNothingElse() async throws {
-        enum Case: CaseIterable { case idle, detached, optionOff, drafting, draftedLate, paused, unpausedLate, enabledLate, asleep, woke, pausedInFlight, optedOut, returned }
+        enum Case: CaseIterable { case idle, detached, optionOff, drafting, draftedLate, paused, unpausedLate, enabledLate, disabledLate, asleep, woke, pausedInFlight, optedOut, returned }
         let settings = GlobalSettingsStore.shared
         let previous = settings.scalarPreferences.agentMode?.automaticWakesPaused
         defer { settings.updateAgentModeScalar(commit: false) { $0.automaticWakesPaused = previous } }
@@ -5336,6 +5356,9 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
                 now += .seconds(1)
                 settings.setAutomaticWakesPaused(false, commit: false)
                 index.automaticWakePauseChanged(false)
+            }
+            if scenario == .disabledLate {
+                UserDefaults(suiteName: suite)?.set(false, forKey: OperatorPresencePreferences.announcesAwayKey)
             }
             if scenario == .enabledLate {
                 UserDefaults(suiteName: suite)?.set(true, forKey: OperatorPresencePreferences.announcesAwayKey)

@@ -39,6 +39,12 @@ struct OperatorPresencePreferences: Equatable {
         guard let stored = defaults.object(forKey: sessionModesKey) else { return [:] }
         return stored as? [String: String]
     }
+
+    /// Nil when stored data cannot be interpreted. Such a chat never shares.
+    static func mode(for sessionID: UUID, in modes: [String: String]?) -> Mode? {
+        guard let modes else { return nil }
+        return modes[sessionID.uuidString].map(Mode.init) ?? .auto
+    }
 }
 
 @MainActor
@@ -315,10 +321,8 @@ final class OperatorPresenceCoordinator {
         return record.openTabRevision != nil
     }
 
-    /// Nil when stored data cannot be interpreted. Such a chat never shares.
     func mode(for sessionID: UUID) -> OperatorPresencePreferences.Mode? {
-        guard let sessionModes else { return nil }
-        return sessionModes[sessionID.uuidString].map(OperatorPresencePreferences.Mode.init) ?? .auto
+        OperatorPresencePreferences.mode(for: sessionID, in: sessionModes)
     }
 
     fileprivate func setMode(_ mode: OperatorPresencePreferences.Mode, _ record: Record) {
@@ -331,7 +335,11 @@ final class OperatorPresenceCoordinator {
     }
 
     private func participates(_ record: Record) -> Bool {
-        switch mode(for: record.sessionID) {
+        participates(record, preferences, sessionModes)
+    }
+
+    private func participates(_ record: Record, _ preferences: OperatorPresencePreferences, _ modes: [String: String]?) -> Bool {
+        switch OperatorPresencePreferences.mode(for: record.sessionID, in: modes) {
         case .on: true
         case .off, nil: false
         case .auto:
@@ -340,8 +348,11 @@ final class OperatorPresenceCoordinator {
         }
     }
 
+    /// Reads the stored choices directly, so a change applies before its notification arrives.
+    /// It changes nothing; `preferencesChanged` settles state later.
     func shares(_ record: Record) -> Bool {
-        participates(record) && isLive(record)
+        let stored = OperatorPresencePreferences(defaults)
+        return stored.enabled && participates(record, stored, OperatorPresencePreferences.sessionModes(in: defaults)) && isLive(record)
     }
 
     /// Participation can change while the state stays Away, so this always publishes. A change that is not
@@ -454,7 +465,9 @@ final class OperatorPresenceCoordinator {
     }
 
     private func expire(_ record: Record) {
-        let minutes = preferences.announcesAway && !isAsleep && !GlobalSettingsStore.shared.automaticWakesPaused()
+        // Stay silent if the stored preferences changed and that change is not applied yet.
+        let isCurrent = preferences == OperatorPresencePreferences(defaults)
+        let minutes = isCurrent && preferences.announcesAway && !isAsleep && !GlobalSettingsStore.shared.automaticWakesPaused()
             ? preferences.inactivityMinutes : nil
         record.timer = nil // This runs on that task; cancelling it would refuse the message below.
         set(.away, record)

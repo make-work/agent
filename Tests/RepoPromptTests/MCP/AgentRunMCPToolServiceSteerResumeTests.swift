@@ -3768,6 +3768,8 @@ final class OperatorPresenceAdmissionTests: XCTestCase {
             }
             XCTAssertEqual(try self.writer(fixture).identity, identity, "The same writer survived")
             XCTAssertEqual(detached(), "away")
+            UserDefaults.standard.set([fixture.sessionID.uuidString: "off"], forKey: keys[1])
+            XCTAssertNil(detached(), "Reading applies a stored choice before its notification arrives")
             withExtendedLifetime(native) {}
         }
 

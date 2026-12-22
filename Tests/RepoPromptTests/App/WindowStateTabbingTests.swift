@@ -948,6 +948,7 @@ final class WindowOperatorPresenceTests: XCTestCase {
         for (scope, status) in [(OperatorPresencePreferences.Scope.optedInOnly, "Off for this chat"), (.overseersAndOptedIn, "Away")] {
             changes = 0
             defaults.set(scope.rawValue, forKey: OperatorPresencePreferences.scopeKey)
+            XCTAssertEqual(presence.participates, scope == .overseersAndOptedIn, "The stored scope applies at once")
             index.preferencesChanged()
             XCTAssertGreaterThan(changes, 0, "\(scope) must redraw the pill though the state stays Away")
             XCTAssertEqual(pill.presentation { _ in presence }?.status, status)
