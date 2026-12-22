@@ -81,6 +81,15 @@ class SigningTests(unittest.TestCase):
             with patch.object(mw, 'PUBLIC_KEY', pin), self.assertRaisesRegex(SystemExit, 'degenerate'):
                 mw.policy(dict(TEMPLATE, SUPublicEDKey=pin))
 
+    def test_update_dialog_name_is_not_the_bundle_filename(self):
+        self.assertEqual(TEMPLATE['SUBundleName'], 'Make Work Agent')
+        mw.policy(TEMPLATE)
+        for bad in ('RepoPrompt CE.app', 'RepoPrompt CE', 'Make Work Agent.app', '', None):
+            with self.subTest(name=bad), self.assertRaisesRegex(SystemExit, 'Sparkle policy'):
+                mw.policy({**TEMPLATE, 'SUBundleName': bad})
+        with self.assertRaisesRegex(SystemExit, 'Sparkle policy'):
+            mw.policy({key: value for key, value in TEMPLATE.items() if key != 'SUBundleName'})
+
     def test_build_and_plist_delta(self):
         for number, expected in [('1','45'), ('9955','9999')]:
             with patch.dict(os.environ, GITHUB_RUN_NUMBER=number): self.assertEqual(mw.build_number(), expected)
@@ -348,7 +357,7 @@ class SigningTests(unittest.TestCase):
                 args[1].mkdir()
             if tool == 'hdiutil':
                 payload = args[args.index('-srcfolder') + 1]
-                self.assertEqual({p.name for p in payload.iterdir()}, {mw.FINAL, 'Applications'})
+                self.assertEqual({p.name for p in payload.iterdir()}, {'RepoPrompt CE.app', 'Applications'})
                 self.assertEqual(os.readlink(payload / 'Applications'), '/Applications')
                 self.assertEqual(payload.stat().st_mode & 0o777, 0o755)
                 self.assertEqual(args[:5], ('create', '-fs', 'HFS+', '-format', 'UDZO'))

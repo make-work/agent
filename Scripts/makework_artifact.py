@@ -32,6 +32,8 @@ def requirement(identifier):
 REQUIREMENT = requirement(BUNDLE)
 BUILD = Path('.build/release')
 APP = BUILD / 'RepoPrompt.app'
+# People see PRODUCT; installed copies and local tooling are located by FINAL, which must not change with it.
+PRODUCT = 'Make Work Agent'
 FINAL = 'RepoPrompt CE.app'
 MANIFEST = 'RepoPrompt-artifact-manifest.json'
 ZIP = 'MakeWork-signed.zip'
@@ -60,7 +62,7 @@ def policy(info):
     upstream = json.loads((SCRIPTS / 'apple_identity_policy.json').read_bytes())['sparkle'].values()
     require(canonical(PUBLIC_KEY, 32) not in upstream and FEED not in upstream, 'upstream Sparkle policy')
     require(len(set(base64.b64decode(PUBLIC_KEY))) > 1, 'degenerate Sparkle key')
-    expected = dict(SUFeedURL=FEED, SUPublicEDKey=PUBLIC_KEY, SUBundleName=FINAL, LSMinimumSystemVersion=MIN_OS,
+    expected = dict(SUFeedURL=FEED, SUPublicEDKey=PUBLIC_KEY, SUBundleName=PRODUCT, LSMinimumSystemVersion=MIN_OS,
                     SUVerifyUpdateBeforeExtraction=True, SURequireSignedFeed=True, SUSignedFeedFailureExpirationInterval=0,
                     SUEnableAutomaticChecks=False, SUAutomaticallyUpdate=False, SUAllowsAutomaticUpdates=False)
     require(all(type(info.get(k)) is type(v) and info[k] == v for k, v in expected.items()), 'Sparkle policy')
@@ -279,7 +281,7 @@ def sign_dmg(app, directory):
         source.chmod(0o755)
         run('ditto', app, source / FINAL, umask=0o022)
         (source / 'Applications').symlink_to('/Applications')
-        run('hdiutil', 'create', '-fs', 'HFS+', '-format', 'UDZO', '-volname', 'Make Work Agent',
+        run('hdiutil', 'create', '-fs', 'HFS+', '-format', 'UDZO', '-volname', PRODUCT,
             '-srcfolder', source, image, umask=0o022)
     run('codesign', '--sign', selected, '--timestamp', '--identifier', DMG_ID, image)
     run('codesign', '--verify', '--strict', '-R=' + requirement(DMG_ID), image)
@@ -402,7 +404,7 @@ def render_cask(directory, requested):
   sha256 "{sha}"
 
   url "https://github.com/make-work/agent/releases/download/#{{version}}/{DMG}"
-  name "Make Work Agent"
+  name "{PRODUCT}"
   desc "RepoPrompt CE build for Apple Silicon"
   homepage "https://github.com/make-work/agent"
 
