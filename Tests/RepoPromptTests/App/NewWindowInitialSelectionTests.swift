@@ -967,6 +967,84 @@ import XCTest
             }
         }
 
+        /// A saved window can show a new project while the index is still busy reading another one.
+        func testAProjectOpenedWhileTheIndexIsBehindRaisesNoAlarm() async throws {
+            var slow = Fixture.model(id: Fixture.aardvarkID, name: "Aardvark")
+            slow.composeTabs = [ComposeTabState(name: "Slow", activeAgentSessionID: UUID())]
+            slow.activeComposeTabID = slow.composeTabs[0].id
+            var created = Fixture.model(id: UUID(), name: "Created")
+            created.composeTabs = [ComposeTabState(name: "New", activeAgentSessionID: UUID())]
+            created.activeComposeTabID = created.composeTabs[0].id
+            let system = Fixture.model(id: Fixture.defaultID, name: "Default", isSystem: true)
+            try await Fixture.run(seeds: [system, slow]) { [slow, created] f in
+                let store = f.runtime.workspaceStore
+                let window = f.makeWindow()
+                let manager = window.workspaceManager
+                await manager.awaitInitialized()
+                try await f.awaitCaughtUpWithCatalogBaseline(window)
+                let registry = WindowStatesManager.makeForTesting(
+                    windowSessionFileURL: FileManager.default.temporaryDirectory.appendingPathComponent("behind-\(UUID()).json")
+                )
+                registry.allWindows = [window]
+                let probe = SessionLinkPlacementIndexTests.ReadProbe()
+                var samples = 0
+                var alarms: [SessionLinkPlacementIndex.Difference] = []
+                let index = SessionLinkPlacementIndex(
+                    sampleInterval: .milliseconds(5), read: { await probe.read($0) },
+                    report: { differences, _ in alarms += differences }
+                )
+                defer {
+                    index.stop()
+                    registry.allWindows = []
+                }
+                index.start(store: store) { [weak registry] snapshot in
+                    samples += 1
+                    return registry?.sessionLinkWindowReports(against: snapshot)
+                }
+                try await AsyncTestWait.waitUntil("the index loads") { index.snapshot.isCatalogComplete }
+
+                let entered = self.expectation(description: "slow read started")
+                await probe.hold(slow.id, entered: entered)
+                let writer = DomainWorkspaceAuthorityClient(store: store, windowID: -13500)
+                let stored = await store.canonicalWorkspaceSnapshot(slow.id)
+                let record = try XCTUnwrap(stored)
+                var edited = slow
+                edited.composeTabs[0].activeAgentSessionID = UUID()
+                let edit = try await writer.replaceWorkingFailClosed(
+                    edited, fileURL: record.document.fileURL, expectedWorkspaceRevision: record.revisions.workingRevision
+                )
+                XCTAssertEqual(edit.disposition, .applied)
+                await self.fulfillment(of: [entered], timeout: 5)
+                let creation = try await writer.create(created, fileURL: f.workspaceURL(for: created))
+                XCTAssertEqual(creation.disposition, .applied)
+                try await f.awaitCaughtUpWithCatalogBaseline(window)
+                let model = try XCTUnwrap(manager.workspace(withID: created.id))
+                let switched = await manager.requestWorkspaceSwitch(to: model, silent: true)
+                XCTAssertTrue(switched.didSwitch)
+                await manager.pollAndSaveStateAsync()
+                try await f.awaitCaughtUpWithCatalogBaseline(window)
+
+                XCTAssertNil(index.snapshot.entries[created.id])
+                let reports = try XCTUnwrap(registry.sessionLinkWindowReports(against: index.snapshot))
+                XCTAssertEqual(reports.map(\.workspaceID), [created.id])
+                XCTAssertEqual(reports.map(\.isSettled), [true], "Only the index is behind, not the window")
+                let sampled = samples
+                try await AsyncTestWait.waitUntil("the window is sampled repeatedly during the lag") {
+                    index.scheduleComparison()
+                    return samples >= sampled + 6
+                }
+                XCTAssertEqual(alarms, [], "An index that is behind cannot call a project missing")
+
+                await probe.release()
+                try await AsyncTestWait.waitUntil("the index catches up and agrees", timeout: 15) {
+                    guard index.snapshot.entries[created.id]?.isReadable == true,
+                          let reports = registry.sessionLinkWindowReports(against: index.snapshot) else { return false }
+                    return SessionLinkPlacementIndex.compare(index.snapshot, windows: reports) == .init()
+                }
+                XCTAssertEqual(alarms, [])
+            }
+        }
+
         func testTablessSessionLinksNavigateSavedThenLiveSessionAndIgnoreUnknownTargets() async throws {
             let tabs = [ComposeTabState(name: "Selected"), ComposeTabState(name: "Destination")]
             var workspace = Fixture.model(id: Fixture.requestedID, name: "Saved workspace")
@@ -9619,6 +9697,62 @@ final class SessionLinkPlacementIndexTests: XCTestCase {
         XCTAssertEqual(openSessions(index, healthy.id), Set(healthy.composeTabs.compactMap(\.activeAgentSessionID)))
     }
 
+    func testExternalChangesDuringASlowReconciliationRaiseNoAlarmUntilTheIndexCatchesUp() async throws {
+        let fixture = try await makeFixture()
+        let removed = makeWorkspace("Removed", open: [UUID()])
+        try await fixture.create([removed])
+        let probe = ReadProbe()
+        var samples = 0
+        var shown: [WorkspaceModel] = []
+        var alarms: [Index.Difference] = []
+        let index = Index(
+            sampleInterval: .milliseconds(5), read: { await probe.read($0) },
+            report: { differences, _ in alarms += differences }
+        )
+        defer { index.stop() }
+        index.start(store: fixture.store) { _ in
+            samples += 1
+            return shown.map { self.report(1, $0) }
+        }
+        try await AsyncTestWait.waitUntil("the index loads") { index.snapshot.isCatalogComplete }
+
+        // Creating a project moves the catalog revision, so the index reconciles and stops here.
+        let slow = makeWorkspace("Slow", open: [UUID()])
+        let entered = expectation(description: "slow read started")
+        await probe.hold(slow.id, entered: entered)
+        try await fixture.create([slow])
+        await fulfillment(of: [entered], timeout: 5)
+
+        let otherProcess = try await makeFixture(sharing: fixture)
+        let added = makeWorkspace("Added", open: [UUID()])
+        try await otherProcess.create([added])
+        try await otherProcess.delete(removed)
+        await fixture.store.reloadExternalChanges()
+        let catalog = await fixture.store.snapshot()
+        XCTAssertEqual(Set(catalog.workspaces.map(\.document.workspaceID)), [slow.id, added.id])
+        XCTAssertNil(index.snapshot.entries[added.id])
+        shown = [added]
+        let sampled = samples
+        try await AsyncTestWait.waitUntil("the window is sampled repeatedly during the lag") {
+            index.scheduleComparison()
+            return samples >= sampled + 6
+        }
+        XCTAssertEqual(alarms, [], "An index that is behind cannot call a project missing")
+
+        await probe.release()
+        try await AsyncTestWait.waitUntil("the index catches up") { index.sequence == catalog.publicationSequence }
+        XCTAssertEqual(Set(index.snapshot.entries.keys), [slow.id, added.id])
+        XCTAssertEqual(Index.compare(index.snapshot, windows: [report(1, added)]), .init())
+        XCTAssertEqual(alarms, [])
+
+        // Once current, a project the index does not know is a genuine mismatch again.
+        let unknown = makeWorkspace("Unknown", open: [UUID()])
+        shown = [unknown]
+        index.scheduleComparison()
+        try await AsyncTestWait.waitUntil("the genuine mismatch is reported") { !alarms.isEmpty }
+        XCTAssertEqual(alarms, [.init(kind: .workspaceNotIndexed, windowID: 1, workspaceID: unknown.id)])
+    }
+
     func testCoversOpenAndStashedTabsInAProjectWithoutAWindow() async throws {
         let fixture = try await makeFixture()
         let open = UUID()
@@ -9634,12 +9768,7 @@ final class SessionLinkPlacementIndexTests: XCTestCase {
         ])
         XCTAssertEqual(Index.compare(index.snapshot, windows: []), .init(), "A project without a window is not a mismatch")
 
-        let record = await fixture.store.canonicalWorkspaceSnapshot(windowless.id)
-        let deleted = try await fixture.client.delete(
-            workspaceID: windowless.id, expectedCatalogRevision: fixture.store.snapshot().catalogRevision,
-            expectedWorkspaceRevision: XCTUnwrap(record).revisions.workingRevision
-        )
-        XCTAssertEqual(deleted.disposition, .applied)
+        try await fixture.delete(windowless)
         await drain(events, into: index, store: fixture.store)
         XCTAssertNil(index.snapshot.entries[windowless.id])
     }
@@ -9785,7 +9914,7 @@ final class SessionLinkPlacementIndexTests: XCTestCase {
     // MARK: - Support
 
     /// Counts strict reads and can hold one open, without replacing the real decoder.
-    private actor ReadProbe {
+    fileprivate actor ReadProbe {
         private var reads: [UUID] = []
         private var held: (id: UUID, entered: XCTestExpectation)?
         private var continuation: CheckedContinuation<Void, Never>?
@@ -9841,6 +9970,15 @@ final class SessionLinkPlacementIndexTests: XCTestCase {
                 let outcome = try await client.create(workspace, fileURL: fileURL(workspace))
                 guard outcome.disposition == .applied else { throw RejectedChange() }
             }
+        }
+
+        func delete(_ workspace: WorkspaceModel) async throws {
+            let current = await store.canonicalWorkspaceSnapshot(workspace.id)
+            let outcome = try await client.delete(
+                workspaceID: workspace.id, expectedCatalogRevision: store.snapshot().catalogRevision,
+                expectedWorkspaceRevision: XCTUnwrap(current).revisions.workingRevision
+            )
+            guard outcome.disposition == .applied else { throw RejectedChange() }
         }
 
         func commit(_ workspace: WorkspaceModel) async throws {

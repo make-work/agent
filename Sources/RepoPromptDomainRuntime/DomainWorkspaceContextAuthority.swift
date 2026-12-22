@@ -121,6 +121,11 @@ package struct DomainWorkspaceStore {
         await authority.readySubscription()
     }
 
+    /// Sequence of the newest published event. Lets a subscriber tell whether it is behind.
+    package func latestPublicationSequence() async -> UInt64 {
+        await authority.publicationSequence
+    }
+
     package func execute(_ command: DomainWorkspaceCommandEnvelope) async -> DomainCommandOutcome {
         await authority.execute(command)
     }
@@ -544,7 +549,7 @@ actor DomainWorkspaceContextAuthority {
     private var globalOperations = BoundedDomainOperationIndex(capacity: maximumGlobalOperations)
     private var health: DomainAuthorityHealth = .writable
     private var catalogRevision: UInt64 = 0
-    private var publicationSequence: UInt64 = 0
+    private(set) var publicationSequence: UInt64 = 0
     private var subscribers: [UUID: AsyncStream<DomainWorkspaceEvent>.Continuation] = [:]
     private var bootstrapTask: Task<DomainPersistenceBootstrap, Never>?
     private var catalogMutationInProgress = false

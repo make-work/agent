@@ -65,11 +65,13 @@ final class SessionLinkPlacementIndex {
     typealias Reader = @Sendable (DomainWorkspaceSnapshot) async -> [DormantOversightObservation.SessionTab]?
 
     private(set) var snapshot = Snapshot()
+    /// The last store event whose change is fully read into `snapshot`.
     private(set) var sequence: UInt64 = 0
     private var catalogRevision: UInt64 = 0
     private let read: Reader
     private let report: (Set<Difference>, Comparison) -> Void
     private let sampleInterval: Duration
+    private var store: DomainWorkspaceStore?
     private var windowReports: ((Snapshot) -> [WindowReport]?)?
     private var updates: Task<Void, Never>?
     private var comparison: Task<Void, Never>?
@@ -93,6 +95,7 @@ final class SessionLinkPlacementIndex {
 
     func start(store: DomainWorkspaceStore, windowReports: @escaping (Snapshot) -> [WindowReport]?) {
         guard updates == nil else { return }
+        self.store = store
         self.windowReports = windowReports
         updates = Task(priority: .utility) { [weak self] in
             guard let events = await self?.load(from: store) else { return }
@@ -108,6 +111,7 @@ final class SessionLinkPlacementIndex {
         comparison?.cancel()
         updates = nil
         comparison = nil
+        store = nil
         windowReports = nil
     }
 
@@ -125,9 +129,11 @@ final class SessionLinkPlacementIndex {
         // catalog revision still moves, so the next event reveals it.
         let missedChange = event.sequence != sequence &+ 1 || event.catalogRevision != catalogRevision
         if !missedChange, let workspaceID = event.workspaceID {
+            if event.kind != .operationDeduplicated {
+                await refresh(workspaceID, from: store.canonicalWorkspaceSnapshot(workspaceID))
+            }
+            guard !Task.isCancelled else { return }
             sequence = event.sequence
-            guard event.kind != .operationDeduplicated else { return }
-            await refresh(workspaceID, from: store.canonicalWorkspaceSnapshot(workspaceID))
         } else {
             await reconcile(store.snapshot())
         }
@@ -138,8 +144,6 @@ final class SessionLinkPlacementIndex {
     /// still decode only the workspaces that differ.
     private func reconcile(_ catalog: DomainWorkspaceCatalogSnapshot) async {
         guard !Task.isCancelled else { return }
-        sequence = catalog.publicationSequence
-        catalogRevision = catalog.catalogRevision
         let known = catalog.unavailableWorkspaceIDs.union(catalog.workspaces.map(\.document.workspaceID))
         snapshot.entries = snapshot.entries.filter { known.contains($0.key) }
         for row in catalog.workspaces {
@@ -150,6 +154,8 @@ final class SessionLinkPlacementIndex {
             markUnreadable(id, contentDigest: nil)
         }
         snapshot.isCatalogComplete = catalog.isBootstrapped && catalog.health.acceptsMutations
+        sequence = catalog.publicationSequence
+        catalogRevision = catalog.catalogRevision
     }
 
     /// The previous entry stays visible until the replacement read finishes.
@@ -184,7 +190,9 @@ final class SessionLinkPlacementIndex {
     // MARK: - Shadow comparison
 
     /// Stashed tabs and workspaces without a window are expected to be absent from every report.
-    nonisolated static func compare(_ snapshot: Snapshot, windows: [WindowReport]) -> Comparison {
+    /// - Parameter isCurrent: False while the index is behind the store. A workspace it lacks may
+    ///   then only be unread, so its absence proves nothing yet.
+    nonisolated static func compare(_ snapshot: Snapshot, windows: [WindowReport], isCurrent: Bool = true) -> Comparison {
         var result = Comparison()
         result.unknownWorkspaceIDs = Set(snapshot.entries.filter { !$0.value.isReadable }.keys)
         for window in windows {
@@ -201,7 +209,7 @@ final class SessionLinkPlacementIndex {
                 ))
             }
             guard let indexed else {
-                record(.workspaceNotIndexed)
+                if isCurrent { record(.workspaceNotIndexed) } else { result.unsettledWindowIDs.insert(window.windowID) }
                 continue
             }
             // Counted, not collected into sets, so a duplicate on only one side still differs.
@@ -232,15 +240,20 @@ final class SessionLinkPlacementIndex {
         unconfirmed = []
         comparison = Task { [weak self, sampleInterval] in
             while await (try? Task.sleep(for: sampleInterval)) != nil {
-                guard self?.takeSample() == true else { return }
+                guard await self?.takeSample() == true else { return }
             }
         }
     }
 
-    private func takeSample() -> Bool {
+    private func takeSample() async -> Bool {
         remainingSamples -= 1
-        if let reports = windowReports?(snapshot) {
-            let result = Self.compare(snapshot, windows: reports)
+        let (indexed, indexedSequence) = (snapshot, sequence)
+        if let store, let reports = windowReports?(indexed) {
+            // Asked after the windows were read: if nothing newer exists even now, the index had
+            // already seen everything those windows could show.
+            let isCurrent = await store.latestPublicationSequence() == indexedSequence
+            guard !Task.isCancelled else { return false }
+            let result = Self.compare(indexed, windows: reports, isCurrent: isCurrent)
             // A mismatch first seen by the last sample still gets one more to confirm it.
             if record(result), remainingSamples > 0 || (remainingSamples == 0 && !unconfirmed.isEmpty) { return true }
             // An absent mismatch only counts as evidence when the windows were actually compared.

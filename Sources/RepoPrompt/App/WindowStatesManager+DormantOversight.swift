@@ -91,9 +91,11 @@ extension WindowStatesManager {
             guard !window.isClosing, let workspaceID = manager.activeWorkspaceID,
                   !manager.ownsLocalPersistence(forActiveWorkspace: workspaceID) else { return nil }
             // Only a window holding the indexed document, with no unsaved edit, can contradict it.
-            let holdsIndexedDocument = snapshot.entries[workspaceID]?.contentDigest.map {
-                manager.hasAdoptedFullDocumentBaseline(workspaceID: workspaceID, contentDigest: $0)
-            } ?? true
+            // With no indexed document there is nothing to hold; the comparison decides whether
+            // the absence itself can be trusted.
+            let holdsAnotherDocument = snapshot.entries[workspaceID]?.contentDigest.map {
+                !manager.hasAdoptedFullDocumentBaseline(workspaceID: workspaceID, contentDigest: $0)
+            } ?? false
             let hasUnsavedEdit = manager.stateVersionByWorkspaceID[workspaceID, default: 0]
                 != manager.lastSavedVersionByWorkspaceID[workspaceID, default: 0]
                 || manager.hasUnsavedWorkingPublication(workspaceID: workspaceID)
@@ -103,7 +105,7 @@ extension WindowStatesManager {
                 placements: window.agentModeViewModel.agentSessionLinkComposeTabDescriptors().map {
                     .init(workspaceID: $0.workspaceID, tabID: $0.tabID, sessionID: $0.sessionID, isOpen: true)
                 },
-                isSettled: holdsIndexedDocument && !hasUnsavedEdit
+                isSettled: !holdsAnotherDocument && !hasUnsavedEdit
                     && !manager.isSwitchingWorkspace && manager.activeWorkspaceSwitch == nil
                     && manager.canCommitComposeTabPresentation(workspaceID: workspaceID)
             )
