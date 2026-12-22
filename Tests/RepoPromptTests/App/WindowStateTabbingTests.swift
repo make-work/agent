@@ -1371,6 +1371,75 @@ final class WindowOperatorPresenceTests: XCTestCase {
         XCTAssertEqual(log, [], "A reopened window can be switched away too")
     }
 
+    func testOperatorPresenceBackAnswersWhileAnEarlierBackIsStillOpening() async throws {
+        let seen = UUID(), behind = UUID(), first = UUID(), second = UUID(), other = UUID()
+        let index = try makeIndex(sharing: seen, behind, first, second, other)
+        let project = UUID(), otherProject = UUID(), tabs = [UUID(), UUID()]
+        var log: [String] = [], windows: [Int: RaisedWindow] = [:]
+        for id in 1 ... 3 {
+            let window = RaisedWindow(contentRect: .zero, styleMask: [], backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false
+            window.record = { log.append("\($0) \(id)") }
+            windows[id] = window
+        }
+        let presence = WindowOperatorPresence(index: index)
+        defer { presence.clear() }
+        presence.install(windowID: 1, pane: pane(seen))
+        _ = pane(behind, tabID: UUID())
+        _ = pane(first, workspaceID: project, tabID: tabs[0], tabs: tabs)
+        _ = pane(second, workspaceID: project, tabID: tabs[1], tabs: tabs)
+        _ = pane(other, workspaceID: otherProject, tabID: UUID())
+        [behind, first, second, other].forEach(index.refresh)
+        // A window that is opening already holds its project, and gives it back if Away came first.
+        var opened: [UUID] = [], holding: Set<UUID> = [], isHeld = true
+        index.presentation = .init(
+            window: { windows[$0.windowID] }, ordered: { [] },
+            activate: { window in log.append("activate \(windows.first { $0.value === window }?.key ?? 0)") },
+            backgroundProjects: { Set([project, otherProject]).subtracting(holding) },
+            reopen: { route, isCurrent, show in
+                route.sessionID.map { opened.append($0) }
+                holding.insert(route.workspaceID)
+                while isHeld {
+                    await Task.yield()
+                }
+                guard isCurrent() else {
+                    holding.remove(route.workspaceID)
+                    return
+                }
+                let id = route.sessionID == other ? 3 : 2
+                show(.init(windowID: id) { isCurrent() ? windows[id] : nil })
+            }
+        )
+        /// Nil when the action does not answer while the first window is still opening.
+        func back(_ session: UUID) async -> Set<UUID>? {
+            var fronted: Set<UUID>?
+            Task { fronted = await index.perform(.here, on: [session]).value.fronted }
+            try? await AsyncTestWait.waitUntil("the action answers") { @MainActor in fronted != nil }
+            return fronted
+        }
+        let opening = await back(first)
+        XCTAssertEqual(opening, [first])
+        try await AsyncTestWait.waitUntil("the first window is opening") { @MainActor in opened == [first] }
+        for (session, expected, label) in [
+            (seen, [seen], "an unrelated visible chat"), (behind, [], "a chat behind another tab"),
+            (second, [], "a chat behind the one being opened"), (first, [first], "the chat being opened"),
+            (other, [other], "another hidden project")
+        ] as [(UUID, Set<UUID>, String)] {
+            let fronted = await back(session)
+            XCTAssertEqual(fronted, expected, label)
+        }
+        index.perform(.away, on: [first])
+        let next = await back(second)
+        XCTAssertEqual(next, [second], "The window being withdrawn frees its project")
+        XCTAssertEqual(opened, [first], "Only one Back opens windows at a time")
+        XCTAssertEqual(log, [])
+
+        isHeld = false
+        try? await AsyncTestWait.waitUntil("every Back has finished") { @MainActor in log.count == 6 }
+        XCTAssertEqual(opened, [first, other, second])
+        XCTAssertEqual(log, ["front 1", "activate 1", "front 3", "activate 3", "front 2", "activate 2"], "In the order asked")
+    }
+
     func testOperatorPresenceLaterChoiceWinsWhicheverHiddenProofEndsFirst() async throws {
         for (choices, expected) in [([.away, .here], "here"), ([.here, .away], "away")] as [([OperatorPresenceState], String)] {
             let session = UUID()

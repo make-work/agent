@@ -142,8 +142,11 @@ final class OperatorPresenceCoordinator {
     private var inputMonitor: Any?
     private var queuedStarts: [(record: Record, deliver: @MainActor () async -> String)] = []
     private var activeStarts = 0
-    /// The one Back that is reopening projects. Until it ends, a window it withdraws still hides its project.
-    private var activeReveal: Task<Void, Never>?
+    /// Each Back whose windows are not settled, oldest first. Only the first one runs, because until it ends
+    /// a window it withdraws still hides its project.
+    private var reveals: [(shown: [Shown], order: [NSWindow])] = []
+    /// The chat being shown in each project the running Back opens.
+    private var opening: [UUID: Shown] = [:]
     var presentation = Presentation()
 
     init(
@@ -671,7 +674,7 @@ final class OperatorPresenceCoordinator {
         guard preferences.enabled, manager?.isTerminating != true else { return Task { Outcome() } }
         if let exact { exact.forEach(refresh) } else { refreshRetainedWriters() }
         var outcome = Outcome()
-        var shown: [(record: Record, isCurrent: @MainActor () -> Bool)] = [], unproven: [(record: Record, generation: UInt64, refusal: String?)] = []
+        var shown: [Shown] = [], unproven: [(record: Record, generation: UInt64, refusal: String?)] = []
         for record in exact.map({ $0.compactMap { records[$0] } }) ?? Array(records.values) {
             // Away also reaches chats that do not share now, so no pending reveal or composer mark outlives it.
             set(state, record)
@@ -695,12 +698,7 @@ final class OperatorPresenceCoordinator {
                 outcome.wakes[record.sessionID] = announces ? refusal ?? enqueue(state, isGlobal: exact == nil, record) : "none"
                 shown.append((record, hereCheck(record)))
             }
-            if let order {
-                while let activeReveal {
-                    await activeReveal.value
-                }
-                outcome.fronted = present(shown.filter { $0.isCurrent() }, order: order)
-            }
+            if let order { outcome.fronted = present(shown, order: order) }
             return outcome
         }
     }
@@ -740,41 +738,67 @@ final class OperatorPresenceCoordinator {
         }
     }
 
-    /// Finds each chat's one window and reopens each project that no window shows, once, on its active tab or
-    /// else its first eligible one. All of them are raised together at the end. Returns the chats it chose.
-    private func present(_ shown: [(record: Record, isCurrent: @MainActor () -> Bool)], order: [NSWindow]) -> Set<UUID> {
-        var fronted = Set<UUID>(), showing: [Showing] = []
-        for (record, isCurrent) in shown {
-            guard let panes = presenters[record.sessionID]?.allObjects, panes.count == 1, panes[0].record === record,
-                  let target = panes[0].target, presentation.window(target) != nil else { continue }
-            showing.append(.init(windowID: target.windowID) { [presentation] in isCurrent() ? presentation.window(target) : nil })
-            fronted.insert(record.sessionID)
-        }
-        let projects = presentation.backgroundProjects()
-        let hidden = Dictionary(grouping: shown.filter { !isPresented($0.record) }, by: \.record.carrier.endpoint.workspaceID)
-        let chosen = hidden.filter { projects.contains($0.key) }.values.compactMap { chats in
-            let tabs = chats[0].record.carrier.projectTabs()
-            func depth(_ record: Record) -> Int {
-                tabs.firstIndex(of: record.carrier.endpoint.tabID) ?? .max
-            }
-            return chats.min { depth($0.record) < depth($1.record) }
-        }
-        guard !chosen.isEmpty else {
-            raise(showing, order: order)
+    private typealias Shown = (record: Record, isCurrent: @MainActor () -> Bool)
+
+    /// Returns the chats it will show without waiting for a window to open, so a reply never does either.
+    private func present(_ shown: [Shown], order: [NSWindow]) -> Set<UUID> {
+        let chosen = choose(shown)
+        let fronted = Set((chosen.visible.map(\.chat) + chosen.hidden).map(\.record.sessionID))
+        guard !fronted.isEmpty else { return [] }
+        if reveals.isEmpty, chosen.hidden.isEmpty {
+            raise(chosen.visible.map(\.showing), order: order)
             return fronted
         }
-        activeReveal = Task { [showing] in
-            var showing = showing
-            for (record, isCurrent) in chosen {
-                let endpoint = record.carrier.endpoint
-                await presentation.reopen(
-                    .init(workspaceID: endpoint.workspaceID, tabID: endpoint.tabID, sessionID: endpoint.sessionID), isCurrent
-                ) { showing.append($0) }
+        reveals.append((shown, order))
+        guard reveals.count == 1 else { return fronted }
+        Task {
+            while let next = reveals.first {
+                await reveal(next.shown, order: next.order)
+                reveals.removeFirst()
             }
-            raise(showing, order: order)
-            activeReveal = nil
         }
-        return fronted.union(chosen.map(\.record.sessionID))
+        return fronted
+    }
+
+    /// Chooses again, since windows can change while an earlier Back finishes, then raises everything together.
+    private func reveal(_ shown: [Shown], order: [NSWindow]) async {
+        let chosen = choose(shown)
+        var showing = chosen.visible.map(\.showing)
+        opening = Dictionary(uniqueKeysWithValues: chosen.hidden.map { ($0.record.carrier.endpoint.workspaceID, $0) })
+        for (record, isCurrent) in chosen.hidden {
+            let endpoint = record.carrier.endpoint
+            await presentation.reopen(
+                .init(workspaceID: endpoint.workspaceID, tabID: endpoint.tabID, sessionID: endpoint.sessionID), isCurrent
+            ) { showing.append($0) }
+        }
+        opening = [:]
+        raise(showing, order: order)
+    }
+
+    /// Finds each chat's one window, and one chat for each project that no window shows: its active tab, or
+    /// else its first eligible one.
+    private func choose(_ shown: [Shown]) -> (visible: [(chat: Shown, showing: Showing)], hidden: [Shown]) {
+        let shown = shown.filter { $0.isCurrent() }
+        guard !shown.isEmpty else { return ([], []) }
+        let visible = shown.compactMap { chat -> (chat: Shown, showing: Showing)? in
+            guard let panes = presenters[chat.record.sessionID]?.allObjects, panes.count == 1, panes[0].record === chat.record,
+                  let target = panes[0].target, presentation.window(target) != nil else { return nil }
+            return (chat, .init(windowID: target.windowID) { [presentation] in chat.isCurrent() ? presentation.window(target) : nil })
+        }
+        let projects = presentation.backgroundProjects()
+        let hidden = Dictionary(grouping: shown.filter { chat in
+            let project = chat.record.carrier.endpoint.workspaceID
+            // An opening window can already present its chat. It shows no other one unless it is being withdrawn.
+            if let other = opening[project], other.record === chat.record || other.isCurrent() { return other.record === chat.record }
+            return !isPresented(chat.record) && (projects.contains(project) || opening[project] != nil)
+        }, by: \.record.carrier.endpoint.workspaceID)
+        return (visible, hidden.values.compactMap { chats in
+            let tabs = chats[0].record.carrier.projectTabs()
+            func depth(_ chat: Shown) -> Int {
+                tabs.firstIndex(of: chat.record.carrier.endpoint.tabID) ?? .max
+            }
+            return chats.min { depth($0) < depth($1) }
+        })
     }
 
     /// Raises what still shows its chat from back to front, so the key window ends on top, then activates once.

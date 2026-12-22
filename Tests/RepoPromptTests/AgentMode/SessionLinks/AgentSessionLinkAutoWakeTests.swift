@@ -3397,18 +3397,22 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
             XCTAssertEqual(first.workspaceManager.activeWorkspaceID, workspaceID, label)
             index.perform(.away)
             superseded = nil
-            var replies: [Task<OperatorPresence.Item, any Error>] = []
-            for choice in later {
-                if choice == .here { replies.append(Task { try await send(back) }) } else { index.perform(.away) }
+            var replies: [OperatorPresence.Item] = []
+            for (position, choice) in later.enumerated() {
+                if choice == .here {
+                    let expected = replies.count + 1
+                    Task { try await replies.append(send(back)) }
+                    try? await AsyncTestWait.waitUntil("the reply arrives") { @MainActor in replies.count == expected }
+                    XCTAssertEqual(replies.count, expected, "\(label): reply \(position) must not wait for the first window")
+                } else {
+                    index.perform(.away)
+                }
                 try await AsyncTestWait.waitUntil("the choice applies at once") { @MainActor in
                     index.records[sessionID]?.state == choice.rawValue
                 }
             }
+            XCTAssertEqual(opened.count, before.opened + 1, "\(label): the next window waits for the first")
             held = nil
-            var last: OperatorPresence.Item?
-            for reply in replies {
-                last = try await reply.value
-            }
             let isShown = later.last == .here
             try? await AsyncTestWait.waitUntil("the newest choice settles") { @MainActor in
                 reveals == before.reveals + (isShown ? 2 : 1) && activations == (isShown ? 1 : 0)
@@ -3421,7 +3425,7 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
             XCTAssertNil(first.workspaceManager.activeWorkspaceID, label)
             XCTAssertEqual(opened.count, before.opened + (isShown ? 2 : 1), label)
             XCTAssertEqual(activations, isShown ? 1 : 0, label)
-            XCTAssertEqual(last?.front, isShown ? "requested" : "unavailable", label)
+            XCTAssertEqual(replies.map(\.front), later.filter { $0 == .here }.map { _ in "requested" }, label)
             XCTAssertEqual(index.records[sessionID]?.state, later.last?.rawValue, label)
             let shown = opened.dropFirst(before.opened).filter { $0.workspaceManager.activeWorkspaceID == workspaceID }
             XCTAssertEqual(shown.map { ($0.nsWindow as? QuietWindow)?.isRaised }, isShown ? [true] : [], label)
