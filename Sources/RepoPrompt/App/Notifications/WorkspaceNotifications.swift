@@ -29,6 +29,8 @@ extension Notification.Name {
     /// Posted when Claude Code connection status changes
     /// userInfo: ["windowID": Int] - the window that triggered the connection test
     static let claudeCodeConnectionChanged = Notification.Name("claudeCodeConnectionChanged")
+    /// Posted when native Claude Code reports a model list that differs from the stored one
+    static let claudeCodeDiscoveredModelsChanged = Notification.Name("claudeCodeDiscoveredModelsChanged")
     /// Posted when Codex CLI connection status changes
     /// userInfo mirrors `claudeCodeConnectionChanged`
     static let codexConnectionChanged = Notification.Name("codexConnectionChanged")
