@@ -1557,6 +1557,7 @@ extension WindowStatesManager: AgentSessionLinkEndpointHost, PreparedAgentSessio
     func notifyAgentSessionLinkTopologyChanged() {
         guard !isTerminating else { return }
         AgentSessionLinkRuntimeBridge.shared.noteTopologyMayHaveChanged()
+        shadowCompareSessionLinkPlacements()
     }
 
     /// Window close/unregister. Revokes every link with either endpoint in that window.
