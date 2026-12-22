@@ -7,6 +7,8 @@ enum AppNotificationKind: String, CaseIterable {
     case turnFailed = "turn_failed"
     case chatComplete = "chat_complete"
     case contextBuilderComplete = "context_builder_complete"
+    /// A client is waiting for connection approval and no window can show the card.
+    case mcpApproval = "mcp_approval"
     case feedback
 }
 
@@ -45,6 +47,9 @@ struct AppNotificationPayload: Equatable {
     /// Identity of the finished turn a turn-complete notification describes (see
     /// `AgentNotificationTurnMarker`), so a late Reply cannot target a newer turn.
     let turnMarker: String?
+    /// The one connection approval an `mcpApproval` notification was posted for. Later requests reuse
+    /// its identifier, so without this a click on an old banner would count for a newer request.
+    let approvalGeneration: UInt64?
     let postedAt: Date
 
     init(
@@ -53,6 +58,7 @@ struct AppNotificationPayload: Equatable {
         launchID: UUID = AppNotificationLaunchIdentity.current,
         interaction: InteractionReference? = nil,
         turnMarker: String? = nil,
+        approvalGeneration: UInt64? = nil,
         postedAt: Date = Date()
     ) {
         self.kind = kind
@@ -60,6 +66,7 @@ struct AppNotificationPayload: Equatable {
         self.launchID = launchID
         self.interaction = interaction
         self.turnMarker = turnMarker
+        self.approvalGeneration = approvalGeneration
         self.postedAt = postedAt
     }
 
@@ -81,6 +88,9 @@ struct AppNotificationPayload: Equatable {
         }
         if let turnMarker {
             userInfo[Key.turnMarker] = turnMarker
+        }
+        if let approvalGeneration {
+            userInfo[Key.approvalGeneration] = String(approvalGeneration)
         }
         return userInfo
     }
@@ -120,6 +130,8 @@ struct AppNotificationPayload: Equatable {
             launchID: launchID,
             interaction: interaction,
             turnMarker: reader.string(Key.turnMarker),
+            approvalGeneration: version == currentVersion
+                ? reader.string(Key.approvalGeneration).flatMap(UInt64.init) : nil,
             postedAt: postedAt
         )
     }
@@ -133,6 +145,7 @@ struct AppNotificationPayload: Equatable {
         static let interactionFingerprint = "interaction_fp"
         static let choiceCount = "choice_count"
         static let turnMarker = "turn_marker"
+        static let approvalGeneration = "approval_generation"
     }
 }
 
@@ -154,6 +167,9 @@ enum AppNotificationIdentifier {
     static func turnFailed(tabID: UUID) -> String {
         "rp.agent.failure.\(tabID.uuidString)"
     }
+
+    /// One at a time, matching the single active approval.
+    static let mcpApproval = "rp.mcp.approval"
 
     static func feedback(_ id: UUID) -> String {
         "rp.feedback.\(id.uuidString)"

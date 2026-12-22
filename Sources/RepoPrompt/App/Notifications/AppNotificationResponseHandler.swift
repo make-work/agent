@@ -48,6 +48,8 @@ enum AppNotificationResponseResult: Equatable {
 @MainActor
 protocol AppNotificationRouting: AnyObject {
     func openNotificationRoute(_ route: AgentSessionDeepLinkRoute?) async
+    /// The user clicked the notification for this one connection approval.
+    func revealMCPApproval(generation: UInt64)
 }
 
 /// Applies a background action in the window that owns the session.
@@ -89,6 +91,12 @@ final class AppNotificationResponseHandler {
         }
         let route = response.payload?.route ?? response.route
         if identity.opensApp {
+            // Other notifications have no route either, so only the approval's own payload counts.
+            if let payload = response.payload, payload.kind == .mcpApproval, payload.isFromCurrentLaunch,
+               let generation = payload.approvalGeneration
+            {
+                router.revealMCPApproval(generation: generation)
+            }
             await router.openNotificationRoute(route)
             return .opened(route)
         }
@@ -161,12 +169,24 @@ final class LiveAppNotificationRouter: AppNotificationRouting {
     func openNotificationRoute(_ route: AgentSessionDeepLinkRoute?) async {
         await AppDeepLinkRouter.shared.route(notificationRoute: route)
     }
+
+    func revealMCPApproval(generation: UInt64) {
+        WindowStatesManager.shared.revealWindowForClickedMCPApproval(
+            generation: generation, service: WindowState.sharedMCPService
+        )
+    }
 }
 
-/// Finds the window whose active workspace owns the session. Never switches workspaces: a live
-/// pending interaction always lives in some window's active workspace.
+/// Finds the window whose active workspace owns the session, or the session's own live writer when no
+/// window presents it. Never switches workspaces or opens a window to apply an action.
 @MainActor
 final class LiveAgentNotificationActionDispatcher: AgentNotificationActionDispatching {
+    private let postFeedback: AppNotificationResponseHandler.FeedbackPoster
+
+    init(postFeedback: @escaping AppNotificationResponseHandler.FeedbackPoster) {
+        self.postFeedback = postFeedback
+    }
+
     func dispatch(
         _ request: AgentNotificationActionRequest,
         route: AgentSessionDeepLinkRoute,
@@ -178,8 +198,22 @@ final class LiveAgentNotificationActionDispatcher: AgentNotificationActionDispat
                 && window.agentModeViewModel.sessions[route.tabID] != nil
         }
         let window = candidates.first { $0.windowID == route.windowID } ?? candidates.first
-        guard let window else { return .windowUnavailable }
-        return AgentNotificationActionResolver.resolve(request, target: window.agentModeViewModel, preferences: preferences)
+        if let window {
+            return AgentNotificationActionResolver.resolve(request, target: window.agentModeViewModel, preferences: preferences)
+        }
+        guard let sessionID = route.sessionID,
+              case let .found(resolved) = RemoteDetachedCanonicalHostResolver.resolveWriter(
+                  sessionID: sessionID, expectedWorkspaceID: route.workspaceID
+              ),
+              let target = DetachedAgentNotificationTarget(resolved, replyWasNotConfirmed: { [postFeedback] in
+                  postFeedback(
+                      "RepoPrompt", DetachedAgentNotificationTarget.unconfirmedReplyMessage, route.withInteractionID(nil)
+                  )
+              })
+        else { return .windowUnavailable }
+        let outcome = AgentNotificationActionResolver.resolve(request, target: target, preferences: preferences)
+        if outcome == .applied { resolved.writer.scope.mcp.handleObservedMCPStateChange(for: resolved.session) }
+        return outcome
     }
 }
 

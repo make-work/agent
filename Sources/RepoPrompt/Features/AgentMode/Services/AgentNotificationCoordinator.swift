@@ -207,6 +207,33 @@ final class AgentNotificationCoordinator {
         }
     }
 
+    /// Tells the user a connection needs a decision. It deliberately has no action buttons: only the
+    /// approval card shows the client's identity, so only the card can allow the connection.
+    func postMCPApproval(generation: UInt64) {
+        guard client.isAvailable, preferences.currentNotificationPreferences.enabled,
+              authorization().allowsDelivery else { return }
+        let request = NotificationRequestSpec(
+            identifier: AppNotificationIdentifier.mcpApproval,
+            title: "Connection approval needed",
+            body: "An MCP client wants to connect. Review it in RepoPrompt.",
+            relevanceScore: 1,
+            payload: AppNotificationPayload(
+                kind: .mcpApproval, route: nil, approvalGeneration: generation, postedAt: now()
+            )
+        )
+        enqueue { coordinator in
+            await coordinator.add(request)
+        }
+    }
+
+    func withdrawMCPApproval() {
+        guard client.isAvailable else { return }
+        enqueue { coordinator in
+            coordinator.client.removeDelivered(identifiers: [AppNotificationIdentifier.mcpApproval])
+            coordinator.client.removePending(identifiers: [AppNotificationIdentifier.mcpApproval])
+        }
+    }
+
     /// Whether a notification arriving while RepoPrompt is frontmost should still be shown.
     func shouldPresentWhileActive(_ payload: AppNotificationPayload?) -> Bool {
         let preferences = preferences.currentNotificationPreferences
@@ -217,7 +244,7 @@ final class AgentNotificationCoordinator {
             return false
         }
         switch payload.kind {
-        case .feedback:
+        case .feedback, .mcpApproval:
             return true
         case .interaction:
             return preferences.notifyWhileActive

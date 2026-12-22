@@ -530,6 +530,31 @@ final class BackgroundProjectsTests: XCTestCase {
         XCTAssertEqual(emptyWindows, 1)
     }
 
+    func testDockClickWaitsForAnyWindowAlreadyOnItsWay() throws {
+        let opener = AppWindowOpener.shared
+        opener.resetForTesting()
+        defer { opener.resetForTesting() }
+        var keys: [UUID] = []
+        opener.install { keys.append($0) }
+        let projects = BackgroundProjects(manager: makeManager(), openWorkspace: { _ in false })
+
+        let agentWindow = MainWindowOpenIntent.mcp(requestID: UUID())
+        try opener.openMainWindow(intent: agentWindow)
+        projects.reopenFromDock()
+        XCTAssertEqual(keys.count, 1, "The window already opening answers the click")
+        opener.discardPendingIntent(agentWindow)
+        projects.reopenFromDock()
+        XCTAssertEqual(keys.count, 2, "An abandoned window does not")
+
+        // The same for the window an approval opens for itself.
+        XCTAssertEqual(opener.claimPendingIntent(for: keys.last), .empty)
+        opener.requestFirstMainWindow()
+        projects.reopenFromDock()
+        XCTAssertEqual(keys.count, 3)
+        opener.requestEmptyMainWindow()
+        XCTAssertEqual(keys.count, 4, "New Window still always opens one")
+    }
+
     func testFailedReopenWithoutWindowsFallsBackToAnEmptyWindow() async throws {
         for succeeds in [true, false] {
             let id = UUID()

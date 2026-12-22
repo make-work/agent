@@ -530,6 +530,60 @@ import XCTest
             XCTAssertEqual(opens, 1)
         }
 
+        func testFirstWindowRequestWaitsForRestoreAndIsShared() throws {
+            let registry = WindowStatesManager.makeForTesting(
+                windowSessionFileURL: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            )
+            let opener = AppWindowOpener.shared
+            opener.resetForTesting()
+            defer { opener.resetForTesting() }
+            var opens = 0
+            opener.install { _ in opens += 1 }
+            registry.restoreCoordinator.beginLoading(awaitNativeRestoration: true)
+            XCTAssertFalse(opener.requestFirstMainWindow(in: registry), "Restore may still bring a window")
+            XCTAssertEqual(opens, 0)
+            registry.restoreCoordinator.finishLoading(entries: [])
+            XCTAssertTrue(opener.requestFirstMainWindow(in: registry))
+            registry.pendingURLs = try [XCTUnwrap(URL(string: "repoprompt-ce://workspace/open?workspace_id=\(UUID())"))]
+            opener.requestWindowForQueuedURLs(in: registry)
+            XCTAssertEqual(opens, 1, "A queued link and an approval need only one window")
+        }
+
+        func testWindowCountsAsOpeningUntilClaimedOrAbandoned() throws {
+            let opener = AppWindowOpener(commandCenter: CommandCenterWindowOpener(isEnabled: { true }))
+            var keys: [UUID] = []
+            XCTAssertFalse(opener.isOpeningMainWindow)
+            opener.requestMainWindowFromDock()
+            XCTAssertTrue(opener.isOpeningMainWindow, "Queued until SwiftUI can open windows")
+            opener.install { keys.append($0) }
+            XCTAssertEqual(keys.count, 1)
+            XCTAssertTrue(opener.isOpeningMainWindow)
+            XCTAssertEqual(opener.claimPendingIntent(for: keys.first), .empty)
+            XCTAssertFalse(opener.isOpeningMainWindow)
+
+            let agentWindow = MainWindowOpenIntent.mcp(requestID: UUID())
+            try opener.openMainWindow(intent: agentWindow)
+            XCTAssertTrue(opener.isOpeningMainWindow, "Any new window can show the approval")
+            opener.discardPendingIntent(agentWindow)
+            XCTAssertFalse(opener.isOpeningMainWindow)
+        }
+
+        func testFirstWindowThatNeverArrivesDoesNotBlockTheNextRequest() {
+            var time = ContinuousClock.now
+            let opener = AppWindowOpener(
+                commandCenter: CommandCenterWindowOpener(isEnabled: { true }), currentTime: { time }
+            )
+            var opens = 0
+            opener.requestFirstMainWindow()
+            opener.install { _ in opens += 1 }
+            opener.requestFirstMainWindow()
+            XCTAssertEqual(opens, 1)
+            time = time.advanced(by: AppWindowOpener.pendingIntentLifetime)
+            XCTAssertFalse(opener.isOpeningMainWindow)
+            opener.requestFirstMainWindow()
+            XCTAssertEqual(opens, 2)
+        }
+
         func testWorkspaceLinkWaitsForRestoringWindowBeforeOpeningAnother() async throws {
             try await Fixture.run { f in
                 let window = f.makeWindow()
@@ -7004,6 +7058,9 @@ import XCTest
                         && metadata?.contexts.first(where: { $0.identity.contextID == tab.id })?.name == "Renamed oversight lane"
                 }
                 try await fixture.awaitCaughtUpWithCatalogBaseline(window)
+                try await awaitCanonicalOversightLabels(
+                    endpoint, displayName: "Renamed oversight lane", location: "Renamed oversight workspace (main)"
+                )
                 let candidates = manager.agentSessionLinkCandidates(forSessionIDs: [sessionID], includeLocation: true)[sessionID]
                 XCTAssertEqual(candidates?.count, 1)
                 let renamed = try XCTUnwrap(candidates?.first)
@@ -7054,9 +7111,9 @@ import XCTest
                     return XCTFail("Canonical rename failed: \(saved.disposition), \(String(describing: saved.errorCode))")
                 }
                 try await fixture.awaitCatalogProjection(window)
-                let reloaded = try XCTUnwrap(manager.agentSessionLinkCandidate(for: endpoint, includeLocation: true))
-                XCTAssertEqual(reloaded.displayName, "Canonical lane name")
-                XCTAssertEqual(reloaded.locationLabel, "Canonical workspace name (main)")
+                try await awaitCanonicalOversightLabels(
+                    endpoint, displayName: "Canonical lane name", location: "Canonical workspace name (main)"
+                )
 
                 try await assertCanonicalOversightLabelsThroughCoveredReconciliations(
                     window: window, endpoint: endpoint, authority: authority, fixture: fixture
@@ -7347,16 +7404,23 @@ import XCTest
             return writer
         }
 
+        private func awaitCanonicalOversightLabels(
+            _ endpoint: DomainAgentSessionLinkEndpointIdentity, displayName: String, location: String
+        ) async throws {
+            try await AsyncTestWait.waitUntil("canonical labels reached the live host: \(displayName)") {
+                let candidate = WindowStatesManager.shared.agentSessionLinkCandidate(for: endpoint, includeLocation: true)
+                return candidate?.displayName == displayName && candidate?.locationLabel == location
+            }
+        }
+
         private func assertCanonicalOversightLabelsThroughCoveredReconciliations(
             window: WindowState, endpoint: DomainAgentSessionLinkEndpointIdentity,
             authority: DomainWorkspaceAuthorityClient, fixture: Fixture
         ) async throws {
             let bridge = try XCTUnwrap(window.domainWorkspacePresentationBridgeForTesting)
             let workspaceManager = window.workspaceManager
-            let manager = WindowStatesManager.shared
             for coveringPreparation in [1, 2] {
                 await window.joinDomainWorkspaceBridgeForTesting()
-                let previous = try XCTUnwrap(manager.agentSessionLinkCandidate(for: endpoint, includeLocation: true))
                 let snapshot = await authority.canonicalWorkspaceSnapshot(endpoint.workspaceID)
                 let record = try XCTUnwrap(snapshot)
                 let workspaceName = "Covered workspace \(coveringPreparation)"
@@ -7398,17 +7462,15 @@ import XCTest
                     rootMapPolicy: .snapshotMetadata
                 ).receipt)
                 XCTAssertEqual(covering.kind, .full)
-                let stillRetained = try XCTUnwrap(manager.agentSessionLinkCandidate(for: endpoint, includeLocation: true))
-                XCTAssertEqual(stillRetained.displayName, previous.displayName)
-                XCTAssertEqual(stillRetained.locationLabel, previous.locationLabel)
+                // The window's own projection is still held here, so it cannot be the publisher.
+                try await awaitCanonicalOversightLabels(
+                    endpoint, displayName: laneName, location: "\(workspaceName) (main)"
+                )
                 gate.release()
 
                 let accepted = try await fixture.awaitCatalogProjection(window)
                 XCTAssertEqual(preparations, coveringPreparation)
                 XCTAssertEqual(accepted.catalogReceipt?.kind, .metadata)
-                let reloaded = try XCTUnwrap(manager.agentSessionLinkCandidate(for: endpoint, includeLocation: true))
-                XCTAssertEqual(reloaded.displayName, laneName)
-                XCTAssertEqual(reloaded.locationLabel, "\(workspaceName) (main)")
             }
         }
 

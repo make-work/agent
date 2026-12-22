@@ -73,7 +73,12 @@ final class AppDomainRuntimeComposition: Sendable {
         if let existing = catalogStoresByRuntimeID[runtimeID] {
             return existing
         }
-        let store = WorkspaceCatalogStore(store: resolvedRuntime.workspaceStore)
+        // One process subscription keeps session-link titles and locations current, with or
+        // without windows. Windows project the catalog but never republish it.
+        let store = WorkspaceCatalogStore(store: resolvedRuntime.workspaceStore, recordObserver: .init(
+            workspaceIDs: { WindowStatesManager.shared.oversightMetadataWorkspaceIDs },
+            publish: { WindowStatesManager.shared.publishCanonicalOversightMetadata($0) }
+        ))
         catalogStoresByRuntimeID[runtimeID] = store
         let hookID = resolvedRuntime.registerShutdownHook { @MainActor [weak self, weak store] in
             guard let self, let store, catalogStoresByRuntimeID[runtimeID] === store else { return }
@@ -338,7 +343,7 @@ final class AppGlobalMCPServiceComposition {
     }
 
     /// Single process listener shared by explicit app startup and independent provider hosts.
-    static let transport = MCPService(onPendingApproval: {
+    static let transport = MCPService(onPendingApprovalChange: {
         Task { @MainActor in WindowStatesManager.shared.scheduleMCPApprovalHostUpdate() }
     })
 
@@ -464,6 +469,8 @@ final class AppGlobalMCPServiceComposition {
             @MainActor [runtime, networkManager, appSettingsService, windowRoutingService] in
             MCPCanonicalToolSchemaCache.startPreparing()
             try await runtime.start()
+            // Detached sessions need live workspace metadata even when no window ever opens.
+            AppDomainRuntimeComposition.shared.workspaceCatalogStore(for: runtime).start()
             await MCPCanonicalToolSchemaCache.prepareForUse()
             await windowRoutingService.prepareDomainTools()
             let appSettingsTools = await appSettingsService.tools

@@ -27,7 +27,15 @@ final class WorkspaceCatalogStore: ObservableObject {
         let model: WorkspaceModel
     }
 
+    /// Full canonical records for the few workspaces whose live owners need more than a catalog row.
+    /// Republishing an unchanged record must be harmless: catching up after a gap can repeat one.
+    struct CanonicalRecordObserver {
+        let workspaceIDs: @MainActor () -> Set<UUID>
+        let publish: @MainActor ([DomainWorkspaceSnapshot]) -> Void
+    }
+
     private let store: DomainWorkspaceStore
+    private let recordObserver: CanonicalRecordObserver?
     private var subscriptionTask: Task<Void, Never>?
     private var loadedWaiters: [UUID: CheckedContinuation<Void, Never>] = [:]
     private var lastAppliedSequence: UInt64 = 0
@@ -47,8 +55,9 @@ final class WorkspaceCatalogStore: ObservableObject {
         }
     #endif
 
-    init(store: DomainWorkspaceStore) {
+    init(store: DomainWorkspaceStore, recordObserver: CanonicalRecordObserver? = nil) {
         self.store = store
+        self.recordObserver = recordObserver
     }
 
     deinit {
@@ -66,6 +75,7 @@ final class WorkspaceCatalogStore: ObservableObject {
             guard let self, activeRunID == runID, !Task.isCancelled else { return }
             apply(subscription.snapshot)
             finishLoadedWaiters()
+            await publishObservedRecords()
 
             for await event in subscription.events {
                 guard activeRunID == runID, !Task.isCancelled else { return }
@@ -106,6 +116,7 @@ final class WorkspaceCatalogStore: ObservableObject {
             : await store.fastCatalogSummarySnapshot()
         apply(summary)
         finishLoadedWaiters()
+        await publishObservedRecords()
     }
 
     func reloadExternalChanges() async {
@@ -113,6 +124,7 @@ final class WorkspaceCatalogStore: ObservableObject {
         let summary = await store.catalogSummarySnapshot()
         apply(summary)
         finishLoadedWaiters()
+        await publishObservedRecords()
     }
 
     // MARK: - Lightweight Queries
@@ -347,6 +359,9 @@ final class WorkspaceCatalogStore: ObservableObject {
                         catalogRevision: event.catalogRevision,
                         sequence: event.sequence
                     )
+                    if recordObserver?.workspaceIDs().contains(workspaceID) == true {
+                        recordObserver?.publish([snapshot])
+                    }
                     return
                 }
             case .bootstrapped, .workspaceCreated, .externalReloaded, .externalConflict, .degraded, .routingChanged:
@@ -356,6 +371,18 @@ final class WorkspaceCatalogStore: ObservableObject {
         let summary = await store.catalogSummarySnapshot()
         guard activeRunID == runID, !Task.isCancelled else { return }
         apply(summary)
+        await publishObservedRecords()
+    }
+
+    /// A summary can stand in for events this store never consumed, so read the observed records
+    /// directly. The cost follows the observed workspaces, not the size of the catalog.
+    private func publishObservedRecords() async {
+        guard let recordObserver, let runID = activeRunID else { return }
+        let workspaceIDs = recordObserver.workspaceIDs()
+        guard !workspaceIDs.isEmpty else { return }
+        let records = await store.canonicalWorkspaceSnapshots(workspaceIDs)
+        guard activeRunID == runID, !records.isEmpty else { return }
+        recordObserver.publish(Array(records.values))
     }
 
     private func apply(_ summary: DomainWorkspaceCatalogSummarySnapshot) {

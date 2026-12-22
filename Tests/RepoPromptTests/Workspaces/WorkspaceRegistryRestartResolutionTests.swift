@@ -827,6 +827,61 @@ final class WorkspaceCatalogStoreTests: XCTestCase {
         #endif
     }
 
+    func testObservedRecordsPublishOncePerChangeForAnyNumberOfWindows() async throws {
+        let fixture = try CatalogStoreRuntimeFixture()
+        defer { fixture.remove() }
+        let runtime = fixture.makeRuntime()
+        try await runtime.start()
+        defer { Task { _ = await runtime.shutdown() } }
+
+        let followed = WorkspaceModel(name: "Followed", repoPaths: ["/Users/dev/followed"], isSavedWorkspace: true)
+        let unrelated = WorkspaceModel(name: "Unrelated", repoPaths: ["/Users/dev/unrelated"], isSavedWorkspace: true)
+        for model in [followed, unrelated] {
+            let created = try await fixture.create(model, in: runtime)
+            XCTAssertEqual(created.disposition, .applied)
+        }
+
+        var published: [String] = []
+        let catalogStore = WorkspaceCatalogStore(store: runtime.workspaceStore, recordObserver: .init(
+            workspaceIDs: { [followed.id] },
+            publish: { published += $0.map(\.document.metadata.name) }
+        ))
+        defer { catalogStore.stop() }
+        catalogStore.start()
+        try await waitUntil { !published.isEmpty }
+        XCTAssertEqual(published, ["Followed"], "Starting late still publishes the current record")
+
+        let windows = [-921, -922].map { makeBridgedWindow(windowID: $0, runtime: runtime, catalogStore: catalogStore) }
+        defer { windows.forEach { $0.manager.prepareForWindowClose() } }
+        windows.forEach { $0.bridge.start() }
+        for window in windows {
+            let snapshot = await runtime.workspaceStore.snapshot()
+            let projected = await window.bridge.waitUntilProjected(through: snapshot.publicationSequence)
+            XCTAssertTrue(projected)
+        }
+
+        /// The unrelated rename comes last, so seeing it proves every earlier event was consumed.
+        func rename(to name: String) async throws {
+            for (model, newName) in [(followed, name), (unrelated, "Unrelated \(name)")] {
+                let outcome = await runtime.workspaceStore.renameWorkspace(workspaceID: model.id, newName: newName)
+                XCTAssertEqual(outcome.disposition, .applied)
+            }
+            try await waitUntil { catalogStore.entry(id: unrelated.id)?.name == "Unrelated \(name)" }
+        }
+
+        try await rename(to: "With windows")
+        let snapshot = await runtime.workspaceStore.snapshot()
+        for window in windows {
+            let projected = await window.bridge.waitUntilProjected(through: snapshot.publicationSequence)
+            XCTAssertTrue(projected)
+        }
+        XCTAssertEqual(published, ["Followed", "With windows"])
+
+        windows.forEach { $0.bridge.stop() }
+        try await rename(to: "Without windows")
+        XCTAssertEqual(published, ["Followed", "With windows", "Without windows"])
+    }
+
     private func makeBridgedWindow(
         windowID: Int,
         runtime: MCPDomainRuntime,

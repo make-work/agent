@@ -108,7 +108,7 @@ Workspace switching discards the previous workspace's live sessions (`WorkspaceS
         ▼
  AppNotificationResponseHandler (@MainActor)
         ├─ open  → AppDeepLinkRouter.route(notificationRoute:) → WindowState.routeToAgentSession → reveal card
-        └─ act   → find owning window → AgentModeViewModel.resolveNotificationAction(...) → same submit* APIs as the UI
+        └─ act   → find owning window, else the detached session's live writer → AgentNotificationActionResolver → same submit* APIs as the UI
 ```
 
 Key principles:
@@ -128,6 +128,7 @@ Key principles:
 | `turn_complete` | Terminal commit `.completed` (existing hook) | On | default | 0.4 |
 | `chat_complete` | Existing Oracle hook | On | default | 0.3 |
 | `context_builder_complete` | Existing hook | On | default | 0.3 |
+| `mcp_approval` | An MCP client needs connection approval and no window is visible to show the card. No actions: a click brings the card on screen. The window also appears by itself, but only a click on that same request's notification may activate the app, because Return triggers Allow | On | default | 1.0 |
 | `feedback` | Result of a background action (for example "Couldn't apply — no longer pending") | Always | none | 0.2 |
 
 `interaction` covers all blocking states, including instruction waits. The existing `notifyAgentWaitingForUser` becomes one input to the reconciler instead of a separate path.
@@ -230,7 +231,7 @@ window_id            = Int                 (optional hint; not stable across lau
 # New (payload version 2)
 rp_payload_version   = 2
 rp_notification_kind = "interaction" | "turn_complete" | "turn_failed" | "chat_complete"
-                       | "context_builder_complete" | "feedback"
+                       | "context_builder_complete" | "mcp_approval" | "feedback"
 rp_launch_id         = UUID string         (process-launch identity; see §7.2)
 interaction_id       = UUID string         (interaction kind only)
 interaction_kind     = "approval" | "permissions" | "ask_user" | "user_input" | "mcp_elicitation"
@@ -238,6 +239,7 @@ interaction_kind     = "approval" | "permissions" | "ask_user" | "user_input" | 
 interaction_fp       = 32-hex (first 16 bytes of SHA-256 over the canonical displayed content, §7.4)
 choice_count         = Int                 (choice interactions; action index bound check)
 turn_marker          = String              (turn_complete only; transcript turn count + latest user row id)
+approval_generation  = UInt64 string       (mcp_approval only; the one connection request it was posted for)
 posted_at            = Double (unix seconds)
 ```
 
@@ -268,7 +270,7 @@ Request, thread, and summary identifiers:
 1. `NotificationService.userNotificationCenter(_:didReceive:) async` (nonisolated) extracts `AppNotificationResponse { requestIdentifier, actionIdentifier, userText?, payload?, route? }` **before** hopping to the main actor. `UNNotificationResponse` and `userInfo` are not `Sendable`.
 2. `AppNotificationResponseHandler.handle(_:)` (`@MainActor`) routes default click, `rp.action.review`, and any action that downgrades (stale or ineligible) to `open(payload)`.
 3. `open`:
-   - With no route, `NSApp.activate` only.
+   - With no route, `NSApp.activate` only. An `mcp_approval` click also reveals the card, if it comes from the current launch and its `approval_generation` is still the pending request.
    - With **no live windows**, which includes cold launch and background mode, it calls `MCPBackgroundModeCoordinator.shared.restore()` if the app is backgrounded. Otherwise it **enqueues `route.url`** in `WindowStatesManager.pendingURLs`. `registerWindowState` already drains `pendingURLs` through `AppDeepLinkRouter.route(url:)` after window restore, which fixes gap 5. The in-app `route(agentSession:)` keeps its no-queue contract. The notification path uses a new `route(notificationRoute:)` behavior that queues.
    - Otherwise it calls `AppDeepLinkRouter.route(agentSession:)`, which already handles window preference, workspace switch, stashed-tab restore, and session hydration.
 4. When the route carries an `interactionID`, `WindowState.routeToAgentSession` finishes by calling `agentModeViewModel.revealPendingNotificationInteraction(tabID:)`, which publishes a one-shot reveal request. `AgentModeView` pins that tab's transcript to its live bottom, where every pending card renders (`"pendingApproval"`, `"pendingAskUser"`, …), so the card is on screen and Return triggers its prominent button as today. The same path runs for URLs drained from `pendingURLs` after a cold launch, because `interaction_id` is part of the route URL. (Deferred: an in-app "already handled" toast when the interaction resolved before the click.)
@@ -288,7 +290,7 @@ Request, thread, and summary identifiers:
 `AppNotificationResponseHandler.act(response)`:
 
 1. **Launch fence.** If `payload.launchID != currentLaunchID`, the action is stale (§7.2).
-2. **Locate the owner window.** `WindowStatesManager.shared.allWindows.first { !$0.isClosing && $0.workspaceManager.activeWorkspaceID == route.workspaceID && $0.agentModeViewModel.sessions[route.tabID] != nil }`. The `window_id` hint is tried first. Any action that would require a workspace switch is stale.
+2. **Locate the owner window.** `WindowStatesManager.shared.allWindows.first { !$0.isClosing && $0.workspaceManager.activeWorkspaceID == route.workspaceID && $0.agentModeViewModel.sessions[route.tabID] != nil }`. The `window_id` hint is tried first. If no window owns the tab, the session may still be running detached: `RemoteDetachedCanonicalHostResolver` finds its one live writer by exact session and workspace, and `DetachedAgentNotificationTarget` applies steps 3 and 4 to it. No match is `.windowUnavailable`. An action never switches workspaces or opens a window.
 3. Call `agentModeViewModel.resolveNotificationAction(_ request: AgentNotificationActionRequest) async -> AgentNotificationActionOutcome`. This is a new method in `Features/AgentMode/ViewModels/AgentModeViewModel+NotificationActions.swift`:
    - Re-derive the **live** top-priority interaction with the same `AgentPendingInteractionDescriptor.make(from:)` the planner uses.
    - Require `live.id == request.interactionID`, `live.kind == request.kind`, and `live.fingerprint == request.fingerprint`. Otherwise return `.stale`.
@@ -298,7 +300,7 @@ Request, thread, and summary identifiers:
      - `permissions` decline → `codexCoordinator.submitPermissionsDecision(session:request:.decline)`.
      - choice.i / skip / reply for `askUser` → build `AgentAskUserDraft` (option or custom) → `submitAskUserResponse(tabID:interactionID:draftsByQuestionID:)` / `skipAskUser`. Validation errors return `.invalidInput`.
      - choice.i / reply for `userInput` → `AgentRequestUserInputResponse` → `submitUserInputResponse(tabID:requestID:response:)`.
-     - reply for `instruction` or `turn_complete` → the composer submit path, `submitUserTurn(text:tabID:…)`. That path handles decoration, token accounting, session-link claims, and the waiting-continuation resume (`resumeWaitingInstructionContinuation`). A notification reply is therefore indistinguishable from typing in the composer.
+     - reply for `instruction` or `turn_complete` → the composer submit path, `submitUserTurn(text:tabID:…)`. That path handles decoration, token accounting, session-link claims, and the waiting-continuation resume (`resumeWaitingInstructionContinuation`). A notification reply is therefore indistinguishable from typing in the composer. A detached session has no composer, so its reply is delivered asynchronously, bound to the exact instruction wait or finished turn; if delivery cannot be confirmed, a `feedback` notification asks the user to check the session before sending again.
    - Call `handleObservedMCPStateChange` / `publishRunInteractionStateChange` exactly as the current resolvers do. The id-checked resolvers already do this internally.
 4. Outcomes:
    - `.applied`: the reconciler retracts the notification on the next state change. No feedback notification.
@@ -309,7 +311,7 @@ Request, thread, and summary identifiers:
 
 - **Single consumption.** Every resolver clears the pending state synchronously on the main actor before the async provider response. A second attempt through the notification, the UI, or `respond` fails the id or fingerprint match and becomes `.stale`. There is no separate "handled" set; live state is the only source of truth.
 - **Launch fence.** `rp_launch_id` means an action from a notification posted by a previous process can never resolve anything. A newly relaunched app could theoretically reuse a stable id, because approval ids are derived from provider request ids plus thread/turn/item ids.
-- **Session ended, tab closed, or workspace switched.** The owner window is not found, or the session has no pending interaction, so the result is `.stale`.
+- **Session ended, tab closed, or workspace switched.** With neither an owner window nor a live detached writer the result is `.windowUnavailable`; with no pending interaction it is `.stale`.
 - **Content changed under the same id.** The fingerprint mismatch makes it `.stale`.
 - **Reply on an older turn-complete notification.** The payload's `turn_marker` must equal the live `AgentNotificationTurnMarker`, the run must be idle, and no interaction may be pending; otherwise `.stale`.
 - **Timed-out `ask_user` or instruction.** Pending state is cleared, so it is `.stale`, and the reconciler has already retracted the notification.

@@ -21,6 +21,12 @@ final class MCPBackgroundModeCoordinator: NSObject {
     }
 
     func restore() {
+        restore(activate: true)
+    }
+
+    /// - Parameter activate: Pass `false` when the user did not ask for the window, so it appears
+    ///   without taking the keyboard from what they are typing in.
+    func restore(activate: Bool) {
         let windowID = backgroundedWindowID
         backgroundedWindowID = nil
         removeStatusItem()
@@ -28,8 +34,22 @@ final class MCPBackgroundModeCoordinator: NSObject {
         guard let windowID else { return }
         let state = WindowStatesManager.shared.window(withID: windowID)
         if let window = state?.nsWindow {
-            NSApplication.shared.activate(ignoringOtherApps: true)
+            Self.present(window, activate: activate)
+        }
+    }
+
+    static func present(
+        _ window: NSWindow,
+        activate: Bool,
+        activateApp: @MainActor () -> Void = { NSApplication.shared.activate(ignoringOtherApps: true) }
+    ) {
+        if activate {
+            activateApp()
+            if window.isMiniaturized { window.deminiaturize(nil) }
             window.makeKeyAndOrderFront(nil)
+        } else {
+            NSApp?.unhideWithoutActivation()
+            if window.isMiniaturized { window.deminiaturize(nil) } else { window.orderFront(nil) }
         }
     }
 
