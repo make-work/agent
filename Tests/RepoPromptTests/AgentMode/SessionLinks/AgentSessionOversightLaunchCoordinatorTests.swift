@@ -2803,6 +2803,66 @@ final class AgentSessionOversightLaunchCoordinatorTests: XCTestCase {
         XCTAssertNotNil(token, "Launch retirement keeps the intent dormant; only a committed deletion removes it.")
     }
 
+    /// Characterizes Build 12: closing the window that holds a seen-but-never-loaded linked tab ends
+    /// the restore for this process. The saved link survives, but only the next launch reconnects it.
+    ///
+    /// A waiting pair holds no grant, so window-close parking skips it and the vanished descriptor
+    /// reads as binding drift. Slice 13.3 intentionally changes the two same-process expectations
+    /// marked below: the close should pause the pair, and reopening should reconnect it. The saved
+    /// token and next-launch expectations must keep holding.
+    func testClosingWindowOfWaitingLinkedTabLeavesSavedLinkOfflineUntilNextLaunch() async throws {
+        try seedSavedPair()
+        let fixture = makeFixture()
+        let observer = makeReadyCandidate(windowID: 1, sessionID: observerSessionID)
+        let targetWorkspaceID = UUID()
+        fixture.host.candidates = [observer]
+        fixture.host.descriptors = [
+            descriptor(for: observer),
+            AgentSessionLinkComposeTabDescriptor(
+                windowID: 2, workspaceID: targetWorkspaceID, tabID: UUID(), sessionID: targetSessionID
+            )
+        ]
+        await fixture.bridge.bootstrapIntentStore(fixture.store)
+        await fixture.bridge.test_settleLaunchReconciliation()
+        XCTAssertEqual(fixture.bridge.test_launchEntryState(for: pair), .waiting)
+        let waitingToken = await fixture.store.token(for: pair)
+        let savedToken = try XCTUnwrap(waitingToken)
+
+        // The production close order: park, drop the window's bindings, then invalidate its route.
+        fixture.bridge.noteOversightWindowClosing(windowID: 2)
+        replaceTopology(fixture, with: [observer])
+        await fixture.bridge.invalidateWindow(2, reason: .windowClosed)
+        fixture.bridge.noteTopologyMayHaveChanged()
+        await fixture.bridge.test_settleLaunchReconciliation()
+
+        // Slice 13.3 changes this expectation.
+        XCTAssertEqual(fixture.bridge.test_launchEntryState(for: pair), .terminal(.bindingDrift))
+        let tokenAfterClose = await fixture.store.token(for: pair)
+        XCTAssertEqual(tokenAfterClose, savedToken, "Closing a window must never forget the saved link")
+
+        // Even a fully loaded target cannot revive the pair in this process.
+        let reopened = makeReadyCandidate(windowID: 3, sessionID: targetSessionID, workspaceID: targetWorkspaceID)
+        replaceTopology(fixture, with: [observer, reopened])
+        fixture.bridge.noteTopologyMayHaveChanged()
+        await fixture.bridge.test_settleLaunchReconciliation()
+
+        // Slice 13.3 changes these two expectations.
+        XCTAssertEqual(fixture.bridge.test_launchEntryState(for: pair), .terminal(.bindingDrift))
+        let restoredInProcess = await isRestored(fixture)
+        XCTAssertFalse(restoredInProcess)
+        let tokenAfterReopen = await fixture.store.token(for: pair)
+        XCTAssertEqual(tokenAfterReopen, savedToken)
+
+        // A new bridge, authority and store over the same files stand in for the next launch.
+        let nextLaunch = makeFixture()
+        replaceTopology(nextLaunch, with: [observer, reopened])
+        await nextLaunch.bridge.bootstrapIntentStore(nextLaunch.store)
+        await nextLaunch.bridge.test_settleLaunchReconciliation()
+        XCTAssertEqual(nextLaunch.bridge.test_launchEntryState(for: pair), .active)
+        let restoredNextLaunch = await isRestored(nextLaunch)
+        XCTAssertTrue(restoredNextLaunch)
+    }
+
     // MARK: - Launch policy
 
     func testAutoRestoreDisabledLoadsTheManifestWithoutReauthorizingAnything() async throws {
