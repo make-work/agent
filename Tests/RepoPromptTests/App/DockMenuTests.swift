@@ -232,7 +232,8 @@ final class DockMenuTests: XCTestCase {
             requestNewWindow: {
                 events.append("request")
             },
-            commandCenterEnabled: { true }
+            commandCenterEnabled: { true },
+            reopenBackgroundProject: { _ in }
         )
 
         let menu = controller.makeMenu()
@@ -253,13 +254,39 @@ final class DockMenuTests: XCTestCase {
         XCTAssertEqual(events, ["request", "activate"])
     }
 
+    func testDockListsBackgroundProjectsAndReopensTheChosenOneWithoutASender() throws {
+        let first = BackgroundProject(id: UUID(), name: "Alpha", isRunning: true)
+        let second = BackgroundProject(id: UUID(), name: "Beta", isRunning: false)
+        var projects = [first, second]
+        var reopened: [UUID] = []
+        var activations = 0
+        let controller = DockMenuController(
+            activateApplication: { activations += 1 },
+            requestNewWindow: { XCTFail("Choosing a project must not open an empty window") },
+            commandCenterEnabled: { false },
+            backgroundProjects: { projects },
+            reopenBackgroundProject: { reopened.append($0) }
+        )
+        let menu = controller.makeMenu()
+        XCTAssertEqual(menu.items.map(\.title), ["New Window", "Background Projects"])
+        let entries = try XCTUnwrap(menu.items.last?.submenu?.items)
+        XCTAssertEqual(entries.map(\.title), ["Alpha (Running)", "Beta"])
+        XCTAssertTrue(try NSApplication.shared.sendAction(XCTUnwrap(entries[1].action), to: entries[1].target, from: nil))
+        XCTAssertEqual(reopened, [second.id])
+        XCTAssertEqual(activations, 1)
+
+        projects = []
+        XCTAssertEqual(controller.makeMenu().items.map(\.title), ["New Window"])
+    }
+
     func testDockCommandCenterIsAnExplicitIndependentRequest() throws {
         var events: [String] = []
         let controller = DockMenuController(
             activateApplication: { events.append("activate") },
             requestNewWindow: { events.append("workspace") },
             requestCommandCenter: { events.append("center") },
-            commandCenterEnabled: { true }
+            commandCenterEnabled: { true },
+            reopenBackgroundProject: { _ in }
         )
         let item = try XCTUnwrap(controller.makeMenu().items.last)
         XCTAssertEqual(item.title, "Command Center")
@@ -278,7 +305,8 @@ final class DockMenuTests: XCTestCase {
             activateApplication: {},
             requestNewWindow: { XCTFail("Command Center should not open a workspace") },
             requestCommandCenter: { opener.commandCenter.show() },
-            commandCenterEnabled: { true }
+            commandCenterEnabled: { true },
+            reopenBackgroundProject: { _ in }
         )
         let item = try XCTUnwrap(controller.makeMenu().items.last)
         let action = try XCTUnwrap(item.action)
@@ -296,9 +324,10 @@ final class DockMenuTests: XCTestCase {
     func testDockRequestsQueueUntilOpenerIsInstalled() throws {
         var activationCount = 0
         var openCount = 0
-        let controller = DockMenuController(activateApplication: {
-            activationCount += 1
-        })
+        let controller = DockMenuController(
+            activateApplication: { activationCount += 1 },
+            reopenBackgroundProject: { _ in }
+        )
         let item = try XCTUnwrap(controller.makeMenu().items.first)
         let action = try XCTUnwrap(item.action)
 
@@ -326,7 +355,8 @@ final class DockMenuTests: XCTestCase {
             activateApplication: { events.append("activate") },
             requestNewWindow: { events.append("workspace") },
             requestCommandCenter: { events.append("center") },
-            commandCenterEnabled: { enabled }
+            commandCenterEnabled: { enabled },
+            reopenBackgroundProject: { _ in }
         )
         XCTAssertEqual(controller.makeMenu().items.map(\.title), ["New Window"])
         enabled = true
@@ -472,6 +502,53 @@ final class DockMenuTests: XCTestCase {
             else {
                 return XCTFail("Expected WindowOpenError.openerUnavailable, got \(error)")
             }
+        }
+    }
+}
+
+/// Reopening policy only. Listing real hosts is covered where host fixtures live.
+@MainActor
+final class BackgroundProjectsTests: XCTestCase {
+    private func makeManager() -> WindowStatesManager {
+        WindowStatesManager.makeForTesting(
+            windowSessionFileURL: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString),
+            agentRuntimeStore: AgentSessionRuntimeStore()
+        )
+    }
+
+    func testDockClickWithoutAnyProjectOpensAnEmptyWindow() {
+        var emptyWindows = 0
+        let projects = BackgroundProjects(
+            manager: makeManager(),
+            openWorkspace: { _ in XCTFail("There is no project to open")
+                return false
+            },
+            openEmptyWindow: { emptyWindows += 1 }
+        )
+        XCTAssertTrue(projects.projects.isEmpty)
+        XCTAssertNil(projects.reopenFromDock())
+        XCTAssertEqual(emptyWindows, 1)
+    }
+
+    func testFailedReopenWithoutWindowsFallsBackToAnEmptyWindow() async throws {
+        for succeeds in [true, false] {
+            let id = UUID()
+            var requested: [UUID] = []
+            var emptyWindows = 0
+            let projects = BackgroundProjects(
+                manager: makeManager(),
+                openWorkspace: { requested.append($0)
+                    return succeeds
+                },
+                openEmptyWindow: { emptyWindows += 1 }
+            )
+            let reopening = try XCTUnwrap(projects.reopen(id))
+            XCTAssertNil(projects.reopen(id), "A second click joins the reopen already under way")
+            XCTAssertNil(projects.reopenFromDock())
+            XCTAssertEqual(emptyWindows, 0, "A Dock click during a reopen must not add a window")
+            await reopening.value
+            XCTAssertEqual(requested, [id])
+            XCTAssertEqual(emptyWindows, succeeds ? 0 : 1)
         }
     }
 }

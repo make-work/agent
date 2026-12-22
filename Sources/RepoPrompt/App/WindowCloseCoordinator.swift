@@ -85,10 +85,12 @@ final class WindowCloseCoordinator {
 
         let authorization = consumeAuthorization()
         let snapshot = windowState.makeCloseImpactSnapshot()
+        let keepsAgentsAfterClose = AppDelegate.hasUnsettledAgentExecution()
+            || !WindowStatesManager.shared.backgroundProjects(closing: windowState).isEmpty
         let decision = Self.decide(
             snapshot: snapshot, authorization: authorization,
             preservesAgentExecution: windowState.agentModeViewModel.preservableExecutionHost() != nil,
-            keepsProcessAliveForAgentExecution: snapshot.isLastAppWindow && AppDelegate.hasUnsettledAgentExecution()
+            keepsProcessAliveForAgentExecution: snapshot.isLastAppWindow && keepsAgentsAfterClose
         )
 
         switch decision {

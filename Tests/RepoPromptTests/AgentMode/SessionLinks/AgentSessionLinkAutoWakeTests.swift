@@ -2970,6 +2970,7 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
             XCTAssertTrue(WindowStatesManager.shared.allWindows.isEmpty)
             XCTAssertFalse(host.scope.presentation.hasPresenter(for: session))
             XCTAssertFalse(AppDelegate.shouldTerminateAfterLastWindowClosed(isBackgrounded: false))
+            XCTAssertEqual(WindowStatesManager.shared.backgroundProjects().first { $0.id == workspace.id }?.isRunning, true)
             try assertOriginalAttempt()
             try await completeHeldTool?()
             if let revocation = linkedSend {
@@ -3075,9 +3076,26 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
             let saved = try await AgentSessionDataService.shared.loadAgentSession(id: sessionID, for: workspace)
             XCTAssertEqual(try XCTUnwrap(saved?.transcript).turns.compactMap { $0.request?.text }, [prompt])
 
+            // Fully settled and idle, the project still keeps the app alive and offers a way back.
+            try await AsyncTestWait.waitUntil("settle the idle host") {
+                !host.scope.hasPendingHostEffects && host.scope.settlement(for: session).isSettled
+            }
+            let idle = BackgroundProject(id: workspace.id, name: workspace.name, isRunning: false)
+            XCTAssertTrue(WindowStatesManager.shared.backgroundProjects().contains(idle))
+            XCTAssertFalse(AppDelegate.shouldTerminateAfterLastWindowClosed(isBackgrounded: false))
+            let menu = BackgroundProjects(manager: .shared, openWorkspace: { _ in false }, openEmptyWindow: {})
+            XCTAssertTrue(menu.projects.contains(idle))
+
             incoming = makeVisibleLifetimeWindow(runtime: runtime, providerResources: providerResources, transport: transport)
             await incoming.workspaceManager.awaitInitialized()
             try await activateVisibleLifetimeWorkspace(workspace, in: incoming)
+            try await AsyncTestWait.waitUntil("drop the reopened project from the menu") {
+                !menu.projects.contains { $0.id == workspace.id }
+            }
+            XCTAssertTrue(
+                WindowStatesManager.shared.backgroundProjects(closing: incoming).contains(idle),
+                "Closing this window again would leave the project in the background"
+            )
         }
         let routed = await incoming.navigateAgentDeepLinkTab(tab.id, sessionID: sessionID, workspaceID: workspace.id)
         XCTAssertEqual(routed, .routed)

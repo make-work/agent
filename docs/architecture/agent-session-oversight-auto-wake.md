@@ -501,6 +501,8 @@ wakes scoped to the departing window or `(windowID, workspaceID)` binding. Befor
 runtime bridge captures only reference-backed saved pairs in the existing launch coordinator (and
 marks observed waiting endpoints on the departing `(windowID, workspaceID)` as
 workspace-switch-paused so unhydrated saved links wait instead of retiring as `.bindingDrift`).
+A waiting pair whose endpoint was seen and then disappeared retires as `.bindingDrift` only when the
+restore topology proves absence. Otherwise it keeps waiting and holds no grant.
 Canonical workspace adoption pauses grants on the departing presenter's exact executable route
 while leaving retained execution running. A retained offscreen candidate cannot resume a waiting
 pair. The corresponding saved compose-tab descriptor must return.

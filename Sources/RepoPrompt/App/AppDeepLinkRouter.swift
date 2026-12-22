@@ -803,14 +803,26 @@ final class AppDeepLinkRouter {
         }
     }
 
-    private func routeWorkspace(_ route: WorkspaceDeepLinkRoute, sourceURL: URL, trace: WorkspaceRevealTrace, revealed: WindowState?) async {
+    /// Shows a workspace the user picked inside the app. A link with no window to land in is queued
+    /// behind a chooser window; this opens the workspace's own window directly instead.
+    func openWorkspace(_ workspaceID: UUID) async -> Bool {
+        cancelSpotlightNavigation()
+        await routeWorkspace(
+            WorkspaceDeepLinkRoute(workspaceID: workspaceID), sourceURL: nil, trace: WorkspaceRevealTrace(), revealed: nil
+        )
+        return windowStatesManager.allWindows.contains {
+            !$0.isClosing && $0.workspaceManager.activeWorkspaceID == workspaceID
+        }
+    }
+
+    private func routeWorkspace(_ route: WorkspaceDeepLinkRoute, sourceURL: URL?, trace: WorkspaceRevealTrace, revealed: WindowState?) async {
         trace.mark(.entry, fields: ["immediate": revealed == nil ? 0 : 1])
         var outcome = WorkspaceRevealTrace.Point.stopped
         defer { trace.mark(outcome) }
         let id = route.workspaceID
         if revealed == nil {
             guard !windowStatesManager.isTerminating, !Task.isCancelled else { return }
-            guard windowStatesManager.hasLinkDestination else {
+            if let sourceURL, !windowStatesManager.hasLinkDestination {
                 windowStatesManager.pendingURLs.append(sourceURL)
                 outcome = .queued
                 return

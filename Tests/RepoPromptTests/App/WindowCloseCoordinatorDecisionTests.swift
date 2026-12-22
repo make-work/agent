@@ -30,6 +30,15 @@ final class WindowCloseCoordinatorPolicyTests: XCTestCase {
         XCTAssertFalse(coordinator.internalHandoff)
     }
 
+    func testLastWindowCloseQuitsOnlyWithoutBackgroundWork() {
+        let manager = WindowStatesManager.makeForTesting(
+            windowSessionFileURL: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString),
+            agentRuntimeStore: AgentSessionRuntimeStore()
+        )
+        XCTAssertTrue(AppDelegate.shouldTerminateAfterLastWindowClosed(isBackgrounded: false, manager: manager))
+        XCTAssertFalse(AppDelegate.shouldTerminateAfterLastWindowClosed(isBackgrounded: true, manager: manager))
+    }
+
     func testTerminationAndAuthorizationAllowDespiteOtherwiseBlockingImpact() {
         let otherwiseBlockingSnapshot = makeSnapshot(
             isLastAppWindow: true,

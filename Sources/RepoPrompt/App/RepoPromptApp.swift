@@ -177,7 +177,7 @@ struct RepoPromptSwiftUIApp: App {
         .windowToolbarStyle(.unified)
         .commands {
             UpdateMenu(sparkleManager: appDelegate.sparkleManager)
-            WindowMenuCommands()
+            WindowMenuCommands(background: appDelegate.backgroundProjects)
 
             // Replace SwiftUI's automatic Cmd-N; otherwise it keeps reserving the key after a remap.
             MainWindowCommands()

@@ -34,7 +34,10 @@ class AppDelegate: NSObject, ObservableObject, NSApplicationDelegate {
     )
     private var remoteGatewayController: RemoteGatewayController?
     private var spotlightWindowIndexer: SpotlightWindowIndexer?
-    private let dockMenuController = DockMenuController()
+    private(set) lazy var backgroundProjects = BackgroundProjects(manager: .shared)
+    private lazy var dockMenuController = DockMenuController(
+        reopenBackgroundProject: { [unowned self] in backgroundProjects.reopen($0) }
+    )
     /// The app delegate retains signal routing so its Dispatch sources remain active for the
     /// entire application lifetime.
     private lazy var terminationSignalRouter = AppTerminationSignalRouter(
@@ -296,8 +299,15 @@ class AppDelegate: NSObject, ObservableObject, NSApplicationDelegate {
         )
     }
 
-    static func shouldTerminateAfterLastWindowClosed(isBackgrounded: Bool, internalHandoff: Bool = false) -> Bool {
-        !internalHandoff && !isBackgrounded && !hasUnsettledAgentExecution()
+    /// Background projects keep the app alive even when idle. They also cover live session links:
+    /// without a window, both endpoints of a link can only live in retained hosts.
+    static func shouldTerminateAfterLastWindowClosed(
+        isBackgrounded: Bool, internalHandoff: Bool = false, manager: WindowStatesManager? = nil
+    ) -> Bool {
+        let manager = manager ?? .shared
+        return !internalHandoff && !isBackgrounded
+            && !hasUnsettledAgentExecution(store: manager.agentRuntimeStore)
+            && manager.backgroundProjects().isEmpty
     }
 
     /// Closing the last presenter is not Quit. A terminal run state does not acknowledge
@@ -311,10 +321,13 @@ class AppDelegate: NSObject, ObservableObject, NSApplicationDelegate {
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        if !flag, MCPBackgroundModeCoordinator.shared.isBackgrounded {
+        guard !flag else { return false }
+        if MCPBackgroundModeCoordinator.shared.isBackgrounded {
             MCPBackgroundModeCoordinator.shared.restore()
             return true
         }
+        backgroundProjects.reopenFromDock()
+        // Handled here, so the system must not open a second window.
         return false
     }
 

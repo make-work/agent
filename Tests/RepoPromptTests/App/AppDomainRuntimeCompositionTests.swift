@@ -2260,6 +2260,64 @@ final class AppDomainRuntimeCompositionTests: XCTestCase {
     }
 
     @MainActor
+    func testBackgroundProjectsListRetainedHostsAndKeepTheAppAliveWhileIdle() async throws {
+        let manager = WindowStatesManager.makeForTesting(
+            windowSessionFileURL: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        )
+        var hosts: [(host: AgentSessionRuntimeHost, session: AgentTabSession, workspaceID: UUID)] = []
+        for _ in 0 ..< 2 {
+            let sessionID = UUID()
+            let fixture = try await makeVisibleHostPreparationFixture(activeSessionID: sessionID)
+            let tab = try XCTUnwrap(fixture.workspace.composeTabs.first)
+            let host = try await WindowStateCompositionFactory.prepareVisibleAgentHost(
+                workspace: fixture.workspace, owner: fixture.owner, activations: fixture.activations,
+                resources: fixture.resources, apiSettings: fixture.apiSettings,
+                settingsStore: fixture.settingsStore, runtime: fixture.runtime
+            ) { host, roots in
+                try await self.installTestVisibleExecution(
+                    host, roots: roots, settings: fixture.settingsStore, service: fixture.mcpService
+                )
+            }
+            host.scope.retainExecutableHost()
+            addTeardownBlock { @MainActor in await self.retireVisibleHost(host) }
+            let session = host.scope.makeSession(tabID: tab.id)
+            host.scope.replaceSessions([tab.id: session])
+            XCTAssertFalse(
+                manager.backgroundProjects().contains { $0.id == fixture.workspace.id },
+                "An unused tab must not keep the app running"
+            )
+            session.installPersistentSessionBinding(.init(
+                tabID: tab.id, sessionID: sessionID, workspaceID: fixture.workspace.id
+            ))
+            session.recordRestorationAuthoritative(.persistedPayloadApplied)
+            session.hasLoadedPersistedState = true
+            session.isDirty = false
+            hosts.append((host, session, fixture.workspace.id))
+        }
+        let ids = Set(hosts.map(\.workspaceID))
+        func listed() -> [BackgroundProject] {
+            manager.backgroundProjects().filter { ids.contains($0.id) }
+        }
+
+        hosts[0].host.lastPresentedAt = Date(timeIntervalSince1970: 1)
+        hosts[1].host.lastPresentedAt = Date(timeIntervalSince1970: 2)
+        XCTAssertEqual(listed(), [hosts[1], hosts[0]].map { BackgroundProject(id: $0.workspaceID, name: "Original", isRunning: false) })
+        hosts[0].host.lastPresentedAt = Date(timeIntervalSince1970: 3)
+        XCTAssertEqual(listed().map(\.id), hosts.map(\.workspaceID), "The most recently shown project comes first")
+
+        XCTAssertTrue(hosts.allSatisfy { $0.host.scope.settlement(for: $0.session).isSettled })
+        XCTAssertFalse(AppDelegate.shouldTerminateAfterLastWindowClosed(isBackgrounded: false, manager: manager))
+
+        hosts[0].session.runState = .running
+        XCTAssertEqual(listed().map(\.isRunning), [true, false])
+        hosts[0].session.runState = .idle
+        hosts[0].session.isDirty = false
+
+        await retireVisibleHost(hosts[0].host)
+        XCTAssertEqual(listed().map(\.id), [hosts[1].workspaceID], "A retired host has nothing to return to")
+    }
+
+    @MainActor
     func testDetachedCanonicalHostUnifiesAgentRunAndAgentManageOperations() async throws {
         let sessionID = UUID()
         let parentID = UUID()

@@ -1384,6 +1384,7 @@ extension AgentModeViewModel {
               let host = preservableExecutionHost()
         else { return nil }
         host.scope.retainExecutableHost()
+        host.lastPresentedAt = Date()
         ui.sharedSession.detach()
         windowCloseState.hasDetachedPresentation = true
         withdrawUnpublishedComposerSubmissionsForPresentationLoss()
