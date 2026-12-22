@@ -209,7 +209,7 @@ final class AgentNotificationCoordinator {
 
     /// Tells the user a connection needs a decision. It deliberately has no action buttons: only the
     /// approval card shows the client's identity, so only the card can allow the connection.
-    func postMCPApproval() {
+    func postMCPApproval(generation: UInt64) {
         guard client.isAvailable, preferences.currentNotificationPreferences.enabled,
               authorization().allowsDelivery else { return }
         let request = NotificationRequestSpec(
@@ -217,7 +217,9 @@ final class AgentNotificationCoordinator {
             title: "Connection approval needed",
             body: "An MCP client wants to connect. Review it in RepoPrompt.",
             relevanceScore: 1,
-            payload: AppNotificationPayload(kind: .mcpApproval, route: nil, postedAt: now())
+            payload: AppNotificationPayload(
+                kind: .mcpApproval, route: nil, approvalGeneration: generation, postedAt: now()
+            )
         )
         enqueue { coordinator in
             await coordinator.add(request)

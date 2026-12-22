@@ -2151,7 +2151,7 @@ private final class ExecutionCounter: @unchecked Sendable {
             func update(hasVisibleHost: Bool = false) {
                 manager.updateMCPApprovalReveal(
                     service: service, hasVisibleHost: hasVisibleHost,
-                    notify: { steps.append("notify") }, withdraw: { steps.append("withdraw") },
+                    notify: { _ in steps.append("notify") }, withdraw: { steps.append("withdraw") },
                     reveal: { activate in
                         guard !windowIsAlreadyComing else { return false }
                         steps.append(activate ? "reveal and activate" : "reveal")
@@ -2178,7 +2178,7 @@ private final class ExecutionCounter: @unchecked Sendable {
             update()
             update()
             XCTAssertEqual(steps, ["notify", "reveal"])
-            manager.revealWindowForPendingMCPApproval(service: service)
+            manager.revealWindowForClickedMCPApproval(generation: first, service: service)
             update()
             XCTAssertEqual(steps, ["notify", "reveal", "reveal and activate"], "Only a click may take keyboard focus")
             XCTAssertEqual(events.decisions, [], "Showing the request never answers it")
@@ -2190,7 +2190,7 @@ private final class ExecutionCounter: @unchecked Sendable {
             steps = []
             update()
             XCTAssertEqual(steps, ["withdraw"])
-            manager.revealWindowForPendingMCPApproval(service: service)
+            manager.revealWindowForClickedMCPApproval(generation: first, service: service)
             update()
 
             await controller.test_requestApproval(
@@ -2207,14 +2207,48 @@ private final class ExecutionCounter: @unchecked Sendable {
             XCTAssertEqual(events.decisions, ["first-denied", "second-denied"])
         }
 
+        /// Runs the real response handler, so a click counts only for what its own notification carries.
         @MainActor
-        func testClickActivatesOnlyTheRequestItWasMadeFor() async {
+        func testClickActivatesOnlyTheRequestItsNotificationWasPostedFor() async throws {
+            @MainActor
+            final class Endpoint: AppNotificationRouting, AgentNotificationActionDispatching {
+                let reveal: (UInt64) -> Void
+                init(reveal: @escaping (UInt64) -> Void) {
+                    self.reveal = reveal
+                }
+
+                func openNotificationRoute(_: AgentSessionDeepLinkRoute?) async {}
+                func revealMCPApproval(generation: UInt64) {
+                    reveal(generation)
+                }
+
+                func dispatch(
+                    _: AgentNotificationActionRequest, route _: AgentSessionDeepLinkRoute, preferences _: NotificationPreferences
+                ) -> AgentNotificationActionOutcome {
+                    .stale
+                }
+            }
             let manager = makeApprovalAttentionManager()
             let service = MCPService(controller: ServerController(installNetworkCallbacks: false))
+            let endpoint = Endpoint { manager.revealWindowForClickedMCPApproval(generation: $0, service: service) }
+            let handler = AppNotificationResponseHandler(
+                router: endpoint, dispatcher: endpoint, preferences: FakeNotificationPreferencesProvider(),
+                postFeedback: { _, _, _ in }
+            )
+            func click(_ payload: AppNotificationPayload) async throws {
+                let delivered = try XCTUnwrap(AppNotificationPayload.parse(payload.userInfo))
+                _ = await handler.handle(AppNotificationResponse(
+                    requestIdentifier: "id", actionIdentifier: AppNotificationActionID.defaultAction,
+                    payload: delivered, route: delivered.route
+                ))
+            }
+            func banner(_ generation: UInt64?, launchID: UUID = AppNotificationLaunchIdentity.current) -> AppNotificationPayload {
+                AppNotificationPayload(kind: .mcpApproval, route: nil, launchID: launchID, approvalGeneration: generation)
+            }
             var activations: [Bool] = []
             func update() {
                 manager.updateMCPApprovalReveal(
-                    service: service, hasVisibleHost: false, notify: {}, withdraw: {},
+                    service: service, hasVisibleHost: false, notify: { _ in }, withdraw: {},
                     reveal: {
                         activations.append($0)
                         return true
@@ -2222,18 +2256,29 @@ private final class ExecutionCounter: @unchecked Sendable {
                 )
             }
 
-            manager.revealWindowForPendingMCPApproval(service: service)
+            try await click(banner(1))
             await service.setPendingApprovalForTesting("first", generation: 1)
             update()
-            XCTAssertEqual(activations, [false], "Clicked while nothing was pending")
+            XCTAssertEqual(activations, [false], "Clicked before the request existed")
 
-            manager.revealWindowForPendingMCPApproval(service: service)
+            try await click(banner(1))
             await service.clearPendingApproval(generation: 1)
             await service.setPendingApprovalForTesting("second", generation: 2)
             update()
-            XCTAssertEqual(activations, [false, false], "Clicked for the request this one replaced")
+            XCTAssertEqual(activations, [false, false], "Replaced between the click and the update")
 
-            manager.revealWindowForPendingMCPApproval(service: service)
+            try await click(banner(1))
+            try await click(banner(2, launchID: UUID()))
+            try await click(banner(nil))
+            try await click(AppNotificationPayload(kind: .contextBuilderComplete, route: nil))
+            try await click(AppNotificationPayload(kind: .feedback, route: nil, approvalGeneration: 2))
+            update()
+            XCTAssertEqual(
+                activations, [false, false],
+                "An old banner, a previous launch, and unrelated notifications must not reveal the pending request"
+            )
+
+            try await click(banner(2))
             update()
             XCTAssertEqual(activations, [false, false, true])
         }

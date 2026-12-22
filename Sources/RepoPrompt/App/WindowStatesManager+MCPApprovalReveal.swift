@@ -19,7 +19,7 @@ extension WindowStatesManager {
     func updateMCPApprovalReveal(
         service: MCPService,
         hasVisibleHost: Bool,
-        notify: () -> Void,
+        notify: (_ generation: UInt64) -> Void,
         withdraw: () -> Void,
         reveal: (_ activate: Bool) -> Bool
     ) {
@@ -37,7 +37,7 @@ extension WindowStatesManager {
         guard let pending, !hasVisibleHost else { return }
         if mcpApprovalReveal.notified != pending {
             mcpApprovalReveal.notified = pending
-            notify()
+            notify(pending)
         }
         if mcpApprovalReveal.revealed != pending, reveal(activate) {
             mcpApprovalReveal.revealed = pending
@@ -45,12 +45,13 @@ extension WindowStatesManager {
     }
 
     /// An explicit click may reveal again, for example after the user closed the first window.
-    func revealWindowForPendingMCPApproval(service: MCPService) {
+    /// - Parameter generation: The request the clicked notification was posted for.
+    func revealWindowForClickedMCPApproval(generation: UInt64, service: MCPService) {
         var pending: UInt64?
         service.withPendingApprovalForAttention { pending = $0 }
-        guard let pending else { return }
+        guard pending == generation else { return }
         mcpApprovalReveal.revealed = nil
-        mcpApprovalReveal.clicked = pending
+        mcpApprovalReveal.clicked = generation
         scheduleMCPApprovalHostUpdate()
     }
 
@@ -58,7 +59,7 @@ extension WindowStatesManager {
         updateMCPApprovalReveal(
             service: WindowState.sharedMCPService,
             hasVisibleHost: hasVisibleHost,
-            notify: { NotificationService.shared.agentNotifications.postMCPApproval() },
+            notify: { NotificationService.shared.agentNotifications.postMCPApproval(generation: $0) },
             withdraw: { NotificationService.shared.agentNotifications.withdrawMCPApproval() },
             reveal: { revealWindowForMCPApproval(activate: $0) }
         )

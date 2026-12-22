@@ -48,6 +48,8 @@ enum AppNotificationResponseResult: Equatable {
 @MainActor
 protocol AppNotificationRouting: AnyObject {
     func openNotificationRoute(_ route: AgentSessionDeepLinkRoute?) async
+    /// The user clicked the notification for this one connection approval.
+    func revealMCPApproval(generation: UInt64)
 }
 
 /// Applies a background action in the window that owns the session.
@@ -89,6 +91,12 @@ final class AppNotificationResponseHandler {
         }
         let route = response.payload?.route ?? response.route
         if identity.opensApp {
+            // Other notifications have no route either, so only the approval's own payload counts.
+            if let payload = response.payload, payload.kind == .mcpApproval, payload.isFromCurrentLaunch,
+               let generation = payload.approvalGeneration
+            {
+                router.revealMCPApproval(generation: generation)
+            }
             await router.openNotificationRoute(route)
             return .opened(route)
         }
@@ -159,12 +167,13 @@ final class AppNotificationResponseHandler {
 @MainActor
 final class LiveAppNotificationRouter: AppNotificationRouting {
     func openNotificationRoute(_ route: AgentSessionDeepLinkRoute?) async {
-        // Without a session to open, the reason to click may be a connection approval with no window.
-        // Record which one before anything can suspend.
-        if route == nil {
-            WindowStatesManager.shared.revealWindowForPendingMCPApproval(service: WindowState.sharedMCPService)
-        }
         await AppDeepLinkRouter.shared.route(notificationRoute: route)
+    }
+
+    func revealMCPApproval(generation: UInt64) {
+        WindowStatesManager.shared.revealWindowForClickedMCPApproval(
+            generation: generation, service: WindowState.sharedMCPService
+        )
     }
 }
 

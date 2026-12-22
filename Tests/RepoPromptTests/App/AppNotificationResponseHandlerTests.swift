@@ -9,6 +9,8 @@ private final class RecordingRouter: AppNotificationRouting {
     func openNotificationRoute(_ route: AgentSessionDeepLinkRoute?) async {
         openedRoutes.append(route)
     }
+
+    func revealMCPApproval(generation _: UInt64) {}
 }
 
 @MainActor

@@ -77,7 +77,11 @@ final class BackgroundProjects: ObservableObject {
     init(
         manager: WindowStatesManager,
         openWorkspace: @escaping @MainActor (UUID) async -> Bool = { await AppDeepLinkRouter.shared.openWorkspace($0) },
-        openEmptyWindow: @escaping @MainActor () -> Void = { AppWindowOpener.shared.requestEmptyMainWindow() }
+        openEmptyWindow: @escaping @MainActor () -> Void = {
+            // The user only needs some window here, so one already on its way is enough.
+            guard !AppWindowOpener.shared.isOpeningMainWindow else { return }
+            AppWindowOpener.shared.requestEmptyMainWindow()
+        }
     ) {
         self.manager = manager
         self.openWorkspace = openWorkspace
