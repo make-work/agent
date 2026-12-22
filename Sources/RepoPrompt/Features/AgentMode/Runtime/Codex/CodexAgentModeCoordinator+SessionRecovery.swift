@@ -1630,7 +1630,8 @@ extension CodexAgentModeCoordinator {
                     && linkExecutionRuntime?.agentSessionLinkHasCurrentProviderInputRoute(for: session, qualification: finalReadiness) == true
             }
 
-            guard ownsReplayInput() else {
+            let targetIsOwned = await replayTurn.externalInputFence?.revalidate?() ?? true
+            guard targetIsOwned, ownsReplayInput() else {
                 linkExecutionRuntime?.agentSessionLinkRecordPhysicalDispatchNotAttempted(
                     for: session,
                     dispatchID: replayDispatchID
@@ -1756,7 +1757,9 @@ extension CodexAgentModeCoordinator {
                     }
                     persistenceRuntime?.scheduleSave(for: session)
                 }
-                guard await validateCodexComputerUseScope(session: session, controller: controller, activationID: computerUseActivationID) else { throw CancellationError() }
+                guard await validateCodexComputerUseScope(session: session, controller: controller, activationID: computerUseActivationID),
+                      await replayTurn.externalInputFence?.revalidate?() ?? true
+                else { throw CancellationError() }
                 guard ownsReplayInput(),
                       replayTurn.externalInputFence?.isCurrent() != false,
                       computerUseActivationID == nil || session.activeRunAttemptID == computerUseRecoveryAttemptID

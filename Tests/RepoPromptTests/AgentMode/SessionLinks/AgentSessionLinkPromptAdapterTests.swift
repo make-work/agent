@@ -5886,6 +5886,11 @@ actor MonitorFakeNativeController: NativeAgentRuntimeControlling, MCPRunRoutingC
     private var failSendAfterRecord = false
     private var sendSuspension: (@Sendable () async -> Void)?
     private var shutdownSuspension: (@Sendable () async -> Void)?
+    private var interruptSuspension: (@Sendable () async -> Void)?
+
+    func setInterruptSuspension(_ suspension: @escaping @Sendable () async -> Void) {
+        interruptSuspension = suspension
+    }
 
     func setSendSuspension(_ suspension: @escaping @Sendable () async -> Void) {
         sendSuspension = suspension
@@ -6046,6 +6051,7 @@ actor MonitorFakeNativeController: NativeAgentRuntimeControlling, MCPRunRoutingC
 
     func interruptTurn(reason: String) async -> NativeAgentRuntimeInterruptOutcome {
         inputBoundaryCalls.append("interrupt:\(reason)")
+        await interruptSuspension?()
         if let id = interruptedTurnID {
             interruptedTurnID = nil
             continuation?.yield(.turnsCompleted(turnIDs: [id], status: .cancelled))

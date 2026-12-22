@@ -129,7 +129,7 @@ extension AgentSessionLinkExecutionRuntime {
 
         // 3. Local composer claim. Losing it means a local user Send won the race.
         guard command.isCurrent,
-              let claim = claimEmptyComposer(for: candidate, session: session)
+              let claim = claimEmptyComposer(sessionID: candidate.sessionID, tabID: candidate.tabID, session: session)
         else {
             return .blocked(.targetNotIdle)
         }

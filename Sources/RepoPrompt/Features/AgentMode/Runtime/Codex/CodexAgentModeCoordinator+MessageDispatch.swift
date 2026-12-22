@@ -293,10 +293,10 @@ extension CodexAgentModeCoordinator {
         )
         let baseExternalInputFence = fallbackContext?.externalInputFence ?? providerLaunchInput?.dispatchFence
         let preservedExternalInputFence = AgentDispatchFence(
-            isOperatorAnnouncement: baseExternalInputFence?.isOperatorAnnouncement ?? false
-        ) {
-            (baseExternalInputFence?.isCurrent() ?? true) && callerResourcesAreCurrent()
-        }
+            isOperatorAnnouncement: baseExternalInputFence?.isOperatorAnnouncement ?? false,
+            { (baseExternalInputFence?.isCurrent() ?? true) && callerResourcesAreCurrent() },
+            revalidate: baseExternalInputFence?.revalidate
+        )
         let priorAuthRetryTurn = session.codexPendingAuthRetryTurn
         if !isSelfNote, !announcing { session.codexPendingAuthRetryTurn = .init(
             text: text,

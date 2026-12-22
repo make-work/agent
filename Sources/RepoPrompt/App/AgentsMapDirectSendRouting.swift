@@ -3,12 +3,15 @@ import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 import RepoPromptShared
 
-/// App-owned target resolution and dispatch for local direct sends.
+/// App-owned target resolution and dispatch for local direct sends. An open window that shows the
+/// session always answers first. A loaded project without a window answers through its detached
+/// host, and the target then carries that host's route number in `window_id`. Windows and hosts
+/// draw from one allocator, so the two never collide. Nothing here loads a session or opens a window.
 @MainActor
 enum AgentsMapDirectSendRouting {
     typealias Wire = AgentsMapDirectSend
 
-    static func resolve(_ lookup: Wire.Lookup, epoch: UUID) -> Wire.Response {
+    static func resolve(_ lookup: Wire.Lookup, epoch: UUID) async -> Wire.Response {
         let request = Wire.Request.resolve(lookup)
         let windows = WindowStatesManager.shared
         guard !windows.isTerminating else {
@@ -30,7 +33,17 @@ enum AgentsMapDirectSendRouting {
             }
         }
         guard let (window, session) = match else {
-            return AgentsMapDirectSendService.refusal(request, status: .closedOrMissing, code: .targetUnavailable)
+            switch await captureDetached(
+                sessionID: lookup.sessionID, workspaceID: lookup.workspaceID, tabID: lookup.tabID, epoch: epoch
+            ) {
+            case let .failure(failure):
+                return AgentsMapDirectSendService.refusal(request, status: .closedOrMissing, code: failure.code)
+            case let .success(capture):
+                if let (status, code) = AgentSessionResidentInput(runtime: capture.executor).refusal(for: capture.session) {
+                    return AgentsMapDirectSendService.refusal(request, status: status, code: code)
+                }
+                return .resolve(status: .ready, target: capture.target, reason: nil)
+            }
         }
         guard windows.agentsMapVisualWindow(withID: window.windowID) === window else {
             return AgentsMapDirectSendService.refusal(request, status: .closedOrMissing, code: .ambiguousTarget)
@@ -111,7 +124,7 @@ enum AgentsMapDirectSendRouting {
         let request = Wire.Request.submit(id: id, target: expected, text: text)
         let windows = WindowStatesManager.shared
         guard let window = windows.agentsMapVisualWindow(withID: expected.windowID) else {
-            return AgentsMapDirectSendService.refusal(request, status: .closedOrMissing, code: .targetUnavailable)
+            return await submitDetached(id: id, expected: expected, text: text, metadata: metadata)
         }
         let model = window.agentModeViewModel
         guard let workspaceManager = model.workspaceManager, workspaceManager.isInitialized,
@@ -153,6 +166,146 @@ enum AgentsMapDirectSendRouting {
                 && String(session.bindingTransitionGeneration) == expected.bindingTransitionGeneration
                 && !AgentSessionDeletionRegistry.shared.isPermanentlyDeleted(sessionID: expected.sessionID)
                 && !AgentSessionDeletionRegistry.shared.isDeletionInProgress(sessionID: expected.sessionID)
+        }
+    }
+
+    // MARK: - Loaded project without a window
+
+    private struct DetachedCapture {
+        let target: Wire.Target
+        let session: AgentTabSession
+        let host: AgentSessionRuntimeHost
+        let executor: AgentSessionLinkExecutionRuntime
+        let endpoint: DomainAgentSessionLinkEndpointIdentity
+        let writer: AgentSessionRuntimeStore.Command
+        let workspaceRevision: UInt64
+    }
+
+    private static func captureDetached(
+        sessionID: UUID, workspaceID: UUID?, tabID: UUID?, epoch: UUID
+    ) async -> Result<DetachedCapture, CaptureFailure> {
+        guard !WindowStatesManager.shared.isTerminating else { return .failure(.init(.targetUnavailable)) }
+        let host: AgentSessionRuntimeHost
+        let session: AgentTabSession
+        switch RemoteDetachedCanonicalHostResolver.resolveWriter(sessionID: sessionID) {
+        case .conflicting: return .failure(.init(.ambiguousTarget))
+        case .absent: return .failure(.init(.targetUnavailable))
+        case let .found(resolved):
+            // A window between projects has dropped its presenters but still owns this host.
+            guard windows(on: resolved.host).isEmpty else { return .failure(.init(.targetUnavailable)) }
+            guard workspaceID.map({ $0 == resolved.workspaceID }) != false else {
+                return .failure(.init(.workspaceNotActive))
+            }
+            host = resolved.host
+            session = resolved.session
+        }
+        guard tabID.map({ $0 == session.tabID }) != false else { return .failure(.init(.targetChanged)) }
+        guard AgentModeViewModel.isMCPResidentAppOwned(session) else { return .failure(.init(.targetNotResident)) }
+        guard toolsEnabled(on: host) else { return .failure(.init(.windowToolsDisabled)) }
+        guard session.permitsBoundOperationAndSave, let activation = host.workspaceActivation,
+              let executor = host.scope.linkExecution,
+              let endpoint = executor.agentSessionLinkObserverEndpoint(tabID: session.tabID),
+              endpoint.sessionID == sessionID, endpoint.windowID == host.routeID,
+              let generation = endpoint.persistentBindingGeneration,
+              let writer = executor.admit(endpoint: endpoint), writer.writer.session === session
+        else { return .failure(.init(.targetUnavailable)) }
+        guard let target = try? Wire.Target(
+            windowID: host.routeID, workspaceID: endpoint.workspaceID, tabID: endpoint.tabID,
+            sessionID: sessionID, appEpoch: epoch, persistentBindingGeneration: generation,
+            bindingTransitionGeneration: endpoint.bindingTransitionGeneration
+        ) else { return .failure(.init(.targetChanged)) }
+        guard let carrier = await activation.authority.agentCarrierPlacement(
+            .init(workspaceID: target.workspaceID, contextID: target.tabID), sessionID: sessionID
+        ), carrier.placement != .absent else { return .failure(.init(.targetChanged)) }
+        guard carrier.placement == .openTab else { return .failure(.init(.ambiguousTarget)) }
+        // The canonical read suspended, so the live target must still be the one it described.
+        guard writer.isCurrent, detachedTargetIsCurrent(
+            target, endpoint: endpoint, session: session, host: host, workspaceRevision: carrier.workspaceRevision
+        ) else { return .failure(.init(.targetChanged)) }
+        return .success(DetachedCapture(
+            target: target, session: session, host: host, executor: executor, endpoint: endpoint,
+            writer: writer, workspaceRevision: carrier.workspaceRevision
+        ))
+    }
+
+    private static func windows(on host: AgentSessionRuntimeHost) -> [WindowState] {
+        WindowStatesManager.shared.allWindows.filter { !$0.isClosing && $0.agentModeViewModel.runtimeHost === host }
+    }
+
+    /// A window that picks the host up during a send answers with its live setting. Without one,
+    /// the setting its last window left behind stands.
+    private static func toolsEnabled(on host: AgentSessionRuntimeHost) -> Bool {
+        let owners = windows(on: host)
+        guard !owners.isEmpty else { return host.workspaceActivation?.detachedWindowToolsEnabled == true }
+        return owners.allSatisfy(\.mcpServer.windowToolsEnabled)
+    }
+
+    /// Final synchronous fence. The admitted writer keeps its host when a window opens on it
+    /// mid-send, so a new presenter alone does not withdraw an accepted message.
+    private static func detachedTargetIsCurrent(
+        _ target: Wire.Target, endpoint: DomainAgentSessionLinkEndpointIdentity, session: AgentTabSession,
+        host: AgentSessionRuntimeHost, workspaceRevision: UInt64
+    ) -> Bool {
+        guard !WindowStatesManager.shared.isTerminating,
+              case let .unique(writer) = AgentSessionRuntimeStore.shared.resolveWriter(
+                  sessionID: target.sessionID, expectedWorkspaceID: target.workspaceID
+              ), writer.session === session, writer.currentCanonicalHost === host
+        else { return false }
+        return toolsEnabled(on: host)
+            && host.workspaceActivation?.stillCarriesOpenTab(
+                tabID: target.tabID, sessionID: target.sessionID, provenAt: workspaceRevision
+            ) == true
+            && host.scope.linkExecution?.agentSessionLinkObserverEndpoint(tabID: session.tabID) == endpoint
+            && AgentModeViewModel.isMCPResidentAppOwned(session) && !session.bindingTransitionInProgress
+            && session.persistentSessionBindingIdentity?.generation == target.persistentBindingGeneration
+            && String(session.bindingTransitionGeneration) == target.bindingTransitionGeneration
+            && !AgentSessionDeletionRegistry.shared.isPermanentlyDeleted(sessionID: target.sessionID)
+            && !AgentSessionDeletionRegistry.shared.isDeletionInProgress(sessionID: target.sessionID)
+    }
+
+    private static func submitDetached(
+        id: UUID, expected: Wire.Target, text: String, metadata: AgentExternalInputMetadata
+    ) async -> Wire.Response {
+        let request = Wire.Request.submit(id: id, target: expected, text: text)
+        let captured: DetachedCapture
+        switch await captureDetached(
+            sessionID: expected.sessionID, workspaceID: expected.workspaceID, tabID: expected.tabID, epoch: expected.appEpoch
+        ) {
+        case let .failure(failure):
+            return AgentsMapDirectSendService.refusal(request, status: .closedOrMissing, code: failure.code)
+        case let .success(capture): captured = capture
+        }
+        guard captured.target == expected else {
+            return AgentsMapDirectSendService.refusal(request, status: .closedOrMissing, code: .targetChanged)
+        }
+        let endpoint = captured.endpoint
+        let workspaceRevision = captured.workspaceRevision
+        let context = AgentSessionResidentInput.Context(
+            environment: { [weak executor = captured.executor, weak session = captured.session] in
+                guard let executor, let session else { return nil }
+                return executor.commands.managedInputEnvironment(session)
+            },
+            claimIdleTurn: { [weak executor = captured.executor, weak session = captured.session] in
+                guard let executor, let session else { return nil }
+                return executor.claimEmptyComposer(sessionID: expected.sessionID, tabID: expected.tabID, session: session)
+            },
+            // With every window closed nothing republishes tab changes to the host, so ask the
+            // canonical workspace again after each save or queue wait.
+            revalidate: { [weak host = captured.host] in
+                guard let authority = host?.workspaceActivation?.authority else { return false }
+                return await authority.agentCarrierPlacement(
+                    .init(workspaceID: expected.workspaceID, contextID: expected.tabID), sessionID: expected.sessionID
+                )?.placement == .openTab
+            }
+        )
+        return await AgentSessionResidentInput(runtime: captured.executor).submitDirectSend(
+            session: captured.session, endpoint: endpoint, incarnation: expected, requestID: id, text: text,
+            writer: captured.writer, externalInputMetadata: metadata, context: context
+        ) { [weak host = captured.host, weak session = captured.session] in
+            guard let host, let session else { return false }
+            return detachedTargetIsCurrent(
+                expected, endpoint: endpoint, session: session, host: host, workspaceRevision: workspaceRevision
+            )
         }
     }
 }

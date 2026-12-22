@@ -237,11 +237,19 @@ package struct AgentDirectRunStartOptions: Equatable {
 package final class AgentDispatchFence: Equatable {
     package let isCurrent: AgentDispatchCondition
 
+    /// Re-reads ownership that `isCurrent` cannot see synchronously. Ask again after a queue wait,
+    /// then re-check `isCurrent`. Nil when the synchronous check is already complete.
+    package let revalidate: (() async -> Bool)?
+
     package nonisolated let isOperatorAnnouncement: Bool
 
-    package init(isOperatorAnnouncement: Bool = false, _ isCurrent: @escaping AgentDispatchCondition) {
+    package init(
+        isOperatorAnnouncement: Bool = false, _ isCurrent: @escaping AgentDispatchCondition,
+        revalidate: (() async -> Bool)? = nil
+    ) {
         self.isOperatorAnnouncement = isOperatorAnnouncement
         self.isCurrent = isCurrent
+        self.revalidate = revalidate
     }
 
     package nonisolated static func == (lhs: AgentDispatchFence, rhs: AgentDispatchFence) -> Bool {

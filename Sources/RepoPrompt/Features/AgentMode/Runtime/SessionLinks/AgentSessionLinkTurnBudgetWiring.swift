@@ -176,11 +176,11 @@ enum AgentSessionLinkTurnBudgetWiring {
         routeIsCurrent: (@MainActor () -> Bool)? = nil
     ) -> AgentDispatchFence? {
         guard budgetIsCurrent != nil || routeIsCurrent != nil else { return base }
-        return AgentDispatchFence(isOperatorAnnouncement: base?.isOperatorAnnouncement ?? false) {
+        return AgentDispatchFence(isOperatorAnnouncement: base?.isOperatorAnnouncement ?? false, {
             (base?.isCurrent() ?? true)
                 && (budgetIsCurrent?() ?? true)
                 && (routeIsCurrent?() ?? true)
-        }
+        }, revalidate: base?.revalidate)
     }
 
     static func populateMonitorTurnBudget(

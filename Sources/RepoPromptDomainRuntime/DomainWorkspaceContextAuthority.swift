@@ -347,6 +347,13 @@ package struct DomainWorkspaceStore {
         await authority.canonicalWorkspaceSnapshot(workspaceID)
     }
 
+    /// Nil when the workspace is not a writable canonical document.
+    package func agentCarrierPlacement(
+        _ context: DomainContextIdentity, sessionID: UUID
+    ) async -> (placement: DomainAgentCarrierPlacement, workspaceRevision: UInt64)? {
+        await authority.agentCarrierPlacement(context, sessionID: sessionID)
+    }
+
     /// Dormant windows have no presentation bridge to join initial catalog loading.
     package func readyCanonicalWorkspaceSnapshot(_ workspaceID: UUID) async -> DomainWorkspaceSnapshot? {
         await authority.bootstrap()
@@ -805,6 +812,27 @@ actor DomainWorkspaceContextAuthority {
 
     func canonicalWorkspaceSnapshot(_ workspaceID: UUID) -> DomainWorkspaceSnapshot? {
         records[workspaceID].map(makeSnapshot)
+    }
+
+    /// Reads the claims already held in memory, without building snapshots or loading a document.
+    /// Consolidated workspaces keep retired copies of their tabs and do not compete.
+    func agentCarrierPlacement(
+        _ context: DomainContextIdentity, sessionID: UUID
+    ) -> (placement: DomainAgentCarrierPlacement, workspaceRevision: UInt64)? {
+        guard let record = records[context.workspaceID], record.health.acceptsMutations,
+              record.document.metadata.consolidatedIntoWorkspaceID == nil
+        else { return nil }
+        let placement = DomainAgentCarrierPlacement(
+            tabID: context.contextID, sessionID: sessionID, claims: record.document.metadata.agentIdentityClaims
+        )
+        let isClaimedElsewhere = placement == .openTab && records.contains { workspaceID, other in
+            workspaceID != context.workspaceID && other.health != .removed
+                && other.document.metadata.consolidatedIntoWorkspaceID == nil
+                && other.document.metadata.agentIdentityClaims.contains {
+                    $0.claims(tabID: context.contextID, orSession: sessionID)
+                }
+        }
+        return (isClaimedElsewhere ? .ambiguous : placement, record.revisions.workingRevision)
     }
 
     private var dormantObservation: (ids: Set<UUID>, fence: DomainWorkspacePublicationFence, changes: AsyncStream<Void>.Continuation)?

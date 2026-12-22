@@ -594,7 +594,7 @@ extension AgentSessionLinkExecutionRuntime {
 
         // 3. Local composer claim. Losing it means a local user Send won the race, which is exactly
         //    `target_not_idle` — the observer polls and retries rather than queueing behind the user.
-        guard let claim = claimEmptyComposer(for: candidate, session: session) else {
+        guard let claim = claimEmptyComposer(sessionID: candidate.sessionID, tabID: candidate.tabID, session: session) else {
             return .blocked(.targetNotIdle)
         }
 
@@ -874,7 +874,7 @@ extension AgentSessionLinkExecutionRuntime {
             attachments: attachments, providerSwitchPreparation: switchPreparation,
             managedStart: managedStart, directStartOptions: directStartOptions,
             revalidateBeforeDispatch: revalidateBeforeDispatch,
-            externalInputFence: prePersistIsCurrent.map { AgentProviderLaunchInput.DispatchFence($0) },
+            externalInputFence: prePersistIsCurrent.map { AgentProviderLaunchInput.DispatchFence($0, revalidate: revalidateBeforeDispatch.map { check in { await (try? check()) != nil } }) },
             acpInitialProvenance: initialProvenance,
             startupIsCurrent: startupIsCurrent,
             dispatchIsCurrent: dispatchIsCurrent

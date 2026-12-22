@@ -29,14 +29,14 @@ final class AgentsMapDirectSendService {
 
     let epoch: UUID
     private let now: () -> ContinuousClock.Instant
-    private let resolve: @MainActor (Wire.Lookup, UUID) -> Wire.Response
+    private let resolve: @MainActor (Wire.Lookup, UUID) async -> Wire.Response
     private let submit: @MainActor (UUID, Wire.Target, String, AgentExternalInputMetadata) async -> Wire.Response
     /// There is exactly one admitted namespace: the local app/user integration principal.
     private var entries: [UUID: Entry] = [:]
 
     init(
         epoch: UUID = UUID(), now: @escaping () -> ContinuousClock.Instant = { .now },
-        resolve: @escaping @MainActor (Wire.Lookup, UUID) -> Wire.Response,
+        resolve: @escaping @MainActor (Wire.Lookup, UUID) async -> Wire.Response,
         submit: @escaping @MainActor (UUID, Wire.Target, String, AgentExternalInputMetadata) async -> Wire.Response
     ) {
         self.epoch = epoch
@@ -61,7 +61,7 @@ final class AgentsMapDirectSendService {
     private func handle(_ request: Wire.Request, channel: Channel, metadata: AgentExternalInputMetadata) async -> Wire.Response {
         switch request {
         case let .resolve(lookup):
-            return resolve(lookup, epoch)
+            return await resolve(lookup, epoch)
         case let .receipt(id, appEpoch):
             guard appEpoch == epoch else {
                 return Self.refusal(request, status: .error, code: .epochMismatch, unknown: true)

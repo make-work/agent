@@ -193,10 +193,10 @@ final class AgentSessionLinkExecutionRuntime {
         return await commands.start(command, initialMessage, attachments, directStartOptions, startOutcome, providerSwitchPreparation)
     }
 
-    func claimEmptyComposer(for candidate: AgentSessionLinkEndpointCandidate, session: TabSession) -> AgentComposerSubmitClaim? {
-        guard let target = makeComposerSubmitTarget(tabID: candidate.tabID, session: session),
+    func claimEmptyComposer(sessionID: UUID, tabID: UUID, session: TabSession) -> AgentComposerSubmitClaim? {
+        guard let target = makeComposerSubmitTarget(tabID: tabID, session: session),
               target.route == .existingAgentSession,
-              target.expectedSourceAgentSessionID == candidate.sessionID else { return nil }
+              target.expectedSourceAgentSessionID == sessionID else { return nil }
         // Cross-session input never owns or clears the local composer's draft.
         return claimComposerSubmitAttempt(AgentComposerSubmitAttempt(
             id: UUID(), target: target, inputRevision: 0, noticeRevision: 0, rawDraftSnapshot: ""
