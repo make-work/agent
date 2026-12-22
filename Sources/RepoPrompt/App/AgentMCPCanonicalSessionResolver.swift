@@ -385,7 +385,9 @@ extension AgentRunMCPToolService {
         host: AgentSessionRuntimeHost,
         interactionID: UUID,
         payload: AgentModeViewModel.MCPInteractionResponsePayload,
-        workflow: AgentWorkflowDefinition?
+        workflow: AgentWorkflowDefinition?,
+        wait: RespondWait,
+        metadata: RequestMetadata
     ) async throws -> Value {
         let sessionID = writer.identity.sessionID
         let command = try writer.admitCommand().get()
@@ -421,10 +423,9 @@ extension AgentRunMCPToolService {
             )
         }
         await Task.yield()
-        return await decoratedRunValue(
-            snapshot: read.snapshot(sessionID),
-            workflow: workflow,
-            delivery: dispatch
+        return try await completeRespond(
+            wait, metadata: metadata, snapshot: read.snapshot(sessionID),
+            workflow: workflow, delivery: dispatch, read: read
         )
     }
 
@@ -581,7 +582,7 @@ extension AgentRunMCPToolService {
         )
     }
 
-    private func capturedCanonicalRunReadAccess(writer: AgentSessionRuntimeStore.Writer) -> RunReadAccess {
+    func capturedCanonicalRunReadAccess(writer: AgentSessionRuntimeStore.Writer) -> RunReadAccess {
         let sessionID = writer.identity.sessionID
         let runtime = writer.scope.mcp
         let registration = runtime.registration(sessionID: sessionID)

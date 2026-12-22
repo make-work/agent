@@ -2389,6 +2389,45 @@ final class AppDomainRuntimeCompositionTests: XCTestCase {
         XCTAssertNil(session.pendingApproval)
         XCTAssertNotEqual(respondValue.objectValue?["status"]?.stringValue, AgentRunMCPSnapshot.Status.expired.rawValue)
 
+        // The detached route answers separately, so it must also honor a requested wait.
+        do {
+            func raiseApproval(_ name: String) -> UUID {
+                let request = AgentApprovalRequest(
+                    requestID: .acp(name), method: "session/request_permission", kind: .commandExecution,
+                    threadID: "thread-detached", turnID: "turn-detached", itemID: name, plainApproveAvailable: true
+                )
+                session.enqueuePendingApproval(request)
+                session.runState = .waitingForApproval
+                host.scope.mcp.handleObservedMCPStateChange(for: session)
+                return request.id
+            }
+            let answered = raiseApproval("detached-answered")
+            let parked = expectation(description: "detached answer enrolled in a wait")
+            var waitingService = runService
+            waitingService.beginAgentRunWait = { _, _, _ in
+                parked.fulfill()
+                return nil
+            }
+            let service = waitingService
+            let pendingAnswer = Task { @MainActor in
+                try await service.executeRespond(args: [
+                    "session_id": .string(sessionID.uuidString),
+                    "interaction_id": .string(answered.uuidString),
+                    "response": .string("accept"),
+                    "wait": .bool(true),
+                    "timeout_seconds": .int(5)
+                ])
+            }
+            defer { pendingAnswer.cancel() }
+            await fulfillment(of: [parked], timeout: 3)
+            let next = raiseApproval("detached-next")
+            let value = try await pendingAnswer.value
+            XCTAssertEqual(value.objectValue?["interaction_id"]?.stringValue, next.uuidString)
+            session.clearPendingApprovals()
+            session.runState = .running
+            host.scope.mcp.handleObservedMCPStateChange(for: session)
+        }
+
         do {
             let links = try XCTUnwrap(host.scope.linkExecution)
             let waitID = UUID()

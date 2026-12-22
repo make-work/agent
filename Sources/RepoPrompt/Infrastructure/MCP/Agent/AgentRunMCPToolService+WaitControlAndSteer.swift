@@ -130,11 +130,15 @@ extension AgentRunMCPToolService {
         precondition(sessionIDs.count > 1, "Single-session waits must use the single-session response shape")
         let initialSnapshots = await collectCurrentSnapshots(sessionIDs: sessionIDs, read: read)
 
-        if let ready = initialSnapshots.first(where: { isInterestingSnapshot($0) }) {
+        // An expired handle must not hide a sibling that needs an answer.
+        if let ready = initialSnapshots.first(where: { $0.status != .expired && isInterestingSnapshot($0) })
+            ?? initialSnapshots.first(where: { isInterestingSnapshot($0) })
+        {
             return decoratedMultiWaitValue(
                 snapshot: ready,
                 sessionIDs: sessionIDs,
                 result: ready.status == .expired ? "expired" : "snapshot_ready",
+                snapshots: ready.status == .expired ? nil : initialSnapshots,
                 pendingSessionIDs: pendingSessionIDs(from: initialSnapshots)
             )
         }
@@ -758,7 +762,7 @@ extension AgentRunMCPToolService {
         )
         let interactionID = try requireUUID(args["interaction_id"], name: "interaction_id")
         let workflow = try resolveWorkflow(args: args)
-        let payload = try Self.parseResponsePayload(args: args)
+        let (payload, wait) = try Self.parseRunResponse(args: args)
         if let (writer, host) = AgentMCPCanonicalSessionResolver.detachedCanonicalWriter(
             sessionID: sessionID, agentModeVM: agentModeVM
         ) {
@@ -767,9 +771,15 @@ extension AgentRunMCPToolService {
                 host: host,
                 interactionID: interactionID,
                 payload: payload,
-                workflow: workflow
+                workflow: workflow,
+                wait: wait,
+                metadata: metadata
             )
         }
+        guard let writer = agentModeVM.mcpRuntime.controlledWriter(sessionID: sessionID) else {
+            throw MCPError.invalidParams("The requested agent run is no longer active.")
+        }
+        let read = capturedCanonicalRunReadAccess(writer: writer)
         let dispatch = try await agentModeVM.mcpResolvePendingInteraction(
             sessionID: sessionID,
             interactionID: interactionID,
@@ -777,11 +787,34 @@ extension AgentRunMCPToolService {
             workflow: workflow
         )
         await Task.yield()
-        return await decoratedRunValue(
-            snapshot: currentSnapshot(sessionID: sessionID, agentModeVM: agentModeVM),
-            workflow: workflow,
-            delivery: dispatch
+        return try await completeRespond(
+            wait, metadata: metadata, snapshot: read.snapshot(sessionID),
+            workflow: workflow, delivery: dispatch, read: read
         )
+    }
+
+    /// The answer is already applied here, so a registration that has since ended is reported
+    /// through its snapshot instead of being raised as a refusal to answer.
+    func completeRespond(
+        _ wait: RespondWait, metadata: RequestMetadata, snapshot: AgentRunMCPSnapshot,
+        workflow: AgentWorkflowDefinition?, delivery: AgentMCPInstructionDispatch?, read: RunReadAccess
+    ) async throws -> Value {
+        if let timeout = wait.timeoutSeconds, timeout > 0, !snapshot.isActionableForMCPWait,
+           read.waitCursor(snapshot.sessionID) != nil
+        {
+            return try await waitForInterestingState(
+                sessionID: snapshot.sessionID,
+                read: read,
+                metadata: metadata,
+                timeoutSeconds: timeout,
+                stage: "responding",
+                message: "Waiting for the agent run to finish or request input...",
+                workflow: workflow,
+                initialDelivery: delivery,
+                anchorToIngress: false
+            )
+        }
+        return decoratedRunValue(snapshot: snapshot, workflow: workflow, delivery: delivery, warning: wait.warning)
     }
 
     /// An ambiguous read receipt is not evidence that a run terminated. Do not elect a

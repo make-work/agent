@@ -1794,7 +1794,7 @@ actor InteractiveMCPClientSession {
                 blocksWhenTimeoutOmitted: waitsAfterLaunch,
                 performsSetupBeforeWait: waitsAfterLaunch
             )
-        case "steer":
+        case let operation where operation == "steer" || operation == "respond":
             guard toolName == "agent_run" else { return nil }
             let shouldWait: Bool = if let explicit = parseBool(arguments["wait"]) {
                 explicit
@@ -1804,6 +1804,10 @@ actor InteractiveMCPClientSession {
                 false
             }
             guard shouldWait else { return nil }
+            // An immediate reply is an ordinary call; a zero wait would drop its deadline entirely.
+            if operation == "respond", arguments["timeout_seconds"].flatMap(parsedNonNegativeFiniteSeconds) == 0 {
+                return nil
+            }
             return AgentLifecycleWaitIntent(
                 timeoutKey: "timeout_seconds",
                 blocksWhenTimeoutOmitted: true,

@@ -703,7 +703,8 @@ extension AgentModeViewModel {
         providerSwitchClaim: AgentComposerSubmitClaim? = nil,
         remoteAttachments: [AgentFileAttachment]? = nil,
         remoteInterviewFirst: Bool? = nil,
-        scheduledProviderSwitchSubmission: ((Task<UserTurnSubmissionResult, Never>) -> Void)? = nil
+        scheduledProviderSwitchSubmission: ((Task<UserTurnSubmissionResult, Never>) -> Void)? = nil,
+        waitingInstructionReceipt: ((AgentSessionLinkManagedSteerSink) -> Void)? = nil
     ) -> UserTurnSubmissionResult {
         let originatingHost = providerSwitchClaim?.canonicalHost
         let session: TabSession
@@ -946,7 +947,8 @@ extension AgentModeViewModel {
             isLocalComposerInput: isLocalComposerInput,
             remoteInterviewFirst: remoteInterviewFirst,
             providerSwitchClaim: providerSwitchClaim,
-            scheduledProviderSwitchSubmission: scheduledProviderSwitchSubmission
+            scheduledProviderSwitchSubmission: scheduledProviderSwitchSubmission,
+            waitingInstructionReceipt: waitingInstructionReceipt
         )
     }
 

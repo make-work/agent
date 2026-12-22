@@ -1231,34 +1231,36 @@ final class AgentSessionMCPRuntime {
         for session: AgentTabSession,
         store: DomainAgentRunSessionStore = AgentRunSessionStore.shared
     ) {
-        guard !session.terminalCommitInProgress else { return }
+        guard let publish = observedStatePublication(for: session, store: store) else { return }
+        Task { await publish() }
+    }
+
+    /// Returns once the store holds the current state, for callers about to read or wait on it.
+    func publishObservedMCPStateChange(for session: AgentTabSession) async {
+        await observedStatePublication(for: session, store: AgentRunSessionStore.shared)?()
+    }
+
+    private func observedStatePublication(
+        for session: AgentTabSession, store: DomainAgentRunSessionStore
+    ) -> (@MainActor () async -> Void)? {
+        guard !session.terminalCommitInProgress else { return nil }
         // Terminal waiter publication is owned exclusively by AgentRunTerminalCommitBarrier.
         // Legacy/special-purpose state changes without a canonical revision must not race it.
         if session.runState.isTerminalForCommit {
-            return
+            return nil
         }
         guard let snapshot = mcpSnapshot(for: session),
               let context = session.mcpControlContext
         else {
-            return
+            return nil
         }
-        guard let scope, scope.sessions[session.tabID] === session else { return }
+        guard let scope, scope.sessions[session.tabID] === session else { return nil }
         let binding = session.currentRestorationBindingToken
 
         let cursor = AgentRunSessionStore.WaitCursor(
             registration: context.registration,
             epoch: context.currentEpoch
         )
-        Task { [self, scope, session] in
-            guard matchesObservedControl(
-                session: session, scope: scope, binding: binding, sessionID: snapshot.sessionID, context: context
-            )
-            else {
-                return
-            }
-            await store.noteSnapshot(snapshot, cursor: cursor)
-        }
-
         if snapshot.status.isTerminal {
             if session.mcpControlCleanupTask == nil {
                 session.mcpControlCleanupTask = Task {}
@@ -1266,6 +1268,16 @@ final class AgentSessionMCPRuntime {
         } else {
             session.mcpControlCleanupTask?.cancel()
             session.mcpControlCleanupTask = nil
+        }
+
+        return { [self, scope, session] in
+            guard matchesObservedControl(
+                session: session, scope: scope, binding: binding, sessionID: snapshot.sessionID, context: context
+            )
+            else {
+                return
+            }
+            await store.noteSnapshot(snapshot, cursor: cursor)
         }
     }
 

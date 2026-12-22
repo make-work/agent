@@ -284,7 +284,8 @@ extension AgentModeViewModel {
         providerSwitchClaim: AgentComposerSubmitClaim? = nil,
         preparedTaggedInput: String? = nil,
         consumesComposerState: Bool = true,
-        scheduledProviderSwitchSubmission: ((Task<UserTurnSubmissionResult, Never>) -> Void)? = nil
+        scheduledProviderSwitchSubmission: ((Task<UserTurnSubmissionResult, Never>) -> Void)? = nil,
+        waitingInstructionReceipt: ((AgentSessionLinkManagedSteerSink) -> Void)? = nil
     ) -> UserTurnSubmissionResult {
         if let activeWorkflow, case let .unavailable(reason) = AgentWorkflowAvailability.current(
             activeWorkflow, routeToolSupport: (providerSwitchClaim?.canonicalHost ?? runtimeHost).effectiveWorkflowRouteToolSupport, sessionPolicy: session.workflowSessionPolicy
@@ -755,11 +756,14 @@ extension AgentModeViewModel {
 
         @MainActor func dispatchWaitingInstruction() {
             let originalLinks = linkExecutionRuntime
+            // A caller holding the receipt hears about a refusal, so nothing returns to the user's draft.
+            let receipt = waitingInstructionReceipt == nil ? nil : AgentSessionLinkManagedSteerSink()
+            if let receipt { waitingInstructionReceipt?(receipt) }
             originalLinks.dispatchLocalWaitingInstruction(
                 session: session, text: wrappedText, row: userItem, providerTaggedFiles: providerTaggedFiles ?? taggedFilesToSend,
                 rollback: turnRuntimeAnchorRollback, draftText: restorationDraftText,
                 workflow: restorationSelectedWorkflow, workflowGeneration: restorationSelectedWorkflowMutationGeneration, localComposerCandidate: localComposerCandidate,
-                skipsSlashExpansion: providerSkipsSlashExpansion, managedTurn: managedTurn,
+                skipsSlashExpansion: providerSkipsSlashExpansion, sink: managedTurn?.sink ?? receipt,
                 rejectedPresentation: { [weak self] message in
                     guard let self, linkExecutionRuntime === originalLinks else { return }
                     if currentTabID == tabID { selectedWorkflow = session.selectedWorkflow }

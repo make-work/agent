@@ -247,24 +247,29 @@ extension AgentRunHostAdmission {
         guard let target = targets.first, let interactions = target.command.writer.scope.installedInteractions else {
             throw AgentSessionTargetOperationGuard.denialError(sessionID: sessionID)
         }
-        let tools = makeHostToolService()
+        let tools = makeHostToolService(waitTargets: targets, waitOperation: .runRespond)
         let interactionID = try tools.requireUUID(args["interaction_id"], name: "interaction_id")
         let workflow = try tools.resolveWorkflow(args: args)
-        let payload = try AgentRunMCPToolService.parseResponsePayload(args: args)
+        let (payload, wait) = try AgentRunMCPToolService.parseRunResponse(args: args)
         try await requireReadTargets(targets, operation: .runRespond)
         let delivery = try await interactions.resolveMCPResponse(command: target.command, interactionID: interactionID, payload: payload) { text in
             try await submitExactActiveControlInput(target, text: text, workflow: workflow, operation: .runRespond, expectedInstructionID: interactionID)
         }
         await Task.yield()
-        let candidate = await readAccess(for: targets, operation: .runRespond).snapshot(sessionID)
-        let snapshot: AgentRunMCPSnapshot = if await (try? requireReadTargets(targets, operation: .runRespond)) != nil {
-            candidate
-        } else {
-            // The response already settled on the exact interaction. Do not project a successor,
-            // and do not misreport the accepted effect as a refusal to answer.
-            AgentRunMCPToolService.agentRunExpiredSnapshot(sessionID: sessionID)
+        let read = readAccess(for: targets, operation: .runRespond)
+        let candidate = await read.snapshot(sessionID)
+        if await (try? requireReadTargets(targets, operation: .runRespond)) != nil {
+            let value = try await tools.completeRespond(
+                wait, metadata: invocation.metadata, snapshot: candidate,
+                workflow: workflow, delivery: delivery, read: read
+            )
+            if await (try? requireReadTargets(targets, operation: .runRespond)) != nil { return value }
         }
-        return tools.decoratedRunValue(snapshot: snapshot, workflow: workflow, delivery: delivery)
+        // The response already settled on the exact interaction. Do not project a successor,
+        // and do not misreport the accepted effect as a refusal to answer.
+        return tools.decoratedRunValue(
+            snapshot: AgentRunMCPToolService.agentRunExpiredSnapshot(sessionID: sessionID), workflow: workflow, delivery: delivery
+        )
     }
 
     func submitExactActiveControlInput(

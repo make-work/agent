@@ -179,6 +179,27 @@ final class DirectHeadlessCompositionTests: XCTestCase {
         XCTAssertEqual(steerTimeoutDescription, MCPTimeoutPolicy.agentControlSteerTimeoutPropertyDescription)
     }
 
+    func testAgentRunRespondWaitExtendsTheClientDeadline() async {
+        let session = InteractiveMCPClientSession(sessionToken: "test", clientName: "respond-wait-timeout")
+        let extended = 600 + MCPTimeoutPolicy.agentLifecycleSetupAllowanceSeconds
+            + MCPTimeoutPolicy.cliSemanticWaitResponseMarginSeconds
+        let ordinary = MCPTimeoutPolicy.cliDefaultToolCallTimeoutSeconds
+        let cases: [(String, [String: Value], TimeInterval)] = [
+            ("explicit wait", ["wait": .bool(true), "timeout_seconds": .int(600)], extended),
+            ("implied wait", ["timeout_seconds": .int(600)], extended),
+            ("no wait", [:], ordinary),
+            ("immediate", ["wait": .bool(true), "timeout_seconds": .int(0)], ordinary),
+            ("wait=false", ["wait": .bool(false), "timeout_seconds": .int(600)], ordinary)
+        ]
+        for (label, waitArguments, expected) in cases {
+            let timeout = await session.test_resolvedToolCallTimeout(
+                toolName: "agent_run",
+                arguments: waitArguments.merging(["op": .string("respond")]) { _, new in new }
+            )
+            XCTAssertEqual(timeout, expected, label)
+        }
+    }
+
     func testCanonicalizeAgentControlWaitSemanticsIsIdempotent() throws {
         for toolName in [MCPWindowToolName.agentRun, MCPWindowToolName.agentExplore] {
             let current = try XCTUnwrap(MCPDomainCanonicalToolDefinitions.definition(named: toolName))
