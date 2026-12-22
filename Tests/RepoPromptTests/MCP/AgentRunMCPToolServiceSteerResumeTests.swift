@@ -3671,6 +3671,106 @@ final class OperatorPresenceAdmissionTests: XCTestCase {
             XCTAssertEqual(openWindowIDs(), windowIDs, "A direct send never opens a window")
         }
 
+        @MainActor
+        private final class PresenceWindow: NSWindow {
+            var minimized = false
+            override var isMiniaturized: Bool {
+                minimized
+            }
+        }
+
+        func testOperatorPresenceFollowsTheRealWriterAcrossWindowsAndItsClosedWindow() async throws {
+            let manager = WindowStatesManager.shared, index = manager.operatorPresenceIndex
+            let keys = [SettingKeys.agentModeOperatorPresenceEnabled, OperatorPresencePreferences.sessionModesKey]
+            let saved = keys.map { UserDefaults.standard.object(forKey: $0) }
+            let fixture = try await makeFixture()
+            defer {
+                zip(keys, saved).forEach { UserDefaults.standard.set($1, forKey: $0) }
+                index.preferencesChanged()
+            }
+            UserDefaults.standard.set(true, forKey: keys[0])
+            UserDefaults.standard.set([fixture.sessionID.uuidString: "on"], forKey: keys[1])
+            index.preferencesChanged()
+
+            func show(_ window: WindowState) -> PresenceWindow {
+                let native = PresenceWindow(contentRect: .zero, styleMask: [], backing: .buffered, defer: false)
+                window.nsWindow = native
+                window.agentModeViewModel.setAgentModeActive(true)
+                window.agentModeViewModel.onTabChanged(fixture.tabID)
+                window.refreshOperatorPresence()
+                return native
+            }
+            func send(_ action: String, _ targets: [[String: Any]]) async throws -> [OperatorPresence.Item] {
+                let request = try JSONSerialization.data(withJSONObject: [
+                    "version": 1, "request_id": UUID().uuidString, "action": action, "targets": targets
+                ])
+                let document = try JSONEncoder().encode(OperatorPresence.SocketParameters(document: String(decoding: request, as: UTF8.self)))
+                return try await OperatorPresenceRouting.handleAdmitted(
+                    JSONDecoder().decode(OperatorPresence.SocketParameters.self, from: document)
+                ).results
+            }
+            let writer = try await openWindow(fixture)
+            try installWaitingSession(fixture, in: writer)
+            let native = show(writer)
+            let bySession = ["session_id": fixture.sessionID.uuidString], byWindow = ["window_id": writer.windowID]
+            try await AsyncTestWait.waitUntil("the writer's window presents it") { @MainActor in
+                writer.refreshOperatorPresence()
+                return WindowOperatorPresence.lookup(windowID: writer.windowID)?.participates == true
+            }
+            let here = try await send("here", [bySession])
+            XCTAssertEqual(here.map(\.state), ["here"])
+
+            native.minimized = true
+            writer.operatorPresence.miniaturizationChanged(NSWindow.didMiniaturizeNotification) {}
+            XCTAssertNil(WindowOperatorPresence.displayed(sessionID: fixture.sessionID))
+            XCTAssertEqual(WindowOperatorPresence.lookup(sessionID: fixture.sessionID)?.state, "here", "Reading still reaches a minimized writer")
+            let minimized = try await send("away", [byWindow])
+            XCTAssertEqual(minimized.map(\.error), ["minimized"])
+            native.minimized = false
+            writer.refreshOperatorPresence()
+
+            // A second real window on this chat only reads it, so one batch never changes the writer twice.
+            let reader = try await openWindow(fixture)
+            let readerNative = show(reader)
+            try await AsyncTestWait.waitUntil("the second window reads the same chat") { @MainActor in
+                reader.refreshOperatorPresence()
+                return WindowOperatorPresence.failure(sessionID: fixture.sessionID, windowID: nil) == "ambiguous"
+            }
+            XCTAssertNil(reader.operatorPresence.target)
+            let ambiguous = try await send("away", [bySession])
+            XCTAssertEqual(ambiguous.map(\.error), ["ambiguous"])
+            let batch = try await send("away", [byWindow, ["window_id": reader.windowID]])
+            XCTAssertEqual(batch.map(\.state), ["away", nil])
+            XCTAssertEqual(batch.map(\.error), [nil, "not_displayed"], "The second selector is not stale")
+            await close(reader)
+            withExtendedLifetime(readerNative) {}
+
+            let again = try await send("here", [bySession])
+            XCTAssertEqual(again.map(\.state), ["here"])
+            let identity = try self.writer(fixture).identity
+            await close(writer)
+            func detached() -> String? {
+                WindowOperatorPresence.lookup(sessionID: fixture.sessionID)?.state
+            }
+            try await AsyncTestWait.waitUntil("the detached writer is proven open") { @MainActor in detached() == "here" }
+
+            // A committed stash of the hidden tab ends Here, and reopening the tab does not bring it back.
+            let open = try await canonicalWorkspace(fixture)
+            var stashed = open
+            stashed.stashedTabs = [StashedTab(tab: open.composeTabs[0])]
+            stashed.composeTabs = [ComposeTabState(name: "Other")]
+            stashed.activeComposeTabID = stashed.composeTabs[0].id
+            for workspace in [stashed, open] {
+                try await replace(workspace, in: fixture)
+                let snapshot = await fixture.authority.canonicalWorkspaceSnapshot(workspace.id)
+                try manager.publishCanonicalOversightMetadata([XCTUnwrap(snapshot)])
+                XCTAssertNotEqual(detached(), "here")
+            }
+            XCTAssertEqual(try self.writer(fixture).identity, identity, "The same writer survived")
+            XCTAssertEqual(detached(), "away")
+            withExtendedLifetime(native) {}
+        }
+
         func testExternalClientReachesLoadedProjectWithoutWindow() async throws {
             let fixture = try await makeFixture()
             let window = try await openWindow(fixture)

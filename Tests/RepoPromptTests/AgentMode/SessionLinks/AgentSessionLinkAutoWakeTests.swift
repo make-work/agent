@@ -5253,12 +5253,13 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
     }
 
     func testAutomaticAwayAnnouncesOneGenuineExpiryAndNothingElse() async throws {
-        enum Case: CaseIterable { case idle, optionOff, drafting, draftedLate, paused, asleep, woke, pausedInFlight, optedOut, returned }
+        enum Case: CaseIterable { case idle, detached, optionOff, drafting, draftedLate, paused, asleep, woke, pausedInFlight, optedOut, returned }
         let settings = GlobalSettingsStore.shared
         let previous = settings.scalarPreferences.agentMode?.automaticWakesPaused
         defer { settings.updateAgentModeScalar(commit: false) { $0.automaticWakesPaused = previous } }
         for scenario in Case.allCases {
             settings.setAutomaticWakesPaused(scenario == .paused, commit: false)
+            let delivers = scenario == .idle || scenario == .detached
             var now = ContinuousClock.now
             let expiry = AsyncStream<Void>.makeStream()
             var starts = 0
@@ -5270,8 +5271,9 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
                 if scenario == .pausedInFlight { control?.index.automaticWakePauseChanged(true) }
                 if scenario == .optedOut { control?.presence.setMode(.off) }
                 if scenario == .returned { control?.presence.setHere(true) }
-                XCTAssertEqual(recorder?.dispatchObservation?.isWithdrawn, scenario != .idle, "\(scenario)")
-                guard scenario == .idle else {
+                if scenario == .detached { control?.presence.clear() }
+                XCTAssertEqual(recorder?.dispatchObservation?.isWithdrawn, !delivers, "\(scenario)")
+                guard delivers else {
                     return XCTAssertEqual(recorder?.allowsStartup(), false, "\(scenario) must withdraw an unwritten message")
                 }
                 recorder?.recordNewAttempt(session.beginRunAttempt(source: "acp"))
@@ -5305,8 +5307,8 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
                     && index.records[f.endpoint.sessionID]?.pending == nil
             }
             XCTAssertEqual(presence.state, scenario == .returned ? "here" : "away")
-            XCTAssertEqual(starts, [.idle, .pausedInFlight, .optedOut, .returned].contains(scenario) ? 1 : 0, "\(scenario)")
-            XCTAssertEqual(f.session.items.map(\.operatorPresenceLabel), scenario == .idle ? ["Away · Inactive for 25 min"] : [])
+            XCTAssertEqual(starts, [.idle, .detached, .pausedInFlight, .optedOut, .returned].contains(scenario) ? 1 : 0, "\(scenario)")
+            XCTAssertEqual(f.session.items.map(\.operatorPresenceLabel), delivers ? ["Away · Inactive for 25 min"] : [])
         }
     }
 

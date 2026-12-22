@@ -84,6 +84,8 @@ final class OperatorPresenceCoordinator {
         fileprivate var role: DomainAgentSessionLinkOutboundCommit?
         fileprivate var parkable: [DomainAgentSessionLinkReference: AgentSessionLinkRuntimeBridge.ReferenceBookkeeping] = [:]
         fileprivate var openTabRevision: UInt64?
+        /// The last window just left an unproven tab. It counts as open until the first proof settles.
+        fileprivate var awaitsFirstProof = false
         /// The one unsettled announcement. Withdrawing it does not free the slot; settling does.
         fileprivate(set) var pending: AgentRunDispatchObservation?
 
@@ -155,13 +157,14 @@ final class OperatorPresenceCoordinator {
     }
 
     func preferencesChanged() {
-        let old = preferences
+        let old = preferences, oldModes = sessionModes
         preferences = .init(defaults)
-        guard preferences != old else { return }
+        sessionModes = OperatorPresencePreferences.sessionModes(in: defaults)
+        guard preferences != old || sessionModes != oldModes else { return }
         guard preferences.enabled == old.enabled else { return preferences.enabled ? activate() : deactivate() }
         for record in records.values {
             if !preferences.announcesAway { withdrawAutomatic(record) }
-            reconcile(record)
+            reconcile(record, keepingResumable: true)
             guard record.isHere, !settleIfOverdue(record) else { continue }
             schedule(record)
             settleIfOverdue(record)
@@ -175,6 +178,9 @@ final class OperatorPresenceCoordinator {
         }.store(in: &observations)
         GlobalSettingsStore.shared.automaticWakePauseChanges.sink { [weak self] paused in
             MainActor.assumeIsolated { self?.automaticWakePauseChanged(paused) }
+        }.store(in: &observations)
+        AgentSessionLinkRuntimeBridge.shared.delegationScopes.$revision.dropFirst().sink { [weak self] _ in
+            MainActor.assumeIsolated { self?.records.values.forEach { self?.reconcile($0, keepingResumable: true) } }
         }.store(in: &observations)
         let workspace = NSWorkspace.shared.notificationCenter
         workspace.publisher(for: NSWorkspace.willSleepNotification).map { _ in true }
@@ -257,6 +263,16 @@ final class OperatorPresenceCoordinator {
         publish(sessionID)
     }
 
+    /// A committed stash or close ends a hidden Here, so reopening that tab cannot revive it.
+    func committedTabsChanged(in workspaces: Set<UUID>) {
+        for record in records.values where workspaces.contains(record.carrier.endpoint.workspaceID) && !isPresented(record)
+            && record.openTabRevision.map(record.carrier.stillCarriesOpenTab) == false
+        {
+            endSharing(record)
+            publish(record.sessionID)
+        }
+    }
+
     private func drop(_ sessionID: UUID) {
         records.removeValue(forKey: sessionID).map(endSharing)
     }
@@ -270,7 +286,7 @@ final class OperatorPresenceCoordinator {
     fileprivate func isLive(_ record: Record) -> Bool {
         guard preferences.enabled, records[record.sessionID] === record, case let .live(carrier) = resolve(record.sessionID),
               carrier.writer == record.carrier.writer, carrier.endpoint == record.carrier.endpoint else { return false }
-        return isPresented(record) || record.openTabRevision.map(carrier.stillCarriesOpenTab) == true
+        return isPresented(record) || record.awaitsFirstProof || record.openTabRevision.map(carrier.stillCarriesOpenTab) == true
     }
 
     private func isPresented(_ record: Record) -> Bool {
@@ -289,9 +305,11 @@ final class OperatorPresenceCoordinator {
     private func proveOpenTab(_ record: Record) async -> Bool {
         let proof = await record.carrier.openTab()
         guard records[record.sessionID] === record else { return false }
-        record.openTabRevision = proof?.isOpen == true ? proof?.revision : nil
+        record.awaitsFirstProof = false
+        let isOpen = proof.map { $0.isOpen && record.carrier.stillCarriesOpenTab($0.revision) }
+        record.openTabRevision = isOpen == true ? proof?.revision : nil
         // Unknown evidence only suppresses. A closed or stashed tab withdraws this Here.
-        if proof?.isOpen == false, !isPresented(record) { endSharing(record) }
+        if isOpen == false, !isPresented(record) { endSharing(record) }
         return record.openTabRevision != nil
     }
 
@@ -302,13 +320,12 @@ final class OperatorPresenceCoordinator {
     }
 
     fileprivate func setMode(_ mode: OperatorPresencePreferences.Mode, _ record: Record) {
+        preferencesChanged()
         guard isLive(record), mode != self.mode(for: record.sessionID) else { return }
-        sessionModes = OperatorPresencePreferences.sessionModes(in: defaults)
         guard sessionModes != nil else { return publish(record.sessionID) }
         sessionModes?[record.sessionID.uuidString] = mode == .auto ? nil : mode.rawValue
         defaults.set(sessionModes, forKey: OperatorPresencePreferences.sessionModesKey)
         reconcile(record)
-        publish(record.sessionID)
     }
 
     private func participates(_ record: Record) -> Bool {
@@ -325,8 +342,13 @@ final class OperatorPresenceCoordinator {
         participates(record) && isLive(record)
     }
 
-    private func reconcile(_ record: Record) {
-        if !participates(record) { endSharing(record) }
+    /// Participation can change while the state stays Away, so this always publishes. A change that is not
+    /// about this chat only suppresses an Auto Here whose link may still resume.
+    private func reconcile(_ record: Record, keepingResumable: Bool = false) {
+        let mayResume = keepingResumable && mode(for: record.sessionID) == .auto && preferences.scope == .overseersAndOptedIn
+            && record.parkable.values.contains(where: hasConsent)
+        if !participates(record), !mayResume { endSharing(record) }
+        publish(record.sessionID)
     }
 
     /// Monitor projections only say when to ask again. The link authority decides the role.
@@ -337,15 +359,18 @@ final class OperatorPresenceCoordinator {
         Task { [weak self, weak record, grantCommit] in
             let commit = await grantCommit(endpoint)
             guard let self, let record, records[record.sessionID] === record, record.outbound == outbound else { return }
-            record.role = commit
             if commit.withLiveGrant({ true }) == true {
                 let bookkeeping = AgentSessionLinkRuntimeBridge.shared.bookkeepingByReference
-                record.parkable = Dictionary(uniqueKeysWithValues: outbound.compactMap { reference in
+                let links = Dictionary(uniqueKeysWithValues: outbound.compactMap { reference in
                     bookkeeping[reference].flatMap { $0.observerEndpoint == endpoint ? (reference, $0) : nil }
                 })
+                // After a gap, Here survives only if the same saved link resumed. A new link starts Away.
+                let saved = Set(record.parkable.values.compactMap(\.token))
+                if !participates(record), saved.isDisjoint(with: links.values.compactMap(\.token)) { endSharing(record) }
+                record.parkable = links
             }
+            record.role = commit
             reconcile(record)
-            publish(record.sessionID)
         }
     }
 
@@ -360,8 +385,12 @@ final class OperatorPresenceCoordinator {
               bridge.launchCoordinator?.parkedReference(for: link.pair, token: token, assertedAt: generation) == reference,
               let lane = records[peer.sessionID], lane.carrier.endpoint == peer, isLive(lane)
         else { return false }
-        return link.pair.sourceScopeID.map {
-            bridge.delegationScopes.linkConsent.permits(
+        return hasConsent(link)
+    }
+
+    private func hasConsent(_ link: AgentSessionLinkRuntimeBridge.ReferenceBookkeeping) -> Bool {
+        link.pair.sourceScopeID.map {
+            AgentSessionLinkRuntimeBridge.shared.delegationScopes.linkConsent.permits(
                 scopeID: $0, observer: link.pair.observerSessionID, target: link.pair.targetSessionID, at: Date()
             )
         } ?? true
@@ -467,8 +496,13 @@ final class OperatorPresenceCoordinator {
         return lastGeneration
     }
 
+    /// Also redraws a displayed overseer whose parked link depends on this chat's open tab.
     private func publish(_ sessionID: UUID) {
-        presenters[sessionID]?.allObjects.forEach { $0.objectWillChange.send() }
+        for (id, panes) in presenters where id == sessionID
+            || records[id]?.parkable.values.contains(where: { $0.targetEndpoint.sessionID == sessionID }) == true
+        {
+            panes.allObjects.forEach { $0.objectWillChange.send() }
+        }
     }
 
     // MARK: Announcement
@@ -601,7 +635,9 @@ final class WindowOperatorPresence: ObservableObject, OperatorPresenceReading {
         index.presenters[sessionID]?.remove(self)
         guard index.presenters[sessionID]?.allObjects.isEmpty != false else { return }
         index.presenters[sessionID] = nil
-        index.records[sessionID].map(index.proveOpenTabIfHidden)
+        guard let record = index.records[sessionID] else { return }
+        record.awaitsFirstProof = record.openTabRevision == nil
+        index.proveOpenTabIfHidden(record)
     }
 
     private func removeDisplay() {

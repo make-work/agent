@@ -629,8 +629,14 @@ final class WindowOperatorPresenceTests: XCTestCase {
 
     private let suite = "WindowOperatorPresenceTests"
     private var carriers: [UUID: OperatorPresenceCoordinator.Carrier] = [:]
+    /// What a hidden writer's canonical open-tab read returns, and when.
+    private var proof: (isOpen: Bool, revision: UInt64)? = (true, 1)
+    private var proofIsHeld = false
+    private var proofsRead = 0
+    private var isStashed = false
 
     override func tearDown() {
+        proofIsHeld = false
         UserDefaults.standard.removePersistentDomain(forName: suite)
         super.tearDown()
     }
@@ -648,21 +654,35 @@ final class WindowOperatorPresenceTests: XCTestCase {
                 windowID: 1, workspaceID: workspaceID, tabID: tabID, sessionID: sessionID,
                 persistentBindingGeneration: generation, bindingTransitionGeneration: 1
             ),
-            openTab: { (true, 1) }, stillCarriesOpenTab: { $0 == 1 }
+            openTab: { [weak self] in
+                while self?.proofIsHeld == true {
+                    await Task.yield()
+                }
+                self?.proofsRead += 1
+                return self?.proof
+            }, stillCarriesOpenTab: { [weak self] in $0 == 1 && self?.isStashed == false }
         )
         return .init(owner: .owner(owner), tabID: tabID, sessionActivationGeneration: 1, scope: .init(
             owner: owner, tabID: tabID, sessionIdentity: ObjectIdentifier(self), binding: binding, bindingTransitionGeneration: 1
         ))
     }
 
+    private func waitForProofs(_ count: Int) async throws {
+        try await AsyncTestWait.waitUntil("the hidden tab is read") { @MainActor in self.proofsRead == count }
+    }
+
     private func makeIndex(
         sharing sessions: UUID..., now: @escaping () -> ContinuousClock.Instant = { .now },
-        sleep: @escaping @Sendable (ContinuousClock.Instant) async throws -> Void = { try await ContinuousClock().sleep(until: $0) }
+        sleep: @escaping @Sendable (ContinuousClock.Instant) async throws -> Void = { try await ContinuousClock().sleep(until: $0) },
+        authority: DomainAgentSessionLinkAuthority? = nil
     ) throws -> OperatorPresenceCoordinator {
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
         defaults.set(true, forKey: SettingKeys.agentModeOperatorPresenceEnabled)
         defaults.set(Dictionary(uniqueKeysWithValues: sessions.map { ($0.uuidString, "on") }), forKey: OperatorPresencePreferences.sessionModesKey)
-        return .init(defaults: defaults, now: now, sleep: sleep) { [weak self] in
+        let authority = authority ?? makeAuthority()
+        return .init(defaults: defaults, now: now, sleep: sleep, grantCommit: {
+            await authority.outboundGrantCommit(observerEndpoint: $0)
+        }) { [weak self] in
             self?.carriers[$0].map(OperatorPresenceCoordinator.Resolution.live) ?? .gone
         }
     }
@@ -782,10 +802,7 @@ final class WindowOperatorPresenceTests: XCTestCase {
 
         presence.clear()
         let record = try XCTUnwrap(index.records[session])
-        XCTAssertFalse(index.shares(record), "A hidden writer shares nothing until its open tab is proven")
-        for _ in 0 ..< 100 where !index.shares(record) {
-            await Task.yield()
-        }
+        try await waitForProofs(1)
         XCTAssertTrue(index.shares(record))
         XCTAssertEqual(record.state, "here")
         presence.install(windowID: 2, pane: original)
@@ -793,6 +810,237 @@ final class WindowOperatorPresenceTests: XCTestCase {
         presence.install(windowID: 2, pane: pane(session))
         XCTAssertEqual(presence.state, "away")
         XCTAssertFalse(index.shares(record))
+    }
+
+    func testDetachHoldsOneWriterUntilItsFirstOpenTabProof() async throws {
+        for outcome in [(true, 1), (false, 1), nil] as [(isOpen: Bool, revision: UInt64)?] {
+            let session = UUID()
+            let index = try makeIndex(sharing: session)
+            let presence = WindowOperatorPresence(index: index)
+            let original = pane(session)
+            presence.install(windowID: 1, pane: original)
+            presence.setHere(true)
+            (proof, proofIsHeld, proofsRead) = (outcome, true, 0)
+            presence.clear()
+            let record = try XCTUnwrap(index.records[session])
+            index.refresh(session)
+            await Task.yield()
+            XCTAssertTrue(index.shares(record), "A tab switch or window close is not evidence that the tab closed")
+            let carrier = carriers.removeValue(forKey: session)
+            XCTAssertFalse(index.shares(record), "A missing or contested writer is never held")
+            carriers[session] = carrier
+
+            proofIsHeld = false
+            try await waitForProofs(2)
+            XCTAssertEqual(index.shares(record), outcome?.isOpen == true, "\(String(describing: outcome))")
+            XCTAssertEqual(record.state, outcome?.isOpen == false ? "away" : "here", "Unknown evidence only suppresses")
+        }
+    }
+
+    func testACommittedStashEndsAHiddenHere() async throws {
+        let session = UUID()
+        let index = try makeIndex(sharing: session)
+        let presence = WindowOperatorPresence(index: index)
+        let original = pane(session)
+        presence.install(windowID: 1, pane: original)
+        presence.setHere(true)
+        presence.clear()
+        try await waitForProofs(1)
+        index.committedTabsChanged(in: [workspaceID])
+        XCTAssertEqual(index.records[session]?.state, "here", "An unrelated edit keeps it")
+        isStashed = true
+        index.committedTabsChanged(in: [workspaceID])
+        isStashed = false
+        presence.install(windowID: 1, pane: original)
+        XCTAssertEqual(presence.state, "away", "Reopening the same binding must not revive Here")
+        presence.setHere(true)
+        (isStashed, proofIsHeld) = (true, true)
+        presence.clear()
+        XCTAssertFalse(try index.shares(XCTUnwrap(index.records[session])), "A disproven tab is not held while it is read again")
+        proofIsHeld = false
+        try await waitForProofs(2)
+        isStashed = false
+        presence.install(windowID: 1, pane: original)
+        XCTAssertEqual(presence.state, "away", "A read that a newer stash overtook ends Here too")
+    }
+
+    /// One live link over the bridge's own records, as an approved session scope would create it.
+    private func link(
+        _ observer: UUID, to peer: UUID, scope: UUID, revision: UInt64, in authority: DomainAgentSessionLinkAuthority,
+        index: OperatorPresenceCoordinator
+    ) async throws -> DomainAgentSessionLinkReference {
+        let from = try XCTUnwrap(carriers[observer]).endpoint, to = try XCTUnwrap(carriers[peer]).endpoint
+        guard case let .reserved(reservation, _) = await authority.reserveLink(observer: from, target: to),
+              case let .activated(link) = await authority.activateLink(reservation: reservation, initialSnapshot: .init(
+                  sessionID: peer, displayName: "Lane", providerDisplayName: nil, status: .idle, board: .empty, idleForSend: true,
+                  pendingInteractionKind: nil, latestVisibleAssistantPreview: nil, visibleRowCount: 0, lastActivityAt: Date()
+              ), sourcePublicationSequence: 1)
+        else { throw CocoaError(.featureUnsupported) }
+        let reference = DomainAgentSessionLinkReference(linkID: link.grant.id, generation: link.grant.generation)
+        let pair = AgentSessionOversightIntent(observerSessionID: observer, targetSessionID: peer, sourceScopeID: scope)
+        AgentSessionLinkRuntimeBridge.shared.bookkeepingByReference[reference] = .init(
+            pair: pair, token: .init(storeProcessGeneration: workspaceID, pair: pair, pairRevision: revision),
+            assertionGeneration: revision, observerEndpoint: from, targetEndpoint: to
+        )
+        project([reference], observer, peer, index)
+        return reference
+    }
+
+    private func project(
+        _ references: [DomainAgentSessionLinkReference], _ observer: UUID, _ peer: UUID, _ index: OperatorPresenceCoordinator
+    ) {
+        guard let from = carriers[observer]?.endpoint, let to = carriers[peer]?.endpoint else { return XCTFail("Missing writer") }
+        index.outboundLinksChanged(.init(sessionID: observer, outbound: references.map { .init(
+            linkID: $0.linkID, generation: $0.generation, targetSessionID: peer, targetEndpoint: to,
+            displayName: "Lane", providerDisplayName: nil, locationLabel: nil, status: .idle
+        ) }, inbound: [], recentNotices: [], canAddReason: nil), endpoint: from)
+    }
+
+    private func approveScope(_ observer: UUID, over peer: UUID) throws -> UUID {
+        let scopes = AgentSessionLinkRuntimeBridge.shared.delegationScopes
+        let request = try scopes.requestScope(
+            requesterSessionID: observer, requesterTabID: nil, kind: .session(targetSessionID: peer),
+            capabilities: [.observe, .control, .restructure], guardrails: .init(), reason: "Presence", idempotencyKey: UUID().uuidString
+        ).get()
+        return try scopes.approve(requestID: request.id).get().id
+    }
+
+    private func makeAuthority() -> DomainAgentSessionLinkAuthority {
+        .init(identity: .init(runtimeID: UUID(), lifecycleGeneration: 1, processID: 1, mode: .app, createdAt: Date()))
+    }
+
+    func testScopeChangeWhileAwayRepublishesThePillBothWays() async throws {
+        let observer = UUID(), peer = UUID()
+        let bridge = AgentSessionLinkRuntimeBridge.shared
+        let saved = bridge.bookkeepingByReference
+        defer { bridge.bookkeepingByReference = saved }
+        let authority = makeAuthority()
+        let index = try makeIndex(authority: authority)
+        let presence = WindowOperatorPresence(index: index)
+        presence.install(windowID: 1, pane: pane(observer))
+        _ = pane(peer)
+        _ = try await link(observer, to: peer, scope: UUID(), revision: 1, in: authority, index: index)
+        try await AsyncTestWait.waitUntil("the live grant is sampled") { @MainActor in presence.participates }
+        let pill = AgentOperatorPresencePill(presence: presence, tabID: tabID)
+        var changes = 0
+        let observation = presence.objectWillChange.sink { changes += 1 }
+        defer { observation.cancel() }
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        for (scope, status) in [(OperatorPresencePreferences.Scope.optedInOnly, "Off for this chat"), (.overseersAndOptedIn, "Away")] {
+            changes = 0
+            defaults.set(scope.rawValue, forKey: OperatorPresencePreferences.scopeKey)
+            index.preferencesChanged()
+            XCTAssertGreaterThan(changes, 0, "\(scope) must redraw the pill though the state stays Away")
+            XCTAssertEqual(pill.presentation { _ in presence }?.status, status)
+        }
+    }
+
+    func testReplacedStoredChoicesApplyAtOnceAndAreNeverOverwritten() throws {
+        let session = UUID()
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        for stored in [[session.uuidString: "off"], [session.uuidString: 7], "malformed"] as [Any] {
+            let index = try makeIndex(sharing: session)
+            let presence = WindowOperatorPresence(index: index)
+            let original = pane(session)
+            presence.install(windowID: 1, pane: original)
+            presence.setHere(true)
+            defaults.set(stored, forKey: OperatorPresencePreferences.sessionModesKey)
+            index.preferencesChanged()
+            XCTAssertFalse(presence.participates, "\(stored)")
+            XCTAssertEqual(presence.state, "away", "\(stored)")
+            for enabled in [false, true] {
+                defaults.set(enabled, forKey: SettingKeys.agentModeOperatorPresenceEnabled)
+                index.preferencesChanged()
+            }
+            presence.install(windowID: 1, pane: original)
+            presence.setHere(true)
+            XCTAssertFalse(presence.participates, "\(stored) must survive turning the feature off and on")
+            if !(stored is [String: String]) {
+                XCTAssertNil(presence.mode)
+                presence.setMode(.on)
+            }
+            XCTAssertEqual(defaults.object(forKey: OperatorPresencePreferences.sessionModesKey) as? NSObject, stored as? NSObject)
+        }
+
+        // A choice made here merges into the newest stored map, and that map applies to every chat.
+        let other = UUID()
+        let index = try makeIndex(sharing: session)
+        let (first, second) = (WindowOperatorPresence(index: index), WindowOperatorPresence(index: index))
+        first.install(windowID: 1, pane: pane(session))
+        second.install(windowID: 2, pane: pane(other))
+        first.setHere(true)
+        defaults.set([session.uuidString: "off"], forKey: OperatorPresencePreferences.sessionModesKey)
+        second.setMode(.on)
+        XCTAssertEqual(first.state, "away")
+        XCTAssertEqual(OperatorPresencePreferences.sessionModes(in: defaults), [session.uuidString: "off", other.uuidString: "on"])
+    }
+
+    func testAParkedOverseerStaysHereOnlyForTheSameConsentedLink() async throws {
+        enum Ending: CaseIterable { case resumed, consentRevoked, relinked, peerClosed }
+        let bridge = AgentSessionLinkRuntimeBridge.shared
+        let saved = bridge.bookkeepingByReference
+        defer { bridge.bookkeepingByReference = saved }
+        let owner = WindowStatesManager.makeForTesting(
+            windowSessionFileURL: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        )
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        for (ending, minutes) in Ending.allCases.flatMap({ [($0, 0), ($0, 25)] }) {
+            let label = "\(ending), \(minutes) min"
+            let observer = UUID(), peer = UUID()
+            let authority = makeAuthority()
+            let index = try makeIndex(authority: authority)
+            defaults.set(minutes, forKey: OperatorPresencePreferences.inactivityKey)
+            index.preferencesChanged()
+            index.start(in: owner)
+            defer {
+                defaults.set(false, forKey: SettingKeys.agentModeOperatorPresenceEnabled)
+                index.preferencesChanged()
+            }
+            let (here, lane) = (WindowOperatorPresence(index: index), WindowOperatorPresence(index: index))
+            here.install(windowID: 1, pane: pane(observer))
+            lane.install(windowID: 2, pane: pane(peer))
+            var scope = try approveScope(observer, over: peer)
+            defer { _ = bridge.delegationScopes.revoke(scopeID: scope) }
+            let first = try await link(observer, to: peer, scope: scope, revision: 1, in: authority, index: index)
+            try await AsyncTestWait.waitUntil("the live grant is sampled") { @MainActor in here.participates }
+            here.setHere(true)
+
+            // A window close parks the exact link, then revokes it.
+            let parked = try XCTUnwrap(bridge.bookkeepingByReference[first])
+            let coordinator = bridge.launchCoordinatorIfNeeded()
+            let token = try XCTUnwrap(parked.token)
+            coordinator.noteWindowClose(pair: parked.pair, token: token, assertedAt: 1, reference: first)
+            defer { coordinator.noteInteractiveTokenChange(pair: parked.pair, token: nil, assertedAt: nil) }
+            _ = await authority.revoke(linkID: first.linkID, generation: first.generation, reason: .windowClosed)
+            project([], observer, peer, index)
+            (proof, proofIsHeld, proofsRead) = ((ending != .peerClosed, 1), true, 0)
+            lane.clear()
+            await Task.yield()
+            XCTAssertTrue(here.participates, "\(label): a detaching peer is still open until proven otherwise")
+            var redraws = 0
+            let observation = here.objectWillChange.sink { redraws += 1 }
+            defer { observation.cancel() }
+            proofIsHeld = false
+            try await waitForProofs(1)
+            XCTAssertEqual(here.participates, ending != .peerClosed, label)
+            XCTAssertGreaterThan(redraws, 0, "\(label): the overseer's pill follows its hidden peer")
+
+            if ending == .consentRevoked {
+                _ = bridge.delegationScopes.revoke(scopeID: scope)
+                XCTAssertFalse(here.participates, label)
+                XCTAssertEqual(here.state, "away", "\(label): withdrawn consent ends Here at once")
+                scope = try approveScope(observer, over: peer)
+            }
+            // Between parking and resuming, an unrelated change must not end this Here.
+            coordinator.noteInteractiveTokenChange(pair: parked.pair, token: nil, assertedAt: nil)
+            _ = try bridge.delegationScopes.revoke(scopeID: approveScope(UUID(), over: UUID()))
+            defaults.set([UUID().uuidString: "on"], forKey: OperatorPresencePreferences.sessionModesKey)
+            index.preferencesChanged()
+            XCTAssertFalse(here.participates, label)
+            _ = try await link(observer, to: peer, scope: scope, revision: ending == .resumed ? 1 : 2, in: authority, index: index)
+            try await AsyncTestWait.waitUntil("the next grant is sampled") { @MainActor in here.participates }
+            XCTAssertEqual(here.state, ending == .resumed ? "here" : "away", label)
+        }
     }
 
     func testOnlyOptedInUserFocusRefreshesHere() throws {
