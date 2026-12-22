@@ -2112,6 +2112,14 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
         try await runVisibleLifetimeWitness(switchWorkspace: false, detachedShutdown: .quit)
     }
 
+    func testAppQuitSavesDetachedHostThatIsMidRun() async throws {
+        try await runVisibleLifetimeWitness(switchWorkspace: false, detachedShutdown: .appQuit)
+    }
+
+    func testRestoredLinkSurvivesItsWindowClosingThroughHostCandidatesAlone() async throws {
+        try await runVisibleLifetimeWitness(switchWorkspace: false, submission: .oversightWindowClose)
+    }
+
     func testCommittedSessionDeletionDrainsOnlyTheDetachedWriter() async throws {
         try await runVisibleLifetimeWitness(switchWorkspace: false, detachedShutdown: .sessionDeletion)
     }
@@ -2164,7 +2172,7 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
     }
 
     private enum DetachedShutdown {
-        case workspaceDeletion, workspaceDeletionDuringSwitch, quit, sessionDeletion
+        case workspaceDeletion, workspaceDeletionDuringSwitch, quit, appQuit, sessionDeletion
     }
 
     private enum FirstSaveAction: Equatable {
@@ -2175,7 +2183,8 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
 
     private enum VisibleSubmission: Equatable {
         case composer, composerWithHiddenRow, remoteFollowUp, composerWhileSwitchingTabs
-        case oversightProjection, oversightWhileSwitchingTabs, oversightWorkspaceSwitch, delegationDecisionResume
+        case oversightProjection, oversightWhileSwitchingTabs, oversightWorkspaceSwitch, oversightWindowClose
+        case delegationDecisionResume
         case firstMessage(FirstSaveAction)
 
         var createsSession: Bool {
@@ -2491,7 +2500,7 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
         var workspace = WorkspaceModel(name: "Original", repoPaths: [root.path], customStoragePath: directory.appendingPathComponent("first"))
         var siblingTab = ComposeTabState()
         let needsObserver = revokeLinkStartedRun || withOutboundLink
-            || [.oversightProjection, .oversightWhileSwitchingTabs, .oversightWorkspaceSwitch].contains(submission)
+            || [.oversightProjection, .oversightWhileSwitchingTabs, .oversightWorkspaceSwitch, .oversightWindowClose].contains(submission)
         if needsObserver {
             siblingTab.activeAgentSessionID = UUID()
         }
@@ -2650,6 +2659,16 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
             XCTAssertTrue(provider.promptedMessages.isEmpty)
             return
         }
+        if submission == .oversightWindowClose {
+            let survivor = makeVisibleLifetimeWindow(runtime: runtime, providerResources: providerResources, transport: transport)
+            try await activateVisibleLifetimeWorkspace(second, in: survivor)
+            try await assertRestoredLinkSurvivesWindowClose(
+                window: window, survivor: survivor, workspace: workspace,
+                observerTab: siblingTab, target: session, directory: directory
+            )
+            XCTAssertTrue(provider.promptedMessages.isEmpty)
+            return
+        }
         if submission == .oversightProjection {
             let observerID = try XCTUnwrap(siblingTab.activeAgentSessionID)
             let (bridge, observer) = try await addVisibleLink(
@@ -2766,7 +2785,8 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
                         sessionID: sessionID, message: prompt
                     ), authorizeDispatch: {})
                 }
-            case .firstMessage, .oversightProjection, .oversightWhileSwitchingTabs, .oversightWorkspaceSwitch, .delegationDecisionResume:
+            case .firstMessage, .oversightProjection, .oversightWhileSwitchingTabs, .oversightWorkspaceSwitch, .oversightWindowClose,
+                 .delegationDecisionResume:
                 return XCTFail("First messages must enter through the unlinked composer")
             }
         }
@@ -2997,6 +3017,14 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
                 XCTAssertEqual(try host.scope.admit(session: sibling).identity, siblingWriter)
                 let deleted = try await AgentSessionDataService.shared.loadAgentSession(id: sessionID, for: workspace)
                 XCTAssertNil(deleted)
+                XCTAssertEqual(provider.promptedMessages.count, 1)
+                return
+            }
+            if detachedShutdown == .appQuit {
+                try await assertAppQuitSavesDetachedRun(
+                    host: host, session: session, attemptID: attemptID, workspace: workspace, prompt: prompt,
+                    directory: directory, releaseProvider: { gate.release() }
+                )
                 XCTAssertEqual(provider.promptedMessages.count, 1)
                 return
             }
@@ -3299,11 +3327,10 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
         return (bridge, .init(linkID: target.lease.linkID, generation: target.lease.linkGeneration), delivery)
     }
 
-    private func addVisibleLink(
-        agent: AgentModeViewModel, observerTab: ComposeTabState, workspace: WorkspaceModel, targetSessionID: UUID,
-        intentStore: AgentSessionOversightIntentStore? = nil, manager: WindowStatesManager? = nil
-    ) async throws -> (AgentSessionLinkRuntimeBridge, DomainAgentSessionLinkEndpointIdentity) {
-        let manager = manager ?? WindowStatesManager.shared
+    /// Loads the observer tab on the visible host and returns its link endpoint.
+    private func installVisibleObserver(
+        agent: AgentModeViewModel, observerTab: ComposeTabState, workspace: WorkspaceModel
+    ) throws -> DomainAgentSessionLinkEndpointIdentity {
         let host = agent.runtimeHost
         let observer = host.scope.makeSession(tabID: observerTab.id)
         let observerID = try XCTUnwrap(observerTab.activeAgentSessionID)
@@ -3313,7 +3340,17 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
         observer.oversight.autoWakeOnUpdates = false
         agent.test_installLiveSession(observer)
         let executor = try XCTUnwrap(host.scope.linkExecution)
-        let endpoint = try XCTUnwrap(executor.agentSessionLinkObserverEndpoint(tabID: observer.tabID))
+        return try XCTUnwrap(executor.agentSessionLinkObserverEndpoint(tabID: observer.tabID))
+    }
+
+    private func addVisibleLink(
+        agent: AgentModeViewModel, observerTab: ComposeTabState, workspace: WorkspaceModel, targetSessionID: UUID,
+        intentStore: AgentSessionOversightIntentStore? = nil, manager: WindowStatesManager? = nil
+    ) async throws -> (AgentSessionLinkRuntimeBridge, DomainAgentSessionLinkEndpointIdentity) {
+        let manager = manager ?? WindowStatesManager.shared
+        let host = agent.runtimeHost
+        let observerID = try XCTUnwrap(observerTab.activeAgentSessionID)
+        let endpoint = try installVisibleObserver(agent: agent, observerTab: observerTab, workspace: workspace)
         let authority = DomainAgentSessionLinkAuthority(identity: .init(
             runtimeID: UUID(), lifecycleGeneration: 1, processID: 1, mode: .app, createdAt: Date()
         ))
@@ -3389,6 +3426,140 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
         XCTAssertNotEqual(DomainAgentSessionLinkReference(linkID: replacement.linkID, generation: replacement.generation), originalReference)
     }
 
+    /// Closing a window detaches its host; it must not end the links between that host's sessions.
+    ///
+    /// Debug builds also discover links through open windows, which release builds do not, so a link
+    /// kept alive only by a window would pass here and break in release. This therefore proves the open
+    /// window offers neither session, leaving retained hosts as the audit's only source, and checks
+    /// `savedHostStatusSamples`, which reads that host-only list in every build.
+    ///
+    /// The link must come from launch restoration: only restored entries carry the endpoints that the
+    /// coordinator audits. A second window is needed too, because reconciliation skips the audit when
+    /// no window is open.
+    private func assertRestoredLinkSurvivesWindowClose(
+        window: WindowState, survivor: WindowState, workspace: WorkspaceModel,
+        observerTab: ComposeTabState, target: AgentTabSession, directory: URL
+    ) async throws {
+        let agent = window.agentModeViewModel
+        let host = agent.runtimeHost
+        let targetID = try XCTUnwrap(target.activeAgentSessionID)
+        let observer = try installVisibleObserver(agent: agent, observerTab: observerTab, workspace: workspace)
+        let pair = AgentSessionOversightIntent(observerSessionID: observer.sessionID, targetSessionID: targetID)
+        let linkedIDs: Set<UUID> = [observer.sessionID, targetID]
+        let intentURL = directory.appendingPathComponent(AgentSessionOversightIntentStore.filename)
+        try JSONEncoder().encode(AgentSessionOversightIntentDocument(links: [pair])).write(to: intentURL, options: .atomic)
+        let store = AgentSessionOversightIntentStore(
+            fileURL: intentURL, backupsDirectoryURL: directory.appendingPathComponent("Backups"), mode: .enabled
+        )
+        let manager = WindowStatesManager.makeForTesting(windowSessionFileURL: directory.appendingPathComponent("windows.json"))
+        manager.loadWindowRestoreSessionIfNeeded()
+        for registered in [window, survivor] {
+            manager.registerWindowState(registered)
+            addTeardownBlock { @MainActor in manager.unregisterWindowState(registered) }
+        }
+        try await AsyncTestWait.waitUntil("finish the empty window restore session and discover both windows") {
+            let discovery = manager.agentSessionLinkDiscoveryStates()
+            return manager.agentSessionLinkRestoreTopologyState() == .completeAllEntriesConsumed
+                && discovery.count == 2 && discovery.allSatisfy(\.isComplete)
+        }
+        let bridge = AgentSessionLinkRuntimeBridge(
+            authority: DomainAgentSessionLinkAuthority(identity: .init(
+                runtimeID: UUID(), lifecycleGeneration: 1, processID: 1, mode: .app, createdAt: Date()
+            )),
+            host: manager, toolAdvertisementInvalidator: { _ in }
+        )
+        await bridge.bootstrapIntentStore(store)
+        await bridge.test_settleLaunchReconciliation()
+        XCTAssertEqual(bridge.test_launchEntryState(for: pair), .active)
+        let restored = await bridge.authority.links(forObserverEndpoint: observer)
+        let link = try XCTUnwrap(restored.items.first { $0.targetSessionID == targetID })
+        let reference = DomainAgentSessionLinkReference(linkID: link.linkID, generation: link.generation)
+        let originalToken = await store.token(for: pair)
+        XCTAssertNotNil(originalToken)
+        XCTAssertEqual(observer.windowID, host.routeID)
+        XCTAssertNotEqual(observer.windowID, window.windowID)
+
+        // `beginClose` and the shared manager notify the shared bridge, so repeat both close hooks here.
+        bridge.noteOversightWindowClosing(windowID: window.windowID)
+        manager.unregisterWindowState(window)
+        WindowStatesManager.shared.unregisterWindowState(window)
+        await bridge.invalidateWindow(window.windowID, reason: .windowClosed)
+        await window.tearDown()
+        XCTAssertFalse(host.scope.presentation.hasPresenter(for: target))
+
+        XCTAssertEqual(manager.allWindows.map(\.windowID), [survivor.windowID])
+        XCTAssertTrue(manager.agentSessionLinkDiscoveryStates().allSatisfy(\.isComplete), "The audit needs a described window")
+        let windowCandidates = survivor.agentModeViewModel.agentSessionLinkCandidates(isWindowClosing: false, includeLocation: false)
+        XCTAssertTrue(linkedIDs.isDisjoint(with: windowCandidates.map(\.sessionID)), "An open window would mask a release-only loss")
+        let hostSamples = manager.savedHostStatusSamples().filter { linkedIDs.contains($0.candidate.sessionID) }
+        XCTAssertEqual(hostSamples.count, 2)
+        XCTAssertEqual(Set(hostSamples.map(\.candidate.sessionID)), linkedIDs)
+        XCTAssertTrue(hostSamples.contains { $0.candidate.domainEndpoint == observer }, "The close must keep the granted endpoint")
+        XCTAssertTrue(hostSamples.allSatisfy { $0.ownerIdentity == ObjectIdentifier(host) })
+        XCTAssertTrue(manager.independentLinkRuntime(for: observer) === host.scope.linkExecution)
+
+        bridge.noteTopologyMayHaveChanged()
+        await bridge.test_settleLaunchReconciliation()
+        XCTAssertEqual(bridge.test_launchEntryState(for: pair), .active)
+        let grantAfterClose = await bridge.authority.activeGrant(for: reference)
+        XCTAssertNotNil(grantAfterClose, "The original grant must survive, not a replacement")
+        let tokenAfterClose = await store.token(for: pair)
+        XCTAssertEqual(tokenAfterClose, originalToken)
+
+        // Control: once the host is gone, the same pass ends the link. The host alone was holding it.
+        let drain = host.beginFinalShutdown()
+        _ = await AgentSessionHostDrainRuntime.shutdown([drain])
+        let released = await drain.wait(until: .now.advanced(by: .seconds(5)))
+        XCTAssertEqual(released, .released)
+        bridge.noteTopologyMayHaveChanged()
+        await bridge.test_settleLaunchReconciliation()
+        let grantAfterRetirement = await bridge.authority.activeGrant(for: reference)
+        XCTAssertNil(grantAfterRetirement)
+    }
+
+    /// Quits through the window manager, which must find the host itself: no window refers to it.
+    private func assertAppQuitSavesDetachedRun(
+        host: AgentSessionRuntimeHost, session: AgentTabSession, attemptID: UUID, workspace: WorkspaceModel, prompt: String,
+        directory: URL, releaseProvider: () -> Void
+    ) async throws {
+        let sessionID = try XCTUnwrap(session.activeAgentSessionID)
+        let fence = AgentRunStartStopFence(session: session)
+        XCTAssertTrue(session.runState.isActive)
+        XCTAssertTrue(fence.permitsStart(of: session))
+        // A record saved mid-run can also load back as cancelled, so watch what quit itself writes.
+        let saver = host.scope.persistence.saver
+        var statesSavedDuringQuit: [String?] = []
+        host.scope.persistence.saver = { payload, workspace, count in
+            let result = try await saver(payload, workspace, count)
+            statesSavedDuringQuit.append(payload.lastRunState)
+            return result
+        }
+        defer { host.scope.persistence.saver = saver }
+
+        // The isolated manager has no windows but shares the process-wide runtime store, as quit does.
+        let manager = WindowStatesManager.makeForTesting(windowSessionFileURL: directory.appendingPathComponent("quit-windows.json"))
+        XCTAssertTrue(manager.allWindows.isEmpty)
+        XCTAssertTrue(manager.agentRuntimeStore.retainedExecutionHosts.contains { $0 === host })
+        let oracleInvocations = OracleBackgroundInvocationRegistry()
+        manager.signalTermination(oracleInvocations: oracleInvocations)
+        let quit = Task { await manager.shutdownAllAgentSessions(oracleInvocations: oracleInvocations) }
+        try await AsyncTestWait.waitUntil("Quit fences the detached attempt") { !fence.permitsStart(of: session) }
+        let drain = try XCTUnwrap(host.scope.retainedDrain)
+        releaseProvider()
+        await quit.value
+        // Quit waits at most two seconds. Join the drain it started so a slow machine cannot fail this.
+        let settled = await drain.wait(until: .now.advanced(by: .seconds(5)))
+        XCTAssertEqual(settled, .released)
+
+        XCTAssertEqual(session.runState, .cancelled)
+        XCTAssertEqual(session.lastTerminalCommitRevision?.ownership.attemptID, attemptID)
+        XCTAssertFalse(session.isDirty)
+        XCTAssertTrue(host.scope.hasReleasedWriterClaims)
+        XCTAssertEqual(statesSavedDuringQuit.last, AgentSessionRunState.cancelled.rawValue)
+        let saved = try await AgentSessionDataService.shared.loadAgentSession(id: sessionID, for: workspace)
+        XCTAssertEqual(try XCTUnwrap(saved?.transcript).turns.compactMap { $0.request?.text }, [prompt])
+    }
+
     private func assertExplicitDetachedShutdown(
         _ shutdown: DetachedShutdown, host: AgentSessionRuntimeHost, session: AgentTabSession,
         attemptID: UUID, workspaceID: UUID, releaseProvider: () -> Void
@@ -3397,6 +3568,8 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
         switch shutdown {
         case .sessionDeletion:
             return XCTFail("Single-session deletion must use the session data service.")
+        case .appQuit:
+            return XCTFail("App quit must go through the window manager's shutdown.")
         case .workspaceDeletion, .workspaceDeletionDuringSwitch:
             let deadline = ContinuousClock.now.advanced(by: .seconds(5))
             let refused = await AgentSessionRuntimeHost.drainRetainedHostsForWorkspaceDeletion(workspaceID: workspaceID, until: deadline) { false }

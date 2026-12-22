@@ -7192,6 +7192,161 @@ import XCTest
             }
         }
 
+        func testReopeningClosedWindowKeepsDetachedWriterAndUnsentDraft() async throws {
+            let sessionID = UUID()
+            let tab = ComposeTabState(name: "Detached chat", activeAgentSessionID: sessionID)
+            let draft = "Unsent when the window closed"
+            try await Fixture.run(seeds: aardvarkSeeds(tabs: [tab])) { fixture in
+                let first = fixture.makeWindow()
+                let workspace = try await openAardvark(in: first, fixture: fixture, savingSessionsFor: [tab])
+                let vm = first.agentModeViewModel
+                let host = vm.runtimeHost
+                let session = await vm.ensureSessionReady(tabID: tab.id, reconnectActiveProviders: false, expectedWorkspaceID: workspace.id)
+                let original = try uniqueWriter(sessionID, in: workspace)
+                XCTAssertTrue(original.session === session)
+                XCTAssertTrue(original.scope === host.scope)
+                vm.storeDraftText(for: tab.id, draft)
+
+                await close(first, fixture: fixture)
+                XCTAssertTrue(first.detachedAgentExecutionAtClose?.host === host)
+                XCTAssertFalse(host.scope.presentation.hasPresenter(for: session))
+                XCTAssertEqual(try uniqueWriter(sessionID, in: workspace).identity, original.identity)
+
+                let second = fixture.makeWindow()
+                _ = try await openAardvark(in: second, fixture: fixture)
+                let reopened = second.agentModeViewModel
+                XCTAssertTrue(reopened.runtimeHost === host)
+                let presented = await reopened.ensureSessionReady(
+                    tabID: tab.id, reconnectActiveProviders: false, expectedWorkspaceID: workspace.id
+                )
+                XCTAssertTrue(presented === session)
+                XCTAssertTrue(host.scope.presentation.hasPresenter(for: session))
+                XCTAssertEqual(try uniqueWriter(sessionID, in: workspace).identity, original.identity)
+                XCTAssertEqual(reopened.draftRuntime.text(for: tab.id), draft)
+            }
+        }
+
+        /// With two detached hosts and an unloaded active tab, no host has a better claim to the new
+        /// window. It must open on its own host and leave both existing writers alone.
+        func testOpeningWindowOverTwoDetachedHostsAndUnloadedTabKeepsOneWriterPerSession() async throws {
+            let sessionIDs = [UUID(), UUID(), UUID()]
+            let tabs = sessionIDs.enumerated().map { ComposeTabState(name: "Chat \($0.offset + 1)", activeAgentSessionID: $0.element) }
+            try await Fixture.run(seeds: aardvarkSeeds(tabs: tabs)) { fixture in
+                // The second window opens while the first is still presenting, so each gets its own host.
+                let first = fixture.makeWindow()
+                let workspace = try await openAardvark(in: first, fixture: fixture, savingSessionsFor: tabs)
+                _ = await first.agentModeViewModel.ensureSessionReady(
+                    tabID: tabs[0].id, reconnectActiveProviders: false, expectedWorkspaceID: workspace.id
+                )
+                let second = fixture.makeWindow()
+                _ = try await openAardvark(in: second, fixture: fixture)
+                await second.promptManager.switchComposeTab(tabs[1].id)
+                _ = await second.agentModeViewModel.ensureSessionReady(
+                    tabID: tabs[1].id, reconnectActiveProviders: false, expectedWorkspaceID: workspace.id
+                )
+                let hosts = [first, second].map(\.agentModeViewModel.runtimeHost)
+                XCTAssertFalse(hosts[0] === hosts[1])
+                for window in [first, second] {
+                    await close(window, fixture: fixture)
+                    await window.workspaceManager.debugDrainScheduledSaves()
+                    await window.workspaceManager.debugAwaitWorkingDocumentCommitToDomainAuthority(workspaceID: workspace.id)
+                }
+                var originals: [AgentSessionRuntimeStore.WriterIdentity] = []
+                for (index, host) in hosts.enumerated() {
+                    XCTAssertEqual(Set(host.scope.sessions.keys), [tabs[index].id], "Each detached host holds exactly one session")
+                    XCTAssertFalse(host.scope.sessions.values.contains { host.scope.presentation.hasPresenter(for: $0) })
+                    let writer = try uniqueWriter(sessionIDs[index], in: workspace)
+                    XCTAssertTrue(writer.scope === host.scope)
+                    originals.append(writer.identity)
+                }
+                guard case .unavailable(.absent) = AgentSessionRuntimeStore.shared.resolveWriter(sessionID: sessionIDs[2]) else {
+                    return XCTFail("The third tab must still be unloaded")
+                }
+
+                let authority = DomainWorkspaceAuthorityClient(store: fixture.runtime.workspaceStore, windowID: -1830)
+                let snapshot = await authority.canonicalWorkspaceSnapshot(workspace.id)
+                let record = try XCTUnwrap(snapshot)
+                var updated = try JSONDecoder().decode(WorkspaceModel.self, from: record.document.documentBytes)
+                updated.activeComposeTabID = tabs[2].id
+                let saved = try await authority.save(
+                    updated, fileURL: record.document.fileURL,
+                    expectedWorkspaceRevision: record.revisions.workingRevision,
+                    expectedContentDigest: record.document.contentDigest
+                )
+                XCTAssertEqual(saved.disposition, .applied)
+
+                let third = fixture.makeWindow()
+                _ = try await openAardvark(in: third, fixture: fixture)
+                XCTAssertEqual(third.promptManager.activeComposeTabID, tabs[2].id)
+                let vm = third.agentModeViewModel
+                let newHost = vm.runtimeHost
+                XCTAssertFalse(hosts.contains { $0 === newHost })
+                let loaded = await vm.ensureSessionReady(
+                    tabID: tabs[2].id, reconnectActiveProviders: false, expectedWorkspaceID: workspace.id
+                )
+                let newWriter = try uniqueWriter(sessionIDs[2], in: workspace)
+                XCTAssertTrue(newWriter.session === loaded)
+                XCTAssertTrue(newWriter.scope === newHost.scope)
+
+                // Visiting the detached chats is the point where a second writer could be created.
+                for index in hosts.indices {
+                    await third.promptManager.switchComposeTab(tabs[index].id)
+                    XCTAssertNil(vm.session(for: tabs[index].id, createIfNeeded: true))
+                    let writer = try uniqueWriter(sessionIDs[index], in: workspace)
+                    XCTAssertEqual(writer.identity, originals[index])
+                    XCTAssertTrue(writer.scope === hosts[index].scope)
+                }
+                XCTAssertEqual(Set(newHost.scope.sessions.keys), [tabs[2].id])
+                XCTAssertEqual(try uniqueWriter(sessionIDs[2], in: workspace).identity, newWriter.identity)
+            }
+        }
+
+        private func aardvarkSeeds(tabs: [ComposeTabState]) throws -> [WorkspaceModel] {
+            var seeds = Fixture.standardSeeds
+            let index = try XCTUnwrap(seeds.firstIndex { $0.id == Fixture.aardvarkID })
+            seeds[index].composeTabs = tabs
+            seeds[index].activeComposeTabID = tabs.first?.id
+            return seeds
+        }
+
+        /// Opens the workspace the way a user does and joins its Agent host adoption.
+        private func openAardvark(
+            in window: WindowState, fixture: Fixture, savingSessionsFor tabs: [ComposeTabState] = []
+        ) async throws -> WorkspaceModel {
+            let manager = window.workspaceManager
+            await manager.awaitInitialized()
+            try await fixture.awaitCaughtUpWithCatalogBaseline(window)
+            let workspace = try XCTUnwrap(manager.workspace(withID: Fixture.aardvarkID))
+            for tab in tabs {
+                _ = try await AgentSessionDataService.shared.saveAgentSession(
+                    AgentSession(
+                        id: XCTUnwrap(tab.activeAgentSessionID), workspaceID: workspace.id, composeTabID: tab.id, name: tab.name
+                    ),
+                    for: workspace
+                )
+            }
+            let opened = await manager.requestWorkspaceSwitch(to: workspace, silent: true)
+            XCTAssertTrue(opened.didSwitch)
+            let adopted = await window.agentModeViewModel.awaitWorkspaceRuntimeAdoption(expectedWorkspaceID: workspace.id)
+            XCTAssertTrue(adopted)
+            fixture.ownAgentHostForCleanup(window.agentModeViewModel.runtimeHost)
+            return workspace
+        }
+
+        private func close(_ window: WindowState, fixture: Fixture) async {
+            window.beginClose()
+            await window.tearDown()
+            fixture.markTornDown(window)
+        }
+
+        private func uniqueWriter(_ sessionID: UUID, in workspace: WorkspaceModel) throws -> AgentSessionRuntimeStore.Writer {
+            let resolution = AgentSessionRuntimeStore.shared.resolveWriter(sessionID: sessionID, expectedWorkspaceID: workspace.id)
+            guard case let .unique(writer) = resolution else {
+                throw Fixture.Failure.isolation("Expected exactly one writer for \(sessionID), got \(resolution)")
+            }
+            return writer
+        }
+
         private func assertCanonicalOversightLabelsThroughCoveredReconciliations(
             window: WindowState, endpoint: DomainAgentSessionLinkEndpointIdentity,
             authority: DomainWorkspaceAuthorityClient, fixture: Fixture
