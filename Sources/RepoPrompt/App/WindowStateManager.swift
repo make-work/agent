@@ -613,7 +613,6 @@ class WindowStatesManager: ObservableObject {
     /// the expected window topology was actually observed, so a saved session that is nowhere to be
     /// found is genuinely gone. "Leftovers abandoned" means windows never came back, and absence
     /// proves nothing — an oversight intent in that state must survive rather than be deleted.
-    let dormantOversight = DormantOversightObservation()
     private(set) var agentSessionOversightRestoreTopologyState: AgentSessionOversightRestoreTopologyState = .pending
     private var didBootstrapAgentSessionOversightIntentStore = false
 
@@ -646,7 +645,7 @@ class WindowStatesManager: ObservableObject {
     }
 
     var hasLinkDestination: Bool {
-        allWindows.contains { !$0.isClosing } || sceneHosts.contains { $0.isDormant }
+        allWindows.contains { !$0.isClosing }
     }
 
     private func drainPendingLinks() {
@@ -670,9 +669,6 @@ class WindowStatesManager: ObservableObject {
         resumeWorkspaceLinkRestoreWaitersIfReady()
         drainPendingLinks()
         let state = computeAgentSessionOversightTopologyState()
-        if touchesProcessWideState {
-            dormantOversight.update(manager: self, topology: state)
-        }
         guard state != agentSessionOversightRestoreTopologyState else {
             notifyAgentSessionLinkTopologyChanged()
             return
@@ -723,27 +719,16 @@ class WindowStatesManager: ObservableObject {
         }
         restoreCoordinator.onDispatchDeadline = { [weak self] in
             guard let self, !isTerminating else { return }
-            for window in allWindows where !restoreCoordinator.isWaking(windowID: window.windowID) {
+            for window in allWindows {
                 window.abandonOverdueRestore()
             }
-        }
-        restoreCoordinator.acceptDormant = { [weak self] windowID, entry, snapshotIndex in
-            guard let self, !isTerminating,
-                  let host = sceneHosts.first(where: { $0.windowID == windowID }),
-                  !host.isClosing, host.shouldDefer(entry) else { return false }
-            let placement = restorePlacement(entry, windowID: windowID, snapshotIndex: snapshotIndex)
-            reserveRestoredInstanceNumber(windowID: windowID, entry: entry)
-            return host.acceptDormant(entry, placement: placement)
         }
         restoreCoordinator.applyEntry = { [weak self] windowID, entry, snapshotIndex, completion in
             guard let self, !isTerminating, let host = sceneHosts.first(where: { $0.windowID == windowID }) else {
                 completion()
                 return
             }
-            if host.readyState == nil {
-                host.materialize(self, alreadyClaimed: true)
-            }
-            guard !isTerminating, let state = window(withID: windowID), !state.isClosing else {
+            guard let state = window(withID: windowID), !state.isClosing else {
                 completion()
                 return
             }
@@ -809,7 +794,6 @@ class WindowStatesManager: ObservableObject {
                     fields: [
                         "outcome": outcomeCode,
                         "slots": restoreCoordinator.slots.count,
-                        "dormant": restoreCoordinator.dormantCount,
                         "failed": restoreCoordinator.failedSlotCount - restoreCoordinator.blockedSlotCount,
                         "blocked": restoreCoordinator.blockedSlotCount
                     ]
@@ -840,9 +824,6 @@ class WindowStatesManager: ObservableObject {
 
     func windowRestoreExecutionDidChange() {
         guard !isTerminating else { return }
-        for host in sceneHosts where !host.isClosing && restoreCoordinator.isWaking(windowID: host.windowID) {
-            host.executionChanged()
-        }
         updateWindowRestoreConsumers()
     }
 
@@ -1101,7 +1082,7 @@ class WindowStatesManager: ObservableObject {
         clearInstanceAssignment(forWindowID: host.windowID)
     }
 
-    func registerWindowState(_ state: WindowState, host: MainWindowSceneHost? = nil, alreadyClaimed: Bool = false, verifiedLaunch: Bool = false) {
+    func registerWindowState(_ state: WindowState, host: MainWindowSceneHost? = nil, verifiedLaunch: Bool = false) {
         guard !isTerminating else {
             state.beginClose()
             return
@@ -1185,7 +1166,7 @@ class WindowStatesManager: ObservableObject {
             persistWindowSession(reason: "settledProjectedWorkspaceSelection")
         }
 
-        let claimed = alreadyClaimed || restoreCoordinator.windowRegistered(
+        let claimed = restoreCoordinator.windowRegistered(
             windowID: state.windowID,
             intent: state.openIntent,
             matchingRestoreWorkspaceID: restoreWorkspaceID,
@@ -1368,26 +1349,10 @@ class WindowStatesManager: ObservableObject {
 
         let candidates = orderedWindows.map { host -> WindowSessionCaptureCandidate in
             let window = host.placementOwner
-            var entry: WindowSessionEntry?
+            var entry = host.readyState?.sessionCaptureCandidate().entry
             let awaitingTabs = window.pendingRestorePlacement?.tabOrderIndex != nil
                 || (host.awaitingNativeTabs && window.tabGroupPosition == nil)
                 || (window.nsWindow == nil && window.restoredTabOrderIndex != nil)
-            if let ready = host.readyState {
-                entry = ready.sessionCaptureCandidate().entry
-            } else if var saved = restoreCoordinator.savedEntry(windowID: host.windowID) {
-                // Until publication the slot, not an allocated workspace in transition, owns identity.
-                saved.sceneID = host.sceneID
-                if let native = window.nsWindow, window.pendingRestorePlacement == nil {
-                    let selected = native.tabGroup?.selectedWindow ?? native
-                    if selected.isVisible || selected.isKeyWindow || selected.isMiniaturized || native.isMiniaturized {
-                        saved.frame = window.frameDescriptor ?? saved.frame
-                        saved.isMiniaturized = selected.isMiniaturized || native.isMiniaturized
-                    }
-                }
-                // Dormant acceptance requires a native attachment, even if it later detaches.
-                saved.restoreFailureCount = nil
-                entry = saved
-            }
             // Saved group numbers are snapshot-local. Only interruptedSnapshot maps them to live groups.
             entry?.tabGroup = tabGroupIndex(for: window)
             entry?.isSelectedTab = window.tabGroupPosition?.selected
@@ -1458,14 +1423,6 @@ class WindowStatesManager: ObservableObject {
         routingInventoryComplete && routingSceneCount == 1
     }
 
-    var dormantHosts: [MainWindowSceneHost] {
-        sceneHosts.filter(\.isDormant)
-    }
-
-    func dormantHost(windowID: Int) -> MainWindowSceneHost? {
-        sceneHosts.first { $0.windowID == windowID && $0.isDormant }
-    }
-
     /// Lookup a window by its ID.
     func window(withID id: Int) -> WindowState? {
         allWindows.first { $0.windowID == id }
@@ -1512,7 +1469,6 @@ class WindowStatesManager: ObservableObject {
         MainActor.assumeIsolated {
             guard !self.isTerminating else { return }
             self.isTerminating = true
-            self.dormantOversight.stop()
             self.windowSessionWriter.seal()
             self.terminationWindowSnapshot = self.deduplicatedWindows(
                 self.sceneHosts.compactMap(\.state) + self.closingWindowReferences.compactMap(\.value)

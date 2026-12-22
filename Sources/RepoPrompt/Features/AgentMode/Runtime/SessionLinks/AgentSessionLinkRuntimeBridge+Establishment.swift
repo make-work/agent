@@ -1255,18 +1255,14 @@ extension AgentSessionLinkRuntimeBridge {
         )
     }
 
-    enum LaunchPlacementCheck {
-        case observerDemand, targetPreparation
-    }
-
     /// Descriptors include unhydrated tabs; writers can also exist without a window. Count
     /// dormant claims in addition to either view, never as candidates for resolution.
     func launchPlacementsAreUnambiguous(
-        _ pair: AgentSessionOversightIntent, coverage: AgentSessionDormantCoverage, check: LaunchPlacementCheck
+        _ pair: AgentSessionOversightIntent, coverage: AgentSessionDormantCoverage
     ) -> Bool {
         guard let host, host.agentSessionLinkRestoreTopologyState().admitsAutomaticRestore else { return false }
         let discovery = host.agentSessionLinkDiscoveryStates()
-        guard check == .observerDemand || !discovery.isEmpty, discovery.allSatisfy(\.isComplete) else { return false }
+        guard !discovery.isEmpty, discovery.allSatisfy(\.isComplete) else { return false }
         let ids: Set<UUID> = [pair.observerSessionID, pair.targetSessionID]
         let candidates = host.agentSessionLinkCandidates(forSessionIDs: ids, includeLocation: false)
         let descriptors = host.agentSessionLinkComposeTabDescriptors()
@@ -1274,16 +1270,14 @@ extension AgentSessionLinkRuntimeBridge {
             let tabs = descriptors.lazy.count(where: { $0.sessionID == id })
             let writers = candidates[id]?.count ?? 0
             let dormant = coverage.counts[id] ?? 0
-            if check == .targetPreparation, id == pair.targetSessionID {
+            if id == pair.targetSessionID {
                 // Registration can expose our provisional writer before the matching shell
                 // claim is discounted. Only preparation may overlap; never grant on this basis.
                 guard tabs == 0, writers <= 1, dormant <= 1 else { return false }
                 continue
             }
-            guard max(tabs, writers) + dormant <= 1 else { return false }
-            if check == .targetPreparation {
-                guard writers == 1, candidates[id]?.first?.isClosing == false else { return false }
-            }
+            guard max(tabs, writers) + dormant <= 1, writers == 1,
+                  candidates[id]?.first?.isClosing == false else { return false }
         }
         return true
     }

@@ -33,16 +33,11 @@ extension ServerNetworkManager {
         #endif
         return await MainActor.run {
             let manager = WindowStatesManager.shared
-            // Only live windows can resolve. Suppress live identities shadowed by
-            // an unclaimed scene or a reservation for the same workspace instance.
-            guard manager.routingInventoryComplete, manager.routingSceneCount == manager.allWindows.count + manager.dormantHosts.count else { return [] }
-            let reservations = manager.dormantHosts.compactMap(\.savedEntry)
+            // Only live windows can resolve, and an unclaimed scene could shadow any of them.
+            guard manager.routingInventoryComplete, manager.routingSceneCount == manager.allWindows.count else { return [] }
             return manager.allWindows.compactMap { window in
                 let workspaceID = window.workspaceManager.activeWorkspace?.id
                 let instance = workspaceID.flatMap { window.workspaceInstanceNumber(for: $0) }
-                guard !reservations.contains(where: {
-                    $0.workspaceID == workspaceID && ($0.workspaceInstanceNumber == nil || $0.workspaceInstanceNumber == instance)
-                }) else { return nil }
                 return MCPRoutingWindowSnapshot(
                     workspaceID: workspaceID,
                     instanceNumber: instance,
@@ -73,15 +68,6 @@ extension ServerNetworkManager {
         let candidates = snapshot.filter { stableRoutingIdentityMatches(record, $0) }
         guard candidates.count == 1 else { return nil }
         return candidates[0].windowID
-    }
-
-    func permitsDormantAffinity(connectionID: UUID, workspaceID: UUID, instance: Int?) -> Bool {
-        guard liveRunAffinity(for: connectionID) == nil else { return false }
-        guard let client = clientIdentifier(forConnection: connectionID),
-              let key = connections[connectionID]?.capabilityToken ?? capabilityTokenByConnection[connectionID],
-              let record = freshPersistedRoutingRecords(for: client, sessionKey: key).max(by: { $0.lastSeenAt < $1.lastSeenAt })
-        else { return true }
-        return record.lastWorkspaceID == workspaceID && instance != nil && record.lastWorkspaceInstanceNumber == instance
     }
 
     private func freshPersistedRoutingRecords(

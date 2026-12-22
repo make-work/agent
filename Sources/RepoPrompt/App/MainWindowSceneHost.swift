@@ -39,39 +39,22 @@ final class MainWindowSceneHost: ObservableObject {
         didSet { if sceneInteracted, isAgentDetailDeferred { requestAgentDetail() } }
     }
 
-    let allowsDormancy: Bool
     private(set) var readyState: WindowState?
     private var initialToolsRegistration: Task<Void, Never>?
     private var tabAssembly: AnyCancellable?
     private(set) var awaitingNativeTabs = false
-    private var nativeEvents: AnyCancellable?
     private var placementTrace: AnyCancellable?
     private var settlementTrace: AnyCancellable?
     private var transcriptTrace: AnyCancellable?
-    private var revealed = false
-    private var waking = false
-    private var factory: Task<Void, Never>?
-    private(set) var discardedStateTeardown: Task<Void, Never>?
     #if DEBUG
         private(set) var materializationCount = 0
         var automaticProviderModelDiscoveryEnabledForTesting = true
     #endif
-    private struct Demand {
-        let reveal: Bool
-        let interactive: Bool
-        let authorized: @MainActor () -> Bool
-        let reply: CheckedContinuation<WindowState?, Never>
-        let expiry: Task<Void, Never>
-    }
-
-    @Published private(set) var wakeDelayed = false
-    private var demands: [UUID: Demand] = [:]
 
     init(
         sceneSample: WindowRestoreCoordinator.SceneSample, windowStatesManager: WindowStatesManager? = nil,
-        allowsDormancy: Bool = false, defersMinimizedAgentDetail: Bool = false
+        defersMinimizedAgentDetail: Bool = false
     ) {
-        self.allowsDormancy = allowsDormancy
         self.defersMinimizedAgentDetail = defersMinimizedAgentDetail
         windowID = WindowState.allocateWindowID()
         self.sceneSample = sceneSample
@@ -81,7 +64,6 @@ final class MainWindowSceneHost: ObservableObject {
 
     init(state: WindowState) {
         defersMinimizedAgentDetail = false
-        allowsDormancy = false
         readyState = state
         windowID = state.windowID
         windowStatesManager = state.windowStatesManager
@@ -110,16 +92,11 @@ final class MainWindowSceneHost: ObservableObject {
             requestAgentDetail()
             if attachmentChanged { detailEvents = nil }
         }
-        nativeEvents = nil
         tabAssembly = nil
         nsWindow = window
-        if window == nil {
-            proxy?.install(on: nil)
-            withdrawIfIdle()
-        }
+        if window == nil { proxy?.install(on: nil) }
         if let window {
             if awaitingNativeTabs { observeTabAssembly() }
-            observeNativeEvents(window)
             observeSceneMove(window)
             installProxy(window)
             configureWindowChrome(for: window)
@@ -148,7 +125,7 @@ final class MainWindowSceneHost: ObservableObject {
         manager.unregisterHost(self)
     }
 
-    func materialize(_ manager: WindowStatesManager, alreadyClaimed: Bool = false, verifiedLaunch: Bool = false) {
+    func materialize(_ manager: WindowStatesManager, verifiedLaunch: Bool = false) {
         guard state == nil, !isClosing, !manager.isTerminating else { return }
         #if DEBUG
             let automaticDiscovery = automaticProviderModelDiscoveryEnabledForTesting
@@ -170,28 +147,18 @@ final class MainWindowSceneHost: ObservableObject {
         state.pendingRestorePlacement = pendingRestorePlacement
         state.restoredTabOrderIndex = restoredTabOrderIndex
         state.attachWindow(nsWindow)
-        if !waking {
-            publish(state, manager: manager, claimed: alreadyClaimed, reveal: true, verifiedLaunch: verifiedLaunch)
-        }
+        publish(state, manager: manager, verifiedLaunch: verifiedLaunch)
     }
 
-    private func publish(
-        _ state: WindowState,
-        manager: WindowStatesManager,
-        claimed: Bool,
-        reveal: Bool,
-        verifiedLaunch: Bool = false
-    ) {
+    private func publish(_ state: WindowState, manager: WindowStatesManager, verifiedLaunch: Bool) {
         guard readyState == nil, !isClosing, !manager.isTerminating else { return }
         readyState = state
-        manager.registerWindowState(state, host: self, alreadyClaimed: claimed, verifiedLaunch: verifiedLaunch)
+        manager.registerWindowState(state, host: self, verifiedLaunch: verifiedLaunch)
         sceneID = state.sceneID
         guard !isClosing, !manager.isTerminating else { return }
         // Never unmount the Agent route on hide, tab switches or re-minimization.
-        if reveal {
-            if defersMinimizedAgentDetail { deferInitialAgentDetailIfEligible(state) }
-            present(state)
-        }
+        if defersMinimizedAgentDetail { deferInitialAgentDetailIfEligible(state) }
+        present(state)
         titleObservation = state.$displayedWindowTitle.removeDuplicates().sink { [weak self] in self?.title = $0 }
         #if DEBUG
             if AppLaunchConfiguration.current.forcesMCPAutoStart, (savedEntry ?? state.restoreLifetime.protectedEntry)?.mcpToolsEnabled != false {
@@ -315,13 +282,7 @@ final class MainWindowSceneHost: ObservableObject {
         openIntent = intent
         sceneBinding = nil
         sceneReady = true
-        let claimFirst: Bool = switch intent {
-        case .nativeRestored, .restore: allowsDormancy
-        default: false
-        }
-        if !claimFirst || !coordinator.windowRegistered(windowID: windowID, intent: intent, sceneID: sceneID) {
-            materialize(manager, verifiedLaunch: decision == .launch)
-        }
+        materialize(manager, verifiedLaunch: decision == .launch)
         opener.mainWindowRegistered()
         guard !isClosing else { return }
         guard current != sceneID else {
@@ -362,35 +323,6 @@ final class MainWindowSceneHost: ObservableObject {
         windowStatesManager?.restoreCoordinator.savedEntry(windowID: windowID)
     }
 
-    var isDormant: Bool {
-        readyState == nil && sceneReady && !isClosing && savedEntry != nil
-    }
-
-    func shouldDefer(_ entry: WindowSessionEntry) -> Bool {
-        guard allowsDormancy, state == nil, !isClosing, !revealed, !sceneInteracted,
-              entry.workspaceID != nil, !entry.isEphemeral, !entry.isSystemWorkspace, let window = nsWindow else { return false }
-        if case .restore = openIntent { return entry.isMiniaturized == true }
-        let selected = window.tabGroup?.selectedWindow ?? window
-        if selected.isMiniaturized || window.isMiniaturized { return true }
-        return entry.isMiniaturized == true && !selected.isVisible && !selected.isKeyWindow
-    }
-
-    func acceptDormant(_ entry: WindowSessionEntry, placement: WindowRestorePlacementPlanner.Placement) -> Bool {
-        guard shouldDefer(entry) else { return false }
-        if let key = entry.sceneID, windowStatesManager?.restoreCoordinator.isOriginalKey(key) == true {
-            sceneID = key
-        }
-        if let name = entry.workspaceName {
-            title = name + (entry.workspaceInstanceNumber.flatMap { $0 > 1 ? " (\($0))" : nil } ?? "")
-        }
-        if openIntent == .nativeRestored {
-            restoreNativeTabs(entry, placement: placement)
-        } else {
-            applyRestorePlacement(placement)
-        }
-        return true
-    }
-
     func restoreNativeTabs(_ entry: WindowSessionEntry, placement: WindowRestorePlacementPlanner.Placement) {
         placementOwner.restoredTabOrderIndex = placement.tabOrderIndex
         if entry.tabGroup != nil {
@@ -410,35 +342,12 @@ final class MainWindowSceneHost: ObservableObject {
             .sink { [weak self] _ in self?.awaitingNativeTabs = false }
     }
 
-    private func observeNativeEvents(_ window: NSWindow) {
-        guard allowsDormancy, presented == nil else { return }
-        let names = [
-            NSWindow.didDeminiaturizeNotification,
-            NSWindow.didBecomeKeyNotification,
-            NSWindow.didChangeOcclusionStateNotification
-        ]
-        nativeEvents = Publishers.MergeMany(names.map { NotificationCenter.default.publisher(for: $0, object: window) })
-            .sink { [weak self, weak window] event in
-                guard let self, let window, window === nsWindow, !isClosing,
-                      !window.isMiniaturized, window.tabGroup?.selectedWindow.map({ $0 === window }) ?? true else { return }
-                if event.name != NSWindow.didDeminiaturizeNotification {
-                    guard sceneReady, window.isVisible, window.isKeyWindow else { return }
-                }
-                revealed = true
-                sceneInteracted = true
-                if let readyState { present(readyState) }
-                else if sceneReady {
-                    Task { @MainActor [weak self] in _ = await self?.wake(reveal: true) }
-                }
-            }
-    }
-
     // MARK: - First Agent detail only. Never defer an already presented scene.
 
     private func canDeferDetail(_ state: WindowState, in window: NSWindow) -> Bool {
-        guard !allowsDormancy, !detailRequested, presented == nil, !isClosing, windowStatesManager?.isTerminating == false,
+        guard !detailRequested, presented == nil, !isClosing, windowStatesManager?.isTerminating == false,
               nsWindow === window, state.nsWindow === window, let proxy, window.delegate === proxy,
-              !sceneInteracted, !revealed, !awaitingNativeTabs, savedEntry?.tabGroup == nil,
+              !sceneInteracted, !awaitingNativeTabs, savedEntry?.tabGroup == nil,
               pendingRestorePlacement == nil, state.pendingRestorePlacement == nil,
               window.isMiniaturized, !window.isKeyWindow, !window.isMainWindow, !window.isVisible,
               !window.occlusionState.contains(.visible), window.attachedSheet == nil else { return false }
@@ -509,7 +418,6 @@ final class MainWindowSceneHost: ObservableObject {
 
     private func present(_ state: WindowState) {
         guard presented == nil, !isClosing, windowStatesManager?.isTerminating == false else { return }
-        nativeEvents = nil
         tracePresentation(state)
         presented = state
     }
@@ -520,132 +428,6 @@ final class MainWindowSceneHost: ObservableObject {
         }
     #endif
 
-    private var interactive: Bool {
-        revealed || demands.values.contains { $0.interactive && $0.authorized() }
-    }
-
-    func admitWakeDispatch() -> Bool {
-        guard waking, !isClosing, windowStatesManager?.isTerminating == false,
-              nsWindow != nil, revealed || demands.values.contains(where: { $0.authorized() })
-        else {
-            if waking { withdrawIfIdle() }
-            return false
-        }
-        return true
-    }
-
-    /// A waiter can withdraw its own request without discarding someone else's reveal.
-    func wake(reveal: Bool, interactive: Bool = true, timeout: Duration? = nil, authorized: @escaping @MainActor () -> Bool = { true }) async -> WindowState? {
-        guard let manager = windowStatesManager, !manager.isTerminating, !isClosing,
-              !Task.isCancelled, authorized(), nsWindow != nil else { return nil }
-        if let readyState {
-            if reveal {
-                requestAgentDetail()
-                present(readyState)
-            }
-            return readyState
-        }
-        let budget = timeout ?? manager.restoreCoordinator.wakeTimeout
-        guard isDormant, budget > .zero else { return nil }
-        let id = UUID()
-        return await withTaskCancellationHandler {
-            await withCheckedContinuation { reply in
-                let expiry = Task { @MainActor [weak self] in
-                    do { try await Task.sleep(for: budget) } catch { return }
-                    self?.withdraw(id, expired: true)
-                }
-                demands[id] = Demand(reveal: reveal, interactive: interactive, authorized: authorized, reply: reply, expiry: expiry)
-                if waking {
-                    manager.restoreCoordinator.updateWake(windowID: windowID, interactive: self.interactive)
-                    return
-                }
-                waking = true
-                guard manager.restoreCoordinator.beginWake(windowID: windowID, interactive: self.interactive) else {
-                    waking = false
-                    finish(nil)
-                    return
-                }
-                factory = Task(priority: interactive ? .userInitiated : .utility) { @MainActor [weak self] in
-                    if !interactive { await Task.yield() }
-                    // A replacement must not reuse the route ID while the old state is retiring.
-                    await self?.discardedStateTeardown?.value
-                    guard !Task.isCancelled, let self, admitWakeDispatch(), let entry = savedEntry else { return }
-                    discardedStateTeardown = nil
-                    factory = nil
-                    materialize(manager, alreadyClaimed: true)
-                    guard admitWakeDispatch(), let state else { return }
-                    state.applyWindowRestoreEntry(entry) { [weak self] in self?.executionChanged() }
-                }
-            }
-        } onCancel: {
-            Task { @MainActor [weak self] in
-                self?.withdraw(id, expired: false)
-            }
-        }
-    }
-
-    /// Expiry withdraws only the caller. An in-flight writer retains its dispatch permit
-    /// until real completion, even when the last request has left.
-    private func withdraw(_ id: UUID, expired: Bool) {
-        guard let demand = demands.removeValue(forKey: id) else { return }
-        demand.expiry.cancel()
-        demand.reply.resume(returning: nil)
-        if expired, demand.reveal, revealed { wakeDelayed = true }
-        withdrawIfIdle()
-    }
-
-    private func withdrawIfIdle() {
-        guard waking, let manager = windowStatesManager else { return }
-        if !isClosing, nsWindow != nil, revealed || demands.values.contains(where: { $0.authorized() }) {
-            manager.restoreCoordinator.updateWake(windowID: windowID, interactive: interactive)
-            return
-        }
-        finish(nil)
-        guard state?.hasUnfinishedRestoreExecution != true || state?.restoreLifetime.hasPendingEntry == true else { return }
-        factory?.cancel()
-        factory = nil
-        waking = false
-        discardUnpublishedState()
-        manager.restoreCoordinator.endWake(windowID: windowID, ready: false)
-    }
-
-    func executionChanged() {
-        guard waking, factory == nil, !isClosing, let manager = windowStatesManager, !manager.isTerminating,
-              let state, state.restoreLifetime.hasAcceptedRestore, !state.hasUnfinishedRestoreExecution,
-              let entry = savedEntry else { return }
-        let active = state.workspaceManager.activeWorkspaceID
-        let matched = active != nil && (entry.workspaceID == nil || active == entry.workspaceID)
-        let reveal = revealed || demands.values.contains { $0.reveal && $0.authorized() }
-        waking = false
-        if reveal || (matched && demands.values.contains(where: { $0.authorized() })) {
-            publish(state, manager: manager, claimed: true, reveal: reveal)
-        }
-        if readyState == nil { discardUnpublishedState() }
-        manager.restoreCoordinator.endWake(windowID: windowID, ready: readyState != nil)
-        finish(matched ? readyState : nil)
-        manager.windowRestoreExecutionDidChange()
-    }
-
-    private func discardUnpublishedState() {
-        guard let state, readyState == nil, !isClosing, windowStatesManager?.isTerminating == false else { return }
-        self.state = nil
-        proxy?.windowState = nil
-        state.windowDelegateProxy = nil
-        state.attachWindow(nil)
-        // Only the transient composition is leaving. The shell still owns its saved row.
-        state.beginClose(preservingOversightIntent: false, discardingUnpublishedState: true)
-        discardedStateTeardown = Task { await state.tearDown() }
-    }
-
-    private func finish(_ result: WindowState?) {
-        let pending = demands
-        demands.removeAll()
-        for demand in pending.values {
-            demand.expiry.cancel()
-            demand.reply.resume(returning: !isClosing && demand.authorized() ? result : nil)
-        }
-    }
-
     func terminate() {
         detailRequested = true
         detailEvents = nil
@@ -655,11 +437,6 @@ final class MainWindowSceneHost: ObservableObject {
         tabAssembly = nil
         initialToolsRegistration?.cancel()
         initialToolsRegistration = nil
-        nativeEvents = nil
-        waking = false
-        factory?.cancel()
-        factory = nil
-        finish(nil)
     }
 
     // MARK: - Passive lifecycle observations
@@ -712,27 +489,5 @@ final class MainWindowSceneHost: ObservableObject {
         fields["assembling"] = awaitingNativeTabs ? 1 : 0
         fields["decoded"] = nsWindow != nil && decodedWindow === nsWindow ? 1 : 0
         WorkspaceRevealTrace.record(point, window: windowID, fields: fields)
-    }
-
-    var allowsMCPTools: Bool {
-        if let live = readyState { return live.mcpServer.windowToolsAreRequested }
-        guard isDormant, let entry = savedEntry else { return false }
-        return entry.mcpToolsEnabled ?? GlobalSettingsStore.shared.mcpAutoStart()
-    }
-
-    /// Only for policy-admitted explicit targets. Passive discovery never enters this path.
-    func wakeForMCP(timeout: Duration? = nil, authorized: @escaping @MainActor () -> Bool) async -> WindowState? {
-        guard allowsMCPTools, let workspaceID = savedEntry?.workspaceID,
-              let state = await wake(reveal: false, timeout: timeout, authorized: { [weak self] in
-                  self?.allowsMCPTools == true && authorized()
-              }) else { return nil }
-        let server = state.mcpServer
-        await initialToolsRegistration?.value
-        _ = await server.windowToolTransitionTail?.value
-        guard !Task.isCancelled, authorized(), !isClosing, windowStatesManager?.isTerminating == false,
-              windowStatesManager?.mcpEnabledWindow(withID: windowID) === state,
-              server.windowToolsAreRequested, state.workspaceManager.activeWorkspaceID == workspaceID,
-              !state.workspaceManager.isSwitchingWorkspace else { return nil }
-        return state
     }
 }

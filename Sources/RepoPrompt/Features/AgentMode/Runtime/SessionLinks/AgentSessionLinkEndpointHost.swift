@@ -149,14 +149,9 @@ protocol PreparedAgentSessionRuntimeRegistry: AnyObject {
     func beginPreparedOversightPreparation(_ id: UUID)
     func endPreparedOversightPreparation(_ id: UUID)
     func prepareScopedSavedTarget(_ sessionID: UUID, isStillAuthorized: @escaping @MainActor () -> Bool) async -> Bool
-    func wakeDormantObserver(_ sessionID: UUID, generation: UUID, isStillAuthorized: @escaping @MainActor () -> Bool) async -> Bool
 }
 
 extension PreparedAgentSessionRuntimeRegistry {
-    func wakeDormantObserver(_ sessionID: UUID, generation: UUID, isStillAuthorized: @escaping @MainActor () -> Bool) async -> Bool {
-        false
-    }
-
     func beginRuntimeVisitIntent(_ sessionID: UUID) -> UUID? {
         nil
     }

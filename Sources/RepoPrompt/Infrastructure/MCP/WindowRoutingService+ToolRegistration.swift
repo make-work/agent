@@ -294,17 +294,11 @@ extension WindowRoutingService {
         )
     }
 
-    /// Disabled shells still own their workspace for destructive operations.
-    func workspaceOwners(discovery: Bool) -> [UUID: Set<Int>] {
+    func workspaceOwners() -> [UUID: Set<Int>] {
         var owners: [UUID: Set<Int>] = [:]
         for window in windowStates.allWindows {
             if let id = window.workspaceManager.activeWorkspaceID {
                 owners[id, default: []].insert(window.windowID)
-            }
-        }
-        for host in windowStates.dormantHosts where !discovery || host.allowsMCPTools {
-            if let id = host.savedEntry?.workspaceID {
-                owners[id, default: []].insert(host.windowID)
             }
         }
         return owners
@@ -314,7 +308,7 @@ extension WindowRoutingService {
         guard !Task.isCancelled, !windowStates.isTerminating, !target.isClosing, target.nsWindow != nil,
               windowStates.window(withID: target.windowID) === target,
               explicitID != nil || windowStates.hasSoleRoutingScene else { return false }
-        let owners = workspaceOwners(discovery: false)[id] ?? []
+        let owners = workspaceOwners()[id] ?? []
         return closeWindow ? owners == [target.windowID] : owners.isEmpty
     }
 
@@ -330,14 +324,13 @@ extension WindowRoutingService {
         }
     ) throws -> [MCPBindContextWindowSummary] {
         let windows = windowStates.allWindows
-        let dormant = windowStates.dormantHosts.filter(\.allowsMCPTools)
-        let ids = windows.map(\.windowID) + dormant.map(\.windowID)
+        let ids = windows.map(\.windowID)
         if let filterWindowID, !ids.contains(filterWindowID) {
             let validIDs = ids.map(String.init).joined(separator: ", ")
             throw MCPError.invalidParams("Unknown window_id \(filterWindowID). Valid window IDs: \(validIDs)")
         }
 
-        let live: [MCPBindContextWindowSummary] = windows.compactMap { window in
+        return windows.compactMap { window in
             guard filterWindowID == nil || window.windowID == filterWindowID else { return nil }
             let workspace = window.workspaceManager.activeWorkspace
             let tabs = workspace?.composeTabs ?? []
@@ -366,14 +359,6 @@ extension WindowRoutingService {
                 operatorPresence: window.mcpServer.windowToolsEnabled
                     ? presenceState(window.windowID, workspaceID, activeContextID).map { ["state": $0] }
                     : nil
-            )
-        }
-        return live + dormant.compactMap { host in
-            guard filterWindowID == nil || filterWindowID == host.windowID else { return nil }
-            // Saved context and roots are not live authority.
-            return MCPBindContextWindowSummary(
-                windowID: host.windowID, isCurrentWindow: false, workspace: nil,
-                activeContextID: nil, tabs: [], dormant: true
             )
         }
     }
@@ -551,7 +536,7 @@ extension WindowRoutingService {
 
                     // Build map of which windows are showing each workspace
                     let windowsByWorkspaceID: [UUID: Set<Int>] = await MainActor.run {
-                        routingService.workspaceOwners(discovery: true)
+                        routingService.workspaceOwners()
                     }
 
                     // Build summaries from disk data with window visibility overlay.
@@ -807,7 +792,7 @@ extension WindowRoutingService {
                     }
 
                     let showingWindowIDs = await MainActor.run { () -> [Int] in
-                        routingService.workspaceOwners(discovery: true)[updatedWorkspace.id]?.sorted() ?? []
+                        routingService.workspaceOwners()[updatedWorkspace.id]?.sorted() ?? []
                     }
                     let summary = MCPWorkspaceSummary(
                         id: updatedWorkspace.id,

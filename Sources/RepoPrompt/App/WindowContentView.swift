@@ -68,11 +68,7 @@ struct WindowContentView: View {
                     Button("Use as New Window") { host.reconcileScene(adopt: true) }
                 }
             } else {
-                if host.wakeDelayed {
-                    Text("This workspace is taking longer than expected. You can minimize the window while it finishes.")
-                } else {
-                    ProgressView("Restoring window…")
-                }
+                ProgressView("Restoring window…")
             }
         }
         // Let SwiftUI own the window title. Without this, the scene re-applies the

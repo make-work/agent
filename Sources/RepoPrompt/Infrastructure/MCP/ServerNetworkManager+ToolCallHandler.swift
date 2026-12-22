@@ -326,27 +326,6 @@ extension ServerNetworkManager {
             dispatchArguments["window_id"] = .int(extractedWindowID)
         }
         let globalRouting = isBindContext || passiveWorkspaceQuery
-        // Do not infer demand from a failed context lookup. Only an explicit
-        // window selector can carry a dormant identity through policy admission.
-        let dormantTarget: DormantTarget?
-        if builderRegistration == nil, !isMemoryOnlyModelCall, !passiveWorkspaceQuery,
-           !Self.shouldBypassWindowRouting(for: toolName),
-           let id = extractedWindowID ?? (isBindContext ? cleanedArguments["window_id"]?.intValue : nil),
-           !isBindContext || dispatchArguments["op"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "bind",
-           let target = await DormantTarget.lookup(id)
-        {
-            guard extractedTabID == nil, isBindContext || extractedContextID == nil,
-                  cleanedArguments["_tabID"] == nil,
-                  cleanedArguments["window_id"] == nil || cleanedArguments["window_id"]?.intValue == id,
-                  isBindContext || cleanedArguments["context_id"] == nil,
-                  transportAnnotatedArguments["working_dirs"] == nil || !extractedWorkingDirs.isEmpty
-            else {
-                return Self.toolErrorResult(rawJSON: capturedRawJSON, message: "Conflicting or invalid dormant window selectors.")
-            }
-            dormantTarget = target
-        } else {
-            dormantTarget = nil
-        }
         var dispatchTabContextHint: MCPServerViewModel.TabContextHint? = modelRouteToken.map {
             .init(tabID: $0.observerEndpoint.tabID, workspaceID: $0.observerEndpoint.workspaceID, windowID: $0.observerEndpoint.windowID)
         }
@@ -357,7 +336,7 @@ extension ServerNetworkManager {
                 EditFlowPerf.Dimensions(toolName: toolName)
             )
             defer { EditFlowPerf.end(EditFlowPerf.Stage.MCPToolCall.logicalContextResolution, logicalContextState) }
-            if dormantTarget == nil, !globalRouting, builderRegistration == nil, !isMemoryOnlyModelCall, !Self.shouldBypassLogicalContextPreResolution(for: toolName) {
+            if !globalRouting, builderRegistration == nil, !isMemoryOnlyModelCall, !Self.shouldBypassLogicalContextPreResolution(for: toolName) {
                 do {
                     let logicalBinding: MCPLogicalContextBindingResolution? = if extractedContextID == nil,
                                                                                  extractedTabID == nil,
@@ -425,7 +404,7 @@ extension ServerNetworkManager {
             EditFlowPerf.Stage.MCPToolCall.effectivePolicySnapshot,
             EditFlowPerf.Dimensions(toolName: toolName)
         ) {
-            await self.toolPolicyAdmissionSnapshot(connectionID: connectionID, toolName: toolName, requiresWakeFence: dormantTarget != nil)
+            await self.toolPolicyAdmissionSnapshot(connectionID: connectionID, toolName: toolName)
         }
         guard let policyAdmission else {
             return Self.executionContractToolErrorResult(
@@ -892,24 +871,7 @@ extension ServerNetworkManager {
                         lifecycleCorrelation: lifecycleCorrelation,
                         progressHandle: capturedProgressState
                     ) {
-                        let wake: AwakenedRoute?
-                        if let dormantTarget {
-                            guard let route = await self.wakeExplicitTarget(
-                                dormantTarget, toolName: toolName, arguments: capturedArguments,
-                                token: policyAdmissionToken,
-                                generation: validatedTransportDispatchIdentity?.connectionGeneration ?? currentConnectionGeneration,
-                                deadline: admissionDeadline
-                            ) else {
-                                return Self.toolErrorResult(
-                                    rawJSON: capturedRawJSON,
-                                    message: "Window unavailable for this request. Use an authorized bind_context op=bind with window_id first."
-                                )
-                            }
-                            wake = route
-                        } else {
-                            wake = nil
-                        }
-                        let capturedTabContextHint = isBindContext ? nil : (wake?.hint ?? initialTabContextHint)
+                        let capturedTabContextHint = isBindContext ? nil : initialTabContextHint
                         return await Self.currentTabContextHintTaskLocal.withValue(capturedTabContextHint) {
                             let permitPreDispatchEnvelopeState = EditFlowPerf.begin(
                                 EditFlowPerf.Stage.MCPToolCall.permitPreDispatchEnvelope,
@@ -987,7 +949,7 @@ extension ServerNetworkManager {
                                     }
 
                                     chosenID = requestedWindowID
-                                    if existingMapping == nil, wake == nil {
+                                    if existingMapping == nil {
                                         await self.setConnectionWindowMapping(connectionID, windowID: requestedWindowID)
                                         connectionLog("Tool call: bound unassigned connection \(connectionID) to window \(requestedWindowID) via _windowID")
                                     } else if let prev = existingMapping, prev != requestedWindowID {
@@ -1134,7 +1096,6 @@ extension ServerNetworkManager {
                             if let admissionTimeout = promptExportAdmissionTimeoutResultIfExpired() {
                                 return admissionTimeout
                             }
-                            if let wake, await !(self.isCurrentWake(wake)) { return policyChangedResult() }
                             mutationCall?.setWindowID(chosenID)
                             let leaseQueueSpan = mutationCall?.begin(.windowLeaseQueue)
                             let resourceAdmissionLease: MCPDomainToolResourceAdmissionController.Lease?
@@ -1605,13 +1566,6 @@ extension ServerNetworkManager {
                                     admissionDeadline: promptExportExecutionEnvelope?.admissionDeadline
                                 )
                                 let resolvedOperation: @Sendable (PromptExportProviderEntryBridge?, ToolInvocationContext) async throws -> Value = { providerEntryBridge, invocationContext in
-                                    if let wake {
-                                        guard resolvedTool.registrationHandle == wake.toolHandle,
-                                              await self.isCurrentWake(wake)
-                                        else {
-                                            throw MCPError.invalidRequest("The authorized window or policy changed before dispatch.")
-                                        }
-                                    }
                                     let isExplicitOraclePage = toolName == MCPWindowToolName.oracleChatLog && effectiveArgs["page"] != nil
                                     if isExplicitOraclePage {
                                         let requestedOp = try OracleBackgroundContract.operation(effectiveArgs, read: true)
@@ -1623,13 +1577,6 @@ extension ServerNetworkManager {
                                         )
                                         guard allowedOps.contains(requestedOp) else {
                                             throw MCPError.invalidRequest("oracle_chat_log paging is unavailable for this connection or route.")
-                                        }
-                                        if let wake {
-                                            guard resolvedTool.registrationHandle == wake.toolHandle,
-                                                  await self.isCurrentWake(wake)
-                                            else {
-                                                throw MCPError.invalidRequest("The authorized window or policy changed before dispatch.")
-                                            }
                                         }
                                     }
                                     let diagnosticAdapter = MCPInvocationDiagnosticAdapter()
@@ -1659,13 +1606,6 @@ extension ServerNetworkManager {
                                                 ? resolvedTool.registrationHandle
                                                 : nil
                                         )
-                                        if let wake {
-                                            guard resolvedTool.registrationHandle == wake.toolHandle,
-                                                  await self.isCurrentWake(wake)
-                                            else {
-                                                return OracleLogPage.stripActions(from: value)
-                                            }
-                                        }
                                         return OracleLogPage.filterActions(in: value, allowOperation: { allowedOps.contains($0) })
                                     }
                                     return value

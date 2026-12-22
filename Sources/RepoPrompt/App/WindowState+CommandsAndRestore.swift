@@ -110,7 +110,6 @@ extension WindowState {
     }
 
     func abandonOverdueRestore() {
-        guard windowStatesManager?.restoreCoordinator.isWaking(windowID: windowID) != true else { return }
         let completion = restoreLifetime.abandonOverdue()
         completion?()
     }
@@ -146,7 +145,7 @@ extension WindowState {
             self.isRestoreDispatchScheduled = false
             guard admitted else {
                 guard !Task.isCancelled, coordinator?.isTerminating != true else { return }
-                if coordinator?.deadlineExpired == true, coordinator?.isWaking(windowID: self.windowID) != true {
+                if coordinator?.deadlineExpired == true {
                     self.abandonOverdueRestore()
                     self.windowStatesManager?.windowRestoreExecutionDidChange()
                 } else if self.windowStatesManager?.isTerminating != true, self.restoreLifetime.hasPendingEntry {
@@ -165,9 +164,6 @@ extension WindowState {
                 return
             }
             guard !Task.isCancelled, coordinator?.isTerminating != true else { return }
-            if coordinator?.isWaking(windowID: self.windowID) == true {
-                guard self.windowStatesManager?.sceneHosts.first(where: { $0.windowID == self.windowID })?.admitWakeDispatch() == true else { return }
-            }
             guard let dispatch = self.restoreLifetime.takePendingForDispatch() else { return }
             self.windowStatesManager?.windowRestoreExecutionDidChange()
             await self.restoreWorkspace(from: dispatch.entry, acceptanceSequence: dispatch.acceptanceSequence)

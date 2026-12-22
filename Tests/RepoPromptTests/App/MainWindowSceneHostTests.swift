@@ -271,25 +271,6 @@ final class MainWindowSceneHostTests: XCTestCase {
         }
     }
 
-    private func restore(_ entries: [WindowSessionEntry], owner: WindowStatesManager) -> [NSWindow] {
-        let coordinator = owner.restoreCoordinator
-        coordinator.beginLoading(awaitNativeRestoration: true)
-        let windows = entries.map { entry in
-            let key = entry.sceneID
-            let host = MainWindowSceneHost(
-                sceneSample: .init(initial: key, stateInitial: key), windowStatesManager: owner, allowsDormancy: true
-            )
-            let window = makeWindow()
-            host.attachWindow(window)
-            host.receiveScene(.constant(key), attached: true)
-            return window
-        }
-        XCTAssertTrue(owner.allWindows.isEmpty)
-        coordinator.finishLoading(entries: entries)
-        coordinator.nativeRestorationFinished()
-        return windows
-    }
-
     private func tearDown(_ owner: WindowStatesManager, windows: [NSWindow]) async {
         owner.restoreCoordinator.cancelForTermination()
         owner.setTerminatingForTesting(true)
@@ -417,14 +398,12 @@ final class MainWindowSceneHostTests: XCTestCase {
             let fields = try XCTUnwrap(log.events("present").last)
             XCTAssertEqual(fields["eligible"], 1)
             XCTAssertEqual(fields["deferred"], enabled ? 1 : 0)
-            XCTAssertFalse(scene.host.allowsDormancy)
             XCTAssertTrue(scene.host.readyState === scene.state && scene.host.state === scene.state)
             XCTAssertTrue(owner.window(withID: scene.host.windowID) === scene.state)
             let direct = MainWindowSceneHost(state: scene.state)
             XCTAssertFalse(direct.isAgentDetailDeferred)
             direct.terminate()
         }
-        XCTAssertTrue(owner.dormantHosts.isEmpty)
         let late = try agentDetailScene(in: owner) { _, window in window.mini = false }
         late.window.mini = true
         NotificationCenter.default.post(name: NSWindow.didMiniaturizeNotification, object: late.window)
@@ -438,16 +417,12 @@ final class MainWindowSceneHostTests: XCTestCase {
         XCTAssertFalse(try agentDetailScene(in: owner) { host, _ in host.sceneInteracted = true }.host.isAgentDetailDeferred)
     }
 
-    func testOnlyPositiveTargetDemandEndsDeferralEvenWithoutPresentationSampling() async throws {
+    func testOnlyPositiveTargetDemandEndsDeferralEvenWithoutPresentationSampling() throws {
         let owner = manager()
         let scene = try agentDetailScene(in: owner)
         let other = try agentDetailScene(in: owner)
         scene.state.removePresentationVisibilityObservers()
         scene.state.pendingPresentationVisibilityTask?.cancel()
-        let passive = await scene.host.wake(reveal: false)
-        let denied = await scene.host.wake(reveal: true, authorized: { false })
-        XCTAssertTrue(passive === scene.state)
-        XCTAssertNil(denied)
         let center = NotificationCenter.default
         center.post(name: NSApplication.didBecomeActiveNotification, object: NSApp)
         center.post(name: NSWindow.didChangeOcclusionStateNotification, object: scene.window)
@@ -624,7 +599,7 @@ final class MainWindowSceneHostTests: XCTestCase {
         window.mini = true
         NotificationCenter.default.post(name: NSWindow.didMiniaturizeNotification, object: window)
         host.attachWindow(window)
-        _ = await host.wake(reveal: true)
+        host.requestAgentDetail()
         view.layoutSubtreeIfNeeded()
         XCTAssertTrue(vm.isAgentModeActive && vm.runtimeHost === runtime && vm.sessions[tab.id] === session)
         XCTAssertTrue(state.mcpServer === server && state.workspaceManager === workspace)
@@ -783,8 +758,6 @@ final class MainWindowSceneHostTests: XCTestCase {
 
             // Every saved scene must already be live before a Dock reveal.
             XCTAssertEqual(owner.allWindows.map(\.windowID), hosts.map(\.windowID))
-            XCTAssertTrue(owner.dormantHosts.isEmpty)
-            XCTAssertEqual(coordinator.dormantCount, 0)
             for (index, host) in hosts.enumerated() {
                 let entry = entries[index]
                 guard let state = host.readyState else {
@@ -818,108 +791,6 @@ final class MainWindowSceneHostTests: XCTestCase {
             }
             await tearDown(owner, windows: windows)
         }
-    }
-
-    func testNativeRestoreOnlyConstructsVisibleWorkspaces() async {
-        for visible in [5, 2, 6, 0, 54] {
-            let owner = manager()
-            let entries = rows(54, visible: visible)
-            let windows = restore(entries, owner: owner)
-            XCTAssertEqual(owner.sceneHosts.count, 54)
-            XCTAssertEqual(owner.sceneHosts.compactMap(\.state).count, visible)
-            XCTAssertEqual(owner.sceneHosts.compactMap(\.presented).count, visible)
-            XCTAssertEqual(owner.allWindows.count, visible)
-            XCTAssertEqual(owner.restoreCoordinator.dormantCount, 54 - visible)
-            XCTAssertEqual(owner.restoreCoordinator.persistenceGate.pendingRestoreEntryCount, 0)
-            XCTAssertEqual(owner.sceneHosts.map(\.sceneID), entries.compactMap(\.sceneID))
-            for host in owner.sceneHosts.dropFirst(visible) {
-                XCTAssertTrue(host.isDormant)
-                XCTAssertNil(host.state)
-                XCTAssertNil(host.presented)
-                XCTAssertEqual(host.title, host.savedEntry?.workspaceName)
-            }
-            await tearDown(owner, windows: windows)
-        }
-    }
-
-    func testRevokedWakeDiscardsCompositionButKeepsSavedSceneForReveal() async throws {
-        let owner = manager()
-        let entries = rows(1, visible: 0)
-        let windows = restore(entries, owner: owner)
-        let host = try XCTUnwrap(owner.sceneHosts.first)
-        let result = await host.wake(reveal: false) { host.state == nil }
-        XCTAssertNil(result)
-        XCTAssertEqual(host.materializationCount, 1)
-        XCTAssertNil(host.state)
-        XCTAssertTrue(host.isDormant)
-        XCTAssertEqual(owner.captureCurrentSessionForTesting().windows.map(\.sceneID), entries.map(\.sceneID))
-        _ = await host.wake(reveal: true)
-        XCTAssertEqual(host.materializationCount, 2)
-        XCTAssertTrue(host.presented?.nsWindow === windows.first)
-        await tearDown(owner, windows: windows)
-    }
-
-    func testDeniedWakeAndClosePreserveOtherShells() async throws {
-        let owner = manager()
-        let entries = rows(54, visible: 0)
-        let windows = restore(entries, owner: owner)
-        let host = try XCTUnwrap(owner.sceneHosts.first)
-        let expired = await host.wake(reveal: false, timeout: .zero)
-        XCTAssertNil(expired)
-        XCTAssertNil(host.state)
-        let denied = await host.wake(reveal: false, authorized: { false })
-        XCTAssertNil(denied)
-        XCTAssertNil(host.state)
-        host.closeShell()
-        XCTAssertEqual(owner.sceneHosts.count, 53)
-        XCTAssertEqual(owner.restoreCoordinator.dormantCount, 53)
-        XCTAssertEqual(owner.sceneHosts.compactMap(\.savedEntry).map(\.sceneID), entries.dropFirst().map(\.sceneID))
-        await tearDown(owner, windows: windows)
-    }
-
-    func testDockRevealCoalescesWithBackgroundDemandAndKeepsNativeIdentity() async throws {
-        let owner = manager()
-        let entries = rows(2, visible: 0)
-        let windows = restore(entries, owner: owner)
-        let host = try XCTUnwrap(owner.sceneHosts.first)
-        let background = Task { await host.wake(reveal: false, interactive: false) }
-        NotificationCenter.default.post(name: NSWindow.didDeminiaturizeNotification, object: windows[0])
-        background.cancel()
-        let result = await background.value
-        XCTAssertNil(result)
-        _ = await host.wake(reveal: true)
-        let state = try XCTUnwrap(host.state)
-        XCTAssertTrue(state.nsWindow === windows[0])
-        XCTAssertEqual(state.windowID, host.windowID)
-        XCTAssertEqual(state.sceneID, entries[0].sceneID)
-        XCTAssertTrue(host.presented === state)
-        XCTAssertNil(owner.sceneHosts.last?.state)
-        for event in [NSWindow.didResignKeyNotification, NSWindow.didMiniaturizeNotification, NSWindow.didChangeOcclusionStateNotification] {
-            NotificationCenter.default.post(name: event, object: windows[0])
-            XCTAssertTrue(host.presented === state)
-        }
-        await tearDown(owner, windows: windows)
-    }
-
-    func testRoutingInventoryAndRevocationDoNotActivateSavedWindows() async {
-        let owner = manager()
-        var entries = rows(54, visible: 1)
-        entries[17].mcpToolsEnabled = true
-        let windows = restore(entries, owner: owner)
-        XCTAssertEqual(owner.routingSceneCount, 54)
-        XCTAssertTrue(owner.windowCountAndMode().isMultiWindowActive)
-        XCTAssertEqual(owner.dormantHosts.count, 53)
-        let disabled = owner.sceneHosts[1]
-        let denied = await disabled.wakeForMCP(authorized: { true })
-        XCTAssertNil(denied)
-        let allowed = owner.sceneHosts[17]
-        XCTAssertTrue(allowed.allowsMCPTools)
-        let revoked = await allowed.wakeForMCP(authorized: { false })
-        XCTAssertNil(revoked)
-        XCTAssertNil(owner.mcpEnabledWindow(withID: allowed.windowID))
-        XCTAssertEqual(owner.sceneHosts.compactMap(\.state).count, 1)
-        XCTAssertEqual(owner.restoreCoordinator.dormantCount, 53)
-        await tearDown(owner, windows: windows)
     }
 }
 
@@ -1177,7 +1048,7 @@ final class MainWindowSceneHostTests: XCTestCase {
             target.makeKeyAndOrderFront(nil)
             try await WindowActivationDriver.wait { target.isKeyWindow && NSApp.isActive }
             guard targetWindowID != nil, windowServerID(target) == targetWindowID else { throw WindowActivationFailure.windowMapping }
-            guard owner.allWindows.count == cell.count, owner.dormantHosts.isEmpty,
+            guard owner.allWindows.count == cell.count,
                   scenes.count(where: { $0.host.isAgentDetailDeferred }) == cell.deferredCount else { throw WindowActivationFailure.topology }
             for (index, scene) in scenes.enumerated() {
                 let host = scene.host
