@@ -31,7 +31,7 @@ or carry their own release metadata patch.
 
 - `SUFeedURL=https://github.com/repoprompt/repoprompt-ce-updates/releases/latest/download/appcast.xml`
 - `SUPublicEDKey=<public EdDSA key committed in the plist>`
-- `SUBundleName=RepoPrompt CE.app`
+- `SUBundleName=Make Work Agent` (the name in Sparkle's update dialogs; the bundle on disk stays `RepoPrompt CE.app`)
 
 These are documented as maintainer-owned release/update-channel values. Do not replace them with guessed fork values. The inherited Sparkle EdDSA key pair was rotated to a CE-specific pair on 2026-05-31: only the new public key is committed, the private key is stored in the GitHub `release` environment, and the app-side Sparkle integrity checks agree with the plist values.
 
