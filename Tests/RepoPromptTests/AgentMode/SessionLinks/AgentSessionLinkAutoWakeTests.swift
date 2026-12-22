@@ -3282,9 +3282,21 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
         _ session: AgentTabSession, sibling: UUID, workspaceID: UUID, runtime: MCPDomainRuntime
     ) async throws -> WindowState {
         final class QuietWindow: NSWindow {
-            var isRaised = false
+            var isRaised = false, minimized = false, isDiscarded = false
+            override var isMiniaturized: Bool {
+                minimized
+            }
+
+            override func deminiaturize(_ sender: Any?) {
+                minimized = false
+            }
+
             override func orderFront(_ sender: Any?) {
                 isRaised = true
+            }
+
+            override func performClose(_ sender: Any?) {
+                isDiscarded = true
             }
         }
         let index = WindowStatesManager.shared.operatorPresenceIndex
@@ -3293,7 +3305,12 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
         let saved = keys.map { UserDefaults.standard.object(forKey: $0) }, draft = session.draftText
         UserDefaults.standard.set(true, forKey: keys[0])
         UserDefaults.standard.set([sessionID.uuidString: "on"], forKey: keys[1])
-        var opened: [WindowState] = [], activations = 0, supersede: (() -> Void)?
+        var opened: [WindowState] = [], activations = 0
+        enum Moment: CaseIterable { case opened, publishing, switched }
+        var superseded: Moment?
+        func reach(_ moment: Moment) {
+            if superseded == moment { index.perform(.away) }
+        }
         AppWindowOpener.shared.install { [unowned self] request in
             let window = WindowState(domainRuntime: runtime, automaticProviderModelDiscoveryEnabled: false, openRequestID: request)
             let native = QuietWindow(contentRect: .zero, styleMask: [], backing: .buffered, defer: false)
@@ -3306,14 +3323,17 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
                 WindowStatesManager.shared.unregisterWindowState(window)
                 await window.tearDown()
             }
-            supersede?()
+            window.workspaceManager.setWorkspaceSwitchBeforeActiveWorkspacePublicationHandlerForTesting { _ in reach(.publishing) }
+            window.workspaceManager.addWorkspaceDidSwitchListener { _ in reach(.switched) }
+            reach(.opened)
         }
         let router = AppDeepLinkRouter(windowStatesManager: .shared, workspaceStore: runtime.workspaceStore)
         let live = index.presentation
-        var reveals = 0
+        var reveals = 0, leaves: ((WindowState) -> Void)?
         index.presentation.activate = { _ in activations += 1 }
         index.presentation.reopen = { route, isCurrent, show in
             await router.revealPresence(route, isCurrent: isCurrent, show: show)
+            if let window = opened.last { leaves?(window) }
             reveals += 1
         }
         defer {
@@ -3335,23 +3355,36 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
         // A draft keeps the chat busy, so the message is skipped while the window still opens.
         session.draftText = "reply"
 
-        supersede = { index.perform(.away) }
-        let first = try await send(back)
-        XCTAssertEqual([first.state, first.wake, first.front], ["here", "busy", "requested"])
-        XCTAssertEqual(first.counts, .init(wakes: ["busy"]))
-        try await AsyncTestWait.waitUntil("the superseded reveal ends") { @MainActor in reveals == 1 }
-        XCTAssertEqual(opened.count, 1)
-        XCTAssertNil(opened[0].workspaceManager.activeWorkspaceID, "Away stops the project from being selected")
-        XCTAssertEqual(activations, 0)
-        XCTAssertEqual(index.records[sessionID]?.state, "away")
-        XCTAssertTrue(WindowStatesManager.shared.backgroundProjects().contains { $0.id == workspaceID })
+        for (count, moment) in Moment.allCases.enumerated() {
+            superseded = moment
+            let reply = try await send(back)
+            XCTAssertEqual([reply.state, reply.wake, reply.front], ["here", "busy", "requested"])
+            XCTAssertEqual(reply.counts, .init(wakes: ["busy"]))
+            try await AsyncTestWait.waitUntil("the superseded reveal ends") { @MainActor in reveals == count + 1 }
+            let window = try XCTUnwrap(opened.last), native = try XCTUnwrap(window.nsWindow as? QuietWindow)
+            XCTAssertEqual(opened.count, count + 1)
+            XCTAssertNil(window.workspaceManager.activeWorkspaceID, "\(moment): Away leaves no project selected")
+            XCTAssertFalse(native.isRaised, "\(moment)")
+            XCTAssertTrue(native.isDiscarded, "\(moment): the window opened only for this is closed")
+            XCTAssertEqual(activations, 0)
+            XCTAssertEqual(index.records[sessionID]?.state, "away")
+            XCTAssertTrue(WindowStatesManager.shared.backgroundProjects().contains { $0.id == workspaceID })
+            WindowStatesManager.shared.unregisterWindowState(window)
+        }
 
-        supersede = nil
+        superseded = nil
+        // The window goes to the menu bar and the Dock after it adopts the chat but before Back settles.
+        leaves = { window in
+            MCPBackgroundModeCoordinator.shared.background(windowState: window)
+            (window.nsWindow as? QuietWindow)?.minimized = true
+        }
         _ = try await send(back)
-        try await AsyncTestWait.waitUntil("the project is shown") { @MainActor in reveals == 2 }
+        try await AsyncTestWait.waitUntil("the project is shown") { @MainActor in reveals == 4 && activations > 0 }
         let window = try XCTUnwrap(opened.last)
-        XCTAssertEqual(opened.count, 2)
+        XCTAssertEqual(opened.count, 4)
         XCTAssertEqual((window.nsWindow as? QuietWindow)?.isRaised, true)
+        XCTAssertEqual((window.nsWindow as? QuietWindow)?.minimized, false)
+        XCTAssertNil(MCPBackgroundModeCoordinator.shared.backgroundedWindowID)
         XCTAssertEqual(activations, 1)
         XCTAssertTrue(window.agentModeViewModel.sessions[session.tabID] === session, "The window adopts the same writer")
         XCTAssertEqual(session.draftText, "reply")
@@ -3373,13 +3406,13 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
         }
         let behind = try await send(back)
         XCTAssertEqual([behind.state, behind.front], ["here", "unavailable"])
-        var stale: [NSWindow] = []
+        var stale: [OperatorPresenceCoordinator.Showing] = []
         await router.revealPresence(
             .init(workspaceID: workspaceID, tabID: session.tabID, sessionID: sessionID), isCurrent: { true }, show: { stale.append($0) }
         )
         XCTAssertTrue(stale.isEmpty)
         XCTAssertEqual(window.promptManager.activeComposeTabID, sibling)
-        XCTAssertEqual(opened.count, 2)
+        XCTAssertEqual(opened.count, 4)
         UserDefaults.standard.set([:], forKey: keys[1])
         let none = try await send(back)
         XCTAssertEqual(none.error, "unavailable", "No chat shares presence")

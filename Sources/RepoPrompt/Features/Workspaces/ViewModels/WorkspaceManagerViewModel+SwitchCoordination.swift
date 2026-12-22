@@ -520,7 +520,8 @@ extension WorkspaceManagerViewModel {
     @MainActor
     func requestWorkspaceSwitch(
         to newWorkspace: WorkspaceModel, saveState: Bool = true, reason: String = "userOrInternal", silent: Bool = false,
-        requiresEligibleAgentDestination: Bool = false, agentFolder: DomainWorkspaceAuthorityClient.AgentFolder? = nil
+        requiresEligibleAgentDestination: Bool = false, agentFolder: DomainWorkspaceAuthorityClient.AgentFolder? = nil,
+        isCurrent: (@MainActor () -> Bool)? = nil
     ) async -> WorkspaceSwitchResult {
         func userVisibleWorkspaceSwitchResult(_ result: WorkspaceSwitchResult, blockingOperationID: UUID? = nil) -> WorkspaceSwitchResult {
             silent ? result : self.userVisibleWorkspaceSwitchResult(result, blockingOperationID: blockingOperationID)
@@ -630,7 +631,7 @@ extension WorkspaceManagerViewModel {
             reason: reason,
             operationID: operationID,
             silent: silent,
-            requiresEligibleAgentDestination: requiresEligibleAgentDestination, agentFolder: agentFolder
+            requiresEligibleAgentDestination: requiresEligibleAgentDestination, agentFolder: agentFolder, isCurrent: isCurrent
         )
         let finalResult = await completeWorkspaceSwitchOperation(
             operationID,
@@ -798,7 +799,8 @@ extension WorkspaceManagerViewModel {
         reason: String,
         operationID: UUID,
         silent: Bool,
-        requiresEligibleAgentDestination: Bool, agentFolder: DomainWorkspaceAuthorityClient.AgentFolder?
+        requiresEligibleAgentDestination: Bool, agentFolder: DomainWorkspaceAuthorityClient.AgentFolder?,
+        isCurrent: (@MainActor () -> Bool)?
     ) async -> WorkspaceSwitchResult {
         let activeSessions = activeSessionSnapshot()
         let preservedAgentProvider = agentSwitchSessionProvider.flatMap { provider in
@@ -876,7 +878,7 @@ extension WorkspaceManagerViewModel {
             saveState: saveState,
             reason: reason,
             operationID: operationID,
-            requiresEligibleAgentDestination: requiresEligibleAgentDestination, agentFolder: agentFolder
+            requiresEligibleAgentDestination: requiresEligibleAgentDestination, agentFolder: agentFolder, isCurrent: isCurrent
         )
     }
 

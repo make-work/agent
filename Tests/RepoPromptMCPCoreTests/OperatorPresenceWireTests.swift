@@ -124,6 +124,39 @@ final class OperatorPresenceWireTests: XCTestCase {
         }
     }
 
+    func testEveryReplyShapeSurvivesTheDecoderTheCLIUses() throws {
+        typealias Item = OperatorPresence.Item
+        let id = UUID()
+        func here(_ index: Int, _ wakes: [String], fronted: Bool? = nil) -> Item {
+            .init(index: index, state: "here", counts: .init(wakes: wakes), fronted: fronted)
+        }
+        for (label, results, status) in [
+            ("original successes", [.init(index: 0, state: "here", wake: "started"), .init(index: 1, state: "away", wake: "none")], "ok"),
+            ("original error", [.init(index: 0, error: "not_displayed")], "error"),
+            ("original mix", [.init(index: 0, state: "here", wake: "busy"), .init(index: 1, error: "minimized")], "partial"),
+            ("no chat shares presence", [.init(index: 0, error: "unavailable")], "error"),
+            ("extended mix", [here(0, ["requested"], fronted: true), .init(index: 1, error: "ambiguous")], "partial"),
+            ("aggregate", [here(0, ["requested", "busy", "none"], fronted: true)], "ok")
+        ] as [(String, [Item], String)] {
+            let response = OperatorPresence.Response(requestID: id, results: results)
+            XCTAssertEqual(response.status, status, label)
+            do {
+                let decoded = try JSONDecoder().decode(OperatorPresence.Response.self, from: JSONEncoder().encode(response))
+                XCTAssertEqual(decoded, response, label)
+                XCTAssertEqual(decoded, .init(requestID: id, results: decoded.results), "\(label): the CLI recomputes this")
+            } catch {
+                XCTFail("\(label): \(error)")
+            }
+        }
+        let counts = #""counts":{"applied":1,"requested":0,"busy":1,"none":0,"unavailable":0}"#
+        for invalid in [
+            #"{"index":0,"state":"here","wake":"busy","error":"unavailable",\#(counts)}"#, #"{"index":0,"wake":"busy",\#(counts)}"#,
+            #"{"index":0,"state":"here",\#(counts)}"#, #"{"index":0,"state":"here","wake":"busy","front":"requested"}"#
+        ] {
+            XCTAssertThrowsError(try JSONDecoder().decode(Item.self, from: Data(invalid.utf8)), invalid)
+        }
+    }
+
     func testDedicatedModeAndTicketDenial() throws {
         let extras: [[String]] = [
             [], ["--backend", "app"], ["--backend", "headless"], ["--agents-map-send"], ["--launch-app"], ["--operator-presence"]

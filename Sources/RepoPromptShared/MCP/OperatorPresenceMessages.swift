@@ -167,9 +167,13 @@ package enum OperatorPresence {
             error = try box.decodeIfPresent(String.self, forKey: .error)
             counts = try box.decodeIfPresent(Counts.self, forKey: .counts)
             front = try box.decodeIfPresent(String.self, forKey: .front)
-            guard counts == nil ? front == nil : state != nil, error == nil, wake == counts?.wake,
-                  front.map(["requested", "unavailable"].contains) != false
-            else { throw AgentsMapDirectSend.ValidationError.invalidRequest }
+            // Only a counted item carries the rules of an extended reply. Any other is an original one, or an error.
+            let isValid = if let counts {
+                state != nil && error == nil && wake == counts.wake && front.map(["requested", "unavailable"].contains) != false
+            } else {
+                front == nil
+            }
+            guard isValid else { throw AgentsMapDirectSend.ValidationError.invalidRequest }
         }
 
         /// A busy chat is skipped on purpose. An original reply never reports a missed effect this way.

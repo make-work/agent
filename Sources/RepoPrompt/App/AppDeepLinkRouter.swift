@@ -818,14 +818,15 @@ final class AppDeepLinkRouter {
     /// Shows one exact chat of a project that no window shows. Unlike a link, it never falls back to
     /// another tab, never switches a window that shows something else, and calls `show` only on success.
     func revealPresence(
-        _ route: WorkspaceDeepLinkRoute, isCurrent: @escaping @MainActor () -> Bool, show: @escaping @MainActor (NSWindow) -> Void
+        _ route: WorkspaceDeepLinkRoute, isCurrent: @escaping @MainActor () -> Bool,
+        show: @escaping @MainActor (OperatorPresenceCoordinator.Showing) -> Void
     ) async {
         await routeWorkspace(route, sourceURL: nil, trace: WorkspaceRevealTrace(), revealed: nil, presence: (isCurrent, show))
     }
 
     private func routeWorkspace(
         _ route: WorkspaceDeepLinkRoute, sourceURL: URL?, trace: WorkspaceRevealTrace, revealed: WindowState?,
-        presence: (isCurrent: @MainActor () -> Bool, show: @MainActor (NSWindow) -> Void)? = nil
+        presence: (isCurrent: @MainActor () -> Bool, show: @MainActor (OperatorPresenceCoordinator.Showing) -> Void)? = nil
     ) async {
         trace.mark(.entry, fields: ["immediate": revealed == nil ? 0 : 1])
         var outcome = WorkspaceRevealTrace.Point.stopped
@@ -928,6 +929,8 @@ final class AppDeepLinkRouter {
         claim = claimLink(workspace: workspace, windowID: nil, tabID: route.tabID, sessionID: route.sessionID)
         if case .refused = claim { return }
         if case .selected = claim, await resolve() == nil { return }
+        // A window opened only for this presence reveal, until it has shown the chat.
+        var unshown: WindowState?
         await Self.routeWorkspaceTarget(resolve: { workspace }, matchingWindow: matchingWindow, open: { (workspace: WorkspaceModel) -> WindowState? in
             guard case .absent = claim, !isTaken() else { return nil }
             trace.mark(.openStart)
@@ -954,10 +957,11 @@ final class AppDeepLinkRouter {
                 }
                 trace.mark(.switchStart)
                 let switched = await opened.workspaceManager.requestWorkspaceSwitch(
-                    to: workspace, saveState: true, reason: "workspaceDeepLink", silent: true
+                    to: workspace, saveState: true, reason: "workspaceDeepLink", silent: true, isCurrent: presence?.isCurrent
                 ).didSwitch
                 trace.mark(.switchEnd)
                 guard switched else { return nil }
+                if presence != nil { unshown = opened }
             }
             claimed = true
             return opened
@@ -971,8 +975,14 @@ final class AppDeepLinkRouter {
                     tabID, sessionID: route.sessionID, workspaceID: id, workspaceLink: true,
                     focusIntent: .preservesLiveText, trace: trace, lookupIsCurrent: presence.isCurrent
                 )
-                guard result == .routed, isCurrent(), isShowing(target), displaysRoute(target), let native = target.nsWindow else { return }
-                presence.show(native)
+                guard result == .routed, isCurrent(), isShowing(target), displaysRoute(target) else { return }
+                presence.show(.init(windowID: target.windowID) {
+                    let shared = target.agentModeViewModel.ui.sharedSession
+                    guard isCurrent(), isShowing(target), displaysRoute(target),
+                          shared.readOnly?.tabID != tabID, shared.current?.tabID != tabID else { return nil }
+                    return WindowOperatorPresence.unblocked(target)
+                })
+                unshown = nil
                 outcome = .revealReturned
                 return
             }
@@ -980,6 +990,13 @@ final class AppDeepLinkRouter {
                 Self.reveal(target, trace: trace, immediate: false)
             }
         })
+        // Away can also arrive after the switch commits. Leave the project before giving the window back.
+        if let unshown, !isCurrent(), !windowStatesManager.isTerminating {
+            if isShowing(unshown) {
+                _ = await unshown.workspaceManager.requestExitToEmptyWorkspace(reason: "presenceSuperseded", silent: true)
+            }
+            unshown.discardUnusedNavigationWindow()
+        }
     }
 
     @discardableResult

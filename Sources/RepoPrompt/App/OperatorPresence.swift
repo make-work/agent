@@ -95,6 +95,8 @@ final class OperatorPresenceCoordinator {
         fileprivate var openTabRevision: UInt64?
         /// The last window just left an unproven tab. It counts as open until the first proof settles.
         fileprivate var awaitsFirstProof = false
+        /// A canonical read or commit showed the tab closed. An unread tab is unknown, not closed.
+        fileprivate var isClosed = false
         /// The one unsettled announcement. Withdrawing it does not free the slot; settling does.
         fileprivate(set) var pending: AgentRunDispatchObservation?
 
@@ -273,7 +275,11 @@ final class OperatorPresenceCoordinator {
         guard preferences.enabled else { return }
         switch resolve(sessionID) {
         case .suspended: break
-        case .gone: drop(sessionID)
+        case .gone:
+            if records[sessionID] != nil {
+                drop(sessionID)
+                peerClosed(sessionID)
+            }
         case let .live(carrier):
             if let record = records[sessionID], record.carrier.writer == carrier.writer, record.carrier.endpoint == carrier.endpoint {
                 proveOpenTabIfHidden(record)
@@ -296,8 +302,22 @@ final class OperatorPresenceCoordinator {
         for record in records.values where workspaces.contains(record.carrier.endpoint.workspaceID) && !isPresented(record)
             && !record.carrier.stillCarriesOpenTab(record.openTabRevision ?? 0)
         {
-            endSharing(record)
+            close(record)
             publish(record.sessionID)
+        }
+    }
+
+    private func close(_ record: Record) {
+        endSharing(record)
+        guard !record.isClosed else { return }
+        record.isClosed = true
+        peerClosed(record.sessionID)
+    }
+
+    /// Ends each Here kept only for a parked link to this chat, so a later opt-in cannot revive it.
+    private func peerClosed(_ sessionID: UUID) {
+        for record in records.values where record.parkable.values.contains(where: { $0.targetEndpoint.sessionID == sessionID }) {
+            reconcile(record, keepingResumable: true)
         }
     }
 
@@ -343,7 +363,8 @@ final class OperatorPresenceCoordinator {
         let isOpen = proof.map { $0.isOpen && record.carrier.stillCarriesOpenTab($0.revision) }
         record.openTabRevision = isOpen == true ? proof?.revision : nil
         // Unknown evidence only suppresses. A closed or stashed tab withdraws this Here.
-        if isOpen == false, !isPresented(record) { endSharing(record) }
+        if isOpen == true { record.isClosed = false }
+        if isOpen == false, !isPresented(record) { close(record) }
         return record.openTabRevision != nil
     }
 
@@ -381,11 +402,14 @@ final class OperatorPresenceCoordinator {
         return stored.enabled && participates(record, stored, OperatorPresencePreferences.sessionModes(in: defaults)) && isLive(record)
     }
 
-    /// Participation can change while the state stays Away, so this always publishes. A change that is not
-    /// about this chat only suppresses an Auto Here whose link may still resume.
+    /// Participation can change while the state stays Away, so this always publishes. An Auto Here is only
+    /// suppressed while a parked link may still resume. A change that is not about this chat also allows for
+    /// the gap in which a link is no longer parked but not live yet.
     private func reconcile(_ record: Record, keepingResumable: Bool = false) {
-        let mayResume = keepingResumable && mode(for: record.sessionID) == .auto && preferences.scope == .overseersAndOptedIn
-            && record.parkable.values.contains { hasLivePeer($0) && hasConsent($0) }
+        let mayResume = mode(for: record.sessionID) == .auto && preferences.scope == .overseersAndOptedIn
+            && record.parkable.contains { reference, link in
+                (keepingResumable || isParkedReference(reference, link)) && mayHaveOpenPeer(link) && hasConsent(link)
+            }
         if !participates(record), !mayResume { endSharing(record) }
         publish(record.sessionID)
     }
@@ -423,6 +447,14 @@ final class OperatorPresenceCoordinator {
 
     private func hasLivePeer(_ link: AgentSessionLinkRuntimeBridge.ReferenceBookkeeping) -> Bool {
         records[link.targetEndpoint.sessionID].map { $0.carrier.endpoint == link.targetEndpoint && isLive($0) } == true
+    }
+
+    /// Unlike `hasLivePeer`, this accepts a peer whose writer or tab is unknown for now.
+    private func mayHaveOpenPeer(_ link: AgentSessionLinkRuntimeBridge.ReferenceBookkeeping) -> Bool {
+        guard let peer = records[link.targetEndpoint.sessionID], peer.carrier.endpoint == link.targetEndpoint,
+              isPresented(peer) || !peer.isClosed else { return false }
+        if case .suspended = resolve(peer.sessionID) { return true }
+        return currentCarrier(peer) != nil
     }
 
     private func isParkedReference(
@@ -615,14 +647,20 @@ final class OperatorPresenceCoordinator {
         }
 
         var backgroundProjects: @MainActor () -> Set<UUID> = { Set(WindowStatesManager.shared.backgroundProjects().map(\.id)) }
-        /// Calls `show` only while the opened window displays the exact chat.
+        /// Calls `show` only once a window displays the exact chat.
         var reopen: @MainActor (
-            WorkspaceDeepLinkRoute, _ isCurrent: @escaping @MainActor () -> Bool, _ show: @escaping @MainActor (NSWindow) -> Void
+            WorkspaceDeepLinkRoute, _ isCurrent: @escaping @MainActor () -> Bool, _ show: @escaping @MainActor (Showing) -> Void
         ) async -> Void = { await AppDeepLinkRouter.shared.revealPresence($0, isCurrent: $1, show: $2) }
     }
 
-    /// The one operation behind I'm Back, I'm Away and extended CLI requests. States, idle checks and visible
-    /// windows settle before this returns. The task then finishes hidden chats whose open tab must be read first.
+    /// A window that displayed a chat Back applied to. `window` is nil once it no longer does, or something blocks it.
+    struct Showing {
+        let windowID: Int
+        let window: @MainActor () -> NSWindow?
+    }
+
+    /// The one operation behind I'm Back, I'm Away and extended CLI requests. States and idle checks settle
+    /// before this returns. The task then finishes hidden chats whose open tab must be read first, and Back's windows.
     @discardableResult
     func perform(
         _ state: OperatorPresenceState, announces: Bool = true, presents: Bool = true, on exact: Set<UUID>? = nil
@@ -639,11 +677,13 @@ final class OperatorPresenceCoordinator {
                 outcome.wakes[record.sessionID] = announces ? enqueue(state, isGlobal: exact == nil, record) : "none"
                 shown.append(record)
             } else if participates(record), currentCarrier(record) != nil {
+                // The latest choice wins, whichever proof returns first.
+                record.generation = nextGeneration()
                 unproven.append((record, record.generation, refusal(record)))
             }
         }
-        let presents = presents && state == .here
-        if presents { outcome.fronted = raise(shown) }
+        // The windows' order at the click decides which one ends in front.
+        let order = presents && state == .here ? presentation.ordered() : nil
         return Task { [outcome] in
             var outcome = outcome
             for (record, generation, refusal) in unproven {
@@ -653,7 +693,7 @@ final class OperatorPresenceCoordinator {
                 outcome.wakes[record.sessionID] = announces ? refusal ?? enqueue(state, isGlobal: exact == nil, record) : "none"
                 shown.append(record)
             }
-            if presents { outcome.fronted.formUnion(reopen(shown, activates: outcome.fronted.isEmpty)) }
+            if let order { outcome.fronted = present(shown, order: order) }
             return outcome
         }
     }
@@ -686,30 +726,23 @@ final class OperatorPresenceCoordinator {
         }
     }
 
-    /// Raises each chat's one window from back to front, so the key window ends on top, then activates once.
-    private func raise(_ shown: [Record]) -> Set<UUID> {
-        let order = presentation.ordered()
-        let windows = shown.compactMap { record -> (target: WindowOperatorPresence.Target, window: NSWindow, depth: Int)? in
+    /// Finds each chat's one window and reopens each project that no window shows, once, on its active tab or
+    /// else its first eligible one. All of them are raised together at the end. Returns the chats it chose.
+    private func present(_ shown: [Record], order: [NSWindow]) -> Set<UUID> {
+        /// Any Away since the click ends this. The writer can be briefly unresolved while a window adopts it.
+        func isCurrent(_ record: Record) -> @MainActor () -> Bool {
+            { [weak self, generation = record.generation] in
+                self?.records[record.sessionID] === record && record.generation == generation && record.current == .here
+            }
+        }
+        var fronted = Set<UUID>(), showing: [Showing] = []
+        for record in shown {
             guard let panes = presenters[record.sessionID]?.allObjects, panes.count == 1, panes[0].record === record,
-                  let target = panes[0].target, let window = presentation.window(target) else { return nil }
-            return (target, window, order.firstIndex { $0 === window } ?? .max)
+                  let target = panes[0].target, presentation.window(target) != nil else { continue }
+            let isCurrent = isCurrent(record)
+            showing.append(.init(windowID: target.windowID) { [presentation] in isCurrent() ? presentation.window(target) : nil })
+            fronted.insert(record.sessionID)
         }
-        var fronted = Set<UUID>()
-        var last: NSWindow?
-        for (target, window, _) in windows.sorted(by: { $0.depth > $1.depth }) {
-            if window.isMiniaturized { window.deminiaturize(nil) }
-            guard presentation.window(target) === window else { continue }
-            MCPBackgroundModeCoordinator.shared.clearIfBackgroundedWindow(windowID: target.windowID)
-            window.orderFront(nil)
-            fronted.insert(target.sessionID)
-            last = window
-        }
-        last.map(presentation.activate)
-        return fronted
-    }
-
-    /// Reopens each project that no window shows, once, on its active tab or else its first eligible one.
-    private func reopen(_ shown: [Record], activates: Bool) -> Set<UUID> {
         let projects = presentation.backgroundProjects()
         let hidden = Dictionary(grouping: shown.filter { !isPresented($0) && $0.current == .here }, by: \.carrier.endpoint.workspaceID)
         let chosen = hidden.filter { projects.contains($0.key) }.values.compactMap { records in
@@ -717,26 +750,39 @@ final class OperatorPresenceCoordinator {
             func depth(_ record: Record) -> Int {
                 tabs.firstIndex(of: record.carrier.endpoint.tabID) ?? .max
             }
-            return records.min { depth($0) < depth($1) }.map { (record: $0, generation: $0.generation) }
+            return records.min { depth($0) < depth($1) }.map { (record: $0, isCurrent: isCurrent($0)) }
         }
-        Task {
-            var last: (window: NSWindow, isCurrent: @MainActor () -> Bool)?
-            for (record, generation) in chosen {
+        guard !chosen.isEmpty else {
+            raise(showing, order: order)
+            return fronted
+        }
+        Task { [showing] in
+            var showing = showing
+            for (record, isCurrent) in chosen {
                 let endpoint = record.carrier.endpoint
-                // Any Away since the click ends this. The writer can be briefly unresolved while a window adopts it.
-                let isCurrent: @MainActor () -> Bool = { [weak self] in
-                    self?.records[record.sessionID] === record && record.generation == generation && record.current == .here
-                }
                 await presentation.reopen(
                     .init(workspaceID: endpoint.workspaceID, tabID: endpoint.tabID, sessionID: endpoint.sessionID), isCurrent
-                ) { window in
-                    window.orderFront(nil)
-                    last = (window, isCurrent)
-                }
+                ) { showing.append($0) }
             }
-            if activates, let last, last.isCurrent() { presentation.activate(last.window) }
+            raise(showing, order: order)
         }
-        return Set(chosen.map(\.record.sessionID))
+        return fronted.union(chosen.map(\.record.sessionID))
+    }
+
+    /// Raises what still shows its chat from back to front, so the key window ends on top, then activates once.
+    private func raise(_ showing: [Showing], order: [NSWindow]) {
+        let windows = showing.compactMap { item in
+            item.window().map { window in (item: item, window: window, depth: order.firstIndex { $0 === window } ?? .max) }
+        }
+        var last: NSWindow?
+        for (item, window, _) in windows.sorted(by: { $0.depth > $1.depth }) {
+            if window.isMiniaturized { window.deminiaturize(nil) }
+            guard item.window() === window else { continue }
+            MCPBackgroundModeCoordinator.shared.clearIfBackgroundedWindow(windowID: item.windowID)
+            window.orderFront(nil)
+            last = window
+        }
+        last.map(presentation.activate)
     }
 }
 
@@ -805,10 +851,14 @@ final class WindowOperatorPresence: ObservableObject, OperatorPresenceReading {
     }
 
     fileprivate static func presentable(_ target: Target) -> NSWindow? {
-        guard NSApp?.modalWindow == nil, attached(windowID: target.windowID)?.target == target,
-              let window = WindowStatesManager.shared.indexedRegisteredWindow(withID: target.windowID), let native = window.nsWindow,
-              native.attachedSheet == nil, !window.hasUnfinishedRestoreExecution, !window.workspaceManager.isSwitchingWorkspace
-        else { return nil }
+        guard attached(windowID: target.windowID)?.target == target else { return nil }
+        return WindowStatesManager.shared.indexedRegisteredWindow(withID: target.windowID).flatMap(unblocked)
+    }
+
+    /// The native window, unless raising it now would interrupt something.
+    static func unblocked(_ window: WindowState) -> NSWindow? {
+        guard NSApp?.modalWindow == nil, !window.isClosing, let native = window.nsWindow, native.attachedSheet == nil,
+              !window.hasUnfinishedRestoreExecution, !window.workspaceManager.isSwitchingWorkspace else { return nil }
         return native
     }
 
@@ -883,6 +933,7 @@ final class WindowOperatorPresence: ObservableObject, OperatorPresenceReading {
         index.presenters[sessionID] = nil
         guard let record = index.records[sessionID] else { return }
         record.awaitsFirstProof = record.openTabRevision == nil
+        record.isClosed = false
         index.proveOpenTabIfHidden(record)
     }
 

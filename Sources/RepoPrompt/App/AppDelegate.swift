@@ -427,6 +427,8 @@ final class OperatorPresenceMenuController: NSObject {
     private var statusItem: NSStatusItem?
     private var enabledChanges: AnyCancellable?
     private var lastResult: String?
+    /// Only the newest choice reports. A choice can still be reading hidden tabs when the next one settles.
+    private var lastChoice: UInt64 = 0
 
     init(index: OperatorPresenceCoordinator) {
         self.index = index
@@ -445,8 +447,9 @@ final class OperatorPresenceMenuController: NSObject {
     }
 
     private func setVisible(_ isVisible: Bool) {
-        guard isVisible != (statusItem != nil) else { return }
         lastResult = nil
+        lastChoice += 1
+        guard isVisible != (statusItem != nil) else { return }
         guard isVisible else {
             statusItem.map(NSStatusBar.system.removeStatusItem)
             statusItem = nil
@@ -491,10 +494,12 @@ final class OperatorPresenceMenuController: NSObject {
 
     private func perform(_ state: OperatorPresenceState) {
         let action = index.perform(state)
-        Task {
+        lastChoice += 1
+        Task { [choice = lastChoice] in
             let result = await action.value.summary(state)
-            guard let statusItem else { return }
+            guard choice == lastChoice else { return }
             lastResult = result
+            guard let statusItem else { return }
             statusItem.menu = makeMenu()
             statusItem.button?.toolTip = "Operator Presence: \(result)"
             NSAccessibility.post(element: NSApp as Any, notification: .announcementRequested, userInfo: [.announcement: result])
