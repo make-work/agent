@@ -1,3 +1,4 @@
+import AppKit
 import Darwin
 import Foundation
 import MCP
@@ -2132,6 +2133,149 @@ private final class ExecutionCounter: @unchecked Sendable {
             manager.updateMCPApprovalAttention(service: service, isAppActive: true) { XCTFail("App is active") }
             await service.clearPendingApproval(generation: 1)
             manager.updateMCPApprovalAttention(service: service, isAppActive: false) { XCTFail("Approval already cleared") }
+        }
+
+        @MainActor
+        func testApprovalWithoutVisibleWindowIsRevealedOncePerRequestAndStillDeniedAtItsDeadline() async throws {
+            let manager = makeApprovalAttentionManager()
+            let controller = ServerController(installNetworkCallbacks: false)
+            let changes = AdmissionEvents()
+            let service = MCPService(controller: controller, onPendingApprovalChange: { changes.decide("changed") })
+            await controller.setMCPService(service)
+            await controller.setApprovalCallback { @Sendable client, generation, path in
+                await service.setPendingApprovalForTesting(client, generation: generation, executablePath: path)
+            }
+            let events = AdmissionEvents()
+            var steps: [String] = []
+            var windowIsAlreadyComing = true
+            func update(hasVisibleHost: Bool = false) {
+                manager.updateMCPApprovalReveal(
+                    service: service, hasVisibleHost: hasVisibleHost,
+                    notify: { steps.append("notify") }, withdraw: { steps.append("withdraw") },
+                    reveal: { activate in
+                        guard !windowIsAlreadyComing else { return false }
+                        steps.append(activate ? "reveal and activate" : "reveal")
+                        return true
+                    }
+                )
+            }
+            func pendingGeneration() -> UInt64? {
+                var pending: UInt64?
+                service.withPendingApprovalForAttention { pending = $0 }
+                return pending
+            }
+
+            update()
+            XCTAssertEqual(steps, [], "Nothing to reveal without a request")
+            await controller.test_requestApproval(
+                clientID: "first", approve: { @Sendable in events.decide("first-allowed") },
+                deny: { @Sendable in events.decide("first-denied") }
+            )
+            let first = try XCTUnwrap(pendingGeneration())
+            update()
+            XCTAssertEqual(steps, ["notify"])
+            windowIsAlreadyComing = false
+            update()
+            update()
+            XCTAssertEqual(steps, ["notify", "reveal"])
+            manager.revealWindowForPendingMCPApproval(service: service)
+            update()
+            XCTAssertEqual(steps, ["notify", "reveal", "reveal and activate"], "Only a click may take keyboard focus")
+            XCTAssertEqual(events.decisions, [], "Showing the request never answers it")
+
+            let changesBeforeDeadline = changes.decisions.count
+            await controller.test_timeoutApproval(generation: first)
+            XCTAssertEqual(events.decisions, ["first-denied"])
+            XCTAssertGreaterThan(changes.decisions.count, changesBeforeDeadline, "Clearing must reach the host update")
+            steps = []
+            update()
+            XCTAssertEqual(steps, ["withdraw"])
+            manager.revealWindowForPendingMCPApproval(service: service)
+            update()
+
+            await controller.test_requestApproval(
+                clientID: "second", approve: { @Sendable in events.decide("second-allowed") },
+                deny: { @Sendable in events.decide("second-denied") }
+            )
+            steps = []
+            update(hasVisibleHost: true)
+            XCTAssertEqual(steps, [], "A visible window already shows the card")
+            update()
+            XCTAssertEqual(steps, ["notify", "reveal"], "A click with nothing pending must not let this request take focus")
+            let second = try XCTUnwrap(pendingGeneration())
+            await controller.resolvePendingApproval(allow: false, generation: second)
+            XCTAssertEqual(events.decisions, ["first-denied", "second-denied"])
+        }
+
+        @MainActor
+        func testClickActivatesOnlyTheRequestItWasMadeFor() async {
+            let manager = makeApprovalAttentionManager()
+            let service = MCPService(controller: ServerController(installNetworkCallbacks: false))
+            var activations: [Bool] = []
+            func update() {
+                manager.updateMCPApprovalReveal(
+                    service: service, hasVisibleHost: false, notify: {}, withdraw: {},
+                    reveal: {
+                        activations.append($0)
+                        return true
+                    }
+                )
+            }
+
+            manager.revealWindowForPendingMCPApproval(service: service)
+            await service.setPendingApprovalForTesting("first", generation: 1)
+            update()
+            XCTAssertEqual(activations, [false], "Clicked while nothing was pending")
+
+            manager.revealWindowForPendingMCPApproval(service: service)
+            await service.clearPendingApproval(generation: 1)
+            await service.setPendingApprovalForTesting("second", generation: 2)
+            update()
+            XCTAssertEqual(activations, [false, false], "Clicked for the request this one replaced")
+
+            manager.revealWindowForPendingMCPApproval(service: service)
+            update()
+            XCTAssertEqual(activations, [false, false, true])
+        }
+
+        @MainActor
+        func testPresentingWindowTakesKeyboardFocusOnlyWhenActivating() {
+            final class RecordingWindow: NSWindow {
+                var calls: [String] = []
+                var minimized = false
+                override var isMiniaturized: Bool {
+                    minimized
+                }
+
+                override func deminiaturize(_: Any?) {
+                    calls.append("restore")
+                }
+
+                override func orderFront(_: Any?) {
+                    calls.append("front")
+                }
+
+                override func makeKeyAndOrderFront(_: Any?) {
+                    calls.append("key")
+                }
+            }
+            let window = RecordingWindow(contentRect: .zero, styleMask: .titled, backing: .buffered, defer: true)
+            window.isReleasedWhenClosed = false
+            let activateApp: @MainActor () -> Void = { window.calls.append("activate") }
+
+            MCPBackgroundModeCoordinator.present(window, activate: false, activateApp: activateApp)
+            XCTAssertEqual(window.calls, ["front"])
+            window.calls = []
+            MCPBackgroundModeCoordinator.present(window, activate: true, activateApp: activateApp)
+            XCTAssertEqual(window.calls, ["activate", "key"])
+
+            window.minimized = true
+            window.calls = []
+            MCPBackgroundModeCoordinator.present(window, activate: false, activateApp: activateApp)
+            XCTAssertEqual(window.calls, ["restore"])
+            window.calls = []
+            MCPBackgroundModeCoordinator.present(window, activate: true, activateApp: activateApp)
+            XCTAssertEqual(window.calls, ["activate", "restore", "key"])
         }
 
         @MainActor

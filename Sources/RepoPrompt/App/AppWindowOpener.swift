@@ -46,13 +46,15 @@ final class AppWindowOpener: ObservableObject {
     }
 
     @Published private(set) var pendingDockWindowRequestCount = 0
-    private var queuedURLWindowInFlight = false
+    /// Expires with its intent, so a first window that never arrives cannot block every later request.
+    private var firstWindowDeadline: ContinuousClock.Instant?
     @Published private(set) var pendingURLWindowRequest = false
     private var pendingIntents: [UUID: PendingIntent] = [:]
     var retainingLaunchIntents = false
-    private let clock = ContinuousClock()
+    private let currentTime: () -> ContinuousClock.Instant
 
     private init() {
+        currentTime = { ContinuousClock.now }
         commandCenter = CommandCenterWindowOpener()
     }
 
@@ -65,7 +67,7 @@ final class AppWindowOpener: ObservableObject {
         if pendingRequestCount > 0 { pendingDockWindowRequestCount = 0 }
         if pendingURLWindowRequest {
             pendingURLWindowRequest = false
-            try? self.openMainWindow()
+            openFirstMainWindow()
         }
         for _ in 0 ..< pendingRequestCount {
             try? self.openMainWindow()
@@ -89,24 +91,44 @@ final class AppWindowOpener: ObservableObject {
     }
 
     func requestWindowForQueuedURLs(in manager: WindowStatesManager) {
-        guard !manager.isTerminating,
-              manager.restoreCoordinator.phase != .idle || AppLaunchConfiguration.current.suppressesWindowRestore else { return }
+        guard !manager.pendingURLs.isEmpty else { return }
+        requestFirstMainWindow(in: manager)
+    }
+
+    /// - Returns: `false` when a window already exists or restore may still bring one.
+    @discardableResult
+    func requestFirstMainWindow(in manager: WindowStatesManager) -> Bool {
         // Includes provisional scenes and unclaimed slots, even before the first attachment.
-        requestWindowForQueuedURLs(hasLiveWindows: !manager.routingInventoryComplete || manager.routingSceneCount > 0, hasPendingURLs: !manager.pendingURLs.isEmpty)
+        guard !manager.isTerminating,
+              manager.restoreCoordinator.phase != .idle || AppLaunchConfiguration.current.suppressesWindowRestore,
+              manager.routingInventoryComplete, manager.routingSceneCount == 0 else { return false }
+        requestFirstMainWindow()
+        return true
     }
 
     func requestWindowForQueuedURLs(hasLiveWindows: Bool, hasPendingURLs: Bool) {
-        guard !hasLiveWindows, hasPendingURLs, !queuedURLWindowInFlight else { return }
-        queuedURLWindowInFlight = true
+        guard !hasLiveWindows, hasPendingURLs else { return }
+        requestFirstMainWindow()
+    }
+
+    /// Everything that needs a first window shares one request, and any window that registers
+    /// before it opens satisfies it.
+    func requestFirstMainWindow() {
+        if let firstWindowDeadline, firstWindowDeadline > currentTime() { return }
         if isAvailable {
-            try? openMainWindow()
+            openFirstMainWindow()
         } else {
             pendingURLWindowRequest = true
         }
     }
 
+    private func openFirstMainWindow() {
+        firstWindowDeadline = currentTime().advanced(by: Self.pendingIntentLifetime)
+        do { try openMainWindow() } catch { firstWindowDeadline = nil }
+    }
+
     func mainWindowRegistered() {
-        queuedURLWindowInFlight = false
+        firstWindowDeadline = nil
         if pendingURLWindowRequest { pendingURLWindowRequest = false }
     }
 
@@ -117,7 +139,7 @@ final class AppWindowOpener: ObservableObject {
         // A returning native scene can still arrive while its replacement is opening.
         // Only the fresh request key proves cold origin, even after the slot times out.
         let requestID = UUID()
-        let now = clock.now
+        let now = currentTime()
         // During restore an expired token is still evidence that the scene was issued here.
         if !retainingLaunchIntents {
             pendingIntents = pendingIntents.filter { $0.value.expiresAt.map { $0 > now } ?? true }
@@ -136,7 +158,7 @@ final class AppWindowOpener: ObservableObject {
     func pendingIntent(for key: UUID) -> MainWindowOpenIntent? {
         guard let pending = pendingIntents[key] else { return nil }
         if pending.intent == .empty { return .empty }
-        if let expiry = pending.expiresAt, clock.now >= expiry { return .expiredProgrammatic }
+        if let expiry = pending.expiresAt, currentTime() >= expiry { return .expiredProgrammatic }
         return pending.intent
     }
 
@@ -162,18 +184,31 @@ final class AppWindowOpener: ObservableObject {
     /// Read-only check for any queued, in-flight, or retained main-window request,
     /// including expired or discarded tokens.
     var hasPendingMainWindowRequest: Bool {
-        !pendingIntents.isEmpty || pendingDockWindowRequestCount > 0 || pendingURLWindowRequest || queuedURLWindowInFlight
+        !pendingIntents.isEmpty || pendingDockWindowRequestCount > 0 || pendingURLWindowRequest || firstWindowDeadline != nil
+    }
+
+    /// Expired requests do not count, so a window that never arrived cannot hold back a later one.
+    /// Restores never expire and are gated by the restore phase instead.
+    var isOpeningMainWindow: Bool {
+        let now = currentTime()
+        return pendingDockWindowRequestCount > 0 || pendingURLWindowRequest || pendingIntents.values.contains { pending in
+            pending.intent != .expiredProgrammatic && pending.expiresAt.map { $0 > now } ?? false
+        }
     }
 
     #if DEBUG
-        init(commandCenter: CommandCenterWindowOpener) {
+        init(
+            commandCenter: CommandCenterWindowOpener,
+            currentTime: @escaping () -> ContinuousClock.Instant = { ContinuousClock.now }
+        ) {
             self.commandCenter = commandCenter
+            self.currentTime = currentTime
         }
 
         func resetForTesting() {
             openMainWindowImpl = nil
             pendingDockWindowRequestCount = 0
-            queuedURLWindowInFlight = false
+            firstWindowDeadline = nil
             pendingURLWindowRequest = false
             retainingLaunchIntents = false
             pendingIntents.removeAll()

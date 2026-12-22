@@ -265,6 +265,7 @@ class WindowStatesManager: ObservableObject {
     // The same request can outlive its overlay. Carry only the opt-out to its next host.
     @Published private(set) var mcpApprovalSessionOnlyGeneration: UInt64?
     private var lastAnnouncedMCPApprovalGeneration: UInt64 = 0
+    var mcpApprovalReveal = MCPApprovalReveal()
 
     func setMCPApprovalAlwaysAllow(_ alwaysAllow: Bool, generation: UInt64) {
         if alwaysAllow {
@@ -301,6 +302,7 @@ class WindowStatesManager: ObservableObject {
             if mcpApprovalHostWindowID != host {
                 mcpApprovalHostWindowID = host
             }
+            updateLiveMCPApprovalReveal(hasVisibleHost: host != nil)
             guard let app = NSApp, !app.isActive else { return }
             updateMCPApprovalAttention(
                 service: WindowState.sharedMCPService,
@@ -668,6 +670,7 @@ class WindowStatesManager: ObservableObject {
     private func updateWindowRestoreConsumers() {
         resumeWorkspaceLinkRestoreWaitersIfReady()
         drainPendingLinks()
+        scheduleMCPApprovalHostUpdate()
         let state = computeAgentSessionOversightTopologyState()
         guard state != agentSessionOversightRestoreTopologyState else {
             notifyAgentSessionLinkTopologyChanged()

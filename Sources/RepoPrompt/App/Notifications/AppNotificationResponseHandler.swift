@@ -159,14 +159,25 @@ final class AppNotificationResponseHandler {
 @MainActor
 final class LiveAppNotificationRouter: AppNotificationRouting {
     func openNotificationRoute(_ route: AgentSessionDeepLinkRoute?) async {
+        // Without a session to open, the reason to click may be a connection approval with no window.
+        // Record which one before anything can suspend.
+        if route == nil {
+            WindowStatesManager.shared.revealWindowForPendingMCPApproval(service: WindowState.sharedMCPService)
+        }
         await AppDeepLinkRouter.shared.route(notificationRoute: route)
     }
 }
 
-/// Finds the window whose active workspace owns the session. Never switches workspaces: a live
-/// pending interaction always lives in some window's active workspace.
+/// Finds the window whose active workspace owns the session, or the session's own live writer when no
+/// window presents it. Never switches workspaces or opens a window to apply an action.
 @MainActor
 final class LiveAgentNotificationActionDispatcher: AgentNotificationActionDispatching {
+    private let postFeedback: AppNotificationResponseHandler.FeedbackPoster
+
+    init(postFeedback: @escaping AppNotificationResponseHandler.FeedbackPoster) {
+        self.postFeedback = postFeedback
+    }
+
     func dispatch(
         _ request: AgentNotificationActionRequest,
         route: AgentSessionDeepLinkRoute,
@@ -178,8 +189,22 @@ final class LiveAgentNotificationActionDispatcher: AgentNotificationActionDispat
                 && window.agentModeViewModel.sessions[route.tabID] != nil
         }
         let window = candidates.first { $0.windowID == route.windowID } ?? candidates.first
-        guard let window else { return .windowUnavailable }
-        return AgentNotificationActionResolver.resolve(request, target: window.agentModeViewModel, preferences: preferences)
+        if let window {
+            return AgentNotificationActionResolver.resolve(request, target: window.agentModeViewModel, preferences: preferences)
+        }
+        guard let sessionID = route.sessionID,
+              case let .found(resolved) = RemoteDetachedCanonicalHostResolver.resolveWriter(
+                  sessionID: sessionID, expectedWorkspaceID: route.workspaceID
+              ),
+              let target = DetachedAgentNotificationTarget(resolved, replyWasNotConfirmed: { [postFeedback] in
+                  postFeedback(
+                      "RepoPrompt", DetachedAgentNotificationTarget.unconfirmedReplyMessage, route.withInteractionID(nil)
+                  )
+              })
+        else { return .windowUnavailable }
+        let outcome = AgentNotificationActionResolver.resolve(request, target: target, preferences: preferences)
+        if outcome == .applied { resolved.writer.scope.mcp.handleObservedMCPStateChange(for: resolved.session) }
+        return outcome
     }
 }
 

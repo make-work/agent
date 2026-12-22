@@ -82,7 +82,7 @@ enum AgentNotificationActionResolver {
             )
         case .interaction:
             break
-        case .turnFailed, .chatComplete, .contextBuilderComplete, .feedback:
+        case .turnFailed, .chatComplete, .contextBuilderComplete, .mcpApproval, .feedback:
             return .ineligible
         }
 

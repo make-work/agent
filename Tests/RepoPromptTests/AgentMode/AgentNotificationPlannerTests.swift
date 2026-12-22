@@ -498,6 +498,27 @@ final class AgentNotificationCoordinatorTests: XCTestCase {
         XCTAssertFalse(coordinator.shouldPresentWhileActive(AppNotificationPayload(kind: .interaction, route: route)))
     }
 
+    func testMCPApprovalNotificationCannotDecideAndIsWithdrawn() async throws {
+        let coordinator = makeCoordinator()
+        preferences.currentNotificationPreferences.enabled = false
+        coordinator.postMCPApproval()
+        await coordinator.waitForIdleForTesting()
+        XCTAssertTrue(center.addedRequests.isEmpty)
+
+        preferences.currentNotificationPreferences.enabled = true
+        coordinator.postMCPApproval()
+        await coordinator.waitForIdleForTesting()
+        let request = try XCTUnwrap(center.delivered[AppNotificationIdentifier.mcpApproval])
+        XCTAssertNil(request.categoryIdentifier, "No category means no action buttons")
+        XCTAssertNil(request.payload?.route)
+        XCTAssertTrue(coordinator.shouldPresentWhileActive(request.payload))
+
+        coordinator.postMCPApproval()
+        coordinator.withdrawMCPApproval()
+        await coordinator.waitForIdleForTesting()
+        XCTAssertNil(center.delivered[AppNotificationIdentifier.mcpApproval])
+    }
+
     func testFailedAddIsRetriedOnTheNextPass() async {
         let coordinator = makeCoordinator()
         let interactionID = UUID()

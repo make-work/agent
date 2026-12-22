@@ -2764,6 +2764,154 @@ final class AppDomainRuntimeCompositionTests: XCTestCase {
         XCTAssertFalse(WindowRemoteAgentControlService.hasActiveRetainedCodexRun())
     }
 
+    /// A live host that no window presents, as left behind when its last window closes.
+    @MainActor
+    private func makeDetachedNotificationFixture() async throws -> (
+        fixture: VisibleHostPreparationFixture, host: AgentSessionRuntimeHost,
+        session: AgentTabSession, command: AgentSessionRuntimeStore.Command, route: AgentSessionDeepLinkRoute
+    ) {
+        let sessionID = UUID()
+        let fixture = try await makeVisibleHostPreparationFixture(activeSessionID: sessionID)
+        let tab = try XCTUnwrap(fixture.workspace.composeTabs.first)
+        let host = try await WindowStateCompositionFactory.prepareVisibleAgentHost(
+            workspace: fixture.workspace, owner: fixture.owner, activations: fixture.activations,
+            resources: fixture.resources, apiSettings: fixture.apiSettings,
+            settingsStore: fixture.settingsStore, runtime: fixture.runtime
+        ) { host, roots in
+            try await self.installTestVisibleExecution(
+                host, roots: roots, settings: fixture.settingsStore, service: fixture.mcpService,
+                suppressesSessionPersistence: true
+            )
+        }
+        host.scope.retainExecutableHost()
+        addTeardownBlock { @MainActor in await self.retireVisibleHost(host) }
+        let (session, command, _) = try await bindAgentRun(
+            host: host, tab: tab, sessionID: sessionID, workspaceID: fixture.workspace.id
+        )
+        addTeardownBlock { @MainActor in
+            session.runState = .idle
+            session.isDirty = false
+        }
+        session.selectedAgent = .codexExec
+        let route = AgentSessionDeepLinkRoute(
+            windowID: host.routeID, workspaceID: fixture.workspace.id, tabID: tab.id, sessionID: sessionID
+        )
+        return (fixture, host, session, command, route)
+    }
+
+    /// The action exactly as a notification posted for the session's current interaction carries it.
+    @MainActor
+    private func notificationRequest(
+        _ action: AgentNotificationActionIdentity, for session: AgentTabSession, text: String? = nil
+    ) throws -> AgentNotificationActionRequest {
+        let live = try XCTUnwrap(AgentPendingInteractionDescriptor.make(from: session))
+        return .init(
+            notificationKind: .interaction, tabID: session.tabID, sessionID: session.activeAgentSessionID,
+            interaction: .init(id: live.id, kind: live.kind, fingerprint: live.fingerprint),
+            action: action, userText: text
+        )
+    }
+
+    @MainActor
+    func testLinkMetadataFollowsWorkspaceChangesWithoutAnyWindow() async throws {
+        let (fixture, host, _, _, _) = try await makeDetachedNotificationFixture()
+        let activation = try XCTUnwrap(host.workspaceActivation)
+        XCTAssertFalse(WindowStatesManager.shared.allWindows.contains {
+            $0.workspaceManager.activeWorkspace?.id == fixture.workspace.id
+        })
+        AppDomainRuntimeComposition.shared.workspaceCatalogStore(for: fixture.runtime).start()
+
+        let renamed = await fixture.authority.updateMetadata(
+            workspaceID: fixture.workspace.id, patch: .init(name: .set("Renamed without windows"))
+        )
+        XCTAssertEqual(renamed.disposition, .applied)
+        try await AsyncTestWait.waitUntil("detached host received the rename") {
+            activation.oversightWorkspaceName == "Renamed without windows"
+        }
+    }
+
+    @MainActor
+    func testNotificationActionsReachDetachedSessionOnlyForTheExactInteraction() async throws {
+        let (_, _, session, _, route) = try await makeDetachedNotificationFixture()
+        let dispatcher = LiveAgentNotificationActionDispatcher(postFeedback: { _, _, _ in })
+        func dispatch(
+            _ request: AgentNotificationActionRequest, route target: AgentSessionDeepLinkRoute? = nil,
+            preferences: NotificationPreferences = .defaults
+        ) -> AgentNotificationActionOutcome {
+            dispatcher.dispatch(request, route: target ?? route, preferences: preferences)
+        }
+        func enqueueApproval() -> AgentApprovalRequest {
+            let approval = AgentApprovalRequest(
+                requestID: .acp(UUID().uuidString), method: "session/request_permission", kind: .commandExecution,
+                threadID: "thread", turnID: "turn", itemID: "item", command: "swift test", plainApproveAvailable: true
+            )
+            session.enqueuePendingApproval(approval)
+            session.runState = .waitingForApproval
+            return approval
+        }
+
+        let first = enqueueApproval()
+        let approveFirst = try notificationRequest(.approve, for: session)
+
+        var approvalsOff = NotificationPreferences.defaults
+        approvalsOff.approveFromNotifications = false
+        XCTAssertEqual(dispatch(approveFirst, preferences: approvalsOff), .ineligible)
+        let unknown = AgentSessionDeepLinkRoute(workspaceID: route.workspaceID, tabID: route.tabID, sessionID: UUID())
+        XCTAssertEqual(dispatch(approveFirst, route: unknown), .windowUnavailable)
+        let otherWorkspace = AgentSessionDeepLinkRoute(workspaceID: UUID(), tabID: route.tabID, sessionID: route.sessionID)
+        XCTAssertEqual(dispatch(approveFirst, route: otherWorkspace), .windowUnavailable)
+        XCTAssertEqual(session.pendingApproval?.id, first.id, "Refused actions leave the request pending")
+
+        XCTAssertEqual(dispatch(approveFirst), .applied)
+        XCTAssertNil(session.pendingApproval)
+
+        // The same button pressed again must not answer the request that came next.
+        let second = enqueueApproval()
+        XCTAssertEqual(dispatch(approveFirst), .stale)
+        XCTAssertEqual(session.pendingApproval?.id, second.id)
+        XCTAssertEqual(try dispatch(notificationRequest(.decline, for: session)), .applied)
+        XCTAssertNil(session.pendingApproval)
+    }
+
+    @MainActor
+    func testNotificationReplyReachesDetachedInstructionWaitOrReportsThatItDidNot() async throws {
+        let (_, host, session, command, route) = try await makeDetachedNotificationFixture()
+        let links = try XCTUnwrap(host.scope.linkExecution)
+        let attempt = session.beginRunAttempt(source: "detached notification reply")
+        defer { _ = session.endRunAttempt(ifCurrent: attempt, source: "detached notification reply") }
+        var feedback: [String] = []
+        let dispatcher = LiveAgentNotificationActionDispatcher(postFeedback: { _, body, _ in feedback.append(body) })
+
+        func beginWait() async throws -> Task<RepoPromptAgentRuntime.UserInstructionResponse, Error> {
+            let waitID = UUID()
+            let waiter = Task { @MainActor in
+                try await links.waitForInstruction(command: command, waitID: waitID, prompt: "Next?", timeoutSeconds: nil)
+            }
+            try await AsyncTestWait.waitUntil("instruction wait installed") {
+                session.instructionWaitID == waitID && session.instructionContinuation != nil
+            }
+            return waiter
+        }
+
+        let answered = try await beginWait()
+        let reply = try notificationRequest(.reply, for: session, text: "run the tests")
+        XCTAssertEqual(dispatcher.dispatch(reply, route: route, preferences: .defaults), .applied)
+        let delivered = try await answered.value
+        XCTAssertEqual(delivered.text, "run the tests")
+        XCTAssertEqual(feedback, [])
+
+        // The next wait replaces the one the user answered before the reply can be delivered.
+        let cancelled = try await beginWait()
+        let late = try notificationRequest(.reply, for: session, text: "too late")
+        XCTAssertEqual(dispatcher.dispatch(late, route: route, preferences: .defaults), .applied)
+        AgentSessionInteractionRuntime.cancelPendingInstruction(for: session)
+        try await AsyncTestWait.waitUntil("unconfirmed reply reported") {
+            feedback == [DetachedAgentNotificationTarget.unconfirmedReplyMessage]
+        }
+        XCTAssertFalse(session.items.contains { $0.kind == .user && $0.text == "too late" })
+        _ = await cancelled.result
+    }
+
     @MainActor
     func testDetachedCanonicalHostRemoteSnapshotBootstrapReadHistoryAndGatewayEvents() async throws {
         let sessionID = UUID()

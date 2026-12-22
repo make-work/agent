@@ -47,7 +47,7 @@ actor MCPService: Sendable {
     private var isRunning = false
     private var diagnostics = MCPDiagnostics()
     private let pendingApproval = OSAllocatedUnfairLock(initialState: PendingApproval?.none)
-    private let onPendingApproval: @Sendable () -> Void
+    private let onPendingApprovalChange: @Sendable () -> Void
 
     private func snapshot() -> Snapshot {
         let pending = pendingApproval.withLock { $0 }
@@ -156,7 +156,7 @@ actor MCPService: Sendable {
     /// ──────────────────────────────────────────────
     init(
         controller: ServerController = .shared,
-        onPendingApproval: @escaping @Sendable () -> Void = {},
+        onPendingApprovalChange: @escaping @Sendable () -> Void = {},
         hostBootstrapOperation: @escaping @Sendable () async -> Void = {
             // One-time Codex migration: no-op when the RepoPrompt entry or config file is missing.
             _ = MCPIntegrationHelper.ensureCodexToolTimeout()
@@ -169,7 +169,7 @@ actor MCPService: Sendable {
         }
     ) {
         self.controller = controller
-        self.onPendingApproval = onPendingApproval
+        self.onPendingApprovalChange = onPendingApprovalChange
         self.hostBootstrapOperation = hostBootstrapOperation
         self.controllerStartOperation = controllerStartOperation
         self.controllerFullShutdownOperation = controllerFullShutdownOperation
@@ -410,7 +410,10 @@ actor MCPService: Sendable {
             pending = nil
             return true
         }
-        if removed { yieldState() }
+        if removed {
+            yieldState()
+            onPendingApprovalChange()
+        }
         return removed
     }
 
@@ -418,7 +421,7 @@ actor MCPService: Sendable {
     private func setPendingApproval(_ clientID: String?, generation: UInt64, executablePath: String?) {
         mcpServiceLog("Setting pending approval for client: \(clientID ?? "nil")")
         publishPendingApproval(clientID, generation: generation, executablePath: executablePath)
-        if clientID != nil { onPendingApproval() }
+        onPendingApprovalChange()
     }
 
     private func publishPendingApproval(_ clientID: String?, generation: UInt64?, executablePath: String?) {

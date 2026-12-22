@@ -357,9 +357,7 @@ enum WindowStateCompositionFactory {
                 workspaceManager: workspaceManager,
                 client: $0,
                 catalogStore: workspaceCatalogStore
-            ) { records in
-                WindowStatesManager.shared.publishCanonicalOversightMetadata(records)
-            }
+            )
         }
         if let bridge = domainWorkspacePresentationBridge {
             // Weak captures: the Bridge already holds the manager weakly; no retain cycle or new owner.

@@ -431,6 +431,12 @@ extension WindowStatesManager: AgentSessionLinkEndpointHost, PreparedAgentSessio
         return runtime
     }
 
+    var oversightMetadataWorkspaceIDs: Set<UUID> {
+        Set(agentRuntimeStore.retainedExecutionHosts.compactMap { host in
+            host.workspaceActivation.flatMap { $0.isCurrent ? $0.key.owner.workspaceID : nil }
+        })
+    }
+
     func publishCanonicalOversightMetadata(_ records: [DomainWorkspaceSnapshot]) {
         guard !records.isEmpty, !isTerminating else { return }
         let byWorkspace = Dictionary(records.map { ($0.document.workspaceID, $0) }, uniquingKeysWith: { first, _ in first })

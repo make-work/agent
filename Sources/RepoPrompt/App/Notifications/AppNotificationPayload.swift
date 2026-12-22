@@ -7,6 +7,8 @@ enum AppNotificationKind: String, CaseIterable {
     case turnFailed = "turn_failed"
     case chatComplete = "chat_complete"
     case contextBuilderComplete = "context_builder_complete"
+    /// A client is waiting for connection approval and no window can show the card.
+    case mcpApproval = "mcp_approval"
     case feedback
 }
 
@@ -154,6 +156,9 @@ enum AppNotificationIdentifier {
     static func turnFailed(tabID: UUID) -> String {
         "rp.agent.failure.\(tabID.uuidString)"
     }
+
+    /// One at a time, matching the single active approval.
+    static let mcpApproval = "rp.mcp.approval"
 
     static func feedback(_ id: UUID) -> String {
         "rp.feedback.\(id.uuidString)"

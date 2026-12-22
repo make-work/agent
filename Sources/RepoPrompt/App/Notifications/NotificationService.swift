@@ -32,7 +32,9 @@ final class NotificationService: NSObject {
 
     private lazy var responseHandler = AppNotificationResponseHandler(
         router: LiveAppNotificationRouter(),
-        dispatcher: LiveAgentNotificationActionDispatcher(),
+        dispatcher: LiveAgentNotificationActionDispatcher(postFeedback: { [unowned self] title, body, route in
+            agentNotifications.postFeedback(title: title, body: body, route: route)
+        }),
         preferences: GlobalSettingsStore.shared,
         postFeedback: { [unowned self] title, body, route in
             agentNotifications.postFeedback(title: title, body: body, route: route)
