@@ -57,13 +57,13 @@ private actor AutoWakeCatalogAuthorityGate {
 @MainActor
 func displayOperatorPresence(
     _ session: AgentTabSession, _ endpoint: DomainAgentSessionLinkEndpointIdentity, _ runtime: AgentSessionLinkExecutionRuntime,
-    in test: XCTestCase, mode: String? = "on", announcesAway: Bool = false, now: @escaping () -> ContinuousClock.Instant = { .now },
+    in test: XCTestCase, suite: String = "OperatorPresence-\(UUID().uuidString)", mode: String? = "on", announcesAway: Bool = false,
+    now: @escaping () -> ContinuousClock.Instant = { .now },
     sleep: @escaping @Sendable (ContinuousClock.Instant) async throws -> Void = { try await ContinuousClock().sleep(until: $0) },
     grantCommit: @escaping @MainActor (DomainAgentSessionLinkEndpointIdentity) async -> DomainAgentSessionLinkOutboundCommit = { _ in
         .init(records: [], scopeConsent: nil, now: { .now })
     }
 ) throws -> (index: OperatorPresenceCoordinator, presence: WindowOperatorPresence) {
-    let suite = "OperatorPresence-\(UUID().uuidString)"
     let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
     defaults.set(true, forKey: SettingKeys.agentModeOperatorPresenceEnabled)
     defaults.set(announcesAway, forKey: OperatorPresencePreferences.announcesAwayKey)
@@ -5224,6 +5224,35 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
         XCTAssertEqual(release(turn), "input")
     }
 
+    func testStoredChoicesWrittenThroughAnotherDefaultsInstanceStopTheNextHandoff() async throws {
+        let owner = WindowStatesManager.makeForTesting(
+            windowSessionFileURL: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        )
+        for stored in ["off", 17] as [Any] {
+            let f = try fixture()
+            let suite = "OperatorPresence-\(UUID().uuidString)"
+            let other = try XCTUnwrap(UserDefaults(suiteName: suite))
+            let (index, presence) = try displayOperatorPresence(f.session, f.endpoint, f.runtime, in: self, suite: suite)
+            index.start(in: owner)
+            defer {
+                other.set(false, forKey: SettingKeys.agentModeOperatorPresenceEnabled)
+                index.preferencesChanged()
+            }
+            presence.setHere(true)
+            let proof = await f.runtime.agentSessionLinkProveProviderInput(for: f.session, claim: nil)
+            func sample() -> String {
+                f.runtime.agentSessionLinkHandoffProviderInput(for: f.session, dispatchID: .codexNativeSend(UUID()), claim: nil, proof: proof)
+                    .text("sample")
+            }
+            XCTAssertEqual(sample(), #"<operator_presence state="here" />"# + "\nsample")
+            let map = [f.endpoint.sessionID.uuidString: stored]
+            other.set(map, forKey: OperatorPresencePreferences.sessionModesKey)
+            try await AsyncTestWait.waitUntil("\(stored) stops sharing") { @MainActor in sample() == "sample" }
+            XCTAssertEqual(presence.state, "away")
+            XCTAssertEqual(other.dictionary(forKey: OperatorPresencePreferences.sessionModesKey) as NSDictionary?, map as NSDictionary)
+        }
+    }
+
     func testOperatorPresenceAutoFollowsOnlyALiveOutboundGrant() async throws {
         let f = try fixture()
         let target = AgentSessionLinkIdentityTestSupport.endpoint(sessionID: UUID())
@@ -5253,13 +5282,13 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
     }
 
     func testAutomaticAwayAnnouncesOneGenuineExpiryAndNothingElse() async throws {
-        enum Case: CaseIterable { case idle, detached, optionOff, drafting, draftedLate, paused, asleep, woke, pausedInFlight, optedOut, returned }
+        enum Case: CaseIterable { case idle, detached, optionOff, drafting, draftedLate, paused, unpausedLate, enabledLate, asleep, woke, pausedInFlight, optedOut, returned }
         let settings = GlobalSettingsStore.shared
         let previous = settings.scalarPreferences.agentMode?.automaticWakesPaused
         defer { settings.updateAgentModeScalar(commit: false) { $0.automaticWakesPaused = previous } }
         for scenario in Case.allCases {
-            settings.setAutomaticWakesPaused(scenario == .paused, commit: false)
-            let delivers = scenario == .idle || scenario == .detached
+            settings.setAutomaticWakesPaused(scenario == .paused || scenario == .unpausedLate, commit: false)
+            var delivers = scenario == .idle || scenario == .detached
             var now = ContinuousClock.now
             let expiry = AsyncStream<Void>.makeStream()
             var starts = 0
@@ -5267,7 +5296,7 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
             defer { control = nil }
             let f = try fixture(start: { session, _, recorder in
                 starts += 1
-                XCTAssertEqual(recorder?.dispatchObservation?.announcement?.origin, .inactivity(minutes: 25))
+                XCTAssertEqual(recorder?.dispatchObservation?.announcement?.origin, scenario == .unpausedLate ? .window : .inactivity(minutes: 25))
                 if scenario == .pausedInFlight { control?.index.automaticWakePauseChanged(true) }
                 if scenario == .optedOut { control?.presence.setMode(.off) }
                 if scenario == .returned { control?.presence.setHere(true) }
@@ -5281,8 +5310,10 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
                 recorder?.recordAccepted()
                 recorder?.dispatchObservation?.confirmDispatch()
             })
+            let suite = "OperatorPresence-\(UUID().uuidString)"
             control = try displayOperatorPresence(
-                f.session, f.endpoint, f.runtime, in: self, announcesAway: scenario != .optionOff, now: { now },
+                f.session, f.endpoint, f.runtime, in: self, suite: suite,
+                announcesAway: scenario != .optionOff && scenario != .enabledLate, now: { now },
                 sleep: { _ in
                     for await _ in expiry.stream {
                         return
@@ -5301,6 +5332,15 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
                 XCTAssertNil(presence.remaining, "The late blocker settles this expiry silently")
             }
             if scenario == .woke { index.systemSleepChanged(false) }
+            if scenario == .unpausedLate {
+                now += .seconds(1)
+                settings.setAutomaticWakesPaused(false, commit: false)
+                index.automaticWakePauseChanged(false)
+            }
+            if scenario == .enabledLate {
+                UserDefaults(suiteName: suite)?.set(true, forKey: OperatorPresencePreferences.announcesAwayKey)
+                index.preferencesChanged()
+            }
             expiry.continuation.yield()
             try await AsyncTestWait.waitUntil("\(scenario) settles") { @MainActor in
                 (presence.remaining == nil || scenario == .returned && starts == 1)
@@ -5309,6 +5349,11 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
             XCTAssertEqual(presence.state, scenario == .returned ? "here" : "away")
             XCTAssertEqual(starts, [.idle, .detached, .pausedInFlight, .optedOut, .returned].contains(scenario) ? 1 : 0, "\(scenario)")
             XCTAssertEqual(f.session.items.map(\.operatorPresenceLabel), delivers ? ["Away · Inactive for 25 min"] : [])
+            guard scenario == .unpausedLate else { continue }
+            delivers = true
+            let explicit = await presence.beginAnnouncement(.away)()
+            XCTAssertEqual(explicit, "started", "An explicit announcement still works")
+            XCTAssertEqual(starts, 1)
         }
     }
 

@@ -150,7 +150,8 @@ final class OperatorPresenceCoordinator {
 
     func start(in manager: WindowStatesManager) {
         self.manager = manager
-        preferenceChanges = NotificationCenter.default.publisher(for: UserDefaults.didChangeNotification, object: defaults)
+        // Another `UserDefaults` instance can write the same suite, so this cannot filter by object.
+        preferenceChanges = NotificationCenter.default.publisher(for: UserDefaults.didChangeNotification)
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in MainActor.assumeIsolated { self?.preferencesChanged() } }
         if preferences.enabled { activate() }
@@ -264,9 +265,10 @@ final class OperatorPresenceCoordinator {
     }
 
     /// A committed stash or close ends a hidden Here, so reopening that tab cannot revive it.
+    /// With no earlier read to defend, the committed tabs decide.
     func committedTabsChanged(in workspaces: Set<UUID>) {
         for record in records.values where workspaces.contains(record.carrier.endpoint.workspaceID) && !isPresented(record)
-            && record.openTabRevision.map(record.carrier.stillCarriesOpenTab) == false
+            && !record.carrier.stillCarriesOpenTab(record.openTabRevision ?? 0)
         {
             endSharing(record)
             publish(record.sessionID)
@@ -367,7 +369,7 @@ final class OperatorPresenceCoordinator {
                 // After a gap, Here survives only if the same saved link resumed. A new link starts Away.
                 let saved = Set(record.parkable.values.compactMap(\.token))
                 if !participates(record), saved.isDisjoint(with: links.values.compactMap(\.token)) { endSharing(record) }
-                record.parkable = links
+                record.parkable = links.merging(record.parkable.filter(isParkedReference)) { live, _ in live }
             }
             record.role = commit
             reconcile(record)
@@ -379,13 +381,18 @@ final class OperatorPresenceCoordinator {
     private func isParked(
         _ reference: DomainAgentSessionLinkReference, _ link: AgentSessionLinkRuntimeBridge.ReferenceBookkeeping
     ) -> Bool {
-        let bridge = AgentSessionLinkRuntimeBridge.shared
         let peer = link.targetEndpoint
-        guard let token = link.token, let generation = link.assertionGeneration,
-              bridge.launchCoordinator?.parkedReference(for: link.pair, token: token, assertedAt: generation) == reference,
-              let lane = records[peer.sessionID], lane.carrier.endpoint == peer, isLive(lane)
+        guard isParkedReference(reference, link), let lane = records[peer.sessionID], lane.carrier.endpoint == peer, isLive(lane)
         else { return false }
         return hasConsent(link)
+    }
+
+    private func isParkedReference(
+        _ reference: DomainAgentSessionLinkReference, _ link: AgentSessionLinkRuntimeBridge.ReferenceBookkeeping
+    ) -> Bool {
+        guard let token = link.token, let generation = link.assertionGeneration else { return false }
+        return AgentSessionLinkRuntimeBridge.shared.launchCoordinator?
+            .parkedReference(for: link.pair, token: token, assertedAt: generation) == reference
     }
 
     private func hasConsent(_ link: AgentSessionLinkRuntimeBridge.ReferenceBookkeeping) -> Bool {
@@ -468,8 +475,11 @@ final class OperatorPresenceCoordinator {
         if !asleep { records.values.forEach { settleIfOverdue($0) } }
     }
 
+    /// A deadline that passed while paused stays silent, even if its sleeper has not fired yet.
     func automaticWakePauseChanged(_ paused: Bool) {
-        if paused { records.values.forEach(withdrawAutomatic) }
+        for record in records.values {
+            if paused { withdrawAutomatic(record) } else { settleIfOverdue(record) }
+        }
     }
 
     private func withdrawAutomatic(_ record: Record) {
