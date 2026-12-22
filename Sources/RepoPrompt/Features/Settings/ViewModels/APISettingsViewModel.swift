@@ -577,6 +577,13 @@ public class APISettingsViewModel: ObservableObject {
             }
         }
         .store(in: &cliConnectionCancellables)
+
+        NotificationCenter.default.publisher(for: .claudeCodeDiscoveredModelsChanged)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                Task { [weak self] in await self?.updateAvailableModels() }
+            }
+            .store(in: &cliConnectionCancellables)
     }
 
     func applyAuthoritativeCodexDisconnectedState() {
