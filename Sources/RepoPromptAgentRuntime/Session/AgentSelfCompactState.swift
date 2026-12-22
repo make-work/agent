@@ -504,21 +504,13 @@ package struct AgentSelfCompactState: Codable, Equatable {
 }
 
 private extension AgentTranscriptTurn {
-    /// The next user row closes a turn without recording how its run ended. Its conclusion does:
-    /// that is set only when the reply was the last thing in the turn, never after an error.
+    /// A stopped or failed turn can hold a partial reply, so only a recorded completion counts.
+    /// A local row can also sit in a completed turn, so a reply must be there too. The conclusion
+    /// covers compacted turns, whose rows may be gone.
     var endedWithReply: Bool {
-        guard completedAt != nil else { return false }
-        switch terminalState {
-        case nil:
-            return conclusionActivityID != nil
-        case .completed:
-            // A host notice can follow the reply and clear the conclusion.
-            return conclusionActivityID != nil || responseSpans.contains { span in
-                span.activities.contains { $0.itemKind == .assistant || $0.itemKind == .assistantInline }
-            }
-        default:
-            return false
-        }
+        terminalState == .completed && (conclusionActivityID != nil || responseSpans.contains { span in
+            span.activities.contains { $0.itemKind == .assistant || $0.itemKind == .assistantInline }
+        })
     }
 }
 

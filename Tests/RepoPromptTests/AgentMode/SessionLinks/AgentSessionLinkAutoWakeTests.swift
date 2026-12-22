@@ -694,6 +694,68 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
         XCTAssertEqual(session.selfCompactState, settled)
     }
 
+    func testFailedSendKeepsWhatTheEarlierTurnProvedAboutSelfCompaction() async throws {
+        for stopsMidReply in [true, false] {
+            let (host, f, resources, provider, _, _, _) = try await hostStartupFixture()
+            let session = f.session
+            provider.usesDefaultNormalizer = true
+            // The scripted server sends "Ordinary check-in", then holds the turn open when deferring.
+            provider.environment["ACP_QUIET_SELF_NOOP"] = "1"
+            if stopsMidReply { provider.environment["ACP_DEFER_PROMPTS"] = "1" }
+            session.selfCompactState = .init(latest: .malformedRecovery())
+
+            func send(_ prompt: String) async throws -> Task<Void, Never> {
+                let row = AgentChatItem.user(prompt, sequenceIndex: session.nextSequenceIndex)
+                session.appendItem(row)
+                let outcome = AgentRunStartOutcomeRecorder()
+                _ = try await host.scope.startup.start(
+                    session: session, initialMessage: prompt, directStartOptions: .init(initialUserItemID: row.id), startOutcome: outcome,
+                    claudeCoordinator: host.claudeCoordinator, links: f.runtime,
+                    environment: host.makeStartupEnvironment(resources: resources)
+                )
+                XCTAssertTrue(outcome.outcome.didStart)
+                let producer = try XCTUnwrap(session.agentTask)
+                _ = try await routeScriptedHostProvider(session)
+                return producer
+            }
+
+            let first = try await send("Carry on")
+            if stopsMidReply {
+                try await AsyncTestWait.waitUntil("partial reply arrives") {
+                    session.items.contains { $0.kind == .assistant && $0.text.contains("Ordinary check-in") }
+                }
+                await host.scope.execution?.cancelRun(tabID: session.tabID, session: session, completion: .terminalTeardownCompleted)
+            }
+            await first.value
+            XCTAssertEqual(session.runState, stopsMidReply ? .cancelled : .completed)
+            XCTAssertTrue(session.items.contains { $0.kind == .assistant && $0.text.contains("Ordinary check-in") })
+            if !stopsMidReply {
+                session.appendItem(.system("A host notice after the reply", sequenceIndex: session.nextSequenceIndex))
+            }
+
+            provider.environment["ACP_DEFER_PROMPTS"] = nil
+            provider.environment["ACP_FAIL_METHOD"] = "session/prompt"
+            // Force the second send through a fresh process so it sees the failing environment.
+            await session.acpController?.shutdown()
+            session.acpController = nil
+            try await (send("Try again")).value
+            try await AsyncTestWait.waitUntil("failed send settles") {
+                session.agentTask == nil && !session.terminalCommitInProgress
+            }
+
+            XCTAssertEqual(session.runState, .failed)
+            XCTAssertEqual(session.transcript.turns.count, 2)
+            XCTAssertEqual(session.transcript.turns.first?.terminalState, stopsMidReply ? .cancelled : .completed)
+            if stopsMidReply {
+                XCTAssertEqual(host.scope.handoff.providerSwitchTransitionAdmission(session), .hard("pending_self_compact"))
+            } else {
+                try await AsyncTestWait.waitUntil("provider switch clears once the failed send settles") {
+                    host.scope.handoff.providerSwitchTransitionAdmission(session) == .clear
+                }
+            }
+        }
+    }
+
     func testCanonicalProviderSwitchSummarySettlesWithoutPresenter() async throws {
         let (host, fixture, _, provider, _, _, _) = try await hostStartupFixture(
             canonicalWorkspace: true, boundCanonicalCarrier: true, canonicalInput: true

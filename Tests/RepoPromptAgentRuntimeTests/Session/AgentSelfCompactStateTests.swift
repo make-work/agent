@@ -348,18 +348,26 @@ final class AgentSelfCompactStateTests: XCTestCase {
         XCTAssertEqual(retry.reserve(note: "exact body", idempotencyKey: "same", maximumNoteUTF8Bytes: AgentSessionSelfCompactNotePolicy.fallbackMaximumUTF8Bytes), .duplicate(attempt.id))
     }
 
-    /// Offsets are seconds from the settlement.
     private static let settledAt = Date(timeIntervalSince1970: 1_762_100_000)
+    /// Rows added by one refresh, and the run state it saw. Offsets are seconds from the settlement.
+    private typealias Refresh = (rows: [(TimeInterval, AgentChatItemKind)], state: AgentSessionRunState?)
 
-    private static func transcript(
-        _ rows: [(offset: TimeInterval, kind: AgentChatItemKind)], _ state: AgentSessionRunState
-    ) -> AgentTranscript {
-        AgentTranscriptIO.buildTranscript(from: rows.enumerated().map { index, row in
-            AgentChatItem(
-                timestamp: settledAt.addingTimeInterval(row.offset), kind: row.kind,
-                text: "row \(index)", sequenceIndex: index
+    /// Refreshes the way a live session does: every source row again, against the previous transcript.
+    private static func transcript(_ refreshes: Refresh...) -> AgentTranscript {
+        var items: [AgentChatItem] = []
+        var transcript = AgentTranscript.empty
+        for refresh in refreshes {
+            for (offset, kind) in refresh.rows {
+                items.append(.init(
+                    timestamp: settledAt.addingTimeInterval(offset), kind: kind,
+                    text: "row \(items.count)", sequenceIndex: items.count
+                ))
+            }
+            transcript = AgentTranscriptIO.rebuiltTranscriptPreservingCompactedPrefix(
+                existingTranscript: transcript, workingItems: items, terminalState: refresh.state
             )
-        }, terminalState: state)
+        }
+        return transcript
     }
 
     private static func settlement(
@@ -374,21 +382,28 @@ final class AgentSelfCompactStateTests: XCTestCase {
     }
 
     func testOnlyALaterAnsweredTurnResolvesAFailedSettlementAcrossReload() throws {
-        let straddling: [(TimeInterval, AgentChatItemKind)] = [(-10, .user), (5, .assistant)]
-        let failed: [(TimeInterval, AgentChatItemKind)] = [(10, .user), (11, .assistant), (12, .error)]
-        let answered: [(TimeInterval, AgentChatItemKind)] = [(10, .user), (11, .assistant)]
+        let straddling: Refresh = ([(-10, .user), (5, .assistant)], .completed)
+        let answered: Refresh = ([(10, .user), (11, .assistant)], .completed)
+        let stopped: Refresh = (answered.rows, .cancelled)
+        let failed: Refresh = ([(10, .user), (11, .assistant), (12, .error)], .failed)
+        let nextFailed: Refresh = ([(20, .user), (21, .error)], .failed)
+        let nextRunning: Refresh = ([(20, .user)], .running)
         let cases: [(name: String, transcript: AgentTranscript, resolved: Bool)] = [
             ("no turns", .empty, false),
-            ("the interrupted turn itself ended after the settlement", Self.transcript(straddling, .completed), false),
-            ("later turn still running", Self.transcript(answered, .running), false),
-            ("later turn cancelled", Self.transcript(answered, .cancelled), false),
-            ("later turn failed", Self.transcript(failed, .failed), false),
-            ("later turn failed, next one running", Self.transcript(failed + [(20, .user)], .running), false),
-            ("local row that never got a reply", Self.transcript(straddling + [(10, .user)], .completed), false),
-            ("later turn answered", Self.transcript(straddling + answered, .completed), true),
-            ("later turn answered, then a notice", Self.transcript(answered + [(12, .system)], .completed), true),
-            ("later turn answered, next one running", Self.transcript(answered + [(20, .user)], .running), true),
-            ("later turn answered, next one failed", Self.transcript(answered + [(20, .user), (21, .error)], .failed), true)
+            ("the interrupted turn itself ended after the settlement", Self.transcript(straddling), false),
+            ("later turn still running", Self.transcript((answered.rows, .running)), false),
+            ("later turn stopped mid-reply", Self.transcript(stopped), false),
+            ("later turn stopped mid-reply, next one running", Self.transcript(stopped, nextRunning), false),
+            ("later turn stopped mid-reply, next one failed", Self.transcript(stopped, nextFailed), false),
+            ("later turn failed", Self.transcript(failed), false),
+            ("later turn failed, next one running", Self.transcript(failed, nextRunning), false),
+            ("later turn closed without a recorded outcome", Self.transcript((answered.rows + nextFailed.rows, .failed)), false),
+            ("local row that never got a reply", Self.transcript(straddling, ([(10, .user)], .completed)), false),
+            ("later turn answered", Self.transcript(straddling, answered), true),
+            ("later turn answered, then a notice", Self.transcript(answered, ([(12, .system)], .completed)), true),
+            ("later turn answered, next one running", Self.transcript(answered, nextRunning), true),
+            ("later turn answered, next one failed", Self.transcript(answered, nextFailed), true),
+            ("later turn answered, then a notice, next one failed", Self.transcript(answered, ([(12, .system)], .completed), nextFailed), true)
         ]
         for latest in [
             Self.settlement(.recoveryRequired, .deliveryUnknown), Self.settlement(.recoveryRequired, .notSent),

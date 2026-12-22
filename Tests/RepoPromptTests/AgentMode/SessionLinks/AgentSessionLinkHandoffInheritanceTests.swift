@@ -4350,6 +4350,49 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
             }
         }
 
+        func testForceSwitchDuringLiveSelfCompactRespectsAnUnresolvedEarlierSettlement() async throws {
+            for unresolved in [true, false] {
+                try await withFixture { fixture in
+                    let vm = fixture.viewModel
+                    let session = fixture.sourceSession
+                    let provider = session.selectedAgent
+                    session.appendItem(.user("next", sequenceIndex: session.nextSequenceIndex))
+                    session.appendItem(.assistant("done", sequenceIndex: session.nextSequenceIndex))
+                    session.runState = .completed
+                    session.transcript = AgentTranscriptIO.buildTranscript(from: session.items, terminalState: .completed)
+                    let compact = AgentSelfCompactState(
+                        active: .init(idempotencyKey: "live", note: "Keep going."),
+                        latest: .malformedRecovery(at: unresolved ? Date() : .distantPast)
+                    )
+                    session.selfCompactState = compact
+                    var retirements = 0
+                    vm.test_providerSwitchRetirement = { _ in retirements += 1 }
+                    vm.test_setAgentSessionSaver { _, _, _ in fixture.rootURL.appendingPathComponent("forced-compact.json") }
+                    await vm.openProviderSwitchPreview(agent: .openCode, model: "unknown-window", tabID: session.tabID)
+                    let preview = try XCTUnwrap(vm.providerSwitchPreview)
+                    XCTAssertEqual(
+                        vm.providerSwitchPreviewAdmission(preview),
+                        unresolved ? .hard(AgentModeViewModel.SendBlocker.pendingSelfCompact.rawValue) : .forceable(.compaction)
+                    )
+                    let unforced = await vm.applyProviderSwitch(preview.id)
+                    XCTAssertFalse(unforced)
+                    XCTAssertEqual(session.selfCompactState, compact, "An unconfirmed switch must not touch the live compaction")
+
+                    let forced = await vm.applyProviderSwitch(preview.id, force: true)
+                    XCTAssertEqual(forced, !unresolved)
+                    XCTAssertEqual(session.selectedAgent, unresolved ? provider : .openCode)
+                    XCTAssertEqual(retirements, unresolved ? 0 : 1)
+                    if unresolved {
+                        XCTAssertEqual(session.selfCompactState, compact, "A refused force must not touch the live compaction")
+                    } else {
+                        XCTAssertNil(session.selfCompactState.active)
+                        XCTAssertEqual(session.selfCompactState.latest?.outcome, .cancelled)
+                        XCTAssertEqual(session.selfCompactState.latest?.recoveryNote, "Keep going.")
+                    }
+                }
+            }
+        }
+
         func testForceSwitchWithdrawsQueuedWorkWithNoActiveRun() async throws {
             // Queued producers with no live run are withdrawn through the same claim-time path an
             // explicit Stop runs — nothing stays armed to dispatch under the new provider.

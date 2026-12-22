@@ -101,23 +101,38 @@ final class AgentSessionRestorationAdmissionTests: XCTestCase {
 
     func testSavedSessionLatchedByOldCompactionCanSwitchProviderOnReopen() async throws {
         let settledAt = Date(timeIntervalSince1970: 1_762_100_000)
-        for answeredSince in [false, true] {
+        typealias Refresh = (kinds: [AgentChatItemKind], state: AgentSessionRunState)
+        let failed: Refresh = ([.user, .error], .failed)
+        let histories: [(name: String, since: [Refresh], answeredSince: Bool)] = [
+            ("no later turn", [], false),
+            ("answered", [([.user, .assistant], .completed)], true),
+            ("answered, notice, then a failed send", [([.user, .assistant], .completed), ([.system], .completed), failed], true),
+            ("stopped mid-reply, then a failed send", [([.user, .assistant], .cancelled), failed], false)
+        ]
+        for history in histories {
             let root = try makeRoot()
             let tabID = UUID(), sessionID = UUID()
             let workspace = makeWorkspace(root: root, tabID: tabID, sessionID: sessionID)
-            let offsets: [TimeInterval] = answeredSince ? [-100, 100, 200] : [-100]
-            let items = offsets.enumerated().flatMap { index, offset -> [AgentChatItem] in
-                [
-                    .init(timestamp: settledAt.addingTimeInterval(offset), kind: .user, text: "Question", sequenceIndex: index * 2),
-                    .init(timestamp: settledAt.addingTimeInterval(offset + 1), kind: .assistant, text: "Answer", sequenceIndex: index * 2 + 1)
-                ]
+            var items = [
+                AgentChatItem(timestamp: settledAt.addingTimeInterval(-100), kind: .user, text: "Question", sequenceIndex: 0),
+                AgentChatItem(timestamp: settledAt.addingTimeInterval(-99), kind: .assistant, text: "Answer", sequenceIndex: 1)
+            ]
+            var transcript = AgentTranscriptIO.buildTranscript(from: items, terminalState: .completed)
+            for refresh in history.since {
+                for kind in refresh.kinds {
+                    items.append(.init(
+                        timestamp: settledAt.addingTimeInterval(Double(items.count)), kind: kind, text: "Row \(items.count)", sequenceIndex: items.count
+                    ))
+                }
+                transcript = AgentTranscriptIO.rebuiltTranscriptPreservingCompactedPrefix(
+                    existingTranscript: transcript, workingItems: items, terminalState: refresh.state
+                )
             }
             let attempt = AgentSelfCompactAttempt(idempotencyKey: "interrupted", note: "Continue the task.", phase: .parked)
             let saved = AgentSession(
                 id: sessionID, workspaceID: workspace.id, composeTabID: tabID, name: "Latched",
-                transcript: AgentTranscriptIO.buildTranscript(from: items, terminalState: .completed),
-                agentKind: AgentProviderKind.claudeCode.rawValue,
-                lastRunState: AgentSessionRunState.completed.rawValue, autoEditEnabled: false,
+                transcript: transcript, agentKind: AgentProviderKind.claudeCode.rawValue,
+                lastRunState: (history.since.last?.state ?? .completed).rawValue, autoEditEnabled: false,
                 selfCompactState: .init(latest: .recoveryRequired(from: attempt, at: settledAt))
             )
             let url = sessionFile(root: root, sessionID: sessionID)
@@ -129,7 +144,8 @@ final class AgentSessionRestorationAdmissionTests: XCTestCase {
             XCTAssertTrue(restored.qualifiedRestorationReadiness.isAuthoritative)
             XCTAssertEqual(
                 fixture.vm.providerSwitchTransitionAdmission(restored),
-                answeredSince ? .clear : .hard(AgentModeViewModel.SendBlocker.pendingSelfCompact.rawValue)
+                history.answeredSince ? .clear : .hard(AgentModeViewModel.SendBlocker.pendingSelfCompact.rawValue),
+                history.name
             )
             XCTAssertEqual(restored.selfCompactState, saved.selfCompactState, "Reopening must keep the recovery record")
             XCTAssertTrue(fixture.providerRequests.events.isEmpty, "Unblocking must not need a new turn")
