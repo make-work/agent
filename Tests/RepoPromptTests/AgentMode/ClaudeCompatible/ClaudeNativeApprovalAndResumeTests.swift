@@ -852,7 +852,7 @@ final class ClaudeNativeApprovalAndResumeTests: XCTestCase {
         let sessionID = try XCTUnwrap(session.activeAgentSessionID)
         guard case let .unique(writer) = AgentSessionRuntimeStore.shared.resolveWriter(sessionID: sessionID)
         else { return XCTFail("Missing original restored writer") }
-        let observation = AgentRunDispatchObservation()
+        let observation = AgentRunDispatchObservation(announcement: .init(state: .away, origin: .inactivity(minutes: 5)))
         let launch = try AgentProviderLaunchInput(
             origin: writer.scope.admit(session: session), workspace: .init(fallbackWorkspacePath: nil),
             bindings: [], resourcesAreCurrent: { true }
@@ -877,7 +877,7 @@ final class ClaudeNativeApprovalAndResumeTests: XCTestCase {
         let frame = try XCTUnwrap(JSONSerialization.jsonObject(with: XCTUnwrap(writes.line(at: 0))) as? [String: Any])
         let message = try XCTUnwrap(frame["message"] as? [String: Any])
         let content = try XCTUnwrap(message["content"] as? [[String: Any]])
-        XCTAssertEqual(content.compactMap { $0["text"] as? String }, [#"<operator_presence state="here" announced="true" />"#])
+        XCTAssertEqual(content.compactMap { $0["text"] as? String }, [#"<operator_presence state="away" announced="true" reason="inactivity" idle_minutes="5" />"#])
         XCTAssertEqual(session.selfCompactState.parkedNote?.dispatchID.requestID, note.id)
         XCTAssertEqual(session.selfCompactState.active?.noteDispatchStarted, false)
     }

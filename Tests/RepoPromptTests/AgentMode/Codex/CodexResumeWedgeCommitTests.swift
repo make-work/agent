@@ -127,18 +127,8 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
             await fixture.coordinator.ensureCodexNativeSession(session: session)
             addTeardownBlock { @MainActor in await fixture.coordinator.shutdownCodexSession(session) }
             let controller = try XCTUnwrap(fixture.factory.controllers.first)
-            let binding = try XCTUnwrap(session.persistentSessionBindingIdentity)
-            let owner = try AgentWorkspaceSessionIndexStore.SessionIndexOwner(workspaceID: XCTUnwrap(binding.workspaceID), activationEpoch: 1)
             var now = ContinuousClock.now
-            let presence = WindowOperatorPresence(index: .init(), now: { now })
-            defer { presence.clear() }
-            presence.install(windowID: 1, pane: .init(owner: .owner(owner), tabID: session.tabID, sessionActivationGeneration: 1, scope: .init(
-                owner: owner, tabID: session.tabID, sessionIdentity: ObjectIdentifier(session), binding: binding,
-                bindingTransitionGeneration: session.bindingTransitionGeneration
-            )))
-            presence.setHere(true)
-            fixture.viewModel.linkExecutionRuntime.operatorPresenceLookup = { $0 == binding.sessionID ? presence : nil }
-
+            let presence = try displayOperatorHere(session, fixture.viewModel, in: self, now: { now })
             let tag = #"<operator_presence state="here" />"# + "\n"
             let input = tag + "literal user text" // Only the provider-owned prefix may change.
             var firstAttempt: String?
@@ -164,7 +154,43 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
                 XCTAssertTrue(result.didSend)
             }
             XCTAssertEqual(firstAttempt, tag + input)
-            XCTAssertEqual(controller.startedTexts, [change == .stayHere ? tag + input : input])
+            let away = #"<operator_presence state="away" />"# + "\n"
+            XCTAssertEqual(controller.startedTexts, [(change == .stayHere ? tag : away) + input])
+        }
+    }
+
+    func testOperatorAnnouncementNeverWaitsForAHookDecision() async throws {
+        for needsReview in [true, false] {
+            let fixture = makeFixture(restored: true, [[.success(Self.oldThreadID)]], shouldManageCodexTooling: false)
+            let session = fixture.session
+            await fixture.coordinator.ensureCodexNativeSession(session: session)
+            addTeardownBlock { @MainActor in await fixture.coordinator.shutdownCodexSession(session) }
+            let controller = try XCTUnwrap(fixture.factory.controllers.first)
+            if needsReview { controller.requireProjectHookReview() }
+            let origin = try XCTUnwrap(fixture.viewModel.runtimeCommand(sessionID: XCTUnwrap(session.activeAgentSessionID)))
+            var confirmed = 0
+            let observation = AgentRunDispatchObservation(announcement: .init(state: .away, origin: .window)) { confirmed += 1 }
+            let launch = try AgentProviderLaunchInput(
+                origin: origin, workspace: .init(fallbackWorkspacePath: FileManager.default.temporaryDirectory.path), bindings: [], resourcesAreCurrent: { true }
+            ).retainingDispatchAuthority(AgentDispatchFence(isOperatorAnnouncement: true) { true }, observation: observation)
+            session.runState = .idle
+            let receipt = try XCTUnwrap(AgentSessionRuntimeStore.WriterReceipt(origin))
+            let ownership = try XCTUnwrap(session.activeRunOwnership)
+            var didSend: Bool?
+            let send = Task {
+                didSend = await fixture.coordinator.sendCodexNativeMessage(
+                    session: session, writerReceipt: receipt, ownership: ownership,
+                    text: "", attachments: [], providerLaunchInput: launch
+                ).didSend
+            }
+            defer { send.cancel() }
+            try await AsyncTestWait.waitUntil("the send settles without a decision") { @MainActor in didSend != nil }
+            XCTAssertEqual(didSend, !needsReview)
+            XCTAssertEqual(fixture.factory.controllers.count, 1)
+            XCTAssertNil(session.pendingCodexHookReview, "Nobody asked for this message, so nobody is asked to approve hooks")
+            XCTAssertFalse(session.hasActiveCodexHookGateOperation)
+            XCTAssertEqual(controller.startedTexts, needsReview ? [] : [#"<operator_presence state="away" announced="true" scope="window" />"#])
+            XCTAssertEqual(confirmed, needsReview ? 0 : 1)
         }
     }
 
@@ -2408,6 +2434,7 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
         )
         _ = try installRestoredBinding(fixture)
         let session = fixture.session
+        _ = try displayOperatorHere(session, fixture.viewModel, in: self)
         let gate = TestReleaseFence(name: "managed-auth event-task Computer Use retirement")
         let controller = WedgeFakeCodexController(
             runID: AgentModeProcessRunIdentity.startFreshProcessRun(for: session),
@@ -2449,7 +2476,7 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
         XCTAssertTrue(session.isCodexComputerUseArmed, "Retiring the listener's own controller must not disarm Computer Use")
         XCTAssertEqual(fixture.factory.computerUseEnabledFlags, [true])
         XCTAssertEqual(session.codexControllerFeatureState?.computerUseEnabled, true)
-        XCTAssertEqual(fixture.factory.controllers.last?.startedTexts, ["recover auth"], "The recovered session must replay the pending auth-retry turn")
+        XCTAssertEqual(fixture.factory.controllers.last?.startedTexts, [#"<operator_presence state="here" />"# + "\nrecover auth"], "The replay resamples presence")
         XCTAssertFalse(session.items.contains { $0.kind == .error && $0.text == CodexComputerUseWorkflow.ineligibleMessage })
         XCTAssertNotNil(session.codexEventTask, "The replacement controller must install its own listener")
         XCTAssertEqual(session.codexEventTaskRunID, session.runID)

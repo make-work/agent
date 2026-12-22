@@ -211,16 +211,7 @@ class WindowStatesManager: ObservableObject {
                     .sink { [weak self] _ in self?.scheduleMCPApprovalHostUpdate() }
                     .store(in: &focusCancellables)
             }
-            NotificationCenter.default.publisher(for: UserDefaults.didChangeNotification, object: UserDefaults.standard)
-                .receive(on: RunLoop.main)
-                .map { _ in WindowOperatorPresence.enabled }
-                .prepend(WindowOperatorPresence.enabled).removeDuplicates().dropFirst()
-                .sink { [weak self] enabled in
-                    for window in self?.allWindows ?? [] {
-                        if enabled { window.refreshOperatorPresence() } else { window.operatorPresence.clear() }
-                    }
-                }
-                .store(in: &focusCancellables)
+            operatorPresenceIndex.start(in: self)
             updateKeyboardShortcutsState()
         }
     }
@@ -350,7 +341,7 @@ class WindowStatesManager: ObservableObject {
         var test_savedHostRootProbeCheckpoint: WorkspaceRootDirectoryProbe.Checkpoint?
     #endif
 
-    let operatorPresenceIndex = WindowOperatorPresence.Index()
+    let operatorPresenceIndex = OperatorPresenceCoordinator()
     private var modelRoutingWindowIndexes: [Int: Int] = [:]
 
     /// Read-only exact lookup for configuration-only routing. Never falls back to discovery.

@@ -280,10 +280,12 @@ extension AgentSessionInteractionRuntime {
         }
     }
 
+    /// A nil `executionCWD` marks a caller that cannot present a review. It joins no active gate,
+    /// and unresolved hooks or a failed discovery cancel its own gate before anything is published.
     func gateFirstTurnForProjectHooks(
         command: AgentSessionRuntimeStore.Command,
         controller: any CodexSessionControlling,
-        executionCWD: String
+        executionCWD: String?
     ) async throws -> UUID? {
         guard command.writer.scope === scope, command.isCurrent else {
             throw AgentCodexHookReviewResolutionError.staleWriter
@@ -295,6 +297,7 @@ extension AgentSessionInteractionRuntime {
             throw AgentCodexHookReviewResolutionError.staleController
         }
         if session.hasActiveCodexHookGateOperation {
+            guard executionCWD != nil else { throw CancellationError() }
             guard session.codexHookGateActiveBinding == binding, session.codexHookGateOrigin == origin else {
                 throw AgentCodexHookReviewResolutionError.staleController
             }
@@ -347,6 +350,7 @@ extension AgentSessionInteractionRuntime {
                 )
                 return dispatchOwnerToken
             }
+            guard executionCWD != nil else { throw CancellationError() }
             session.codexHookGateAttemptToken = nil
             session.codexHookGateInventoryFingerprint = inventory.fingerprint
             session.pendingCodexHookReview = codexHookReviewRequest(
@@ -360,7 +364,7 @@ extension AgentSessionInteractionRuntime {
             cancelHookGate(origin: origin, generation: generation, session: session)
             throw CancellationError()
         } catch {
-            guard authority.isCurrent(in: session), command.isCurrent, hookOriginIsCurrent(origin, session: session) else {
+            guard let executionCWD, authority.isCurrent(in: session), command.isCurrent, hookOriginIsCurrent(origin, session: session) else {
                 cancelHookGate(origin: origin, generation: generation, session: session)
                 throw CancellationError()
             }

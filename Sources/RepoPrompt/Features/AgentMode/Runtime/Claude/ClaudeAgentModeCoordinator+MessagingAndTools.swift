@@ -755,6 +755,8 @@ extension ClaudeAgentModeCoordinator {
                     return .superseded
                 }
                 let inputProof = await hostCapabilities.proveLocalInput(session, monitoring.claim)
+                let announcement = announcing ? providerLaunchInput?.dispatchObservation?.announcement : nil
+                if announcing, await providerLaunchInput?.dispatchFence?.revalidate?() == false || announcement == nil { return .superseded }
                 guard inputResourcesAreCurrent() else {
                     hostCapabilities.recordAgentSessionLinkPhysicalDispatchNotAttempted(session, promptDispatchID)
                     return .failed(message: "The input resource generation changed before Claude dispatch.")
@@ -789,8 +791,8 @@ extension ClaudeAgentModeCoordinator {
                     session.selfCompactState = state
                     hostCapabilities.scheduleSave(session)
                 }
-                let released = announcing ? AgentSessionLinkProviderInputRelease.ReleasedDispatchContext.operatorAnnouncement
-                    : hostCapabilities.handoffLocalInput(session, promptDispatchID, monitoring.claim, inputProof)
+                let released = announcement.map(AgentSessionLinkProviderInputRelease.ReleasedDispatchContext.operatorAnnouncement)
+                    ?? hostCapabilities.handoffLocalInput(session, promptDispatchID, monitoring.claim, inputProof)
                 guard !released.mustAbortDispatch, allowsDispatch?() != false else { return .superseded }
                 let oracle = announcing ? nil : session.oracleBackgroundAwareness.reserve(session: session, providerID: ObjectIdentifier(controller))
                 defer { session.oracleBackgroundAwareness.release(oracle) }

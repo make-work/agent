@@ -454,6 +454,7 @@ extension WindowStatesManager: AgentSessionLinkEndpointHost, PreparedAgentSessio
             }
             if delta.locationInputsChanged { changedLocationWorkspaces.insert(workspaceID) }
         }
+        operatorPresenceIndex.committedTabsChanged(in: Set(byWorkspace.keys))
         if !renamedEndpoints.isEmpty {
             AgentSessionLinkRuntimeBridge.shared.noteCanonicalOversightTitlesChanged(renamedEndpoints)
         }

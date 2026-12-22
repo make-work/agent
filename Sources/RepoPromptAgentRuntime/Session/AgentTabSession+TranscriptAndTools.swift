@@ -772,7 +772,16 @@ package extension AgentTabSession {
     @discardableResult
     func appendAcceptedHostMarker(_ marker: AgentChatItem, placement: AgentSessionLinkHostMarkerPlacement? = nil) -> Bool {
         guard !liveItemIDs.contains(marker.id), quietLedger.registerHostMarker(marker) else { return false }
-        let certifiedWakeID = quietLedger.hiddenSourceIDs.contains(marker.id) ? marker.id : nil
+        insertHostRow(marker, certifiedWakeID: quietLedger.hiddenSourceIDs.contains(marker.id) ? marker.id : nil, placement: placement)
+        return true
+    }
+
+    func appendOperatorPresenceReceipt(_ event: OperatorPresenceAnnouncement, placement: AgentSessionLinkHostMarkerPlacement) {
+        guard !liveItemIDs.contains(event.id) else { return }
+        insertHostRow(.operatorPresence(event, acceptedAt: Date()), certifiedWakeID: nil, placement: placement)
+    }
+
+    private func insertHostRow(_ marker: AgentChatItem, certifiedWakeID: UUID?, placement: AgentSessionLinkHostMarkerPlacement?) {
         if let placement,
            placement.generation == hostMarkerSequenceGeneration,
            placement.sequenceIndex < nextSequenceIndex
@@ -792,12 +801,11 @@ package extension AgentTabSession {
                 )
                 lastActivityAt = Date()
                 isDirty = true
-                return true
+                return
             }
         }
         // An accepted marker still belongs to this transcript after its reserved key is lost.
         appendItem(marker, certifiedWakeID: certifiedWakeID)
-        return true
     }
 
     func appendItem(_ item: AgentChatItem) {

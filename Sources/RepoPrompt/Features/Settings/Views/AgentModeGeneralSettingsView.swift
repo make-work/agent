@@ -1,4 +1,5 @@
 import Combine
+import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptDesignSystem
 import RepoPromptSettingsCore
@@ -41,6 +42,42 @@ enum CodexHookApprovalWorkspaceSetting: CaseIterable, Hashable {
             "Always require approval"
         case .dontRequireApproval:
             "Don't require approval"
+        }
+    }
+}
+
+struct OperatorPresenceSettingsSection: View {
+    @AppStorage(SettingKeys.agentModeOperatorPresenceEnabled) private(set) var enabled = false
+    @AppStorage(SettingKeys.agentModeOperatorPresenceAutoHereOnFocus) private(set) var autoHereOnFocus = false
+    @AppStorage(OperatorPresencePreferences.scopeKey) private var scope = OperatorPresencePreferences.Scope.overseersAndOptedIn
+    @AppStorage(OperatorPresencePreferences.inactivityKey) private var storedMinutes = OperatorPresencePreferences.defaultInactivityMinutes
+    @AppStorage(OperatorPresencePreferences.announcesAwayKey) private(set) var announcesAway = false
+
+    var body: some View {
+        SettingSection(
+            title: "Operator Presence",
+            description: "Tell participating agents whether you are Here or Away. Presence is information only. It never approves, answers or interrupts anything, and it resets when RepoPrompt quits."
+        ) {
+            Toggle("Enable Operator Presence", isOn: $enabled)
+            Group {
+                Picker("Presence-aware chats", selection: $scope) {
+                    Text("Overseers + opted-in chats").tag(OperatorPresencePreferences.Scope.overseersAndOptedIn)
+                    Text("Opted-in chats only").tag(OperatorPresencePreferences.Scope.optedInOnly)
+                }
+                Picker("Set Away after inactivity", selection: Binding(
+                    get: { OperatorPresencePreferences.normalizedMinutes(storedMinutes) }, set: { storedMinutes = $0 }
+                )) {
+                    ForEach(OperatorPresenceAnnouncement.inactivityMinutes, id: \.self) { Text("\($0) minutes").tag($0) }
+                    Text("Never").tag(0)
+                }
+                Toggle("Auto-set presence to Here when opening/focusing a window", isOn: $autoHereOnFocus)
+                SettingToggle(
+                    title: "Announce automatic Away changes as messages",
+                    description: "Sends one message to each idle participating chat when inactivity sets it Away. Each message uses a turn. Pause all automatic wakes also pauses these messages.",
+                    isOn: $announcesAway
+                )
+            }
+            .disabled(!enabled)
         }
     }
 }
@@ -150,6 +187,10 @@ struct AgentModeGeneralSettingsView: View {
                         )
                     )
                 }
+
+                Divider()
+
+                OperatorPresenceSettingsSection()
             }
             .padding(fontPreset.scaledClamped(20, max: 28))
             .frame(maxWidth: .infinity, alignment: .topLeading)

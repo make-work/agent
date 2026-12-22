@@ -293,6 +293,15 @@ public struct AgentChatItem: Codable, Identifiable, Sendable, Equatable {
     /// Host-certified membership of this exact source row. Never inferred from model text.
     public var quietCheckInWakeID: UUID?
 
+    /// Set only by a confirmed provider write. Local presentation only; `text` stays generic.
+    package var operatorPresenceReceipt: OperatorPresenceAnnouncement?
+
+    package var operatorPresenceLabel: String? {
+        guard kind == .system, text == OperatorPresenceAnnouncement.receiptText,
+              let receipt = operatorPresenceReceipt, receipt.id == id else { return nil }
+        return receipt.receiptLabel
+    }
+
     public init(
         id: UUID = UUID(),
         timestamp: Date = Date(),
@@ -369,6 +378,7 @@ public struct AgentChatItem: Codable, Identifiable, Sendable, Equatable {
         case laneUpdateDisplayAttribution
         case recoveryDiagnostic
         case quietCheckInWakeID
+        case operatorPresenceReceipt
     }
 
     public init(from decoder: Decoder) throws {
@@ -412,6 +422,7 @@ public struct AgentChatItem: Codable, Identifiable, Sendable, Equatable {
             forKey: .recoveryDiagnostic
         )
         quietCheckInWakeID = try? c.decode(UUID.self, forKey: .quietCheckInWakeID)
+        operatorPresenceReceipt = try? c.decode(OperatorPresenceAnnouncement.self, forKey: .operatorPresenceReceipt)
     }
 
     // MARK: - Factory Methods
@@ -490,6 +501,14 @@ public struct AgentChatItem: Codable, Identifiable, Sendable, Equatable {
             sequenceIndex: sequenceIndex,
             laneUpdateDisplayAttribution: displayAttribution
         )
+    }
+
+    package static func operatorPresence(_ event: OperatorPresenceAnnouncement, acceptedAt: Date) -> AgentChatItem {
+        var item = AgentChatItem(
+            id: event.id, timestamp: acceptedAt, kind: .system, text: OperatorPresenceAnnouncement.receiptText
+        )
+        item.operatorPresenceReceipt = event
+        return item
     }
 
     /// Fixed provider-replay text of an overseer compaction request row. It names no session and
@@ -603,7 +622,7 @@ public struct AgentChatItem: Codable, Identifiable, Sendable, Equatable {
 
 package extension AgentChatItem {
     func replacingID(_ newID: UUID) -> AgentChatItem {
-        AgentChatItem(
+        var item = AgentChatItem(
             id: newID,
             timestamp: timestamp,
             kind: kind,
@@ -629,6 +648,8 @@ package extension AgentChatItem {
             laneUpdateDisplayAttribution: laneUpdateDisplayAttribution,
             quietCheckInWakeID: newID == id ? quietCheckInWakeID : nil
         )
+        item.operatorPresenceReceipt = newID == id ? operatorPresenceReceipt : nil
+        return item
     }
 }
 
@@ -726,6 +747,7 @@ public struct AgentChatItemPersist: Codable, Identifiable, Sendable, Equatable {
 
     /// Host-certified membership of this exact source row. Never inferred from model text.
     public var quietCheckInWakeID: UUID?
+    package var operatorPresenceReceipt: OperatorPresenceAnnouncement?
 
     public init(from item: AgentChatItem, sanitizeToolResults: Bool = true) {
         id = item.id
@@ -753,6 +775,7 @@ public struct AgentChatItemPersist: Codable, Identifiable, Sendable, Equatable {
         laneUpdateDisplayAttribution = item.laneUpdateDisplayAttribution?.validated
         recoveryDiagnostic = item.recoveryDiagnostic
         quietCheckInWakeID = item.quietCheckInWakeID
+        operatorPresenceReceipt = item.operatorPresenceReceipt
         toolResultStatus = nil
 
         if sanitizeToolResults, item.kind == .toolResult {
@@ -808,7 +831,7 @@ public struct AgentChatItemPersist: Codable, Identifiable, Sendable, Equatable {
             }
             return restoredResultJSON ?? text
         }()
-        return AgentChatItem(
+        var item = AgentChatItem(
             id: id,
             timestamp: timestamp,
             kind: kind,
@@ -835,6 +858,8 @@ public struct AgentChatItemPersist: Codable, Identifiable, Sendable, Equatable {
             recoveryDiagnostic: recoveryDiagnostic,
             quietCheckInWakeID: quietCheckInWakeID
         )
+        item.operatorPresenceReceipt = operatorPresenceReceipt
+        return item
     }
 
     private static func normalizedStatusWordFromError(_ toolIsError: Bool?) -> String? {
@@ -877,6 +902,7 @@ public struct AgentChatItemPersist: Codable, Identifiable, Sendable, Equatable {
         case laneUpdateDisplayAttribution
         case recoveryDiagnostic
         case quietCheckInWakeID
+        case operatorPresenceReceipt
     }
 
     public init(from decoder: Decoder) throws {
@@ -918,6 +944,7 @@ public struct AgentChatItemPersist: Codable, Identifiable, Sendable, Equatable {
             forKey: .recoveryDiagnostic
         )
         quietCheckInWakeID = try? container.decode(UUID.self, forKey: .quietCheckInWakeID)
+        operatorPresenceReceipt = try? container.decode(OperatorPresenceAnnouncement.self, forKey: .operatorPresenceReceipt)
     }
 }
 
