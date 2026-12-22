@@ -815,13 +815,27 @@ final class AppDeepLinkRouter {
         }
     }
 
-    private func routeWorkspace(_ route: WorkspaceDeepLinkRoute, sourceURL: URL?, trace: WorkspaceRevealTrace, revealed: WindowState?) async {
+    /// Shows one exact chat of a project that no window shows. Unlike a link, it never falls back to
+    /// another tab, never switches a window that shows something else, and calls `show` only on success.
+    func revealPresence(
+        _ route: WorkspaceDeepLinkRoute, isCurrent: @escaping @MainActor () -> Bool, show: @escaping @MainActor (NSWindow) -> Void
+    ) async {
+        await routeWorkspace(route, sourceURL: nil, trace: WorkspaceRevealTrace(), revealed: nil, presence: (isCurrent, show))
+    }
+
+    private func routeWorkspace(
+        _ route: WorkspaceDeepLinkRoute, sourceURL: URL?, trace: WorkspaceRevealTrace, revealed: WindowState?,
+        presence: (isCurrent: @MainActor () -> Bool, show: @MainActor (NSWindow) -> Void)? = nil
+    ) async {
         trace.mark(.entry, fields: ["immediate": revealed == nil ? 0 : 1])
         var outcome = WorkspaceRevealTrace.Point.stopped
         defer { trace.mark(outcome) }
         let id = route.workspaceID
+        func isCurrent() -> Bool {
+            !windowStatesManager.isTerminating && !Task.isCancelled && presence?.isCurrent() != false
+        }
         if revealed == nil {
-            guard !windowStatesManager.isTerminating, !Task.isCancelled else { return }
+            guard isCurrent() else { return }
             if let sourceURL, !windowStatesManager.hasLinkDestination {
                 windowStatesManager.pendingURLs.append(sourceURL)
                 outcome = .queued
@@ -834,14 +848,28 @@ final class AppDeepLinkRouter {
         defer { windowStatesManager.workspaceNavigation.end(id) }
         trace.mark(.route)
         await awaitLinkDestination(id, trace: trace)
-        guard !windowStatesManager.isTerminating, !Task.isCancelled else { return }
+        guard isCurrent() else { return }
 
         var claim = LinkClaim.absent
+        func displaysRoute(_ window: WindowState) -> Bool {
+            guard let tabID = route.tabID, window.promptManager.activeComposeTabID == tabID else { return false }
+            return route.sessionID == nil || window.agentModeViewModel.isAgentSessionDisplayed(tabID: tabID, sessionID: route.sessionID)
+        }
+        /// Another window took the project. A presence reveal must neither switch nor duplicate it.
+        func isTaken(besides opened: WindowState? = nil) -> Bool {
+            presence != nil && windowStatesManager.allWindows.contains {
+                $0 !== opened && !$0.isClosing && $0.workspaceManager.activeWorkspaceID == id
+            }
+        }
         func isShowing(_ window: WindowState) -> Bool {
             !window.isClosing && window.workspaceManager.isInitialized && !window.workspaceManager.isSwitchingWorkspace
                 && window.workspaceManager.activeWorkspaceSwitch == nil && window.workspaceManager.activeWorkspaceID == id
         }
         func matchingWindow() -> WindowState? {
+            guard let window = matchingWorkspaceWindow(), presence == nil || displaysRoute(window) else { return nil }
+            return window
+        }
+        func matchingWorkspaceWindow() -> WindowState? {
             trace.mark(.matchStart)
             defer { trace.mark(.matchEnd) }
             guard !windowStatesManager.isLoadingWindowRestoreSnapshot else { return nil }
@@ -866,13 +894,7 @@ final class AppDeepLinkRouter {
             }
             return Self.preferredWorkspaceWindow(windowStatesManager.allWindows) { window in
                 guard isShowing(window), !window.hasUnfinishedRestoreExecution, let native = window.nsWindow else { return nil }
-                let displaysHint = route.tabID.map { tab in
-                    window.promptManager.activeComposeTabID == tab && (
-                        route.sessionID == nil
-                            || window.agentModeViewModel.isAgentSessionDisplayed(tabID: tab, sessionID: route.sessionID)
-                    )
-                } ?? false
-                return (displaysHint ? 0 : 1, positions[ObjectIdentifier(native)] ?? Int.max, window.windowID)
+                return (displaysRoute(window) ? 0 : 1, positions[ObjectIdentifier(native)] ?? Int.max, window.windowID)
             }
         }
 
@@ -884,7 +906,7 @@ final class AppDeepLinkRouter {
                   let workspace = try? WorkspaceManagerViewModel.decodeDomainWorkspaceProjection(
                       documentBytes: snapshot.document.documentBytes, fileURL: snapshot.document.fileURL
                   ), workspace.id == id, !workspace.isEphemeral, workspace.consolidatedIntoWorkspaceID == nil,
-                  !workspace.composeTabsDecodeWasLossy, !self.windowStatesManager.isTerminating, !Task.isCancelled else { return nil }
+                  !workspace.composeTabsDecodeWasLossy, isCurrent() else { return nil }
             return workspace
         }
         if let revealed {
@@ -907,10 +929,10 @@ final class AppDeepLinkRouter {
         if case .refused = claim { return }
         if case .selected = claim, await resolve() == nil { return }
         await Self.routeWorkspaceTarget(resolve: { workspace }, matchingWindow: matchingWindow, open: { (workspace: WorkspaceModel) -> WindowState? in
-            guard case .absent = claim else { return nil }
+            guard case .absent = claim, !isTaken() else { return nil }
             trace.mark(.openStart)
             guard !windowStatesManager.isTerminating, let opened = try? await windowStatesManager.openNewMainWindow(
-                matchingRestoreWorkspaceID: id
+                matchingRestoreWorkspaceID: id, admitDispatch: isCurrent
             ) else { return nil }
             var claimed = false
             defer { if !claimed { opened.discardUnusedNavigationWindow() } }
@@ -920,12 +942,12 @@ final class AppDeepLinkRouter {
             trace.mark(.restoreStart)
             await windowStatesManager.waitForWindowRestoreBeforeWorkspaceLink(workspaceID: id, openedWindowID: opened.windowID)
             trace.mark(.restoreEnd)
-            guard !windowStatesManager.isTerminating, !Task.isCancelled, !opened.isClosing,
-                  windowStatesManager.allWindows.contains(where: { $0 === opened }) else { return nil }
+            guard isCurrent(), !opened.isClosing, windowStatesManager.allWindows.contains(where: { $0 === opened }) else { return nil }
             if let existing = matchingWindow() {
                 claimed = existing === opened
                 return existing
             }
+            if isTaken(besides: opened) { return nil }
             if !isShowing(opened) {
                 if opened.workspaceManager.activeWorkspace != nil {
                     return nil
@@ -940,7 +962,20 @@ final class AppDeepLinkRouter {
             claimed = true
             return opened
         }, show: { target in
-            guard isPresented(target), isShowing(target), !windowStatesManager.isTerminating, !Task.isCancelled else { return }
+            guard isPresented(target), isShowing(target), isCurrent() else { return }
+            if let presence {
+                guard let tabID = route.tabID, target.workspaceManager.activeWorkspace?.composeTabs.contains(where: {
+                    $0.id == tabID && $0.activeAgentSessionID == route.sessionID
+                }) == true else { return }
+                let result = await target.navigateAgentDeepLinkTab(
+                    tabID, sessionID: route.sessionID, workspaceID: id, workspaceLink: true,
+                    focusIntent: .preservesLiveText, trace: trace, lookupIsCurrent: presence.isCurrent
+                )
+                guard result == .routed, isCurrent(), isShowing(target), displaysRoute(target), let native = target.nsWindow else { return }
+                presence.show(native)
+                outcome = .revealReturned
+                return
+            }
             outcome = await presentWorkspace(route, in: target, trace: trace, isShowing: isShowing) {
                 Self.reveal(target, trace: trace, immediate: false)
             }

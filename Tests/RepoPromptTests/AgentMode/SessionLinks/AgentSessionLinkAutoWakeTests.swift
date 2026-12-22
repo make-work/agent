@@ -14,6 +14,7 @@ import RepoPromptInstrumentation
 import RepoPromptPersistence
 import RepoPromptRemoteProtocol
 import RepoPromptSettingsCore
+import RepoPromptShared
 import RepoPromptTestSupport
 @testable import RepoPromptWorkspaceContext
 import XCTest
@@ -1785,6 +1786,10 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
         try await runVisibleLifetimeWitness(switchWorkspace: false)
     }
 
+    func testOperatorPresenceBackReopensTheRetainedProjectAroundItsLiveWriter() async throws {
+        try await runVisibleLifetimeWitness(switchWorkspace: false, revealsWithPresence: true)
+    }
+
     func testVisibleComposerDispatchesWhenTranscriptRefreshDropsHiddenRows() async throws {
         try await runVisibleLifetimeWitness(switchWorkspace: false, submission: .composerWithHiddenRow)
     }
@@ -2578,7 +2583,7 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
         switchWorkspace: Bool, failFinalSave: Bool = false, leaveOtherWindowOpen: Bool = false,
         explicitStop: Bool = false, detachedShutdown: DetachedShutdown? = nil,
         revokeLinkStartedRun: Bool = false, revokeDuringLinkSave: Bool = false, heldTool: VisibleHeldTool? = nil,
-        submission: VisibleSubmission = .composer, withOutboundLink: Bool = false
+        submission: VisibleSubmission = .composer, withOutboundLink: Bool = false, revealsWithPresence: Bool = false
     ) async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("VisibleAgentLifetime-\(UUID())")
         let gitFixture = heldTool == .fileEdit ? try ReviewGitRepositoryFixture(name: "VisibleHost", parentDirectory: directory) : nil
@@ -2649,7 +2654,7 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
         if needsObserver {
             siblingTab.activeAgentSessionID = UUID()
         }
-        workspace.composeTabs = detachedShutdown == .sessionDeletion || needsObserver || submission.switchesDuringStartup || submission == .firstMessage(.switchTabs)
+        workspace.composeTabs = detachedShutdown == .sessionDeletion || needsObserver || revealsWithPresence || submission.switchesDuringStartup || submission == .firstMessage(.switchTabs)
             ? [tab, siblingTab] : [tab]
         workspace.activeComposeTabID = tab.id
         let second = WorkspaceModel(name: "Other", repoPaths: otherRoot.map { [$0.path] } ?? [], customStoragePath: directory.appendingPathComponent("second"))
@@ -3231,9 +3236,13 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
             let menu = BackgroundProjects(manager: .shared, openWorkspace: { _ in false }, openEmptyWindow: {})
             XCTAssertTrue(menu.projects.contains(idle))
 
-            incoming = makeVisibleLifetimeWindow(runtime: runtime, providerResources: providerResources, transport: transport)
-            await incoming.workspaceManager.awaitInitialized()
-            try await activateVisibleLifetimeWorkspace(workspace, in: incoming)
+            if revealsWithPresence {
+                incoming = try await revealWithPresence(session, sibling: siblingTab.id, workspaceID: workspace.id, runtime: runtime)
+            } else {
+                incoming = makeVisibleLifetimeWindow(runtime: runtime, providerResources: providerResources, transport: transport)
+                await incoming.workspaceManager.awaitInitialized()
+                try await activateVisibleLifetimeWorkspace(workspace, in: incoming)
+            }
             try await AsyncTestWait.waitUntil("drop the reopened project from the menu") {
                 !menu.projects.contains { $0.id == workspace.id }
             }
@@ -3266,6 +3275,115 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
         let record = try await AgentSessionDataService.shared.loadAgentSession(id: sessionID, for: workspace)
         XCTAssertEqual(record?.id, sessionID)
         XCTAssertEqual(try XCTUnwrap(record?.transcript).turns.compactMap { $0.request?.text }, [prompt])
+    }
+
+    /// Asks for the hidden chat over the extended CLI form, through the real index, project list and router.
+    private func revealWithPresence(
+        _ session: AgentTabSession, sibling: UUID, workspaceID: UUID, runtime: MCPDomainRuntime
+    ) async throws -> WindowState {
+        final class QuietWindow: NSWindow {
+            var isRaised = false
+            override func orderFront(_ sender: Any?) {
+                isRaised = true
+            }
+        }
+        let index = WindowStatesManager.shared.operatorPresenceIndex
+        let sessionID = try XCTUnwrap(session.activeAgentSessionID)
+        let keys = [SettingKeys.agentModeOperatorPresenceEnabled, OperatorPresencePreferences.sessionModesKey]
+        let saved = keys.map { UserDefaults.standard.object(forKey: $0) }, draft = session.draftText
+        UserDefaults.standard.set(true, forKey: keys[0])
+        UserDefaults.standard.set([sessionID.uuidString: "on"], forKey: keys[1])
+        var opened: [WindowState] = [], activations = 0, supersede: (() -> Void)?
+        AppWindowOpener.shared.install { [unowned self] request in
+            let window = WindowState(domainRuntime: runtime, automaticProviderModelDiscoveryEnabled: false, openRequestID: request)
+            let native = QuietWindow(contentRect: .zero, styleMask: [], backing: .buffered, defer: false)
+            native.isReleasedWhenClosed = false
+            window.attachWindow(native)
+            window.agentModeViewModel.setAgentModeActive(true)
+            WindowStatesManager.shared.registerWindowState(window)
+            opened.append(window)
+            addTeardownBlock { @MainActor in
+                WindowStatesManager.shared.unregisterWindowState(window)
+                await window.tearDown()
+            }
+            supersede?()
+        }
+        let router = AppDeepLinkRouter(windowStatesManager: .shared, workspaceStore: runtime.workspaceStore)
+        let live = index.presentation
+        var reveals = 0
+        index.presentation.activate = { _ in activations += 1 }
+        index.presentation.reopen = { route, isCurrent, show in
+            await router.revealPresence(route, isCurrent: isCurrent, show: show)
+            reveals += 1
+        }
+        defer {
+            AppWindowOpener.shared.resetForTesting()
+            index.presentation = live
+            session.draftText = draft
+            zip(keys, saved).forEach { UserDefaults.standard.set($1, forKey: $0) }
+            index.preferencesChanged()
+        }
+        func send(_ request: String) async throws -> OperatorPresence.Item {
+            let document = #"{"version":1,"request_id":"\#(UUID())",\#(request)}"#
+            let params = try JSONDecoder().decode(
+                OperatorPresence.SocketParameters.self, from: JSONEncoder().encode(OperatorPresence.SocketParameters(document: document))
+            )
+            let reply = await OperatorPresenceRouting.handleAdmitted(params)
+            return try XCTUnwrap(reply.results.last)
+        }
+        let back = #""action":"announce","bring_to_front":true,"targets":[{"presence_aware":true}]"#
+        // A draft keeps the chat busy, so the message is skipped while the window still opens.
+        session.draftText = "reply"
+
+        supersede = { index.perform(.away) }
+        let first = try await send(back)
+        XCTAssertEqual([first.state, first.wake, first.front], ["here", "busy", "requested"])
+        XCTAssertEqual(first.counts, .init(wakes: ["busy"]))
+        try await AsyncTestWait.waitUntil("the superseded reveal ends") { @MainActor in reveals == 1 }
+        XCTAssertEqual(opened.count, 1)
+        XCTAssertNil(opened[0].workspaceManager.activeWorkspaceID, "Away stops the project from being selected")
+        XCTAssertEqual(activations, 0)
+        XCTAssertEqual(index.records[sessionID]?.state, "away")
+        XCTAssertTrue(WindowStatesManager.shared.backgroundProjects().contains { $0.id == workspaceID })
+
+        supersede = nil
+        _ = try await send(back)
+        try await AsyncTestWait.waitUntil("the project is shown") { @MainActor in reveals == 2 }
+        let window = try XCTUnwrap(opened.last)
+        XCTAssertEqual(opened.count, 2)
+        XCTAssertEqual((window.nsWindow as? QuietWindow)?.isRaised, true)
+        XCTAssertEqual(activations, 1)
+        XCTAssertTrue(window.agentModeViewModel.sessions[session.tabID] === session, "The window adopts the same writer")
+        XCTAssertEqual(session.draftText, "reply")
+
+        try await AsyncTestWait.waitUntil("the window presents the chat") { @MainActor in
+            window.refreshOperatorPresence()
+            return WindowOperatorPresence.lookup(windowID: window.windowID)?.participates == true
+        }
+        let both = #""targets":[{"session_id":"\#(sessionID)"},{"window_id":\#(window.windowID)}]"#
+        let alias = try await send(#""action":"announce_away","# + both)
+        XCTAssertEqual(alias.error, "ambiguous", "Two selectors for one chat apply once")
+        XCTAssertEqual(index.records[sessionID]?.state, "away")
+
+        // Another tab is in front now. Its window must not be switched, nor the project opened twice.
+        await window.promptManager.switchComposeTab(sibling)
+        try await AsyncTestWait.waitUntil("the chat is behind another tab") { @MainActor in
+            window.refreshOperatorPresence()
+            return window.agentModeViewModel.currentTabID == sibling && window.operatorPresence.target?.sessionID != sessionID
+        }
+        let behind = try await send(back)
+        XCTAssertEqual([behind.state, behind.front], ["here", "unavailable"])
+        var stale: [NSWindow] = []
+        await router.revealPresence(
+            .init(workspaceID: workspaceID, tabID: session.tabID, sessionID: sessionID), isCurrent: { true }, show: { stale.append($0) }
+        )
+        XCTAssertTrue(stale.isEmpty)
+        XCTAssertEqual(window.promptManager.activeComposeTabID, sibling)
+        XCTAssertEqual(opened.count, 2)
+        UserDefaults.standard.set([:], forKey: keys[1])
+        let none = try await send(back)
+        XCTAssertEqual(none.error, "unavailable", "No chat shares presence")
+        return window
     }
 
     private func holdVisibleTool(
@@ -5429,6 +5547,64 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
         XCTAssertEqual(f.session.items.map(\.operatorPresenceLabel), ["Here · Announced"])
         XCTAssertTrue(f.session.draftText.isEmpty)
         XCTAssertNil(f.session.oversight.pendingAutoWake)
+    }
+
+    func testOperatorPresenceReachesManyHiddenWritersFourStartsAtATime() async throws {
+        var isHeld = true, active = 0, peak = 0
+        var sent: [UUID: OperatorPresenceAnnouncement] = [:]
+        let chats = try (0 ..< 66).map { _ in
+            try fixture(start: { session, _, recorder in
+                active += 1
+                peak = max(peak, active)
+                while isHeld {
+                    await Task.yield()
+                }
+                active -= 1
+                guard recorder?.allowsStartup() == true else { return }
+                recorder?.recordNewAttempt(session.beginRunAttempt(source: "acp"))
+                recorder?.recordAccepted()
+                recorder?.dispatchObservation?.confirmDispatch()
+                sent[session.tabID] = recorder?.dispatchObservation?.announcement
+            })
+        }
+        let suite = "OperatorPresence-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(true, forKey: SettingKeys.agentModeOperatorPresenceEnabled)
+        defaults.set(Dictionary(uniqueKeysWithValues: chats.map { ($0.endpoint.sessionID.uuidString, "on") }), forKey: OperatorPresencePreferences.sessionModesKey)
+        let carriers = try Dictionary(uniqueKeysWithValues: chats.map { chat in
+            try (chat.endpoint.sessionID, OperatorPresenceCoordinator.Carrier(
+                writer: .init(scopeID: UUID(), incarnationID: UUID(), workspaceID: chat.endpoint.workspaceID, restoration: .init(
+                    bindingIdentity: XCTUnwrap(chat.session.persistentSessionBindingIdentity),
+                    bindingTransitionGeneration: chat.session.bindingTransitionGeneration
+                )), endpoint: chat.endpoint, runtime: chat.runtime, openTab: { (true, 1) }, stillCarriesOpenTab: { _ in true }
+            ))
+        })
+        let index = OperatorPresenceCoordinator(defaults: defaults) { carriers[$0].map { .live($0) } ?? .gone }
+        chats.forEach { index.refresh($0.endpoint.sessionID) }
+
+        // Nothing has proven these hidden tabs open yet. The first chat is busy only at the click.
+        chats[0].session.draftText = "reply"
+        let back = index.perform(.here, presents: false)
+        chats[0].session.draftText = ""
+        let here = await back.value
+        XCTAssertEqual(here.wakes.count, 66)
+        XCTAssertEqual(here.wakes[chats[0].endpoint.sessionID], "busy", "A busy chat is skipped, not retried")
+        XCTAssertEqual(here.wakes.values.count { $0 == "requested" }, 65)
+        try await AsyncTestWait.waitUntil("four agents start") { @MainActor in active == 4 }
+
+        // Away replaces every message that has not started and withdraws the four that have.
+        let away = await index.perform(.away).value
+        XCTAssertEqual(away.summary(.away), "Away · 62 announcing · 4 busy")
+        isHeld = false
+        try await AsyncTestWait.waitUntil("the queue drains") { @MainActor in index.records.values.allSatisfy { $0.pending == nil } }
+        XCTAssertEqual(peak, 4)
+        XCTAssertEqual(sent.count, 62)
+        XCTAssertTrue(sent.values.allSatisfy { $0.state == .away && $0.origin == .global })
+        XCTAssertEqual(
+            try AgentSessionLinkProviderInputRelease.ReleasedDispatchContext.operatorAnnouncement(XCTUnwrap(sent.values.first)).text(""),
+            #"<operator_presence state="away" announced="true" scope="global" />"#
+        )
     }
 
     func testOperatorAnnouncementRechecksPresenceAndDraftAtDispatch() async throws {

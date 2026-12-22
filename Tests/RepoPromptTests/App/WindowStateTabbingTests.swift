@@ -1,6 +1,7 @@
 import AppKit
 import Combine
 import CoreSpotlight
+import KeyboardShortcuts
 import os
 import RepoPromptAgentRuntime
 @testable import RepoPromptApp
@@ -642,7 +643,10 @@ final class WindowOperatorPresenceTests: XCTestCase {
     }
 
     /// The newest pane for a session is also its live writer.
-    private func pane(_ sessionID: UUID, generation: UUID = UUID()) -> AgentTranscriptPaneTarget {
+    private func pane(
+        _ sessionID: UUID, generation: UUID = UUID(), workspaceID: UUID? = nil, tabID: UUID? = nil, tabs: [UUID] = []
+    ) -> AgentTranscriptPaneTarget {
+        let workspaceID = workspaceID ?? self.workspaceID, tabID = tabID ?? self.tabID
         let owner = AgentWorkspaceSessionIndexStore.SessionIndexOwner(workspaceID: workspaceID, activationEpoch: 1)
         let binding = AgentPersistentSessionBindingIdentity(tabID: tabID, sessionID: sessionID, generation: generation, workspaceID: workspaceID)
         carriers[sessionID] = .init(
@@ -660,7 +664,7 @@ final class WindowOperatorPresenceTests: XCTestCase {
                 }
                 self?.proofsRead += 1
                 return self?.proof
-            }, stillCarriesOpenTab: { [weak self] in $0 <= 1 && self?.isStashed == false }
+            }, stillCarriesOpenTab: { [weak self] in $0 <= 1 && self?.isStashed == false }, projectTabs: { tabs }
         )
         return .init(owner: .owner(owner), tabID: tabID, sessionActivationGeneration: 1, scope: .init(
             owner: owner, tabID: tabID, sessionIdentity: ObjectIdentifier(self), binding: binding, bindingTransitionGeneration: 1
@@ -1108,6 +1112,156 @@ final class WindowOperatorPresenceTests: XCTestCase {
         _ = try await link(observer, to: a, scope: nil, revision: 1, in: authority, index: index)
         try await AsyncTestWait.waitUntil("the first link resumes") { @MainActor in here.participates }
         XCTAssertEqual(here.state, "here")
+    }
+
+    func testOperatorPresenceClosedParkedPeerCannotCarryHereToALaterOptIn() async throws {
+        let bridge = AgentSessionLinkRuntimeBridge.shared, coordinator = bridge.launchCoordinatorIfNeeded()
+        let saved = bridge.bookkeepingByReference
+        defer { bridge.bookkeepingByReference = saved }
+        let observer = UUID(), revoked = UUID(), closed = UUID()
+        let authority = makeAuthority()
+        let index = try makeIndex(authority: authority)
+        index.start(in: .makeForTesting(windowSessionFileURL: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)))
+        defer {
+            UserDefaults(suiteName: suite)?.set(false, forKey: SettingKeys.agentModeOperatorPresenceEnabled)
+            index.preferencesChanged()
+        }
+        let here = WindowOperatorPresence(index: index), lanes = [WindowOperatorPresence(index: index), .init(index: index)]
+        here.install(windowID: 1, pane: pane(observer))
+        lanes[0].install(windowID: 2, pane: pane(revoked))
+        lanes[1].install(windowID: 3, pane: pane(closed))
+        let scope = try approveScope(observer, over: revoked)
+        let second = try await link(observer, to: closed, scope: nil, revision: 1, in: authority, index: index)
+        try await AsyncTestWait.waitUntil("the first grant is sampled") { @MainActor in here.participates }
+        let first = try await link(observer, to: revoked, scope: scope, revision: 1, in: authority, index: index, alongside: [second])
+        let parked = try XCTUnwrap(bridge.bookkeepingByReference[second])
+        try coordinator.noteWindowClose(pair: parked.pair, token: XCTUnwrap(parked.token), assertedAt: 1, reference: second)
+        defer { coordinator.noteInteractiveTokenChange(pair: parked.pair, token: nil, assertedAt: nil) }
+        _ = await authority.revoke(linkID: second.linkID, generation: second.generation, reason: .windowClosed)
+        project([first], observer, index)
+        proof = (false, 1)
+        lanes[1].clear()
+        try await waitForProofs(1)
+        try await AsyncTestWait.waitUntil("the remaining grant is sampled") { @MainActor in here.participates }
+        here.setHere(true)
+        XCTAssertEqual(here.state, "here")
+
+        _ = await authority.revoke(linkID: first.linkID, generation: first.generation, reason: .userRequested)
+        _ = bridge.delegationScopes.revoke(scopeID: scope)
+        XCTAssertFalse(here.participates)
+        here.setMode(.on)
+        XCTAssertTrue(here.participates)
+        XCTAssertEqual(here.state, "away", "A link to a closed chat cannot resume, so it keeps nothing")
+    }
+
+    private final class RaisedWindow: NSWindow {
+        var record: (String) -> Void = { _ in }
+        var minimized = false
+        override var isMiniaturized: Bool {
+            minimized
+        }
+
+        override func deminiaturize(_ sender: Any?) {
+            minimized = false
+            record("deminiaturize")
+        }
+
+        override func orderFront(_ sender: Any?) {
+            record("front")
+        }
+    }
+
+    func testOperatorPresenceBackRaisesWindowsOnceAndReopensEachHiddenProjectOnce() async throws {
+        let key = UUID(), minimized = UUID(), blocked = UUID(), twice = UUID(), worker = UUID(), active = UUID(), waiting = UUID()
+        let index = try makeIndex(sharing: key, minimized, blocked, twice, worker, active, waiting)
+        let hiddenProject = UUID(), tabs = [UUID(), UUID()]
+        var log: [String] = [], windows: [Int: RaisedWindow] = [:], presences: [WindowOperatorPresence] = []
+        let shared = pane(twice)
+        for (id, session) in [(1, key), (2, minimized), (3, blocked), (4, twice), (5, twice)] {
+            let window = RaisedWindow(contentRect: .zero, styleMask: [], backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false
+            window.minimized = id == 2
+            window.record = { log.append("\($0) \(id)") }
+            windows[id] = window
+            let presence = WindowOperatorPresence(index: index)
+            presence.install(windowID: id, pane: session == twice ? shared : pane(session), isVisible: id != 2)
+            presences.append(presence)
+        }
+        // An aware tab behind another in an open window, then two aware tabs of a project no window shows.
+        _ = pane(worker, tabID: UUID())
+        _ = pane(waiting, workspaceID: hiddenProject, tabID: tabs[1], tabs: tabs)
+        _ = pane(active, workspaceID: hiddenProject, tabID: tabs[0], tabs: tabs)
+        [worker, waiting, active].forEach(index.refresh)
+
+        var reopened: [WorkspaceDeepLinkRoute] = [], current: (@MainActor () -> Bool)?, isHeld = false, finished = 0
+        let revealed = try XCTUnwrap(windows[5])
+        index.presentation = .init(
+            window: { $0.windowID == 3 ? nil : windows[$0.windowID] }, ordered: { [1, 2].compactMap { windows[$0] } },
+            activate: { window in log.append("activate \(windows.first { $0.value === window }?.key ?? 0)") },
+            backgroundProjects: { [hiddenProject] },
+            reopen: { route, isCurrent, show in
+                reopened.append(route)
+                current = isCurrent
+                if isCurrent() { show(revealed) }
+                while isHeld {
+                    await Task.yield()
+                }
+                finished += 1
+            }
+        )
+        let outcome = await index.perform(.here).value
+        try await AsyncTestWait.waitUntil("the hidden project is shown") { @MainActor in log.last == "front 5" }
+        XCTAssertEqual(log, ["deminiaturize 2", "front 2", "front 1", "activate 1", "front 5"], "Back to front, one activation")
+        XCTAssertEqual(reopened, [.init(workspaceID: hiddenProject, tabID: tabs[0], sessionID: active)], "One reopen, on the active tab")
+        XCTAssertEqual(outcome.fronted, [key, minimized, active])
+        XCTAssertEqual(Set(outcome.wakes.keys), [key, minimized, blocked, twice, worker, active, waiting], "Presentation never limits the state")
+        XCTAssertEqual(Set(index.records.values.map(\.state)), ["here"])
+
+        // Away also stops a reveal that has shown its window but not yet activated it, and touches no window itself.
+        (log, isHeld) = ([], true)
+        await index.perform(.here, on: [active]).value
+        try await AsyncTestWait.waitUntil("the reveal is opening") { @MainActor in reopened.count == 2 }
+        XCTAssertEqual(current?(), true)
+        index.presentation = .init(
+            window: { _ in
+                XCTFail("Away looks for no window")
+                return nil
+            }, ordered: {
+                XCTFail("Away orders no window")
+                return []
+            }, activate: { _ in XCTFail("Away activates nothing") },
+            backgroundProjects: {
+                XCTFail("Away lists no project")
+                return []
+            }, reopen: { _, _, _ in XCTFail("Away opens nothing") }
+        )
+        let late = try XCTUnwrap(index.records[key]).generation
+        let away = await index.perform(.away).value
+        XCTAssertEqual(away.wakes.count, 7)
+        XCTAssertTrue(away.fronted.isEmpty)
+        XCTAssertEqual(current?(), false)
+        presences[0].composerFinished(.submitted, manualGeneration: late)
+        XCTAssertEqual(Set(index.records.values.map(\.state)), ["away"], "Not even a late composer mark returns")
+        isHeld = false
+        try await AsyncTestWait.waitUntil("the superseded reveal ends") { @MainActor in finished == 2 }
+        await Task.yield()
+        XCTAssertEqual(log, ["front 5"])
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defaults.set(false, forKey: SettingKeys.agentModeOperatorPresenceEnabled)
+        let disabled = await index.perform(.here).value
+        XCTAssertTrue(disabled.wakes.isEmpty)
+        presences.forEach { $0.clear() }
+    }
+
+    func testOperatorPresenceShortcutsYieldToAnyAssignment() throws {
+        let previous = KeyboardShortcuts.getShortcut(for: .stopAgentRun)
+        defer { KeyboardShortcuts.setShortcut(previous, for: .stopAgentRun) }
+        let chord = try XCTUnwrap(OperatorPresenceShortcut.shortcut(for: .here))
+        XCTAssertEqual(OperatorPresenceShortcut.title("I'm Back", .here), "I'm Back    \(chord)")
+        KeyboardShortcuts.setShortcut(chord, for: .stopAgentRun)
+        XCTAssertNil(OperatorPresenceShortcut.shortcut(for: .here))
+        XCTAssertEqual(OperatorPresenceShortcut.title("I'm Back", .here), "I'm Back")
+        XCTAssertNotNil(OperatorPresenceShortcut.shortcut(for: .away))
     }
 
     func testOnlyOptedInUserFocusRefreshesHere() throws {

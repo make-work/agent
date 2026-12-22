@@ -38,6 +38,7 @@ class AppDelegate: NSObject, ObservableObject, NSApplicationDelegate {
     private lazy var dockMenuController = DockMenuController(
         reopenBackgroundProject: { [unowned self] in backgroundProjects.reopen($0) }
     )
+    private lazy var operatorPresenceMenu = OperatorPresenceMenuController(index: WindowStatesManager.shared.operatorPresenceIndex)
     /// The app delegate retains signal routing so its Dispatch sources remain active for the
     /// entire application lifetime.
     private lazy var terminationSignalRouter = AppTerminationSignalRouter(
@@ -241,6 +242,7 @@ class AppDelegate: NSObject, ObservableObject, NSApplicationDelegate {
         let remoteGateway = WindowStatesManager.shared.remoteGatewayController
         remoteGateway.configure(windowStatesManager: WindowStatesManager.shared)
         remoteGatewayController = remoteGateway
+        operatorPresenceMenu.start()
         let isPackagedApp = Bundle.main.bundleURL.pathExtension.caseInsensitiveCompare("app") == .orderedSame
         if isPackagedApp,
            !AppLaunchConfiguration.isUnitTestProcess,
@@ -289,7 +291,9 @@ class AppDelegate: NSObject, ObservableObject, NSApplicationDelegate {
     // MARK: - Application Lifecycle
 
     func applicationDockMenu(_ sender: NSApplication) -> NSMenu? {
-        dockMenuController.makeMenu()
+        let menu = dockMenuController.makeMenu()
+        operatorPresenceMenu.addSubmenu(to: menu)
+        return menu
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
@@ -345,6 +349,7 @@ class AppDelegate: NSObject, ObservableObject, NSApplicationDelegate {
         GlobalSettingsStore.shared.freezeDeferredProfileSavesForTermination()
         ProcessTermination.beginAppTerminationFastPath()
         MCPBackgroundModeCoordinator.shared.resetForTermination()
+        operatorPresenceMenu.stop()
         // Synchronous oversight freeze, before any async teardown can run: quitting closes every
         // window, and an unfrozen bridge would treat that cascade as ordinary lifecycle and delete
         // exactly the saved oversight the next launch is supposed to restore.
@@ -390,6 +395,7 @@ class AppDelegate: NSObject, ObservableObject, NSApplicationDelegate {
         // Repeat signals cannot recapture a session after teardown has begun.
         WindowStatesManager.shared.signalTermination()
         MCPBackgroundModeCoordinator.shared.resetForTermination()
+        operatorPresenceMenu.stop()
         ProcessTermination.beginAppTerminationFastPath()
         // Idempotent and synchronous only. Correctness comes from the write-through store and the
         // bounded `.terminateLater` settlement above, never from work attempted here.
@@ -410,5 +416,88 @@ class AppDelegate: NSObject, ObservableObject, NSApplicationDelegate {
         // Put any global-level teardown logic here
         // e.g. flush analytics, etc.
         print("Application teardown completed")
+    }
+}
+
+/// Operator presence in the menu bar and the Dock, so both actions work with no window open.
+/// Building a menu reads no chats.
+@MainActor
+final class OperatorPresenceMenuController: NSObject {
+    private let index: OperatorPresenceCoordinator
+    private var statusItem: NSStatusItem?
+    private var enabledChanges: AnyCancellable?
+    private var lastResult: String?
+
+    init(index: OperatorPresenceCoordinator) {
+        self.index = index
+        super.init()
+    }
+
+    func start() {
+        enabledChanges = index.$preferences.map(\.enabled).removeDuplicates().sink { [weak self] enabled in
+            MainActor.assumeIsolated { self?.setVisible(enabled) }
+        }
+    }
+
+    func stop() {
+        enabledChanges = nil
+        setVisible(false)
+    }
+
+    private func setVisible(_ isVisible: Bool) {
+        guard isVisible != (statusItem != nil) else { return }
+        lastResult = nil
+        guard isVisible else {
+            statusItem.map(NSStatusBar.system.removeStatusItem)
+            statusItem = nil
+            return
+        }
+        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        item.button?.image = NSImage(systemSymbolName: "person.wave.2", accessibilityDescription: "Operator Presence")
+        item.button?.toolTip = "Operator Presence"
+        item.menu = makeMenu()
+        statusItem = item
+    }
+
+    func addSubmenu(to menu: NSMenu) {
+        guard index.preferences.enabled else { return }
+        let parent = NSMenuItem(title: "Operator Presence", action: nil, keyEquivalent: "")
+        parent.submenu = makeMenu()
+        menu.addItem(parent)
+    }
+
+    private func makeMenu() -> NSMenu {
+        let menu = NSMenu()
+        for (title, action) in [("I'm Back", #selector(back(_:))), ("I'm Away", #selector(away(_:)))] {
+            let item = NSMenuItem(title: title, action: action, keyEquivalent: "")
+            item.target = self
+            menu.addItem(item)
+        }
+        if let lastResult {
+            menu.addItem(.separator())
+            menu.addItem(NSMenuItem(title: lastResult, action: nil, keyEquivalent: ""))
+        }
+        return menu
+    }
+
+    /// The Dock can send an action without its menu item.
+    @objc private func back(_ sender: Any?) {
+        perform(.here)
+    }
+
+    @objc private func away(_ sender: Any?) {
+        perform(.away)
+    }
+
+    private func perform(_ state: OperatorPresenceState) {
+        let action = index.perform(state)
+        Task {
+            let result = await action.value.summary(state)
+            guard let statusItem else { return }
+            lastResult = result
+            statusItem.menu = makeMenu()
+            statusItem.button?.toolTip = "Operator Presence: \(result)"
+            NSAccessibility.post(element: NSApp as Any, notification: .announcementRequested, userInfo: [.announcement: result])
+        }
     }
 }

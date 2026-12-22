@@ -1,5 +1,6 @@
 import AppKit
 import Combine
+import KeyboardShortcuts
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptDomainRuntime
@@ -66,6 +67,8 @@ final class OperatorPresenceCoordinator {
         /// Canonical open-tab read for a writer that no pane presents. Nil when it is unknown.
         var openTab: @MainActor () async -> (isOpen: Bool, revision: UInt64)? = { nil }
         var stillCarriesOpenTab: @MainActor (UInt64) -> Bool = { _ in false }
+        /// The project's saved tabs, active first.
+        var projectTabs: @MainActor () -> [UUID] = { [] }
     }
 
     enum Resolution {
@@ -125,7 +128,7 @@ final class OperatorPresenceCoordinator {
     private let grantCommit: @MainActor (Endpoint) async -> DomainAgentSessionLinkOutboundCommit
     private let customResolve: (@MainActor (UUID) -> Resolution)?
     private weak var manager: WindowStatesManager?
-    private(set) var preferences: OperatorPresencePreferences
+    @Published private(set) var preferences: OperatorPresencePreferences
     private var sessionModes: [String: String]?
     private(set) var records: [UUID: Record] = [:]
     fileprivate var windows: [UUID: Set<Int>] = [:]
@@ -135,6 +138,9 @@ final class OperatorPresenceCoordinator {
     private var preferenceChanges: AnyCancellable?
     private var observations: Set<AnyCancellable> = []
     private var inputMonitor: Any?
+    private var queuedStarts: [(record: Record, deliver: @MainActor () async -> String)] = []
+    private var activeStarts = 0
+    var presentation = Presentation()
 
     init(
         defaults: UserDefaults = .standard,
@@ -197,11 +203,22 @@ final class OperatorPresenceCoordinator {
         inputMonitor = NSEvent.addLocalMonitorForEvents(
             matching: [.keyDown, .leftMouseDown, .rightMouseDown, .otherMouseDown, .scrollWheel]
         ) { [weak self] event in
-            MainActor.assumeIsolated { self?.noteInput(event) }
-            return event
+            let isShortcut = MainActor.assumeIsolated {
+                if let state = OperatorPresenceShortcut.state(for: event) {
+                    self?.perform(state)
+                    return true
+                }
+                self?.noteInput(event)
+                return false
+            }
+            return isShortcut ? nil : event
         }
         manager.allWindows.forEach { $0.refreshOperatorPresence() }
-        let sessions = manager.agentRuntimeStore.retainedExecutionHosts.flatMap(\.scope.sessions.values)
+        refreshRetainedWriters()
+    }
+
+    private func refreshRetainedWriters() {
+        let sessions = manager?.agentRuntimeStore.retainedExecutionHosts.flatMap(\.scope.sessions.values) ?? []
         Set(sessions.compactMap(\.activeAgentSessionID)).forEach(refresh)
     }
 
@@ -244,6 +261,9 @@ final class OperatorPresenceCoordinator {
                 ).map { ($0.placement == .openTab, $0.workspaceRevision) }
             }, stillCarriesOpenTab: { [weak activation] revision in
                 activation?.stillCarriesOpenTab(tabID: tabID, sessionID: sessionID, provenAt: revision) == true
+            }, projectTabs: { [weak activation] in
+                let project = activation?.workspaceLease?.snapshot.document.metadata
+                return (project?.activeContextID.map { [$0] } ?? []) + (project?.contexts.map(\.identity.contextID) ?? [])
             }))
         }
     }
@@ -292,9 +312,15 @@ final class OperatorPresenceCoordinator {
     }
 
     fileprivate func isLive(_ record: Record) -> Bool {
-        guard preferences.enabled, records[record.sessionID] === record, case let .live(carrier) = resolve(record.sessionID),
-              carrier.writer == record.carrier.writer, carrier.endpoint == record.carrier.endpoint else { return false }
+        guard let carrier = currentCarrier(record) else { return false }
         return isPresented(record) || record.awaitsFirstProof || record.openTabRevision.map(carrier.stillCarriesOpenTab) == true
+    }
+
+    /// Nil unless this exact writer is still the live one. It does not show that its tab is open.
+    private func currentCarrier(_ record: Record) -> Carrier? {
+        guard preferences.enabled, records[record.sessionID] === record, case let .live(carrier) = resolve(record.sessionID),
+              carrier.writer == record.carrier.writer, carrier.endpoint == record.carrier.endpoint else { return nil }
+        return carrier
     }
 
     private func isPresented(_ record: Record) -> Bool {
@@ -359,7 +385,7 @@ final class OperatorPresenceCoordinator {
     /// about this chat only suppresses an Auto Here whose link may still resume.
     private func reconcile(_ record: Record, keepingResumable: Bool = false) {
         let mayResume = keepingResumable && mode(for: record.sessionID) == .auto && preferences.scope == .overseersAndOptedIn
-            && record.parkable.values.contains(where: hasConsent)
+            && record.parkable.values.contains { hasLivePeer($0) && hasConsent($0) }
         if !participates(record), !mayResume { endSharing(record) }
         publish(record.sessionID)
     }
@@ -392,10 +418,11 @@ final class OperatorPresenceCoordinator {
     private func isParked(
         _ reference: DomainAgentSessionLinkReference, _ link: AgentSessionLinkRuntimeBridge.ReferenceBookkeeping
     ) -> Bool {
-        let peer = link.targetEndpoint
-        guard isParkedReference(reference, link), let lane = records[peer.sessionID], lane.carrier.endpoint == peer, isLive(lane)
-        else { return false }
-        return hasConsent(link)
+        isParkedReference(reference, link) && hasLivePeer(link) && hasConsent(link)
+    }
+
+    private func hasLivePeer(_ link: AgentSessionLinkRuntimeBridge.ReferenceBookkeeping) -> Bool {
+        records[link.targetEndpoint.sessionID].map { $0.carrier.endpoint == link.targetEndpoint && isLive($0) } == true
     }
 
     private func isParkedReference(
@@ -535,6 +562,11 @@ final class OperatorPresenceCoordinator {
         _ state: OperatorPresenceState, origin: OperatorPresenceAnnouncement.Origin, _ record: Record
     ) -> @MainActor () async -> String {
         guard shares(record), let runtime = record.carrier.runtime else { return { "unavailable" } }
+        // A withdrawn message that never left the queue has nothing to settle.
+        if record.pending?.isWithdrawn == true, let index = queuedStarts.firstIndex(where: { $0.record === record }) {
+            queuedStarts.remove(at: index)
+            record.pending = nil
+        }
         guard record.pending == nil else { return { "busy" } }
         let (pending, deliver) = runtime.beginOperatorAnnouncement(
             .init(state: state, origin: origin), endpoint: record.carrier.endpoint,
@@ -550,8 +582,185 @@ final class OperatorPresenceCoordinator {
         record.pending = pending
         return {
             defer { if record.pending === pending { record.pending = nil } }
-            return await deliver()
+            return pending?.isWithdrawn == true ? "stale" : await deliver()
         }
+    }
+
+    // MARK: Global actions
+
+    /// Each chat the action applied to, with its message's first result, and the chats it began to show.
+    struct Outcome {
+        var wakes: [UUID: String] = [:]
+        var fronted: Set<UUID> = []
+
+        func summary(_ state: OperatorPresenceState) -> String {
+            guard !wakes.isEmpty else { return "No open chats share your presence" }
+            let parts = [("requested", "announcing"), ("busy", "busy"), ("unavailable", "unavailable")].compactMap { wake, label in
+                let count = wakes.values.count { $0 == wake }
+                return count > 0 ? "\(count) \(label)" : nil
+            }
+            return ([state == .here ? "Here" : "Away"] + parts).joined(separator: " · ")
+        }
+    }
+
+    /// The window effects of Back. Away never reads this.
+    struct Presentation {
+        /// The attached window that still shows this exact chat, when nothing blocks it.
+        var window: @MainActor (WindowOperatorPresence.Target) -> NSWindow? = { WindowOperatorPresence.presentable($0) }
+        /// The key window, then the rest from front to back.
+        var ordered: @MainActor () -> [NSWindow] = { [NSApp?.keyWindow].compactMap(\.self) + (NSApp?.orderedWindows ?? []) }
+        var activate: @MainActor (NSWindow) -> Void = {
+            NSApp?.activate(ignoringOtherApps: true)
+            $0.makeKeyAndOrderFront(nil)
+        }
+
+        var backgroundProjects: @MainActor () -> Set<UUID> = { Set(WindowStatesManager.shared.backgroundProjects().map(\.id)) }
+        /// Calls `show` only while the opened window displays the exact chat.
+        var reopen: @MainActor (
+            WorkspaceDeepLinkRoute, _ isCurrent: @escaping @MainActor () -> Bool, _ show: @escaping @MainActor (NSWindow) -> Void
+        ) async -> Void = { await AppDeepLinkRouter.shared.revealPresence($0, isCurrent: $1, show: $2) }
+    }
+
+    /// The one operation behind I'm Back, I'm Away and extended CLI requests. States, idle checks and visible
+    /// windows settle before this returns. The task then finishes hidden chats whose open tab must be read first.
+    @discardableResult
+    func perform(
+        _ state: OperatorPresenceState, announces: Bool = true, presents: Bool = true, on exact: Set<UUID>? = nil
+    ) -> Task<Outcome, Never> {
+        preferencesChanged()
+        guard preferences.enabled, manager?.isTerminating != true else { return Task { Outcome() } }
+        if let exact { exact.forEach(refresh) } else { refreshRetainedWriters() }
+        var outcome = Outcome()
+        var shown: [Record] = [], unproven: [(record: Record, generation: UInt64, refusal: String?)] = []
+        for record in exact.map({ $0.compactMap { records[$0] } }) ?? Array(records.values) {
+            // Away also reaches chats that do not share now, so no pending reveal or composer mark outlives it.
+            set(state, record)
+            if shares(record) {
+                outcome.wakes[record.sessionID] = announces ? enqueue(state, isGlobal: exact == nil, record) : "none"
+                shown.append(record)
+            } else if participates(record), currentCarrier(record) != nil {
+                unproven.append((record, record.generation, refusal(record)))
+            }
+        }
+        let presents = presents && state == .here
+        if presents { outcome.fronted = raise(shown) }
+        return Task { [outcome] in
+            var outcome = outcome
+            for (record, generation, refusal) in unproven {
+                guard await proveOpenTab(record), record.generation == generation, shares(record) else { continue }
+                set(state, record)
+                // A chat that was busy at the click stays skipped.
+                outcome.wakes[record.sessionID] = announces ? refusal ?? enqueue(state, isGlobal: exact == nil, record) : "none"
+                shown.append(record)
+            }
+            if presents { outcome.fronted.formUnion(reopen(shown, activates: outcome.fronted.isEmpty)) }
+            return outcome
+        }
+    }
+
+    private func refusal(_ record: Record) -> String? {
+        guard let runtime = record.carrier.runtime else { return "unavailable" }
+        return record.pending == nil && runtime.operatorAnnouncementIsIdle(record.carrier.endpoint) ? nil : "busy"
+    }
+
+    /// Reserves now and launches in turn. A busy chat is skipped, never queued.
+    private func enqueue(_ state: OperatorPresenceState, isGlobal: Bool, _ record: Record) -> String {
+        let previous = record.pending
+        let deliver = beginAnnouncement(state, origin: isGlobal ? .global : .window, record)
+        guard let pending = record.pending, pending !== previous else { return refusal(record) ?? "unavailable" }
+        queuedStarts.append((record, deliver))
+        startQueued()
+        return "requested"
+    }
+
+    /// One action can reach many chats, so only four agents start at a time. An entry leaves the queue
+    /// only as it starts; until then the opposite action can still replace it.
+    private func startQueued() {
+        guard activeStarts < 4 else { return }
+        activeStarts += 1
+        Task {
+            while !queuedStarts.isEmpty {
+                _ = await queuedStarts.removeFirst().deliver()
+            }
+            activeStarts -= 1
+        }
+    }
+
+    /// Raises each chat's one window from back to front, so the key window ends on top, then activates once.
+    private func raise(_ shown: [Record]) -> Set<UUID> {
+        let order = presentation.ordered()
+        let windows = shown.compactMap { record -> (target: WindowOperatorPresence.Target, window: NSWindow, depth: Int)? in
+            guard let panes = presenters[record.sessionID]?.allObjects, panes.count == 1, panes[0].record === record,
+                  let target = panes[0].target, let window = presentation.window(target) else { return nil }
+            return (target, window, order.firstIndex { $0 === window } ?? .max)
+        }
+        var fronted = Set<UUID>()
+        var last: NSWindow?
+        for (target, window, _) in windows.sorted(by: { $0.depth > $1.depth }) {
+            if window.isMiniaturized { window.deminiaturize(nil) }
+            guard presentation.window(target) === window else { continue }
+            MCPBackgroundModeCoordinator.shared.clearIfBackgroundedWindow(windowID: target.windowID)
+            window.orderFront(nil)
+            fronted.insert(target.sessionID)
+            last = window
+        }
+        last.map(presentation.activate)
+        return fronted
+    }
+
+    /// Reopens each project that no window shows, once, on its active tab or else its first eligible one.
+    private func reopen(_ shown: [Record], activates: Bool) -> Set<UUID> {
+        let projects = presentation.backgroundProjects()
+        let hidden = Dictionary(grouping: shown.filter { !isPresented($0) && $0.current == .here }, by: \.carrier.endpoint.workspaceID)
+        let chosen = hidden.filter { projects.contains($0.key) }.values.compactMap { records in
+            let tabs = records[0].carrier.projectTabs()
+            func depth(_ record: Record) -> Int {
+                tabs.firstIndex(of: record.carrier.endpoint.tabID) ?? .max
+            }
+            return records.min { depth($0) < depth($1) }.map { (record: $0, generation: $0.generation) }
+        }
+        Task {
+            var last: (window: NSWindow, isCurrent: @MainActor () -> Bool)?
+            for (record, generation) in chosen {
+                let endpoint = record.carrier.endpoint
+                // Any Away since the click ends this. The writer can be briefly unresolved while a window adopts it.
+                let isCurrent: @MainActor () -> Bool = { [weak self] in
+                    self?.records[record.sessionID] === record && record.generation == generation && record.current == .here
+                }
+                await presentation.reopen(
+                    .init(workspaceID: endpoint.workspaceID, tabID: endpoint.tabID, sessionID: endpoint.sessionID), isCurrent
+                ) { window in
+                    window.orderFront(nil)
+                    last = (window, isCurrent)
+                }
+            }
+            if activates, let last, last.isCurrent() { presentation.activate(last.window) }
+        }
+        return Set(chosen.map(\.record.sessionID))
+    }
+}
+
+/// The local chords for the App menu actions. Any assigned shortcut with the same keys wins.
+@MainActor
+enum OperatorPresenceShortcut {
+    static func shortcut(for state: OperatorPresenceState) -> KeyboardShortcuts.Shortcut? {
+        let shortcut = KeyboardShortcuts.Shortcut(state == .here ? .b : .a, modifiers: [.shift, .option, .command])
+        let isTaken = KeyboardShortcutCatalog.sections.flatMap(\.bindings).contains { KeyboardShortcuts.getShortcut(for: $0.name) == shortcut }
+        return LocalKeyboardShortcut.isEnabled && !isTaken ? shortcut : nil
+    }
+
+    static func title(_ title: String, _ state: OperatorPresenceState) -> String {
+        shortcut(for: state).map { "\(title)    \($0)" } ?? title
+    }
+
+    static func state(for event: NSEvent) -> OperatorPresenceState? {
+        guard event.type == .keyDown, event.modifierFlags.isSuperset(of: [.shift, .option, .command]), !event.isARepeat,
+              let state = [OperatorPresenceState.here, .away].first(where: {
+                  shortcut(for: $0).map { LocalKeyboardShortcut.matches(event, $0) } == true
+              }),
+              NSApp?.isActive == true, NSApp?.modalWindow == nil, event.window?.attachedSheet == nil,
+              event.window == nil || event.window?.delegate is InterceptingWindowDelegateProxy else { return nil }
+        return state
     }
 }
 
@@ -583,10 +792,24 @@ final class WindowOperatorPresence: ObservableObject, OperatorPresenceReading {
     }
 
     static func lookup(windowID: Int) -> WindowOperatorPresence? {
+        guard WindowStatesManager.shared.indexedRegisteredWindow(withID: windowID)?.nsWindow?.isMiniaturized == false else { return nil }
+        return attached(windowID: windowID)
+    }
+
+    /// The exact chat a window holds, minimized or not.
+    static func attached(windowID: Int) -> WindowOperatorPresence? {
         guard enabled, let window = WindowStatesManager.shared.indexedRegisteredWindow(withID: windowID),
               let pane = window.operatorPresence.pane, pane == window.agentModeViewModel.ui.transcript.snapshot.paneTarget,
-              window.nsWindow?.isMiniaturized == false, window.presentsOperatorPane(pane) else { return nil }
+              window.presentsOperatorPane(pane) else { return nil }
         return window.operatorPresence
+    }
+
+    fileprivate static func presentable(_ target: Target) -> NSWindow? {
+        guard NSApp?.modalWindow == nil, attached(windowID: target.windowID)?.target == target,
+              let window = WindowStatesManager.shared.indexedRegisteredWindow(withID: target.windowID), let native = window.nsWindow,
+              native.attachedSheet == nil, !window.hasUnfinishedRestoreExecution, !window.workspaceManager.isSwitchingWorkspace
+        else { return nil }
+        return native
     }
 
     static func failure(sessionID: UUID?, windowID: Int?) -> String {
@@ -814,6 +1037,20 @@ extension AgentSessionLinkExecutionRuntime {
         return operatorPresenceOwner()?.sample(session)
     }
 
+    private func operatorAnnouncementIsUnblocked(_ session: TabSession) -> Bool {
+        !session.hasLinkedWakeDraft && !session.isComposerSubmissionInFlight
+            && session.oversight.pendingAutoWake == nil && !session.oversight.autoWakeReevaluationOwed
+            && !session.mcpFollowUpRunPending && session.waitingPrompt == nil
+            && session.codexFallbackQueue.isEmpty && session.codexFallbackDispatchInFlight == nil
+            && agentSessionLinkPeriodicPreparationIsUnblocked(session)
+    }
+
+    func operatorAnnouncementIsIdle(_ endpoint: DomainAgentSessionLinkEndpointIdentity) -> Bool {
+        guard let session = sessions[endpoint.tabID] else { return false }
+        return operatorAnnouncementIsUnblocked(session) && session.activeRunOwnership == nil
+            && agentSessionLinkAutoWakeRoute(session) == .idleFollowUp && Self.agentSessionLinkPeriodicWakeSessionIsIdle(session)
+    }
+
     /// Checks idleness now; `deliver` launches. A nil observation means nothing was admitted.
     func beginOperatorAnnouncement(
         _ event: OperatorPresenceAnnouncement, endpoint: DomainAgentSessionLinkEndpointIdentity,
@@ -843,14 +1080,9 @@ extension AgentSessionLinkExecutionRuntime {
         /// Before ownership transfers, repeat both idle gates. After transfer only our own
         /// active attempt is allowed; new composer work, interactions and wakes still win.
         func ready() -> Bool {
-            guard current(), !session.hasLinkedWakeDraft, !session.isComposerSubmissionInFlight,
-                  session.oversight.pendingAutoWake == nil, !session.oversight.autoWakeReevaluationOwed,
-                  !session.mcpFollowUpRunPending, session.waitingPrompt == nil,
-                  session.codexFallbackQueue.isEmpty, session.codexFallbackDispatchInFlight == nil,
-                  agentSessionLinkPeriodicPreparationIsUnblocked(session) else { return false }
-            if let attempt { return session.isCurrentRunAttemptForCurrentBinding(attempt) }
-            return session.activeRunOwnership == nil && agentSessionLinkAutoWakeRoute(session) == .idleFollowUp
-                && Self.agentSessionLinkPeriodicWakeSessionIsIdle(session)
+            guard current() else { return false }
+            guard let attempt else { return operatorAnnouncementIsIdle(endpoint) }
+            return operatorAnnouncementIsUnblocked(session) && session.isCurrentRunAttemptForCurrentBinding(attempt)
         }
         guard ready() else { return (nil, current() ? { "busy" } : { "stale" }) }
         placement = session.reserveHostMarkerPlacement()
