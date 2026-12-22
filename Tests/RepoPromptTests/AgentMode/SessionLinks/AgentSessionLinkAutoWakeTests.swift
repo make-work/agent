@@ -3311,6 +3311,14 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
         func reach(_ moment: Moment) {
             if superseded == moment { index.perform(.away) }
         }
+        enum Hold: CaseIterable { case hydrating, givingBack }
+        var held: Hold?, isWaiting = false
+        func wait(_ hold: Hold) async {
+            while held == hold {
+                isWaiting = true
+                await Task.yield()
+            }
+        }
         AppWindowOpener.shared.install { [unowned self] request in
             let window = WindowState(domainRuntime: runtime, automaticProviderModelDiscoveryEnabled: false, openRequestID: request)
             let native = QuietWindow(contentRect: .zero, styleMask: [], backing: .buffered, defer: false)
@@ -3325,6 +3333,10 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
             }
             window.workspaceManager.setWorkspaceSwitchBeforeActiveWorkspacePublicationHandlerForTesting { _ in reach(.publishing) }
             window.workspaceManager.addWorkspaceDidSwitchListener { _ in reach(.switched) }
+            window.workspaceManager.setWorkspaceRootHydrationWillSpawnHandlerForTesting { _ in await wait(.hydrating) }
+            window.workspaceManager.setWorkspaceSwitchReadinessDidInvalidateHandlerForTesting { [weak window] in
+                if window?.workspaceManager.activeWorkspaceID != nil { await wait(.givingBack) }
+            }
             reach(.opened)
         }
         let router = AppDeepLinkRouter(windowStatesManager: .shared, workspaceStore: runtime.workspaceStore)
@@ -3372,16 +3384,69 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
             WindowStatesManager.shared.unregisterWindowState(window)
         }
 
+        // The first window still holds the project, before or after its switch commits, when the next choices arrive.
+        for (hold, later) in Hold.allCases.flatMap({ hold in
+            [[.here, .away], [.here], [.here, .away, .here]].map { (hold, $0) }
+        }) as [(Hold, [OperatorPresenceState])] {
+            let label = "\(hold), then \(later.map(\.rawValue))", before = (opened: opened.count, reveals: reveals)
+            (held, isWaiting, activations) = (hold, false, 0)
+            superseded = hold == .givingBack ? .switched : nil
+            _ = try await send(back)
+            try await AsyncTestWait.waitUntil("the first window holds the project") { @MainActor in isWaiting }
+            let first = opened[before.opened]
+            XCTAssertEqual(first.workspaceManager.activeWorkspaceID, workspaceID, label)
+            index.perform(.away)
+            superseded = nil
+            var replies: [Task<OperatorPresence.Item, any Error>] = []
+            for choice in later {
+                if choice == .here { replies.append(Task { try await send(back) }) } else { index.perform(.away) }
+                try await AsyncTestWait.waitUntil("the choice applies at once") { @MainActor in
+                    index.records[sessionID]?.state == choice.rawValue
+                }
+            }
+            held = nil
+            var last: OperatorPresence.Item?
+            for reply in replies {
+                last = try await reply.value
+            }
+            let isShown = later.last == .here
+            try? await AsyncTestWait.waitUntil("the newest choice settles") { @MainActor in
+                reveals == before.reveals + (isShown ? 2 : 1) && activations == (isShown ? 1 : 0)
+            }
+            for _ in 0 ..< 20 {
+                await Task.yield()
+            }
+            XCTAssertEqual((first.nsWindow as? QuietWindow)?.isDiscarded, true, label)
+            XCTAssertEqual((first.nsWindow as? QuietWindow)?.isRaised, false, label)
+            XCTAssertNil(first.workspaceManager.activeWorkspaceID, label)
+            XCTAssertEqual(opened.count, before.opened + (isShown ? 2 : 1), label)
+            XCTAssertEqual(activations, isShown ? 1 : 0, label)
+            XCTAssertEqual(last?.front, isShown ? "requested" : "unavailable", label)
+            XCTAssertEqual(index.records[sessionID]?.state, later.last?.rawValue, label)
+            let shown = opened.dropFirst(before.opened).filter { $0.workspaceManager.activeWorkspaceID == workspaceID }
+            XCTAssertEqual(shown.map { ($0.nsWindow as? QuietWindow)?.isRaised }, isShown ? [true] : [], label)
+            index.perform(.away)
+            for window in opened.dropFirst(before.opened) {
+                if window.workspaceManager.activeWorkspaceID != nil {
+                    let result = await window.workspaceManager.requestExitToEmptyWorkspace(silent: true)
+                    XCTAssertTrue(result.didSwitch, label)
+                }
+                WindowStatesManager.shared.unregisterWindowState(window)
+            }
+        }
+
         superseded = nil
+        (reveals, activations) = (0, 0)
+        let count = opened.count + 1
         // The window goes to the menu bar and the Dock after it adopts the chat but before Back settles.
         leaves = { window in
             MCPBackgroundModeCoordinator.shared.background(windowState: window)
             (window.nsWindow as? QuietWindow)?.minimized = true
         }
         _ = try await send(back)
-        try await AsyncTestWait.waitUntil("the project is shown") { @MainActor in reveals == 4 && activations > 0 }
+        try await AsyncTestWait.waitUntil("the project is shown") { @MainActor in reveals == 1 && activations > 0 }
         let window = try XCTUnwrap(opened.last)
-        XCTAssertEqual(opened.count, 4)
+        XCTAssertEqual(opened.count, count)
         XCTAssertEqual((window.nsWindow as? QuietWindow)?.isRaised, true)
         XCTAssertEqual((window.nsWindow as? QuietWindow)?.minimized, false)
         XCTAssertNil(MCPBackgroundModeCoordinator.shared.backgroundedWindowID)
@@ -3412,7 +3477,7 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
         )
         XCTAssertTrue(stale.isEmpty)
         XCTAssertEqual(window.promptManager.activeComposeTabID, sibling)
-        XCTAssertEqual(opened.count, 4)
+        XCTAssertEqual(opened.count, count)
         UserDefaults.standard.set([:], forKey: keys[1])
         let none = try await send(back)
         XCTAssertEqual(none.error, "unavailable", "No chat shares presence")

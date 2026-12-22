@@ -142,6 +142,8 @@ final class OperatorPresenceCoordinator {
     private var inputMonitor: Any?
     private var queuedStarts: [(record: Record, deliver: @MainActor () async -> String)] = []
     private var activeStarts = 0
+    /// The one Back that is reopening projects. Until it ends, a window it withdraws still hides its project.
+    private var activeReveal: Task<Void, Never>?
     var presentation = Presentation()
 
     init(
@@ -669,13 +671,13 @@ final class OperatorPresenceCoordinator {
         guard preferences.enabled, manager?.isTerminating != true else { return Task { Outcome() } }
         if let exact { exact.forEach(refresh) } else { refreshRetainedWriters() }
         var outcome = Outcome()
-        var shown: [Record] = [], unproven: [(record: Record, generation: UInt64, refusal: String?)] = []
+        var shown: [(record: Record, isCurrent: @MainActor () -> Bool)] = [], unproven: [(record: Record, generation: UInt64, refusal: String?)] = []
         for record in exact.map({ $0.compactMap { records[$0] } }) ?? Array(records.values) {
             // Away also reaches chats that do not share now, so no pending reveal or composer mark outlives it.
             set(state, record)
             if shares(record) {
                 outcome.wakes[record.sessionID] = announces ? enqueue(state, isGlobal: exact == nil, record) : "none"
-                shown.append(record)
+                shown.append((record, hereCheck(record)))
             } else if participates(record), currentCarrier(record) != nil {
                 // The latest choice wins, whichever proof returns first.
                 record.generation = nextGeneration()
@@ -691,10 +693,22 @@ final class OperatorPresenceCoordinator {
                 set(state, record)
                 // A chat that was busy at the click stays skipped.
                 outcome.wakes[record.sessionID] = announces ? refusal ?? enqueue(state, isGlobal: exact == nil, record) : "none"
-                shown.append(record)
+                shown.append((record, hereCheck(record)))
             }
-            if let order { outcome.fronted = present(shown, order: order) }
+            if let order {
+                while let activeReveal {
+                    await activeReveal.value
+                }
+                outcome.fronted = present(shown.filter { $0.isCurrent() }, order: order)
+            }
             return outcome
+        }
+    }
+
+    /// Any Away since the click ends this. The writer can be briefly unresolved while a window adopts it.
+    private func hereCheck(_ record: Record) -> @MainActor () -> Bool {
+        { [weak self, generation = record.generation] in
+            self?.records[record.sessionID] === record && record.generation == generation && record.current == .here
         }
     }
 
@@ -728,35 +742,28 @@ final class OperatorPresenceCoordinator {
 
     /// Finds each chat's one window and reopens each project that no window shows, once, on its active tab or
     /// else its first eligible one. All of them are raised together at the end. Returns the chats it chose.
-    private func present(_ shown: [Record], order: [NSWindow]) -> Set<UUID> {
-        /// Any Away since the click ends this. The writer can be briefly unresolved while a window adopts it.
-        func isCurrent(_ record: Record) -> @MainActor () -> Bool {
-            { [weak self, generation = record.generation] in
-                self?.records[record.sessionID] === record && record.generation == generation && record.current == .here
-            }
-        }
+    private func present(_ shown: [(record: Record, isCurrent: @MainActor () -> Bool)], order: [NSWindow]) -> Set<UUID> {
         var fronted = Set<UUID>(), showing: [Showing] = []
-        for record in shown {
+        for (record, isCurrent) in shown {
             guard let panes = presenters[record.sessionID]?.allObjects, panes.count == 1, panes[0].record === record,
                   let target = panes[0].target, presentation.window(target) != nil else { continue }
-            let isCurrent = isCurrent(record)
             showing.append(.init(windowID: target.windowID) { [presentation] in isCurrent() ? presentation.window(target) : nil })
             fronted.insert(record.sessionID)
         }
         let projects = presentation.backgroundProjects()
-        let hidden = Dictionary(grouping: shown.filter { !isPresented($0) && $0.current == .here }, by: \.carrier.endpoint.workspaceID)
-        let chosen = hidden.filter { projects.contains($0.key) }.values.compactMap { records in
-            let tabs = records[0].carrier.projectTabs()
+        let hidden = Dictionary(grouping: shown.filter { !isPresented($0.record) }, by: \.record.carrier.endpoint.workspaceID)
+        let chosen = hidden.filter { projects.contains($0.key) }.values.compactMap { chats in
+            let tabs = chats[0].record.carrier.projectTabs()
             func depth(_ record: Record) -> Int {
                 tabs.firstIndex(of: record.carrier.endpoint.tabID) ?? .max
             }
-            return records.min { depth($0) < depth($1) }.map { (record: $0, isCurrent: isCurrent($0)) }
+            return chats.min { depth($0.record) < depth($1.record) }
         }
         guard !chosen.isEmpty else {
             raise(showing, order: order)
             return fronted
         }
-        Task { [showing] in
+        activeReveal = Task { [showing] in
             var showing = showing
             for (record, isCurrent) in chosen {
                 let endpoint = record.carrier.endpoint
@@ -765,6 +772,7 @@ final class OperatorPresenceCoordinator {
                 ) { showing.append($0) }
             }
             raise(showing, order: order)
+            activeReveal = nil
         }
         return fronted.union(chosen.map(\.record.sessionID))
     }
