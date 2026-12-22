@@ -78,6 +78,7 @@ final class ProductFilesystemIdentityTests: XCTestCase {
             }
             XCTAssertEqual(identity.legacyURLSchemes, ["repoprompt"])
             XCTAssertEqual(identity.legacyOpenCodeCommandNames, ["repoprompt_cli", "repoprompt_cli_debug", "repoprompt-mcp"])
+            XCTAssertEqual(identity.legacyOpenCodeInstallDirectories, ["/repoprompt/"])
         }
     }
 

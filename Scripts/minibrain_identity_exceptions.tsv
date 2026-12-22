@@ -16,7 +16,6 @@ bundle	Sources/RepoPromptSecureStorage/RuntimeCodeSigningPolicy.swift	1	private 
 bundle	Sources/RepoPromptSecureStorage/RuntimeCodeSigningPolicy.swift	1	private static let signingModePlistKey =	RepoPromptSigningMode
 bundle	Sources/RepoPromptSecureStorage/SecureStorageIdentityMigration.swift	1	static let anchorRelativePathInfoKey =	RepoPromptIdentityMigrationAnchorRelativePath
 bundle	Sources/RepoPromptSecureStorage/SecureStorageIdentityMigration.swift	1	static let phaseInfoKey =	RepoPromptIdentityMigrationPhase
-diagnostics	Packages/RepoPromptAgentProviders/Sources/RepoPromptClaudeCompatibleProvider/ClaudeReasoningDiagnostics.swift	1	.appendingPathComponent(	RepoPrompt CE
 diagnostics	Sources/RepoPrompt/Features/Diagnostics/AgentMode/Stress/AgentChatStressHarness+ReplayAndScenarios.swift	1		repoprompt://workspace/switch
 diagnostics	Sources/RepoPrompt/Features/Diagnostics/AgentMode/Stress/AgentChatStressHarness+ReplayAndScenarios.swift	1	.appendingPathComponent(	RepoPromptTests
 diagnostics	Sources/RepoPrompt/Features/Diagnostics/AgentMode/Stress/AgentChatStressHarness+ReplayAndScenarios.swift	1	.toolCall(argsJSON:	RepoPrompt/RepoPrompt/Views/AgentMode
@@ -63,12 +62,16 @@ distribution	Scripts/makework_artifact.py	1		RepoPrompt CE
 distribution	Scripts/makework_artifact.py	1		com.pvncher.repoprompt.ce
 distribution	Scripts/makework_artifact.py	1		com.pvncher.repoprompt.ce.document
 distribution	Scripts/makework_artifact.py	1		repoprompt-ce
+distribution	Scripts/makework_artifact.py	1	BUNDLE=	dev.minibrain.agent
 distribution	Scripts/makework_artifact.py	1	FINAL=	RepoPrompt CE.app
 distribution	Scripts/makework_ci.sh	1	app=	RepoPrompt CE.app
 distribution	Scripts/package_app.sh	1	APP_BUNDLE=	Application Support/RepoPrompt CE/DebugApps/
 distribution	Scripts/package_app.sh	1	APP_NAME=	RepoPrompt CE
 distribution	Scripts/package_app.sh	1	BUNDLE_ID=	com.repoprompt.ce.debug
 distribution	Scripts/package_app.sh	1	DISPLAY_NAME=	RepoPrompt CE Debug
+distribution	Scripts/sign_staged_release.sh	1	BUNDLE_ID=	dev.minibrain.agent
+in-process	Sources/RepoPrompt/App/Sparkle/UpdateChannel.swift	1	private static let errorDomain =	dev.minibrain.agent.sparkle
+in-process	Sources/RepoPrompt/App/SpotlightWindowIndexer.swift	1	init(label:	com.repoprompt.spotlight.scheduler
 in-process	Sources/RepoPrompt/App/WindowState.swift	1	static let mainWindowTabbingIdentifier: NSWindow.TabbingIdentifier =	com.repoprompt.main
 in-process	Sources/RepoPrompt/Features/Workspaces/Runtime/WorkspaceAgentAdmissionReadiness.swift	1	static let agentAdmissionCanonicalOwnershipKey =	RepoPromptAgentAdmissionCanonicalOwnership
 in-process	Sources/RepoPrompt/Features/Workspaces/Runtime/WorkspaceAgentAdmissionReadiness.swift	1	static let agentAdmissionConvergenceFailureCategoryKey =	RepoPromptAgentAdmissionConvergenceFailureCategory
@@ -77,12 +80,6 @@ in-process	Sources/RepoPromptClaudeProvider/ClaudeNativeProcessSessionController
 in-process	Sources/RepoPromptDomainRuntime/Diffing/DiffGenerationUtility.swift	1		RepoPrompt.DiffGenerationError
 in-process	Sources/RepoPromptFoundation/Concurrency/SameThreadReentryCheckedLock.swift	1	private let ownershipKey =	RepoPrompt.SameThreadReentryCheckedLock.
 in-process	Sources/RepoPromptHTTPProviders/CustomOpenAIProviderError+FriendlyString.swift	1		RepoPromptApp.CustomOpenAIProviderError
-in-process	Sources/RepoPromptShared/Workflows/RepoPromptWorkflowPrompts.swift	1	.replacingOccurrences(of:	rpce-cli
-legacy-link	Sources/RepoPromptProcess/CLI/ManagedCLIPathPolicy.swift	1		claude-rp-ce
-legacy-link	Sources/RepoPromptProcess/CLI/ManagedCLIPathPolicy.swift	1		claude-rp-ce-debug
-legacy-link	Sources/RepoPromptProcess/CLI/ManagedCLIPathPolicy.swift	1		rp-ce-cli
-legacy-link	Sources/RepoPromptProcess/CLI/ManagedCLIPathPolicy.swift	1		rp-ce-cli-debug
-legacy-link	Sources/RepoPromptProcess/CLI/ManagedCLIPathPolicy.swift	1		rp-cli-ce-debug
 legacy-link	Sources/RepoPromptProcess/CLI/ManagedCLIPathPolicy.swift	1	appSupport.appendingPathComponent(	DebugApps/RepoPrompt.app/Contents/MacOS/repoprompt-mcp
 legacy-link	Sources/RepoPromptProcess/CLI/ManagedCLIPathPolicy.swift	1	appSupport.appendingPathComponent(	repoprompt_ce_cli
 legacy-link	Sources/RepoPromptProcess/CLI/ManagedCLIPathPolicy.swift	1	appSupport.appendingPathComponent(	repoprompt_ce_cli_debug
@@ -93,7 +90,6 @@ legacy-link	Sources/RepoPromptProcess/CLI/ManagedCLIPathPolicy.swift	1	case .rep
 legacy-link	Sources/RepoPromptProcess/CLI/ManagedCLIPathPolicy.swift	1	home.appendingPathComponent(	Applications/RepoPrompt.app/Contents/MacOS/repoprompt-mcp
 legacy-link	Sources/RepoPromptProcess/CLI/ManagedCLIPathPolicy.swift	1	home.appendingPathComponent(	Support/RepoPrompt CE
 legacy-link	Sources/RepoPromptProcess/CLI/ManagedCLIPathPolicy.swift	1	return	/Applications/RepoPrompt.app/Contents/MacOS/repoprompt-mcp
-migration	Sources/RepoPrompt/Infrastructure/AI/Providers/OpenCode/OpenCodeIntegrationConfiguration.swift	1	loweredCommand.contains(	/repoprompt/
 migration	Sources/RepoPrompt/Infrastructure/AI/Providers/OpenCode/OpenCodeIntegrationConfiguration.swift	1	return options	repoPromptManaged
 migration	Sources/RepoPromptSecureStorage/BundleIdentityDefaultsMigration.swift	1	package static let completionMarker =	RepoPromptIdentityDefaultsMigrationV1Completed
 migration	Sources/RepoPromptSecureStorage/BundleIdentityDefaultsMigration.swift	1	package static let markerKey =	MakeWorkRPCEReopenMigrationV1
@@ -154,16 +150,23 @@ scratch	Sources/RepoPromptWorkspaceContext/Git/GitTargetEvidenceManifestStore.sw
 scratch	Sources/RepoPromptWorkspaceContext/Models/WorkspaceRootReusableInventoryManifest.swift	1	SpillBackedSortedArtifactStore(defaultDirectoryStem:	repoprompt-root-reusable-inventory
 scratch	Sources/RepoPromptWorkspaceContext/Models/WorkspaceRootTargetSeedPlanManifest.swift	1	SpillBackedSortedArtifactStore(defaultDirectoryStem:	repoprompt-target-seed-plans
 system-signal	Sources/RepoPromptDesignSystem/Typography/FontScaleManager.swift	1	package static let externalChangeNotificationRawName =	com.repoprompt.fontScaleDidChange
+template	Sources/RepoPromptShared/Workflows/RepoPromptWorkflowPrompts.swift	1	.replacingOccurrences(of:	rpce-cli
+template	Sources/RepoPromptShared/Workflows/WorkflowPromptVariant.swift	17	case .cli:	rpce-cli
 tooling	Scripts/adopt_tip_preparer.sh	1	APP=	RepoPrompt CE.app
 tooling	Scripts/adopt_tip_preparer.sh	1	ditto	RepoPrompt CE.app
 tooling	Scripts/audit_subscription_rollback.py	1	if	repoprompt-ce.global-settings
 tooling	Scripts/check_stable_preparer_update.sh	1	APP=	RepoPrompt CE.app
 tooling	Scripts/ci_app_test_runner.py	2	suite_domain=	com.repoprompt.ce.test-sandbox.
 tooling	Scripts/ci_cache_prune.py	1		repoprompt-ce-ci-cache-prune
+tooling	Scripts/codex_update_candidate.py	1		RepoPromptCE
+tooling	Scripts/conductor.py	1	agent_mode.add_argument	repoprompt-ce-claude-raw-events
 tooling	Scripts/conductor.py	1	else	RepoPrompt CE
 tooling	Scripts/conductor.py	1	fallback=	RepoPrompt CE
 tooling	Scripts/conductor.py	1	fallback=	repoprompt_ce_cli_debug
+tooling	Scripts/conductor.py	1	if	.repoprompt-worktrees
 tooling	Scripts/conductor.py	1	if	RepoPrompt.app
+tooling	Scripts/conductor.py	1	log_file=	repoprompt-ce-claude-raw-events
+tooling	Scripts/conductor.py	1	machine	repoprompt-ce-dev-locks-
 tooling	Scripts/conductor.py	1	parser.add_argument	repoprompt-ce
 tooling	Scripts/conductor.py	1	path_cli=	rpce-cli-debug
 tooling	Scripts/conductor.py	1	r	rpce-cli-debug
@@ -177,18 +180,32 @@ tooling	Scripts/conductor.py	5	print	rpce-cli-debug
 tooling	Scripts/conductor_job_timings.py	1	DEFAULT_STATE_ROOT=	RepoPrompt CE
 tooling	Scripts/doctor.sh	1	--install-debug-cli	rpce-cli-debug
 tooling	Scripts/generate_xcode_workspace.py	1	GENERATOR_ID=	com.repoprompt.ce.xcode-workspace-generator
+tooling	Scripts/generate_xcode_workspace.py	1	PROJECT_NAME=	RepoPromptCE.xcodeproj
 tooling	Scripts/generate_xcode_workspace.py	1	Path.home	Application Support/RepoPrompt CE/DebugApps/RepoPrompt.app
+tooling	Scripts/generate_xcode_workspace.py	1	WORKSPACE_NAME=	RepoPromptCE.xcworkspace
+tooling	Scripts/generate_xcode_workspace.py	1	\t\t\tbuildConfigurationList	RepoPromptCE
+tooling	Scripts/generate_xcode_workspace.py	1	\t\t{project_config_list_id}	RepoPromptCE
+tooling	Scripts/generate_xcode_workspace.py	1	if	RepoPromptCE
+tooling	Scripts/generate_xcode_workspace.py	1	if	RepoPromptCE.xcodeproj
+tooling	Scripts/generate_xcode_workspace.py	1	location=	RepoPromptCE.xcodeproj
+tooling	Scripts/generate_xcode_workspace.py	1	raise	RepoPromptCE
 tooling	Scripts/install_debug_cli.sh	1	APP_BUNDLE=	RepoPrompt.app
 tooling	Scripts/install_debug_cli.sh	1	DEBUG_APP_ROOT=	Application Support/RepoPrompt CE/DebugApps
 tooling	Scripts/install_debug_cli.sh	1	LEGACY_USER_LINK=	Application Support/RepoPrompt CE/repoprompt_ce_cli_debug
 tooling	Scripts/install_debug_cli.sh	1	PATH_LINK=	rpce-cli-debug
 tooling	Scripts/install_debug_cli.sh	1	USER_LINK=	repoprompt_ce_cli_debug
 tooling	Scripts/install_debug_cli.sh	1	canonical_debug_cli=	Application Support/RepoPrompt CE/DebugApps/RepoPrompt.app/Contents/MacOS/repoprompt-mcp
+tooling	Scripts/install_local_production.sh	1	-inkey	repoprompt-ce-local-signing-key.pem
+tooling	Scripts/install_local_production.sh	1	-keyout	repoprompt-ce-local-signing-key.pem
+tooling	Scripts/install_local_production.sh	1	-out	repoprompt-ce-local-signing.p12
+tooling	Scripts/install_local_production.sh	1	CERTIFICATE_PEM=	repoprompt-ce-local-signing.pem
 tooling	Scripts/install_local_production.sh	1	LOCAL_SIGNING_IDENTITY_REGISTRY_PATH=	Application Support/RepoPrompt CE/local-signing-identity-v1.json
+tooling	Scripts/install_local_production.sh	1	security	repoprompt-ce-local-signing.p12
 tooling	Scripts/main_tip_release.sh	1	if	RepoPrompt CE.app
 tooling	Scripts/publish_public_update_test.sh	1	SPARKLE_KEY_ACCOUNT=	repoprompt-ce
 tooling	Scripts/smoke_macos_compatibility.py	1	app=	RepoPrompt CE.app
 tooling	Scripts/smoke_packaged_mcp_roundtrip.sh	1	HELPER_DEBUG_LOG=	Application Support/RepoPrompt CE/socket-proxy-debug.log
+tooling	Scripts/smoke_packaged_mcp_roundtrip.sh	1	MCP_SOCKET_DIR=	repoprompt-ce-mcp-
 tooling	Scripts/validate_packaged_legal.sh	1	[[	RepoPrompt.app
 tooling	Scripts/verify_packaged_mcp_socket_owner.py	1	BOUND_IDENTITY_RECORD_PREFIX=	repoprompt-ce-socket-identity-v1
 tooling	Scripts/verify_packaged_mcp_socket_owner.py	1	RELEASE_SOCKET_PATTERN=	repoprompt-ce-
@@ -211,7 +228,8 @@ transcript	Sources/RepoPromptAgentRuntime/Transcript/AgentWebToolActionPresentat
 transcript	Sources/RepoPromptAgentRuntime/Transcript/AgentWebToolActionPresentation.swift	4	case	mcp__repoprompt__*
 transcript	Sources/RepoPromptDomainRuntime/ApplyEdits/ApplyEditsRequestBuilder.swift	1	reasons.append(	RepoPrompt__*
 transcript	Sources/RepoPromptDomainRuntime/ApplyEdits/ApplyEditsRequestBuilder.swift	1	text.range(of:	RepoPrompt__*
-trust	Sources/RepoPromptSecureStorage/IdentityTransitionDiagnostics.swift	1	.appendingPathComponent(	RepoPrompt CE
+trust	Sources/RepoPromptSecureStorage/IdentityTransitionDiagnostics.swift	1	private static let applicationSupportDirectoryName =	RepoPrompt CE
+trust	Sources/RepoPromptSecureStorage/KeychainService.swift	1	singlePrincipal(serviceName:	dev.minibrain.agent.developer-id.keychain.v1
 trust	Sources/RepoPromptSecureStorage/KeychainService.swift	1	static let appleDevelopmentDebugServiceNamePrefix =	com.repoprompt.ce.debug.apple-development.
 trust	Sources/RepoPromptSecureStorage/KeychainService.swift	1	static let debugServiceName =	com.repoprompt.ce.debug.keychain
 trust	Sources/RepoPromptSecureStorage/KeychainService.swift	1	static let identityMigrationBridgeServiceNamePrefix =	com.repoprompt.ce.identity-migration.keychain.v1.
@@ -224,6 +242,7 @@ trust	Sources/RepoPromptSecureStorage/LocalSigningIdentityRegistry.swift	1	stati
 trust	Sources/RepoPromptSecureStorage/RuntimeCodeSigningPolicy.swift	1	package static let successorDeveloperIDBundleIdentifier =	com.repoprompt.ce
 trust	Sources/RepoPromptSecureStorage/RuntimeCodeSigningPolicy.swift	1	static let appleDevelopmentDebugBundleIdentifier =	com.repoprompt.ce.debug
 trust	Sources/RepoPromptSecureStorage/RuntimeCodeSigningPolicy.swift	1	static let developerIDBundleIdentifier =	com.pvncher.repoprompt.ce
+trust	Sources/RepoPromptSecureStorage/RuntimeCodeSigningPolicy.swift	1	static let makeWorkBundleIdentifier =	dev.minibrain.agent
 trust	Sources/RepoPromptSecureStorage/SecureStorageAccountCatalog.swift	1	case .remoteIrohIdentity:	com.repoprompt.ce.remote.iroh-identity.v1
 trust	Sources/RepoPromptSecureStorage/SecureStorageAccountCatalog.swift	1	case .remoteNotificationRegistration:	com.repoprompt.ce.remote.notifications
 trust	Sources/RepoPromptSecureStorage/SecureStorageAccountCatalog.swift	1	case .remotePairedDevice:	com.repoprompt.ce.remote.device

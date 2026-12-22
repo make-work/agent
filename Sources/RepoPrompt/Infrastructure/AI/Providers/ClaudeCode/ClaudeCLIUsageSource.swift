@@ -45,7 +45,8 @@ actor ClaudeCLIUsageSource {
     private let cache: ClaudeCLIUsageCache
 
     init(
-        root: URL = MCPFilesystemIdentity.current.applicationSupportRootURL().appendingPathComponent("ClaudeUsage", isDirectory: true),
+        root: URL = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Application Support/\(MCPFilesystemIdentity.current.applicationSupportDirectoryName)/ClaudeUsage", isDirectory: true),
         profileProvider: @escaping @Sendable () -> ClaudeUsageCredentialProfile = { .current() },
         collect: @escaping Collect = { profile, root in try await ClaudeCLIUsageSource.collectUsage(profile: profile, root: root) },
         consentProvider: @escaping @Sendable () async -> String?,

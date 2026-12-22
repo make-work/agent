@@ -92,28 +92,28 @@ public struct MCPFilesystemIdentity: Equatable, Sendable {
     }
 
     public var stableWrapperConfigFileName: String {
-        switch buildFlavor {
-        case .debug:
+        switch (product, buildFlavor) {
+        case (.repoPromptCE, .debug):
             "discovery_debug.json"
-        case .release:
+        case (.repoPromptCE, .release):
             "discovery.json"
         }
     }
 
     public var networkConfigFileName: String {
-        switch buildFlavor {
-        case .debug:
+        switch (product, buildFlavor) {
+        case (.repoPromptCE, .debug):
             "mcp-config_debug.json"
-        case .release:
+        case (.repoPromptCE, .release):
             "mcp-config.json"
         }
     }
 
     public var routingStateFileName: String {
-        switch buildFlavor {
-        case .debug:
+        switch (product, buildFlavor) {
+        case (.repoPromptCE, .debug):
             "mcp-routing_debug.json"
-        case .release:
+        case (.repoPromptCE, .release):
             "mcp-routing.json"
         }
     }

@@ -198,6 +198,13 @@ public extension MCPFilesystemIdentity {
         }
     }
 
+    /// Lowercased install directories that mark a longer command path as one of those commands.
+    var legacyOpenCodeInstallDirectories: [String] {
+        switch product {
+        case .repoPromptCE: ["/repoprompt/"]
+        }
+    }
+
     /// Leads reusable provider working directories under the temporary directory.
     var providerScratchDirectoryPrefix: String {
         switch product {

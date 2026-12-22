@@ -4,6 +4,7 @@ import Foundation
 import RepoPromptAIContracts
 import RepoPromptDomainRuntime
 import RepoPromptSettingsCore
+import RepoPromptShared
 @_spi(TestSupport) @testable import RepoPromptApp
 import XCTest
 
@@ -15,6 +16,22 @@ final class OpenCodeACPModelDiscoveryTests: XCTestCase {
         XCTAssertEqual(key.wireModelRaw, "Vendor/Model-X")
         XCTAssertEqual(key.canonicalBaseModelRaw, ACPModelParameterIdentity.canonicalBaseModelRaw("  Vendor/Model-X  ", providerID: .openCode))
         XCTAssertNotEqual(key, OpenCodeACPModelParameterKey(workspacePath: nil, modelRaw: "vendor/model-x"))
+    }
+
+    func testLegacyConfigCleanupRemovesOnlyCommandsEarlierReleasesWrote() {
+        let serverName = MCPFilesystemIdentity.current.mcpServerName
+        func remains(_ command: String) -> Bool {
+            let root: [String: Any] = ["mcp": [serverName: ["type": "local", "command": [command]]]]
+            let cleaned = OpenCodeIntegrationConfiguration.cleanLegacyACPConfigRoot(root, preserveExplicitMCPInstall: false)
+            XCTAssertEqual(cleaned.changed, cleaned.root["mcp"] == nil)
+            return !cleaned.changed
+        }
+        for legacy in ["/usr/local/bin/repoprompt_cli", "repoprompt_cli_debug", "/Users/me/RepoPrompt/old-repoprompt_cli"] {
+            XCTAssertFalse(remains(legacy), legacy)
+        }
+        for foreign in ["/Users/me/Tools/old-repoprompt_cli", "/Users/me/RepoPrompt/server", "/usr/local/bin/rpce-cli"] {
+            XCTAssertTrue(remains(foreign), foreign)
+        }
     }
 
     private struct RefreshClient: OpenCodeACPModelDiscoveryClient {

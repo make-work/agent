@@ -32,8 +32,8 @@ private let enableSocketDebugLog: Bool = ProcessInfo.processInfo.environment["MC
     UserDefaults.standard.bool(forKey: "enableSocketDebugLog")
 
 private let debugLogURL: URL = {
-    let url = MCPFilesystemIdentity.current.applicationSupportRootURL()
-        .appendingPathComponent("socket-proxy-debug.log")
+    let url = FileManager.default.homeDirectoryForCurrentUser
+        .appendingPathComponent("Library/Application Support/\(MCPFilesystemIdentity.current.applicationSupportDirectoryName)/socket-proxy-debug.log")
     guard enableSocketDebugLog else { return url }
     // Create directory if needed
     try? FileManager.default.createDirectory(

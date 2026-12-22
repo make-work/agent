@@ -353,7 +353,7 @@ enum OpenCodeIntegrationConfiguration {
         }
 
         let loweredCommand = firstCommand.lowercased()
-        return loweredCommand.contains("/repoprompt/")
+        return MCPFilesystemIdentity.current.legacyOpenCodeInstallDirectories.contains(where: { loweredCommand.contains($0) })
             && generatedNames.contains(where: { loweredCommand.hasSuffix($0) })
     }
 }

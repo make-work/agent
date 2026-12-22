@@ -24,7 +24,7 @@ OWNERS = {
     "Sources/RepoPromptShared/MCP/MCPFilesystemIdentity.swift",
     "Sources/RepoPromptShared/MCP/MCPFilesystemIdentity+Product.swift",
 }
-TEMPLATES = "Sources/RepoPromptShared/Workflows/WorkflowPrompt"
+TEMPLATE = re.compile(r"Sources/RepoPromptShared/Workflows/WorkflowPrompt(?:\+\w+|SharedFragments)\.swift")
 TEMPLATE_RENDERER = "Sources/RepoPromptShared/Workflows/RepoPromptWorkflowPrompts.swift"
 TEMPLATE_PROJECTION = '.replacingOccurrences(of: "rpce-cli", with: MCPFilesystemIdentity.current.documentedCLICommandName)'
 
@@ -37,7 +37,8 @@ ROLES = {
     "wire": "Protocol, schema, tool or prompt vocabulary shared with other processes, not a resource name.",
     "transcript": "Parses tool names recorded by any earlier session.",
     "scratch": "A uniquely named temporary item, or its marker inside one, that no other process looks up.",
-    "system-signal": "System-wide notification that every product on this Mac receives. The receiver only rereads its own settings.",
+    "system-signal": "System-wide notification that every product on this Mac receives. The receiver only rereads its own settings. A second product needs its own name.",
+    "template": "Placeholder the workflow renderer replaces with the documented command.",
     "in-process": "Visible only inside this process, such as error domains and view identifiers.",
     "preference": "A key inside this product's own preferences domain.",
     "routing-contract": "Version of a model-routing policy or its evidence.",
@@ -50,21 +51,29 @@ ROLES = {
 }
 
 BRAND = r"RepoPrompt(?: CE)?(?: Debug)?"
-TERM = re.compile(r"repoprompt|pvncher|rpce|\brp-ce-cli|\brp-cli|claude-rp|\brp-(?:build|investigate|deep-plan|reminder|oracle-export"
+TERM = re.compile(r"repoprompt|pvncher|rpce|dev\.minibrain|\bMCP(?:Events|KillSignals)-|\brp-ce-cli|\brp-cli|claude-rp|\brp-(?:build|investigate|deep-plan|reminder|oracle-export"
                   r"|review|refactor|orchestrate|optimize|agent-|worktree-)|\brp/(?:agent|worktree)/", re.IGNORECASE)
-TOKEN = re.compile(r"(?:RepoPrompt (?:CLI|CE Debug|CE)\b|[\w./:@~$%+-])+")
+TOKEN = re.compile(r"(?:RepoPrompt (?:CLI|CE Debug Recovery|CE Debug|CE)\b|[\w./:@~$%+-])+")
 PROSE_BRAND = re.compile(rf"(?:{BRAND}|REPOPROMPT)(?:-[a-z]+)?[.:]*")
 ENVIRONMENT_NAME = re.compile(r"_*[A-Z0-9_]*(?:REPOPROMPT|RPCE)_[A-Z0-9_]+")
 WEBSITE = re.compile(r"https?://repoprompt\.(?:com|app)(?:/|$)")
+# A brand inside a path is a directory or file name, never prose.
+PATH_SINK = re.compile(r"(?:^|\.)(?:appendingPathComponent\(|appending\((?:path|component):|URL\((?:fileURLWithPath|filePath):)$")
 # Diagnostics and names of in-process objects. No path, registration or lookup can depend on them.
-PROCESS_LOCAL_SINK = re.compile(r"\((?:label|subsystem|domain):$|(?:^|\.)(?:Notification\.Name|NSAttributedString\.Key|print|\w*[lL]og(?:ger)?(?:\.\w+)?)\($")
+PROCESS_LOCAL_SINK = re.compile(
+    r"(?:^|\.)(?:(?:DispatchQueue|Logger|FileHandleChunkChannel)\(label|(?:Logger|OSLog|OSSignposter)\(subsystem|NSError\(domain):$"
+    r"|(?:^|\.)(?:Notification\.Name|NSAttributedString\.Key|print|NSLog|diagnosticLog|ProcessDebugLogging\.log"
+    r"|(?:log|logger)\.(?:debug|info|notice|warning|error))\($"
+)
 EXPLICIT_PRODUCT = re.compile(r"\brepoPromptCE\s*\(|\bproduct:\s*\.repoPromptCE\b|\bMCPFilesystemIdentity\s*\(")
 PRODUCT_ARM = re.compile(r"case (?:\.repoPromptCE|\(\.repoPromptCE, \.(?:debug|release)\)):$")
 
 # Outside Swift, source layout, SwiftPM product and repository names are not runtime identities.
 SCRIPT_TOKEN = re.compile(
     r"Application Support/RepoPrompt CE[\w /.-]*|RepoPrompt(?: CE)?(?: Debug)?\.app|com\.(?:pvncher\.)?repoprompt[\w.-]*"
-    r"|(?<![\w/])repoprompt-ce[\w.-]*|repoprompt_ce_cli\w*|rpce-cli[\w-]*|claude-rp[\w-]*|(?<=['\"-])RepoPrompt CE(?: Debug)?(?=['\"}])"
+    r"|dev\.minibrain[\w.-]*|RepoPromptCE[\w.-]*|RepoPrompt CE Debug Recovery|RepoPrompt(?:-Debug)?-Backup"
+    r"|MCP(?:Events|KillSignals)-CE[\w-]*|\.repoprompt-(?:worktrees|agents-projection|ce-)[\w.-]*|(?<!\brepoprompt/)(?<!\w)repoprompt-(?:ce|mutex)[\w.-]*"
+    r"|repoprompt_(?:ce_)?cli\w*|rpce-(?:cli|h-|oracle-retention-)[\w-]*|rpce\.spotlight\.[\w.]*|claude-rp[\w-]*|(?<=['\"/-])RepoPrompt CE(?: Debug)?(?=['\"/}])"
 )
 
 
@@ -150,7 +159,7 @@ def swift_tokens(sink: str, text: str):
         token = match[0]
         if not TERM.search(token) or ENVIRONMENT_NAME.fullmatch(token) or WEBSITE.match(token):
             continue
-        if token != whole and PROSE_BRAND.fullmatch(token):
+        if token != whole and PROSE_BRAND.fullmatch(token) and not PATH_SINK.search(sink):
             continue
         yield re.sub(r"(mcp__\w+?__|^RepoPrompt__)\w+", r"\1*", token)
 
@@ -163,14 +172,16 @@ def scan_swift(path: str, source: str):
         for token in swift_tokens(sink, text):
             if path in OWNERS and PRODUCT_ARM.search(sink):
                 continue
-            if path.startswith(TEMPLATES) and token == "rpce-cli":
+            if TEMPLATE.fullmatch(path) and token == "rpce-cli":
                 continue  # Only reachable through the projecting renderer.
             hits[path, sink, token] += 1
     if path not in OWNERS:
         for match in EXPLICIT_PRODUCT.finditer(re.sub(r"//.*", "", source)):
             hits[path, "explicit product", re.sub(r"\s+", "", match[0])] += 1
-    elif re.search(r"\bdefault:", source):
-        hits[path, "owner switch", "default:"] += 1
+    else:
+        # Either form would let a new product inherit CE's names.
+        for match in re.finditer(r"\bdefault:|\bswitch buildFlavor\b", source):
+            hits[path, "owner switch", match[0]] += 1
     return hits
 
 
@@ -290,6 +301,8 @@ class GuardTests(unittest.TestCase):
         problems = self.mutated(path, 'case .repoPromptCE: "RepoPromptCE"', 'default: "RepoPromptCE"')
         self.assertEqual(len(problems), 2, problems)  # The fallback arm, and the name outside a product arm.
         self.assertTrue(self.mutated(path, '"mcp__\\(mcpServerName)"', '"mcp__RepoPromptCE"'))
+        path = "Sources/RepoPromptShared/MCP/MCPFilesystemIdentity.swift"
+        self.assertTrue(self.mutated(path, "switch (product, buildFlavor) {", "switch buildFlavor {"))
 
     def test_unprojected_templates_fail(self):
         self.assertIn(TEMPLATE_PROJECTION, self.source(TEMPLATE_RENDERER))
@@ -306,6 +319,51 @@ class GuardTests(unittest.TestCase):
                 source = self.source(path)
                 self.assertEqual(self.mutated(path, source, source), [])
                 self.assertEqual(len(self.mutated(path, source, source + "\n" + line + "\n")), 1)
+
+    def test_every_kind_of_product_name_is_recognized(self):
+        path = "Sources/RepoPromptVCS/Stray.swift"
+        for name in ("dev.minibrain.agent", "MCPEvents-CE-7", "MCPKillSignals-CE-7", "RepoPrompt CE Debug Recovery"):
+            for line in (f'let stray = "{name}"', f'root.appendingPathComponent("{name}")', f'open("{name}")'):
+                with self.subTest(line=line):
+                    self.assert_reported(drift(scan_swift(path, line + "\n"), {}), repr(name))
+        path = "Scripts/makework_ci.sh"
+        source = self.source(path)
+        for line, name in (
+            ("open -b dev.minibrain.agent", "dev.minibrain.agent"),
+            ("rm -rf /tmp/repoprompt-ce-mcp-501", "repoprompt-ce-mcp-501"),
+            ('rm -rf "$HOME/.repoprompt-worktrees"', ".repoprompt-worktrees"),
+            ("claude mcp remove RepoPromptCE", "RepoPromptCE"),
+        ):
+            with self.subTest(line=line):
+                self.assert_reported(self.mutated(path, source, source + "\n" + line + "\n"), repr(name))
+
+    def test_every_owned_name_is_recognized_outside_the_owner(self):
+        """Only names that are not specific to a product may go unnoticed."""
+        owned = {text.replace("\0", "7") for path in OWNERS for _, text in swift_literals(self.source(path))}
+        generic = {f"{stem}{flavor}.json" for stem in ("discovery", "mcp-config", "mcp-routing") for flavor in ("", "_debug")}
+        generic |= {"MCP", "LaunchConfigs", "mcp__7", "/tmp/7-7", "7/SavedPrompts", "7Discover", "rp", "rp-"}
+        missed = {name for name in owned if not scan_swift("Sources/RepoPromptVCS/Stray.swift", f'let stray = "{name}"\n')}
+        self.assertEqual(missed, generic)
+        # Scripts also build the SwiftPM products and mention the brand, so these stay ambiguous there.
+        ambiguous = {"RepoPrompt", "RepoPrompt CLI", "/repoprompt/", "repoprompt", "repoprompt_", "repoprompt-mcp"}
+        missed = {name for name in owned if not scan_text("Scripts/stray.sh", f'rm -rf "$HOME/{name}"\n')}
+        self.assertEqual(missed, generic | ambiguous)
+
+    def test_only_known_diagnostics_are_exempt(self):
+        path = "Sources/RepoPromptVCS/Stray.swift"
+        for line in (
+            'DispatchQueue(label: "com.repoprompt.stray")', 'Logger(subsystem: "com.repoprompt.ce", category: "Stray")',
+            'NSError(domain: "RepoPrompt.Stray", code: 1)', 'logger.error("claude-rp failed")',
+        ):
+            with self.subTest(line=line):
+                self.assertEqual(drift(scan_swift(path, line + "\n"), {}), [])
+        for line in (
+            'LaunchAgent(label: "com.repoprompt.ce.helper")', 'deletePreferences(domain: "com.pvncher.repoprompt.ce")',
+            'openCatalog("com.repoprompt.catalog")', 'removeLog("RepoPrompt CE")', 'support.appendingPathComponent("RepoPrompt CE Backup")',
+        ):
+            with self.subTest(line=line):
+                self.assertEqual(len(drift(scan_swift(path, line + "\n"), {})), 1)
+        self.assertTrue(self.mutated("Sources/RepoPromptShared/Workflows/WorkflowPromptVariant.swift", "import Foundation\n", 'let stray = "rpce-cli"\n'))
 
     def test_new_files_are_scanned_and_stale_exceptions_fail(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -339,13 +397,20 @@ class OwnerParityTests(unittest.TestCase):
         self.assertEqual(self.owner("protectedPreferencesDomains"), [
             release, self.swift_constant(policy, "successorDeveloperIDBundleIdentifier"), self.swift_constant(policy, "makeWorkBundleIdentifier"),
         ])
-        registry = self.swift_constant("Sources/RepoPromptSecureStorage/LocalSigningIdentityRegistry.swift", "relativePath")
-        self.assertEqual(registry.split("/")[0], self.owner("applicationSupportDirectoryName")[0])
+
+    def test_secure_storage_records_stay_in_the_only_products_directory(self):
+        """A second product fails here until SecureStorage chooses where that product writes."""
+        folder = "Sources/RepoPromptSecureStorage/"
+        registry = self.swift_constant(folder + "LocalSigningIdentityRegistry.swift", "relativePath")
+        diagnostics = self.swift_constant(folder + "IdentityTransitionDiagnostics.swift", "applicationSupportDirectoryName")
+        self.assertEqual(self.owner("applicationSupportDirectoryName"), [registry.split("/")[0]])
+        self.assertEqual(self.owner("applicationSupportDirectoryName"), [diagnostics])
 
     def test_distribution(self):
         import makework_artifact as mw
 
         self.assertEqual(self.owner("launchBundleIdentifier")[1], mw.BUNDLE)
+        self.assertIn(f"BUNDLE_ID='{mw.BUNDLE}'", (ROOT / "Scripts/sign_staged_release.sh").read_text(encoding="utf-8"))
         self.assertEqual(self.owner("urlScheme"), [mw.PLIST_IDENTITY["__URL_SCHEME__"]])
         self.assertEqual(self.owner("productDisplayName"), [mw.PLIST_IDENTITY["__PRODUCT_NAME__"]])
 
@@ -357,6 +422,10 @@ class OwnerParityTests(unittest.TestCase):
             self.assertIn(self.owner(name)[0], installer)
         verifier = (ROOT / "Scripts/verify_packaged_mcp_socket_owner.py").read_text(encoding="utf-8")
         self.assertIn(self.owner("socketOwnershipRecordPrefix")[0], verifier)
+        smoke = (ROOT / "Scripts/smoke_packaged_mcp_roundtrip.sh").read_text(encoding="utf-8")
+        self.assertIn(f"/tmp/{self.owner('socketDirectoryName')[0]}-$(id -u)", smoke)
+        conductor = (ROOT / "Scripts/conductor.py").read_text(encoding="utf-8")
+        self.assertIn(f'"{self.owner("worktreeContainerDirectoryName")[0]}"', conductor)
 
 
 if __name__ == "__main__":
