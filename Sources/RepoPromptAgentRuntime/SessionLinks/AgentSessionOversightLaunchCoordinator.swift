@@ -160,10 +160,9 @@ package final class AgentSessionOversightLaunchCoordinator {
         var demandedGeneration: UUID?
         /// Sessions this launch has actually seen described or live at least once.
         ///
-        /// A session that was observed and then disappeared is a *positive* fact about this process,
-        /// unlike a session that was never there: it survives an uncertain restore topology, which is
-        /// what lets an ordinary close of a waiting pair end its attempt for this launch, retaining
-        /// saved intent for a later launch instead of letting it reactivate in this one.
+        /// Under a topology that proves absence, this distinguishes a session that was here and went
+        /// away (`.bindingDrift`) from one that never appeared (`.missing`). Under an uncertain
+        /// topology it proves nothing: the pair keeps waiting, without a grant, for its window.
         var observedSessions: Set<UUID> = []
         /// Last-observed physical compose-tab placements per waiting endpoint session ID.
         var observedPlacementsBySessionID: [UUID: Set<ObservedPlacement>] = [:]
@@ -1125,9 +1124,8 @@ package final class AgentSessionOversightLaunchCoordinator {
 
     /// Decision for one waiting pair. Both endpoints must clear every rule.
     ///
-    /// Records which endpoints this launch has actually seen, which is what turns a later
-    /// disappearance into a positive fact rather than the uncertainty an abandoned restore topology
-    /// otherwise implies.
+    /// Records which endpoints this launch has actually seen, which names a later proven absence as
+    /// drift rather than as a session that never arrived.
     private func classify(
         pair: AgentSessionOversightIntent,
         descriptorCounts: [UUID: Int],
@@ -1135,8 +1133,7 @@ package final class AgentSessionOversightLaunchCoordinator {
         placementsBySession: [UUID: Set<ObservedPlacement>]
     ) -> Disposition {
         // Record presence for both endpoints before any early wait (including a duplicate on the
-        // first endpoint). Closing every observed copy must still end the launch entry rather than
-        // look like an uncertain workspace that never returned.
+        // first endpoint), so closing every observed copy still counts as a departure.
         for sessionID in [pair.observerSessionID, pair.targetSessionID]
             where (descriptorCounts[sessionID] ?? 0) > 0 || !(candidatesBySession[sessionID] ?? []).isEmpty
         {
@@ -1163,19 +1160,17 @@ package final class AgentSessionOversightLaunchCoordinator {
             if descriptorCount > 1 || matches.count > 1 { return .wait }
 
             if descriptorCount == 0, matches.isEmpty {
-                // An endpoint this launch already observed and then watched disappear is a fact about
-                // *this* process, not the uncertainty an abandoned restore leftover represents: the
-                // tab, window, or workspace holding it was torn down while we were looking. That ends
-                // this launch's attempt; saved intent remains available for a later launch.
+                // Absence is only terminal when the topology proves the expected windows were all
+                // observed. That holds even for an endpoint seen earlier: a tab whose window closed
+                // before it loaded may still belong to a saved window that has not come back. The
+                // entry waits, possibly for the whole process lifetime, and holds no grant meanwhile.
+                guard topology.provesAbsence else { return .wait }
                 if entries[pair]?.observedSessions.contains(sessionID) == true {
                     return .terminal(.bindingDrift)
                 }
-                // Otherwise absence is only terminal when the topology proves the expected windows
-                // were all observed. The entry waits — possibly for the whole process lifetime —
-                // rather than deleting an intent whose window may simply never have come back.
                 // There is no managed discovery or hydration request for a Messages
                 // endpoint. Its ordinary tab may appear after window restore settles.
-                return !pair.isMessages && topology.provesAbsence ? .terminal(.missing) : .wait
+                return pair.isMessages ? .wait : .terminal(.missing)
             }
             // A described-but-unhydrated background tab. Waiting here is the entire reason
             // descriptors exist: restoration must never force-hydrate a lazy tab.

@@ -178,6 +178,12 @@ struct WorkspaceDeepLinkRoute: Equatable {
     let tabID: UUID?
     let sessionID: UUID?
 
+    init(workspaceID: UUID) {
+        self.workspaceID = workspaceID
+        tabID = nil
+        sessionID = nil
+    }
+
     init?(_ components: URLComponents) {
         guard components.path == "/open" else { return nil }
         var ids: [String: UUID] = [:]

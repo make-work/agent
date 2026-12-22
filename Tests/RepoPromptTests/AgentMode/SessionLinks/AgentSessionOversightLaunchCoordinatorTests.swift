@@ -2346,44 +2346,54 @@ final class AgentSessionOversightLaunchCoordinatorTests: XCTestCase {
         }, "Transient discovery must neither remove/re-add the notice nor reorder warnings.")
     }
 
-    func testClosingEveryDuplicateCopyEndsTheNeverGrantedEntry() async throws {
+    /// Closing every copy ends the pair only when restore proves nothing is missing. Otherwise it
+    /// waits without a grant, and restores when the saved windows come back.
+    func testClosingEveryDuplicateCopyEndsTheEntryOnlyWhenAbsenceIsProven() async throws {
         let base = try XCTUnwrap(directory)
         defer { directory = base }
         for duplicateObserver in [false, true] {
-            directory = base.appendingPathComponent("duplicate-observer-\(duplicateObserver)")
-            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-            try seedSavedPair()
-            let fixture = makeFixture()
-            defer { fixture.bridge.freezeForTermination() }
-            fixture.host.topology = .incompleteLeftoversAbandoned(count: 2)
-            let observer = makeReadyCandidate(windowID: 1, sessionID: observerSessionID)
-            let target = makeReadyCandidate(windowID: 2, sessionID: targetSessionID)
-            let duplicate = makeReadyCandidate(
-                windowID: 3, sessionID: duplicateObserver ? observerSessionID : targetSessionID
-            )
-            replaceTopology(fixture, with: [observer, target, duplicate])
-            await fixture.bridge.bootstrapIntentStore(fixture.store)
-            await fixture.bridge.test_settleLaunchReconciliation()
-            XCTAssertEqual(fixture.bridge.test_launchEntryState(for: pair), .waiting)
+            for provesAbsence in [false, true] {
+                directory = base.appendingPathComponent("duplicate-observer-\(duplicateObserver)-\(provesAbsence)")
+                try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+                try seedSavedPair()
+                let fixture = makeFixture()
+                defer { fixture.bridge.freezeForTermination() }
+                fixture.host.topology = provesAbsence ? .completeAllEntriesConsumed : .incompleteLeftoversAbandoned(count: 2)
+                let observer = makeReadyCandidate(windowID: 1, sessionID: observerSessionID)
+                let target = makeReadyCandidate(windowID: 2, sessionID: targetSessionID)
+                let duplicate = makeReadyCandidate(
+                    windowID: 3, sessionID: duplicateObserver ? observerSessionID : targetSessionID
+                )
+                replaceTopology(fixture, with: [observer, target, duplicate])
+                await fixture.bridge.bootstrapIntentStore(fixture.store)
+                await fixture.bridge.test_settleLaunchReconciliation()
+                XCTAssertEqual(fixture.bridge.test_launchEntryState(for: pair), .waiting)
 
-            replaceTopology(fixture, with: [duplicateObserver ? target : observer])
-            await fixture.bridge.invalidateWindow(duplicateObserver ? 1 : 2, reason: .windowClosed)
-            await fixture.bridge.invalidateWindow(3, reason: .windowClosed)
-            fixture.bridge.noteTopologyMayHaveChanged()
-            await fixture.bridge.test_settleLaunchReconciliation()
-            XCTAssertEqual(fixture.bridge.test_launchEntryState(for: pair), .terminal(.bindingDrift))
-            XCTAssertFalse(fixture.bridge.currentPersistencePresentation.warnings.contains {
-                $0.id == AgentSessionOversightWarningID.duplicateWaiting
-            })
-            let token = await fixture.store.token(for: pair)
-            XCTAssertNotNil(token)
+                replaceTopology(fixture, with: [duplicateObserver ? target : observer])
+                await fixture.bridge.invalidateWindow(duplicateObserver ? 1 : 2, reason: .windowClosed)
+                await fixture.bridge.invalidateWindow(3, reason: .windowClosed)
+                fixture.bridge.noteTopologyMayHaveChanged()
+                await fixture.bridge.test_settleLaunchReconciliation()
+                XCTAssertEqual(
+                    fixture.bridge.test_launchEntryState(for: pair),
+                    provesAbsence ? .terminal(.bindingDrift) : .waiting
+                )
+                XCTAssertFalse(fixture.bridge.currentPersistencePresentation.warnings.contains {
+                    $0.id == AgentSessionOversightWarningID.duplicateWaiting
+                })
+                let token = await fixture.store.token(for: pair)
+                XCTAssertNotNil(token)
+                let grantedWhileAbsent = await isRestored(fixture)
+                XCTAssertFalse(grantedWhileAbsent)
+                XCTAssertEqual(fixture.bridge.test_launchReservationStartCount(), 0)
 
-            replaceTopology(fixture, with: [observer, target])
-            fixture.bridge.noteCandidateReadinessChanged()
-            await fixture.bridge.test_settleLaunchReconciliation()
-            let restored = await isRestored(fixture)
-            XCTAssertFalse(restored)
-            XCTAssertEqual(fixture.bridge.test_launchReservationStartCount(), 0)
+                replaceTopology(fixture, with: [observer, target])
+                fixture.bridge.noteTopologyMayHaveChanged()
+                await fixture.bridge.test_settleLaunchReconciliation()
+                let restored = await isRestored(fixture)
+                XCTAssertEqual(restored, !provesAbsence)
+                XCTAssertEqual(fixture.bridge.test_launchReservationStartCount(), provesAbsence ? 0 : 1)
+            }
         }
     }
 
@@ -2763,104 +2773,122 @@ final class AgentSessionOversightLaunchCoordinatorTests: XCTestCase {
         XCTAssertEqual(fixture.bridge.test_launchReservationStartCount(), 1)
     }
 
-    /// An ordinary close of a described-but-unhydrated tab ends the saved relationship.
+    /// Closing a described-but-unhydrated tab ends the pair only when restore proves nothing is missing.
     ///
-    /// Nothing was ever granted, so no authority notice mentions this pair and the durable-intent
-    /// settlement has nothing to remove. Under a topology that cannot prove absence the intent would
-    /// otherwise survive the close and reactivate later.
-    func testClosingADescribedButUnhydratedTabEndsTheWaitingIntent() async throws {
-        try seedSavedPair()
-        let fixture = makeFixture()
-        fixture.host.topology = .incompleteLeftoversAbandoned(count: 1)
-        let observer = makeReadyCandidate(windowID: 1, sessionID: observerSessionID)
-        let lazyTabID = UUID()
-        fixture.host.candidates = [observer]
-        fixture.host.descriptors = [
-            descriptor(for: observer),
-            AgentSessionLinkComposeTabDescriptor(
-                windowID: 2,
-                workspaceID: UUID(),
-                tabID: lazyTabID,
-                sessionID: targetSessionID
-            )
+    /// Nothing was ever granted, so no authority notice mentions this pair. While a saved window is
+    /// still unaccounted for, the pair waits and holds no permission.
+    func testClosingADescribedButUnhydratedTabEndsTheWaitOnlyWhenAbsenceIsProven() async throws {
+        let base = try XCTUnwrap(directory)
+        defer { directory = base }
+        let topologies: [AgentSessionOversightRestoreTopologyState] = [
+            .incompleteLeftoversAbandoned(count: 1), .completeAllEntriesConsumed
         ]
-        await fixture.bridge.bootstrapIntentStore(fixture.store)
-        await fixture.bridge.test_settleLaunchReconciliation()
-        XCTAssertEqual(fixture.bridge.test_launchEntryState(for: pair), .waiting)
-        let whileWaiting = await fixture.store.token(for: pair)
-        XCTAssertNotNil(whileWaiting)
+        for topology in topologies {
+            directory = base.appendingPathComponent("unhydrated-close-\(topology.provesAbsence)")
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            try seedSavedPair()
+            let fixture = makeFixture()
+            defer { fixture.bridge.freezeForTermination() }
+            fixture.host.topology = topology
+            let observer = makeReadyCandidate(windowID: 1, sessionID: observerSessionID)
+            let lazyTabID = UUID()
+            fixture.host.candidates = [observer]
+            fixture.host.descriptors = [
+                descriptor(for: observer),
+                AgentSessionLinkComposeTabDescriptor(
+                    windowID: 2,
+                    workspaceID: UUID(),
+                    tabID: lazyTabID,
+                    sessionID: targetSessionID
+                )
+            ]
+            await fixture.bridge.bootstrapIntentStore(fixture.store)
+            await fixture.bridge.test_settleLaunchReconciliation()
+            XCTAssertEqual(fixture.bridge.test_launchEntryState(for: pair), .waiting, "\(topology)")
 
-        fixture.host.descriptors = [descriptor(for: observer)]
-        await fixture.bridge.invalidateBinding(windowID: 2, tabID: lazyTabID, reason: .tabClosed)
-        await fixture.bridge.test_settleLaunchReconciliation()
+            fixture.host.descriptors = [descriptor(for: observer)]
+            await fixture.bridge.invalidateBinding(windowID: 2, tabID: lazyTabID, reason: .tabClosed)
+            await fixture.bridge.test_settleLaunchReconciliation()
 
-        XCTAssertEqual(
-            fixture.bridge.test_launchEntryState(for: pair),
-            .terminal(.bindingDrift),
-            "An endpoint observed and then torn down is a fact, not the uncertainty of an abandoned restore."
-        )
-        let token = await fixture.store.token(for: pair)
-        XCTAssertNotNil(token, "Launch retirement keeps the intent dormant; only a committed deletion removes it.")
+            XCTAssertEqual(
+                fixture.bridge.test_launchEntryState(for: pair),
+                topology.provesAbsence ? .terminal(.bindingDrift) : .waiting,
+                "\(topology)"
+            )
+            let restored = await isRestored(fixture)
+            XCTAssertFalse(restored, "A waiting or ended pair holds no permission.")
+            XCTAssertEqual(fixture.bridge.test_launchReservationStartCount(), 0)
+            let token = await fixture.store.token(for: pair)
+            XCTAssertNotNil(token, "Launch retirement keeps the intent dormant; only a committed deletion removes it.")
+        }
     }
 
-    /// Characterizes Build 12: closing the window that holds a seen-but-never-loaded linked tab ends
-    /// the restore for this process. The saved link survives, but only the next launch reconnects it.
+    /// Closing the window that holds a seen-but-never-loaded linked tab never forgets the saved link.
     ///
-    /// A waiting pair holds no grant, so window-close parking skips it and the vanished descriptor
-    /// reads as binding drift. Slice 13.3 intentionally changes the two same-process expectations
-    /// marked below: the close should pause the pair, and reopening should reconnect it. The saved
-    /// token and next-launch expectations must keep holding.
-    func testClosingWindowOfWaitingLinkedTabLeavesSavedLinkOfflineUntilNextLaunch() async throws {
-        try seedSavedPair()
-        let fixture = makeFixture()
-        let observer = makeReadyCandidate(windowID: 1, sessionID: observerSessionID)
-        let targetWorkspaceID = UUID()
-        fixture.host.candidates = [observer]
-        fixture.host.descriptors = [
-            descriptor(for: observer),
-            AgentSessionLinkComposeTabDescriptor(
-                windowID: 2, workspaceID: targetWorkspaceID, tabID: UUID(), sessionID: targetSessionID
+    /// A waiting pair holds no grant, so window-close parking skips it. While restore cannot account
+    /// for every saved window, the pair keeps waiting and reopening reconnects it. Once restore proves
+    /// nothing is missing, the close ends the pair for this process and the next launch reconnects it.
+    func testClosingWindowOfWaitingLinkedTabReconnectsOnReopenUnlessAbsenceIsProven() async throws {
+        let base = try XCTUnwrap(directory)
+        defer { directory = base }
+        for provesAbsence in [false, true] {
+            directory = base.appendingPathComponent("waiting-window-close-\(provesAbsence)")
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            try seedSavedPair()
+            let fixture = makeFixture()
+            fixture.host.topology = provesAbsence ? .completeAllEntriesConsumed : .incompleteLeftoversAbandoned(count: 1)
+            let observer = makeReadyCandidate(windowID: 1, sessionID: observerSessionID)
+            let targetWorkspaceID = UUID()
+            fixture.host.candidates = [observer]
+            fixture.host.descriptors = [
+                descriptor(for: observer),
+                AgentSessionLinkComposeTabDescriptor(
+                    windowID: 2, workspaceID: targetWorkspaceID, tabID: UUID(), sessionID: targetSessionID
+                )
+            ]
+            await fixture.bridge.bootstrapIntentStore(fixture.store)
+            await fixture.bridge.test_settleLaunchReconciliation()
+            XCTAssertEqual(fixture.bridge.test_launchEntryState(for: pair), .waiting)
+            let waitingToken = await fixture.store.token(for: pair)
+            let savedToken = try XCTUnwrap(waitingToken)
+
+            // The production close order: park, drop the window's bindings, then invalidate its route.
+            fixture.bridge.noteOversightWindowClosing(windowID: 2)
+            replaceTopology(fixture, with: [observer])
+            await fixture.bridge.invalidateWindow(2, reason: .windowClosed)
+            fixture.bridge.noteTopologyMayHaveChanged()
+            await fixture.bridge.test_settleLaunchReconciliation()
+
+            XCTAssertEqual(
+                fixture.bridge.test_launchEntryState(for: pair), provesAbsence ? .terminal(.bindingDrift) : .waiting
             )
-        ]
-        await fixture.bridge.bootstrapIntentStore(fixture.store)
-        await fixture.bridge.test_settleLaunchReconciliation()
-        XCTAssertEqual(fixture.bridge.test_launchEntryState(for: pair), .waiting)
-        let waitingToken = await fixture.store.token(for: pair)
-        let savedToken = try XCTUnwrap(waitingToken)
+            let restoredWhileClosed = await isRestored(fixture)
+            XCTAssertFalse(restoredWhileClosed)
+            let tokenAfterClose = await fixture.store.token(for: pair)
+            XCTAssertEqual(tokenAfterClose, savedToken, "Closing a window must never forget the saved link")
 
-        // The production close order: park, drop the window's bindings, then invalidate its route.
-        fixture.bridge.noteOversightWindowClosing(windowID: 2)
-        replaceTopology(fixture, with: [observer])
-        await fixture.bridge.invalidateWindow(2, reason: .windowClosed)
-        fixture.bridge.noteTopologyMayHaveChanged()
-        await fixture.bridge.test_settleLaunchReconciliation()
+            let reopened = makeReadyCandidate(windowID: 3, sessionID: targetSessionID, workspaceID: targetWorkspaceID)
+            replaceTopology(fixture, with: [observer, reopened])
+            fixture.bridge.noteTopologyMayHaveChanged()
+            await fixture.bridge.test_settleLaunchReconciliation()
 
-        // Slice 13.3 changes this expectation.
-        XCTAssertEqual(fixture.bridge.test_launchEntryState(for: pair), .terminal(.bindingDrift))
-        let tokenAfterClose = await fixture.store.token(for: pair)
-        XCTAssertEqual(tokenAfterClose, savedToken, "Closing a window must never forget the saved link")
+            XCTAssertEqual(
+                fixture.bridge.test_launchEntryState(for: pair), provesAbsence ? .terminal(.bindingDrift) : .active
+            )
+            let restoredInProcess = await isRestored(fixture)
+            XCTAssertEqual(restoredInProcess, !provesAbsence)
+            let tokenAfterReopen = await fixture.store.token(for: pair)
+            XCTAssertEqual(tokenAfterReopen, savedToken)
 
-        // Even a fully loaded target cannot revive the pair in this process.
-        let reopened = makeReadyCandidate(windowID: 3, sessionID: targetSessionID, workspaceID: targetWorkspaceID)
-        replaceTopology(fixture, with: [observer, reopened])
-        fixture.bridge.noteTopologyMayHaveChanged()
-        await fixture.bridge.test_settleLaunchReconciliation()
-
-        // Slice 13.3 changes these two expectations.
-        XCTAssertEqual(fixture.bridge.test_launchEntryState(for: pair), .terminal(.bindingDrift))
-        let restoredInProcess = await isRestored(fixture)
-        XCTAssertFalse(restoredInProcess)
-        let tokenAfterReopen = await fixture.store.token(for: pair)
-        XCTAssertEqual(tokenAfterReopen, savedToken)
-
-        // A new bridge, authority and store over the same files stand in for the next launch.
-        let nextLaunch = makeFixture()
-        replaceTopology(nextLaunch, with: [observer, reopened])
-        await nextLaunch.bridge.bootstrapIntentStore(nextLaunch.store)
-        await nextLaunch.bridge.test_settleLaunchReconciliation()
-        XCTAssertEqual(nextLaunch.bridge.test_launchEntryState(for: pair), .active)
-        let restoredNextLaunch = await isRestored(nextLaunch)
-        XCTAssertTrue(restoredNextLaunch)
+            // A new bridge, authority and store over the same files stand in for the next launch.
+            let nextLaunch = makeFixture()
+            replaceTopology(nextLaunch, with: [observer, reopened])
+            await nextLaunch.bridge.bootstrapIntentStore(nextLaunch.store)
+            await nextLaunch.bridge.test_settleLaunchReconciliation()
+            XCTAssertEqual(nextLaunch.bridge.test_launchEntryState(for: pair), .active)
+            let restoredNextLaunch = await isRestored(nextLaunch)
+            XCTAssertTrue(restoredNextLaunch)
+        }
     }
 
     // MARK: - Launch policy

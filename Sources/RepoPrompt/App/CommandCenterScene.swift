@@ -61,9 +61,17 @@ final class CommandCenterMenuItem: ObservableObject {
 struct WindowMenuCommands: Commands {
     @Environment(\.openWindow) private var openWindow
     @ObservedObject private var commandCenter = CommandCenterMenuItem.shared
+    @ObservedObject var background: BackgroundProjects
 
     var body: some Commands {
         CommandGroup(before: .windowList) {
+            if !background.projects.isEmpty {
+                Menu(BackgroundProjects.menuTitle) {
+                    ForEach(background.projects) { project in
+                        Button(project.menuTitle) { background.reopen(project.id) }
+                    }
+                }
+            }
             Button("MCP Connections…") {
                 MCPBackgroundModeCoordinator.shared.showConnectionsDashboard()
             }

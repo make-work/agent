@@ -537,7 +537,10 @@ extension AgentModeViewModel {
             }
             // Deletion or explicit retirement may have taken the exact origin while preparation
             // or cleanup was suspended. Its drain owns release; never re-retain a retiring scope.
-            if preservableExecutionHost() === outgoing { outgoing.scope.retainExecutableHost() }
+            if preservableExecutionHost() === outgoing {
+                outgoing.scope.retainExecutableHost()
+                outgoing.lastPresentedAt = Date()
+            }
             // The new session-index owner has already invalidated this window's old presentation
             // attachment. Honor any remaining current presenter before pausing the outgoing route.
             if let departingWorkspaceID = outgoing.workspaceActivation?.key.owner.workspaceID,

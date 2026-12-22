@@ -1765,9 +1765,8 @@ extension AgentSessionLinkRuntimeBridge {
     /// Hands one teardown directly to launch reconciliation.
     ///
     /// A *waiting* launch entry holds no grant, so no authority notice is produced when its window,
-    /// tab, or workspace goes away and `settleDurableIntent` has nothing to remove. Without this, an
-    /// ordinary close of a saved-but-never-granted pair would leave the intent durable under an
-    /// uncertain topology and let it reactivate later, despite the user closing it.
+    /// tab, or workspace goes away and `settleDurableIntent` has nothing to remove. This wakes the
+    /// reconciliation pass that decides whether the departure is proven or the pair keeps waiting.
     private func noteLifecycleEnded(sessionIDs: Set<UUID>) {
         guard !isFrozenForTermination, !sessionIDs.isEmpty else { return }
         launchCoordinator?.noteLifecycleEnded(sessionIDs: sessionIDs)

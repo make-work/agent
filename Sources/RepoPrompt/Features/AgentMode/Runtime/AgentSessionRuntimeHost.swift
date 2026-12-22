@@ -46,6 +46,8 @@ final class AgentSessionRuntimeHost {
         codexCoordinator: codexCoordinator, claudeCoordinator: claudeCoordinator
     )
     private(set) var workspaceActivation: AgentSessionHostWorkspaceActivation?
+    /// When a window last stopped presenting this host. Orders background projects; never saved.
+    var lastPresentedAt: Date?
     private(set) var retainedControlRegistration: AgentRunSessionStore.Registration?
 
     func retainControlRegistration(
