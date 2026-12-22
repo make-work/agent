@@ -1,6 +1,7 @@
 import AppKit
 import Combine
 import CoreSpotlight
+import KeyboardShortcuts
 import os
 import RepoPromptAgentRuntime
 @testable import RepoPromptApp
@@ -634,6 +635,7 @@ final class WindowOperatorPresenceTests: XCTestCase {
     private var proofIsHeld = false
     private var proofsRead = 0
     private var isStashed = false
+    private var suspended: Set<UUID> = []
 
     override func tearDown() {
         proofIsHeld = false
@@ -642,7 +644,10 @@ final class WindowOperatorPresenceTests: XCTestCase {
     }
 
     /// The newest pane for a session is also its live writer.
-    private func pane(_ sessionID: UUID, generation: UUID = UUID()) -> AgentTranscriptPaneTarget {
+    private func pane(
+        _ sessionID: UUID, generation: UUID = UUID(), workspaceID: UUID? = nil, tabID: UUID? = nil, tabs: [UUID] = []
+    ) -> AgentTranscriptPaneTarget {
+        let workspaceID = workspaceID ?? self.workspaceID, tabID = tabID ?? self.tabID
         let owner = AgentWorkspaceSessionIndexStore.SessionIndexOwner(workspaceID: workspaceID, activationEpoch: 1)
         let binding = AgentPersistentSessionBindingIdentity(tabID: tabID, sessionID: sessionID, generation: generation, workspaceID: workspaceID)
         carriers[sessionID] = .init(
@@ -660,7 +665,7 @@ final class WindowOperatorPresenceTests: XCTestCase {
                 }
                 self?.proofsRead += 1
                 return self?.proof
-            }, stillCarriesOpenTab: { [weak self] in $0 <= 1 && self?.isStashed == false }
+            }, stillCarriesOpenTab: { [weak self] in $0 <= 1 && self?.isStashed == false }, projectTabs: { tabs }
         )
         return .init(owner: .owner(owner), tabID: tabID, sessionActivationGeneration: 1, scope: .init(
             owner: owner, tabID: tabID, sessionIdentity: ObjectIdentifier(self), binding: binding, bindingTransitionGeneration: 1
@@ -683,7 +688,7 @@ final class WindowOperatorPresenceTests: XCTestCase {
         return .init(defaults: defaults, now: now, sleep: sleep, grantCommit: {
             await authority.outboundGrantCommit(observerEndpoint: $0)
         }) { [weak self] in
-            self?.carriers[$0].map(OperatorPresenceCoordinator.Resolution.live) ?? .gone
+            self?.suspended.contains($0) == true ? .suspended : self?.carriers[$0].map(OperatorPresenceCoordinator.Resolution.live) ?? .gone
         }
     }
 
@@ -1108,6 +1113,430 @@ final class WindowOperatorPresenceTests: XCTestCase {
         _ = try await link(observer, to: a, scope: nil, revision: 1, in: authority, index: index)
         try await AsyncTestWait.waitUntil("the first link resumes") { @MainActor in here.participates }
         XCTAssertEqual(here.state, "here")
+    }
+
+    func testOperatorPresenceClosedParkedPeerCannotCarryHereToALaterOptIn() async throws {
+        let bridge = AgentSessionLinkRuntimeBridge.shared, coordinator = bridge.launchCoordinatorIfNeeded()
+        let saved = bridge.bookkeepingByReference
+        defer { bridge.bookkeepingByReference = saved }
+        let observer = UUID(), revoked = UUID(), closed = UUID()
+        let authority = makeAuthority()
+        let index = try makeIndex(authority: authority)
+        index.start(in: .makeForTesting(windowSessionFileURL: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)))
+        defer {
+            UserDefaults(suiteName: suite)?.set(false, forKey: SettingKeys.agentModeOperatorPresenceEnabled)
+            index.preferencesChanged()
+        }
+        let here = WindowOperatorPresence(index: index), lanes = [WindowOperatorPresence(index: index), .init(index: index)]
+        here.install(windowID: 1, pane: pane(observer))
+        lanes[0].install(windowID: 2, pane: pane(revoked))
+        lanes[1].install(windowID: 3, pane: pane(closed))
+        let scope = try approveScope(observer, over: revoked)
+        let second = try await link(observer, to: closed, scope: nil, revision: 1, in: authority, index: index)
+        try await AsyncTestWait.waitUntil("the first grant is sampled") { @MainActor in here.participates }
+        let first = try await link(observer, to: revoked, scope: scope, revision: 1, in: authority, index: index, alongside: [second])
+        let parked = try XCTUnwrap(bridge.bookkeepingByReference[second])
+        try coordinator.noteWindowClose(pair: parked.pair, token: XCTUnwrap(parked.token), assertedAt: 1, reference: second)
+        defer { coordinator.noteInteractiveTokenChange(pair: parked.pair, token: nil, assertedAt: nil) }
+        _ = await authority.revoke(linkID: second.linkID, generation: second.generation, reason: .windowClosed)
+        project([first], observer, index)
+        proof = (false, 1)
+        lanes[1].clear()
+        try await waitForProofs(1)
+        try await AsyncTestWait.waitUntil("the remaining grant is sampled") { @MainActor in here.participates }
+        here.setHere(true)
+        XCTAssertEqual(here.state, "here")
+
+        _ = await authority.revoke(linkID: first.linkID, generation: first.generation, reason: .userRequested)
+        _ = bridge.delegationScopes.revoke(scopeID: scope)
+        XCTAssertFalse(here.participates)
+        here.setMode(.on)
+        XCTAssertTrue(here.participates)
+        XCTAssertEqual(here.state, "away", "A link to a closed chat cannot resume, so it keeps nothing")
+    }
+
+    func testOperatorPresenceAnUnknownParkedPeerKeepsHereUntilItIsKnown() async throws {
+        enum Unknown: CaseIterable { case suspended, unread }
+        let bridge = AgentSessionLinkRuntimeBridge.shared, coordinator = bridge.launchCoordinatorIfNeeded()
+        let saved = bridge.bookkeepingByReference
+        defer { bridge.bookkeepingByReference = saved }
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        for (unknown, closes) in Unknown.allCases.flatMap({ [($0, false), ($0, true)] }) {
+            let label = "\(unknown), \(closes ? "closes" : "returns")"
+            let observer = UUID(), peer = UUID()
+            let authority = makeAuthority()
+            let index = try makeIndex(authority: authority)
+            let here = WindowOperatorPresence(index: index), lane = WindowOperatorPresence(index: index)
+            defer { here.clear() }
+            here.install(windowID: 1, pane: pane(observer))
+            lane.install(windowID: 2, pane: pane(peer))
+            let reference = try await link(observer, to: peer, scope: nil, revision: 1, in: authority, index: index)
+            try await AsyncTestWait.waitUntil("the live grant is sampled") { @MainActor in here.participates }
+            here.setHere(true)
+
+            let parked = try XCTUnwrap(bridge.bookkeepingByReference[reference])
+            try coordinator.noteWindowClose(pair: parked.pair, token: XCTUnwrap(parked.token), assertedAt: 1, reference: reference)
+            defer { coordinator.noteInteractiveTokenChange(pair: parked.pair, token: nil, assertedAt: nil) }
+            (proof, proofsRead) = (unknown == .unread ? nil : (true, 1), 0)
+            if unknown == .suspended { suspended = [peer] }
+            lane.clear()
+            try await waitForProofs(1)
+            // The projection that removes the parked link can arrive while its peer is still unknown.
+            _ = await authority.revoke(linkID: reference.linkID, generation: reference.generation, reason: .windowClosed)
+            var redraws = 0
+            let observation = here.objectWillChange.sink { redraws += 1 }
+            defer { observation.cancel() }
+            project([], observer, index)
+            try await AsyncTestWait.waitUntil("the parked link is sampled") { @MainActor in redraws > 0 }
+            defaults.set([UUID().uuidString: "on"], forKey: OperatorPresencePreferences.sessionModesKey)
+            index.preferencesChanged()
+            XCTAssertFalse(here.participates, "\(label): an unknown peer only suppresses")
+            XCTAssertEqual(here.state, "here", label)
+
+            suspended = []
+            (proof, proofsRead) = ((!closes, closes ? 2 : 1), 0)
+            isStashed = closes
+            index.refresh(peer)
+            if closes, unknown == .suspended { index.committedTabsChanged(in: [workspaceID]) }
+            try await waitForProofs(closes || unknown == .unread ? 1 : 0)
+            XCTAssertEqual(here.participates, !closes, label)
+            here.setMode(.on)
+            XCTAssertEqual(here.state, closes ? "away" : "here", label)
+            isStashed = false
+        }
+    }
+
+    private final class RaisedWindow: NSWindow {
+        var record: (String) -> Void = { _ in }
+        var minimized = false
+        override var isMiniaturized: Bool {
+            minimized
+        }
+
+        override func deminiaturize(_ sender: Any?) {
+            minimized = false
+            record("deminiaturize")
+        }
+
+        override func orderFront(_ sender: Any?) {
+            record("front")
+        }
+    }
+
+    func testOperatorPresenceBackRaisesWindowsOnceAndReopensEachHiddenProjectOnce() async throws {
+        let key = UUID(), minimized = UUID(), blocked = UUID(), twice = UUID(), worker = UUID(), active = UUID(), waiting = UUID()
+        let index = try makeIndex(sharing: key, minimized, blocked, twice, worker, active, waiting)
+        let hiddenProject = UUID(), tabs = [UUID(), UUID()]
+        var log: [String] = [], windows: [Int: RaisedWindow] = [:], presences: [WindowOperatorPresence] = []
+        let shared = pane(twice)
+        for (id, session) in [(1, key), (2, minimized), (3, blocked), (4, twice), (5, twice)] {
+            let window = RaisedWindow(contentRect: .zero, styleMask: [], backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false
+            window.minimized = id == 2
+            window.record = { log.append("\($0) \(id)") }
+            windows[id] = window
+            let presence = WindowOperatorPresence(index: index)
+            presence.install(windowID: id, pane: session == twice ? shared : pane(session), isVisible: id != 2)
+            presences.append(presence)
+        }
+        // An aware tab behind another in an open window, then two aware tabs of a project no window shows.
+        _ = pane(worker, tabID: UUID())
+        _ = pane(waiting, workspaceID: hiddenProject, tabID: tabs[1], tabs: tabs)
+        _ = pane(active, workspaceID: hiddenProject, tabID: tabs[0], tabs: tabs)
+        [worker, waiting, active].forEach(index.refresh)
+
+        var reopened: [WorkspaceDeepLinkRoute] = [], current: (@MainActor () -> Bool)?, isHeld = false, finished = 0
+        let revealed = try XCTUnwrap(windows[5])
+        index.presentation = .init(
+            window: { $0.windowID == 3 ? nil : windows[$0.windowID] }, ordered: { [1, 2].compactMap { windows[$0] } },
+            activate: { window in log.append("activate \(windows.first { $0.value === window }?.key ?? 0)") },
+            backgroundProjects: { [hiddenProject] },
+            reopen: { route, isCurrent, show in
+                reopened.append(route)
+                current = isCurrent
+                if isCurrent() { show(.init(windowID: 5) { isCurrent() ? revealed : nil }) }
+                while isHeld {
+                    await Task.yield()
+                }
+                finished += 1
+            }
+        )
+        let outcome = await index.perform(.here).value
+        try await AsyncTestWait.waitUntil("the hidden project is shown") { @MainActor in log.last == "activate 1" }
+        XCTAssertEqual(log, ["front 5", "deminiaturize 2", "front 2", "front 1", "activate 1"], "Back to front, one activation")
+        XCTAssertEqual(reopened, [.init(workspaceID: hiddenProject, tabID: tabs[0], sessionID: active)], "One reopen, on the active tab")
+        XCTAssertEqual(outcome.fronted, [key, minimized, active])
+        XCTAssertEqual(Set(outcome.wakes.keys), [key, minimized, blocked, twice, worker, active, waiting], "Presentation never limits the state")
+        XCTAssertEqual(Set(index.records.values.map(\.state)), ["here"])
+
+        // Away also stops a reveal that has shown its window but not yet activated it, and touches no window itself.
+        (log, isHeld) = ([], true)
+        await index.perform(.here, on: [active]).value
+        try await AsyncTestWait.waitUntil("the reveal is opening") { @MainActor in reopened.count == 2 }
+        XCTAssertEqual(current?(), true)
+        index.presentation = .init(
+            window: { _ in
+                XCTFail("Away looks for no window")
+                return nil
+            }, ordered: {
+                XCTFail("Away orders no window")
+                return []
+            }, activate: { _ in XCTFail("Away activates nothing") },
+            backgroundProjects: {
+                XCTFail("Away lists no project")
+                return []
+            }, reopen: { _, _, _ in XCTFail("Away opens nothing") }
+        )
+        let late = try XCTUnwrap(index.records[key]).generation
+        let away = await index.perform(.away).value
+        XCTAssertEqual(away.wakes.count, 7)
+        XCTAssertTrue(away.fronted.isEmpty)
+        XCTAssertEqual(current?(), false)
+        presences[0].composerFinished(.submitted, manualGeneration: late)
+        XCTAssertEqual(Set(index.records.values.map(\.state)), ["away"], "Not even a late composer mark returns")
+        isHeld = false
+        try await AsyncTestWait.waitUntil("the superseded reveal ends") { @MainActor in finished == 2 }
+        await Task.yield()
+        XCTAssertEqual(log, [])
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defaults.set(false, forKey: SettingKeys.agentModeOperatorPresenceEnabled)
+        let disabled = await index.perform(.here).value
+        XCTAssertTrue(disabled.wakes.isEmpty)
+        presences.forEach { $0.clear() }
+    }
+
+    func testOperatorPresenceBackActivatesOnceAndOnlyWhatStillShowsItsChat() async throws {
+        let seen = UUID(), first = UUID(), second = UUID()
+        let index = try makeIndex(sharing: seen, first, second)
+        let projects = [UUID(), UUID()]
+        var log: [String] = [], windows: [Int: RaisedWindow] = [:], shown: Set = [1, 2, 3]
+        for id in 1 ... 3 {
+            let window = RaisedWindow(contentRect: .zero, styleMask: [], backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false
+            window.record = { log.append("\($0) \(id)") }
+            windows[id] = window
+        }
+        let presence = WindowOperatorPresence(index: index)
+        defer { presence.clear() }
+        presence.install(windowID: 1, pane: pane(seen))
+        _ = pane(first, workspaceID: projects[0], tabID: UUID())
+        _ = pane(second, workspaceID: projects[1], tabID: UUID())
+        [first, second].forEach(index.refresh)
+        var arriving: [UUID: Int] = [first: 2, second: 3], opened: [UUID] = [], isHeld = false
+        index.presentation = .init(
+            window: { shown.contains($0.windowID) ? windows[$0.windowID] : nil }, ordered: { [1].compactMap { windows[$0] } },
+            activate: { window in log.append("activate \(windows.first { $0.value === window }?.key ?? 0)") },
+            backgroundProjects: { Set(projects) },
+            reopen: { route, _, show in
+                // The second project to open waits, and may never show its chat.
+                if !opened.isEmpty {
+                    while isHeld {
+                        await Task.yield()
+                    }
+                }
+                route.sessionID.flatMap { arriving[$0] }.map { id in
+                    show(.init(windowID: id) { shown.contains(id) ? windows[id] : nil })
+                }
+                route.sessionID.map { opened.append($0) }
+            }
+        )
+        func back(_ sessions: Set<UUID>? = nil, until count: Int, whileHeld change: () -> Void = {}) async throws {
+            (log, opened, isHeld) = ([], [], true)
+            await index.perform(.here, on: sessions).value
+            try await AsyncTestWait.waitUntil("the first project is open") { @MainActor in opened.count == 1 }
+            change()
+            isHeld = false
+            try await AsyncTestWait.waitUntil("every project has settled") { @MainActor in opened.count == count }
+            for _ in 0 ..< 5 {
+                await Task.yield()
+            }
+        }
+        try await back(until: 2)
+        XCTAssertEqual(log.count { $0.hasPrefix("activate") }, 1, "\(log)")
+        XCTAssertEqual(log.last, "activate 1", "The key window stays in front")
+        XCTAssertEqual(Set(log), ["front 1", "front 2", "front 3", "activate 1"])
+
+        // The visible window moves to an unrelated tab while the last project opens and fails.
+        arriving = [:]
+        try await back(until: 2) { shown.remove(1) }
+        XCTAssertEqual(log, [], "Nothing shows its chat any more, so nothing is raised")
+
+        // So does a window that Back itself reopened.
+        (arriving, shown) = ([first: 2, second: 2], [1, 2, 3])
+        presence.clear()
+        try await back([first, second], until: 2) {
+            shown.remove(2)
+            arriving = [:]
+        }
+        XCTAssertEqual(log, [], "A reopened window can be switched away too")
+    }
+
+    func testOperatorPresenceBackAnswersWhileAnEarlierBackIsStillOpening() async throws {
+        let seen = UUID(), behind = UUID(), first = UUID(), second = UUID(), other = UUID()
+        let index = try makeIndex(sharing: seen, behind, first, second, other)
+        let project = UUID(), otherProject = UUID(), tabs = [UUID(), UUID()]
+        var log: [String] = [], windows: [Int: RaisedWindow] = [:]
+        for id in 1 ... 3 {
+            let window = RaisedWindow(contentRect: .zero, styleMask: [], backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false
+            window.record = { log.append("\($0) \(id)") }
+            windows[id] = window
+        }
+        let presence = WindowOperatorPresence(index: index)
+        defer { presence.clear() }
+        presence.install(windowID: 1, pane: pane(seen))
+        _ = pane(behind, tabID: UUID())
+        _ = pane(first, workspaceID: project, tabID: tabs[0], tabs: tabs)
+        _ = pane(second, workspaceID: project, tabID: tabs[1], tabs: tabs)
+        _ = pane(other, workspaceID: otherProject, tabID: UUID())
+        [behind, first, second, other].forEach(index.refresh)
+        // A window that is opening already holds its project, and gives it back if Away came first.
+        var opened: [UUID] = [], holding: Set<UUID> = [], isHeld = true
+        index.presentation = .init(
+            window: { windows[$0.windowID] }, ordered: { [] },
+            activate: { window in log.append("activate \(windows.first { $0.value === window }?.key ?? 0)") },
+            backgroundProjects: { Set([project, otherProject]).subtracting(holding) },
+            reopen: { route, isCurrent, show in
+                route.sessionID.map { opened.append($0) }
+                holding.insert(route.workspaceID)
+                while isHeld {
+                    await Task.yield()
+                }
+                guard isCurrent() else {
+                    holding.remove(route.workspaceID)
+                    return
+                }
+                let id = route.sessionID == other ? 3 : 2
+                show(.init(windowID: id) { isCurrent() ? windows[id] : nil })
+            }
+        )
+        /// Nil when the action does not answer while the first window is still opening.
+        func back(_ session: UUID) async -> Set<UUID>? {
+            var fronted: Set<UUID>?
+            Task { fronted = await index.perform(.here, on: [session]).value.fronted }
+            try? await AsyncTestWait.waitUntil("the action answers") { @MainActor in fronted != nil }
+            return fronted
+        }
+        let opening = await back(first)
+        XCTAssertEqual(opening, [first])
+        try await AsyncTestWait.waitUntil("the first window is opening") { @MainActor in opened == [first] }
+        for (session, expected, label) in [
+            (seen, [seen], "an unrelated visible chat"), (behind, [], "a chat behind another tab"),
+            (second, [], "a chat behind the one being opened"), (first, [first], "the chat being opened"),
+            (other, [other], "another hidden project")
+        ] as [(UUID, Set<UUID>, String)] {
+            let fronted = await back(session)
+            XCTAssertEqual(fronted, expected, label)
+        }
+        index.perform(.away, on: [first])
+        let next = await back(second)
+        XCTAssertEqual(next, [second], "The window being withdrawn frees its project")
+        XCTAssertEqual(opened, [first], "Only one Back opens windows at a time")
+        XCTAssertEqual(log, [])
+
+        isHeld = false
+        try? await AsyncTestWait.waitUntil("every Back has finished") { @MainActor in log.count == 6 }
+        XCTAssertEqual(opened, [first, other, second])
+        XCTAssertEqual(log, ["front 1", "activate 1", "front 3", "activate 3", "front 2", "activate 2"], "In the order asked")
+    }
+
+    func testOperatorPresenceLaterChoiceWinsWhicheverHiddenProofEndsFirst() async throws {
+        for (choices, expected) in [([.away, .here], "here"), ([.here, .away], "away")] as [([OperatorPresenceState], String)] {
+            let session = UUID()
+            let index = try makeIndex(sharing: session)
+            _ = pane(session)
+            // Nothing is known about the tab, so neither choice can settle until its own read returns.
+            var reads: [CheckedContinuation<Void, Never>] = [], isOpen = false
+            carriers[session]?.openTab = {
+                guard isOpen else { return nil }
+                await withCheckedContinuation { reads.append($0) }
+                return (true, 1)
+            }
+            index.refresh(session)
+            try await AsyncTestWait.waitUntil("the tab is unknown") { @MainActor in index.records[session] != nil }
+            for _ in 0 ..< 5 {
+                await Task.yield()
+            }
+            var actions: [Task<OperatorPresenceCoordinator.Outcome, Never>] = []
+            var own: [CheckedContinuation<Void, Never>] = []
+            isOpen = true
+            for choice in choices {
+                actions.append(index.perform(choice, announces: false, presents: false, on: [session]))
+                try await AsyncTestWait.waitUntil("the tab is read") { @MainActor in !reads.isEmpty }
+                for _ in 0 ..< 5 {
+                    await Task.yield()
+                }
+                // The refresh reads first; the action's own read is the last one.
+                own.append(reads.removeLast())
+                defer { reads = [] }
+                reads.forEach { $0.resume() }
+            }
+            for (action, read) in zip(actions, own) {
+                read.resume()
+                _ = await action.value
+            }
+            XCTAssertEqual(index.records[session]?.state, expected)
+        }
+    }
+
+    func testOperatorPresenceMenuShowsOnlyTheNewestResult() async throws {
+        let displayed = UUID(), hidden = UUID()
+        let index = try makeIndex(sharing: displayed, hidden)
+        let presence = WindowOperatorPresence(index: index)
+        defer { presence.clear() }
+        presence.install(windowID: 1, pane: pane(displayed))
+        let controller = OperatorPresenceMenuController(index: index)
+        func items() -> [NSMenuItem] {
+            let menu = NSMenu()
+            controller.addSubmenu(to: menu)
+            return menu.items.first?.submenu?.items ?? []
+        }
+        func choose(_ position: Int) throws {
+            let item = items()[position]
+            _ = try XCTUnwrap(item.target as? NSObject).perform(XCTUnwrap(item.action), with: item)
+        }
+        for ending in ["replaced", "stopped"] {
+            // Back waits for a hidden tab that Away no longer finds.
+            _ = pane(hidden, tabID: UUID())
+            var isHeld = true, finished = 0
+            carriers[hidden]?.openTab = {
+                while isHeld {
+                    await Task.yield()
+                }
+                finished += 1
+                return nil
+            }
+            index.refresh(hidden)
+            try choose(0)
+            for _ in 0 ..< 5 {
+                await Task.yield()
+            }
+            carriers[hidden] = nil
+            index.refresh(hidden)
+            if ending == "replaced" {
+                try choose(1)
+                try await AsyncTestWait.waitUntil("the newer result shows") { @MainActor in items().last?.title == "Away · 1 unavailable" }
+            } else {
+                controller.stop()
+            }
+            isHeld = false
+            try await AsyncTestWait.waitUntil("the older choice settles") { @MainActor in finished == 2 }
+            for _ in 0 ..< 10 {
+                await Task.yield()
+            }
+            XCTAssertEqual(items().last?.title, ending == "replaced" ? "Away · 1 unavailable" : "I'm Away", ending)
+        }
+    }
+
+    func testOperatorPresenceShortcutsYieldToAnyAssignment() throws {
+        let previous = KeyboardShortcuts.getShortcut(for: .stopAgentRun)
+        defer { KeyboardShortcuts.setShortcut(previous, for: .stopAgentRun) }
+        let chord = try XCTUnwrap(OperatorPresenceShortcut.shortcut(for: .here))
+        XCTAssertEqual(OperatorPresenceShortcut.title("I'm Back", .here), "I'm Back    \(chord)")
+        KeyboardShortcuts.setShortcut(chord, for: .stopAgentRun)
+        XCTAssertNil(OperatorPresenceShortcut.shortcut(for: .here))
+        XCTAssertEqual(OperatorPresenceShortcut.title("I'm Back", .here), "I'm Back")
+        XCTAssertNotNil(OperatorPresenceShortcut.shortcut(for: .away))
     }
 
     func testOnlyOptedInUserFocusRefreshesHere() throws {

@@ -178,10 +178,10 @@ struct WorkspaceDeepLinkRoute: Equatable {
     let tabID: UUID?
     let sessionID: UUID?
 
-    init(workspaceID: UUID) {
+    init(workspaceID: UUID, tabID: UUID? = nil, sessionID: UUID? = nil) {
         self.workspaceID = workspaceID
-        tabID = nil
-        sessionID = nil
+        self.tabID = tabID
+        self.sessionID = sessionID
     }
 
     init?(_ components: URLComponents) {

@@ -13,6 +13,7 @@ package enum OperatorPresenceState: String, Codable {
 package struct OperatorPresenceAnnouncement: Codable, Equatable {
     package enum Origin: Codable, Equatable {
         case window
+        case global
         case inactivity(minutes: Int)
     }
 
@@ -39,6 +40,7 @@ package struct OperatorPresenceAnnouncement: Codable, Equatable {
     fileprivate var tag: String {
         let detail = switch origin {
         case .window: #"scope="window""#
+        case .global: #"scope="global""#
         case let .inactivity(minutes): #"reason="inactivity" idle_minutes="\#(minutes)""#
         }
         return #"<operator_presence state="\#(state.rawValue)" announced="true" \#(detail) />"#

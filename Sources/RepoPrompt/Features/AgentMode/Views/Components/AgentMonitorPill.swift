@@ -88,7 +88,6 @@ struct AgentOperatorPresencePill: View {
                 Button(state == .here ? "Set Away" : "Set Here") { shown.perform { $0.setHere(state == .away) } }
                 Button("Set Here & Announce") { announce(.here, shown) }
                 Button("Set Away & Announce") { announce(.away, shown) }
-                if let feedback { Text(feedback).font(.caption).foregroundStyle(.secondary) }
             }
             Picker("This chat", selection: Binding(get: { presence.mode }, set: { mode in shown.perform { mode.map($0.setMode) } })) {
                 ForEach(OperatorPresencePreferences.Mode.allCases, id: \.self) { Text($0.rawValue.capitalized).tag(Optional($0)) }
@@ -97,11 +96,22 @@ struct AgentOperatorPresencePill: View {
             .disabled(presence.mode == nil)
             Text(shown.state == nil ? "This agent does not see your presence." : "This agent sees your presence.")
                 .font(.caption).foregroundStyle(.secondary)
+            Divider()
+            HStack {
+                Button("I'm Back") { announceEverywhere(.here) }.hoverTooltip("Set Here in every chat that shares your presence, and show them")
+                Button("I'm Away") { announceEverywhere(.away) }.hoverTooltip("Set Away in every chat that shares your presence")
+            }
+            if let feedback { Text(feedback).font(.caption).foregroundStyle(.secondary) }
         }
     }
 
     static func countdown(_ remaining: Duration?) -> String {
         remaining.map { "Away in \(max(1, Int(($0 / .seconds(60)).rounded(.up)))) min" } ?? "Until you set Away"
+    }
+
+    private func announceEverywhere(_ state: OperatorPresenceState) {
+        let action = WindowStatesManager.shared.operatorPresenceIndex.perform(state)
+        Task { @MainActor in feedback = await action.value.summary(state) }
     }
 
     private func announce(_ state: OperatorPresenceState, _ shown: Presentation) {

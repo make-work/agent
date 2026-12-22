@@ -193,7 +193,8 @@ extension WorkspaceManagerViewModel {
         reason: String,
         operationID: UUID,
         deletionToken: WorkspaceDeletionCancellationToken? = nil,
-        requiresEligibleAgentDestination: Bool = false, agentFolder: DomainWorkspaceAuthorityClient.AgentFolder? = nil
+        requiresEligibleAgentDestination: Bool = false, agentFolder: DomainWorkspaceAuthorityClient.AgentFolder? = nil,
+        isCurrent: (@MainActor () -> Bool)? = nil
     ) async -> WorkspaceSwitchResult {
         guard !newWorkspace.isSystemWorkspace else {
             return .blocked("Legacy system workspace \"\(newWorkspace.name)\" cannot be opened.")
@@ -386,6 +387,7 @@ extension WorkspaceManagerViewModel {
             if let cancellation = cancellationResult(operationID: operationID, targetWorkspace: workspace, boundary: "detaching previous file resources") {
                 return cancellation
             }
+            guard isCurrent?() != false else { return .cancelled("Workspace switch to \"\(workspace.name)\" is no longer wanted.") }
             if requiresEligibleAgentDestination || agentFolder != nil {
                 if let refusal = await publishAgentOpenDestination(workspace, matching: newWorkspace, agentFolder: agentFolder, operationID: operationID, publish: {
                     self.setActiveWorkspaceID(workspace.id)
@@ -734,6 +736,7 @@ extension WorkspaceManagerViewModel {
         // Publishing the activated workspace to listeners is the switch commit boundary.
         // Cancellation observed after this point cannot turn a committed activation into
         // a cancelled result.
+        guard isCurrent?() != false else { return .cancelled("Workspace switch to \"\(newWorkspace.name)\" is no longer wanted.") }
         if requiresEligibleAgentDestination || agentFolder != nil {
             if let refusal = await publishAgentOpenDestination(activeWS, matching: newWorkspace, agentFolder: agentFolder, operationID: operationID, publish: {
                 self.commitWorkspaceSwitchAndNotifyListeners(operationID, workspace: activeWS, reason: reason)
