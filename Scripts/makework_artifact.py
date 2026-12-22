@@ -33,7 +33,7 @@ REQUIREMENT = requirement(BUNDLE)
 BUILD = Path('.build/release')
 APP = BUILD / 'RepoPrompt.app'
 # People see PRODUCT; installed copies and local tooling are located by FINAL, which must not change with it.
-PRODUCT = 'Make Work Agent'
+PRODUCT = 'Minibrain Agent'
 FINAL = 'RepoPrompt CE.app'
 MANIFEST = 'RepoPrompt-artifact-manifest.json'
 ZIP = 'MakeWork-signed.zip'

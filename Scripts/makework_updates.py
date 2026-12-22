@@ -30,8 +30,8 @@ def emit(name, value):
 def body(tag, build, size, signature, version, date):
     return f'''<?xml version="1.0" encoding="utf-8"?>
 <rss version="2.0" xmlns:sparkle="{SPARKLE}">
-<channel><title>Make Work Agent</title><item>
-<title>Make Work Agent {escape(version)} ({build})</title>
+<channel><title>Minibrain Agent</title><item>
+<title>Minibrain Agent {escape(version)} ({build})</title>
 <pubDate>{date}</pubDate>
 <sparkle:version>{build}</sparkle:version>
 <sparkle:shortVersionString>{escape(version)}</sparkle:shortVersionString>
@@ -273,7 +273,7 @@ def source(head, mode, record, paths, publish):
             api('/git/refs', 'POST', dict(ref='refs/tags/' + tag, sha=commit))
         check_tag(api(ref))
         if not release:
-            release = api('/releases', 'POST', dict(tag_name=tag, name='Make Work Agent ' + tag, body=notes, draft=True, prerelease=False))
+            release = api('/releases', 'POST', dict(tag_name=tag, name='Minibrain Agent ' + tag, body=notes, draft=True, prerelease=False))
         path = '/releases/' + str(release['id'])
         for name in sorted(check(api(path), True)):
             api(path + '/assets?name=' + name, 'POST', paths[name])
