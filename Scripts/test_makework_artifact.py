@@ -28,6 +28,89 @@ import write_app_artifact_manifest as manifest
 
 TEMPLATE = plistlib.loads((mw.ROOT / 'AppBundle/Info.plist.template').read_bytes())
 
+
+class DistributionNameTests(unittest.TestCase):
+    """Literal expectations for what the current distribution renders, independent of its constants."""
+
+    FIELDS = {
+        '__MARKETING_VERSION__': '1.10.0', '__BUILD_NUMBER__': '44', '__IDENTITY_MIGRATION_PHASE__': 'disabled',
+        '__DEBUG_SECURE_STORAGE_BACKEND__': 'alternate-in-memory', '__SIGNING_MODE__': 'release-candidate-adhoc',
+        '__LOCAL_SIGNING_CERTIFICATE_SHA256__': '', '__LOCAL_SECURE_STORAGE_GENERATION__': '',
+    }
+    RELEASE = {'__BUNDLE_NAME__': 'RepoPrompt CE', '__DISPLAY_NAME__': 'RepoPrompt CE', '__EXECUTABLE_NAME__': 'RepoPrompt',
+               '__ICON_NAME__': 'AppIcon', '__BUNDLE_ID__': 'com.repoprompt.ce'}
+    DEBUG = {'__BUNDLE_NAME__': 'RepoPromptDebug', '__DISPLAY_NAME__': 'RepoPrompt CE Debug', '__EXECUTABLE_NAME__': 'RepoPromptDebug',
+             '__ICON_NAME__': 'AppIconDebug', '__BUNDLE_ID__': 'com.repoprompt.ce.debug'}
+
+    def test_rendered_plists_are_unchanged(self):
+        template = mw.ROOT / 'AppBundle/Info.plist.template'
+        for selected in (self.RELEASE, self.DEBUG):
+            text = mw.render_info_plist(template, {**self.FIELDS, **selected})
+            info = plistlib.loads(text.encode())
+            self.assertEqual((info['CFBundleName'], info['CFBundleDisplayName'], info['CFBundleExecutable'], info['CFBundleIdentifier']),
+                             tuple(selected[key] for key in ('__BUNDLE_NAME__', '__DISPLAY_NAME__', '__EXECUTABLE_NAME__', '__BUNDLE_ID__')))
+            self.assertEqual(info['CFBundleURLTypes'], [dict(
+                CFBundleTypeRole='Viewer', CFBundleURLName='com.pvncher.repoprompt.ce', CFBundleURLSchemes=['repoprompt-ce'],
+                CFBundleURLIconFile=selected['__ICON_NAME__'])])
+            self.assertEqual(info['CFBundleDocumentTypes'], [dict(
+                CFBundleTypeName='RepoPrompt CE Document', CFBundleTypeRole='Viewer', LSHandlerRank='Default',
+                LSItemContentTypes=['com.pvncher.repoprompt.ce.document'])])
+            self.assertEqual(info['UTExportedTypeDeclarations'], [dict(
+                UTTypeIdentifier='com.pvncher.repoprompt.ce.document', UTTypeDescription='RepoPrompt CE Document',
+                UTTypeConformsTo=['public.data'])])
+            self.assertEqual(info['NSBonjourServices'], ['_preflight_check._tcp', '_mcp._tcp'])
+            self.assertEqual(info['NSAppleEventsUsageDescription'],
+                             'RepoPrompt CE uses Apple Events to connect to the Computer Use companion for actions you request.')
+            self.assertEqual(info['NSLocalNetworkUsageDescription'],
+                             'RepoPrompt CE needs local network access to enable MCP server functionality, '
+                             'allowing external tools to connect and interact with your workspace.')
+            self.assertEqual((info['RepoPromptSigningMode'], info['RepoPromptIdentityMigrationPhase']), ('release-candidate-adhoc', 'disabled'))
+            self.assertEqual(info['SUBundleName'], 'Minibrain Agent')
+            mw.policy(info)
+        with self.assertRaisesRegex(SystemExit, 'unresolved Info.plist fields.*__BUNDLE_ID__'):
+            mw.render_info_plist(template, {k: v for k, v in {**self.FIELDS, **self.RELEASE}.items() if k != '__BUNDLE_ID__'})
+
+    def test_packager_supplies_every_build_field(self):
+        package = (mw.SCRIPTS / 'package_app.sh').read_text()
+        supplied = set(re.findall(r'"(__[A-Z0-9_]+__)=\$', package))
+        self.assertEqual(supplied, set(self.FIELDS) | set(self.RELEASE))
+
+    def test_distribution_names(self):
+        self.assertEqual((mw.STAGE, str(mw.APP), mw.MANIFEST),
+                         ('RepoPrompt', '.build/release/RepoPrompt.app', 'RepoPrompt-artifact-manifest.json'))
+        self.assertEqual((mw.EXECUTABLE, mw.HELPER, mw.PRODUCT, mw.FINAL), ('RepoPrompt', 'repoprompt-mcp', 'Minibrain Agent', 'RepoPrompt CE.app'))
+        self.assertEqual((mw.ZIP, mw.DMG, mw.DMG_ID), ('MakeWork-signed.zip', 'MakeWork-Agent-arm64.dmg', 'dev.minibrain.agent.dmg'))
+        # The credentialed scripts keep literals so that signing starts no extra process.
+        self.assertIn(f'app="$RUNNER_TEMP/{mw.FINAL}"\n', (mw.SCRIPTS / 'makework_ci.sh').read_text())
+        workflow = (mw.ROOT / '.github/workflows/makework-qa.yml').read_text()
+        self.assertEqual(set(re.findall(r'return/([\w-]*manifest\.json)', workflow)), {mw.MANIFEST})
+
+    def test_feed_and_cask_are_unchanged(self):
+        feed = up.body('v1.10.0-b67-abcdabcd', 67, 123, base64.b64encode(b's' * 64).decode(), '1.10.0', 'Tue, 22 Dec 2026 00:00:00 GMT').decode()
+        self.assertIn('<channel><title>Minibrain Agent</title><item>\n<title>Minibrain Agent 1.10.0 (67)</title>\n', feed)
+        self.assertIn('url="https://github.com/make-work/agent/releases/download/v1.10.0-b67-abcdabcd/MakeWork-signed.zip"', feed)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'MakeWork-Agent-arm64.dmg').write_bytes(b'image')
+            sha = hashlib.sha256(b'image').hexdigest()
+            (root / 'receipt.json').write_text(json.dumps(dict(dmg=sha)))
+            self.assertEqual(mw.render_cask(root, 'v1'), f"""cask "make-work-agent" do
+  version "v1"
+  sha256 "{sha}"
+
+  url "https://github.com/make-work/agent/releases/download/#{{version}}/MakeWork-Agent-arm64.dmg"
+  name "Minibrain Agent"
+  desc "RepoPrompt CE build for Apple Silicon"
+  homepage "https://github.com/make-work/agent"
+
+  auto_updates true
+  depends_on arch: :arm64
+
+  app "RepoPrompt CE.app"
+end
+""")
+
+
 @patch.dict(os.environ, GITHUB_ACTIONS='false')
 class SigningTests(unittest.TestCase):
     def test_compiled_policy_parity(self):

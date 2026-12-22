@@ -429,7 +429,7 @@ struct DebugStateSnapshot {
         try locations.validateWritableRoot(root)
         let parent = root.deletingLastPathComponent()
         try Self.requireDirectory(parent)
-        let recovery = parent.appendingPathComponent("RepoPrompt CE Debug Recovery", isDirectory: true)
+        let recovery = parent.appendingPathComponent(locations.identity.debugRecoveryDirectoryName, isDirectory: true)
         try locations.validateWritableRoot(recovery)
         if fm.fileExists(atPath: recovery.path) { try Self.requireDirectory(recovery) }
         else { try fm.createDirectory(at: recovery, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700]) }

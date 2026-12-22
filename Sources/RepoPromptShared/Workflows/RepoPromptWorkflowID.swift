@@ -12,16 +12,20 @@ public enum RepoPromptWorkflowID: String, CaseIterable, Sendable {
     case optimize
 
     public var commandName: String {
+        MCPFilesystemIdentity.current.workflowCommandPrefix + commandStem
+    }
+
+    private var commandStem: String {
         switch self {
-        case .build: "rp-build"
-        case .investigate: "rp-investigate"
-        case .deepPlan: "rp-deep-plan"
-        case .reminder: "rp-reminder"
-        case .oracleExport: "rp-oracle-export"
-        case .review: "rp-review"
-        case .refactor: "rp-refactor"
-        case .orchestrate: "rp-orchestrate"
-        case .optimize: "rp-optimize"
+        case .build: "build"
+        case .investigate: "investigate"
+        case .deepPlan: "deep-plan"
+        case .reminder: "reminder"
+        case .oracleExport: "oracle-export"
+        case .review: "review"
+        case .refactor: "refactor"
+        case .orchestrate: "orchestrate"
+        case .optimize: "optimize"
         }
     }
 

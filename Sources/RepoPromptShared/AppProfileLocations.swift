@@ -23,8 +23,8 @@ public struct AppProfileLocations: Sendable {
         // Capture read-only release preferences at profile composition, not on
         // every workspace/session write. A changed selection is picked up by
         // the next runtime composition; canonical/symlink checks still run per IO.
-        protectedCustomRoots = identity.buildFlavor == .debug
-            ? (releaseCustomStorageRoots ?? Self.releaseCustomRoots()) : []
+        protectedCustomRoots = identity.isolatesState
+            ? (releaseCustomStorageRoots ?? Self.releaseCustomRoots(identity: identity)) : []
     }
 
     public static let current = AppProfileLocations(identity: .current)
@@ -34,8 +34,7 @@ public struct AppProfileLocations: Sendable {
     }
 
     public var applicationSupportRoot: URL {
-        homeDirectory.appendingPathComponent("Library/Application Support", isDirectory: true)
-            .appendingPathComponent(identity.applicationStateDirectoryName, isDirectory: true)
+        applicationSupportDirectory.appendingPathComponent(identity.applicationStateDirectoryName, isDirectory: true)
     }
 
     public var workspaceRoot: URL {
@@ -43,18 +42,25 @@ public struct AppProfileLocations: Sendable {
     }
 
     public var savedPromptsRoot: URL {
-        identity.buildFlavor == .release
-            ? homeDirectory.appendingPathComponent("Library/Application Support/com.pvncher.repoprompt", isDirectory: true)
-            : applicationSupportRoot.appendingPathComponent("SavedPrompts", isDirectory: true)
+        applicationSupportDirectory.appendingPathComponent(identity.savedPromptsRelativePath, isDirectory: true)
     }
 
     public var preferencesDomain: String {
-        identity.buildFlavor == .debug ? "com.repoprompt.ce.debug" : "com.pvncher.repoprompt.ce"
+        identity.preferencesDomain
+    }
+
+    private var applicationSupportDirectory: URL {
+        homeDirectory.appendingPathComponent("Library/Application Support", isDirectory: true)
+    }
+
+    /// The read-only profile this build may seed from.
+    public var releaseCounterpart: Self {
+        Self(identity: identity.releaseCounterpart, homeDirectory: homeDirectory)
     }
 
     /// Read-only legacy sources are never a fallback write destination.
     public var releaseStateRoots: [URL] {
-        let release = Self(identity: .repoPromptCE(.release), homeDirectory: homeDirectory)
+        let release = releaseCounterpart
         return [
             release.applicationSupportRoot,
             release.savedPromptsRoot
@@ -62,7 +68,7 @@ public struct AppProfileLocations: Sendable {
     }
 
     public func validateWritableRoot(_ url: URL, additionalReleaseRoots: [URL] = []) throws {
-        guard identity.buildFlavor == .debug else { return }
+        guard identity.isolatesState else { return }
         guard url.isFileURL, url.path.hasPrefix("/"), url.path != "/" else { throw ProfileLocationError.invalidRoot(url.path) }
         try validateDirectory(url)
         try validateProtectedPath(url, additionalReleaseRoots: additionalReleaseRoots, rejectAncestors: true)
@@ -89,7 +95,7 @@ public struct AppProfileLocations: Sendable {
     /// that targets, resolves into, or contains a protected release-state root.
     /// Callers walking untrusted paths must still reject symlinks with `lstat`.
     public func validateNonReleasePath(_ url: URL) throws {
-        guard identity.buildFlavor == .debug else { return }
+        guard identity.isolatesState else { return }
         guard url.isFileURL, url.path.hasPrefix("/") else { throw ProfileLocationError.invalidRoot(url.path) }
         try validateProtectedPath(url, additionalReleaseRoots: protectedCustomRoots, rejectAncestors: true)
     }
@@ -98,7 +104,7 @@ public struct AppProfileLocations: Sendable {
     /// imported or persisted absolute references. This is accidental-write protection,
     /// not an OS security boundary against a malicious same-user process.
     public func validateMetadataURL(_ url: URL, within root: URL) throws {
-        guard identity.buildFlavor == .debug else { return }
+        guard identity.isolatesState else { return }
         guard root.isFileURL, root.path.hasPrefix("/") else { throw ProfileLocationError.invalidRoot(root.path) }
         try validateDirectory(root)
         // The containment parent is not itself the mutation target. A safe sibling
@@ -123,7 +129,7 @@ public struct AppProfileLocations: Sendable {
     /// Use only at application-metadata IO boundaries, never for explicit
     /// repository edits or user-selected export destinations.
     public func validateMetadataFile(_ url: URL) throws {
-        guard identity.buildFlavor == .debug else { return }
+        guard identity.isolatesState else { return }
         let root = [applicationSupportRoot].first {
             url.standardizedFileURL.pathComponents.starts(with: $0.standardizedFileURL.pathComponents)
         } ?? url.deletingLastPathComponent()
@@ -133,7 +139,7 @@ public struct AppProfileLocations: Sendable {
     /// Preserve the selected parent, but never put debug metadata directly in a
     /// release/custom profile's shared workspace/index directory.
     public func customWorkspaceDirectory(selectedDirectory: URL) -> URL {
-        guard identity.buildFlavor == .debug else { return selectedDirectory }
+        guard identity.isolatesState else { return selectedDirectory }
         let name = identity.applicationStateDirectoryName
         return selectedDirectory.lastPathComponent == name
             ? selectedDirectory : selectedDirectory.appendingPathComponent(name, isDirectory: true)
@@ -148,15 +154,15 @@ public struct AppProfileLocations: Sendable {
     /// Persisted/imported absolute custom references cannot opt out of the
     /// debug metadata namespace, even when the release custom path is unknown.
     public func validateCustomWorkspaceDirectory(_ url: URL) throws {
-        guard identity.buildFlavor == .debug else { return }
+        guard identity.isolatesState else { return }
         guard url.standardizedFileURL.pathComponents.contains(identity.applicationStateDirectoryName) else {
             throw ProfileLocationError.outsideOwnedRoot(url.path)
         }
         try validateMetadataFile(url)
     }
 
-    private static func releaseCustomRoots() -> [URL] {
-        ["com.pvncher.repoprompt.ce", "com.repoprompt.ce", "dev.minibrain.agent"].compactMap { domain in
+    private static func releaseCustomRoots(identity: MCPFilesystemIdentity) -> [URL] {
+        identity.protectedPreferencesDomains.compactMap { domain in
             guard let path = UserDefaults.standard.persistentDomain(forName: domain)?["GlobalCustomStorageURL"] as? String,
                   !path.isEmpty else { return nil }
             return URL(fileURLWithPath: path, isDirectory: true)
@@ -225,7 +231,7 @@ public final class AppMetadataPathPolicy: @unchecked Sendable {
     /// Called before a headless runtime opens the default shared debug profile.
     /// The policy is retained by runtime configuration for the lifetime of its stores.
     public func acquireProfileAccess() throws {
-        guard locations.identity.buildFlavor == .debug,
+        guard locations.identity.isolatesState,
               roots.contains(where: { $0.standardizedFileURL.pathComponents.starts(with: locations.applicationSupportRoot.standardizedFileURL.pathComponents) }) else { return }
         try lock.withLock {
             if profileLease == nil { profileLease = try DebugProfileAccessLease.acquire(locations: locations, exclusive: false) }

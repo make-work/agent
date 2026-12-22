@@ -87,7 +87,7 @@ actor ServerNetworkManager: MCPServerConnectionHost {
         case superseded
     }
 
-    static let repoCLIPrefix = "RepoPrompt CLI"
+    static let repoCLIPrefix = MCPFilesystemIdentity.current.cliClientNamePrefix
     nonisolated static func canonicalToolName(for name: String) -> String {
         MCPToolNameCanonicalizer.canonicalToolName(for: name)
     }

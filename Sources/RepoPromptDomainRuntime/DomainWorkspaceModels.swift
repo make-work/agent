@@ -1,6 +1,7 @@
 import CoreFoundation
 import CryptoKit
 import Foundation
+import RepoPromptShared
 import RepoPromptWorkspaceCore
 
 package enum DomainWorkspaceStoragePath {
@@ -214,7 +215,8 @@ package struct DomainWorkspaceMetadata: Codable, Equatable, Sendable {
         WorkspaceLifecycleKind.classify(
             isEphemeral: isEphemeral,
             isSavedWorkspace: isSavedWorkspace,
-            repoPaths: repoPaths
+            repoPaths: repoPaths,
+            managedWorktreeContainers: [MCPFilesystemIdentity.current.worktreeContainerDirectoryName]
         )
     }
 
@@ -492,7 +494,8 @@ package struct DomainWorkspaceCatalogEntry: Codable, Equatable, Sendable, Identi
         WorkspaceLifecycleKind.classify(
             isEphemeral: isEphemeral,
             isSavedWorkspace: isSavedWorkspace,
-            repoPaths: repoPaths
+            repoPaths: repoPaths,
+            managedWorktreeContainers: [MCPFilesystemIdentity.current.worktreeContainerDirectoryName]
         )
     }
 

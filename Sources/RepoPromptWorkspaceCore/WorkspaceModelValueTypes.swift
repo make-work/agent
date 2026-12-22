@@ -15,7 +15,8 @@ public enum WorkspaceLifecycleKind: String, Codable, Equatable, Hashable, Sendab
     public static func classify(
         isEphemeral: Bool,
         isSavedWorkspace: Bool?,
-        repoPaths: [String]
+        repoPaths: [String],
+        managedWorktreeContainers: Set<String>
     ) -> WorkspaceLifecycleKind {
         if isEphemeral { return .scratch }
         if let isSavedWorkspace { return isSavedWorkspace ? .saved : .scratch }
@@ -24,7 +25,7 @@ public enum WorkspaceLifecycleKind: String, Codable, Equatable, Hashable, Sendab
             let components = URL(fileURLWithPath: path).pathComponents
             return path.hasPrefix("/tmp/") || path.hasPrefix("/private/tmp/")
                 || path.hasPrefix(FileManager.default.temporaryDirectory.standardizedFileURL.path + "/")
-                || components.contains(".repoprompt-worktrees")
+                || !managedWorktreeContainers.isDisjoint(with: components)
                 || zip(components, components.dropFirst()).contains { $0 == ".codex" && $1 == "worktrees" }
         }
         return isManagedTemporaryRoot ? .scratch : .saved

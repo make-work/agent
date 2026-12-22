@@ -1,6 +1,7 @@
 import CryptoKit
 import Foundation
 import RepoPromptProcess
+import RepoPromptShared
 
 struct AntigravityRuntimeRelease: Codable, Equatable {
     let version: String
@@ -46,14 +47,14 @@ actor AntigravityRuntimeManager {
         download: @escaping @Sendable (URL) async throws -> (Data, URLResponse) = { try await URLSession.shared.data(from: $0) },
         extractArchive: @escaping @Sendable (URL, URL) async throws -> Void = { try await AntigravityRuntimeManager.unzip($0, into: $1) }
     ) {
-        self.root = root ?? fileManager.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("RepoPrompt CE/Runtimes/antigravity", isDirectory: true)
+        self.root = root ?? MCPFilesystemIdentity.current.applicationSupportRootURL(fileManager: fileManager)
+            .appendingPathComponent("Runtimes/antigravity", isDirectory: true)
         self.download = download
         self.extractArchive = extractArchive
     }
 
     static func installedRuntimeSync() -> (command: String, harness: String)? {
-        let root = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("RepoPrompt CE/Runtimes/antigravity/\(AntigravityRuntimeRelease.current.version)", isDirectory: true)
+        let root = MCPFilesystemIdentity.current.applicationSupportRootURL().appendingPathComponent("Runtimes/antigravity/\(AntigravityRuntimeRelease.current.version)", isDirectory: true)
         return installedRuntime(in: root, release: .current)
     }
 

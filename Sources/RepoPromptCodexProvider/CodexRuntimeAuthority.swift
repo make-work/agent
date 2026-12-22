@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptShared
 
 package extension CodexProviderRuntime.Runtime {
     var redactedDiagnosticSummary: String {
@@ -110,15 +111,7 @@ package enum CodexRuntimeAuthority {
 
     package static func statePaths(applicationSupportURL: URL? = nil) -> StatePaths {
         let support = applicationSupportURL ?? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
-        #if DEBUG
-            let buildChannel = "Debug"
-        #else
-            let buildChannel = "Release"
-        #endif
-        let root = support
-            .appendingPathComponent("RepoPrompt CE", isDirectory: true)
-            .appendingPathComponent("Codex", isDirectory: true)
-            .appendingPathComponent(buildChannel, isDirectory: true)
+        let root = support.appendingPathComponent(MCPFilesystemIdentity.current.codexStateRelativePath, isDirectory: true)
         return StatePaths(
             codexHome: root.appendingPathComponent("home", isDirectory: true),
             sqliteHome: root.appendingPathComponent("sqlite", isDirectory: true)

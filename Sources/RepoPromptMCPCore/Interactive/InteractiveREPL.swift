@@ -8,6 +8,7 @@
 
 import Foundation
 import MCP
+import RepoPromptShared
 
 /// Options for interactive mode
 package struct InteractiveOptions {
@@ -997,7 +998,7 @@ actor InteractiveREPL {
           \u{001B}[32mcall apply_edits\u{001B}[0m {...}         Find/replace (JSON args required)
                                           Example: call apply_edits {"path":"f.ts","search":"old","replace":"new"}
                                           File:    call apply_edits @edits.json  or  call apply_edits edits.json
-                                          Stdin:   echo '...' | rpce-cli -c apply_edits -j @-
+                                          Stdin:   echo '...' | \(MCPFilesystemIdentity.current.documentedCLICommandName) -c apply_edits -j @-
                                           Auto-repair: raw newlines/tabs in strings are auto-escaped
 
         \u{001B}[4mConversation:\u{001B}[0m
@@ -1145,7 +1146,8 @@ actor InteractiveREPL {
 
     /// Returns ANSI-styled multi-window routing guidance section.
     private func multiWindowRoutingHelpSection() -> String {
-        """
+        let cli = MCPFilesystemIdentity.current.documentedCLICommandName
+        return """
 
         \u{001B}[1;33m═══════════════════════════════════════════════════════════════\u{001B}[0m
         \u{001B}[1;33m                MULTI-WINDOW ROUTING (DETECTED)                 \u{001B}[0m
@@ -1153,10 +1155,10 @@ actor InteractiveREPL {
 
         \u{001B}[1;31mMultiple RepoPrompt windows are open. Bind or disambiguate explicitly.\u{001B}[0m
 
-        rpce-cli -e 'windows'                            \u{001B}[2mDiscover windows and context_id values\u{001B}[0m
-        rpce-cli \u{001B}[33m-w <id>\u{001B}[0m -e 'context'                    \u{001B}[2mBind the window's active tab for this invocation\u{001B}[0m
-        rpce-cli \u{001B}[33m--context-id <uuid>\u{001B}[0m -e 'context'        \u{001B}[2mBind a compose context directly\u{001B}[0m
-        rpce-cli \u{001B}[33m-w <id> -t <tab-or-uuid>\u{001B}[0m -e 'context'   \u{001B}[2mResolve/bind a tab in one step\u{001B}[0m
+        \(cli) -e 'windows'                            \u{001B}[2mDiscover windows and context_id values\u{001B}[0m
+        \(cli) \u{001B}[33m-w <id>\u{001B}[0m -e 'context'                    \u{001B}[2mBind the window's active tab for this invocation\u{001B}[0m
+        \(cli) \u{001B}[33m--context-id <uuid>\u{001B}[0m -e 'context'        \u{001B}[2mBind a compose context directly\u{001B}[0m
+        \(cli) \u{001B}[33m-w <id> -t <tab-or-uuid>\u{001B}[0m -e 'context'   \u{001B}[2mResolve/bind a tab in one step\u{001B}[0m
 
         \u{001B}[2mAI agents SHOULD:
           1. Run 'windows' to discover available windows and context_id values

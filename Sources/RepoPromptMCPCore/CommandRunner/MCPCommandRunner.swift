@@ -853,7 +853,8 @@ actor MCPCommandRunner {
 
     /// Returns the multi-window routing guidance section for help output.
     private func multiWindowRoutingSection() -> String {
-        """
+        let cli = MCPFilesystemIdentity.current.documentedCLICommandName
+        return """
 
         ═══════════════════════════════════════════════════════════════
                         MULTI-WINDOW ROUTING (DETECTED)
@@ -861,10 +862,10 @@ actor MCPCommandRunner {
 
         Multiple RepoPrompt windows are open. Bind or disambiguate explicitly.
 
-        rpce-cli -e 'windows'                         Discover windows and context_id values
-        rpce-cli -w <id> -e 'context'                 Bind the window's active tab for this invocation
-        rpce-cli --context-id <uuid> -e 'context'     Bind a specific compose context
-        rpce-cli -w <id> -t <tab-or-uuid> -e 'context' Resolve/bind a tab in one step
+        \(cli) -e 'windows'                         Discover windows and context_id values
+        \(cli) -w <id> -e 'context'                 Bind the window's active tab for this invocation
+        \(cli) --context-id <uuid> -e 'context'     Bind a specific compose context
+        \(cli) -w <id> -t <tab-or-uuid> -e 'context' Resolve/bind a tab in one step
 
         AI agents SHOULD:
           1. Run 'windows' to discover available windows and context_id values

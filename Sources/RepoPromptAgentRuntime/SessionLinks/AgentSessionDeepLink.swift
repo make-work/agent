@@ -1,8 +1,9 @@
 import Foundation
+import RepoPromptShared
 
 /// A session address never pins a transient window or the tab currently presenting it.
 package enum AgentSessionDeepLink {
-    package static let scheme = "repoprompt-ce"
+    package static let scheme = MCPFilesystemIdentity.current.urlScheme
 
     package static func canonicalSessionURL(workspaceID: UUID?, sessionID: UUID) -> URL? {
         guard let workspaceID else { return nil }

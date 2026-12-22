@@ -1,6 +1,7 @@
 import AppKit
 import RepoPromptDesignSystem
 import RepoPromptSettingsCore
+import RepoPromptShared
 import SwiftUI
 
 struct MCPSettingsView: View {
@@ -625,7 +626,7 @@ struct MCPSettingsView: View {
                         .frame(maxWidth: .infinity)
                 }
                 .buttonStyle(CustomButtonStyle())
-                .hoverTooltip("Install /rp-investigate and /rp-build slash skills")
+                .hoverTooltip("Install /\(RepoPromptWorkflowID.investigate.commandName) and /\(RepoPromptWorkflowID.build.commandName) slash skills")
 
                 Button(action: {
                     MCPIntegrationHelper.copyConfigToClipboard()

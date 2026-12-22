@@ -30,7 +30,7 @@ extension RepoPromptWorkflowPrompts {
 		}
 
 		return """
-\(frontmatter(name: "rp-oracle-export", description: "Export a ChatGPT-ready Question / Plan / Review prompt using \(toolDesc)", variant: variant))
+\(frontmatter(id: .oracleExport, description: "Export a ChatGPT-ready Question / Plan / Review prompt using \(toolDesc)", variant: variant))
 
 # ChatGPT Prompt Export\(suffix)
 

@@ -40,11 +40,7 @@ package final class OverseerContinuityRepository: @unchecked Sendable {
     /// The only production path seam. No adapter owns a second profile policy.
     /// XCTest keeps its private process directory rather than opening user authority.
     package static var productionProfile: String {
-        #if DEBUG
-            "repoprompt-ce-debug-overseer-v1"
-        #else
-            "repoprompt-ce-release-overseer-v1"
-        #endif
+        MCPFilesystemIdentity.current.overseerProfileName
     }
 
     package static func production(fileManager: FileManager = .default) -> OverseerContinuityLocations {

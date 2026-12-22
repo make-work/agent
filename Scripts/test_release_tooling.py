@@ -23,6 +23,7 @@ if __name__ == '__main__' and sys.flags.isolated:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 import conductor
+import makework_artifact
 
 ROOT_DIR = SCRIPT_DIR.parent
 ROLLOUT_TOOL = SCRIPT_DIR / "stable_rollout.py"
@@ -243,8 +244,9 @@ class DebugPackagingIdentityTests(unittest.TestCase):
     def test_staged_release_validator_substitutes_every_template_placeholder(self) -> None:
         template = (ROOT_DIR / "AppBundle" / "Info.plist.template").read_text(encoding="utf-8")
         validator = (SCRIPT_DIR / "validate_staged_release.sh").read_text(encoding="utf-8")
-        placeholders = set(re.findall(r"__[A-Z0-9_]+__", template))
+        placeholders = set(re.findall(r"__[A-Z0-9_]+__", template)) - set(makework_artifact.PLIST_IDENTITY)
         self.assertTrue(placeholders)
+        self.assertIn("render_info_plist(Path(template)", validator)
         for placeholder in sorted(placeholders):
             self.assertIn(f'"{placeholder}":', validator, placeholder)
 

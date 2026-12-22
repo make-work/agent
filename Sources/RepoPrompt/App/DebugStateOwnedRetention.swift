@@ -31,7 +31,7 @@ extension DebugStateBootstrap.Builder {
         let retained = Set(workspaceIDs.compactMap(UUID.init(uuidString:)))
         guard !retained.isEmpty else { return [] }
         let fm = FileManager.default
-        let staging = fm.temporaryDirectory.appendingPathComponent("rpce-oracle-retention-" + UUID().uuidString)
+        let staging = fm.temporaryDirectory.appendingPathComponent(locations.identity.oracleRetentionDirectoryPrefix + UUID().uuidString)
         try fm.createDirectory(at: staging, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         defer { try? fm.removeItem(at: staging) }
         let releaseRelative = DomainPersistenceCoordinator.runtimeDirectoryName(profileIdentifier: source.profileIdentifier) + "/oracle"

@@ -74,9 +74,9 @@ package actor DirectHeadlessMCPService {
     package func run() async throws {
         let prepared = try await prepareRuntime()
         let server = Server(
-            name: "RepoPrompt CE",
+            name: MCPFilesystemIdentity.current.productDisplayName,
             version: CLI_VERSION,
-            title: "RepoPrompt CE Headless",
+            title: "\(MCPFilesystemIdentity.current.productDisplayName) Headless",
             instructions: "Direct AppKit-free RepoPrompt MCP domain runtime.",
             capabilities: .init(tools: .init(listChanged: false)),
             configuration: .init(strict: true, responseSendTimeout: .seconds(5))
@@ -132,12 +132,15 @@ package actor DirectHeadlessMCPService {
     }
 
     func prepareRuntime() async throws -> PreparedRuntime {
+        let identity = MCPFilesystemIdentity.current
         let locations = try DirectHeadlessRuntimeLocationResolver.resolve(
             environment: environment,
-            currentDirectory: currentDirectory
+            currentDirectory: currentDirectory,
+            customWorkspaceStoragePath: DirectHeadlessRuntimeLocationResolver.selectedCustomWorkspaceStoragePath(identity: identity),
+            identity: identity
         )
-        let profile = AppProfileLocations(identity: .current, profileName: locations.profileIdentifier)
-        let pathPolicy = profile.identity.buildFlavor == .debug
+        let profile = AppProfileLocations(identity: identity, profileName: locations.profileIdentifier)
+        let pathPolicy = identity.isolatesState
             ? AppMetadataPathPolicy(locations: profile, roots: [locations.storageDirectory, locations.workspaceStorageDirectory]) : nil
         try pathPolicy?.acquireProfileAccess()
         for directory in [
@@ -258,7 +261,7 @@ package actor DirectHeadlessMCPService {
                 backends: backends
             )
             let privateEndpointDirectory = URL(
-                fileURLWithPath: "/tmp/rpce-h-\(geteuid())-\(runtime.identity.runtimeID.uuidString.prefix(8))",
+                fileURLWithPath: "/tmp/\(MCPFilesystemIdentity.current.headlessChildDirectoryPrefix)\(geteuid())-\(runtime.identity.runtimeID.uuidString.prefix(8))",
                 isDirectory: true
             )
             let childEndpoint = DirectHeadlessChildEndpoint(
@@ -487,9 +490,9 @@ package actor DirectHeadlessMCPService {
             ephemeralGrantedOperations: []
         )
         let server = Server(
-            name: "RepoPrompt CE",
+            name: MCPFilesystemIdentity.current.productDisplayName,
             version: CLI_VERSION,
-            title: "RepoPrompt CE Headless Child",
+            title: "\(MCPFilesystemIdentity.current.productDisplayName) Headless Child",
             instructions: "Private run-scoped RepoPrompt MCP domain endpoint.",
             capabilities: .init(tools: .init(listChanged: false)),
             configuration: .init(strict: true, responseSendTimeout: .seconds(5))

@@ -18,7 +18,7 @@ extension RepoPromptWorkflowPrompts {
 		let toolDesc = variant == .cli ? "rpce-cli" : "RepoPrompt MCP tools"
 
 		return """
-\(frontmatter(name: "rp-orchestrate", description: "Plan, decompose, and delegate complex tasks across multiple agents using \(toolDesc)", variant: variant))
+\(frontmatter(id: .orchestrate, description: "Plan, decompose, and delegate complex tasks across multiple agents using \(toolDesc)", variant: variant))
 
 # \(title)\(suffix)
 

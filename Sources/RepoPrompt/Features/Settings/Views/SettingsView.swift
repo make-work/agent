@@ -789,7 +789,7 @@ enum SettingsTab: String, CaseIterable {
                 "url opener",
                 "deep link",
                 "deep links",
-                "repoprompt-ce://",
+                "\(AppDeepLinkURLScheme.canonical)://",
                 "open links",
                 "prompt",
                 "instructions",

@@ -4,6 +4,7 @@ import Foundation
 import RepoPromptAIContracts
 import RepoPromptProviderQuota
 import RepoPromptSettingsCore
+import RepoPromptShared
 
 /// Independent routing leases. Consent belongs to composition, never to observers.
 /// Decisions read memory only; coalesced acquisition starts after routing activity.
@@ -46,8 +47,8 @@ final class ProviderUsageRoutingObservation {
         self.accountID = accountID
         self.profileProvider = profileProvider
         self.isAppActive = isAppActive
-        let directory = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("RepoPrompt CE/UsageRefreshBudget", isDirectory: true)
+        let directory = MCPFilesystemIdentity.current.applicationSupportRootURL()
+            .appendingPathComponent("UsageRefreshBudget", isDirectory: true)
         budget = ProviderUsageRefreshBudget(url: budgetURL ?? directory.appendingPathComponent("claude.json"))
         observation = settings.objectWillChange.receive(on: RunLoop.main).sink { [weak self] _ in self?.reconcile() }
         advisor.onRoutingActivity = { [weak self] in self?.routingActivity() }

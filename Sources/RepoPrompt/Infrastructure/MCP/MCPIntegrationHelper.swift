@@ -478,7 +478,7 @@ enum MCPIntegrationHelper {
         else { return }
 
         let base64Config = Data(jsonString.utf8).base64EncodedString()
-        let urlString = "cursor://anysphere.cursor-deeplink/mcp/install?name=RepoPrompt&config=\(base64Config)"
+        let urlString = "cursor://anysphere.cursor-deeplink/mcp/install?name=\(MCPFilesystemIdentity.current.cursorInstallName)&config=\(base64Config)"
         if let url = URL(string: urlString) {
             NSWorkspace.shared.open(url)
         }
@@ -738,25 +738,26 @@ enum MCPIntegrationHelper {
         var isManaged = false
         var version: Int?
         var variant: String?
+        let keyPrefix = MCPFilesystemIdentity.current.managedSkillKeyPrefix
 
         for line in frontmatterLines {
             let trimmed = line.trimmingCharacters(in: .whitespaces)
 
-            if trimmed.hasPrefix("repoprompt_managed:") {
-                let value = trimmed.dropFirst("repoprompt_managed:".count).trimmingCharacters(in: .whitespaces)
+            if trimmed.hasPrefix("\(keyPrefix)managed:") {
+                let value = trimmed.dropFirst("\(keyPrefix)managed:".count).trimmingCharacters(in: .whitespaces)
                 isManaged = (value == "true")
-            } else if trimmed.hasPrefix("repoprompt_skills_version:") {
+            } else if trimmed.hasPrefix("\(keyPrefix)skills_version:") {
                 // New key takes precedence
-                let value = trimmed.dropFirst("repoprompt_skills_version:".count).trimmingCharacters(in: .whitespaces)
+                let value = trimmed.dropFirst("\(keyPrefix)skills_version:".count).trimmingCharacters(in: .whitespaces)
                 version = Int(value)
-            } else if trimmed.hasPrefix("repoprompt_commands_version:") {
+            } else if trimmed.hasPrefix("\(keyPrefix)commands_version:") {
                 // Legacy key - only use if skills_version not found
                 if version == nil {
-                    let value = trimmed.dropFirst("repoprompt_commands_version:".count).trimmingCharacters(in: .whitespaces)
+                    let value = trimmed.dropFirst("\(keyPrefix)commands_version:".count).trimmingCharacters(in: .whitespaces)
                     version = Int(value)
                 }
-            } else if trimmed.hasPrefix("repoprompt_variant:") {
-                let value = trimmed.dropFirst("repoprompt_variant:".count).trimmingCharacters(in: .whitespaces)
+            } else if trimmed.hasPrefix("\(keyPrefix)variant:") {
+                let value = trimmed.dropFirst("\(keyPrefix)variant:".count).trimmingCharacters(in: .whitespaces)
                 variant = value
             }
         }

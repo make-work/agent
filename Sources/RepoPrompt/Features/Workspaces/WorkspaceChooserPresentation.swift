@@ -1,6 +1,7 @@
 import Combine
 import Foundation
 import RepoPromptDomainRuntime
+import RepoPromptShared
 import RepoPromptWorkspaceCore
 
 /// Library membership is a persisted choice, never inferred from a display name.
@@ -41,7 +42,8 @@ enum WorkspaceLibraryClassification {
         WorkspaceLifecycleKind.classify(
             isEphemeral: isEphemeral,
             isSavedWorkspace: isSavedWorkspace,
-            repoPaths: repoPaths
+            repoPaths: repoPaths,
+            managedWorktreeContainers: [MCPFilesystemIdentity.current.worktreeContainerDirectoryName]
         ) == .scratch
     }
 }

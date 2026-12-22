@@ -1,6 +1,7 @@
 import Darwin
 import Foundation
 import OSLog
+import RepoPromptShared
 
 /// Cross-process FIFO admission. A locked claim is a live waiter; unlocked claims are
 /// crash leftovers. Registration/pruning use one short turnstile lock, never held for I/O.
@@ -68,7 +69,7 @@ package enum MCPDomainHeadlessReadSlots {
         var buffer = [CChar](repeating: 0, count: length)
         guard confstr(_CS_DARWIN_USER_TEMP_DIR, &buffer, buffer.count) == length else { throw POSIXError(.EPERM) }
         return URL(fileURLWithPath: String(decoding: buffer.dropLast().map { UInt8(bitPattern: $0) }, as: UTF8.self), isDirectory: true)
-            .appendingPathComponent("repoprompt-ce-headless-file-reads", isDirectory: true)
+            .appendingPathComponent(MCPFilesystemIdentity.current.headlessReadSlotDirectoryName, isDirectory: true)
     }
 
     private static func failure() -> POSIXError {

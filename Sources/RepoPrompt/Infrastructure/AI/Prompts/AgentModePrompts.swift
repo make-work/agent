@@ -1,6 +1,7 @@
 import Foundation
 import RepoPromptAIContracts
 import RepoPromptDomainRuntime
+import RepoPromptShared
 
 // SEARCH-HELPER: agent mode prompt, explore prompt, engineer prompt, role-specific prompt, export delegation audience, oracle export guidance
 // Related:
@@ -399,7 +400,7 @@ enum AgentModePrompts {
             }
             return placement + """
 
-            - When an isolated worktree is needed and authorized, use `manage_worktree` with `op: \"create\"` and omit `path` to use the app-managed `.repoprompt-worktrees` container beside the repository. For delegated creation, omit `worktree_path` as well. Do not ask the user to choose a location for ordinary managed creation. If the required tool is unavailable, report that limitation rather than inventing a shell destination.
+            - When an isolated worktree is needed and authorized, use `manage_worktree` with `op: \"create\"` and omit `path` to use the app-managed `\(MCPFilesystemIdentity.current.worktreeContainerDirectoryName)` container beside the repository. For delegated creation, omit `worktree_path` as well. Do not ask the user to choose a location for ordinary managed creation. If the required tool is unavailable, report that limitation rather than inventing a shell destination.
             - Supply an explicit `path` or `worktree_path` only for a user-requested location. Setting `allow_external_path` or `allow_external_worktree_path` yourself is not evidence of user consent.
             """
         }

@@ -9,6 +9,7 @@
 import Foundation
 import Logging
 import MCP
+import RepoPromptShared
 import ServiceLifecycle
 
 /// ServiceLifecycle service that runs exec mode (non-interactive command execution).
@@ -24,7 +25,7 @@ package actor ExecMCPService: Service {
     package init(options: ExecOptions, logger: Logger? = nil) {
         self.options = options
         sessionToken = UUID().uuidString
-        clientName = "RepoPrompt CLI (Exec)"
+        clientName = "\(MCPFilesystemIdentity.current.cliClientNamePrefix) (Exec)"
         var configuredLogger = logger ?? Logger(label: "mcp.exec") { _ in
             SwiftLogNoOpLogHandler()
         }

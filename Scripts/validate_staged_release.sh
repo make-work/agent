@@ -224,17 +224,18 @@ diff -qr "$ROOT_DIR/ThirdPartyLicenses" "$APPROVED_SOURCE_ROOT/ThirdPartyLicense
 REPOPROMPT_RELEASE_SOURCE_ROOT="$APPROVED_SOURCE_ROOT" \
     "$SCRIPT_DIR/validate_packaged_legal.sh" "$APP_BUNDLE"
 
-python3 - "$APPROVED_SOURCE_ROOT/AppBundle/Info.plist.template" "$APP_BUNDLE/Contents/Info.plist" \
+PYTHONDONTWRITEBYTECODE=1 python3 - "$SCRIPT_DIR" "$APPROVED_SOURCE_ROOT/AppBundle/Info.plist.template" "$APP_BUNDLE/Contents/Info.plist" \
     "$APP_NAME" "$DISPLAY_NAME" "$BUNDLE_ID" "$MARKETING_VERSION" "$BUILD_NUMBER" \
     "${REPOPROMPT_IDENTITY_MIGRATION_PHASE:-disabled}" <<'PYTHON'
 import plistlib
 import sys
 from pathlib import Path
 
-template, actual, app_name, display_name, bundle_id, version, build, identity_migration_phase = sys.argv[1:]
-text = Path(template).read_text(encoding="utf-8")
-for key, value in {
-    "__APP_NAME__": app_name,
+scripts, template, actual, app_name, display_name, bundle_id, version, build, identity_migration_phase = sys.argv[1:]
+sys.path.insert(0, scripts)
+from makework_artifact import render_info_plist
+
+text = render_info_plist(Path(template), {
     "__BUNDLE_NAME__": display_name,
     "__EXECUTABLE_NAME__": app_name,
     "__ICON_NAME__": "AppIcon",
@@ -247,8 +248,7 @@ for key, value in {
     "__LOCAL_SIGNING_CERTIFICATE_SHA256__": "",
     "__LOCAL_SECURE_STORAGE_GENERATION__": "",
     "__IDENTITY_MIGRATION_PHASE__": identity_migration_phase,
-}.items():
-    text = text.replace(key, value)
+})
 expected_plist = plistlib.loads(text.encode("utf-8"))
 actual_plist = plistlib.loads(Path(actual).read_bytes())
 if expected_plist != actual_plist:

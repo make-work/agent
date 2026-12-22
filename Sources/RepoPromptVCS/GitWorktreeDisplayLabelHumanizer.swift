@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptShared
 
 package enum GitWorktreeDisplayLabelHumanizer {
     package static func displayLabel(for rawLabel: String?) -> String? {
@@ -25,16 +26,10 @@ package enum GitWorktreeDisplayLabelHumanizer {
 
     package static func humanizedAppManagedAgentLabel(_ rawLabel: String) -> String? {
         let trimmed = rawLabel.trimmingCharacters(in: .whitespacesAndNewlines)
-        let remainder: Substring
-        if trimmed.hasPrefix("rp-agent-") {
-            remainder = trimmed.dropFirst("rp-agent-".count)
-        } else if trimmed.hasPrefix("rp/agent/") {
-            remainder = trimmed.dropFirst("rp/agent/".count)
-        } else {
-            return nil
-        }
+        let prefix = MCPFilesystemIdentity.current.worktreeNamePrefix
+        guard let generated = ["\(prefix)-agent-", "\(prefix)/agent/"].first(where: trimmed.hasPrefix) else { return nil }
 
-        var parts = remainder.split(separator: "-", omittingEmptySubsequences: false).map(String.init)
+        var parts = trimmed.dropFirst(generated.count).split(separator: "-", omittingEmptySubsequences: false).map(String.init)
         guard parts.count >= 2 else { return nil }
         let shortID = parts.removeFirst()
         guard isPlannerComponent(shortID), shortID.count == 8 else { return nil }

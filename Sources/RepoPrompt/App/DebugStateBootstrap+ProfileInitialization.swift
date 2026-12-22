@@ -59,13 +59,12 @@ extension DebugStateBootstrap {
             }
         }
 
-        let release = AppProfileLocations(identity: .repoPromptCE(.release), homeDirectory: locations.homeDirectory)
         let receipt = try seed(
             locations: locations,
             cleanSlate: cleanSlate,
             releasePreferences: nil,
             previousPreferences: prior,
-            preferenceSourceURL: cleanSlate ? nil : (preferenceSourceURL ?? preferenceDirectory.appendingPathComponent(release.preferencesDomain + ".plist")),
+            preferenceSourceURL: cleanSlate ? nil : (preferenceSourceURL ?? preferenceDirectory.appendingPathComponent(locations.releaseCounterpart.preferencesDomain + ".plist")),
             previousPreferenceFileURL: previousPreferencesURL,
             profileLease: lease,
             cancellation: cancellation

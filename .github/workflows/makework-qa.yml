@@ -60,6 +60,7 @@ jobs:
         run: |
           set -euo pipefail
           python3 Scripts/test_makework_artifact.py
+          python3 Scripts/test_minibrain_identity.py
           ./conductor release preflight --full-log
           ./conductor release artifact --full-log
       - id: stage

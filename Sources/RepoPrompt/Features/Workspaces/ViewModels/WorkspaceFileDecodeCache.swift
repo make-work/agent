@@ -7,7 +7,7 @@ enum WorkspaceStoragePaths {
     /// The one-click backup uses a fixed destination (not a user-selected export).
     /// Debug must not replace or consume the release app's recovery archive.
     static var userDataBackupDirectoryName: String {
-        MCPFilesystemIdentity.current.buildFlavor == .debug ? "RepoPrompt-Debug-Backup" : "RepoPrompt-Backup"
+        MCPFilesystemIdentity.current.userDataBackupDirectoryName
     }
 
     static let defaultRoot: URL = {

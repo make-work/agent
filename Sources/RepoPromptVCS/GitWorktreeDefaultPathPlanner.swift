@@ -1,5 +1,6 @@
 import CryptoKit
 import Foundation
+import RepoPromptShared
 
 package enum GitWorktreeDefaultPathPlanner {
     package static func planAgentStart(repoRoot: String, worktrees: [GitWorktreeDescriptor], sessionID: UUID) throws -> Plan {
@@ -123,7 +124,7 @@ package enum GitWorktreeDefaultPathPlanner {
     package static func defaultContainer(forMainWorktreeRoot mainRoot: URL) -> URL {
         mainRoot
             .deletingLastPathComponent()
-            .appendingPathComponent(".repoprompt-worktrees", isDirectory: true)
+            .appendingPathComponent(MCPFilesystemIdentity.current.worktreeContainerDirectoryName, isDirectory: true)
             .appendingPathComponent(mainRoot.lastPathComponent, isDirectory: true)
             .standardizedFileURL
     }
@@ -163,22 +164,24 @@ package enum GitWorktreeDefaultPathPlanner {
     private static func defaultLeaf(for request: Request) -> String {
         let slug = readableSlug(from: request.branch ?? request.baseRef ?? fallbackSlug(for: request.purpose))
         let branchHashComponent = request.branch.map { "-\(shortHash($0))" } ?? ""
+        let prefix = MCPFilesystemIdentity.current.worktreeNamePrefix
         switch request.purpose {
         case .standaloneCreate:
-            return "rp-worktree-\(slug)\(branchHashComponent)-\(shortHash(slug))"
+            return "\(prefix)-worktree-\(slug)\(branchHashComponent)-\(shortHash(slug))"
         case let .agentStart(sessionID):
-            return "rp-agent-\(shortSessionID(sessionID))-\(slug)\(branchHashComponent)"
+            return "\(prefix)-agent-\(shortSessionID(sessionID))-\(slug)\(branchHashComponent)"
         }
     }
 
     private static func defaultBranch(for request: Request) -> String? {
         guard !request.detach else { return nil }
         let slug = readableSlug(from: request.branch ?? request.baseRef ?? fallbackSlug(for: request.purpose))
+        let prefix = MCPFilesystemIdentity.current.worktreeNamePrefix
         switch request.purpose {
         case let .standaloneCreate(now):
-            return "rp/worktree/\(dateStamp(now))-\(slug)"
+            return "\(prefix)/worktree/\(dateStamp(now))-\(slug)"
         case let .agentStart(sessionID):
-            return "rp/agent/\(shortSessionID(sessionID))-\(slug)"
+            return "\(prefix)/agent/\(shortSessionID(sessionID))-\(slug)"
         }
     }
 

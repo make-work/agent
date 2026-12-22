@@ -837,7 +837,7 @@ extension CodexNativeSessionController {
             overrides["approval_policy"] = "on-request"
             overrides["approvals_reviewer"] = "user"
         }
-        overrides["features.code_mode.direct_only_tool_namespaces"] = ["mcp__RepoPromptCE"]
+        overrides["features.code_mode.direct_only_tool_namespaces"] = [CodexIntegrationConfiguration.directOnlyToolNamespace]
         return overrides
     }
 

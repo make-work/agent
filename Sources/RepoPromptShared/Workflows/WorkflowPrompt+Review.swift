@@ -12,7 +12,7 @@ extension RepoPromptWorkflowPrompts {
 		let toolDesc = variant == .cli ? "rpce-cli" : "RepoPrompt MCP tools"
 
 		return """
-\(frontmatter(name: "rp-review", description: "Code review workflow using \(toolDesc) git tool and context_builder", variant: variant))
+\(frontmatter(id: .review, description: "Code review workflow using \(toolDesc) git tool and context_builder", variant: variant))
 
 # Code Review Mode\(suffix)
 

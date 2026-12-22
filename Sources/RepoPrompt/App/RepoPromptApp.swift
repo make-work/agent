@@ -469,7 +469,7 @@ public enum RepoPromptApplication {
                 if offerStartEmpty {
                     details += "\n\nRetry attempts another capture. If production changed during capture, a retry may succeed once its writes pause briefly."
                         + "\n\nStart Empty opens this launch with an isolated, empty debug profile. The current debug profile and"
-                        + " its preferences are archived, not deleted, under “RepoPrompt CE Debug Recovery”. Production state is"
+                        + " its preferences are archived, not deleted, under “\(MCPFilesystemIdentity.current.debugRecoveryDirectoryName)”. Production state is"
                         + " never modified. Later launches keep this independent debug profile and any changes you make."
                 }
                 alert.informativeText = details

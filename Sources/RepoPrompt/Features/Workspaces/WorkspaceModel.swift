@@ -673,7 +673,8 @@ extension WorkspaceModel {
         WorkspaceLifecycleKind.classify(
             isEphemeral: isEphemeral,
             isSavedWorkspace: isSavedWorkspace,
-            repoPaths: repoPaths
+            repoPaths: repoPaths,
+            managedWorktreeContainers: [MCPFilesystemIdentity.current.worktreeContainerDirectoryName]
         )
     }
 

@@ -52,7 +52,7 @@ extension AgentModeViewModel {
                 $0.normalizedName.caseInsensitiveCompare(serverName) == .orderedSame
             }) else { throw MCPError.invalidParams("That MCP server is no longer available.") }
             guard entry.normalizedName.caseInsensitiveCompare(MCPIntegrationHelper.repoPromptMCPServerName) != .orderedSame else {
-                throw MCPError.invalidParams("RepoPromptCE is required and cannot be disabled.")
+                throw MCPError.invalidParams("\(RepoPromptMCPServerConfiguration.defaultServerName) is required and cannot be disabled.")
             }
             mutation = .mcpServer(normalizedName: entry.normalizedName, enabled: enabled)
         }

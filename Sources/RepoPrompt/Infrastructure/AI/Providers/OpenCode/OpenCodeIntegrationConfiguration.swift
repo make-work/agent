@@ -1,6 +1,7 @@
 import Foundation
 import RepoPromptACPProviders
 import RepoPromptDomainRuntime
+import RepoPromptShared
 
 /// OpenCode-specific integration configuration helpers.
 ///
@@ -345,7 +346,7 @@ enum OpenCodeIntegrationConfiguration {
             return false
         }
 
-        let generatedNames: Set = ["repoprompt_cli", "repoprompt_cli_debug", "repoprompt-mcp"]
+        let generatedNames = MCPFilesystemIdentity.current.legacyOpenCodeCommandNames
         let lastPathComponent = (firstCommand as NSString).lastPathComponent
         if generatedNames.contains(lastPathComponent) {
             return true

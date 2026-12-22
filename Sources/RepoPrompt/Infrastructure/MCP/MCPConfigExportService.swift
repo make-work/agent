@@ -84,11 +84,7 @@ actor MCPConfigExportService {
 
     static let shared = MCPConfigExportService()
 
-    #if DEBUG
-        static let identity = MCPFilesystemIdentity.repoPromptCE(.debug)
-    #else
-        static let identity = MCPFilesystemIdentity.repoPromptCE(.release)
-    #endif
+    static let identity = MCPFilesystemIdentity.current
 
     static var discoveryConfigFileName: String {
         identity.stableWrapperConfigFileName
@@ -159,7 +155,7 @@ actor MCPConfigExportService {
 
     func writeTempFile(prefix: String, contents: String) throws -> URL {
         let baseDir = fileManager.temporaryDirectory
-            .appendingPathComponent("RepoPromptDiscover", isDirectory: true)
+            .appendingPathComponent(identity.discoveryScratchDirectoryName, isDirectory: true)
         try fileManager.createDirectory(at: baseDir, withIntermediateDirectories: true)
         let fileURL = baseDir.appendingPathComponent("\(prefix)-\(UUID().uuidString).txt")
         try contents.write(to: fileURL, atomically: true, encoding: .utf8)

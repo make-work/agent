@@ -13,7 +13,7 @@ extension RepoPromptWorkflowPrompts {
 		let toolDesc = variant == .cli ? "rpce-cli" : "RepoPrompt MCP tools"
 
 		return """
-\(frontmatter(name: "rp-deep-plan", description: "Deep planning workflow using \(toolDesc): map seams, draft, critique, polish — produces a ready-to-execute plan document", variant: variant))
+\(frontmatter(id: .deepPlan, description: "Deep planning workflow using \(toolDesc): map seams, draft, critique, polish — produces a ready-to-execute plan document", variant: variant))
 
 # Deep Plan Mode\(suffix)
 
@@ -43,7 +43,7 @@ This workflow is delegation-heavy. Explore agents map seams and pull external re
 
 ## Core principles
 
-- **Plan only.** Implementation belongs in `rp-build` or `rp-orchestrate`. End at a polished document.
+- **Plan only.** Implementation belongs in `\(RepoPromptWorkflowID.build.commandName)` or `\(RepoPromptWorkflowID.orchestrate.commandName)`. End at a polished document.
 - **Delegate evidence, not voice.** Sub-agents gather; you write.
 - **The \(builderName) export is the preservation baseline, not an authority over code or explicit user decisions.** Preserve every supported implementation-bearing fact, decision, rationale, constraint, edge case, sequencing requirement, and verification requirement. A detail is *supported* when explicit requirements, observed code, established repository patterns, or sound architectural reasoning about the task justifies it — a proposed design need not already exist in the code to be supported.
 - **Removal needs evidence; consolidation must be lossless.** Remove or replace a baseline detail only when code, user direction, or task scope shows it is incorrect, unsupported, out of scope, or duplicated — or when you can name a simpler design that meets the same requirements with the same verification coverage. Consolidation is lossless when the same facts, decisions, rationale, constraints, and verification stay equally easy to find; never generalize accurate detail merely for brevity.
@@ -343,7 +343,7 @@ For **all** modes, report:
 - Plan path
 - 2–3 sentence summary
 - Any open questions that survived the polish pass
-- Suggested next workflow (`rp-build` for direct implementation, `rp-orchestrate` for multi-agent execution)
+- Suggested next workflow (`\(RepoPromptWorkflowID.build.commandName)` for direct implementation, `\(RepoPromptWorkflowID.orchestrate.commandName)` for multi-agent execution)
 
 The current Phase 4 export is not fully consumed until the Phase 7.5 fidelity check passes, so no earlier housekeeping rule may delete it.
 

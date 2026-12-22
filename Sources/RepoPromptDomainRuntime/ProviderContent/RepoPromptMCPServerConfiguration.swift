@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptShared
 
 package struct RepoPromptMCPServerConfiguration: Equatable, Hashable {
     package struct EnvironmentEntry: Equatable, Hashable {
@@ -18,10 +19,12 @@ package struct RepoPromptMCPServerConfiguration: Equatable, Hashable {
         }
     }
 
-    package static let defaultServerName = "RepoPromptCE"
+    package static let defaultServerName = MCPFilesystemIdentity.current.mcpServerName
     /// Stable Grok-only name avoids the common imported `RepoPromptCE` collision: Grok
     /// drops client servers matching disabled Claude/Cursor imports, even on session/load.
-    package static let grokBuildRuntimeServerName = "RepoPromptCEGrokRuntime"
+    package static let grokBuildRuntimeServerName = MCPFilesystemIdentity.current.grokRuntimeServerName
+    package static let openCodeModePrefix = MCPFilesystemIdentity.current.openCodeModePrefix
+    package static let providerScratchDirectoryPrefix = MCPFilesystemIdentity.current.providerScratchDirectoryPrefix
 
     package let name: String
     package let command: String

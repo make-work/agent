@@ -100,6 +100,12 @@ public enum RepoPromptWorkflowPrompts {
     }
 
     public static func render(id: RepoPromptWorkflowID, variant: WorkflowPromptVariant, housekeeping: Housekeeping) -> String {
+        // Templates are authored with CE's documented command and projected only here.
+        template(id: id, variant: variant, housekeeping: housekeeping)
+            .replacingOccurrences(of: "rpce-cli", with: MCPFilesystemIdentity.current.documentedCLICommandName)
+    }
+
+    private static func template(id: RepoPromptWorkflowID, variant: WorkflowPromptVariant, housekeeping: Housekeeping) -> String {
         switch id {
         case .build:
             rpBuild(variant: variant)
@@ -133,7 +139,7 @@ public enum RepoPromptWorkflowPrompts {
     public static func codexSkillAgentPolicy(forSkillNamed name: String, variant: WorkflowPromptVariant) -> String {
         // Only the MCP variant of `rp-reminder` is implicitly invokable. The CLI variant
         // (`rp-reminder-cli`) must be invoked explicitly, matching every other skill.
-        let implicitlyInvokableSkills: Set = ["rp-reminder"]
+        let implicitlyInvokableSkills: Set = [RepoPromptWorkflowID.reminder.commandName]
         let allowImplicitInvocation = variant != .cli && implicitlyInvokableSkills.contains(name)
         return "policy:\n  allow_implicit_invocation: \(allowImplicitInvocation ? "true" : "false")"
     }
@@ -147,14 +153,15 @@ public enum RepoPromptWorkflowPrompts {
         return "\"\(escaped)\""
     }
 
-    static func frontmatter(name: String, description: String, variant: WorkflowPromptVariant) -> String {
-        """
+    static func frontmatter(id: RepoPromptWorkflowID, description: String, variant: WorkflowPromptVariant) -> String {
+        let keyPrefix = MCPFilesystemIdentity.current.managedSkillKeyPrefix
+        return """
         ---
-        name: \(yamlQuotedScalar(name))
+        name: \(yamlQuotedScalar(id.commandName))
         description: \(yamlQuotedScalar(description))
-        repoprompt_managed: true
-        repoprompt_skills_version: \(skillsVersion)
-        repoprompt_variant: \(variant.frontmatterVariantName)
+        \(keyPrefix)managed: true
+        \(keyPrefix)skills_version: \(skillsVersion)
+        \(keyPrefix)variant: \(variant.frontmatterVariantName)
         ---
         """
     }

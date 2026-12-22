@@ -22,11 +22,11 @@ public final class DebugProfileAccessLease: @unchecked Sendable {
     }
 
     public static func acquire(locations: AppProfileLocations, exclusive: Bool) throws -> DebugProfileAccessLease {
-        guard locations.identity.buildFlavor == .debug else { throw Failure.unsafeLock }
+        guard locations.identity.isolatesState else { throw Failure.unsafeLock }
         try locations.validateWritableRoot(locations.applicationSupportRoot)
         let parent = locations.applicationSupportRoot.deletingLastPathComponent()
         try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
-        let url = parent.appendingPathComponent(".repoprompt-ce-debug-seed.lock")
+        let url = parent.appendingPathComponent(locations.identity.debugSeedLockFileName)
         try locations.validateMetadataFile(url)
         let fd = open(url.path, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0o600)
         guard fd >= 0 else { throw Failure.unsafeLock }

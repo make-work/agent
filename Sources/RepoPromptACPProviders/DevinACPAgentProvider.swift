@@ -225,7 +225,7 @@ package struct DevinACPAgentProvider: ACPAgentProvider {
             return URL(fileURLWithPath: cwd, isDirectory: true).standardizedFileURL.path
         }
         let url = FileManager.default.temporaryDirectory
-            .appendingPathComponent("RepoPromptDevinACPPreflight", isDirectory: true)
+            .appendingPathComponent("\(RepoPromptMCPServerConfiguration.providerScratchDirectoryPrefix)DevinACPPreflight", isDirectory: true)
         try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
         return url.standardizedFileURL.path
     }

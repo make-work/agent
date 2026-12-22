@@ -484,7 +484,7 @@ private enum GitWorktreeMergeAdvisoryLock {
     ) async throws -> T {
         let fileManager = FileManager.default
         let mutexDir = URL(fileURLWithPath: commonGitDir, isDirectory: true)
-            .appendingPathComponent("repoprompt-mutex", isDirectory: true)
+            .appendingPathComponent(MCPFilesystemIdentity.current.worktreeMutexDirectoryName, isDirectory: true)
         try fileManager.createDirectory(at: mutexDir, withIntermediateDirectories: true)
         let lockPath = mutexDir.appendingPathComponent("worktree.lock").path
         let fd = open(lockPath, O_CREAT | O_RDWR, S_IRUSR | S_IWUSR)

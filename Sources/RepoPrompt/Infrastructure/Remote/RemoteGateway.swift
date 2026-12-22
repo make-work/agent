@@ -5,6 +5,7 @@ import OSLog
 import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 import RepoPromptRemoteProtocol
+import RepoPromptShared
 
 /// Opt-in Iroh gateway for the Remote control surface. The gateway is
 /// intentionally independent from the Unix-socket MCP server and talks to
@@ -1020,7 +1021,7 @@ final class RemoteGatewayController: NSObject, ObservableObject {
     private var desktopSummary: RemoteDesktopSummary {
         RemoteDesktopSummary(
             instanceID: pairingManager.desktopInstanceID,
-            displayName: Bundle.main.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String ?? "RepoPrompt CE",
+            displayName: Bundle.main.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String ?? MCPFilesystemIdentity.current.productDisplayName,
             appVersion: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "development",
             isAvailable: true,
             lastSeenAt: Date()
