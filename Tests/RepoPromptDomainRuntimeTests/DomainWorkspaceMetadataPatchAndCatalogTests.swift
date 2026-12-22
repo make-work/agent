@@ -660,6 +660,68 @@ final class DomainWorkspaceMetadataPatchAndCatalogTests: XCTestCase {
         let recorded = await recorder.events
         XCTAssertEqual(recorded, ["active"])
     }
+
+    func testAgentCarrierPlacementNeedsOneOpenTabAcrossLiveWorkspaces() async throws {
+        let fixture = try CatalogFixture()
+        defer { fixture.remove() }
+        let authority = fixture.authority()
+        let workspaceID = UUID()
+        let tabID = UUID()
+        let sessionID = UUID()
+        let context = DomainContextIdentity(workspaceID: workspaceID, contextID: tabID)
+        func tab(_ id: UUID, session: UUID?) -> [String: Any] {
+            var object: [String: Any] = ["id": id.uuidString, "name": "Tab"]
+            if let session { object["activeAgentSessionID"] = session.uuidString }
+            return object
+        }
+        func stash(_ tab: [String: Any]) -> [String: Any] {
+            ["id": UUID().uuidString, "tab": tab, "stashedAt": 0]
+        }
+        func apply(_ command: DomainWorkspaceCommand, line: UInt = #line) async {
+            let outcome = await authority.execute(.init(operationID: UUID(), origin: .standalone, command: command))
+            XCTAssertEqual(outcome.disposition, .applied, outcome.diagnostic ?? "", line: line)
+        }
+        let carrier = tab(tabID, session: sessionID)
+
+        let missing = await authority.agentCarrierPlacement(context, sessionID: sessionID)
+        XCTAssertNil(missing)
+        let open = try fixture.document(workspaceID: workspaceID, name: "Owner", composeTabs: [carrier])
+        await apply(.createWorkspace(open))
+        let owned = await authority.agentCarrierPlacement(context, sessionID: sessionID)
+        XCTAssertEqual(owned?.placement, .openTab)
+
+        let edits: [(name: String, tabs: [[String: Any]], stashes: [[String: Any]], expected: DomainAgentCarrierPlacement)] = [
+            ("removed", [], [], .absent),
+            ("stashed", [], [stash(carrier)], .absent),
+            ("other session on the tab", [tab(tabID, session: UUID())], [], .absent),
+            ("session on another tab", [tab(UUID(), session: sessionID)], [], .absent),
+            ("two open tabs", [carrier, tab(UUID(), session: sessionID)], [], .ambiguous),
+            ("open and stashed", [carrier], [stash(tab(UUID(), session: sessionID))], .ambiguous)
+        ]
+        for edit in edits {
+            try await apply(.replaceWorkingDocument(fixture.document(
+                workspaceID: workspaceID, name: "Owner", composeTabs: edit.tabs, stashedTabs: edit.stashes
+            )))
+            let changed = await authority.agentCarrierPlacement(context, sessionID: sessionID)
+            let snapshot = await authority.canonicalWorkspaceSnapshot(workspaceID)
+            XCTAssertEqual(changed?.placement, edit.expected, edit.name)
+            XCTAssertEqual(changed?.workspaceRevision, snapshot?.revisions.workingRevision, edit.name)
+        }
+        await apply(.replaceWorkingDocument(open))
+
+        // A retired recovery copy keeps its tabs, but nobody can send through it.
+        try await apply(.createWorkspace(fixture.document(
+            name: "Retired", consolidatedIntoWorkspaceID: workspaceID, composeTabs: [carrier]
+        )))
+        let besideRetired = await authority.agentCarrierPlacement(context, sessionID: sessionID)
+        XCTAssertEqual(besideRetired?.placement, .openTab)
+
+        try await apply(.createWorkspace(fixture.document(
+            name: "Rival", composeTabs: [tab(UUID(), session: sessionID)]
+        )))
+        let contested = await authority.agentCarrierPlacement(context, sessionID: sessionID)
+        XCTAssertEqual(contested?.placement, .ambiguous)
+    }
 }
 
 private struct CatalogFixture {

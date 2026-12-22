@@ -43,14 +43,14 @@ extension AgentSessionLinkExecutionRuntime {
         }
 
         @MainActor
-        func requiring(_ routeIsCurrent: @escaping @MainActor () -> Bool) -> Self {
+        func requiring(_ routeIsCurrent: @escaping @MainActor () -> Bool, revalidating revalidate: (@MainActor () async -> Bool)? = nil) -> Self {
             Self(
                 workspaceID: workspaceID,
                 resourcesAreCurrent: { resourcesAreCurrent() && routeIsCurrent() },
                 settings: settings, tools: tools,
-                externalInputFence: AgentProviderLaunchInput.DispatchFence(routeIsCurrent),
+                externalInputFence: AgentProviderLaunchInput.DispatchFence(routeIsCurrent, revalidate: revalidate),
                 validateResources: { command in
-                    guard routeIsCurrent(), await validateResources(command) else { return false }
+                    guard routeIsCurrent(), await validateResources(command), await revalidate?() ?? true else { return false }
                     return routeIsCurrent()
                 },
                 captureProviderLaunchInput: captureProviderLaunchInput

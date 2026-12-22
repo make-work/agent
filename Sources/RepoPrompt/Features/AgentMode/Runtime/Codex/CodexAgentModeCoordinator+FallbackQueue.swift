@@ -287,6 +287,27 @@ extension CodexAgentModeCoordinator {
         return nil
     }
 
+    /// The first usable entry whose target still owns the session after the queue wait. Asked before
+    /// the claim, so a lost target drops only its own entry and the next one can still run.
+    private func firstOwnedCodexFallback(
+        session: AgentTabSession,
+        blockedBy blocker: AgentTabSession.CodexFallbackBlockingTurn?
+    ) async -> AgentTabSession.CodexFallbackQueueEntry? {
+        while let head = firstUsableCodexFallback(session: session, blockedBy: blocker) {
+            guard let revalidate = head.externalInputFence?.revalidate else { return head }
+            let targetIsOwned = await revalidate()
+            // The read suspends. Another claim, or a cancelled drain, leaves nothing to decide here.
+            guard !Task.isCancelled, let current = session.codexFallbackQueue.first,
+                  current.id == head.id, current.state == .queued else { return nil }
+            if !targetIsOwned {
+                _ = session.codexFallbackQueue.removeFirst()
+            } else if let usable = firstUsableCodexFallback(session: session, blockedBy: blocker), usable.id == head.id {
+                return usable
+            }
+        }
+        return nil
+    }
+
     @discardableResult
     func dispatchCodexFallbackHead(
         session: AgentTabSession,
@@ -319,7 +340,7 @@ extension CodexAgentModeCoordinator {
             }
         }
         guard session.codexFallbackQueue.first?.id == queuedHead.id,
-              let ready = firstUsableCodexFallback(session: session, blockedBy: nil),
+              let ready = await firstOwnedCodexFallback(session: session, blockedBy: nil),
               let head = claimCodexFallbackHead(
                   session: session, expectedQueueID: ready.id, beginsSuccessorAttempt: beginsSuccessorAttempt
               )
@@ -538,13 +559,14 @@ extension CodexAgentModeCoordinator {
         session.noteAcceptedTaskInput() // Fallback replay on reused/new ownership remains ordinary.
         await controller.prepareUserTurnPermissions()
         let inputProof = await linkExecutionRuntime?.agentSessionLinkProveProviderInput(for: session, claim: monitoring?.claim)
+        let targetIsOwned = await head.externalInputFence?.revalidate?() ?? true
         // Managed metadata and quiet qualification can suspend too, even without local input.
         guard ownsFallbackDispatch()
         else {
             linkExecutionRuntime?.agentSessionLinkRecordPhysicalDispatchNotAttempted(for: session, dispatchID: promptDispatchID)
             return false
         }
-        guard !Task.isCancelled, head.externalInputFence?.isCurrent() != false,
+        guard !Task.isCancelled, targetIsOwned, head.externalInputFence?.isCurrent() != false,
               head.stopFence?.permitsStart(of: session) ?? true,
               reconnectLaunchInput?.isCurrent(for: session) != false,
               linkExecutionRuntime?.agentSessionLinkHasCurrentProviderInputRoute(for: session, qualification: qualification) == true
@@ -1224,7 +1246,7 @@ extension CodexAgentModeCoordinator {
             }
         }
         guard session.codexFallbackQueue.first?.id == queuedHead.id,
-              var head = firstUsableCodexFallback(session: session, blockedBy: blocker),
+              var head = await firstOwnedCodexFallback(session: session, blockedBy: blocker),
               session.codexController.map(ObjectIdentifier.init) == head.originControllerInstanceID,
               session.codexControllerGeneration == head.originControllerGeneration
         else { return nil }

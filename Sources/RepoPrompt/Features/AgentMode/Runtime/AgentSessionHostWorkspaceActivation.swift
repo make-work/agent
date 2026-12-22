@@ -121,6 +121,23 @@ final class AgentSessionHostWorkspaceActivation {
         return (tabs, oldName != oversightWorkspaceName || oldRoot != oversightPrimaryRoot)
     }
 
+    /// Synchronous half of the open-tab proof. A canonical read stands until a newer committed
+    /// document reaches this activation, and then that document decides. Published metadata can
+    /// lag when no window is open, so an older copy never overrules the canonical read.
+    func stillCarriesOpenTab(tabID: UUID, sessionID: UUID, provenAt revision: UInt64) -> Bool {
+        guard let oversightWorkingRevision, oversightWorkingRevision > revision else { return true }
+        return DomainAgentCarrierPlacement(tabID: tabID, sessionID: sessionID, claims: oversightClaims) == .openTab
+    }
+
+    /// Whether the last window to leave this host had its MCP tools on. A detached host has no
+    /// window to ask, so closing the window of a tools-off project must not open it to clients.
+    /// A host that no window has presented stays off.
+    private(set) var detachedWindowToolsEnabled = false
+
+    func recordDepartingWindow(toolsEnabled: Bool) {
+        detachedWindowToolsEnabled = toolsEnabled
+    }
+
     var catalogFileLease: AgentHostWorkspaceResources.Lease? {
         guard let workspaceLease, workspaceLease.fileAccess.permitsWorkspaceFiles else { return nil }
         return workspaceLease

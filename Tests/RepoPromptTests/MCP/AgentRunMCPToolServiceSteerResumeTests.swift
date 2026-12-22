@@ -2,6 +2,8 @@ import AppKit
 import Combine
 import Foundation
 import MCP
+import RepoPromptACPProviders
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptDomainRuntime
@@ -3599,3 +3601,842 @@ final class OperatorPresenceAdmissionTests: XCTestCase {
         XCTAssertFalse(admitted)
     }
 }
+
+#if DEBUG
+    /// Direct sends to a loaded project after its last window has really closed. Every test opens the
+    /// project in a production window first, so the detached host is the one that window left behind.
+    @MainActor
+    final class WindowlessDirectSendTests: XCTestCase {
+        private typealias Wire = AgentsMapDirectSend
+
+        // MARK: - Delivery
+
+        func testLoadedProjectWithoutWindowAcceptsOneSendPerKey() async throws {
+            let fixture = try await makeFixture()
+            let window = try await openWindow(fixture)
+            try installWaitingSession(fixture, in: window)
+            let session = try fixture.liveSession()
+            let host = try fixture.liveHost()
+            let before = try writer(fixture)
+            let waiting = try await waitForInstruction(fixture)
+            await close(window)
+            let windowIDs = openWindowIDs()
+
+            let target = try await resolveReady(fixture)
+            XCTAssertEqual(target.windowID, host.routeID, "Without a window the wire target names the host's route")
+            XCTAssertNotEqual(target.windowID, window.windowID)
+            XCTAssertEqual(target.workspaceID, fixture.workspace.id)
+            XCTAssertEqual(target.tabID, fixture.tabID)
+            XCTAssertEqual(target.sessionID, fixture.sessionID)
+
+            let id = UUID()
+            let text = "hello without a window"
+            let request = Wire.Request.submit(id: id, target: target, text: text)
+            let service = fixture.service
+            let replies = await withTaskGroup(of: Wire.Response.self) { group in
+                for _ in 0 ..< 100 {
+                    group.addTask { await service.handle(request) }
+                }
+                var collected: [Wire.Response] = []
+                for await reply in group {
+                    collected.append(reply)
+                }
+                return collected
+            }
+            let settled = replies.filter { !isInProgress($0) }
+            let reply = try XCTUnwrap(settled.first, "The caller that reserved the key waits for its receipt")
+            XCTAssertEqual(Set(settled).count, 1)
+            guard case let .receipt(replyID, .sent, true, false, true, itemID?, replyTarget, nil) = reply else {
+                return XCTFail("Expected delivery without a window, got \(reply)")
+            }
+            XCTAssertEqual(replyID, id)
+            XCTAssertEqual(replyTarget, target)
+            for _ in 0 ..< 100 {
+                let replay = await service.handle(request)
+                XCTAssertEqual(replay, reply)
+            }
+            let receipt = await service.handle(.receipt(id: id, appEpoch: target.appEpoch))
+            XCTAssertEqual(receipt, reply)
+
+            let instruction = try await waiting.value
+            XCTAssertTrue(instruction.text?.contains(text) == true)
+            let rows = session.items.filter { $0.kind == .user && $0.text == text }
+            XCTAssertEqual(rows.map(\.id.uuidString), [itemID])
+            XCTAssertEqual(rows.first?.externalInputMetadata, .init(origin: .agentsMap, clientLabel: "Agents Map"))
+
+            let after = try writer(fixture)
+            XCTAssertTrue(after.session === session)
+            XCTAssertTrue(after.scope === host.scope)
+            XCTAssertEqual(after.identity, before.identity)
+            XCTAssertEqual(openWindowIDs(), windowIDs, "A direct send never opens a window")
+        }
+
+        func testExternalClientReachesLoadedProjectWithoutWindow() async throws {
+            let fixture = try await makeFixture()
+            let window = try await openWindow(fixture)
+            try installWaitingSession(fixture, in: window)
+            let session = try fixture.liveSession()
+            let waiting = try await waitForInstruction(fixture)
+            await close(window)
+
+            let lookup = try fixture.lookup()
+            guard case let .resolve(.ready, target?, nil) = await fixture.service.handleExternalClient(.resolve(lookup)) else {
+                return XCTFail("Expected a ready target for an external client")
+            }
+            let id = UUID()
+            let reply = await fixture.service.handleExternalClient(.submit(
+                id: id, target: target, message: "from a launcher", clientLabel: "Launcher", context: "ref note"
+            ))
+            guard case .receipt(id, .sent, true, false, true, _?, target, nil) = reply else {
+                return XCTFail("Expected delivery for an external client, got \(reply)")
+            }
+            let instruction = try await waiting.value
+            XCTAssertTrue(instruction.text?.contains("from a launcher") == true)
+            XCTAssertTrue(instruction.text?.contains("ref note") == true)
+            let row = try XCTUnwrap(session.items.last { $0.kind == .user })
+            XCTAssertEqual(row.externalInputMetadata, .init(origin: .externalClient, clientLabel: "Launcher", context: "ref note"))
+        }
+
+        func testIdleSessionStartsItsProviderWithoutWindow() async throws {
+            let directory = try makeDirectory()
+            let script = try AgentSessionLinkACPServerScript.write(to: directory)
+            let provider = AgentSessionLinkCapturingACPProvider(providerID: .openCode, commandPath: script.path)
+            let fixture = try await makeFixture(directory: directory, provider: provider)
+            _ = try await AgentSessionDataService.shared.saveAgentSession(
+                .init(
+                    id: fixture.sessionID, workspaceID: fixture.workspace.id, composeTabID: fixture.tabID, name: "Idle",
+                    items: [AgentChatItemPersist(from: .user("Earlier prompt", sequenceIndex: 0))],
+                    agentKind: AgentProviderKind.openCode.rawValue
+                ),
+                for: fixture.workspace
+            )
+            let window = try await openWindow(fixture)
+            window.apiSettingsViewModel.isOpenCodeConnected = true
+            let model = window.agentModeViewModel
+            let session = await model.ensureSessionReady(tabID: fixture.tabID)
+            XCTAssertEqual(session.activeAgentSessionID, fixture.sessionID)
+            session.selectedAgent = .openCode
+            session.oversight.autoWakeOnUpdates = false
+            fixture.host = model.runtimeHost
+            fixture.session = session
+            await close(window)
+            let windowIDs = openWindowIDs()
+
+            let target = try await resolveReady(fixture)
+            let id = UUID()
+            let request = Wire.Request.submit(id: id, target: target, text: "start without a window")
+            var settled: Wire.Response?
+            let submission = Task { @MainActor in
+                let reply = await fixture.service.handle(request)
+                settled = reply
+                return reply
+            }
+            try await AsyncTestWait.waitUntil("windowless run launches its provider") {
+                settled != nil || (session.runID != nil && session.acpController != nil)
+            }
+            if let settled { return XCTFail("The send settled before its provider started: \(settled)") }
+            try await routeScriptedProvider(session)
+            let reply = await submission.value
+            guard case .receipt(id, .sent, true, true, true, let itemID?, target, nil) = reply else {
+                let errors = session.items.filter { $0.kind == .error }.map(\.text)
+                return XCTFail("Expected an idle start without a window, got \(reply) \(errors)")
+            }
+            XCTAssertEqual(session.items.last { $0.kind == .user }?.id.uuidString, itemID)
+            let replay = await fixture.service.handle(request)
+            XCTAssertEqual(replay, reply)
+            await session.agentTask?.value
+            XCTAssertEqual(provider.promptedMessages.count, 1)
+            XCTAssertTrue(provider.promptedMessages.first?.userMessage.contains("start without a window") == true)
+            XCTAssertEqual(openWindowIDs(), windowIDs)
+        }
+
+        func testWindowOpenedDuringSendKeepsTheAcceptedMessage() async throws {
+            let fixture = try await makeFixture()
+            let window = try await openWindow(fixture)
+            try installWaitingSession(fixture, in: window)
+            let session = try fixture.liveSession()
+            let waiting = try await waitForInstruction(fixture)
+            await close(window)
+            let target = try await resolveReady(fixture)
+
+            let ticket = session.codexDispatchSerialGate.issueTicket()
+            defer { session.codexDispatchSerialGate.finish(ticket) }
+            let text = "accepted before the window opened"
+            let submission = Task { @MainActor in
+                await fixture.service.handle(.submit(id: UUID(), target: target, text: text))
+            }
+            try await waitForRow(text, in: session)
+            let successor = try await openWindow(fixture)
+            XCTAssertTrue(successor.agentModeViewModel.runtimeHost === fixture.host)
+            session.codexDispatchSerialGate.finish(ticket)
+
+            let reply = await submission.value
+            guard case .receipt(_, .sent, true, false, true, _?, target, nil) = reply else {
+                return XCTFail("Expected the accepted message to arrive, got \(reply)")
+            }
+            let instruction = try await waiting.value
+            XCTAssertTrue(instruction.text?.contains(text) == true)
+            XCTAssertEqual(session.items.count(where: { $0.text == text }), 1)
+        }
+
+        // MARK: - Tools setting
+
+        func testClosingWindowNeverTurnsToolsOn() async throws {
+            let fixture = try await makeFixture()
+            let first = try await openWindow(fixture)
+            try installWaitingSession(fixture, in: first)
+            let waiting = try await waitForInstruction(fixture)
+            defer { withExtendedLifetime(waiting) {} }
+            await close(first)
+            let allowed = try await resolveReady(fixture)
+
+            // The setting belongs to the last window that showed the project.
+            let second = try await openWindow(fixture, toolsEnabled: false)
+            XCTAssertTrue(second.agentModeViewModel.runtimeHost === fixture.host)
+            await close(second)
+            try await assertResolveRefused(fixture, .windowToolsDisabled)
+            try await assertSubmitRefused(fixture, allowed, .windowToolsDisabled)
+
+            let third = try await openWindow(fixture, toolsEnabled: true)
+            await close(third)
+            let restored = try await resolveReady(fixture)
+            XCTAssertEqual(restored, allowed)
+        }
+
+        // MARK: - Refusals
+
+        func testUnloadedSessionIsRefusedWithoutLoadingIt() async throws {
+            let fixture = try await makeFixture()
+            let window = try await openWindow(fixture)
+            try installWaitingSession(fixture, in: window)
+            let sessionID = UUID()
+            var tab = ComposeTabState(name: "Saved")
+            tab.activeAgentSessionID = sessionID
+            var unopened = WorkspaceModel(
+                name: "Unopened", repoPaths: [],
+                customStoragePath: fixture.directory.appendingPathComponent("unopened", isDirectory: true)
+            )
+            unopened.composeTabs = [tab]
+            unopened.activeComposeTabID = tab.id
+            try await create(unopened, in: fixture)
+            _ = try await AgentSessionDataService.shared.saveAgentSession(
+                .init(
+                    id: sessionID, workspaceID: unopened.id, composeTabID: tab.id, name: "Saved",
+                    items: [AgentChatItemPersist(from: .user("Saved prompt", sequenceIndex: 0))]
+                ),
+                for: unopened
+            )
+            await close(window)
+            let target = try await resolveReady(fixture)
+            let hosts = AgentSessionRuntimeStore.shared.retainedExecutionHosts.map(\.routeID)
+            let windowIDs = openWindowIDs()
+
+            let lookup = try fixture.lookup(sessionID: sessionID, workspaceID: unopened.id, tabID: tab.id)
+            let resolved = await fixture.service.handle(.resolve(lookup))
+            guard case let .resolve(.closedOrMissing, nil, reason?) = resolved else {
+                return XCTFail("Expected an unloaded session to be refused, got \(resolved)")
+            }
+            XCTAssertEqual(reason.code, .targetUnavailable)
+            XCTAssertFalse(reason.acceptanceUnknown)
+            let guessed = try copy(target, workspaceID: unopened.id, tabID: tab.id, sessionID: sessionID)
+            try await assertSubmitRefused(fixture, guessed, .targetUnavailable)
+
+            guard case .unavailable = AgentSessionRuntimeStore.shared.resolveWriter(sessionID: sessionID) else {
+                return XCTFail("Neither lookup nor submit may load the session")
+            }
+            XCTAssertEqual(AgentSessionRuntimeStore.shared.retainedExecutionHosts.map(\.routeID), hosts)
+            XCTAssertEqual(openWindowIDs(), windowIDs)
+        }
+
+        func testStaleTargetsAreRefusedWithoutWindow() async throws {
+            let fixture = try await makeFixture()
+            let window = try await openWindow(fixture)
+            try installWaitingSession(fixture, in: window)
+            let session = try fixture.liveSession()
+            let waiting = try await waitForInstruction(fixture)
+            defer { withExtendedLifetime(waiting) {} }
+            let fromWindow = try await resolveReady(fixture)
+            XCTAssertEqual(fromWindow.windowID, window.windowID)
+            await close(window)
+            let target = try await resolveReady(fixture)
+
+            try await assertSubmitRefused(fixture, fromWindow, .targetChanged)
+            try await assertSubmitRefused(fixture, copy(target, appEpoch: UUID()), .epochMismatch)
+            try await assertSubmitRefused(fixture, copy(target, persistentBindingGeneration: UUID()), .targetChanged)
+            let transition = try XCTUnwrap(UInt64(target.bindingTransitionGeneration))
+            try await assertSubmitRefused(fixture, copy(target, bindingTransitionGeneration: transition + 1), .targetChanged)
+            try await assertSubmitRefused(fixture, copy(target, tabID: UUID()), .targetChanged)
+            try await assertSubmitRefused(fixture, copy(target, workspaceID: UUID()), .workspaceNotActive)
+
+            session.isMCPOriginated = true
+            try await assertSubmitRefused(fixture, target, .targetNotResident)
+            session.isMCPOriginated = false
+
+            let deletion = try AgentSessionDeletionRegistry.shared.beginDurableDeletion(sessionID: fixture.sessionID)
+            try await assertSubmitRefused(fixture, target, nil)
+            AgentSessionDeletionRegistry.shared.didFailDurableDeletion(deletion)
+
+            // A second live writer for one session leaves no owner to choose.
+            let rivalScope = AgentSessionRuntimeStore.shared.makeScope()
+            let rival = AgentTabSession(tabID: UUID())
+            rival.installPersistentSessionBinding(.init(
+                tabID: rival.tabID, sessionID: fixture.sessionID, workspaceID: UUID()
+            ))
+            rivalScope.installSession(rival)
+            try await assertResolveRefused(fixture, .ambiguousTarget)
+            try await assertSubmitRefused(fixture, target, .ambiguousTarget)
+            rivalScope.removeAllSessions()
+
+            let current = try await resolveReady(fixture)
+            XCTAssertEqual(current, target, "The refusals left the original target usable")
+        }
+
+        func testCanonicalTabChangesAreSeenWithNoWindowOpen() async throws {
+            let fixture = try await makeFixture()
+            let window = try await openWindow(fixture)
+            try installWaitingSession(fixture, in: window)
+            let waiting = try await waitForInstruction(fixture)
+            defer { withExtendedLifetime(waiting) {} }
+            await close(window)
+            let target = try await resolveReady(fixture)
+            let original = try await canonicalWorkspace(fixture)
+            let carrier = try XCTUnwrap(original.composeTabs.first { $0.id == fixture.tabID })
+
+            var removed = original
+            let placeholder = ComposeTabState(name: "Empty")
+            removed.composeTabs = [placeholder]
+            removed.activeComposeTabID = placeholder.id
+            var stashed = removed
+            stashed.stashedTabs.append(StashedTab(tab: carrier))
+            var duplicated = original
+            duplicated.composeTabs.append(ComposeTabState(name: "Copy", activeAgentSessionID: fixture.sessionID))
+            let cases: [(WorkspaceModel, Wire.Reason.Code)] = [
+                (removed, .targetChanged), (stashed, .targetChanged), (duplicated, .ambiguousTarget)
+            ]
+            for (changed, code) in cases {
+                try await replace(changed, in: fixture)
+                try await assertResolveRefused(fixture, code)
+                try await assertSubmitRefused(fixture, target, code)
+                try await replace(original, in: fixture)
+                let current = try await resolveReady(fixture)
+                XCTAssertEqual(current, target)
+            }
+
+            try await create(rivalWorkspace(fixture), in: fixture)
+            try await assertResolveRefused(fixture, .ambiguousTarget)
+            try await assertSubmitRefused(fixture, target, .ambiguousTarget)
+        }
+
+        func testClaimByAnotherWorkspaceDuringSendWithdrawsTheMessage() async throws {
+            let fixture = try await makeFixture()
+            let window = try await openWindow(fixture)
+            try installWaitingSession(fixture, in: window)
+            let session = try fixture.liveSession()
+            let waiting = try await waitForInstruction(fixture)
+            defer { withExtendedLifetime(waiting) {} }
+            let waitID = session.instructionWaitID
+            await close(window)
+            let target = try await resolveReady(fixture)
+            let rows = session.items.map(\.id)
+
+            // Hold the send after its row is published, then change ownership underneath it.
+            let ticket = session.codexDispatchSerialGate.issueTicket()
+            defer { session.codexDispatchSerialGate.finish(ticket) }
+            let text = "must not arrive"
+            let submission = Task { @MainActor in
+                await fixture.service.handle(.submit(id: UUID(), target: target, text: text))
+            }
+            try await waitForRow(text, in: session)
+            try await create(rivalWorkspace(fixture), in: fixture)
+            session.codexDispatchSerialGate.finish(ticket)
+
+            let reply = await submission.value
+            guard case let .receipt(_, .error, false, false, false, _, _, reason?) = reply else {
+                return XCTFail("Expected the send to be withdrawn, got \(reply)")
+            }
+            XCTAssertEqual(reason.code, .outcomeUnknown)
+            XCTAssertEqual(session.items.map(\.id), rows)
+            XCTAssertEqual(session.instructionWaitID, waitID)
+            XCTAssertNotNil(session.instructionContinuation, "The provider is still waiting for its next instruction")
+        }
+
+        /// A queued interrupt waits for running tools, then interrupts Claude, then sends. Losing the
+        /// target in either wait stops the message, and losing it in the first leaves the turn alone.
+        func testClaimByAnotherWorkspaceStopsAQueuedClaudeInterrupt() async throws {
+            enum Claim: CaseIterable { case never, duringToolWait, duringInterrupt }
+            for claim in Claim.allCases {
+                let controller = MonitorFakeNativeController()
+                let interruptGate = AgentRepromptStartGate()
+                defer { Task { await interruptGate.release() } }
+                await controller.setTurnInFlight(true)
+                await controller.setInterruptSuspension { _ = await interruptGate.wait() }
+                let fixture = try await makeFixture()
+                let window = try await openWindow(fixture, claudeController: controller)
+                try installWaitingSession(fixture, in: window, agent: .claudeCode)
+                let session = try fixture.liveSession()
+                let runID = try XCTUnwrap(session.runID)
+                let ownership = try XCTUnwrap(session.activeRunOwnership)
+                await close(window)
+                let target = try await resolveReady(fixture)
+
+                let tools = try fixture.liveHost().route.toolExecutionRuntime
+                let toolID = UUID()
+                tools.registerToolExecution(
+                    executionID: toolID, runID: runID, connectionID: nil, toolName: "read_file", cancel: {}
+                )
+                defer { tools.unregisterToolExecution(executionID: toolID, countAsEnded: false) }
+                let text = "interrupt with claim \(claim)"
+                let reply = await fixture.service.handle(.submit(id: UUID(), target: target, text: text))
+                guard case .receipt(_, .queued, true, false, false, _?, target, nil) = reply else {
+                    return XCTFail("Expected a queued interrupt for \(claim), got \(reply)")
+                }
+                try await AsyncTestWait.waitUntil("interrupt queued behind the running tool") {
+                    session.claudeSteeringFlushTask != nil
+                }
+                let flush = try XCTUnwrap(session.claudeSteeringFlushTask)
+                XCTAssertEqual(session.pendingClaudeSteeringInstructions.count, 1, "\(claim)")
+
+                if claim == .duringToolWait { try await create(rivalWorkspace(fixture), in: fixture) }
+                tools.unregisterToolExecution(executionID: toolID, countAsEnded: false)
+                if claim == .duringInterrupt {
+                    try await AsyncTestWait.waitUntil("Claude received the interrupt") {
+                        await !controller.inputBoundaryCalls.isEmpty
+                    }
+                    try await create(rivalWorkspace(fixture), in: fixture)
+                }
+                await interruptGate.release()
+                await flush.task.value
+
+                let expected = switch claim {
+                case .never: ["interrupt:interrupt", "send"]
+                case .duringToolWait: [String]()
+                case .duringInterrupt: ["interrupt:interrupt"]
+                }
+                let calls = await controller.inputBoundaryCalls
+                XCTAssertEqual(calls, expected, "\(claim)")
+                let sent = await controller.sentMessages
+                XCTAssertEqual(sent.count(where: { $0.contains(text) }), claim == .never ? 1 : 0, "\(claim)")
+                XCTAssertTrue(session.pendingClaudeSteeringInstructions.isEmpty, "\(claim)")
+                XCTAssertNil(session.claudeSteeringFlushTask, "\(claim)")
+                XCTAssertEqual(session.activeRunOwnership, ownership, "\(claim)")
+                XCTAssertEqual(session.draftText, "", "A refused send never becomes the user's draft")
+            }
+        }
+
+        /// Codex holds a message it cannot steer until the running turn ends. Losing the target in that
+        /// wait drops only that message; losing it after the claim still stops it before Codex sees it.
+        func testClaimByAnotherWorkspaceStopsAQueuedCodexFollowUp() async throws {
+            enum Claim: CaseIterable { case never, duringQueueWait, duringDispatch }
+            for claim in Claim.allCases {
+                let fixture = try await makeFixture()
+                let window = try await openWindow(fixture)
+                try installWaitingSession(fixture, in: window)
+                let session = try fixture.liveSession()
+                await close(window)
+                let coordinator = try fixture.liveHost().codexCoordinator
+                let controller = try await installCodexController(in: session, coordinator: coordinator)
+                let ownership = try XCTUnwrap(session.activeRunOwnership)
+                let target = try await resolveReady(fixture)
+
+                let text = "follow up with claim \(claim)"
+                let reply = await fixture.service.handle(.submit(id: UUID(), target: target, text: text))
+                guard case .receipt(_, .queued, true, false, false, _?, target, nil) = reply else {
+                    return XCTFail("Expected a queued follow-up for \(claim), got \(reply)")
+                }
+                let queued = try XCTUnwrap(session.codexFallbackQueue.first)
+                XCTAssertEqual(session.codexFallbackQueue.count, 1, "\(claim)")
+                XCTAssertEqual(queued.fallbackReason, .activeWithoutAuthoritativeIdentity, "\(claim)")
+
+                let local = "typed in the app"
+                let dispatchGate = TestReleaseFence(name: "Codex dispatch")
+                defer { dispatchGate.release() }
+                switch claim {
+                case .never: break
+                case .duringQueueWait:
+                    let outcome = await coordinator.test_sendCodexNativeMessage(
+                        session: session, ownership: ownership, text: local, attachments: []
+                    )
+                    guard case .queuedFallback = outcome else {
+                        return XCTFail("Expected the local message to queue behind it, got \(outcome)")
+                    }
+                    try await create(rivalWorkspace(fixture), in: fixture)
+                case .duringDispatch:
+                    controller.setTurnPermissionPreparationGate(dispatchGate)
+                }
+                session.codexNeedsReconnect = false
+                let drain = Task { @MainActor in
+                    await coordinator.test_dispatchCodexFallbackHead(
+                        session: session, expectedQueueID: queued.id, beginsSuccessorAttempt: false
+                    )
+                }
+                if claim == .duringDispatch {
+                    let entered = await dispatchGate.waitUntilEntered()
+                    XCTAssertTrue(entered)
+                    XCTAssertEqual(session.codexFallbackDispatchInFlight?.id, queued.id)
+                    try await create(rivalWorkspace(fixture), in: fixture)
+                    dispatchGate.release()
+                }
+                _ = await drain.value
+
+                let started = controller.startedTurns
+                XCTAssertEqual(started.count(where: { $0.contains(text) }), claim == .never ? 1 : 0, "\(claim)")
+                XCTAssertEqual(
+                    started.count(where: { $0.contains(local) }), claim == .duringQueueWait ? 1 : 0,
+                    "The user's own message still runs after the lost one is dropped: \(claim)"
+                )
+                XCTAssertTrue(controller.steeredTurns.isEmpty, "\(claim)")
+                XCTAssertTrue(session.codexFallbackQueue.isEmpty, "\(claim)")
+                XCTAssertEqual(session.activeRunOwnership, claim == .duringDispatch ? nil : ownership, "\(claim)")
+                XCTAssertEqual(session.draftText, "", "A refused send never becomes the user's draft")
+            }
+        }
+
+        // MARK: - Fixture
+
+        @MainActor
+        private final class Fixture {
+            let directory: URL
+            let runtime: MCPDomainRuntime
+            let transport: MCPService
+            let providers: AgentRunProviderComposition
+            let workspace: WorkspaceModel
+            let tabID: UUID
+            let sessionID: UUID
+            let service = AppDomainRuntimeComposition.makeAgentsMapDirectSendService()
+            var hosts: [ObjectIdentifier: AgentSessionRuntimeHost] = [:]
+            var host: AgentSessionRuntimeHost?
+            var session: AgentTabSession?
+
+            init(
+                directory: URL, runtime: MCPDomainRuntime, transport: MCPService, providers: AgentRunProviderComposition,
+                workspace: WorkspaceModel, tabID: UUID, sessionID: UUID
+            ) {
+                self.directory = directory
+                self.runtime = runtime
+                self.transport = transport
+                self.providers = providers
+                self.workspace = workspace
+                self.tabID = tabID
+                self.sessionID = sessionID
+            }
+
+            var authority: DomainWorkspaceAuthorityClient {
+                .init(store: runtime.workspaceStore, windowID: 0)
+            }
+
+            func liveSession() throws -> AgentTabSession {
+                try XCTUnwrap(session)
+            }
+
+            func liveHost() throws -> AgentSessionRuntimeHost {
+                try XCTUnwrap(host)
+            }
+
+            func lookup(sessionID: UUID? = nil, workspaceID: UUID? = nil, tabID: UUID? = nil) throws -> Wire.Lookup {
+                try JSONDecoder().decode(Wire.Lookup.self, from: JSONSerialization.data(withJSONObject: [
+                    "session_id": (sessionID ?? self.sessionID).uuidString,
+                    "workspace_id": (workspaceID ?? workspace.id).uuidString,
+                    "tab_id": (tabID ?? self.tabID).uuidString
+                ]))
+            }
+        }
+
+        private func makeDirectory() throws -> URL {
+            let directory = FileManager.default.temporaryDirectory
+                .appendingPathComponent("WindowlessDirectSend-\(UUID())", isDirectory: true)
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            return directory
+        }
+
+        private func makeFixture(
+            directory provided: URL? = nil, provider: AgentSessionLinkCapturingACPProvider? = nil
+        ) async throws -> Fixture {
+            let directory = try provided ?? makeDirectory()
+            let root = directory.appendingPathComponent("repo", isDirectory: true)
+            try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+            let runtime = MCPDomainRuntime(configuration: .init(
+                mode: .app, profileIdentifier: "windowless-direct-send-\(UUID())", storageDirectory: directory,
+                workspaceStorageDirectory: directory.appendingPathComponent("workspaces"),
+                eventDirectory: directory.appendingPathComponent("events"),
+                temporaryDirectory: directory.appendingPathComponent("tmp"), externalReloadInterval: nil
+            ))
+            let sessionID = UUID()
+            let tab = ComposeTabState(name: "Agent", activeAgentSessionID: sessionID)
+            var workspace = WorkspaceModel(
+                name: "Windowless", repoPaths: [root.path],
+                customStoragePath: directory.appendingPathComponent("workspace-storage", isDirectory: true)
+            )
+            workspace.composeTabs = [tab]
+            workspace.activeComposeTabID = tab.id
+            let transport = MCPService(
+                controller: ServerController(), hostBootstrapOperation: {},
+                controllerStartOperation: {}, controllerFullShutdownOperation: {}
+            )
+            let providers = AgentRunProviderComposition(
+                headless: { _, _ in preconditionFailure("unused") },
+                acp: { _, _ in provider },
+                controller: { try ACPAgentSessionController(provider: $0, runRequest: $1, allowsProviderProcessLaunchForTesting: true) }
+            )
+            let fixture = Fixture(
+                directory: directory, runtime: runtime, transport: transport, providers: providers,
+                workspace: workspace, tabID: tab.id, sessionID: sessionID
+            )
+
+            let previousAutoStart = GlobalSettingsStore.shared.mcpAutoStart()
+            GlobalSettingsStore.shared.setMCPAutoStart(false, commit: false)
+            // Blocks run newest first: windows, hosts, transport, runtime, then the files they used.
+            addTeardownBlock { @MainActor in
+                GlobalSettingsStore.shared.setMCPAutoStart(previousAutoStart, commit: false)
+                _ = await runtime.shutdown()
+                guard fixture.hosts.values.allSatisfy(\.scope.hasReleasedWriterClaims) else {
+                    return XCTFail("Writer claims still active. Preserving \(directory.path)")
+                }
+                try FileManager.default.removeItem(at: directory)
+            }
+            addTeardownBlock { await transport.fullShutdown() }
+            addTeardownBlock { @MainActor in
+                if let session = fixture.session {
+                    AgentSessionInteractionRuntime.cancelPendingInstruction(for: session)
+                }
+                let drains = fixture.hosts.values.filter { !$0.scope.hasReleasedWriterClaims }.map { $0.beginFinalShutdown() }
+                let outcomes = await AgentSessionHostDrainRuntime.shutdown(drains)
+                XCTAssertEqual(outcomes, Array(repeating: .released, count: drains.count))
+            }
+            try await runtime.start()
+            try await create(workspace, in: fixture)
+            return fixture
+        }
+
+        private func openWindow(
+            _ fixture: Fixture, toolsEnabled: Bool = true, claudeController: MonitorFakeNativeController? = nil
+        ) async throws -> WindowState {
+            let claudeFactory: ClaudeAgentModeCoordinator.ClaudeControllerFactory? = if let claudeController {
+                { _, _, _, _ in claudeController }
+            } else {
+                nil
+            }
+            let window = WindowState(
+                domainRuntime: fixture.runtime,
+                visibleAgentProviderResources: fixture.providers,
+                mcpTransport: fixture.transport,
+                visibleClaudeControllerFactory: claudeFactory
+            )
+            let backingWindow = NSWindow(contentRect: .zero, styleMask: [], backing: .buffered, defer: false)
+            window.nsWindow = backingWindow
+            WindowStatesManager.shared.registerWindowState(window)
+            addTeardownBlock { @MainActor in
+                let host = window.agentModeViewModel.runtimeHost
+                fixture.hosts[ObjectIdentifier(host)] = host
+                withExtendedLifetime(backingWindow) { window.nsWindow = nil }
+                if WindowStatesManager.shared.allWindows.contains(where: { $0 === window }) {
+                    WindowStatesManager.shared.unregisterWindowState(window)
+                    await window.tearDown()
+                }
+            }
+            let manager = window.workspaceManager
+            try await AsyncTestWait.waitUntil("project the canonical workspace") {
+                manager.workspace(withID: fixture.workspace.id) != nil
+            }
+            let switched = await manager.requestWorkspaceSwitch(
+                to: fixture.workspace, reason: "windowless-direct-send-test", silent: true
+            )
+            XCTAssertTrue(switched.didSwitch, "Production workspace switch did not complete: \(switched)")
+            let adopted = await window.agentModeViewModel.awaitWorkspaceRuntimeAdoption(expectedWorkspaceID: fixture.workspace.id)
+            XCTAssertTrue(adopted)
+            let host = window.agentModeViewModel.runtimeHost
+            fixture.hosts[ObjectIdentifier(host)] = host
+            window.mcpServer.updateWindowToolsEnabled(toolsEnabled)
+            return window
+        }
+
+        /// The real close path, which leaves the project's host loaded.
+        private func close(_ window: WindowState) async {
+            await window.tearDown()
+            WindowStatesManager.shared.unregisterWindowState(window)
+            XCTAssertFalse(openWindowIDs().contains(window.windowID))
+        }
+
+        private func installWaitingSession(
+            _ fixture: Fixture, in window: WindowState, agent: AgentProviderKind = .codexExec
+        ) throws {
+            let model = window.agentModeViewModel
+            let host = model.runtimeHost
+            XCTAssertEqual(host.route.identity.kind, .independent)
+            let session = host.scope.makeSession(tabID: fixture.tabID)
+            session.installPersistentSessionBinding(.init(
+                tabID: fixture.tabID, sessionID: fixture.sessionID, workspaceID: fixture.workspace.id
+            ))
+            session.recordRestorationAuthoritative(.persistedPayloadApplied)
+            session.hasLoadedPersistedState = true
+            session.isMCPOriginated = false
+            session.selectedAgent = agent
+            session.installRunID(UUID())
+            _ = session.beginRunAttempt(source: "windowless-direct-send-fixture")
+            session.runState = .running
+            model.test_installLiveSession(session)
+            fixture.host = host
+            fixture.session = session
+        }
+
+        /// A running Codex thread whose turn has not been identified yet, so new input must queue.
+        private func installCodexController(
+            in session: AgentTabSession, coordinator: CodexAgentModeCoordinator
+        ) async throws -> MonitorFakeCodexController {
+            let controller = MonitorFakeCodexController(dispatches: MonitorCodexDispatchRecorder())
+            let thread = try await controller.startOrResume(
+                existing: nil, baseInstructions: "", model: nil, reasoningEffort: nil, serviceTier: nil
+            )
+            session.codexController = controller
+            session.codexConversationID = thread.conversationID
+            // The fake has no MCP connection. Codex keeps such a controller only while its turn runs.
+            session.codexNeedsReconnect = true
+            session.codexControllerFeatureState = .init(
+                computerUseEnabled: false,
+                goalSupportEnabled: CodexGoalSupport.isEnabled,
+                reasoningSummariesEnabled: CodexReasoningSummaries.isEnabled,
+                memoriesEnabled: CodexMemories.isEnabled,
+                capabilities: coordinator.codexCapabilitiesForLaunch(session.isMCPRelated)
+            )
+            session.codexControllerWorkspacePaths = try coordinator.runtimeWorkspacePathsProvider(session)
+            session.codexControllerPermissionProfile = session.permissionProfile
+            session.codexControllerTaskLabelKind = session.mcpControlContext?.taskLabelKind
+            return controller
+        }
+
+        private func waitForInstruction(_ fixture: Fixture) async throws -> Task<UserInstructionResponse, Error> {
+            let session = try fixture.liveSession()
+            let executor = try XCTUnwrap(fixture.liveHost().scope.linkExecution)
+            let task: Task<UserInstructionResponse, Error> = Task { @MainActor in
+                try await withCheckedThrowingContinuation {
+                    installInstructionWaitForTest(session: session, runtime: executor, continuation: $0)
+                    session.runState = .waitingForUser
+                }
+            }
+            try await AsyncTestWait.waitUntil("instruction wait installed") { session.instructionContinuation != nil }
+            return task
+        }
+
+        private func waitForRow(_ text: String, in session: AgentTabSession) async throws {
+            try await AsyncTestWait.waitUntil("send published its row") {
+                session.items.contains { $0.kind == .user && $0.text == text }
+            }
+        }
+
+        /// The scripted provider never calls back, so acknowledge its routing here.
+        private func routeScriptedProvider(_ session: AgentTabSession) async throws {
+            let runID = try XCTUnwrap(session.runID)
+            let controller = try XCTUnwrap(session.acpController)
+            let controllerHost = await controller.hostForRoutingHandoff(expectedRunID: runID)
+            let appHost = try XCTUnwrap(controllerHost as? ACPAgentSessionAppHost)
+            var captured: MCPRunRoutingCleanupReceipt?
+            try await AsyncTestWait.waitUntil("provider routing receipt") {
+                captured = appHost.test_originatingRoutingCleanupReceipt()
+                return captured != nil
+            }
+            let generation = try XCTUnwrap(captured?.routingWaitGeneration)
+            await MCPRoutingWaiter.notifyRouted(runID: runID, generation: generation)
+        }
+
+        private func writer(_ fixture: Fixture) throws -> AgentSessionRuntimeStore.Writer {
+            guard case let .unique(writer) = AgentSessionRuntimeStore.shared.resolveWriter(
+                sessionID: fixture.sessionID, expectedWorkspaceID: fixture.workspace.id
+            ) else { throw CocoaError(.featureUnsupported) }
+            return writer
+        }
+
+        private func openWindowIDs() -> [Int] {
+            WindowStatesManager.shared.allWindows.map(\.windowID)
+        }
+
+        // MARK: - Canonical edits
+
+        private func create(_ workspace: WorkspaceModel, in fixture: Fixture) async throws {
+            let outcome = try await fixture.authority.create(
+                workspace, fileURL: CanonicalSavedWorkspaceFixture.documentURL(for: workspace)
+            )
+            XCTAssertEqual(outcome.disposition, .applied, outcome.diagnostic ?? "")
+        }
+
+        private func canonicalWorkspace(_ fixture: Fixture) async throws -> WorkspaceModel {
+            let snapshot = await fixture.authority.canonicalWorkspaceSnapshot(fixture.workspace.id)
+            return try WorkspaceModel.sessionWorkspace(from: XCTUnwrap(snapshot).document)
+        }
+
+        private func replace(_ workspace: WorkspaceModel, in fixture: Fixture) async throws {
+            let captured = await fixture.authority.canonicalWorkspaceSnapshot(workspace.id)
+            let snapshot = try XCTUnwrap(captured)
+            let outcome = try await fixture.authority.replaceWorking(
+                workspace, fileURL: snapshot.document.fileURL,
+                expectedWorkspaceRevision: snapshot.revisions.workingRevision
+            )
+            XCTAssertEqual(outcome.disposition, .applied, outcome.diagnostic ?? "")
+        }
+
+        private func rivalWorkspace(_ fixture: Fixture) -> WorkspaceModel {
+            let tab = ComposeTabState(name: "Rival", activeAgentSessionID: fixture.sessionID)
+            var rival = WorkspaceModel(
+                name: "Rival", repoPaths: [],
+                customStoragePath: fixture.directory.appendingPathComponent("rival", isDirectory: true)
+            )
+            rival.composeTabs = [tab]
+            rival.activeComposeTabID = tab.id
+            return rival
+        }
+
+        // MARK: - Wire helpers
+
+        private func resolveReady(_ fixture: Fixture, line: UInt = #line) async throws -> Wire.Target {
+            let reply = try await fixture.service.handle(.resolve(fixture.lookup()))
+            guard case let .resolve(.ready, target?, nil) = reply else {
+                XCTFail("Expected a ready target, got \(reply)", line: line)
+                throw CocoaError(.featureUnsupported)
+            }
+            return target
+        }
+
+        private func assertResolveRefused(_ fixture: Fixture, _ code: Wire.Reason.Code, line: UInt = #line) async throws {
+            let reply = try await fixture.service.handle(.resolve(fixture.lookup()))
+            guard case let .resolve(.closedOrMissing, nil, reason?) = reply else {
+                return XCTFail("Expected a refused lookup, got \(reply)", line: line)
+            }
+            XCTAssertEqual(reason.code, code, line: line)
+        }
+
+        /// A refusal is definite: no row, no delivery, no window. A nil code accepts any reason.
+        private func assertSubmitRefused(
+            _ fixture: Fixture, _ target: Wire.Target, _ code: Wire.Reason.Code?, line: UInt = #line
+        ) async throws {
+            let session = try fixture.liveSession()
+            let rows = session.items.map(\.id)
+            let waitID = session.instructionWaitID
+            let windowIDs = openWindowIDs()
+            let reply = await fixture.service.handle(.submit(id: UUID(), target: target, text: "must not arrive"))
+            guard case let .receipt(_, .closedOrMissing, false, false, false, nil, nil, reason?) = reply else {
+                return XCTFail("Expected a refused send, got \(reply)", line: line)
+            }
+            if let code { XCTAssertEqual(reason.code, code, line: line) }
+            XCTAssertFalse(reason.acceptanceUnknown, line: line)
+            XCTAssertEqual(session.items.map(\.id), rows, line: line)
+            XCTAssertEqual(session.instructionWaitID, waitID, line: line)
+            XCTAssertEqual(openWindowIDs(), windowIDs, line: line)
+        }
+
+        private func isInProgress(_ reply: Wire.Response) -> Bool {
+            guard case let .receipt(_, .error, false, false, false, nil, nil, reason?) = reply else { return false }
+            return reason.code == .inProgress
+        }
+
+        private func copy(
+            _ target: Wire.Target, workspaceID: UUID? = nil, tabID: UUID? = nil, sessionID: UUID? = nil,
+            appEpoch: UUID? = nil, persistentBindingGeneration: UUID? = nil, bindingTransitionGeneration: UInt64? = nil
+        ) throws -> Wire.Target {
+            try .init(
+                windowID: target.windowID, workspaceID: workspaceID ?? target.workspaceID, tabID: tabID ?? target.tabID,
+                sessionID: sessionID ?? target.sessionID, appEpoch: appEpoch ?? target.appEpoch,
+                persistentBindingGeneration: persistentBindingGeneration ?? target.persistentBindingGeneration,
+                bindingTransitionGeneration: bindingTransitionGeneration
+                    ?? XCTUnwrap(UInt64(target.bindingTransitionGeneration))
+            )
+        }
+    }
+#endif

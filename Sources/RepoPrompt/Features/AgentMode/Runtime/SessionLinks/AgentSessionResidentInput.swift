@@ -1,0 +1,310 @@
+import Foundation
+import MCP
+import RepoPromptAgentRuntime
+import RepoPromptAIContracts
+import RepoPromptDomainRuntime
+import RepoPromptSettingsCore
+import RepoPromptShared
+
+// The one send step for client input to a session the app owns. An open window and a detached
+// host both arrive here after proving the target is theirs. This file never picks a target,
+// loads a session or opens a window.
+
+/// Holds no state. The runtime it wraps still owns admission, the transcript row and dispatch.
+@MainActor
+struct AgentSessionResidentInput {
+    let runtime: AgentSessionLinkExecutionRuntime
+
+    /// What the caller's surface owns. Everything else about a send is the same with or without a
+    /// window. Closures may be kept by the session's follow-up queue, so they must not retain it.
+    struct Context {
+        let environment: @MainActor () -> AgentSessionLinkExecutionRuntime.ManagedInputEnvironment?
+        let claimIdleTurn: @MainActor () -> AgentSessionComposerSubmitClaim?
+        /// Re-reads ownership that the synchronous target check cannot see. Nil when that check
+        /// is already complete.
+        var revalidate: (@MainActor () async -> Bool)?
+    }
+
+    enum Outcome {
+        case refused(AgentsMapDirectSend.Status, AgentsMapDirectSend.Reason.Code, legacy: String)
+        case active(AgentSessionLinkManagedSteerRoute, AgentSessionLinkManagedSteerOutcome, itemID: UUID?)
+        case idle(AgentSessionLinkSendTransactionOutcome, itemID: UUID?)
+    }
+
+    private func hasProtectedResidentPrompt(_ session: AgentTabSession) -> Bool {
+        session.pendingApplyEditsReview != nil || session.pendingWorktreeMergeReview != nil
+            || runtime.scope?.mcp.mcpPendingInteraction(for: session).map { $0.kind != .instruction } == true
+    }
+
+    private func hasDirectSendProtectedPrompt(_ session: AgentTabSession, includesHookGateOperation: Bool = true) -> Bool {
+        hasProtectedResidentPrompt(session)
+            || (includesHookGateOperation && session.hasActiveCodexHookGateOperation)
+            || !session.queuedUserInputRequests.isEmpty
+            || !session.queuedMCPElicitationRequests.isEmpty
+            || (session.runState == .waitingForUser && session.instructionContinuation == nil)
+    }
+
+    private func residentAdmission(
+        _ session: AgentTabSession, direct: Bool, draining: Bool = false
+    ) -> AgentSessionLinkSteerAdmission {
+        let readiness = AgentSessionLinkExecutionRuntime.agentSessionLinkDeliveryReadinessSnapshot(
+            session: session, endpointMatchesGrant: true, isClosing: false
+        )
+        let admission = AgentSessionLinkSteerAdmission.evaluate(
+            readiness: draining ? readiness.forDirectFollowUp : readiness,
+            runStateIsActive: session.runState.isActive, pendingPromptExists: false,
+            route: runtime.agentSessionLinkManagedSteerRoute(for: session)
+        )
+        guard direct, !draining, session.hasDirectFollowUps, session.selectedAgent.acpProviderID != nil else {
+            return admission
+        }
+        // A queued answer cannot run until the instruction wait ends.
+        if session.runState == .waitingForUser || session.directFollowUpQueueIsFull { return .blocked(.targetBusy) }
+        // The queue itself and the head's composer claim are expected while saving.
+        guard admission == .blocked(.targetBusy), !readiness.stopInProgress,
+              !readiness.isChangingExecutionLocation, !readiness.isPreparingInitialWorktree else { return admission }
+        return .steer(.acpQueued)
+    }
+
+    /// Why a direct send would be refused right now. Reads live state only.
+    func refusal(
+        for session: AgentTabSession
+    ) -> (AgentsMapDirectSend.Status, AgentsMapDirectSend.Reason.Code)? {
+        if hasDirectSendProtectedPrompt(session) {
+            return (.needsApproval, .protectedPrompt)
+        }
+        if session.isAwaitingWorkspaceAdoption {
+            return (.closedOrMissing, .targetUnavailable)
+        }
+        if session.subscriptionAccountBinding.blocksProviderOperations {
+            return (.busy, .notSendable)
+        }
+        if let refusal = AgentModeViewModel.agentsMapProviderRefusal(session.selectedAgent) { return refusal }
+        switch residentAdmission(session, direct: true) {
+        case .blocked(.providerSwitchUnconfirmed), .blocked(.providerHandoverNeedsReview):
+            return (.needsApproval, .providerReview)
+        case .blocked:
+            return (.busy, .notSendable)
+        default:
+            return nil
+        }
+    }
+
+    /// Settles one direct send into its wire receipt. The caller's ledger owns idempotency.
+    func submitDirectSend(
+        session: AgentTabSession, endpoint: DomainAgentSessionLinkEndpointIdentity,
+        incarnation: AgentsMapDirectSend.Target, requestID: UUID, text: String,
+        writer: AgentSessionRuntimeStore.Command, externalInputMetadata: AgentExternalInputMetadata,
+        context: Context, targetIsCurrent: @escaping @MainActor () -> Bool
+    ) async -> AgentsMapDirectSend.Response {
+        let frame = AgentModeViewModel.externalClientMessageFrame(text, context: externalInputMetadata.context)
+        guard let receipt = AgentSessionRuntimeStore.WriterReceipt(writer) else {
+            return AgentsMapDirectSendService.refusal(
+                .submit(id: requestID, target: incarnation, text: text), status: .closedOrMissing, code: .targetChanged
+            )
+        }
+        let outcome = await submit(
+            session: session, endpoint: endpoint, displayText: text, frame: frame,
+            workflow: nil, attachments: [], externalInputMetadata: externalInputMetadata,
+            originatingCommand: writer, context: context,
+            targetIsCurrent: { [weak session] in
+                guard let session else { return false }
+                return targetIsCurrent() && receipt.disposition(for: session) == .current
+            }
+        )
+
+        func result(
+            _ status: AgentsMapDirectSend.Status, reason: AgentsMapDirectSend.Reason? = nil,
+            itemID: UUID? = nil, admitted: Bool = false, accepted: Bool = false, persisted: Bool = false, dispatched: Bool = false
+        ) -> AgentsMapDirectSend.Response {
+            .receipt(
+                id: requestID, status: status, accepted: accepted, persisted: persisted, dispatched: dispatched,
+                transcriptItemID: itemID?.uuidString, target: admitted ? incarnation : nil, reason: reason
+            )
+        }
+
+        switch outcome {
+        case let .refused(status, code, _):
+            return result(status, reason: .init(code))
+        case let .active(_, .delivered(state), itemID):
+            switch state {
+            case .queuedFollowUp, .queuedInterrupt:
+                return result(.queued, itemID: itemID, admitted: true, accepted: true)
+            case .steered, .runStarted, .deliveredToWaitingInstruction:
+                return result(.sent, itemID: itemID, admitted: true, accepted: true, dispatched: true)
+            case .providerPromptWritten, .persisted, .runStartFailed:
+                return result(.error, reason: .init(.outcomeUnknown, acceptanceUnknown: true), itemID: itemID, admitted: true)
+            }
+        case .active(_, .notAccepted, nil):
+            return result(.busy, reason: .init(.notSendable))
+        case let .active(_, _, itemID):
+            // A steer with an appended row schedules the initial save. A withdrawal that only schedules
+            // its compensating save cannot prove the row never became durable.
+            return result(.error, reason: .init(.outcomeUnknown, acceptanceUnknown: true), itemID: itemID, admitted: true)
+        case let .idle(.delivered(delivery), _):
+            let status: AgentsMapDirectSend.Status
+            let reason: AgentsMapDirectSend.Reason?
+            switch delivery.physicalDispatch {
+            case .dispatched: (status, reason) = (.sent, nil)
+            case .queued: (status, reason) = (.queued, nil)
+            case .unconfirmed: (status, reason) = (.error, .init(.outcomeUnknown, acceptanceUnknown: true))
+            case .notAttempted, nil: (status, reason) = (.error, .init(.dispatchFailed))
+            }
+            return result(
+                status, reason: reason, itemID: delivery.targetItemID, admitted: true, accepted: true,
+                persisted: true, dispatched: status == .sent
+            )
+        case let .idle(.blocked(failure), itemID):
+            switch failure {
+            case .persistenceFailed: return result(.error, reason: .init(.persistenceFailed), admitted: true)
+            case .persistenceIndeterminate:
+                return result(.error, reason: .init(.outcomeUnknown, acceptanceUnknown: true), itemID: itemID, admitted: true)
+            case .providerSwitchUnconfirmed, .providerHandoverDoesNotFit, .providerHandoverNeedsReview:
+                return result(.needsApproval, reason: .init(.providerReview))
+            default:
+                if !targetIsCurrent() || !writer.isCurrent {
+                    return result(.closedOrMissing, reason: .init(.targetChanged))
+                }
+                if hasDirectSendProtectedPrompt(session) {
+                    return result(.needsApproval, reason: .init(.protectedPrompt))
+                }
+                return result(.busy, reason: .init(.notSendable))
+            }
+        }
+    }
+
+    func submit(
+        session: AgentTabSession, endpoint: DomainAgentSessionLinkEndpointIdentity, displayText: String,
+        frame: String, workflow: AgentWorkflowDefinition?, attachments: [AgentFileAttachment],
+        externalInputMetadata: AgentExternalInputMetadata?,
+        originatingCommand: AgentSessionRuntimeStore.Command?,
+        context: Context,
+        drainingDirectSend: Bool = false,
+        targetIsCurrent: @escaping @MainActor () -> Bool
+    ) async -> Outcome {
+        let busy = Outcome.refused(.busy, .notSendable, legacy: AgentModeViewModel.mcpResidentBusyError)
+        guard !session.isAwaitingWorkspaceAdoption else { return busy }
+        if let failure = session.restorationAdmissionFailureMessage {
+            return .refused(.closedOrMissing, .targetUnavailable, legacy: failure)
+        }
+        guard targetIsCurrent() else {
+            return .refused(.closedOrMissing, .targetChanged, legacy: AgentModeViewModel.mcpResidentTargetError)
+        }
+        do {
+            try AgentSessionMCPRuntime.requireSubscriptionAccountAdmission(session)
+        } catch let error as MCPError {
+            return .refused(.busy, .notSendable, legacy: error.localizedDescription)
+        } catch {
+            return busy
+        }
+        let protectedPrompt = originatingCommand == nil
+            ? hasProtectedResidentPrompt(session) : hasDirectSendProtectedPrompt(session)
+        guard !protectedPrompt else {
+            return .refused(.needsApproval, .protectedPrompt, legacy: AgentModeViewModel.mcpResidentProtectedError)
+        }
+        if originatingCommand != nil, let (status, code) = AgentModeViewModel.agentsMapProviderRefusal(session.selectedAgent) {
+            return .refused(status, code, legacy: AgentModeViewModel.mcpResidentBusyError)
+        }
+        let admission = residentAdmission(session, direct: originatingCommand != nil, draining: drainingDirectSend)
+        if !attachments.isEmpty {
+            guard case .idleTurn = admission else {
+                return .refused(.busy, .notSendable, legacy: "Wait for the current run to finish before sending attachments.")
+            }
+        }
+        let directSendFence: (@MainActor () -> Bool)? = if originatingCommand != nil {
+            { @MainActor [weak runtime = runtime, weak session] in
+                guard let runtime, let session else { return false }
+                // A first-turn launch installs its own hook gate even when there is no review.
+                // Actual pending reviews are always protected, including this launch's own review.
+                return targetIsCurrent()
+                    && !Self(runtime: runtime).hasDirectSendProtectedPrompt(session, includesHookGateOperation: false)
+            }
+        } else {
+            nil
+        }
+        if drainingDirectSend {
+            guard case .idleTurn = admission else { return busy }
+        } else if let originatingCommand, session.selectedAgent.acpProviderID != nil {
+            if admission == .steer(.acpQueued) {
+                guard let writer = AgentSessionRuntimeStore.WriterReceipt(originatingCommand) else { return busy }
+                let stop = AgentRunStartStopFence(session: session)
+                let provider = session.selectedAgent
+                let queued = session.enqueueDirectFollowUp { @MainActor [weak runtime = runtime, weak session] in
+                    guard await context.revalidate?() ?? true else { return }
+                    guard let runtime, let session, session.selectedAgent == provider,
+                          stop.permitsQueuedDelivery(to: session), targetIsCurrent(),
+                          writer.disposition(for: session) == .current,
+                          let command = runtime.admit(endpoint: endpoint),
+                          command.writer.session === session else { return }
+                    _ = await Self(runtime: runtime).submit(
+                        session: session, endpoint: endpoint, displayText: displayText, frame: frame,
+                        workflow: workflow, attachments: attachments, externalInputMetadata: externalInputMetadata,
+                        originatingCommand: command, context: context, drainingDirectSend: true,
+                        targetIsCurrent: targetIsCurrent
+                    )
+                }
+                guard queued else { return busy }
+                return .active(.acpQueued, .delivered(.queuedFollowUp), itemID: nil)
+            }
+        }
+        guard let environment = context.environment() else { return busy }
+        switch admission {
+        case let .blocked(failure):
+            switch failure {
+            case .providerSwitchUnconfirmed, .providerHandoverNeedsReview:
+                return .refused(
+                    .needsApproval, .providerReview,
+                    legacy: "Task input not submitted: provider switch pending. \(failure.message)"
+                )
+            default: return busy
+            }
+        case let .steer(route):
+            let sink = AgentSessionLinkManagedSteerSink()
+            let turn = AgentNoncomposerTurn(
+                endpoint: endpoint, providerText: frame, externalInputMetadata: externalInputMetadata, sink: sink
+            )
+            guard runtime.submitNoncomposerSteer(
+                tabID: session.tabID, session: session, displayText: displayText,
+                turn: turn, route: route, workflow: workflow,
+                environment: directSendFence.map { environment.requiring($0, revalidating: context.revalidate) } ?? environment,
+                originatingCommand: originatingCommand
+            ) else { return busy }
+            // A CLI timeout ends response waiting, not the app's in-flight reservation.
+            let outcome = await sink.awaitOutcome(
+                timeoutSeconds: originatingCommand == nil
+                    ? AgentSessionLinkExecutionRuntime.agentSessionLinkManagedSteerOutcomeTimeoutSeconds : nil
+            )
+            return .active(route, outcome, itemID: sink.appendedItemID)
+        case .idleTurn:
+            guard let claim = context.claimIdleTurn() else { return busy }
+            let stopFence = AgentRunStartStopFence(session: session)
+            let payload = AgentSessionLinkMessageEnvelope.providerPayload(
+                envelope: frame, workflow: workflow,
+                housekeeping: (runtime.scope?.executableHost?.effectiveWorkflowRouteToolSupport ?? .unrestricted)
+                    .workflowHousekeeping(enabled: environment.settings.showBuiltInWorkflowCleanupGuidance())
+            )
+            var itemID: UUID?
+            let outcome = await runtime.persistAndStartNoncomposerTurn(
+                session: session, tabID: session.tabID, workspaceID: endpoint.workspaceID,
+                claim: claim, displayText: displayText, providerMessage: payload, workflow: workflow,
+                attribution: nil, externalInputMetadata: externalInputMetadata, stopFence: stopFence,
+                attachments: attachments,
+                revalidateBeforeDispatch: context.revalidate.map { revalidate in
+                    { guard await revalidate() else { throw AgentHostWorkspaceResources.Failure.contextChanged } }
+                },
+                prePersistIsCurrent: directSendFence,
+                noteAppended: { itemID = $0 }
+            ) {
+                guard targetIsCurrent(), directSendFence?() ?? true,
+                      runtime.composerSubmitClaimIsCurrent(claim), stopFence.permitsStart(of: session) else { return false }
+                let readiness = AgentSessionLinkExecutionRuntime.agentSessionLinkDeliveryReadinessSnapshot(
+                    session: session, endpointMatchesGrant: true, isClosing: false,
+                    ignoresComposerSubmissionInFlight: true,
+                    ignoresProviderSwitchStalenessAfterAcceptance: true
+                )
+                return AgentSessionLinkDeliveryReadiness.failure(snapshot: drainingDirectSend ? readiness.forDirectFollowUp : readiness) == nil
+            }
+            return .idle(outcome, itemID: itemID)
+        }
+    }
+}

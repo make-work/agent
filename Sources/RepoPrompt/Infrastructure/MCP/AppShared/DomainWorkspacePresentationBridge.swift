@@ -74,6 +74,12 @@ struct DomainWorkspaceAuthorityClient {
         await store.canonicalWorkspaceSnapshot(workspaceID)
     }
 
+    func agentCarrierPlacement(
+        _ context: DomainContextIdentity, sessionID: UUID
+    ) async -> (placement: DomainAgentCarrierPlacement, workspaceRevision: UInt64)? {
+        await store.agentCarrierPlacement(context, sessionID: sessionID)
+    }
+
     func withCanonicalWorkspacePublication(
         _ workspaceID: UUID,
         validate: @Sendable () async -> Bool,

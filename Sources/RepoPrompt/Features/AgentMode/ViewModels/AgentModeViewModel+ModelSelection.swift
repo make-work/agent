@@ -603,7 +603,10 @@ extension AgentModeViewModel {
         publishDerivedTranscriptState(for: session)
     }
 
+    /// Window close and project switch both leave through here, while the window's own tools
+    /// setting is still installed.
     func detachRunPresentation() {
+        runtimeHost.workspaceActivation?.recordDepartingWindow(toolsEnabled: mcpServer?.windowToolsEnabled == true)
         for attachment in runPresentationAttachments.values {
             runtimeSessionStore.presentation.detach(attachment)
         }

@@ -875,8 +875,13 @@ final class AgentModeRunService {
                     session, steering.skipsSlashExpansion, admitsPreparation
                 )
                 guard ownsFlush() else { return }
+                // A queued direct send can lose its target during the waits above. Ask the owner
+                // before anything interrupts the current turn, then re-prove this flush and its head.
+                let targetIsOwned = await steering.runtimeInputAdmission?.externalInputFence?.revalidate?() ?? true
+                guard ownsFlush() else { return }
+                let ownershipLost = !targetIsOwned && session.pendingClaudeSteeringInstructions.first?.id == steering.id
                 if steering.runtimeInputAdmission != nil,
-                   steering.runtimeInputAdmission?.isCurrent() == false || !augmentedSteeringText.dispatchIsCurrent()
+                   ownershipLost || steering.runtimeInputAdmission?.isCurrent() == false || !augmentedSteeringText.dispatchIsCurrent()
                 {
                     restoreQueuedClaudeSteeringDrafts(tabID: tabID, session: session, strategy: .prependAlways, matching: { $0.id == steering.id })
                     if !session.pendingNonCodexUserInputTokenQueue.isEmpty { session.pendingNonCodexUserInputTokenQueue.removeFirst() }
@@ -918,7 +923,10 @@ final class AgentModeRunService {
                     providerLaunchInput: augmentedSteeringText.providerLaunchInput,
                     inputResourcesAreCurrent: {
                         augmentedSteeringText.dispatchIsCurrent() && steering.runtimeInputAdmission?.isCurrent() != false
-                    }, validateInputResources: augmentedSteeringText.validateResources
+                    }, validateInputResources: {
+                        guard await augmentedSteeringText.validateResources?() ?? true else { return false }
+                        return await steering.runtimeInputAdmission?.externalInputFence?.revalidate?() ?? true
+                    }
                 )
                 steeringDebugLog("[AgentRunSteeringWake] Claude flush send completed id=\(steering.id) tab=\(tabID) runID=\(runID) attempt=\(runAttemptID) outcome=\(String(describing: sendOutcome))")
                 @MainActor func recoverDetachedInput() {

@@ -95,6 +95,34 @@ package struct DomainProtectedAgentIdentity: Codable, Equatable, Hashable, Senda
     package var requiresProtection: Bool {
         activeAgentSessionID != nil || isPinned
     }
+
+    package func claims(tabID: UUID, orSession sessionID: UUID) -> Bool {
+        self.tabID == tabID || activeAgentSessionID == sessionID
+    }
+}
+
+/// Where a document places one session. A stash or a second claim on either ID is a competing
+/// owner, so it is never resolved by picking the open tab.
+// swiftformat:disable:next redundantSendable
+package enum DomainAgentCarrierPlacement: Equatable, Sendable {
+    case openTab
+    case ambiguous
+    case absent
+
+    package init(tabID: UUID, sessionID: UUID, claims: [DomainProtectedAgentIdentity]) {
+        let matches = claims.filter { $0.claims(tabID: tabID, orSession: sessionID) }
+        guard matches.count <= 1 else {
+            self = .ambiguous
+            return
+        }
+        guard let match = matches.first, match.location == .composed,
+              match.tabID == tabID, match.activeAgentSessionID == sessionID
+        else {
+            self = .absent
+            return
+        }
+        self = .openTab
+    }
 }
 
 package struct DomainContextMetadata: Codable, Equatable {
