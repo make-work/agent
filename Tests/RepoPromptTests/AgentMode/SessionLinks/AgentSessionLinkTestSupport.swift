@@ -395,7 +395,8 @@ final class LifecycleNoopCodexController: CodexSessionControllerTurnDispatchTest
             runtimeStatus: snapshotRuntimeStatus,
             currentTurnID: nil,
             activeTurnIDs: [],
-            latestTurnStatus: snapshotLatestTurnStatus
+            latestTurnStatus: snapshotLatestTurnStatus,
+            newestTurnStatus: snapshotLatestTurnStatus
         )
     }
 

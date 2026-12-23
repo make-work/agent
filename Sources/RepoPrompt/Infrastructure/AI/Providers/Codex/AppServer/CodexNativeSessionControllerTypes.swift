@@ -277,8 +277,9 @@ extension CodexSessionControlling {
     }
 
     /// Whether Codex reports that this thread has no turn or native tool running. Throws when the
-    /// thread cannot be read, which is never evidence that it is idle.
+    /// thread cannot be read, which is never evidence that it is idle. All reads share `timeout`.
     func isVerifiedIdle(timeout: TimeInterval) async throws -> Bool {
+        let deadline = ProcessInfo.processInfo.systemUptime + timeout
         let snapshot = try await readThreadSnapshot(includeTurns: false, timeout: timeout)
         guard !snapshot.hasActiveTurn else { return false }
         switch snapshot.runtimeStatus {
@@ -286,11 +287,13 @@ extension CodexSessionControlling {
             break
         case .systemError:
             // Codex also reports this for errors that leave the turn running, such as a rejected
-            // steer, and then lists the live turn as interrupted. Only a latest turn that failed or
+            // steer, and then lists the live turn as interrupted. Only a newest turn that failed or
             // completed proves that nothing is running.
-            let latest = try await readThreadSnapshot(includeTurns: true, timeout: timeout)
-            guard latest.runtimeStatus == .systemError, !latest.hasActiveTurn,
-                  latest.latestTurnStatus == .failed || latest.latestTurnStatus == .completed
+            let remaining = deadline - ProcessInfo.processInfo.systemUptime
+            guard remaining > 0 else { return false }
+            let detail = try await readThreadSnapshot(includeTurns: true, timeout: remaining)
+            guard detail.runtimeStatus == .systemError, !detail.hasActiveTurn,
+                  detail.newestTurnStatus == .failed || detail.newestTurnStatus == .completed
             else { return false }
         case .active, .unknown:
             return false
@@ -613,6 +616,9 @@ extension CodexNativeSessionController {
         /// Identifier paired with `latestTurnStatus`; this is the last terminal turn, not an active turn.
         let latestTerminalTurnID: String?
         let latestTurnStatus: TurnStatus?
+        /// Terminal status of the newest turn itself. Unlike `latestTurnStatus`, this never falls
+        /// back to an older turn: nil means the newest turn is running, unreadable or absent.
+        let newestTurnStatus: TurnStatus?
         let latestTurnFailure: TurnFailure?
         let activeToolItems: [ToolItemObservation]
         let hasAuthoritativeActiveTurnItems: Bool
@@ -628,6 +634,7 @@ extension CodexNativeSessionController {
             hasCompleteTurnMetadata: Bool = true,
             latestTerminalTurnID: String? = nil,
             latestTurnStatus: TurnStatus?,
+            newestTurnStatus: TurnStatus? = nil,
             latestTurnFailure: TurnFailure? = nil,
             activeToolItems: [ToolItemObservation] = [],
             hasAuthoritativeActiveTurnItems: Bool = false
@@ -642,6 +649,7 @@ extension CodexNativeSessionController {
             self.hasCompleteTurnMetadata = hasCompleteTurnMetadata
             self.latestTerminalTurnID = latestTerminalTurnID
             self.latestTurnStatus = latestTurnStatus
+            self.newestTurnStatus = newestTurnStatus
             self.latestTurnFailure = latestTurnFailure
             self.activeToolItems = activeToolItems
             self.hasAuthoritativeActiveTurnItems = hasAuthoritativeActiveTurnItems
