@@ -348,7 +348,7 @@ Now begin. \(variant == .cli ? "First run `rpce-cli -e 'windows'` to find the co
 		let toolDesc = variant == .cli ? "rpce-cli commands" : "RepoPrompt MCP tools"
 
 		return """
-\(frontmatter(name: "rp-investigate", description: "Deep investigation with \(toolDesc): tools gather evidence, follow-up reasoning synthesizes selected context", variant: variant))
+\(frontmatter(id: .investigate, description: "Deep investigation with \(toolDesc): tools gather evidence, follow-up reasoning synthesizes selected context", variant: variant))
 
 # Deep Investigation Mode\(suffix)
 

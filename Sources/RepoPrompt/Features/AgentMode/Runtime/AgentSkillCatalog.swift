@@ -1,5 +1,6 @@
 import Foundation
 import RepoPromptAIContracts
+import RepoPromptShared
 import RepoPromptWorkspaceContext
 
 struct AgentSkillDefinition: Equatable, Hashable, Identifiable {
@@ -688,7 +689,7 @@ final class AgentSkillCatalog {
         }
 
         let description = frontmatter["description"]?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let variant = frontmatter["repoprompt_variant"]?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let variant = frontmatter["\(MCPFilesystemIdentity.current.managedSkillKeyPrefix)variant"]?.trimmingCharacters(in: .whitespacesAndNewlines)
         let stableID = "\(source.rawValue):\(commandName.lowercased()):\(fileURL.path)"
         return AgentSkillDefinition(
             id: stableID,

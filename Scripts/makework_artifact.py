@@ -30,12 +30,19 @@ def requirement(identifier):
 
 
 REQUIREMENT = requirement(BUNDLE)
+# The names packaging, signing and delivery share. The signing requirements above and the
+# Sparkle pins below are trust decisions and never derive from these.
+STAGE = 'RepoPrompt'
+EXECUTABLE = 'RepoPrompt'
+HELPER = 'repoprompt-mcp'
 BUILD = Path('.build/release')
-APP = BUILD / 'RepoPrompt.app'
+APP = BUILD / f'{STAGE}.app'
 # People see PRODUCT; installed copies and local tooling are located by FINAL, which must not change with it.
 PRODUCT = 'Minibrain Agent'
 FINAL = 'RepoPrompt CE.app'
-MANIFEST = 'RepoPrompt-artifact-manifest.json'
+CASK = 'make-work-agent'
+CASK_DESCRIPTION = 'RepoPrompt CE build for Apple Silicon'
+MANIFEST = f'{STAGE}-artifact-manifest.json'
 ZIP = 'MakeWork-signed.zip'
 DMG = 'MakeWork-Agent-arm64.dmg'
 DMG_ID = BUNDLE + '.dmg'
@@ -44,6 +51,23 @@ FLOOR = 44
 FEED = 'https://raw.githubusercontent.com/make-work/agent-updates/main/stable/appcast.xml'
 PUBLIC_KEY = 'yA5f285WxOqZNz9yHjx6tw0sSjO4jr9gXPVgqOsN6+U='
 MIN_OS = '14.0'
+# Product registrations in Info.plist that no build setting supplies.
+PLIST_IDENTITY = {
+    '__PRODUCT_NAME__': 'RepoPrompt CE',
+    '__URL_NAME__': 'com.pvncher.repoprompt.ce',
+    '__URL_SCHEME__': 'repoprompt-ce',
+    '__DOCUMENT_TYPE__': 'com.pvncher.repoprompt.ce.document',
+}
+
+
+def render_info_plist(template, fields):
+    """Render the reviewed template for packaging and for the staged-release comparison."""
+    text = template.read_text(encoding='utf-8')
+    for token, value in {**fields, **PLIST_IDENTITY}.items():
+        text = text.replace(token, value)
+    unresolved = sorted(set(re.findall('__[A-Z0-9_]+__', text)))
+    require(not unresolved, f'unresolved Info.plist fields: {unresolved}')
+    return text
 
 
 def build_number():
@@ -134,7 +158,7 @@ def identity(listing):
 
 
 def check_architectures(app):
-    for name in ('RepoPrompt', 'repoprompt-mcp'):
+    for name in (EXECUTABLE, HELPER):
         binary = app / 'Contents/MacOS' / name
         require(output('lipo', '-archs', binary).decode().split() == [ARCHS], f'{name} architectures')
 
@@ -146,7 +170,7 @@ def candidate(app):
     require(info['RepoPromptIdentityMigrationPhase'] == 'disabled' and not info['RepoPromptSentryDSN']
             and info['RepoPromptSigningMode'] == 'release-candidate-adhoc', 'candidate markers')
     run('codesign', '--verify', '--deep', '--strict', '--all-architectures', app)
-    for executable in (app, app / 'Contents/MacOS/repoprompt-mcp'):
+    for executable in (app, app / 'Contents/MacOS' / HELPER):
         for arch in ARCHS.split(','):
             details = subprocess.check_output(['codesign', '-dv', '--arch', arch, '--verbose=4', executable], stderr=subprocess.STDOUT)
             require(b'Signature=adhoc' in details.splitlines(), 'expected ad-hoc candidate')
@@ -155,7 +179,7 @@ def candidate(app):
     for path in app.rglob('*'):
         relative = path.relative_to(app).as_posix()
         require(path.name not in {'embedded.provisionprofile', 'RepoPromptIdentityAnchor'}, 'profile or anchor in stage')
-        if (path.is_symlink() or not path.is_file() or relative in {'Contents/MacOS/RepoPrompt', 'Contents/MacOS/repoprompt-mcp'}
+        if (path.is_symlink() or not path.is_file() or relative in {f'Contents/MacOS/{EXECUTABLE}', f'Contents/MacOS/{HELPER}'}
                 or relative.startswith(('Contents/Frameworks/Sparkle.framework/', 'Contents/Resources/BundledRuntimes/Codex/'))):
             continue
         with path.open('rb') as stream:
@@ -172,7 +196,7 @@ def distribution_modes(app):
         mode = path.stat().st_mode
         needed = 0o555 if path.is_dir() or mode & 0o111 else 0o444
         require(mode & needed == needed and not mode & 0o022, 'unsafe or private distribution permissions')
-    for name in ('RepoPrompt', 'repoprompt-mcp'):
+    for name in (EXECUTABLE, HELPER):
         require((app / 'Contents/MacOS' / name).stat().st_mode & 0o111 == 0o111, 'missing executable permissions')
 
 
@@ -187,7 +211,7 @@ def signed(app, selected=None):
     distribution_modes(app)
     run('codesign', '--verify', '--strict', '--deep', '--all-architectures', app)
     run('codesign', '--verify', '--strict', '--all-architectures', '-R=' + REQUIREMENT, app)
-    helper = app / 'Contents/MacOS/repoprompt-mcp'
+    helper = app / 'Contents/MacOS' / HELPER
     require(helper.is_file() and not helper.is_symlink(), 'invalid MCP helper')
     check_architectures(app)
     run('codesign', '--verify', '--strict', '--all-architectures', '-R=' + requirement('repoprompt-mcp'), helper)
@@ -245,7 +269,7 @@ def process(archive, commit, checksum, destination=None):
         require(digest(local) == checksum, 'stage digest')
         # Keep the outer temporary directory private. App directories inside it
         # must be traversable after installation even with a private caller umask.
-        run('python3', SCRIPTS / 'extract_staged_release.py', local, base, 'RepoPrompt', umask=0o022)
+        run('python3', SCRIPTS / 'extract_staged_release.py', local, base, STAGE, umask=0o022)
         env = dict(child_env(), REPOPROMPT_APPROVED_SOURCE_ROOT=str(ROOT), REPOPROMPT_RELEASE_SOURCE_ROOT=str(base),
                    RELEASE_COMMIT=commit)
         if destination is None:
@@ -399,13 +423,13 @@ def render_cask(directory, requested):
     receipt = json.loads((directory / 'receipt.json').read_bytes())
     sha = digest(directory / DMG)
     require(sha == receipt['dmg'], 'cask image digest')
-    return f"""cask "make-work-agent" do
+    return f"""cask "{CASK}" do
   version "{tag}"
   sha256 "{sha}"
 
   url "https://github.com/make-work/agent/releases/download/#{{version}}/{DMG}"
   name "{PRODUCT}"
-  desc "RepoPrompt CE build for Apple Silicon"
+  desc "{CASK_DESCRIPTION}"
   homepage "https://github.com/make-work/agent"
 
   auto_updates true
@@ -439,6 +463,8 @@ if __name__ == '__main__':
         print(build_number())
     elif command == 'policy':
         policy(plistlib.loads(Path(args[0]).read_bytes()))
+    elif command == 'render-plist':
+        Path(args[1]).write_text(render_info_plist(Path(args[0]), dict(field.split('=', 1) for field in args[2:])), encoding='utf-8')
     elif command == 'context':
         context(os.environ)
         reviewed(os.environ['RELEASE_COMMIT'])

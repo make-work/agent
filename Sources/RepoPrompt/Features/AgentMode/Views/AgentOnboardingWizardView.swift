@@ -1,5 +1,6 @@
 import RepoPromptDesignSystem
 import RepoPromptFileSystem
+import RepoPromptShared
 
 //
 //  AgentOnboardingWizardView.swift
@@ -721,25 +722,25 @@ private struct ContextBuilderStepView: View {
 
                 HStack(spacing: 12) {
                     WorkflowCard(
-                        command: "/rp-build",
+                        command: "/\(RepoPromptWorkflowID.build.commandName)",
                         title: "Build Features",
                         description: "Context builder gathers files, analysis model creates plan, then you implement directly",
                         color: .blue
                     )
                     WorkflowCard(
-                        command: "/rp-review",
+                        command: "/\(RepoPromptWorkflowID.review.commandName)",
                         title: "Code Reviews",
                         description: "Publishes git diffs alongside codebase context for reviews that understand what changed",
                         color: .green
                     )
                     WorkflowCard(
-                        command: "/rp-refactor",
+                        command: "/\(RepoPromptWorkflowID.refactor.commandName)",
                         title: "Refactor Code",
                         description: "Two-pass: analyze for opportunities, then plan implementation preserving behavior",
                         color: .orange
                     )
                     WorkflowCard(
-                        command: "/rp-investigate",
+                        command: "/\(RepoPromptWorkflowID.investigate.commandName)",
                         title: "Investigate Issues",
                         description: "Systematic exploration with evidence gathering until root cause is found",
                         color: .red
@@ -999,7 +1000,7 @@ private struct MCPSetupStepView: View {
                 MCPAdvantageRow(
                     icon: "terminal.fill",
                     title: "Workflow Skills",
-                    description: "Ready-made slash commands like /rp-build, /rp-review, and /rp-investigate \u{2014} deep context engineering pipelines your agents run directly.",
+                    description: "Ready-made slash commands like /\(RepoPromptWorkflowID.build.commandName), /\(RepoPromptWorkflowID.review.commandName), and /\(RepoPromptWorkflowID.investigate.commandName) \u{2014} deep context engineering pipelines your agents run directly.",
                     color: .purple
                 )
 

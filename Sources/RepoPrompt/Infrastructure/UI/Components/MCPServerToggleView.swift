@@ -2,6 +2,7 @@ import AppKit
 import Combine
 import RepoPromptDesignSystem
 import RepoPromptSettingsCore
+import RepoPromptShared
 import SwiftUI
 
 private struct MCPToolbarVisualState: Equatable {
@@ -892,7 +893,7 @@ struct MCPServerPopoverContent: View {
                 }
                 .buttonStyle(CustomButtonStyle())
                 .frame(minHeight: buttonMinHeight)
-                .hoverTooltip("Install /rp-investigate and /rp-build slash skills")
+                .hoverTooltip("Install /\(RepoPromptWorkflowID.investigate.commandName) and /\(RepoPromptWorkflowID.build.commandName) slash skills")
 
                 // Copy JSON (minimal)
                 Button(action: {

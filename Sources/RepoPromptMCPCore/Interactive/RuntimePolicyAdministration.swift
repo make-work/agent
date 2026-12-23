@@ -163,7 +163,7 @@ package enum RuntimePolicyAdministration {
     private static func makeRuntime() throws -> MCPDomainRuntime {
         let locations = AppProfileLocations.current
         let root = locations.applicationSupportRoot
-        let pathPolicy = locations.identity.buildFlavor == .debug
+        let pathPolicy = locations.identity.isolatesState
             ? AppMetadataPathPolicy(locations: locations, roots: [root]) : nil
         try pathPolicy?.acquireProfileAccess()
         return MCPDomainRuntime(configuration: DomainRuntimeConfiguration(
@@ -171,7 +171,7 @@ package enum RuntimePolicyAdministration {
             profileIdentifier: locations.profileIdentifier,
             storageDirectory: root,
             eventDirectory: root.appendingPathComponent("Events", isDirectory: true),
-            temporaryDirectory: MCPFilesystemIdentity.current.temporaryRootURL(),
+            temporaryDirectory: locations.identity.temporaryRootURL(),
             externalReloadInterval: nil,
             metadataPathPolicy: pathPolicy,
             durableReplacementGuard: .composeTabLoss { try pathPolicy?.validate($0) }
@@ -180,9 +180,9 @@ package enum RuntimePolicyAdministration {
 
     private static let usage = """
     Usage:
-      rpce-cli policy list
-      rpce-cli policy grant --principal-fingerprint <verified-identity-fingerprint> --operation <tool.action> [--operation ...] [--root <path>] [--provider <name>] [--expires-in <seconds>]
-      rpce-cli policy revoke --id <uuid>
+      \(MCPFilesystemIdentity.current.documentedCLICommandName) policy list
+      \(MCPFilesystemIdentity.current.documentedCLICommandName) policy grant --principal-fingerprint <verified-identity-fingerprint> --operation <tool.action> [--operation ...] [--root <path>] [--provider <name>] [--expires-in <seconds>]
+      \(MCPFilesystemIdentity.current.documentedCLICommandName) policy revoke --id <uuid>
     Policy administration requires interactive stdin and stderr TTYs; mutation commands require immediate confirmation.
     """
 }

@@ -68,7 +68,9 @@ public struct MCPFilesystemIdentity: Equatable, Sendable {
     }
 
     public var applicationSupportDirectoryName: String {
-        "RepoPrompt CE"
+        switch product {
+        case .repoPromptCE: "RepoPrompt CE"
+        }
     }
 
     /// Mutable session/settings state must not share the release app's files.
@@ -90,55 +92,55 @@ public struct MCPFilesystemIdentity: Equatable, Sendable {
     }
 
     public var stableWrapperConfigFileName: String {
-        switch buildFlavor {
-        case .debug:
+        switch (product, buildFlavor) {
+        case (.repoPromptCE, .debug):
             "discovery_debug.json"
-        case .release:
+        case (.repoPromptCE, .release):
             "discovery.json"
         }
     }
 
     public var networkConfigFileName: String {
-        switch buildFlavor {
-        case .debug:
+        switch (product, buildFlavor) {
+        case (.repoPromptCE, .debug):
             "mcp-config_debug.json"
-        case .release:
+        case (.repoPromptCE, .release):
             "mcp-config.json"
         }
     }
 
     public var routingStateFileName: String {
-        switch buildFlavor {
-        case .debug:
+        switch (product, buildFlavor) {
+        case (.repoPromptCE, .debug):
             "mcp-routing_debug.json"
-        case .release:
+        case (.repoPromptCE, .release):
             "mcp-routing.json"
         }
     }
 
     public var userSpaceCLIFileName: String {
-        switch buildFlavor {
-        case .debug:
+        switch (product, buildFlavor) {
+        case (.repoPromptCE, .debug):
             "repoprompt_ce_cli_debug"
-        case .release:
+        case (.repoPromptCE, .release):
             "repoprompt_ce_cli"
         }
     }
 
     public var pathCLICommandName: String {
-        switch buildFlavor {
-        case .debug:
+        switch (product, buildFlavor) {
+        case (.repoPromptCE, .debug):
             "rpce-cli-debug"
-        case .release:
+        case (.repoPromptCE, .release):
             "rpce-cli"
         }
     }
 
     public var claudeWrapperCommandName: String {
-        switch buildFlavor {
-        case .debug:
+        switch (product, buildFlavor) {
+        case (.repoPromptCE, .debug):
             "claude-rpce-debug"
-        case .release:
+        case (.repoPromptCE, .release):
             "claude-rpce"
         }
     }
@@ -196,9 +198,17 @@ public struct MCPFilesystemIdentity: Equatable, Sendable {
             .appendingPathComponent(routingStateFileName, isDirectory: false)
     }
 
+    /// User-space CLI directory relative to the home directory.
+    public var userSpaceCLIDirectoryName: String {
+        switch product {
+        case .repoPromptCE:
+            "RepoPrompt"
+        }
+    }
+
     public func userSpaceCLIURL(fileManager: FileManager = .default) -> URL {
         fileManager.homeDirectoryForCurrentUser
-            .appendingPathComponent("RepoPrompt", isDirectory: true)
+            .appendingPathComponent(userSpaceCLIDirectoryName, isDirectory: true)
             .appendingPathComponent(userSpaceCLIFileName, isDirectory: false)
     }
 }

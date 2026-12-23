@@ -121,23 +121,23 @@ final class WorkspaceCoreValueTypesTests: XCTestCase {
 
     func testWorkspaceLifecycleKindCollapsesLegacyFlags() {
         XCTAssertEqual(
-            WorkspaceLifecycleKind.classify(isEphemeral: false, isSavedWorkspace: true, repoPaths: ["/Users/dev/project"]),
+            classify(isEphemeral: false, isSavedWorkspace: true, repoPaths: ["/Users/dev/project"]),
             .saved
         )
         XCTAssertEqual(
-            WorkspaceLifecycleKind.classify(isEphemeral: true, isSavedWorkspace: true, repoPaths: ["/Users/dev/project"]),
+            classify(isEphemeral: true, isSavedWorkspace: true, repoPaths: ["/Users/dev/project"]),
             .scratch
         )
         XCTAssertEqual(
-            WorkspaceLifecycleKind.classify(isEphemeral: false, isSavedWorkspace: false, repoPaths: ["/Users/dev/project"]),
+            classify(isEphemeral: false, isSavedWorkspace: false, repoPaths: ["/Users/dev/project"]),
             .scratch
         )
         XCTAssertEqual(
-            WorkspaceLifecycleKind.classify(isEphemeral: false, isSavedWorkspace: nil, repoPaths: ["/tmp/scratch-repo"]),
+            classify(isEphemeral: false, isSavedWorkspace: nil, repoPaths: ["/tmp/scratch-repo"]),
             .scratch
         )
         XCTAssertEqual(
-            WorkspaceLifecycleKind.classify(
+            classify(
                 isEphemeral: false,
                 isSavedWorkspace: nil,
                 repoPaths: ["/Users/dev/.repoprompt-worktrees/repo/wt-1"]
@@ -145,12 +145,31 @@ final class WorkspaceCoreValueTypesTests: XCTestCase {
             .scratch
         )
         XCTAssertEqual(
-            WorkspaceLifecycleKind.classify(
+            classify(
                 isEphemeral: false,
                 isSavedWorkspace: true,
                 repoPaths: ["/Users/dev/.repoprompt-worktrees/repo/wt-1"]
             ),
             .saved
+        )
+        XCTAssertEqual(
+            WorkspaceLifecycleKind.classify(
+                isEphemeral: false,
+                isSavedWorkspace: nil,
+                repoPaths: ["/Users/dev/.repoprompt-worktrees/repo/wt-1"],
+                managedWorktreeContainers: []
+            ),
+            .saved,
+            "Only the containers the caller manages mark a worktree as scratch"
+        )
+    }
+
+    private func classify(isEphemeral: Bool, isSavedWorkspace: Bool?, repoPaths: [String]) -> WorkspaceLifecycleKind {
+        .classify(
+            isEphemeral: isEphemeral,
+            isSavedWorkspace: isSavedWorkspace,
+            repoPaths: repoPaths,
+            managedWorktreeContainers: [".repoprompt-worktrees"]
         )
     }
 }

@@ -8,6 +8,7 @@
 
 import Foundation
 import Logging
+import RepoPromptShared
 import ServiceLifecycle
 
 /// ServiceLifecycle service that runs interactive MCP mode.
@@ -23,7 +24,7 @@ package actor InteractiveMCPService: Service {
     package init(options: InteractiveOptions, logger: Logger? = nil) {
         self.options = options
         sessionToken = UUID().uuidString
-        clientName = "RepoPrompt CLI (Interactive)"
+        clientName = "\(MCPFilesystemIdentity.current.cliClientNamePrefix) (Interactive)"
         self.logger = logger ?? Logger(label: "mcp.interactive") { _ in
             SwiftLogNoOpLogHandler()
         }

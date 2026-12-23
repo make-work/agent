@@ -5,12 +5,13 @@ import Foundation
 import os
 import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
+import RepoPromptShared
 import UniformTypeIdentifiers
 
 // MARK: - Identifiers & Item Types
 
 enum SpotlightWindowItemID: Hashable {
-    static let prefix = "rpce.spotlight.v1."
+    static let prefix = MCPFilesystemIdentity.current.spotlightItemPrefix
     static let indexName = "OpenWindows"
 
     case window(sceneID: UUID, workspaceID: UUID)
@@ -46,7 +47,7 @@ enum SpotlightWindowItemID: Hashable {
 
     static func domainIdentifier(bundleIdentifier: String? = Bundle.main.bundleIdentifier) -> String {
         let trimmed = bundleIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let base = (trimmed?.isEmpty == false ? trimmed : nil) ?? "dev.minibrain.agent"
+        let base = (trimmed?.isEmpty == false ? trimmed : nil) ?? MCPFilesystemIdentity.current.releaseCounterpart.launchBundleIdentifier
         return "\(base).open-windows"
     }
 

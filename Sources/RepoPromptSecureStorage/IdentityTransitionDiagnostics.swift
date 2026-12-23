@@ -169,6 +169,10 @@ package final class IdentityTransitionDiagnostics: @unchecked Sendable {
         return ledger
     }
 
+    /// SecureStorage names its own ledger directory because it cannot import the product identity.
+    /// `Scripts/test_minibrain_identity.py` ties the value to that owner.
+    private static let applicationSupportDirectoryName = "RepoPrompt CE"
+
     private static func defaultFileURL(fileManager: FileManager = .default) -> URL? {
         guard let supportURL = fileManager.urls(
             for: .applicationSupportDirectory,
@@ -177,7 +181,7 @@ package final class IdentityTransitionDiagnostics: @unchecked Sendable {
             return nil
         }
         return supportURL
-            .appendingPathComponent("RepoPrompt CE", isDirectory: true)
+            .appendingPathComponent(applicationSupportDirectoryName, isDirectory: true)
             .appendingPathComponent("Diagnostics", isDirectory: true)
             .appendingPathComponent("identity-transition-v1.json", isDirectory: false)
     }

@@ -12,7 +12,7 @@ extension RepoPromptWorkflowPrompts {
 		let toolDesc = variant == .cli ? "rpce-cli" : "RepoPrompt MCP tools"
 
 		return """
-\(frontmatter(name: "rp-refactor", description: "Refactoring assistant using \(toolDesc) to analyze and improve code organization", variant: variant))
+\(frontmatter(id: .refactor, description: "Refactoring assistant using \(toolDesc) to analyze and improve code organization", variant: variant))
 
 # Refactoring Assistant\(suffix)
 
@@ -197,7 +197,7 @@ Take the plan and break it into **ordered work items**. Refactorings are usually
 
 ### Sequential steering loop
 
-Start a single agent and feed it work **one item at a time**. Refactorings usually compound — later items build on structures introduced in earlier ones — so steering keeps the relevant decisions in working memory, unlike `rp-orchestrate`'s fresh-per-item default.
+Start a single agent and feed it work **one item at a time**. Refactorings usually compound — later items build on structures introduced in earlier ones — so steering keeps the relevant decisions in working memory, unlike `\(RepoPromptWorkflowID.orchestrate.commandName)`'s fresh-per-item default.
 
 \(example(variant,
 	mcp: """

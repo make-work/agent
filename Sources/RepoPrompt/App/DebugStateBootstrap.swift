@@ -161,7 +161,7 @@ enum DebugStateBootstrap {
 
         var mappingsContextID: Int?
         var source: AppProfileLocations {
-            sourceOverride ?? AppProfileLocations(identity: .repoPromptCE(.release), homeDirectory: locations.homeDirectory)
+            sourceOverride ?? locations.releaseCounterpart
         }
 
         mutating func build() throws -> DebugStateSnapshot.Plan {

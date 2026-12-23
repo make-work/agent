@@ -327,7 +327,7 @@ package final actor ClaudeNativeProcessSessionController: NativeAgentRuntimeCont
         rawEventFileLoggingEnabled = host.isRawEventFileLoggingEnabled()
         rawEventLogFileURL = nil
         rawEventLogFileSessionID = nil
-        translator = ClaudeSDKNDJSONTranslator(enableDebugLogging: config.enableDebugLogging) { name in
+        translator = ClaudeSDKNDJSONTranslator(enableDebugLogging: config.enableDebugLogging, appendReasoningDebug: { host.appendReasoningDebug($0) }) { name in
             host.isRepoPromptToolName(name)
         }
         let stream = Self.makeEventsStream()

@@ -4,6 +4,7 @@ import Foundation
 import os
 import RepoPromptDomainRuntime
 import RepoPromptSettingsCore
+import RepoPromptShared
 import RepoPromptWorkspaceContext
 import RepoPromptWorkspaceCore
 import SwiftUI
@@ -50,7 +51,7 @@ enum WindowTitleFormatter {
         let resolved = candidates
             .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
             .first { !$0.isEmpty }
-        return resolved ?? "RepoPrompt CE"
+        return resolved ?? MCPFilesystemIdentity.current.productDisplayName
     }()
 
     static func compose(

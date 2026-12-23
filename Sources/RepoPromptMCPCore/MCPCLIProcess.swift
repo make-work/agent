@@ -33,7 +33,7 @@ private let enableSocketDebugLog: Bool = ProcessInfo.processInfo.environment["MC
 
 private let debugLogURL: URL = {
     let url = FileManager.default.homeDirectoryForCurrentUser
-        .appendingPathComponent("Library/Application Support/RepoPrompt CE/socket-proxy-debug.log")
+        .appendingPathComponent("Library/Application Support/\(MCPFilesystemIdentity.current.applicationSupportDirectoryName)/socket-proxy-debug.log")
     guard enableSocketDebugLog else { return url }
     // Create directory if needed
     try? FileManager.default.createDirectory(
@@ -474,7 +474,8 @@ enum SocketProxyError: Swift.Error, LocalizedError {
             return "Connection refused. RepoPrompt may be busy or restarting; try again."
         case let .appUnavailable(errno):
             let cause = String(cString: strerror(errno))
-            return "RepoPrompt CE's MCP socket is unavailable (\(cause)). Launch RepoPrompt CE, enable its MCP server, and reconnect your MCP client."
+            let name = MCPFilesystemIdentity.current.productDisplayName
+            return "\(name)'s MCP socket is unavailable (\(cause)). Launch \(name), enable its MCP server, and reconnect your MCP client."
         case let .writeFailed(errno):
             return "Write failed: \(errno)"
         case let .readFailed(errno):
@@ -3056,11 +3057,7 @@ package func stdinHasImmediateDisconnect() -> Bool {
 package func cliDisplayCommand() -> String {
     let invokedName = URL(fileURLWithPath: CommandLine.arguments.first ?? "").lastPathComponent
     if invokedName == "repoprompt-mcp" || invokedName.isEmpty {
-        #if DEBUG
-            return "rpce-cli-debug"
-        #else
-            return "rpce-cli"
-        #endif
+        return MCPFilesystemIdentity.current.pathCLICommandName
     }
     return invokedName
 }
@@ -3557,10 +3554,11 @@ func printVersion() {
     print("\(cliDisplayCommand()) (repoprompt-mcp) \(CLI_VERSION)")
 }
 
-private let repoPromptCEReleaseBundleIdentifier = "dev.minibrain.agent"
-private let repoPromptCEDebugBundleIdentifier = "com.repoprompt.ce.debug"
-
 func repoPromptLaunchArguments(executableURL: URL, flavor: MCPFilesystemIdentity.BuildFlavor) -> [String] {
+    repoPromptLaunchArguments(executableURL: executableURL, identity: .current.withBuildFlavor(flavor))
+}
+
+func repoPromptLaunchArguments(executableURL: URL, identity: MCPFilesystemIdentity) -> [String] {
     let appURL = executableURL
         .deletingLastPathComponent() // MacOS
         .deletingLastPathComponent() // Contents
@@ -3569,7 +3567,7 @@ func repoPromptLaunchArguments(executableURL: URL, flavor: MCPFilesystemIdentity
     if appURL.pathExtension == "app", FileManager.default.fileExists(atPath: appURL.path) {
         return [appURL.path]
     }
-    return ["-b", flavor == .debug ? repoPromptCEDebugBundleIdentifier : repoPromptCEReleaseBundleIdentifier]
+    return ["-b", identity.launchBundleIdentifier]
 }
 
 /// Launches the RepoPrompt app that contains this CLI, falling back to Launch Services.
@@ -3577,12 +3575,12 @@ func launchRepoPromptApp() {
     let executableURL = URL(fileURLWithPath: CommandLine.arguments[0]).resolvingSymlinksInPath()
     let process = Process()
     process.executableURL = URL(fileURLWithPath: "/usr/bin/open")
-    process.arguments = repoPromptLaunchArguments(executableURL: executableURL, flavor: MCPFilesystemIdentity.current.buildFlavor)
+    process.arguments = repoPromptLaunchArguments(executableURL: executableURL, identity: .current)
     do {
         try process.run()
         process.waitUntilExit()
     } catch {
-        fputs("Error: Failed to launch RepoPrompt CE app: \(error)\n", stderr)
+        fputs("Error: Failed to launch \(MCPFilesystemIdentity.current.productDisplayName) app: \(error)\n", stderr)
         exit(1)
     }
 }

@@ -9,7 +9,7 @@ extension RepoPromptWorkflowPrompts {
 		let toolDesc = variant == .cli ? "rpce-cli" : "RepoPrompt MCP tools"
 
 		return """
-\(frontmatter(name: "rp-reminder", description: "Reminder to use \(toolDesc)", variant: variant))
+\(frontmatter(id: .reminder, description: "Reminder to use \(toolDesc)", variant: variant))
 
 # RepoPrompt Tools Reminder\(suffix)
 

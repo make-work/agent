@@ -208,7 +208,7 @@ package struct GrokBuildACPAgentProvider: ACPAgentProvider {
             return URL(fileURLWithPath: cwd, isDirectory: true).standardizedFileURL.path
         }
         let url = FileManager.default.temporaryDirectory
-            .appendingPathComponent("RepoPromptGrokBuildACPPreflight", isDirectory: true)
+            .appendingPathComponent("\(RepoPromptMCPServerConfiguration.providerScratchDirectoryPrefix)GrokBuildACPPreflight", isDirectory: true)
         try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true, attributes: nil)
         return url.standardizedFileURL.path
     }

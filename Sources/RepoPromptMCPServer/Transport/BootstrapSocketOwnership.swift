@@ -5,7 +5,7 @@ import RepoPromptShared
 /// Retained ownership of one well-known UNIX-domain socket pathname.
 /// The same-directory lock descriptor remains held for the listener lifetime.
 package final class BootstrapSocketOwnership: @unchecked Sendable {
-    package static let boundIdentityRecordPrefix = "repoprompt-ce-socket-identity-v1"
+    package static let boundIdentityRecordPrefix = MCPFilesystemIdentity.current.socketOwnershipRecordPrefix
 
     package struct FileIdentity: Equatable {
         package let device: dev_t

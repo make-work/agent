@@ -1,5 +1,6 @@
 import Foundation
 import RepoPromptAIContracts
+import RepoPromptDomainRuntime
 import RepoPromptProcess
 
 /// Configuration for the OpenCode ACP agent provider.
@@ -26,13 +27,13 @@ package struct OpenCodeAgentConfig {
     }
 
     /// RepoPrompt-managed OpenCode mode for interactive Agent Mode. Keeps bash available.
-    package static let managedSessionModeID = "repoprompt_acp"
+    package static let managedSessionModeID = "\(RepoPromptMCPServerConfiguration.openCodeModePrefix)acp"
     /// RepoPrompt-managed OpenCode mode that disables approval prompts for the managed tool surface.
-    package static let managedFullAccessSessionModeID = "repoprompt_acp_full_access"
+    package static let managedFullAccessSessionModeID = "\(RepoPromptMCPServerConfiguration.openCodeModePrefix)acp_full_access"
     /// RepoPrompt-managed OpenCode mode for discovery/delegate headless paths. Denies native tools while preserving injected RepoPrompt MCP.
-    package static let managedHeadlessSessionModeID = "repoprompt_headless"
+    package static let managedHeadlessSessionModeID = "\(RepoPromptMCPServerConfiguration.openCodeModePrefix)headless"
     /// RepoPrompt-managed OpenCode mode for chat/Oracle prompt-only paths. Exposes no tools.
-    package static let managedNoToolsSessionModeID = "repoprompt_no_tools"
+    package static let managedNoToolsSessionModeID = "\(RepoPromptMCPServerConfiguration.openCodeModePrefix)no_tools"
 
     package let commandName: String
     package let additionalPathHints: [String]

@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptShared
 
 /// A unique, persistent identifier for the current *machine* (not per-user).
 /// The ID is written once to:
@@ -11,12 +12,12 @@ struct DeviceIdentity {
 
     private init() {
         let fm = FileManager.default
-        let baseDir = fm.urls(
+        let fileURL = fm.urls(
             for: .applicationSupportDirectory,
             in: .userDomainMask
         ).first!
-            .appendingPathComponent("com.repoprompt", isDirectory: true)
-        let fileURL = baseDir.appendingPathComponent("device-id")
+            .appendingPathComponent(MCPFilesystemIdentity.current.deviceIdentityRelativePath)
+        let baseDir = fileURL.deletingLastPathComponent()
 
         #if DEBUG
             print("DeviceIdentity: Looking for device ID at: \(fileURL.path)")

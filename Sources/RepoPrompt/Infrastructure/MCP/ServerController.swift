@@ -366,7 +366,7 @@ final actor ServerController: ObservableObject {
     }
 
     private static func isRepoPromptCLIClientName(_ value: String) -> Bool {
-        value.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("RepoPrompt CLI")
+        value.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix(MCPFilesystemIdentity.current.cliClientNamePrefix)
     }
 
     #if DEBUG

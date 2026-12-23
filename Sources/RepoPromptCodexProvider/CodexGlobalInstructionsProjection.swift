@@ -1,6 +1,7 @@
 import CryptoKit
 import Darwin
 import Foundation
+import RepoPromptShared
 
 package enum CodexGlobalInstructionsProjection {
     package enum Failure: LocalizedError, CustomNSError {
@@ -85,7 +86,7 @@ package enum CodexGlobalInstructionsProjection {
         InstructionFile(name: "AGENTS.override.md"),
         InstructionFile(name: "AGENTS.md")
     ]
-    private static let manifestName = ".repoprompt-agents-projection.json"
+    private static let manifestName = MCPFilesystemIdentity.current.codexProjectionManifestFileName
     private static let lock = NSLock()
 
     package static func prepare(

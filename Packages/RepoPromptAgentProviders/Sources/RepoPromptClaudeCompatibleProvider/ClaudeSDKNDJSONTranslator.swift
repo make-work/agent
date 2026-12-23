@@ -19,15 +19,19 @@ public struct ClaudeSDKNDJSONTranslator {
     private var invocationIDByToolUseID: [String: UUID] = [:]
     private let enableDebugLogging: Bool
     private let defersSizeFailuresToTerminalOwner: Bool
+    private let appendReasoningDebug: @Sendable (String) -> Void
     private let treatsToolResultErrorsAsHostOwned: @Sendable (String) -> Bool
 
+    /// - Parameter appendReasoningDebug: Persists a debug line. The host owns the log's location.
     public init(
         enableDebugLogging: Bool = false,
         defersSizeFailuresToTerminalOwner: Bool = false,
+        appendReasoningDebug: @escaping @Sendable (String) -> Void = { _ in },
         treatsToolResultErrorsAsHostOwned: @escaping @Sendable (String) -> Bool = { _ in false }
     ) {
         self.enableDebugLogging = enableDebugLogging
         self.defersSizeFailuresToTerminalOwner = defersSizeFailuresToTerminalOwner
+        self.appendReasoningDebug = appendReasoningDebug
         self.treatsToolResultErrorsAsHostOwned = treatsToolResultErrorsAsHostOwned
     }
 
@@ -35,7 +39,8 @@ public struct ClaudeSDKNDJSONTranslator {
         private func reasoningDebug(_ message: @autoclosure () -> String) {
             guard ClaudeReasoningExtractionFeature.isEnabled else { return }
             let line = "[ClaudeReasoningDebug][Translator] \(message())"
-            ClaudeReasoningDebugLog.emit(line)
+            print(line)
+            appendReasoningDebug(line)
         }
     #else
         private func reasoningDebug(_ message: @autoclosure () -> String) {}

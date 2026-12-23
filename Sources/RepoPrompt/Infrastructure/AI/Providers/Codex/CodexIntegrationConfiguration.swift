@@ -17,7 +17,7 @@ enum CodexIntegrationConfiguration {
     static let desiredSupportsParallelToolCalls = true
     static let desiredToolOutputTokenLimit = 25000
 
-    static let directOnlyToolNamespace = "mcp__RepoPromptCE"
+    static let directOnlyToolNamespace = MCPFilesystemIdentity.current.mcpToolNamespace
 
     // RepoPrompt owns the RepoPromptCE MCP block's launch/policy keys, the global
     // tool output limit already managed by this integration, and exactly these two

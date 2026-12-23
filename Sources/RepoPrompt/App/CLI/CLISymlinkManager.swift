@@ -12,11 +12,7 @@ enum CLISymlinkManagerUserSpace {
         category: "install"
     )
 
-    #if DEBUG
-        static let identity = MCPFilesystemIdentity.repoPromptCE(.debug)
-    #else
-        static let identity = MCPFilesystemIdentity.repoPromptCE(.release)
-    #endif
+    static let identity = MCPFilesystemIdentity.current
 
     static var userSymlinkPath: String {
         identity.userSpaceCLIURL().path

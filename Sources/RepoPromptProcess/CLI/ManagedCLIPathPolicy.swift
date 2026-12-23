@@ -20,11 +20,19 @@ package enum ManagedCLIPathPolicy {
         case unmanaged
     }
 
-    package static let currentClaudeWrapperMarker = "# claude-rpce: Claude Code wrapper configured for RepoPrompt CE"
-    package static let legacyClaudeWrapperMarkers = [
-        "# claude-rp-ce: Claude Code wrapper configured for RepoPrompt CE",
-        "# claude-rp: Claude Code wrapper configured for RepoPrompt"
-    ]
+    package static func claudeWrapperMarker(for identity: MCPFilesystemIdentity = .current) -> String {
+        "# \(identity.claudeWrapperLabel): Claude Code wrapper configured for \(identity.productDisplayName)"
+    }
+
+    package static func legacyClaudeWrapperMarkers(for identity: MCPFilesystemIdentity = .current) -> [String] {
+        switch identity.product {
+        case .repoPromptCE:
+            [
+                "# claude-rp-ce: Claude Code wrapper configured for RepoPrompt CE",
+                "# claude-rp: Claude Code wrapper configured for RepoPrompt"
+            ]
+        }
+    }
 
     package static func classifySymlink(
         at path: String,
@@ -55,12 +63,13 @@ package enum ManagedCLIPathPolicy {
     package static func classifyWrapper(
         at path: String,
         expectedContent: String,
+        identity: MCPFilesystemIdentity = .current,
         fileManager: FileManager = .default
     ) -> WrapperClassification {
         guard let type = fileType(atPath: path) else { return .missing }
         guard type == mode_t(S_IFREG),
               let content = try? String(contentsOfFile: path, encoding: .utf8),
-              isManagedWrapper(content)
+              isManagedWrapper(content, identity: identity)
         else { return .unmanaged }
         return content.trimmingCharacters(in: .whitespacesAndNewlines) ==
             expectedContent.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -68,34 +77,41 @@ package enum ManagedCLIPathPolicy {
             : .managedOutdated
     }
 
-    package static func isManagedWrapper(_ content: String) -> Bool {
+    package static func isManagedWrapper(_ content: String, identity: MCPFilesystemIdentity = .current) -> Bool {
         let lines = content.split(whereSeparator: \.isNewline).prefix(8).map(String.init)
-        let markers = [currentClaudeWrapperMarker] + legacyClaudeWrapperMarkers
+        let markers = [claudeWrapperMarker(for: identity)] + legacyClaudeWrapperMarkers(for: identity)
         return markers.contains { marker in lines.contains(marker) }
     }
 
     package static func managedDestinations(
         currentBundledCLIPath: String?,
+        identity: MCPFilesystemIdentity = .current,
         fileManager: FileManager = .default
     ) -> Set<String> {
-        let home = fileManager.homeDirectoryForCurrentUser
-        let legacyAppSupport = home
-            .appendingPathComponent("Library/Application Support/RepoPrompt CE", isDirectory: true)
-        var paths: Set<String> = [
-            MCPFilesystemIdentity.repoPromptCE(.debug).userSpaceCLIURL(fileManager: fileManager).path,
-            MCPFilesystemIdentity.repoPromptCE(.release).userSpaceCLIURL(fileManager: fileManager).path,
-            legacyAppSupport.appendingPathComponent("repoprompt_ce_cli_debug").path,
-            legacyAppSupport.appendingPathComponent("repoprompt_ce_cli").path,
-            legacyAppSupport.appendingPathComponent("repoprompt_cli_debug").path,
-            legacyAppSupport.appendingPathComponent("repoprompt_cli").path,
-            legacyAppSupport.appendingPathComponent("DebugApps/RepoPrompt.app/Contents/MacOS/repoprompt-mcp").path,
-            "/Applications/RepoPrompt.app/Contents/MacOS/repoprompt-mcp",
-            home.appendingPathComponent("Applications/RepoPrompt.app/Contents/MacOS/repoprompt-mcp").path
-        ]
+        var paths = historicalDestinations(for: identity, home: fileManager.homeDirectoryForCurrentUser)
+        paths.insert(identity.withBuildFlavor(.debug).userSpaceCLIURL(fileManager: fileManager).path)
+        paths.insert(identity.releaseCounterpart.userSpaceCLIURL(fileManager: fileManager).path)
         if let currentBundledCLIPath {
             paths.insert(currentBundledCLIPath)
         }
         return Set(paths.map(standardized))
+    }
+
+    /// Locations earlier releases of the same product linked to. A link to one is repairable.
+    private static func historicalDestinations(for identity: MCPFilesystemIdentity, home: URL) -> Set<String> {
+        switch identity.product {
+        case .repoPromptCE:
+            let appSupport = home.appendingPathComponent("Library/Application Support/RepoPrompt CE", isDirectory: true)
+            return [
+                appSupport.appendingPathComponent("repoprompt_ce_cli_debug").path,
+                appSupport.appendingPathComponent("repoprompt_ce_cli").path,
+                appSupport.appendingPathComponent("repoprompt_cli_debug").path,
+                appSupport.appendingPathComponent("repoprompt_cli").path,
+                appSupport.appendingPathComponent("DebugApps/RepoPrompt.app/Contents/MacOS/repoprompt-mcp").path,
+                "/Applications/RepoPrompt.app/Contents/MacOS/repoprompt-mcp",
+                home.appendingPathComponent("Applications/RepoPrompt.app/Contents/MacOS/repoprompt-mcp").path
+            ]
+        }
     }
 
     package static func isRecognizedCECommand(
@@ -105,14 +121,6 @@ package enum ManagedCLIPathPolicy {
     ) -> Bool {
         managedDestinations(currentBundledCLIPath: currentBundledCLIPath, fileManager: fileManager)
             .contains(standardized(command))
-    }
-
-    package static var exactLegacyPathCommandNames: [String] {
-        ["rp-cli-ce-debug", "rp-ce-cli", "rp-ce-cli-debug"]
-    }
-
-    package static var exactLegacyWrapperCommandNames: [String] {
-        ["claude-rp-ce", "claude-rp-ce-debug"]
     }
 
     private static func fileType(atPath path: String) -> mode_t? {

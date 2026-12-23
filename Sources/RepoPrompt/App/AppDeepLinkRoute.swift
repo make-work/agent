@@ -1,17 +1,13 @@
 import Foundation
 import RepoPromptAgentRuntime
+import RepoPromptShared
 
 enum AppDeepLinkURLScheme {
     static let canonical = AgentSessionDeepLink.scheme
-    static let legacy = "repoprompt"
+    static let supported = [canonical] + MCPFilesystemIdentity.current.legacyURLSchemes
 
     static func isSupported(_ scheme: String?) -> Bool {
-        switch scheme?.lowercased() {
-        case canonical, legacy:
-            true
-        default:
-            false
-        }
+        scheme.map { supported.contains($0.lowercased()) } ?? false
     }
 }
 

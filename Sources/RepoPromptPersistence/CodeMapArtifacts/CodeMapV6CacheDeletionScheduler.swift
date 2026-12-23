@@ -6,7 +6,7 @@
     package enum CodeMapV6CacheDeletionProductionTargetResolver {
         package static func resolve() -> CodeMapV6CacheDeletionTarget {
             CodeMapV6CacheDeletionTarget(
-                applicationSupportRootURL: MCPFilesystemIdentity.repoPromptCE(.release).applicationSupportRootURL()
+                applicationSupportRootURL: MCPFilesystemIdentity.current.releaseCounterpart.applicationSupportRootURL()
             )
         }
     }

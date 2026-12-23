@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptShared
 
 struct DeviceIdentity {
     static let shared = DeviceIdentity()
@@ -6,12 +7,12 @@ struct DeviceIdentity {
 
     private init() {
         let fm = FileManager.default
-        let baseDir = fm.urls(
+        let fileURL = fm.urls(
             for: .applicationSupportDirectory,
             in: .userDomainMask
         ).first!
-            .appendingPathComponent("com.repoprompt", isDirectory: true)
-        let fileURL = baseDir.appendingPathComponent("device-id")
+            .appendingPathComponent(MCPFilesystemIdentity.current.deviceIdentityRelativePath)
+        let baseDir = fileURL.deletingLastPathComponent()
 
         #if DEBUG
             fputs("CLI DeviceIdentity: Looking for device ID at: \(fileURL.path)\n", stderr)

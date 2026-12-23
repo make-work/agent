@@ -4,6 +4,7 @@ import RepoPromptAgentProviderContracts
 import RepoPromptAIContracts
 import RepoPromptDomainRuntime
 import RepoPromptProcess
+import RepoPromptShared
 
 extension AntigravityACPAgentProvider {
     init(
@@ -16,8 +17,8 @@ extension AntigravityACPAgentProvider {
             harnessPath: harnessPath,
             installedRuntime: { AntigravityRuntimeManager.installedRuntimeSync() },
             prepareSessionHome: {
-                let sessionHome = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-                    .appendingPathComponent("RepoPrompt CE/Antigravity/Profiles/default", isDirectory: true)
+                let sessionHome = MCPFilesystemIdentity.current.applicationSupportRootURL()
+                    .appendingPathComponent("Antigravity/Profiles/default", isDirectory: true)
                 try FileManager.default.createDirectory(at: sessionHome, withIntermediateDirectories: true)
                 return sessionHome
             },

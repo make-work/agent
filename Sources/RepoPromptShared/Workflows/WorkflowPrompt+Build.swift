@@ -264,7 +264,7 @@ rpce-cli -w <window_id> -t '<tab_id>' -e 'chat "I'\''m implementing X. The plan 
 		let builderName = variant == .cli ? "`builder`" : "`context_builder`"
 
 		return """
-\(frontmatter(name: "rp-build", description: "Build with \(toolDesc) context builder plan → implement", variant: variant))
+\(frontmatter(id: .build, description: "Build with \(toolDesc) context builder plan → implement", variant: variant))
 
 # \(title)\(suffix)
 

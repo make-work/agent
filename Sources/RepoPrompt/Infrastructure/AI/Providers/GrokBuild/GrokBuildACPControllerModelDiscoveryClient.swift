@@ -1,6 +1,7 @@
 import Foundation
 import RepoPromptACPProviders
 import RepoPromptAIContracts
+import RepoPromptDomainRuntime
 
 /// Discovery client that reuses one verified Grok session in a neutral directory so
 /// 5-minute polling does not accumulate persistent sessions under `~/.grok/sessions`.
@@ -95,7 +96,7 @@ actor GrokBuildACPControllerModelDiscoveryClient: GrokBuildACPModelDiscoveryClie
     /// polls reuse the same retained session instead of leaking `~/.grok/sessions` entries.
     private static func stableDiscoveryWorkspacePath() -> String {
         let url = FileManager.default.temporaryDirectory
-            .appendingPathComponent("RepoPromptGrokBuildACPDiscovery", isDirectory: true)
+            .appendingPathComponent("\(RepoPromptMCPServerConfiguration.providerScratchDirectoryPrefix)GrokBuildACPDiscovery", isDirectory: true)
         try? FileManager.default.createDirectory(at: url, withIntermediateDirectories: true, attributes: nil)
         return url.standardizedFileURL.path
     }

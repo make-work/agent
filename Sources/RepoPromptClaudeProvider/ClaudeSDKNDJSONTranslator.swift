@@ -14,10 +14,15 @@ package struct ClaudeSDKNDJSONTranslator {
         providerTranslator.cliSessionID
     }
 
-    package init(enableDebugLogging: Bool = false, isRepoPromptToolName: @escaping @Sendable (String) -> Bool) {
+    package init(
+        enableDebugLogging: Bool = false,
+        appendReasoningDebug: @escaping @Sendable (String) -> Void = { _ in },
+        isRepoPromptToolName: @escaping @Sendable (String) -> Bool
+    ) {
         providerTranslator = ClaudeCompatiblePluginNDJSONTranslator(
             enableDebugLogging: enableDebugLogging,
             defersSizeFailuresToTerminalOwner: true,
+            appendReasoningDebug: appendReasoningDebug,
             treatsToolResultErrorsAsHostOwned: isRepoPromptToolName
         )
     }
