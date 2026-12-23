@@ -163,6 +163,112 @@ final class MinibrainSQLiteSnapshotTests: XCTestCase {
         }
     }
 
+    /// SQLite would drop such a log's commits without an error, and the older main file alone is valid.
+    func testLogThatCannotProveItsCommitsIsRefused() throws {
+        let live = sandbox.appendingPathComponent("live.sqlite")
+        let db = try makeDatabase(live, journal: "WAL", rows: ["checkpointed"])
+        try db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        for row in ["first", "second"] {
+            try insert(row, into: db)
+        }
+        try abandon(live, suffixes: ["", "-wal"])
+        let log = URL(fileURLWithPath: database.path + "-wal")
+        let intact = try Data(contentsOf: log)
+        let frame = 24 + 4096
+        XCTAssertEqual((intact.count - 32) % frame, 0)
+        XCTAssertGreaterThanOrEqual((intact.count - 32) / frame, 2)
+        func flipped(_ offset: Int) -> Data {
+            var bytes = intact
+            bytes[offset] ^= 0xFF
+            return bytes
+        }
+        let cases: [(String, Data, MinibrainSQLiteSnapshot.Failure)] = [
+            ("cut within the last frame", intact.dropLast(100), .unfinishedWrite(log.path)),
+            ("cut within a frame header", intact.prefix(32 + frame + 10), .unfinishedWrite(log.path)),
+            ("cut within the log header", intact.prefix(20), .unfinishedWrite(log.path)),
+            ("magic number", flipped(0), .damaged(log.path)), ("version", flipped(7), .damaged(log.path)),
+            ("page size", flipped(10), .damaged(log.path)), ("header checksum", flipped(24), .damaged(log.path)),
+            ("page", flipped(32 + 24 + 50), .unfinishedWrite(log.path)), ("frame checksum", flipped(32 + 16), .unfinishedWrite(log.path)),
+            ("frame salt", flipped(32 + 8), .unfinishedWrite(log.path)), ("second frame salt", flipped(32 + frame + 12), .unfinishedWrite(log.path)),
+            ("page of the last commit", flipped(intact.count - 1), .unfinishedWrite(log.path)),
+            ("blank last frame", intact.dropLast(frame) + Data(count: frame), .unfinishedWrite(log.path))
+        ]
+        for (name, bytes, failure) in cases {
+            try Data(bytes).write(to: log)
+            XCTAssertThrowsError(try capture(), name) { XCTAssertEqual($0 as? MinibrainSQLiteSnapshot.Failure, failure, name) }
+            XCTAssertFalse(FileManager.default.fileExists(atPath: output.path), name)
+        }
+        try intact.write(to: log)
+        XCTAssertEqual(try capture(), ["checkpointed", "first", "second"])
+    }
+
+    /// The system's SQLite shortens a restarted log to 32 KB, in the middle of a frame.
+    func testFramesFromBeforeTheLogWasRestartedAreIgnored() throws {
+        let old = (0 ..< 20).map { "old \($0)" }
+        for limit in ["-1", "32768"] {
+            let live = sandbox.appendingPathComponent("live\(limit).sqlite")
+            let db = try makeDatabase(live, journal: "WAL", rows: old)
+            try db.execute("PRAGMA journal_size_limit = \(limit)")
+            let size = try Data(contentsOf: URL(fileURLWithPath: live.path + "-wal")).count
+            try db.execute("PRAGMA wal_checkpoint(RESTART)")
+            try insert("new", into: db)
+            try abandon(live, suffixes: ["", "-wal"])
+            let log = URL(fileURLWithPath: database.path + "-wal")
+            let bytes = try Data(contentsOf: log)
+            XCTAssertEqual(bytes.count, limit == "-1" ? size : 32768)
+            XCTAssertEqual((bytes.count - 32).isMultiple(of: 24 + 4096), limit == "-1")
+            XCTAssertEqual(try capture(), old + ["new"])
+
+            // The new frame no longer verifies, so what follows it proves nothing.
+            var damaged = bytes
+            damaged[32 + 24 + 50] ^= 0xFF
+            try damaged.write(to: log)
+            try FileManager.default.removeItem(at: output)
+            XCTAssertThrowsError(try capture()) { XCTAssertEqual($0 as? MinibrainSQLiteSnapshot.Failure, .unfinishedWrite(log.path)) }
+            try FileManager.default.removeItem(at: state)
+            try FileManager.default.createDirectory(at: state, withIntermediateDirectories: false)
+        }
+    }
+
+    /// After a crash SQLite continues behind the last commit and leaves the rest of the unfinished
+    /// transaction where it was. If nothing had been committed yet, the log also gets unrelated salts.
+    func testLeftoversOfAnUncommittedTransactionAreIgnored() throws {
+        for committed in [["committed"], []] {
+            let first = sandbox.appendingPathComponent("first-\(committed.count).sqlite")
+            let setup = try makeDatabase(first, journal: "WAL", rows: ["checkpointed"])
+            try setup.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            // Opened without a log, the database starts its first one.
+            let crashed = sandbox.appendingPathComponent("crashed-\(committed.count).sqlite")
+            try FileManager.default.copyItem(at: first, to: crashed)
+            let db = try SessionCatalogDatabase(url: crashed)
+            for row in committed {
+                try insert(row, into: db)
+            }
+            try db.execute("PRAGMA cache_size = 1")
+            try db.execute("PRAGMA cache_spill = 1")
+            try db.execute("BEGIN")
+            for _ in 0 ..< 200 {
+                try insert(String(repeating: "uncommitted", count: 200), into: db)
+            }
+            let reopened = sandbox.appendingPathComponent("reopened-\(committed.count).sqlite")
+            for suffix in ["", "-wal"] {
+                try FileManager.default.copyItem(atPath: crashed.path + suffix, toPath: reopened.path + suffix)
+            }
+            try db.execute("ROLLBACK")
+            let next = try SessionCatalogDatabase(url: reopened)
+            try next.execute("PRAGMA wal_autocheckpoint = 0")
+            try insert("next", into: next)
+            try abandon(reopened, suffixes: ["", "-wal"])
+            XCTAssertGreaterThan(try Data(contentsOf: URL(fileURLWithPath: database.path + "-wal")).count, 32000, "The leftovers are there")
+
+            XCTAssertEqual(try capture(), ["checkpointed"] + committed + ["next"])
+            try next.execute("PRAGMA wal_checkpoint(PASSIVE)")
+            try FileManager.default.removeItem(at: output)
+            try FileManager.default.removeItem(at: state)
+            try FileManager.default.createDirectory(at: state, withIntermediateDirectories: false)
+        }
+    }
+
     func testSidecarThatAppearsAfterInventoryIsRefused() throws {
         _ = try makeDatabase(database, journal: "DELETE", rows: ["one"])
         let source = MinibrainSourceTree(root: state)

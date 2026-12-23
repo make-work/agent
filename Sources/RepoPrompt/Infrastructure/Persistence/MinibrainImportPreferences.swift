@@ -39,8 +39,7 @@ enum MinibrainImportPreferences {
             throw MinibrainProfileReceipt.Failure.missing(state.path)
         }
         guard receipt.phase == .pendingPreferences else { return }
-        let pending = receipt.pendingPreferences ?? [:]
-        guard receipt.kind == .imported, normalized(pending.mapValues(\.propertyListValue)) == pending else {
+        guard let pending = receipt.pendingPreferences, normalized(pending.mapValues(\.propertyListValue)) == pending else {
             throw MinibrainProfileReceipt.Failure.unreadable(state.appendingPathComponent(MinibrainProfileReceipt.fileName).path)
         }
 

@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptDomainRuntime
 import RepoPromptPersistence
 import RepoPromptSecureStorage
 import RepoPromptShared
@@ -23,8 +24,9 @@ struct MinibrainImportSource {
     }
 
     /// A hint about where to look. It is never followed before the user confirms the folder.
-    var customFolder: URL? {
-        guard let path = preferences[locations.identity.customStoragePreferenceKey] as? String, path.hasPrefix("/") else { return nil }
+    func customFolder() throws -> URL? {
+        guard let path = preferences[locations.identity.customStoragePreferenceKey] as? String, !path.isEmpty else { return nil }
+        guard DomainWorkspaceCapture.isPlainAbsolutePath(path) else { throw MinibrainImportFailure.unsafeLocation(path) }
         return URL(fileURLWithPath: path, isDirectory: true).standardizedFileURL
     }
 }
@@ -83,6 +85,7 @@ enum MinibrainImportFailure: Error, Equatable, LocalizedError {
     case unsupportedVersion(String, Int)
     case conflicting(String)
     case diverged(String)
+    case unsafeLocation(String)
     case insideDestination(String)
     case ambiguousHistory(String)
     case insufficientSpace(required: Int64, available: Int64)
@@ -109,6 +112,7 @@ enum MinibrainImportFailure: Error, Equatable, LocalizedError {
         case let .conflicting(path): "\(path) disagrees with another record about which workspace or conversation it belongs to."
         case let .diverged(path):
             "\(path) differs from the unsaved version RepoPrompt CE holds. Open that workspace in RepoPrompt CE and settle which one to keep, quit it, then retry."
+        case let .unsafeLocation(path): "A workspace is recorded at \(path), which is not a plain location on this Mac."
         case let .insideDestination(path): "\(path) overlaps the folder this app is about to create."
         case let .ambiguousHistory(path): "\(path) has conversations, but no workspace document says what they belong to."
         case let .insufficientSpace(required, available):
@@ -128,6 +132,7 @@ enum MinibrainImportFailure: Error, Equatable, LocalizedError {
             case let .unsupportedVersion(version): throw Self.unsupportedVersion(path, version)
             case .conflicting: throw Self.conflicting(path)
             case .diverged: throw Self.diverged(path)
+            case let .unsafeLocation(location): throw Self.unsafeLocation(location)
             }
         } catch let error as MinibrainImportRecordTransform.RecordFailure {
             switch error {

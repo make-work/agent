@@ -46,17 +46,23 @@ struct MinibrainImportPanels: MinibrainImportInterface {
     }
 
     func confirm(_ plan: MinibrainImportPlan) -> Bool {
-        let alert = alert("Copy \(plan.workspaces.count) workspaces and \(plan.conversationCount) conversations?", """
-        Keep \(source) closed until the copy is done. If anything in it changes, the copy stops and nothing is imported.
-
-        Both apps will have the same conversations. Continuing one here starts a new session with the AI provider. Automatic wakes \
-        are off, and links between conversations are kept as history only.
-
-        Not copied: sign-ins, permissions, connected devices, tool configuration, Git data and worktrees. Conversations that ran in \
-        a \(source) worktree can be read but not continued. Provider keys saved by an earlier Make Work build may still be available.
-        """, buttons: ["Copy", "Back"])
+        let title = "Copy \(plan.workspaces.count) workspaces and \(plan.conversationCount) conversations?"
+        let alert = alert(title, Self.terms(source: source, product: product), buttons: ["Copy", "Back"])
         alert.accessoryView = details(Self.summary(plan))
         return alert.runModal() == .alertFirstButtonReturn
+    }
+
+    nonisolated static func terms(source: String, product: String) -> String {
+        """
+        Keep \(source) closed until the copy is done. If anything in it changes, the copy stops and nothing is imported.
+
+        Both apps will have the same conversations, with the same IDs. Continuing one here starts a new session with the AI provider \
+        and does not change the other app's copy. Automatic wakes are off, and links between conversations are kept as history only.
+
+        Not copied: sign-ins, permissions, connected devices, tool configuration, Git data and worktrees, and the settings for chat, \
+        models, providers and automation. \(product) creates its own device identity and MCP configuration. Conversations that ran in \
+        a \(source) worktree can be read but not continued. Provider keys saved by an earlier Make Work build may still be available.
+        """
     }
 
     nonisolated static func summary(_ plan: MinibrainImportPlan) -> String {
@@ -81,6 +87,14 @@ struct MinibrainImportPanels: MinibrainImportInterface {
         case .alertThirdButtonReturn: return .back
         default: return .quit
         }
+    }
+
+    func confirmCleanup(_ items: [MinibrainAbandonedImports.Item]) -> Bool {
+        let alert = alert("Remove unfinished setup data?", """
+        An earlier setup of \(product) was interrupted and left a partial copy behind. It is not used, and \(source) does not need it.
+        """, buttons: ["Keep", "Remove"])
+        alert.accessoryView = details(items.map { "\($0.startedAt.formatted()): \($0.url.path)" }.joined(separator: "\n"))
+        return alert.runModal() == .alertSecondButtonReturn
     }
 
     func showCompletion(_ report: MinibrainImportReport) {

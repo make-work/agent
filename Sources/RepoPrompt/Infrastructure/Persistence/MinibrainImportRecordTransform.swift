@@ -16,29 +16,16 @@ struct MinibrainImportRecordTransform {
         "fileURL", "customStoragePath", "workspaceFileURL", "agentSessionFileURL", "chatSessionFileURL"
     ]
 
-    /// Attachment directories inside a workspace directory that this app manages.
-    enum AttachmentStorage {
-        case composer
-        /// Images kept for as long as their session.
-        case session
-
-        func root(in workspace: URL) -> URL {
-            switch self {
-            case .composer: AgentAttachmentStore.managedStorageRootURL(for: workspace)
-            case .session: AgentSessionAttachmentStore.rootURL(forAgentSessionsFolder: workspace.appendingPathComponent("AgentSessions"))
-            }
-        }
-    }
-
     private let workspaceRoot: [String]
-    private let attachmentStorage: [AttachmentStorage]
+    /// What an import copies. Nil for the debug seeder, which keeps every reference it does not manage.
+    let attachments: MinibrainImportAttachments?
     /// Keyed by directory path. A record costs its own path depth, however many workspaces there are.
     private let destinations: [String: URL]
 
     /// Where two mappings name the same source, the first one wins.
-    init(mappings: [(URL, URL)] = [], workspaceRoot: URL, attachmentStorage: [AttachmentStorage] = [.composer]) {
+    init(mappings: [(URL, URL)] = [], workspaceRoot: URL, attachments: MinibrainImportAttachments? = nil) {
         self.workspaceRoot = workspaceRoot.standardizedFileURL.pathComponents
-        self.attachmentStorage = attachmentStorage
+        self.attachments = attachments
         destinations = Dictionary(mappings.map { ($0.0.standardizedFileURL.path, $0.1) }, uniquingKeysWith: { first, _ in first })
     }
 
@@ -126,21 +113,34 @@ struct MinibrainImportRecordTransform {
         var copy = record
         copy["attachments"] = try values.map { value -> [String: Any] in
             let attachment = try JSONDecoder().decode(AgentFileAttachment.self, from: json(value))
-            guard case let .localFile(path) = attachment.source, path.hasPrefix("/"),
-                  let mapping = mapping(containing: URL(fileURLWithPath: path)),
-                  mapping.directory.standardizedFileURL.pathComponents.starts(with: workspaceRoot),
-                  attachmentStorage.contains(where: { storage in
-                      let managed = storage.root(in: mapping.source).standardizedFileURL.path
-                      return URL(fileURLWithPath: path).standardizedFileURL.path.hasPrefix(managed + "/")
-                  })
-            else { return value }
+            guard let target = target(of: attachment) else { return value }
             var copy = value
             // Re-encode only the typed source field; preserve all other/unknown fields.
             copy["source"] = try JSONSerialization.jsonObject(
-                with: JSONEncoder().encode(AgentAttachmentSource.localFile(path: mapping.target.standardizedFileURL.path))
+                with: JSONEncoder().encode(AgentAttachmentSource.localFile(path: target.standardizedFileURL.path))
             )
             return copy
         }
         return copy
+    }
+
+    /// Where an attachment is from now on, or nil to leave its reference alone.
+    private func target(of attachment: AgentFileAttachment) -> URL? {
+        guard let attachments else {
+            guard case let .localFile(path) = attachment.source, path.hasPrefix("/"),
+                  let mapping = mapping(containing: URL(fileURLWithPath: path)),
+                  mapping.directory.standardizedFileURL.pathComponents.starts(with: workspaceRoot),
+                  mapping.target.standardizedFileURL.path
+                  .hasPrefix(AgentAttachmentStore.managedStorageRootURL(for: mapping.directory).standardizedFileURL.path + "/")
+            else { return nil }
+            return mapping.target
+        }
+        let url: URL? = switch attachment.source {
+        case let .localFile(path): path.hasPrefix("/") ? URL(fileURLWithPath: path) : nil
+        case let .url(text): URL(string: text).flatMap { $0.isFileURL ? $0 : nil }
+        }
+        // The user's own files keep their place, but a link to the old profile is followed.
+        guard let url, let source = [url, url.resolvingSymlinksInPath()].first(where: attachments.isFromProfile) else { return nil }
+        return attachments.location(of: attachment, from: source, to: destination(of: source))
     }
 }

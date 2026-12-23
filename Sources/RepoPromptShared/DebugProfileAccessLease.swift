@@ -59,6 +59,23 @@ public final class DebugProfileAccessLease: @unchecked Sendable {
         }
     }
 
+    /// Proves that this still is exclusive admission to `locations`. The lock file may have been removed
+    /// or replaced since, and a lock on a file that nobody else can find excludes nobody.
+    public func requireExclusive(over locations: AppProfileLocations) throws {
+        let path = locations.applicationSupportRoot.deletingLastPathComponent()
+            .appendingPathComponent(locations.identity.debugSeedLockFileName).path
+        try lock.withLock {
+            var held = stat(), named = stat()
+            guard let descriptor, fstat(descriptor, &held) == 0, lstat(path, &named) == 0, held.st_mode & S_IFMT == S_IFREG,
+                  held.st_dev == named.st_dev, held.st_ino == named.st_ino, held.st_nlink == 1
+            else { throw Failure.unsafeLock }
+            while flock(descriptor, LOCK_EX | LOCK_NB) != 0 {
+                if errno == EINTR { continue }
+                throw Failure.unsafeLock
+            }
+        }
+    }
+
     /// Gives the profile up now, even if finished work still holds a reference.
     public func release() {
         lock.withLock {

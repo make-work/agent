@@ -26,6 +26,7 @@ struct MinibrainImportPlanBuilder {
     private var destinations = Set<String>()
     private var conversations = Set<UUID>()
     private var chats = Set<UUID>()
+    private var customFolder: URL?
 
     init(
         source: MinibrainImportSource, destination: AppProfileLocations, destinationPreferences: [String: Any], keepsExistingPreferences: Bool = false,
@@ -47,16 +48,17 @@ struct MinibrainImportPlanBuilder {
         let state = tree(source.locations.applicationSupportRoot)
         guard try state.exists("") else { throw MinibrainImportFailure.noSource(state.root.path) }
         try requireSeparate(state.root)
+        customFolder = try source.customFolder()
 
         // Records first: they say which folders hold workspaces.
         let runtime = Self.runtimeDirectory(source.locations)
-        let journals = try readJournals(state, runtime)
+        let journals = try Self.readJournals(state, runtime)
         let catalog: DomainWorkspaceCapture.Catalog
         switch try readCatalog(state, runtime) {
         case let .needsConfirmation(folder): return .needsConfirmation([folder])
         case let .found(found): catalog = found
         }
-        let deleted = try catalog.deletedIDs.union(readTombstones(state, runtime))
+        let deleted = try catalog.deletedIDs.union(Self.readTombstones(state, runtime))
         var documents = catalog.documents
         for (id, journal) in journals where documents[id] == nil {
             documents[id] = journal.record.fileURL
@@ -68,7 +70,7 @@ struct MinibrainImportPlanBuilder {
             let directory = url.deletingLastPathComponent().standardizedFileURL
             guard url.lastPathComponent == "workspace.json" else { throw MinibrainImportFailure.unreadable(url.path) }
             if Self.contains(state.root, directory) { continue }
-            outside[directory] = source.customFolder.flatMap { Self.contains($0, directory) ? $0 : nil } ?? directory
+            outside[directory] = customFolder.flatMap { Self.contains($0, directory) ? $0 : nil } ?? directory
         }
         let unconfirmed = Set(outside.values).subtracting(source.confirmedFolders)
         guard unconfirmed.isEmpty else { return .needsConfirmation(unconfirmed.sorted { $0.path < $1.path }) }
@@ -95,8 +97,8 @@ struct MinibrainImportPlanBuilder {
 
         try addStateFiles(state)
         let prompts = tree(source.locations.savedPromptsRoot)
-        for name in ["SavedPrompts.json", "ContextBuilderPrompts.json"] where try prompts.exists(name) {
-            try addDocument(prompts, name, to: "SavedPrompts/" + name)
+        for name in ["SavedPrompts.json", "ContextBuilderPrompts.json"] {
+            try addOptional(prompts, name, to: "SavedPrompts/" + name)
         }
         let oracle = try ["groups", "artifacts", "transactions"].flatMap { directory in
             try state.names(in: runtime + "/oracle/" + directory).map { "\(runtime)/oracle/\(directory)/\($0)" }
@@ -121,9 +123,9 @@ struct MinibrainImportPlanBuilder {
     private mutating func readCatalog(_ state: MinibrainSourceTree, _ runtime: String) throws -> CatalogOutcome {
         let catalog = runtime + "/" + DomainWorkspaceCapture.catalogFileName
         if try state.exists(catalog) {
-            return try .found(record(state, catalog, DomainWorkspaceCapture.catalog))
+            return try .found(Self.record(state, catalog, DomainWorkspaceCapture.catalog))
         }
-        let folder = source.customFolder ?? source.locations.workspaceRoot
+        let folder = customFolder ?? source.locations.workspaceRoot
         let isOutside = !Self.contains(state.root, folder)
         if isOutside, !source.confirmedFolders.contains(folder) { return .needsConfirmation(folder) }
         if isOutside {
@@ -133,31 +135,7 @@ struct MinibrainImportPlanBuilder {
         let tree = isOutside ? tree(folder) : state
         let index = (isOutside ? "" : Self.relative(folder, in: state.root) + "/") + DomainWorkspaceCapture.legacyIndexFileName
         guard try tree.exists(index) else { return .found(.empty) }
-        return try .found(record(tree, index) { try DomainWorkspaceCapture.legacyIndex($0, workspaceRoot: folder) })
-    }
-
-    private func readTombstones(_ state: MinibrainSourceTree, _ runtime: String) throws -> Set<UUID> {
-        let directory = runtime + "/" + DomainWorkspaceCapture.tombstoneDirectoryName
-        return try Set(state.names(in: directory).filter { $0.hasSuffix(".json") }.map {
-            try record(state, directory + "/" + $0, DomainWorkspaceCapture.deletedWorkspaceID)
-        })
-    }
-
-    private func readJournals(
-        _ state: MinibrainSourceTree, _ runtime: String
-    ) throws -> [UUID: (path: String, record: DomainWorkspaceCapture.Journal)] {
-        let directory = runtime + "/" + DomainWorkspaceCapture.journalDirectoryName
-        return try state.names(in: directory).filter { $0.hasSuffix(".json") }.reduce(into: [:]) { result, name in
-            let path = directory + "/" + name
-            let journal = try record(state, path, DomainWorkspaceCapture.journal)
-            guard UUID(uuidString: String(name.dropLast(5))) == journal.workspaceID, journal.fileURL.isFileURL,
-                  result.updateValue((path, journal), forKey: journal.workspaceID) == nil
-            else { throw MinibrainImportFailure.conflicting(state.path(path)) }
-        }
-    }
-
-    private func record<T>(_ tree: MinibrainSourceTree, _ path: String, _ body: (Data) throws -> T) throws -> T {
-        try MinibrainImportFailure.explaining(tree.path(path)) { try body(tree.read(path)) }
+        return try .found(Self.record(tree, index) { try DomainWorkspaceCapture.legacyIndex($0, workspaceRoot: folder) })
     }
 
     // MARK: - Workspaces
@@ -178,16 +156,6 @@ struct MinibrainImportPlanBuilder {
             id: id, name: document.metadata.name, isSystem: document.metadata.isSystemWorkspace, isHidden: document.metadata.isHiddenInMenus,
             fileURL: url, tree: tree, directory: directory, destinationName: name, journal: journal?.path
         )
-    }
-
-    static func document(
-        id: UUID, url: URL, tree: MinibrainSourceTree, directory: String, journal: DomainWorkspaceCapture.Journal?
-    ) throws -> DomainWorkspaceDocument? {
-        let path = join(directory, "workspace.json")
-        let saved = try tree.exists(path) ? tree.read(path) : nil
-        return try MinibrainImportFailure.explaining(tree.path(path)) {
-            try DomainWorkspaceCapture.document(id: id, fileURL: url, saved: saved, journal: journal)
-        }
     }
 
     private mutating func addWorkspaceFiles(_ workspace: MinibrainImportPlan.Workspace, index: Int) throws {
@@ -242,8 +210,12 @@ struct MinibrainImportPlanBuilder {
     private mutating func addStateFiles(_ state: MinibrainSourceTree) throws {
         for name in try state.names(in: "") where !["Workspaces", "DomainRuntime", "Overseer"].contains(name) {
             switch name {
-            case "Settings": try addNamed(["globalSettings.json"], in: name, state, .settings)
-            case "Presets": try addNamed(["workflowPresets.json", "modelPresets.json"], in: name, state, nil)
+            case "Settings":
+                try addNamed(["globalSettings.json"], in: name, state, .settings)
+                for group in MinibrainImportRecordTransform.excludedSettings {
+                    omit("Settings: " + group, .notTransferred)
+                }
+            case "Presets": try addNamed(["workflowPresets.json", "modelPresets.json"], in: name, state, .verbatim)
             case "Partitions":
                 for key in try state.names(in: name) {
                     guard try state.stamp("\(name)/\(key)")?.isDirectory == true else {
@@ -252,7 +224,7 @@ struct MinibrainImportPlanBuilder {
                     }
                     for file in try state.names(in: "\(name)/\(key)") {
                         let path = "\(name)/\(key)/\(file)"
-                        if file.hasSuffix(".json") { try addDocument(state, path, to: path) } else { omit(path, .unrecognized) }
+                        if file.hasSuffix(".json") { try addOptional(state, path, to: path) } else { omit(path, .unrecognized) }
                     }
                 }
             case "Workflows":
@@ -260,30 +232,30 @@ struct MinibrainImportPlanBuilder {
                     let path = "\(name)/\(file)"
                     if file.hasSuffix(".md") { try add(state, path, to: path, .verbatim) } else { omit(path, .unrecognized) }
                 }
-            case "windowSessions.json": try add(state, name, to: name, .windows)
+            case "windowSessions.json": try addOptional(state, name, to: name, .windows)
             default: omit(name, .notTransferred)
             }
         }
     }
 
     private mutating func addNamed(
-        _ known: Set<String>, in directory: String, _ state: MinibrainSourceTree, _ content: MinibrainImportPlan.File.Content?
+        _ known: Set<String>, in directory: String, _ state: MinibrainSourceTree, _ content: MinibrainImportPlan.File.Content
     ) throws {
         for name in try state.names(in: directory) {
             let path = directory + "/" + name
-            guard known.contains(name) else {
-                omit(path, .notTransferred)
-                continue
-            }
-            if let content { try add(state, path, to: path, content) } else { try addDocument(state, path, to: path) }
+            if known.contains(name) { try addOptional(state, path, to: path, content) } else { omit(path, .notTransferred) }
         }
     }
 
-    /// An optional JSON file. A damaged one is left behind, and the user sees that before agreeing.
-    private mutating func addDocument(_ tree: MinibrainSourceTree, _ path: String, to target: String) throws {
-        if try (try? JSONSerialization.jsonObject(with: tree.read(path))) != nil {
-            try add(tree, path, to: target, .verbatim)
-        } else { omit(target, .unsupportedOrDamaged) }
+    /// An optional JSON file. If this version cannot read what it says, it is left behind, and the user
+    /// sees that before agreeing. If the file itself is unsafe or unavailable, nothing is imported.
+    private mutating func addOptional(
+        _ tree: MinibrainSourceTree, _ path: String, to target: String, _ content: MinibrainImportPlan.File.Content = .verbatim
+    ) throws {
+        guard try tree.exists(path) else { return }
+        let data = try tree.read(path)
+        guard MinibrainImportRecordTransform.canImport(data, as: content) else { return omit(target, .unsupportedOrDamaged) }
+        try add(tree, path, to: target, content)
     }
 
     private mutating func addDirectory(_ tree: MinibrainSourceTree, _ directory: String, to target: String) throws {

@@ -94,6 +94,9 @@ struct MinibrainProfileImporter {
 
             try environment.willBegin(.publication)
             try requireUnchanged(plan)
+            // Verifying a large source takes a while, and a writer may have started meanwhile.
+            try requireQuiet(plan.trees.map(\.root))
+            try lease.requireExclusive(over: destination)
             try control.beginPublishing()
             try willPublish()
             try MinibrainProfileAdmission.publish(stage.payload, to: destination.applicationSupportRoot)
@@ -105,14 +108,15 @@ struct MinibrainProfileImporter {
         _ stage: Stage, _ plan: MinibrainImportPlan, id: UUID, progress: (Progress) -> Void
     ) throws -> MinibrainImportReport {
         var report = MinibrainImportReport(transactionID: id, omissions: plan.omissions)
-        var (rows, activity): ([OverseerContinuityRow], [(observer: UUID, target: UUID, at: Date)]) = ([], [])
+        var saved: (rows: [OverseerContinuityRow], deleted: Int) = ([], 0)
+        var activity: [(observer: UUID, target: UUID, at: Date)] = []
         for database in plan.databases {
             try environment.willBegin(.database(database))
             try requireUnchanged(plan)
             let copy = try capture(database, plan, stage)
             switch database {
             case "Overseer/continuity.sqlite":
-                rows = try OverseerContinuityStore(databaseURL: copy, profile: plan.source.locations.identity.overseerProfileName).linkRowsInPrivateCopy()
+                saved = try OverseerContinuityStore(databaseURL: copy, profile: plan.source.locations.identity.overseerProfileName).linkRowsInPrivateCopy()
             default: activity = try AgentSessionLinkActivityRecorder.lastActivityInPrivateCopy(copy)
             }
         }
@@ -125,9 +129,10 @@ struct MinibrainProfileImporter {
             ($0.id, $0.name, $0.isSystem, $0.isHidden)
         }), to: "Workspaces/" + DomainWorkspaceCapture.legacyIndexFileName)
 
-        let links = MinibrainImportReport.links(rows: rows, activity: activity, sessions: sessions)
+        let links = MinibrainImportReport.links(rows: saved.rows, activity: activity, sessions: sessions)
         report.links = links.links
-        if links.ignored > 0 { report.omissions.append(.init(item: "\(links.ignored) links", reason: .deletedOrUnlinked)) }
+        let ignored = links.ignored + saved.deleted
+        if ignored > 0 { report.omissions.append(.init(item: "\(ignored) links", reason: .deletedOrUnlinked)) }
         report.counts.workspaces = plan.workspaces.count
         report.counts.files = stage.written.count
         report.counts.bytes = plan.trees.reduce(0) { $0 + $1.bytesRead }
@@ -161,14 +166,16 @@ struct MinibrainProfileImporter {
         let sourceName = plan.source.locations.identity.productDisplayName
         let blockedReason = "This conversation ran in a \(sourceName) folder that was not imported. Its history is kept here. "
             + "To continue, start a new chat and choose the folder it should run in."
+        let attachments = try MinibrainImportAttachments(plan, state: destination.applicationSupportRoot)
+        let mappings = plan.workspaces.map {
+            ($0.fileURL.deletingLastPathComponent(), destination.workspaceRoot.appendingPathComponent($0.destinationName))
+        } + [
+            (plan.source.locations.applicationSupportRoot, destination.applicationSupportRoot),
+            (plan.source.locations.savedPromptsRoot, destination.savedPromptsRoot)
+        ]
         let transform = MinibrainImportRecordTransform(
-            mappings: plan.workspaces.map {
-                ($0.fileURL.deletingLastPathComponent(), destination.workspaceRoot.appendingPathComponent($0.destinationName))
-            } + [
-                (plan.source.locations.applicationSupportRoot, destination.applicationSupportRoot),
-                (plan.source.locations.savedPromptsRoot, destination.savedPromptsRoot)
-            ],
-            workspaceRoot: destination.workspaceRoot, attachmentStorage: [.composer, .session]
+            mappings: mappings.flatMap { source, target in MinibrainImportAttachments.spellings([source]).map { ($0, target) } },
+            workspaceRoot: destination.workspaceRoot, attachments: attachments
         )
         let folders = ForeignFolders(plan.source.locations)
         let workspaceIDs = Set(plan.workspaces.map(\.id))
@@ -204,6 +211,7 @@ struct MinibrainProfileImporter {
                         sessions[id] = (owner, result.name)
                         report.counts.conversations += 1
                         if result.isBlocked { report.counts.blockedConversations += 1 }
+                        report.omissions += attachments.takeMissing().map { .init(item: file.destination + ": " + $0, reason: .attachmentUnavailable) }
                         try stage.write(result.data, to: file.destination)
                     case let .chat(id, position):
                         try stage.write(
@@ -220,6 +228,7 @@ struct MinibrainProfileImporter {
             completed += file.bytes
             progress(Progress(completedBytes: completed, totalBytes: total))
         }
+        try attachments.verify(in: stage)
         return sessions
     }
 

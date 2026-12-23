@@ -64,6 +64,13 @@ extension MinibrainProfileImporter {
             return groups
         }
 
+        func size(of relative: String) throws -> Int64? {
+            var status = stat()
+            guard written.contains(relative), lstat(payload.appendingPathComponent(relative).path, &status) == 0,
+                  status.st_mode & S_IFMT == S_IFREG else { return nil }
+            return status.st_size
+        }
+
         func verify() throws {
             let found = try files(below: "")
             guard Set(found) == written, found.count == written.count else { throw MinibrainImportFailure.incomplete }

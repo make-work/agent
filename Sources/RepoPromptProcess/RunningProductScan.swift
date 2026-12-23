@@ -18,6 +18,10 @@ package enum RunningProductScan {
             /// Files and directories open for writing, and how many could not be examined.
             case visible(writable: [String], hidden: Int)
             case denied
+
+            var isComplete: Bool {
+                if case .visible(_, 0) = self { true } else { false }
+            }
         }
 
         package init(pid: Int32, startedAt: UInt64, executablePath: String?, files: Files) {
@@ -105,8 +109,8 @@ package enum RunningProductScan {
                     writable.first { file in
                         let components = URL(fileURLWithPath: file).standardizedFileURL.pathComponents
                         return protected.contains { components.starts(with: $0) }
-                    }.map(Finding.Reason.writing) ?? (hidden > 0 && !isSystemExecutable(path) ? .unknown : nil)
-                case .denied: isSystemExecutable(path) ? nil : .unknown
+                    }.map(Finding.Reason.writing) ?? (hidden > 0 && !isSystemAgent(path) ? .unknown : nil)
+                case .denied: .unknown
                 }
             }
             if let reason { found[process.pid] = Finding(pid: process.pid, path: path, reason: reason) }
@@ -114,9 +118,10 @@ package enum RunningProductScan {
         return found.values.sorted { $0.pid < $1.pid }
     }
 
-    /// macOS withholds some files that its own agents have open. Its sealed volume holds no product.
-    private static func isSystemExecutable(_ path: String) -> Bool {
-        ["/System/", "/usr/libexec/", "/usr/sbin/", "/usr/bin/", "/sbin/", "/bin/"].contains { path.hasPrefix($0) }
+    /// macOS withholds some files that its own background agents have open, and restarts those agents, so
+    /// the user could not get past them. Shells and tools in `/bin` and `/usr/bin` can run anything.
+    private static func isSystemAgent(_ path: String) -> Bool {
+        ["/System/", "/usr/libexec/", "/usr/sbin/"].contains { path.hasPrefix($0) }
     }
 
     // MARK: - Observation
@@ -134,23 +139,64 @@ package enum RunningProductScan {
         return pids.prefix(Int(used) / MemoryLayout<pid_t>.stride).filter { $0 > 0 }.compactMap(observe)
     }
 
+    /// What the system said about one process or one descriptor.
+    enum Answer: Equatable {
+        case known, gone, refused
+
+        /// `bytes` is what a query returned, and `code` the error it left. Only the errors in `gone`
+        /// prove that the subject no longer exists. Any other one hides something.
+        init(bytes: Int32, expecting size: Int32? = nil, code: Int32, gone: Int32...) {
+            if let size, bytes == size { self = .known }
+            else if size == nil, bytes > 0 || (bytes == 0 && code == 0) { self = .known }
+            else { self = gone.contains(code) ? .gone : .refused }
+        }
+    }
+
+    /// Which process a PID stands for at one moment.
+    enum Identity: Equatable {
+        case running(since: UInt64), exited, refused
+
+        /// Whether `later`, asked for the same PID, proves that this process has exited.
+        func hasExited(by later: Self) -> Bool {
+            switch (self, later) {
+            case (_, .exited): true
+            case let (.running(first), .running(second)): first != second
+            default: false
+            }
+        }
+    }
+
+    /// Nil only when the process has exited. One that hides itself is reported as such.
     static func observe(pid: Int32) -> Process? {
-        var info = proc_bsdinfo()
-        let size = Int32(MemoryLayout<proc_bsdinfo>.size)
-        // A process that has exited can no longer write, whether or not its parent has noticed.
-        guard proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, size) == size, info.pbi_status != UInt32(SZOMB) else {
-            return errno == EPERM ? Process(pid: pid, startedAt: 0, executablePath: nil, files: .denied) : nil
+        let identity = identity(pid)
+        let startedAt: UInt64
+        switch identity {
+        case let .running(since): startedAt = since
+        case .refused: startedAt = 0
+        case .exited: return nil
         }
         var path = [CChar](repeating: 0, count: 4 * Int(MAXPATHLEN))
         let hasPath = proc_pidpath(pid, &path, UInt32(path.count)) > 0
-        let files = openFiles(pid)
-        if !hasPath || files == .denied, kill(pid, 0) != 0, errno == ESRCH { return nil }
-        return Process(
-            pid: pid,
-            startedAt: info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec,
-            executablePath: hasPath ? String(cString: path) : nil,
-            files: files
-        )
+        let files = identity == .refused ? .denied : openFiles(pid)
+        if !hasPath || !files.isComplete {
+            // What is missing may be missing because the process exited meanwhile.
+            if identity.hasExited(by: self.identity(pid)) { return nil }
+        }
+        return Process(pid: pid, startedAt: startedAt, executablePath: hasPath ? String(cString: path) : nil, files: files)
+    }
+
+    /// A process that has exited can no longer write, whether or not its parent has noticed.
+    private static func identity(_ pid: Int32) -> Identity {
+        var info = proc_bsdinfo()
+        let size = Int32(MemoryLayout<proc_bsdinfo>.size)
+        errno = 0
+        let bytes = proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, size)
+        return switch Answer(bytes: bytes, expecting: size, code: errno, gone: ESRCH) {
+        case .gone: .exited
+        case .refused: .refused
+        case .known where info.pbi_status == UInt32(SZOMB): .exited
+        case .known: .running(since: info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec)
+        }
     }
 
     private static func openFiles(_ pid: Int32) -> Process.Files {
@@ -158,20 +204,27 @@ package enum RunningProductScan {
         let expected = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, nil, 0)
         guard expected > 0 else { return .denied }
         var descriptors = [proc_fdinfo](repeating: proc_fdinfo(), count: Int(expected) / stride + 64)
+        errno = 0
         let used = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, &descriptors, Int32(descriptors.count * stride))
-        guard used >= 0, Int(used) < descriptors.count * stride else { return .denied }
+        guard Answer(bytes: used, code: errno, gone: ESRCH) == .known, Int(used) < descriptors.count * stride else { return .denied }
         var writable: [String] = []
         var hidden = 0
         for descriptor in descriptors.prefix(Int(used) / stride) where descriptor.proc_fdtype == UInt32(PROX_FDTYPE_VNODE) {
             var info = vnode_fdinfowithpath()
             let size = Int32(MemoryLayout<vnode_fdinfowithpath>.size)
-            guard proc_pidfdinfo(pid, descriptor.proc_fd, PROC_PIDFDVNODEPATHINFO, &info, size) == size else {
-                // A descriptor closed since the list was taken is not evidence of anything.
-                if errno == EPERM || errno == EACCES { hidden += 1 }
+            errno = 0
+            let bytes = proc_pidfdinfo(pid, descriptor.proc_fd, PROC_PIDFDVNODEPATHINFO, &info, size)
+            switch Answer(bytes: bytes, expecting: size, code: errno, gone: EBADF, ENOENT) {
+            case .known: break
+            // Closed since the list was taken, or revoked, as a terminal is when its window closes.
+            case .gone: continue
+            case .refused:
+                hidden += 1
                 continue
             }
             guard info.pfi.fi_openflags & UInt32(FWRITE) != 0 else { continue }
-            writable.append(withUnsafeBytes(of: info.pvip.vip_path) { String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self) })
+            let path = withUnsafeBytes(of: info.pvip.vip_path) { String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self) }
+            if path.isEmpty { hidden += 1 } else { writable.append(path) }
         }
         return .visible(writable: writable, hidden: hidden)
     }

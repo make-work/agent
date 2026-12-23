@@ -915,11 +915,52 @@ final class MinibrainProfileAdmissionTests: XCTestCase {
             XCTAssertEqual(try fixture.receipt()?.chooserPending, true)
         }
         let before = try XCTUnwrap(fixture.receipt())
-        try MinibrainProfileBootstrap.acknowledgeChooser(locations: fixture.minibrain)
+        try MinibrainProfileBootstrap.acknowledgeChooser(of: UUID(), locations: fixture.minibrain)
+        XCTAssertEqual(try fixture.receipt(), before, "The window belonged to another profile")
+        try MinibrainProfileBootstrap.acknowledgeChooser(of: before.transactionID, locations: fixture.minibrain)
         XCTAssertEqual(try fixture.receipt(), before.acknowledgingChooser())
         XCTAssertNil(try fixture.receipt()?.chooserPending)
-        XCTAssertNoThrow(try MinibrainProfileBootstrap.acknowledgeChooser(locations: fixture.minibrain))
+        XCTAssertNoThrow(try MinibrainProfileBootstrap.acknowledgeChooser(of: before.transactionID, locations: fixture.minibrain))
         _ = try MinibrainProfileBootstrap.open(locations: fixture.minibrain, defaults: defaults)
+    }
+
+    /// After a crash between publishing and the first launch, only the profile knows what was copied.
+    func testCompletionIsReportedFromTheProfileThatWasPublished() throws {
+        try fixture.workspace("Work", UUID())
+        let report = try fixture.publish()
+        try fixture.finish()
+        let receipt = try XCTUnwrap(fixture.receipt())
+        func shown(_ known: MinibrainImportReport?) -> MinibrainImportReport? {
+            MinibrainProfileBootstrap.completionReport(known, receipt, locations: fixture.minibrain)
+        }
+        XCTAssertEqual(shown(nil), report)
+        XCTAssertEqual(shown(report), report)
+        XCTAssertEqual(shown(.init(transactionID: UUID())), report, "Another import's report")
+
+        let url = fixture.minibrain.applicationSupportRoot.appendingPathComponent(MinibrainImportReport.fileName)
+        let stored = try fixture.object(url)
+        for change in [["transactionID": UUID().uuidString], ["version": 2], ["counts": "none"]] as [[String: Any]] {
+            try fixture.write(json: stored.merging(change) { $1 }, url)
+            XCTAssertNil(shown(nil), "\(change)")
+        }
+    }
+
+    @MainActor func testUserIsToldWhatIsSharedAndWhatIsNot() throws {
+        let terms = MinibrainImportPanels.terms(source: "Old", product: "New")
+        for text in [
+            "same IDs", "starts a new session with the AI provider", "chat, models, providers and automation",
+            "New creates its own device identity and MCP configuration"
+        ] {
+            XCTAssertTrue(terms.replacingOccurrences(of: "\n", with: " ").contains(text), text)
+        }
+        try fixture.workspace("Work", UUID())
+        try fixture.write(json: [String: Any](), fixture.ce.applicationSupportRoot.appendingPathComponent("Settings/other.json"))
+        let summary = try MinibrainImportPanels.summary(fixture.readyPlan())
+        let details = try MinibrainImportPanels.details(fixture.publish())
+        for group in ["chat", "models", "providers", "automation"] {
+            XCTAssertTrue(summary.contains("Settings: " + group), summary)
+            XCTAssertTrue(details.contains("Settings: " + group), details)
+        }
     }
 
     /// The worker waits for the main thread, so this finishes only if the panel keeps it responsive.
@@ -1113,6 +1154,90 @@ final class MinibrainImportPlanTests: XCTestCase {
         XCTAssertNil(copy["customStoragePath"])
     }
 
+    /// Normalizing first would turn these into ordinary paths on this Mac.
+    func testLocationsThatAreNotPlainPathsOnThisMacAreRefused() throws {
+        let id = UUID()
+        let index = fixture.ce.workspaceRoot.appendingPathComponent("workspacesIndex.json")
+        let root = fixture.ce.applicationSupportRoot.path.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? ""
+        var touched: [String] = []
+        fixture.fileFlags = { path, flags in
+            if path.contains("/W/") || path.hasSuffix("/W") { touched.append(path) }
+            return flags
+        }
+        for location in [
+            "file://server\(root)/Workspaces/W", "file://\(root)/Workspaces/../../W", "file://\(root)/./Workspaces/W",
+            "file://\(root)/Workspaces/%2e%2e/W", "file://\(root)/Workspaces%2F..%2FW", "file://\(root)/Workspaces/W?x=1", "https://server/W"
+        ] {
+            let folder = try XCTUnwrap(URL(string: location))
+            let document = location.hasSuffix("?x=1") ? folder : folder.appendingPathComponent("workspace.json")
+            let expected = MinibrainImportFailure.unsafeLocation(document.absoluteString)
+            try fixture.catalog([(id, document)])
+            XCTAssertEqual(failure(), expected, "Catalog")
+            try FileManager.default.removeItem(at: fixture.runtime)
+            try fixture.journal(id, document, working: bytes(id, "Work"))
+            XCTAssertEqual(failure(), expected, "Journal alone")
+            try FileManager.default.removeItem(at: fixture.runtime)
+            try fixture.write(json: [Self.entry(id, "Work").merging(["customStoragePath": location]) { $1 }], index)
+            XCTAssertEqual(failure(), .unsafeLocation(location), "Index")
+            try FileManager.default.removeItem(at: index)
+        }
+        for folder in ["/Users/../private", "/Users/./me", "relative/folder", "file:///Users/me"] {
+            fixture.preferences.domains["com.repoprompt.ce"] = ["GlobalCustomStorageURL": folder]
+            XCTAssertEqual(failure(), .unsafeLocation(folder), "Custom folder")
+        }
+        XCTAssertEqual(touched, [])
+    }
+
+    /// Only what a file says may be passed over. A file that cannot be read safely stops the import.
+    func testUnsafeOptionalFilesStopTheImportUnread() throws {
+        let state = fixture.ce.applicationSupportRoot
+        let target = try fixture.write(json: ["secret": true], fixture.home.appendingPathComponent("private.json"))
+        for path in ["Presets/modelPresets.json", "Settings/globalSettings.json", "windowSessions.json", "Partitions/key/a.json"] {
+            let file = state.appendingPathComponent(path)
+            try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+            let plants: [(MinibrainSourceTree.Failure, () throws -> Void)] = [
+                (.unsafe(file.path), { try FileManager.default.createSymbolicLink(at: file, withDestinationURL: target) }),
+                (.unsafe(file.path), { try FileManager.default.linkItem(at: target, to: file) }),
+                (.notDownloaded(file.path), { try self.fixture.write(json: [String: Any](), file)
+                    self.fixture.fileFlags = { $0.hasSuffix("/" + path) ? $1 | UInt32(SF_DATALESS) : $1 }
+                }),
+                (.unavailable(file.path, code: EACCES), { try self.fixture.write(json: [String: Any](), file)
+                    chmod(file.path, 0)
+                })
+            ]
+            for (expected, plant) in plants {
+                try plant()
+                try fixture.leavingSourceUntouched {
+                    XCTAssertThrowsError(try fixture.publish(), path) { XCTAssertEqual($0 as? MinibrainSourceTree.Failure, expected) }
+                }
+                XCTAssertNil(try fixture.receipt())
+                let tree = MinibrainSourceTree(root: state, fileFlags: fixture.fileFlags)
+                XCTAssertThrowsError(try tree.read(path))
+                XCTAssertEqual(tree.bytesRead, 0)
+                fixture.fileFlags = { $1 }
+                try FileManager.default.removeItem(at: file)
+            }
+        }
+        XCTAssertNoThrow(try fixture.publish())
+    }
+
+    func testWindowsAndSettingsThisVersionCannotReadAreLeftBehind() throws {
+        let state = fixture.ce.applicationSupportRoot
+        let omitted = ["Settings/globalSettings.json", "windowSessions.json"].map {
+            MinibrainImportReport.Omission(item: $0, reason: .unsupportedOrDamaged)
+        }
+        for (settings, windows) in [("{", "{"), (#"{"schemaVersion": 9999}"#, #"{"version": 9999, "windows": []}"#), ("[]", "[]")] {
+            try fixture.write(Data(settings.utf8), state.appendingPathComponent("Settings/globalSettings.json"))
+            try fixture.write(Data(windows.utf8), state.appendingPathComponent("windowSessions.json"))
+            let plan = try fixture.readyPlan()
+            XCTAssertEqual(plan.omissions.filter { $0.reason == .unsupportedOrDamaged }, omitted)
+            XCTAssertEqual(try fixture.publish().omissions, plan.omissions)
+            let new = fixture.minibrain.applicationSupportRoot
+            XCTAssertEqual(try fixture.files(below: new), ["profile.json", "import-report.json", "Workspaces/workspacesIndex.json"])
+            try FileManager.default.removeItem(at: new)
+        }
+    }
+
     /// The user sees these before agreeing, not after.
     func testOptionalFilesThatCannotBeCopiedAreInThePreview() throws {
         let state = fixture.ce.applicationSupportRoot
@@ -1282,6 +1407,97 @@ final class MinibrainImportTransactionTests: XCTestCase {
         XCTAssertEqual(document["repoPaths"] as? [String], ["/Users/me/project"])
         XCTAssertEqual(document["isHiddenInMenus"] as? Bool, true)
         XCTAssertEqual((document["composeTabs"] as? [[String: Any]])?.first?["promptText"] as? String, text)
+    }
+
+    /// An owner may delete the conversations it owns, and both keep their IDs.
+    func testImportedOwnerOwnsNothing() async throws {
+        try fixture.session(other, in: directory, workspace: workspace, ["ownedSubagentOf": session.uuidString, "parentSessionID": session.uuidString])
+        try fixture.publish()
+        func candidates(_ folder: URL, _ service: AgentSessionDataService) async throws -> [UUID] {
+            let model = WorkspaceModel(id: workspace, name: "Work", repoPaths: [], customStoragePath: folder)
+            let header = try await service.ownedSubagentHeader(sessionID: other, ownerID: session, workspace: model)
+            let found = try await service.ownedSubagentCensus(ownerID: session, workspace: model, checkBudget: {})
+            XCTAssertEqual(header.map { [$0.id] } ?? [], found)
+            return found
+        }
+        let before = try await candidates(directory, AgentSessionDataService())
+        XCTAssertEqual(before, [other], "The original keeps its owner")
+
+        let service = AgentSessionDataService()
+        let unindexed = try await candidates(copy, service)
+        XCTAssertEqual(unindexed, [])
+        let records = try await service.metadataRecords(for: WorkspaceModel(id: workspace, name: "Work", repoPaths: [], customStoragePath: copy))
+        XCTAssertEqual(Set(records.map(\.id)), [session, other])
+        XCTAssertEqual(records.compactMap(\.ownedSubagentOf), [])
+        XCTAssertEqual(records.first { $0.id == other }?.parentSessionID, session, "Where it came from is history")
+        XCTAssertTrue(fixture.exists(copy.appendingPathComponent("AgentSessions/AgentSessionIndex.json")))
+        for service in [service, AgentSessionDataService()] {
+            let rebuilt = try await candidates(copy, service)
+            XCTAssertEqual(rebuilt, [])
+        }
+    }
+
+    /// A reference into the old profile must lead to a copied file or nowhere.
+    func testAttachmentsNeverLeadBackToTheOldProfile() throws {
+        let state = fixture.ce.applicationSupportRoot
+        let planned = directory.appendingPathComponent("AgentSessions/attachments/image.png")
+        let excluded = try fixture.write(Data([4]), directory.appendingPathComponent("_git_data/diff.png"))
+        let elsewhere = try fixture.write(Data([5]), state.appendingPathComponent("MCP/tool.png"))
+        let missing = directory.appendingPathComponent("AgentSessions/attachments/lost.png")
+        let external = try fixture.write(Data([6]), fixture.home.appendingPathComponent("project/notes.png"))
+        let alias = fixture.home.appendingPathComponent("alias")
+        try FileManager.default.createSymbolicLink(at: alias, withDestinationURL: directory)
+        let sources: [AgentAttachmentSource] = [
+            .localFile(path: planned.path), .url(planned.absoluteString), .localFile(path: alias.path + "/AgentSessions/attachments/image.png"),
+            .localFile(path: excluded.path), .url(elsewhere.absoluteString), .localFile(path: missing.path),
+            .localFile(path: external.path), .url("https://example.com/a.png")
+        ]
+        var item = AgentChatItem(kind: .user, text: text)
+        item.attachments = sources.map { .init(source: $0) }
+        let items = try JSONSerialization.jsonObject(with: JSONEncoder().encode([AgentChatItemPersist(from: item)]))
+        try fixture.session(other, in: directory, workspace: workspace, ["items": items])
+
+        var report: MinibrainImportReport?
+        try fixture.leavingSourceUntouched([external.deletingLastPathComponent()]) { report = try fixture.publish() }
+        let attachments = try XCTUnwrap(importedSession(other).items.first).attachments
+        XCTAssertEqual(attachments.map(\.id), item.attachments.map(\.id))
+        let copied = AgentAttachmentSource.localFile(path: copy.appendingPathComponent("AgentSessions/attachments/image.png").path)
+        XCTAssertEqual(attachments.prefix(3).map(\.source), [copied, copied, copied])
+        XCTAssertEqual(attachments.suffix(2).map(\.source), Array(sources.suffix(2)), "The user's own files and pages")
+        for attachment in attachments.dropFirst(3).prefix(3) {
+            guard case let .localFile(path) = attachment.source else { return XCTFail("\(attachment.source)") }
+            XCTAssertTrue(path.hasPrefix(fixture.minibrain.applicationSupportRoot.path + "/Not Imported/"), path)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: path))
+        }
+        let record = "Workspaces/\(copy.lastPathComponent)/AgentSessions/AgentSession-\(other.uuidString).json: "
+        XCTAssertEqual(report?.omissions.filter { $0.reason == .attachmentUnavailable }.map(\.item), ["diff.png", "tool.png", "lost.png"].map { record + $0 })
+    }
+
+    /// A folder that the user chose may hold their own files beside the ones the app put there.
+    func testAttachmentsInChosenFoldersAreToldApart() throws {
+        let (id, conversation) = (UUID(), UUID())
+        let custom = fixture.home.appendingPathComponent("Custom", isDirectory: true)
+        let project = fixture.home.appendingPathComponent("code/app", isDirectory: true)
+        fixture.preferences.domains["com.repoprompt.ce"] = ["GlobalCustomStorageURL": custom.path]
+        let document = try fixture.workspace("App", id, at: project)
+        try fixture.catalog([(workspace, directory.appendingPathComponent("workspace.json")), (id, document)])
+        let paths = [
+            "code/app/AgentSessions/attachments/a.png", "code/app/docs/mock.png", "Custom/notes.png",
+            "code/app/_git_data/b.png", "Custom/\(fixture.directory("Old", UUID()).lastPathComponent)/agent_attachments/c.png"
+        ]
+        let files = try paths.map { try fixture.write(Data([1]), fixture.home.appendingPathComponent($0)) }
+        var item = AgentChatItem(kind: .user, text: text)
+        item.attachments = files.map { .init(source: .localFile(path: $0.path)) }
+        let items = try JSONSerialization.jsonObject(with: JSONEncoder().encode([AgentChatItemPersist(from: item)]))
+        try fixture.session(conversation, in: project, workspace: id, ["items": items])
+
+        let report = try fixture.publish(confirming: [project])
+        let record = fixture.imported("App", id).appendingPathComponent("AgentSessions/AgentSession-\(conversation.uuidString).json")
+        let imported = try JSONDecoder().decode(AgentSession.self, from: Data(contentsOf: record)).items.first?.attachments.map(\.source) ?? []
+        let copied = fixture.imported("App", id).appendingPathComponent("AgentSessions/attachments/a.png")
+        XCTAssertEqual(imported.prefix(3), [.localFile(path: copied.path), .localFile(path: files[1].path), .localFile(path: files[2].path)])
+        XCTAssertEqual(report.omissions.filter { $0.reason == .attachmentUnavailable }.map { String($0.item.suffix(5)) }, ["b.png", "c.png"])
+        XCTAssertFalse(imported.suffix(2).contains { "\($0)".contains(fixture.home.path + "/C") || "\($0)".contains(project.path) })
     }
 
     func testConversationFromACheckoutCannotContinueElsewhere() throws {
@@ -1461,6 +1677,7 @@ final class MinibrainImportTransactionTests: XCTestCase {
         try fixture.leavingSourceUntouched { report = try fixture.publish() }
         let link = try XCTUnwrap(report?.links.first)
         XCTAssertEqual(report?.links.count, 1)
+        XCTAssertEqual(report?.omissions.filter { $0.reason == .deletedOrUnlinked }, [.init(item: "2 links", reason: .deletedOrUnlinked)])
         XCTAssertEqual(Set([link.first, link.second].map(\.sessionID)), [session, other])
         XCTAssertEqual(Set([link.first, link.second].map(\.name)), ["First", "Second"])
         XCTAssertEqual([link.first, link.second].first { $0.sessionID == session }?.formerAccess, "manage")
@@ -1565,6 +1782,42 @@ final class MinibrainImportTransactionTests: XCTestCase {
         }
     }
 
+    /// Checking a large profile takes a while, so the last look comes after it.
+    func testWriterThatStartsDuringTheLastCheckStopsPublication() throws {
+        let file = fixture.ce.applicationSupportRoot.appendingPathComponent("x").path
+        for (path, files, detail) in [
+            ("/opt/tool", .visible(writable: [file], hidden: 0), " is writing to \(file)"),
+            ("/bin/zsh", .denied, " hides which files it has open")
+        ] as [(String, RunningProductScan.Process.Files, String)] {
+            var isPublishing = false
+            fixture.processes = []
+            fixture.willBegin = { isPublishing = $0 == .publication }
+            fixture.fileFlags = { [fixture] _, flags in
+                if isPublishing { fixture?.processes = [.init(pid: 9, startedAt: 1, executablePath: path, files: files)] }
+                return flags
+            }
+            try requireStopped(at: .publication, { try fixture.publish() }) {
+                XCTAssertEqual($0 as? MinibrainImportFailure, .running([.init(pid: 9, path: path, detail: detail)]))
+            }
+        }
+    }
+
+    func testLostAdmissionStopsPublication() throws {
+        let lock = fixture.minibrain.applicationSupportRoot.deletingLastPathComponent()
+            .appendingPathComponent(fixture.minibrain.identity.debugSeedLockFileName)
+        for replaces in [false, true] {
+            fixture.willBegin = { [fixture] step in
+                guard step == .publication else { return }
+                try FileManager.default.removeItem(at: lock)
+                if replaces { try fixture?.write(Data(), lock) }
+            }
+            try requireStopped(at: .publication, { try fixture.publish() }) {
+                guard case .unsafeLock = $0 as? DebugProfileAccessLease.Failure else { return XCTFail("\($0)") }
+            }
+            try? FileManager.default.removeItem(at: lock)
+        }
+    }
+
     func testAnyChangeInTheSourceStopsTheImport() throws {
         try fixture.continuity([ImportFixture.manageLink(session, other)])
         let state = fixture.ce.applicationSupportRoot
@@ -1623,12 +1876,52 @@ final class MinibrainImportTransactionTests: XCTestCase {
         XCTAssertEqual(try importedSession(session).name, "First")
     }
 
-    func testAbandonedStageIsNeitherUsedNorRemoved() throws {
-        let abandoned = fixture.minibrain.recoveryRoot.appendingPathComponent("\(UUID().uuidString)/payload", isDirectory: true)
-        try fixture.write(Data("old".utf8), abandoned.appendingPathComponent("profile.json"))
+    func testOnlyVerifiedLeftoversAreRemovedAndOnlyWhenTheUserAgrees() throws {
+        let recovery = fixture.minibrain.recoveryRoot
+        func folder(_ name: String, _ children: [String], receipt: UUID? = nil, mode: Int = 0o700) throws {
+            let url = recovery.appendingPathComponent(name)
+            for path in [url] + children.map(url.appendingPathComponent) {
+                try FileManager.default.createDirectory(at: path, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+            }
+            try receipt.map {
+                try MinibrainProfileReceipt(transactionID: $0, kind: .fresh, domain: fixture.minibrain.preferencesDomain, phase: .ready)
+                    .create(in: url.appendingPathComponent("payload"))
+            }
+            chmod(url.path, mode_t(mode))
+        }
+        let (staged, scratch, changed) = (UUID(), UUID(), UUID())
+        try folder(staged.uuidString, ["payload", "scratch"], receipt: staged)
+        try folder(scratch.uuidString, ["scratch"])
+        try folder(changed.uuidString, ["payload"])
+        // An archived profile, another transaction's stage, and folders setup would not have made.
+        try folder(UUID().uuidString, ["state", "payload"])
+        try folder(UUID().uuidString, ["payload"], receipt: UUID())
+        try folder(UUID().uuidString, ["payload"], mode: 0o755)
+        try folder("Notes", ["payload"])
+        try folder(UUID().uuidString.lowercased(), ["payload"])
+        try FileManager.default.createSymbolicLink(at: recovery.appendingPathComponent(UUID().uuidString), withDestinationURL: fixture.home)
+        let all = try Set(FileManager.default.contentsOfDirectory(atPath: recovery.path))
+
+        var offered: [UUID] = []
+        XCTAssertEqual(try MinibrainAbandonedImports.offerCleanup(fixture.minibrain) { offered = $0.map(\.id)
+            return false
+        }, [])
+        XCTAssertEqual(Set(offered), [staged, scratch, changed])
         try fixture.publish()
-        XCTAssertEqual(try fixture.files(below: fixture.minibrain.recoveryRoot).count, 1)
-        XCTAssertEqual(try String(contentsOf: abandoned.appendingPathComponent("profile.json"), encoding: .utf8), "old")
+        XCTAssertEqual(try Set(FileManager.default.contentsOfDirectory(atPath: recovery.path)), all, "Declined, and not touched by a later import")
+
+        let user = try DebugProfileAccessLease.acquire(locations: fixture.minibrain, exclusive: false)
+        XCTAssertThrowsError(try MinibrainAbandonedImports.offerCleanup(fixture.minibrain) { _ in XCTFail("In use")
+            return true
+        })
+        user.release()
+
+        let removed = try MinibrainAbandonedImports.offerCleanup(fixture.minibrain) { _ in
+            _ = try? self.fixture.write(Data(), recovery.appendingPathComponent(changed.uuidString + "/mine"))
+            return true
+        }
+        XCTAssertEqual(Set(removed.map(\.id)), [staged, scratch])
+        XCTAssertEqual(try Set(FileManager.default.contentsOfDirectory(atPath: recovery.path)), all.subtracting([staged, scratch].map(\.uuidString)))
     }
 
     /// Preferences are committed after the rename. A crash anywhere in between is completed later from

@@ -31,6 +31,8 @@ package enum DomainWorkspaceCapture {
         case conflicting(UUID)
         /// Two versions of one document remain, and nothing says which is current.
         case diverged(UUID)
+        /// A location that is not a plain absolute path on this Mac.
+        case unsafeLocation(String)
     }
 
     package struct Catalog {
@@ -72,6 +74,10 @@ package enum DomainWorkspaceCapture {
         guard let entries = try? JSONDecoder().decode([DomainPersistenceCoordinator.LegacyWorkspaceIndexEntry].self, from: data) else {
             throw Failure.unreadable
         }
+        // Before a file name is added to them.
+        for folder in entries.compactMap(\.customStoragePath) {
+            try requirePlainLocation(folder)
+        }
         return try Catalog(documents: unique(entries.map { ($0.id, $0.documentURL(workspaceRoot: workspaceRoot)) }), deletedIDs: [])
     }
 
@@ -80,7 +86,9 @@ package enum DomainWorkspaceCapture {
     }
 
     package static func journal(_ data: Data) throws -> Journal {
-        try Journal(record: decode(DomainWorkingJournal.self, from: data, supported: DomainWorkingJournal.schemaVersion))
+        let record = try decode(DomainWorkingJournal.self, from: data, supported: DomainWorkingJournal.schemaVersion)
+        try requirePlainLocation(record.fileURL)
+        return Journal(record: record)
     }
 
     /// The current document of one workspace, or nil when neither record holds one.
@@ -106,6 +114,18 @@ package enum DomainWorkspaceCapture {
         return try saved.map(decoded)
     }
 
+    /// Checks the location exactly as it was recorded. Afterwards it may be normalized, which hides
+    /// another host and resolves `..` without regard to links.
+    private static func requirePlainLocation(_ url: URL) throws {
+        guard url.isFileURL, ["", "localhost"].contains(url.host(percentEncoded: false) ?? ""), url.query == nil, url.fragment == nil,
+              isPlainAbsolutePath(url.path(percentEncoded: false))
+        else { throw Failure.unsafeLocation(url.absoluteString) }
+    }
+
+    package static func isPlainAbsolutePath(_ path: String) -> Bool {
+        path.hasPrefix("/") && !path.utf8.contains(0) && !path.split(separator: "/").contains { $0 == "." || $0 == ".." }
+    }
+
     private static func decode<Record: Decodable>(_ type: Record.Type, from data: Data, supported: Int) throws -> Record {
         guard let header = try? JSONDecoder().decode(Header.self, from: data) else { throw Failure.unreadable }
         guard header.version <= supported else { throw Failure.unsupportedVersion(header.version) }
@@ -115,7 +135,7 @@ package enum DomainWorkspaceCapture {
 
     private static func unique(_ entries: [(UUID, URL)]) throws -> [UUID: URL] {
         try entries.reduce(into: [:]) { result, entry in
-            guard entry.1.isFileURL else { throw Failure.unreadable }
+            try requirePlainLocation(entry.1)
             guard result.updateValue(entry.1, forKey: entry.0) == nil else { throw Failure.conflicting(entry.0) }
         }
     }

@@ -158,6 +158,38 @@ final class BundleIdentityDefaultsStartupTests: XCTestCase {
         }
     }
 
+    /// The real preference system, with a domain in a temporary folder so that nothing is left in the
+    /// user's preferences.
+    func testLiveStoreReadsAnEmptyDomainAndItsValuesReachAnotherProcess() throws {
+        let folder = FileManager.default.temporaryDirectory.resolvingSymlinksInPath().appendingPathComponent("mba-defaults-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let domain = folder.appendingPathComponent("dev.example.test").path
+        func defaults(_ arguments: String...) throws -> Data {
+            let (process, pipe) = (Process(), Pipe())
+            process.executableURL = URL(fileURLWithPath: "/usr/bin/defaults")
+            process.arguments = arguments
+            process.standardOutput = pipe
+            process.standardError = FileHandle.nullDevice
+            try process.run()
+            defer { process.waitUntilExit() }
+            return try pipe.fileHandleForReading.readToEnd() ?? Data()
+        }
+        let wanted: [String: Any] = ["policy": "all", "flag": true]
+        let store = MakeWorkDefaultsMigration.Store.live
+        XCTAssertEqual(store.readDomain(domain, nil) as NSDictionary?, [:], "Empty, not unavailable")
+
+        for (key, value) in wanted {
+            store.setValue(key, value, domain)
+        }
+        XCTAssertTrue(store.synchronize(domain))
+        XCTAssertEqual(store.readDomain(domain, nil) as NSDictionary?, wanted as NSDictionary)
+        // A named suite also searches the global domain, so ask for the domain itself.
+        XCTAssertEqual(UserDefaults.standard.persistentDomain(forName: domain) as NSDictionary?, wanted as NSDictionary)
+        let cold = try PropertyListSerialization.propertyList(from: defaults("export", domain, "-"), format: nil)
+        XCTAssertEqual(cold as? NSDictionary, wanted as NSDictionary)
+    }
+
     func testMigrationPersistsBeforeStartupCanReadItAndSurvivesAbruptExit() throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }

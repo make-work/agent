@@ -63,7 +63,7 @@ package enum MinibrainSQLiteSnapshot {
     ) throws -> [String: Table] {
         let path = source.path(database)
         let copy = scratch.appendingPathComponent((database as NSString).lastPathComponent)
-        try captureFiles(source, database: database, to: copy)
+        try captureFiles(source, database: database, to: copy, checkCancellation)
 
         do {
             let recovered = try open(copy, format: format, path: path, checkCancellation: checkCancellation)
@@ -85,7 +85,7 @@ package enum MinibrainSQLiteSnapshot {
         }
     }
 
-    private static func captureFiles(_ source: MinibrainSourceTree, database: String, to copy: URL) throws {
+    private static func captureFiles(_ source: MinibrainSourceTree, database: String, to copy: URL, _ checkCancellation: () throws -> Void) throws {
         let path = source.path(database)
         // Absence is recorded as well, so a file that appears later fails `verify`.
         for name in [database] + sidecars.map({ database + $0 }) {
@@ -106,6 +106,9 @@ package enum MinibrainSQLiteSnapshot {
         guard let header = try handle.read(upToCount: 100), header.count == 100,
               header.prefix(16) == Data("SQLite format 3\0".utf8)
         else { throw Failure.damaged(path) }
+        if digests["-wal"] != nil {
+            try requireWholeLog(at: URL(fileURLWithPath: copy.path + "-wal"), databaseHeader: header, path: path + "-wal", checkCancellation)
+        }
     }
 
     private static func open(

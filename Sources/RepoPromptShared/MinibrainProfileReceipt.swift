@@ -54,7 +54,7 @@ public struct MinibrainProfileReceipt: Codable, Equatable, Sendable {
     public let createdAt: Date
     public let domain: String
     public private(set) var phase: Phase
-    /// Values still to be written to the preferences domain. Present only in `pendingPreferences`.
+    /// Values still to be written to the preferences domain. Present exactly in `pendingPreferences`.
     public private(set) var pendingPreferences: [String: PreferenceValue]?
     /// Set until an imported profile has shown its workspace chooser once. It does not depend on `phase`.
     public private(set) var chooserPending: Bool?
@@ -162,8 +162,14 @@ public struct MinibrainProfileReceipt: Codable, Equatable, Sendable {
         guard header.version == currentVersion else { throw Failure.unsupportedVersion(header.version) }
         guard let receipt = try? decoder.decode(Self.self, from: bytes) else { throw Failure.unreadable(path) }
         guard receipt.domain == domain else { throw Failure.wrongDomain(receipt.domain) }
+        let isConsistent = switch receipt.phase {
+        // Only an import is published before it is complete, and it always owes the chooser as well.
+        // Without either part, recovery would open the profile unprotected.
+        case .pendingPreferences: receipt.kind == .imported && receipt.pendingPreferences != nil && receipt.chooserPending == true
         // A ready profile's preferences belong to the user, so nothing may be left to replay.
-        guard receipt.phase == .pendingPreferences || receipt.pendingPreferences == nil else { throw Failure.unreadable(path) }
+        case .ready: receipt.pendingPreferences == nil && (receipt.kind == .imported || receipt.chooserPending == nil)
+        }
+        guard isConsistent else { throw Failure.unreadable(path) }
         return receipt
     }
 }

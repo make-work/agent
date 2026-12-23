@@ -29,6 +29,8 @@ struct MinibrainImportReport: Codable, Equatable {
             /// Listed by RepoPrompt CE although neither a document nor any history remains.
             case unavailable
             case managedCheckout
+            /// A conversation refers to a file in RepoPrompt CE's own folders that was not copied.
+            case attachmentUnavailable
             case deletedOrUnlinked
         }
 
@@ -60,6 +62,18 @@ struct MinibrainImportReport: Codable, Equatable {
     var counts = Counts()
     var omissions: [Omission] = []
     var links: [Link] = []
+
+    /// The report that belongs to `transactionID`, or nil when it is missing, damaged or another one's.
+    static func load(from state: URL, transactionID: UUID) -> Self? {
+        struct Header: Decodable { let version: Int }
+        let tree = MinibrainSourceTree(root: state)
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        guard let data = try? tree.read(fileName), (try? decoder.decode(Header.self, from: data))?.version == Self(transactionID: transactionID).version,
+              let report = try? decoder.decode(Self.self, from: data), report.transactionID == transactionID
+        else { return nil }
+        return report
+    }
 
     /// Keeps a link only when both conversations were imported. `sessions` maps those to their owner.
     static func links(

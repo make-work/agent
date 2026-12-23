@@ -58,8 +58,64 @@ final class RunningProductScanTests: XCTestCase {
         let denied = { RunningProductScan.Process(pid: $0, startedAt: 1, executablePath: $1, files: .denied) }
         XCTAssertEqual(reasons([
             process(2, nil), process(3, "/opt/tool", hidden: 1), denied(4, "/opt/tool"),
-            process(5, "/System/Library/PrivateFrameworks/X/agent", hidden: 4), denied(6, "/usr/libexec/routined")
-        ]), [2: .unknown, 3: .unknown, 4: .unknown])
+            process(5, "/System/Library/PrivateFrameworks/X/agent", hidden: 4), process(6, "/usr/libexec/routined", hidden: 1), denied(7, "/usr/libexec/routined"),
+            denied(8, "/bin/zsh"), denied(9, "/usr/bin/python3"), process(10, "/bin/bash", hidden: 1), process(11, "/usr/bin/vim", hidden: 1),
+            process(12, "/bin/zsh"), process(13, "/usr/sbin/cfprefsd", hidden: 1)
+        ]), [2: .unknown, 3: .unknown, 4: .unknown, 7: .unknown, 8: .unknown, 9: .unknown, 10: .unknown, 11: .unknown])
+    }
+
+    /// Only the error that means "no longer there" proves it. Everything else hides something.
+    func testOnlyAProvenAbsenceCountsAsGone() {
+        typealias Answer = RunningProductScan.Answer
+        XCTAssertEqual(Answer(bytes: 8, expecting: 8, code: 0, gone: ESRCH), .known)
+        XCTAssertEqual(Answer(bytes: 0, code: 0, gone: ESRCH), .known, "No open files")
+        XCTAssertEqual(Answer(bytes: 0, expecting: 8, code: ESRCH, gone: ESRCH), .gone)
+        XCTAssertEqual(Answer(bytes: 0, expecting: 8, code: EBADF, gone: EBADF), .gone)
+        for code in [EPERM, EACCES, EINVAL, ENOMEM, 0] {
+            XCTAssertEqual(Answer(bytes: 0, expecting: 8, code: code, gone: ESRCH), .refused, "\(code)")
+        }
+        XCTAssertEqual(Answer(bytes: 4, expecting: 8, code: 0, gone: ESRCH), .refused, "A partial answer")
+        XCTAssertEqual(Answer(bytes: 0, expecting: 8, code: ESRCH, gone: EBADF), .refused)
+
+        typealias Identity = RunningProductScan.Identity
+        for first in [Identity.running(since: 1), .refused] {
+            XCTAssertTrue(first.hasExited(by: .exited))
+            XCTAssertFalse(first.hasExited(by: .refused))
+        }
+        XCTAssertFalse(Identity.running(since: 1).hasExited(by: .running(since: 1)))
+        XCTAssertTrue(Identity.running(since: 1).hasExited(by: .running(since: 2)), "The PID was used again")
+        XCTAssertFalse(Identity.refused.hasExited(by: .running(since: 2)), "A failed query knows no start time")
+    }
+
+    /// Programs that outlive their terminal window keep such descriptors.
+    func testRevokedTerminalHidesNothing() throws {
+        let terminal = posix_openpt(O_RDWR | O_NOCTTY)
+        defer { close(terminal) }
+        XCTAssertEqual(grantpt(terminal), 0)
+        XCTAssertEqual(unlockpt(terminal), 0)
+        let name = try String(cString: XCTUnwrap(ptsname(terminal)))
+        let descriptor = open(name, O_RDWR | O_NOCTTY)
+        defer { close(descriptor) }
+        func files() throws -> RunningProductScan.Process.Files {
+            try XCTUnwrap(RunningProductScan.observe(pid: getpid())).files
+        }
+        guard case let .visible(before, hidden) = try files() else { return XCTFail("Denied") }
+        XCTAssertTrue(before.contains(name))
+        XCTAssertEqual(revoke(name), 0)
+        guard case let .visible(after, stillHidden) = try files() else { return XCTFail("Denied") }
+        XCTAssertFalse(after.contains(name))
+        XCTAssertEqual(stillHidden, hidden)
+    }
+
+    func testAnExitedProcessIsNotAnObstacleEvenBeforeItsParentNotices() {
+        var pid = pid_t()
+        var arguments: [UnsafeMutablePointer<CChar>?] = [strdup("true"), nil]
+        defer { free(arguments[0]) }
+        XCTAssertEqual(posix_spawn(&pid, "/usr/bin/true", nil, nil, &arguments, nil), 0)
+        defer { waitpid(pid, nil, 0) }
+        var info = siginfo_t()
+        XCTAssertEqual(waitid(P_PID, id_t(pid), &info, WEXITED | WNOWAIT), 0)
+        XCTAssertNil(RunningProductScan.observe(pid: pid))
     }
 
     func testThisProcessIsNeverItsOwnObstacle() {

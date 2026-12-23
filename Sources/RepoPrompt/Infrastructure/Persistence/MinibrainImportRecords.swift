@@ -4,7 +4,8 @@ import RepoPromptDomainRuntime
 import RepoPromptSettingsCore
 
 /// What each kind of record becomes in the new profile. Every result is decoded with the types that
-/// will later read it, so a record this version cannot open stops the import.
+/// will later read it. A required record this version cannot open stops the import, and an optional one
+/// is left behind.
 extension MinibrainImportRecordTransform {
     enum RecordFailure: Error, Equatable {
         case unreadable
@@ -55,7 +56,10 @@ extension MinibrainImportRecordTransform {
         for key in session.keys where key.hasPrefix("pendingHandoff") && key != Self.blockedKey {
             session.removeValue(forKey: key)
         }
-        for key in ["agentSessionLinkAutoWakeTargetSessionIDs", "periodicIdleWakeAllowsStandalone", "claudeWakeCompactionSpentConversation"] {
+        // An owner may delete the conversations it owns. IDs stay the same, so that right would come along.
+        for key in [
+            "ownedSubagentOf", "agentSessionLinkAutoWakeTargetSessionIDs", "periodicIdleWakeAllowsStandalone", "claudeWakeCompactionSpentConversation"
+        ] {
             session.removeValue(forKey: key)
         }
         if workspaceLostFolders || (session["worktreeBindings"] as? [Any])?.isEmpty == false, !(session[Self.blockedKey] is String) {
@@ -97,6 +101,18 @@ extension MinibrainImportRecordTransform {
 
     // MARK: - Presentation
 
+    /// Whether this version can read an optional record. One it cannot read is left behind.
+    static func canImport(_ data: Data, as content: MinibrainImportPlan.File.Content) -> Bool {
+        do {
+            switch content {
+            case .windows: _ = try importedWindows(data, workspaceIDs: [])
+            case .settings: _ = try importedSettings(data, workspaceIDs: [])
+            default: _ = try JSONSerialization.jsonObject(with: data)
+            }
+            return true
+        } catch { return false }
+    }
+
     /// Windows of workspaces that were imported. Whether a window serves tools is not carried over.
     static func importedWindows(_ data: Data, workspaceIDs: Set<UUID>) throws -> Data {
         guard var snapshot = try? JSONDecoder().decode(WindowSessionSnapshot.self, from: data) else { throw RecordFailure.unreadable }
@@ -108,6 +124,9 @@ extension MinibrainImportRecordTransform {
         }
         return try JSONEncoder().encode(snapshot)
     }
+
+    /// Groups that `importedSettings` drops, as the user sees them.
+    static let excludedSettings = ["chat", "models", "providers", "automation (agents, tools and context building)", "diagnostics"]
 
     /// Appearance and prompt content only. Models, providers, tools, automation and every setting that
     /// lets something act without asking keep this product's defaults.

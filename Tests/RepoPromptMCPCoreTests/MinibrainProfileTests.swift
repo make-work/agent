@@ -86,6 +86,27 @@ final class MinibrainProfileTests: XCTestCase {
         XCTAssertEqual(saved as? [String: Bool], ["choice": true])
     }
 
+    /// Holding a lock is worth nothing once other processes lock a different file.
+    func testExclusiveAdmissionIsProvenAgainstTheLockOthersFind() throws {
+        let file = support.appendingPathComponent(release.identity.debugSeedLockFileName)
+        let lease = try DebugProfileAccessLease.acquire(locations: release, exclusive: true)
+        XCTAssertNoThrow(try lease.requireExclusive(over: release))
+        XCTAssertThrowsError(try lease.requireExclusive(over: debug), "Another profile's lock")
+
+        try FileManager.default.removeItem(at: file)
+        XCTAssertThrowsError(try lease.requireExclusive(over: release), "Removed")
+        let other = try DebugProfileAccessLease.acquire(locations: release, exclusive: true)
+        XCTAssertThrowsError(try lease.requireExclusive(over: release), "Replaced")
+        XCTAssertNoThrow(try other.requireExclusive(over: release))
+
+        try other.allowWriters()
+        let reader = try DebugProfileAccessLease.acquire(locations: release, exclusive: false)
+        XCTAssertThrowsError(try other.requireExclusive(over: release), "Shared with a reader")
+        reader.release()
+        other.release()
+        XCTAssertThrowsError(try other.requireExclusive(over: release), "Released")
+    }
+
     func testRefusedSetupPublishesNothingAndCanBeRetried() throws {
         struct Refused: Error {}
         XCTAssertThrowsError(try MinibrainProfileAdmission.open(release) { throw Refused() })
@@ -130,16 +151,22 @@ final class MinibrainProfileTests: XCTestCase {
         let state = release.applicationSupportRoot
         let file = state.appendingPathComponent("profile.json")
         let domain = release.preferencesDomain
-        func json(version: Int = 1, domain: String = "dev.minibrain.agent", phase: String = "ready") -> String {
+        func json(version: Int = 1, domain: String = "dev.minibrain.agent", kind: String = "fresh", phase: String = "ready", _ more: String = "") -> String {
             """
-            {"version": \(version), "transactionID": "\(UUID().uuidString)", "kind": "fresh",
-             "createdAt": "2026-12-23T00:00:00Z", "domain": "\(domain)", "phase": "\(phase)"}
+            {"version": \(version), "transactionID": "\(UUID().uuidString)", "kind": "\(kind)",
+             "createdAt": "2026-12-23T00:00:00Z", "domain": "\(domain)", "phase": "\(phase)"\(more)}
             """
         }
         let cases: [(String, MinibrainProfileReceipt.Failure)] = [
             (json(version: 2), .unsupportedVersion(2)),
             (json(domain: "dev.minibrain.agent.debug"), .wrongDomain("dev.minibrain.agent.debug")),
-            (json(phase: "pendingPreferences"), .pending),
+            (json(kind: "imported", phase: "pendingPreferences", #", "pendingPreferences": {}, "chooserPending": true"#), .pending),
+            // Recovery would open these without the preferences or the chooser they still owe.
+            (json(kind: "imported", phase: "pendingPreferences", #", "pendingPreferences": {}"#), .unreadable(file.path)),
+            (json(kind: "imported", phase: "pendingPreferences", #", "pendingPreferences": {}, "chooserPending": false"#), .unreadable(file.path)),
+            (json(kind: "imported", phase: "pendingPreferences", #", "chooserPending": true"#), .unreadable(file.path)),
+            (json(phase: "pendingPreferences", #", "pendingPreferences": {}, "chooserPending": true"#), .unreadable(file.path)),
+            (json(#", "chooserPending": true"#), .unreadable(file.path)),
             (json(phase: "future"), .unreadable(file.path)),
             ("{}", .unreadable(file.path)),
             (String(repeating: " ", count: 64 * 1024 + 1), .unreadable(file.path))
