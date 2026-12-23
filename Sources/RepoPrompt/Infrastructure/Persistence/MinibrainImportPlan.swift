@@ -75,6 +75,23 @@ struct MinibrainImportPlan {
     let requiredBytes: Int64
     let pendingPreferences: [String: MinibrainProfileReceipt.PreferenceValue]
 
+    /// The folders that were there to be read.
+    var readRoots: [URL] {
+        trees.filter { !$0.isAbsent }.map(\.root)
+    }
+
+    /// `location` without links on the way. Nothing in a folder that was missing is looked at, even if it
+    /// comes back, so such a location stays as it is recorded.
+    func resolved(_ location: URL) -> URL {
+        trees.contains { $0.isAbsent && MinibrainImportPlanBuilder.contains($0.root, location) }
+            ? location.standardizedFileURL : location.resolvingSymlinksInPath()
+    }
+
+    /// The folders as they are recorded, and as they are named without links on the way.
+    func spellings(_ folders: [URL]) -> [URL] {
+        folders + folders.map(resolved)
+    }
+
     var conversationCount: Int {
         files.count { if case .session = $0.content { true } else { false } }
     }

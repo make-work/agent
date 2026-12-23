@@ -95,7 +95,7 @@ struct MinibrainProfileImporter {
             try environment.willBegin(.publication)
             try requireUnchanged(plan)
             // Verifying a large source takes a while, and a writer may have started meanwhile.
-            try requireQuiet(plan.trees.map(\.root))
+            try requireQuiet(plan.readRoots)
             try lease.requireExclusive(over: destination)
             try control.beginPublishing()
             try willPublish()
@@ -174,10 +174,10 @@ struct MinibrainProfileImporter {
             (plan.source.locations.savedPromptsRoot, destination.savedPromptsRoot)
         ]
         let transform = MinibrainImportRecordTransform(
-            mappings: mappings.flatMap { source, target in MinibrainImportAttachments.spellings([source]).map { ($0, target) } },
+            mappings: mappings.flatMap { source, target in plan.spellings([source]).map { ($0, target) } },
             workspaceRoot: destination.workspaceRoot, attachments: attachments
         )
-        let folders = ForeignFolders(plan.source.locations)
+        let folders = ForeignFolders(plan)
         let workspaceIDs = Set(plan.workspaces.map(\.id))
         var sessions: [UUID: (workspaceID: UUID, name: String)] = [:]
         var lostFolders = Set<Int>()
@@ -275,7 +275,7 @@ struct MinibrainProfileImporter {
 
     private func requireUnchanged(_ plan: MinibrainImportPlan) throws {
         try control.check()
-        try requireQuiet(plan.trees.map(\.root))
+        try requireQuiet(plan.readRoots)
         for tree in plan.trees {
             try tree.verify()
         }

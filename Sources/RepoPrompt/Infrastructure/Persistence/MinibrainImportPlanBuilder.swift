@@ -314,8 +314,9 @@ struct MinibrainImportPlanBuilder {
     }
 
     /// A source may not contain, or lie in, anything this app writes.
-    private func requireSeparate(_ folder: URL) throws {
-        let folder = folder.resolvingSymlinksInPath()
+    private mutating func requireSeparate(_ folder: URL) throws {
+        // A folder found missing has no links on the way, and is not looked at again.
+        let folder = tree(folder).isAbsent ? folder : folder.resolvingSymlinksInPath()
         for own in [destination.applicationSupportRoot, destination.recoveryRoot].map({ $0.resolvingSymlinksInPath() })
             where Self.contains(own, folder) || Self.contains(folder, own)
         {

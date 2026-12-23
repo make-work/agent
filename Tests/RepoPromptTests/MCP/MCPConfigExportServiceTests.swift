@@ -1261,6 +1261,65 @@ final class MinibrainImportPlanTests: XCTestCase {
         }
     }
 
+    /// Following the link would change what is staged: the checkout it leads to belongs to RepoPrompt CE,
+    /// and references into it would be taken for references into the restored workspace.
+    func testALinkInAVanishedFolderThatComesBackIsNotFollowed() throws {
+        let first = try XCTUnwrap(UUID(uuidString: "00000000-0000-4000-8000-000000000000"))
+        let gone = try XCTUnwrap(UUID(uuidString: "FFFFFFFF-FFFF-4FFF-BFFF-FFFFFFFFFFFF"))
+        let session = UUID()
+        let custom = fixture.home.appendingPathComponent("Custom", isDirectory: true)
+        let directory = fixture.directory("Back", gone, in: custom)
+        let document = directory.appendingPathComponent("workspace.json")
+        let checkout = fixture.home.appendingPathComponent("code/.repoprompt-worktrees/app", isDirectory: true)
+        let image = try fixture.write(Data([1]), checkout.appendingPathComponent("AgentSessions/image.png"))
+        fixture.preferences.domains["com.repoprompt.ce"] = ["GlobalCustomStorageURL": custom.path]
+
+        let trigger = try fixture.workspace("Work", first)
+        var item = AgentChatItem(kind: .user, text: "")
+        item.attachments = [image, directory.appendingPathComponent("AgentSessions/image.png")].map { .init(source: .localFile(path: $0.path)) }
+        let items = try JSONSerialization.jsonObject(with: JSONEncoder().encode([AgentChatItemPersist(from: item)]))
+        try fixture.session(session, in: trigger.deletingLastPathComponent(), workspace: first, ["items": items, "fileURL": image.absoluteString])
+        try fixture.catalog([(first, trigger), (gone, document)])
+        try fixture.journal(gone, document, working: JSONSerialization.data(withJSONObject: [
+            "id": gone.uuidString, "name": "Restored", "repoPaths": [directory.path]
+        ]))
+        func comeBack() {
+            do {
+                try FileManager.default.createDirectory(at: custom, withIntermediateDirectories: true)
+                try FileManager.default.createSymbolicLink(at: directory, withDestinationURL: checkout)
+            } catch { XCTFail("\(error)") }
+        }
+        fixture.fileFlags = { path, flags in
+            if path == trigger.path, !self.fixture.exists(custom) { comeBack() }
+            return flags
+        }
+        let plan = try fixture.readyPlan()
+        XCTAssertTrue(fixture.exists(directory), "It came back while the plan was made")
+
+        var staged: [String: Data] = [:]
+        fixture.willBegin = { step in
+            guard step == .verification else { return }
+            let stage = self.fixture.minibrain.recoveryRoot
+            for path in try self.fixture.files(below: stage) {
+                staged[(path as NSString).lastPathComponent] = try Data(contentsOf: stage.appendingPathComponent(path))
+                if path.hasSuffix("Restored-\(gone.uuidString)/workspace.json") {
+                    staged["restored"] = try Data(contentsOf: stage.appendingPathComponent(path))
+                }
+            }
+        }
+        XCTAssertThrowsError(try fixture.importer().run(plan)) {
+            XCTAssertEqual($0 as? MinibrainSourceTree.Failure, .changed(custom.path))
+        }
+        let restored = try JSONSerialization.jsonObject(with: XCTUnwrap(staged["restored"])) as? [String: Any]
+        XCTAssertEqual(restored?["repoPaths"] as? [String], [directory.path])
+        let copy = try JSONDecoder().decode(AgentSession.self, from: XCTUnwrap(staged["AgentSession-\(session.uuidString).json"]))
+        XCTAssertEqual(copy.fileURL?.path, image.path)
+        XCTAssertEqual(copy.items.first?.attachments.first?.source, .localFile(path: image.path))
+        guard case let .localFile(lost) = copy.items.first?.attachments.last?.source else { return XCTFail("No reference") }
+        XCTAssertTrue(lost.hasPrefix(fixture.minibrain.applicationSupportRoot.path + "/Not Imported/"), lost)
+        XCTAssertFalse(fixture.exists(fixture.minibrain.applicationSupportRoot))
+    }
+
     func testVanishedFoldersAreNotListedAsReadAndTheirLostHistoryIsReported() throws {
         let (restored, gone, draft) = (UUID(), UUID(), UUID())
         let vanished = fixture.home.appendingPathComponent("T", isDirectory: true)
