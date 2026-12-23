@@ -26,51 +26,6 @@ package let log: Logger = {
     return logger
 }()
 
-/// File-based debug logging for socket proxy debugging
-/// Enable via: defaults write com.repoprompt.ce.mcp enableSocketDebugLog -bool true
-private let enableSocketDebugLog: Bool = ProcessInfo.processInfo.environment["MCP_SOCKET_DEBUG"] == "1" ||
-    UserDefaults.standard.bool(forKey: "enableSocketDebugLog")
-
-private let debugLogURL: URL = {
-    let url = FileManager.default.homeDirectoryForCurrentUser
-        .appendingPathComponent("Library/Application Support/\(MCPFilesystemIdentity.current.applicationSupportDirectoryName)/socket-proxy-debug.log")
-    guard enableSocketDebugLog else { return url }
-    // Create directory if needed
-    try? FileManager.default.createDirectory(
-        at: url.deletingLastPathComponent(),
-        withIntermediateDirectories: true
-    )
-    // Clear old log on startup
-    try? "".write(to: url, atomically: true, encoding: .utf8)
-    return url
-}()
-
-/// Initializes process globals eagerly, in the order the executable's top-level code used to.
-///
-/// These globals lived in `main.swift`, where top-level declarations initialize in source order at
-/// launch. As library globals they would initialize lazily on first use, which would move the
-/// socket debug log truncation from startup to the first log write. Call this first in the entry.
-package func bootstrapMCPCLIProcess() {
-    _ = log
-    _ = debugLogURL
-}
-
-func debugLog(_ message: @autoclosure () -> String) {
-    guard enableSocketDebugLog else { return }
-    let timestamp = ISO8601DateFormatter().string(from: Date())
-    let line = "[\(timestamp)] \(message())\n"
-    if let data = line.data(using: .utf8),
-       let handle = try? FileHandle(forWritingTo: debugLogURL)
-    {
-        handle.seekToEndOfFile()
-        handle.write(data)
-        try? handle.close()
-    } else {
-        // First write or file doesn't exist
-        try? line.write(to: debugLogURL, atomically: false, encoding: .utf8)
-    }
-}
-
 package enum MCPCLIExitCode: Int32 {
     case ok = 0
     case connectionFailed = 73
@@ -3552,37 +3507,6 @@ func printAdvancedUsage() {
 
 func printVersion() {
     print("\(cliDisplayCommand()) (repoprompt-mcp) \(CLI_VERSION)")
-}
-
-func repoPromptLaunchArguments(executableURL: URL, flavor: MCPFilesystemIdentity.BuildFlavor) -> [String] {
-    repoPromptLaunchArguments(executableURL: executableURL, identity: .current.withBuildFlavor(flavor))
-}
-
-func repoPromptLaunchArguments(executableURL: URL, identity: MCPFilesystemIdentity) -> [String] {
-    let appURL = executableURL
-        .deletingLastPathComponent() // MacOS
-        .deletingLastPathComponent() // Contents
-        .deletingLastPathComponent() // RepoPrompt.app
-
-    if appURL.pathExtension == "app", FileManager.default.fileExists(atPath: appURL.path) {
-        return [appURL.path]
-    }
-    return ["-b", identity.launchBundleIdentifier]
-}
-
-/// Launches the RepoPrompt app that contains this CLI, falling back to Launch Services.
-func launchRepoPromptApp() {
-    let executableURL = URL(fileURLWithPath: CommandLine.arguments[0]).resolvingSymlinksInPath()
-    let process = Process()
-    process.executableURL = URL(fileURLWithPath: "/usr/bin/open")
-    process.arguments = repoPromptLaunchArguments(executableURL: executableURL, identity: .current)
-    do {
-        try process.run()
-        process.waitUntilExit()
-    } catch {
-        fputs("Error: Failed to launch \(MCPFilesystemIdentity.current.productDisplayName) app: \(error)\n", stderr)
-        exit(1)
-    }
 }
 
 // MARK: - Debug Helpers

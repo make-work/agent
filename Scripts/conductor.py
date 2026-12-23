@@ -40,6 +40,7 @@ from collections import deque
 from pathlib import Path
 from typing import Any, Callable, Deque, Dict, List, Optional, Sequence, Tuple
 
+import product_identity
 from debug_app_process import ProcessIdentityError, matching_processes, terminate_matching_processes
 
 INDEX_SOURCE_FINGERPRINT = Path(".build/modularization/app-source-sha256.json")
@@ -77,7 +78,7 @@ def save_app_index_fingerprint(repo_root: Path, before: Dict[str, str]) -> bool:
     return True
 
 
-PROTOCOL_VERSION = 18
+PROTOCOL_VERSION = 19
 TERMINAL_STATES = {"completed", "failed", "canceled"}
 JOB_PHASES = {
     "queued",
@@ -3957,7 +3958,7 @@ class OperationRegistry:
         "REPOPROMPT_CODEX_ARCH",
         "REPOPROMPT_CODEX_CACHE_ROOT",
         "REPOPROMPT_CLEAN_PUBLIC_SWIFTPM_BUILDS",
-        "REPOPROMPT_RELEASE_ARCHS",
+        "REPOPROMPT_RELEASE_ARCHS", "MAKEWORK_PRODUCT",
     ]
     STYLE_ENV_KEYS = [
         "GITHUB_ACTIONS",
@@ -5178,7 +5179,7 @@ class DaemonState:
                 global_heavy_slot = self._acquire_global_heavy_slot(job.ticket)
                 if global_heavy_slot is None:
                     return
-            if job_builds_app_index(job.operation, job.args):
+            if job_builds_app_index(job.operation, job.args) and "MAKEWORK_PRODUCT" not in job.env:
                 app_index_source_before = app_source_hashes(self.paths.repo_root)
                 with contextlib.suppress(FileNotFoundError):
                     (self.paths.repo_root / INDEX_SOURCE_FINGERPRINT).unlink()
@@ -8155,11 +8156,11 @@ def resolve_debug_cli() -> Optional[str]:
         override_path = Path(install_override).expanduser()
         if override_path.is_file() and os.access(override_path, os.X_OK):
             return str(override_path)
-    path_cli = shutil.which("rpce-cli-debug")
+    path_cli = shutil.which(debug_identity().command)
     if path_cli and os.access(path_cli, os.X_OK):
         return path_cli
     fallback = Path.home() / "Library" / "Application Support" / "RepoPrompt CE" / "repoprompt_ce_cli_debug"
-    if fallback.is_file() and os.access(fallback, os.X_OK):
+    if product_identity.selected() == product_identity.REPOPROMPT_CE and fallback.is_file() and os.access(fallback, os.X_OK):
         return str(fallback)
     bundled = debug_app_bundle_path() / "Contents" / "MacOS" / "repoprompt-mcp"
     if bundled.is_file() and os.access(bundled, os.X_OK):
@@ -8185,13 +8186,11 @@ def resolve_embedded_helper(app_bundle: Path) -> str:
 def require_debug_cli() -> Optional[str]:
     cli = resolve_debug_cli()
     if cli:
-        print(f"Resolved rpce-cli-debug: {cli}", flush=True)
+        print(f"Resolved {debug_identity().command}: {cli}", flush=True)
         return cli
-    print("ERROR: rpce-cli-debug was not found via REPOPROMPT_DEBUG_CLI_INSTALL_PATH, PATH, user-space fallback, or the debug app bundle.", flush=True)
+    print(f"ERROR: {debug_identity().command} was not found via REPOPROMPT_DEBUG_CLI_INSTALL_PATH, PATH, user-space fallback, or the debug app bundle.", flush=True)
     print("Install it with:", flush=True)
-    print("  make install-debug-cli", flush=True)
-    print("  # or", flush=True)
-    print("  ./conductor install-debug-cli", flush=True)
+    print("  make install-debug-cli\n  # or\n  ./conductor install-debug-cli", flush=True)
     return None
 
 
@@ -8217,17 +8216,18 @@ def find_session_id_in_text(text: str) -> Optional[str]:
     return match.group(1) if match else None
 
 
+def debug_identity() -> product_identity.Identity:
+    return product_identity.IDENTITIES[product_identity.selected(), "debug"]
+
+
 def debug_app_bundle_path() -> Path:
-    # Mirrors Scripts/run.sh path resolution so app status reports the same bundle that run delegates launch.
-    root = os.environ.get(
-        "REPOPROMPT_DEBUG_APP_ROOT",
-        str(Path.home() / "Library" / "Application Support" / "RepoPrompt CE" / "DebugApps"),
-    )
-    return Path(os.environ.get("REPOPROMPT_DEBUG_APP_BUNDLE", str(Path(root) / "RepoPrompt.app")))
+    # Mirrors Scripts/package_app.sh so app status reports the same bundle that run delegates launch.
+    default = Path.home() / "Library" / "Application Support" / debug_identity().debug_app
+    return Path(os.environ.get("REPOPROMPT_DEBUG_APP_BUNDLE", str(Path(os.environ.get("REPOPROMPT_DEBUG_APP_ROOT", default.parent)) / default.name)))
 
 
 def debug_app_executable_path() -> Path:
-    return debug_app_bundle_path() / "Contents" / "MacOS" / "RepoPromptDebug"
+    return debug_app_bundle_path() / "Contents" / "MacOS" / debug_identity().executable
 
 
 def legacy_debug_app_executable_path() -> Path:
@@ -8459,7 +8459,7 @@ def package_debug_app_under_heavy(repo_root: Path, operation_label: str) -> Tupl
         if code != 0:
             cleanup_staged_debug_bundle(staged_bundle)
             return code, None
-        executable = staged_bundle / "Contents" / "MacOS" / "RepoPromptDebug"
+        executable = staged_bundle / "Contents" / "MacOS" / debug_identity().executable
         if not executable.is_file() or not os.access(executable, os.X_OK):
             print(f"ERROR: staged debug app is not launchable: {staged_bundle}", flush=True)
             cleanup_staged_debug_bundle(staged_bundle)
@@ -8494,7 +8494,7 @@ def activate_staged_debug_bundle(staged_bundle: Path, live_bundle: Optional[Path
     live = live_bundle or debug_app_bundle_path()
     if not staged_bundle.exists():
         raise ConductorError(f"staged debug app bundle is missing: {staged_bundle}")
-    executable = staged_bundle / "Contents" / "MacOS" / "RepoPromptDebug"
+    executable = staged_bundle / "Contents" / "MacOS" / debug_identity().executable
     if not executable.is_file() or not os.access(executable, os.X_OK):
         raise ConductorError(f"staged debug app bundle is not launchable: {staged_bundle}")
     live.parent.mkdir(parents=True, exist_ok=True)
@@ -8848,7 +8848,7 @@ def latest_mtime(path: Path) -> Optional[float]:
 def managed_worktree_container(repo_root: Path) -> Optional[Path]:
     parent = repo_root.parent
     try:
-        if parent.parent.name == ".repoprompt-worktrees":
+        if parent.parent.name in (".repoprompt-worktrees", ".minibrain-worktrees", ".minibrain-debug-worktrees"):
             return parent
     except IndexError:
         return None

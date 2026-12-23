@@ -13,6 +13,8 @@ LIPO="${LIPO:-lipo}"
 KEYBOARD_SHORTCUTS_PATCH_HELPER="${REPOPROMPT_KEYBOARD_SHORTCUTS_PATCH_HELPER:-$SCRIPT_DIR/patch_keyboard_shortcuts_resource_lookup.sh}"
 RESOURCE_COMPARATOR="${REPOPROMPT_SWIFTPM_RESOURCE_COMPARATOR:-$SCRIPT_DIR/compare_swiftpm_release_resources.py}"
 CLEAN_PUBLIC_SWIFTPM_BUILDS="${REPOPROMPT_CLEAN_PUBLIC_SWIFTPM_BUILDS:-1}"
+identity_assignments="$(python3 -B "$SCRIPT_DIR/product_identity.py" release)" || exit
+eval "$identity_assignments"
 
 fail() {
     printf 'ERROR: %s\n' "$*" >&2
@@ -90,11 +92,17 @@ SWIFT_BUILD_ARGS=(-c release)
 if sentry_linking_enabled; then
     SWIFT_BUILD_ARGS+=(-debug-info-format dwarf)
 fi
+# Products compile differently from the same sources, so they never share intermediates.
+scratch_prefix=""
+if [[ -n "$IDENTITY_SWIFT_CONDITION" ]]; then
+    SWIFT_BUILD_ARGS+=(-Xswiftc "-D$IDENTITY_SWIFT_CONDITION")
+    scratch_prefix="$IDENTITY_PRODUCT-"
+fi
 
 ARM64_BIN_DIR=""
 X86_64_BIN_DIR=""
 for arch in "${architectures[@]}"; do
-    scratch="$SCRATCH_ROOT/$arch"
+    scratch="$SCRATCH_ROOT/$scratch_prefix$arch"
     run env \
         REPOPROMPT_RUN_WITHOUT_GITHUB_TOKENS="$RUN_WITHOUT_GITHUB_TOKENS" \
         REPOPROMPT_SWIFTPM_SCRATCH_PATH="$scratch" \

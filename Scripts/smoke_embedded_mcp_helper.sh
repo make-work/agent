@@ -3,6 +3,8 @@ set -euo pipefail
 
 APP_BUNDLE="${1:-}"
 SMOKE_LABEL="${2:-Embedded MCP helper}"
+# The command the compiled product calls itself, when the caller knows which product it expects.
+EXPECTED_COMMAND="${3:-}"
 
 fail() {
     printf 'ERROR: %s\n' "$*" >&2
@@ -30,8 +32,11 @@ PYTHON
 [[ -n "$MCP_HELPER" ]] || fail "Could not resolve contained executable MCP helper"
 
 status=0
-"$MCP_HELPER" --version || status=$?
+version="$("$MCP_HELPER" --version)" || status=$?
+printf '%s\n' "$version"
 (( status == 0 )) ||
     fail "$SMOKE_LABEL failed --version smoke (exit $status): $MCP_HELPER"
+[[ -z "$EXPECTED_COMMAND" || "$version" == "$EXPECTED_COMMAND (repoprompt-mcp) "* ]] ||
+    fail "$SMOKE_LABEL is not $EXPECTED_COMMAND: $version"
 
 printf 'OK: %s passed --version smoke.\n' "$SMOKE_LABEL"

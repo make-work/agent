@@ -66,6 +66,7 @@ struct MCPSettingsView: View {
     // CLI Installation state
     @State private var cliInstallStatus: CLIPathInstaller.InstallationStatus = .notInstalled
     @State private var claudeRPInstallStatus: CLIPathInstaller.ClaudeRPInstallationStatus = .notInstalled
+    @State private var commandProblem: String?
 
     // Inline feedback
     @State private var feedbackMessage: String?
@@ -459,12 +460,10 @@ struct MCPSettingsView: View {
                 Menu {
                     Section("MCP Server") {
                         Button("Cursor") {
-                            MCPIntegrationHelper.installInCursor()
-                            showFeedback("Cursor configured")
+                            showResult("Cursor configured") { try MCPIntegrationHelper.installInCursor() }
                         }
                         Button("VS Code") {
-                            MCPIntegrationHelper.installInVSCode()
-                            showFeedback("VS Code configured")
+                            showResult("VS Code configured") { try MCPIntegrationHelper.installInVSCode() }
                         }
                         Button("Codex CLI") {
                             Task { @MainActor in
@@ -629,8 +628,7 @@ struct MCPSettingsView: View {
                 .hoverTooltip("Install /\(RepoPromptWorkflowID.investigate.commandName) and /\(RepoPromptWorkflowID.build.commandName) slash skills")
 
                 Button(action: {
-                    MCPIntegrationHelper.copyConfigToClipboard()
-                    showFeedback("Copied to clipboard")
+                    showResult("Copied to clipboard") { try MCPIntegrationHelper.copyConfigToClipboard() }
                 }) {
                     Image(systemName: "doc.on.doc")
                 }
@@ -686,6 +684,18 @@ struct MCPSettingsView: View {
                 .foregroundColor(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
 
+            if let commandProblem {
+                Text(commandProblem)
+                    .font(fontPreset.captionFont)
+                    .foregroundColor(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else if let directory = CLIPathInstaller.directoryToAddToPath {
+                Text("To run it by name, add \(directory) to your shell's PATH.")
+                    .font(fontPreset.captionFont)
+                    .foregroundColor(.secondary)
+                    .textSelection(.enabled)
+            }
+
             #if DEBUG
                 Text("Debug builds install as \(MCPIntegrationHelper.cliCommandName) and \(CLIPathInstaller.claudeRPCommandName).")
                     .font(fontPreset.captionFont)
@@ -718,7 +728,7 @@ struct MCPSettingsView: View {
                     let configString = """
                     {
                       "mcpServers": {
-                        "RepoPrompt": {
+                        "\(MCPFilesystemIdentity.current.cursorInstallName)": {
                           "command": "\(serverCommand)",
                           "args": ["--backend", "app"]
                         }
@@ -819,6 +829,16 @@ struct MCPSettingsView: View {
     private func refreshInstallStatuses() {
         cliInstallStatus = MCPIntegrationHelper.cliPathInstallStatus()
         claudeRPInstallStatus = CLIPathInstaller.checkClaudeRPStatus()
+        commandProblem = CLIPathInstaller.commandProblem(for: cliInstallStatus)
+    }
+
+    private func showResult(_ success: String, of action: () throws -> Void) {
+        do {
+            try action()
+            showFeedback(success)
+        } catch {
+            showFeedback(error.localizedDescription, isError: true)
+        }
     }
 
     private func showFeedback(_ message: String, isError: Bool = false) {

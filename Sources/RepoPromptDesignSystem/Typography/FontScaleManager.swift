@@ -20,9 +20,9 @@ package final class FontScaleManager: ObservableObject {
     /// Whether font scaling changes are currently frozen (e.g., during AI streaming)
     package private(set) var isFrozen = false
 
-    /// Cross-process Darwin notification name shared by every running app instance.
+    /// Cross-process Darwin notification name shared by every running instance of this product.
     /// Pinned by `ModularizationCompatibilityGoldenTests`.
-    package static let externalChangeNotificationRawName = "com.repoprompt.fontScaleDidChange"
+    package static let externalChangeNotificationRawName = GlobalSettingsStore.fontScaleNotificationName
     private static let externalChangeNotificationName = CFNotificationName(externalChangeNotificationRawName as CFString)
 
     private let store: GlobalSettingsStore

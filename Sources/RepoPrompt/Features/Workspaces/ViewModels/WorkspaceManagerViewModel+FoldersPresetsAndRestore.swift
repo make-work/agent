@@ -25,8 +25,8 @@ extension WorkspaceManagerViewModel {
 
     func updateGlobalStoragePath(_ selectedURL: URL) throws {
         let locations = AppProfileLocations.current
-        let newURL = locations.identity.buildFlavor == .debug
-            ? try locations.customWorkspaceRoot(selectedDirectory: selectedURL) : selectedURL
+        let newURL = locations.identity.isolatesState
+            ? try locations.admitCustomWorkspaceRoot(selectedDirectory: selectedURL) : selectedURL
         let oldBase = currentBaseRoot
         try locations.validateMetadataFile(oldBase)
         try locations.validateMetadataFile(newURL)

@@ -2,6 +2,7 @@ import Darwin
 import Foundation
 import os
 import RepoPromptInstrumentation
+import RepoPromptShared
 
 /// Always-on, low-volume startup phase timing for launch-latency diagnosis.
 ///
@@ -106,7 +107,7 @@ enum StartupPhaseLog {
         }
     }
 
-    private static let logger = Logger(subsystem: "com.pvncher.repoprompt.ce", category: "Startup")
+    private static let logger = Logger(subsystem: MCPFilesystemIdentity.current.logSubsystem, category: "Startup")
 
     private static let productionRuntime = Runtime(
         uptime: { ProcessInfo.processInfo.systemUptime },

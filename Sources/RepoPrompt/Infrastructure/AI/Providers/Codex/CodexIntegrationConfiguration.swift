@@ -9,7 +9,7 @@ import RepoPromptShared
 /// This namespace owns Codex CLI config.toml parsing/mutation, RepoPrompt MCP
 /// installation/repair, and Codex runtime override construction.
 enum CodexIntegrationConfiguration {
-    static let toolTimeoutDefaultsKey = "CodexToolTimeoutMigratedV5"
+    static let toolTimeoutDefaultsKey = MCPFilesystemIdentity.current.authorityPreferenceKey("CodexToolTimeoutMigratedV5")
     // Codex applies this timeout to every tool on the MCP server. Preserve the existing
     // multi-hour budget because Oracle and Context Builder remain synchronous and have no
     // per-tool timeout exemption.
@@ -29,7 +29,10 @@ enum CodexIntegrationConfiguration {
     /// Codex startup/provisioning paths. Cross-process writers remain outside this lock's scope.
     private static let fileLock = NSLock()
     private static let tomlBareKeyCharacters = CharacterSet(charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-")
-    private static let repoPromptMCPConfiguration = RepoPromptMCPServerConfiguration.repoPrompt
+    private static var repoPromptMCPConfiguration: RepoPromptMCPServerConfiguration {
+        .repoPrompt
+    }
+
     private static let repoPromptMCPServerName = RepoPromptMCPServerConfiguration.defaultServerName
     private static var serverCommand: String {
         repoPromptMCPConfiguration.command
@@ -189,6 +192,7 @@ enum CodexIntegrationConfiguration {
         let configURL = configURL()
 
         do {
+            try repoPromptMCPConfiguration.requiringManagedCommand()
             try runtime.prepareState(fileManager: fm)
 
             let content: String = if fm.fileExists(atPath: configURL.path) {
@@ -245,6 +249,7 @@ enum CodexIntegrationConfiguration {
         let configURL = configURL()
 
         do {
+            try repoPromptMCPConfiguration.requiringManagedCommand()
             try runtime.prepareState(fileManager: fm)
 
             let content: String = if fm.fileExists(atPath: configURL.path) {

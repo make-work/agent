@@ -1,11 +1,11 @@
 import RepoPromptFileSystem
 
 // CLIPathInstaller.swift
-// Manages installation of the CLI tool to the user's PATH by creating
-// symlinks in /usr/local/bin.
+// Manages installation of the CLI tool to the user's PATH.
 //
-// - Debug builds install as: rpce-cli-debug
-// - Release builds install as: rpce-cli
+// - RepoPrompt CE links rpce-cli[-debug] from /usr/local/bin, with administrator consent.
+// - Minibrain Agent's user-space link is itself the PATH command, so nothing outside the
+//   user's home changes.
 //
 // This allows users to invoke the CLI directly from their terminal.
 
@@ -27,8 +27,13 @@ enum CLIPathInstaller {
         identity.claudeWrapperCommandName
     }
 
-    /// The installation directory for the CLI symlink (nonisolated - constant)
-    nonisolated static let installDirectory = "/usr/local/bin"
+    /// The directory that holds the CLI command and the Claude wrapper.
+    nonisolated static var installDirectory: String {
+        switch identity.product {
+        case .repoPromptCE: "/usr/local/bin"
+        case .minibrainAgent: identity.userSpaceCLIURL().deletingLastPathComponent().path
+        }
+    }
 
     /// Full path where the CLI symlink will be created (nonisolated - derived from constants)
     nonisolated static var installPath: String {
@@ -107,7 +112,7 @@ enum CLIPathInstaller {
         case installed
         case installedButStale // Points to wrong location
         case installedByOther // Not our symlink (file exists but not our symlink)
-        case directoryMissing // /usr/local/bin doesn't exist
+        case directoryMissing
     }
 
     /// Check the current installation status using lstat/readlink ownership semantics.
@@ -119,7 +124,10 @@ enum CLIPathInstaller {
             return .directoryMissing
         }
 
-        let desiredDestination = CLISymlinkManagerUserSpace.userSymlinkPath
+        let desiredDestination = switch identity.product {
+        case .repoPromptCE: CLISymlinkManagerUserSpace.userSymlinkPath
+        case .minibrainAgent: bundledCLIPath ?? ""
+        }
         let classification = ManagedCLIPathPolicy.classifySymlink(
             at: installPath,
             desiredDestination: desiredDestination,
@@ -137,7 +145,33 @@ enum CLIPathInstaller {
         case .managedStale:
             return .installedButStale
         case .unmanaged:
-            return .installedByOther
+            return ManagedCLIPathPolicy.isLinkToMovedApp(at: installPath) ? .installedButStale : .installedByOther
+        }
+    }
+
+    /// Why integrations cannot use the command, when launching or updating the app will not fix it.
+    static func commandProblem(for status: InstallationStatus) -> String? {
+        switch identity.product {
+        case .repoPromptCE:
+            nil
+        case .minibrainAgent:
+            if installPath.contains(where: \.isWhitespace) {
+                CLISymlinkManagerUserSpace.LinkFailure.unsupportedPath(installPath).localizedDescription
+            } else if status == .installedByOther {
+                UserSpaceCLIDirectory.Failure.occupied(path: installPath).localizedDescription
+            } else if status == .installedButStale, ManagedCLIPathPolicy.isLinkToMovedApp(at: installPath) {
+                UserSpaceCLIDirectory.Failure.movedApp(path: installPath).localizedDescription
+            } else {
+                nil
+            }
+        }
+    }
+
+    /// A command directory that shells do not search by default.
+    static var directoryToAddToPath: String? {
+        switch identity.product {
+        case .repoPromptCE: nil
+        case .minibrainAgent: installDirectory
         }
     }
 
@@ -152,7 +186,7 @@ enum CLIPathInstaller {
         case .installedButStale:
             "Installed but points to old location"
         case .installedByOther:
-            "Path exists but not managed by RepoPrompt"
+            "Path exists but not managed by \(identity.shortDisplayName)"
         case .directoryMissing:
             "\(installDirectory) does not exist"
         }
@@ -178,7 +212,7 @@ enum CLIPathInstaller {
             case .permissionDenied:
                 "Permission denied. Administrator access is required."
             case let .pathExistsNotOurs(path):
-                "A file already exists at \(path) that wasn't created by RepoPrompt"
+                "A file already exists at \(path) that wasn't created by \(identity.shortDisplayName)"
             case let .userSymlinkSetupFailed(path):
                 "Could not set up the CLI link at \(path). Check permissions for its parent directory and try again."
             case let .scriptFailed(message):
@@ -209,6 +243,13 @@ enum CLIPathInstaller {
     static func install() async throws {
         guard let bundledPath = bundledCLIPath else {
             throw InstallError.noBundledCLI
+        }
+        switch identity.product {
+        case .minibrainAgent:
+            _ = try CLISymlinkManagerUserSpace.requireStableCLIPath(repairsMovedApp: true)
+            return
+        case .repoPromptCE:
+            break
         }
 
         let status = checkStatus()
@@ -265,6 +306,18 @@ enum CLIPathInstaller {
     /// Uninstall the CLI from PATH
     @MainActor
     static func uninstall() async throws {
+        switch identity.product {
+        case .minibrainAgent:
+            guard let bundledCLIPath else { throw InstallError.noBundledCLI }
+            try CLISymlinkManagerUserSpace.removeLink(
+                at: URL(fileURLWithPath: installPath),
+                helper: URL(fileURLWithPath: bundledCLIPath)
+            )
+            return
+        case .repoPromptCE:
+            break
+        }
+
         let status = checkStatus()
 
         switch status {
@@ -313,7 +366,7 @@ enum CLIPathInstaller {
         case installed
         case installedButOutdated // Script exists but content differs
         case installedByOther // File exists but not our script
-        case directoryMissing // /usr/local/bin doesn't exist
+        case directoryMissing
     }
 
     /// Check the claude-rp wrapper installation status
@@ -322,7 +375,6 @@ enum CLIPathInstaller {
         let fm = FileManager.default
         let path = claudeRPInstallPath
 
-        // Check if /usr/local/bin exists
         var isDir: ObjCBool = false
         guard fm.fileExists(atPath: installDirectory, isDirectory: &isDir), isDir.boolValue else {
             return .directoryMissing
@@ -355,7 +407,7 @@ enum CLIPathInstaller {
         case .installedButOutdated:
             "Installed but needs update"
         case .installedByOther:
-            "Path exists but not managed by RepoPrompt"
+            "Path exists but not managed by \(identity.shortDisplayName)"
         case .directoryMissing:
             "\(installDirectory) does not exist"
         }
@@ -364,6 +416,17 @@ enum CLIPathInstaller {
     /// Install the claude-rp wrapper script using AppleScript for admin privileges
     @MainActor
     static func installClaudeRP() async throws {
+        switch identity.product {
+        case .minibrainAgent:
+            // The wrapper only names the config file, so render that first and leave no
+            // wrapper behind when the link is unusable.
+            try await MCPConfigExportService.shared.prepareStableWrapperConfigFile()
+            try installUserSpaceWrapper(claudeRPScriptContent(), at: URL(fileURLWithPath: claudeRPInstallPath))
+            return
+        case .repoPromptCE:
+            break
+        }
+
         let status = checkClaudeRPStatus()
 
         switch status {
@@ -429,6 +492,14 @@ enum CLIPathInstaller {
     /// Uninstall the claude-rp wrapper from PATH
     @MainActor
     static func uninstallClaudeRP() async throws {
+        switch identity.product {
+        case .minibrainAgent:
+            try UserSpaceCLIDirectory.remove(URL(fileURLWithPath: claudeRPInstallPath), ownership: wrapperOwnership)
+            return
+        case .repoPromptCE:
+            break
+        }
+
         let status = checkClaudeRPStatus()
 
         switch status {
@@ -461,6 +532,25 @@ enum CLIPathInstaller {
                 throw InstallError.permissionDenied
             }
             throw InstallError.unknown(error)
+        }
+    }
+
+    static func installUserSpaceWrapper(_ content: String, at wrapper: URL) throws {
+        try UserSpaceCLIDirectory.prepare(wrapper.deletingLastPathComponent())
+        let temporary = UserSpaceCLIDirectory.temporaryEntry(for: wrapper)
+        guard FileManager.default.createFile(
+            atPath: temporary.path,
+            contents: Data(content.utf8),
+            attributes: [.posixPermissions: 0o700]
+        ) else { throw UserSpaceCLIDirectory.Failure.notCommitted(path: wrapper.path) }
+        try UserSpaceCLIDirectory.commit(temporary, to: wrapper, ownership: wrapperOwnership)
+    }
+
+    private static func wrapperOwnership(_ path: String) -> UserSpaceCLIDirectory.Ownership {
+        switch ManagedCLIPathPolicy.classifyWrapper(at: path, expectedContent: "") {
+        case .missing: .missing
+        case .managedCurrent, .managedOutdated: .managed
+        case .unmanaged: .unmanaged
         }
     }
 

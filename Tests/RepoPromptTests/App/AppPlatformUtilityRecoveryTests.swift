@@ -326,7 +326,7 @@ final class AppPlatformUtilityRecoveryTests: XCTestCase {
             encoding: .utf8
         )
         let policy = MakeWorkReleasePolicy.production
-        XCTAssertEqual(plist["SUFeedURL"] as? String, policy.feedURLString)
+        XCTAssertEqual(plist["SUFeedURL"] as? String, "__UPDATE_FEED__", "Packaging fills in the feed for the product it builds")
         XCTAssertEqual(plist["SUPublicEDKey"] as? String, policy.publicEd25519)
         XCTAssertTrue(artifactScript.contains("FEED = '\(policy.feedURLString)'"))
         XCTAssertTrue(artifactScript.contains("PUBLIC_KEY = '\(policy.publicEd25519)'"))

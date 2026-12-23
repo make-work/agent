@@ -4,14 +4,14 @@ import Foundation
 /// A stable sibling lock, outside the directory that snapshot publication swaps.
 /// Readers/writers hold shared admission for their entire store lifetime; bootstrap
 /// holds exclusive admission from capture through publication, then downgrades.
-/// This coordinates cooperating CE processes, not hostile same-user filesystem edits.
+/// This coordinates cooperating processes of one product, not hostile same-user filesystem edits.
 public final class DebugProfileAccessLease: @unchecked Sendable {
     public enum Failure: Error, LocalizedError {
         case busy, unsafeLock
         public var errorDescription: String? {
             switch self {
-            case .busy: "The debug profile is in use by another app or headless runtime. Close that owner and retry; no profile was replaced."
-            case .unsafeLock: "Debug profile admission could not be secured. No profile was replaced."
+            case .busy: "This profile is in use by another app or headless runtime. Close that owner and retry; no profile was replaced."
+            case .unsafeLock: "Profile admission could not be secured. No profile was replaced."
             }
         }
     }

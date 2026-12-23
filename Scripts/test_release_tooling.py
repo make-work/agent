@@ -24,6 +24,7 @@ if __name__ == '__main__' and sys.flags.isolated:
 
 import conductor
 import makework_artifact
+import product_identity
 
 ROOT_DIR = SCRIPT_DIR.parent
 ROLLOUT_TOOL = SCRIPT_DIR / "stable_rollout.py"
@@ -42,6 +43,7 @@ class ReleaseBuildCachePolicyTests(unittest.TestCase):
                 builder = scripts / "build_swiftpm_release_products.sh"
                 builder.write_bytes((SCRIPT_DIR / builder.name).read_bytes())
                 builder.chmod(0o755)
+                (scripts / "product_identity.py").write_bytes((SCRIPT_DIR / "product_identity.py").read_bytes())
                 fixtures = {
                     "release.sh": '#!/usr/bin/env bash\n[[ "$1" == artifact ]] || exit 76\nexec "$(dirname "$0")/build_swiftpm_release_products.sh"\n',
                     "run_without_github_tokens.sh": '#!/usr/bin/env bash\nexec "$@"\n',
@@ -111,6 +113,69 @@ esac
                 result = subprocess.run(command, env={**env, 'FAKE_ARCH': wrong}, capture_output=True, text=True)
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn('unexpected architecture set', result.stderr)
+
+    def test_each_product_compiles_every_target_with_its_own_condition_and_intermediates(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            wrapper = root / 'wrapper'
+            wrapper.write_text('''#!/bin/bash
+set -eu
+echo "$*" >> "$CALLS"
+arguments=("$@")
+while [[ $1 != --scratch-path ]]; do shift; done
+mkdir -p "$2/bin"
+case "$3" in --show-bin-path) echo "$2/bin" ;; --product) echo arm64 > "$2/bin/$4" ;; esac
+''')
+            lipo = root / 'lipo'
+            lipo.write_text('#!/bin/bash\ncat "$2"\n')
+            for tool in (wrapper, lipo):
+                tool.chmod(0o755)
+            env = dict(PATH=os.environ['PATH'], REPOPROMPT_RELEASE_SOURCE_ROOT=directory, CALLS=str(root / 'calls'),
+                       REPOPROMPT_RUN_WITHOUT_GITHUB_TOKENS=str(wrapper), LIPO=str(lipo), REPOPROMPT_CLEAN_PUBLIC_SWIFTPM_BUILDS='0',
+                       REPOPROMPT_KEYBOARD_SHORTCUTS_PATCH_HELPER='/usr/bin/true')
+            for product, scratch in (('repoprompt-ce', 'arm64'), ('minibrain-agent', 'minibrain-agent-arm64')):
+                (root / 'calls').write_text('')
+                result = subprocess.run(['bash', SCRIPT_DIR / 'build_swiftpm_release_products.sh', root / 'products', 'arm64'],
+                                        env={**env, 'MAKEWORK_PRODUCT': product}, capture_output=True, text=True)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                calls = (root / 'calls').read_text().splitlines()
+                self.assertEqual(len(calls), 3)
+                for call in calls:
+                    self.assertEqual('-Xswiftc -DMINIBRAIN_AGENT ' in call, product == 'minibrain-agent')
+                    self.assertIn(f'/public-release-swiftpm/{scratch} ', call)
+            result = subprocess.run(['bash', SCRIPT_DIR / 'build_swiftpm_release_products.sh', root / 'products', 'arm64'],
+                                    env={**env, 'MAKEWORK_PRODUCT': ''}, capture_output=True, text=True)
+            self.assertNotEqual(result.returncode, 0)
+
+    def test_minibrain_packaging_refuses_other_release_identities(self) -> None:
+        package = (SCRIPT_DIR / 'package_app.sh').read_text(encoding='utf-8')
+        block = package.split('if [[ "$IDENTITY_PRODUCT" != repoprompt-ce ]]; then\n', 1)[1].split('\nfi\n', 1)[0]
+        prelude = '''set -euo pipefail
+fail() { echo "refused: $*"; exit 3; }
+truthy() { [[ "$1" == 1 ]]; }
+sentry_linking_enabled() { [[ "${REPOPROMPT_ENABLE_SENTRY:-}" == 1 ]]; }
+eval "$(python3 -B "$1" "$2")"
+IS_RELEASE=$([[ "$2" == release ]] && echo 1 || echo 0)
+BUNDLE_ID_OVERRIDE="${BUNDLE_ID:-}" SIGNING_TEAM_ID_OVERRIDE="${SIGNING_TEAM_ID:-}"
+IDENTITY_MIGRATION_PHASE="${REPOPROMPT_IDENTITY_MIGRATION_PHASE:-disabled}"
+'''
+        body = prelude + block + '\necho "$BUNDLE_ID|$PACKAGED_APP_EXECUTABLE|$DISPLAY_NAME|${DEBUG_SECURE_STORAGE_BACKEND:-}"\n'
+
+        def select(configuration: str, **env: str) -> subprocess.CompletedProcess[str]:
+            return subprocess.run(['bash', '-c', body, 'package', str(SCRIPT_DIR / 'product_identity.py'), configuration],
+                                  env={'PATH': os.environ['PATH'], 'MAKEWORK_PRODUCT': 'minibrain-agent', **env}, capture_output=True, text=True)
+
+        self.assertEqual(select('release').stdout, 'dev.minibrain.agent.candidate|MinibrainAgent|Minibrain Agent|\n')
+        self.assertEqual(select('debug', SIGN_IDENTITY='Apple Development: Fixture').stdout,
+                         'dev.minibrain.agent.debug|MinibrainAgentDebug|Minibrain Agent Debug|alternate-in-memory\n')
+        for configuration, env in (
+            ('release', {'SIGN_IDENTITY': 'Developer ID Application: Fixture'}), ('release', {'LOCAL_SELF_SIGNED_RELEASE': '1'}),
+            ('release', {'REPOPROMPT_ENABLE_SENTRY': '1'}), ('release', {'BUNDLE_ID': 'com.repoprompt.ce'}),
+            ('release', {'SIGNING_TEAM_ID': 'FIXTURE'}), ('release', {'REPOPROMPT_IDENTITY_MIGRATION_PHASE': 'legacy-preparer'}),
+            ('release', {'REPOPROMPT_STABLE_RELEASE_CONTEXT': 'stable-rollout-v1'}), ('debug', {'DEBUG_SECURE_STORAGE_BACKEND': 'keychain'}),
+        ):
+            with self.subTest(configuration=configuration, env=env):
+                self.assertEqual(select(configuration, **env).returncode, 3)
 
     @unittest.skipUnless(sys.platform == 'darwin', 'PlistBuddy is macOS-only')
     def test_arm64_candidate_keeps_universal_sparkle(self) -> None:
@@ -244,7 +309,7 @@ class DebugPackagingIdentityTests(unittest.TestCase):
     def test_staged_release_validator_substitutes_every_template_placeholder(self) -> None:
         template = (ROOT_DIR / "AppBundle" / "Info.plist.template").read_text(encoding="utf-8")
         validator = (SCRIPT_DIR / "validate_staged_release.sh").read_text(encoding="utf-8")
-        placeholders = set(re.findall(r"__[A-Z0-9_]+__", template)) - set(makework_artifact.PLIST_IDENTITY)
+        placeholders = set(re.findall(r"__[A-Z0-9_]+__", template)) - set(makework_artifact.plist_identity('repoprompt-ce', 'release'))
         self.assertTrue(placeholders)
         self.assertIn("render_info_plist(Path(template)", validator)
         for placeholder in sorted(placeholders):
@@ -498,7 +563,11 @@ class PackagedSmokeExternalProbeTests(unittest.TestCase):
 
     def test_probe_uses_auto_admitted_helper_client_name(self) -> None:
         probe = self.probe_source()
-        self.assertRegex(probe, r'"name":\s*"RepoPrompt CLI \(Packaged Smoke\)"')
+        # Swift admits the helper by this prefix; the drift guard keeps the two tables in step.
+        self.assertRegex(probe, r'"name":\s*f"\{client_name\} \(Packaged Smoke\)"')
+        self.assertIn('"$IDENTITY_CLIENT_NAME" <<', probe)
+        for (product, _), identity in product_identity.IDENTITIES.items():
+            self.assertTrue(identity.client_name.endswith(" CLI"), product)
         self.assertNotIn("codex-mcp-client", probe)
 
     def test_probe_keeps_object_valued_capabilities(self) -> None:

@@ -10,6 +10,21 @@ extension RepoPromptMCPServerConfiguration {
         Self(args: ["--backend", "app"])
     }
 
+    /// Confirms that a configuration naming the app's own command can be stored or launched.
+    /// Commands the user chose elsewhere are theirs to keep.
+    @discardableResult
+    func requiringManagedCommand() throws -> Self {
+        switch CLISymlinkManagerUserSpace.identity.product {
+        case .repoPromptCE:
+            break
+        case .minibrainAgent:
+            if command == CLISymlinkManagerUserSpace.stableCLIPath {
+                _ = try CLISymlinkManagerUserSpace.requireStableCLIPath()
+            }
+        }
+        return self
+    }
+
     func validateACPLaunchCommand(
         workingDirectory: String? = nil,
         resolvedBareCommandPath: String? = nil,
@@ -19,6 +34,7 @@ extension RepoPromptMCPServerConfiguration {
         guard !trimmedCommand.isEmpty else {
             throw ACPCommandValidationError.emptyCommand(serverName: name)
         }
+        try requiringManagedCommand()
 
         guard let path = Self.resolvedFilesystemPath(for: trimmedCommand, workingDirectory: workingDirectory) else {
             guard let resolvedBareCommandPath,

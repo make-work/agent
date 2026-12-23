@@ -26,7 +26,14 @@ import setup_makework_signing as setup
 import write_app_artifact_manifest as manifest
 
 
-TEMPLATE = plistlib.loads((mw.ROOT / 'AppBundle/Info.plist.template').read_bytes())
+TEMPLATE = {**plistlib.loads((mw.ROOT / 'AppBundle/Info.plist.template').read_bytes()), 'SUFeedURL': mw.FEED}
+
+
+def candidate_info(**changes):
+    """The Info.plist packaging gives an unsigned release candidate."""
+    fields = {**DistributionNameTests.FIELDS, **DistributionNameTests.AGENT}
+    text = mw.render_info_plist(mw.ROOT / 'AppBundle/Info.plist.template', fields, 'minibrain-agent')
+    return {**plistlib.loads(text.encode()), **changes}
 
 
 class DistributionNameTests(unittest.TestCase):
@@ -41,6 +48,32 @@ class DistributionNameTests(unittest.TestCase):
                '__ICON_NAME__': 'AppIcon', '__BUNDLE_ID__': 'com.repoprompt.ce'}
     DEBUG = {'__BUNDLE_NAME__': 'RepoPromptDebug', '__DISPLAY_NAME__': 'RepoPrompt CE Debug', '__EXECUTABLE_NAME__': 'RepoPromptDebug',
              '__ICON_NAME__': 'AppIconDebug', '__BUNDLE_ID__': 'com.repoprompt.ce.debug'}
+
+    AGENT = {'__BUNDLE_NAME__': 'Minibrain Agent', '__DISPLAY_NAME__': 'Minibrain Agent', '__EXECUTABLE_NAME__': 'MinibrainAgent',
+             '__ICON_NAME__': 'AppIcon', '__BUNDLE_ID__': 'dev.minibrain.agent.candidate'}
+    AGENT_DEBUG = {'__BUNDLE_NAME__': 'Minibrain Agent Debug', '__DISPLAY_NAME__': 'Minibrain Agent Debug', '__EXECUTABLE_NAME__': 'MinibrainAgentDebug',
+                   '__ICON_NAME__': 'AppIconDebug', '__BUNDLE_ID__': 'dev.minibrain.agent.debug'}
+
+    def test_rendered_minibrain_plists(self):
+        template = mw.ROOT / 'AppBundle/Info.plist.template'
+        for selected, configuration, scheme, bundle in ((self.AGENT, 'release', 'minibrain-agent', 'dev.minibrain.agent'),
+                                                        (self.AGENT_DEBUG, 'debug', 'minibrain-agent-debug', 'dev.minibrain.agent.debug')):
+            text = mw.render_info_plist(template, {**self.FIELDS, **selected}, 'minibrain-agent', configuration)
+            info = plistlib.loads(text.encode())
+            name = selected['__DISPLAY_NAME__']
+            self.assertEqual((info['CFBundleName'], info['CFBundleDisplayName'], info['CFBundleExecutable'], info['CFBundleIdentifier']),
+                             tuple(selected[key] for key in ('__BUNDLE_NAME__', '__DISPLAY_NAME__', '__EXECUTABLE_NAME__', '__BUNDLE_ID__')))
+            self.assertEqual([(entry['CFBundleURLName'], entry['CFBundleURLSchemes']) for entry in info['CFBundleURLTypes']], [(bundle, [scheme])])
+            self.assertEqual([(entry['UTTypeIdentifier'], entry['UTTypeDescription']) for entry in info['UTExportedTypeDeclarations']],
+                             [(bundle + '.document', name + ' Document')])
+            self.assertEqual(info['CFBundleDocumentTypes'][0]['LSItemContentTypes'], [bundle + '.document'])
+            self.assertNotIn('NSBonjourServices', info)
+            self.assertNotIn('MCP', info['NSLocalNetworkUsageDescription'])
+            # RepoPrompt still names keys, never a value a person or Launch Services reads.
+            values = json.dumps([value for key, value in info.items() if key != 'RepoPromptIdentityMigrationAnchorRelativePath'])
+            self.assertNotRegex(values.replace('REPOPROMPT_LAUNCH_SOURCE', ''), r'(?i)repoprompt|pvncher')
+            self.assertEqual(info['SUFeedURL'], 'https://raw.githubusercontent.com/make-work/agent-updates/minibrain-agent/stable/appcast.xml')
+            mw.policy(info)
 
     def test_rendered_plists_are_unchanged(self):
         template = mw.ROOT / 'AppBundle/Info.plist.template'
@@ -66,7 +99,11 @@ class DistributionNameTests(unittest.TestCase):
                              'allowing external tools to connect and interact with your workspace.')
             self.assertEqual((info['RepoPromptSigningMode'], info['RepoPromptIdentityMigrationPhase']), ('release-candidate-adhoc', 'disabled'))
             self.assertEqual(info['SUBundleName'], 'Minibrain Agent')
-            mw.policy(info)
+            # Neither product may be offered the other's updates.
+            self.assertEqual(info['SUFeedURL'], 'https://raw.githubusercontent.com/make-work/agent-updates/main/stable/appcast.xml')
+            mw.policy(info, mw.product_feed('repoprompt-ce'))
+            with self.assertRaisesRegex(SystemExit, 'Sparkle policy'):
+                mw.policy(info)
         with self.assertRaisesRegex(SystemExit, 'unresolved Info.plist fields.*__BUNDLE_ID__'):
             mw.render_info_plist(template, {k: v for k, v in {**self.FIELDS, **self.RELEASE}.items() if k != '__BUNDLE_ID__'})
 
@@ -78,14 +115,33 @@ class DistributionNameTests(unittest.TestCase):
     def test_distribution_names(self):
         self.assertEqual((mw.STAGE, str(mw.APP), mw.MANIFEST),
                          ('RepoPrompt', '.build/release/RepoPrompt.app', 'RepoPrompt-artifact-manifest.json'))
-        self.assertEqual((mw.EXECUTABLE, mw.HELPER, mw.PRODUCT, mw.FINAL), ('RepoPrompt', 'repoprompt-mcp', 'Minibrain Agent', 'RepoPrompt CE.app'))
+        self.assertEqual((mw.EXECUTABLE, mw.HELPER, mw.PRODUCT, mw.FINAL), ('MinibrainAgent', 'repoprompt-mcp', 'Minibrain Agent', 'Minibrain Agent.app'))
+        self.assertEqual(mw.CANDIDATE_BUNDLE, 'dev.minibrain.agent.candidate')
+        self.assertIn('BUNDLE_ID="$BUNDLE_ID.candidate"', (mw.SCRIPTS / 'package_app.sh').read_text())
+        self.assertIn('BUNDLE_ID="$IDENTITY_BUNDLE_ID.candidate"', (mw.SCRIPTS / 'validate_staged_release.sh').read_text())
+        self.assertIn(f'APP_EXECUTABLE={mw.EXECUTABLE}\n', (mw.SCRIPTS / 'sign_staged_release.sh').read_text())
         self.assertEqual((mw.ZIP, mw.DMG, mw.DMG_ID), ('MakeWork-signed.zip', 'MakeWork-Agent-arm64.dmg', 'dev.minibrain.agent.dmg'))
         # The credentialed scripts keep literals so that signing starts no extra process.
         self.assertIn(f'app="$RUNNER_TEMP/{mw.FINAL}"\n', (mw.SCRIPTS / 'makework_ci.sh').read_text())
         workflow = (mw.ROOT / '.github/workflows/makework-qa.yml').read_text()
         self.assertEqual(set(re.findall(r'return/([\w-]*manifest\.json)', workflow)), {mw.MANIFEST})
 
-    def test_feed_and_cask_are_unchanged(self):
+    def test_product_selector_fails_closed(self):
+        tool = [sys.executable, '-I', '-B', mw.SCRIPTS / 'product_identity.py', 'release']
+        environment = {key: value for key, value in os.environ.items() if key != 'MAKEWORK_PRODUCT'}
+        self.assertIn('IDENTITY_EXECUTABLE=RepoPrompt\n', subprocess.check_output(tool, env=environment, text=True))
+        chosen = subprocess.check_output(tool, env={**environment, 'MAKEWORK_PRODUCT': 'minibrain-agent'}, text=True)
+        self.assertIn('IDENTITY_EXECUTABLE=MinibrainAgent\n', chosen)
+        for value in ('', 'minibrain', 'Minibrain-Agent', 'minibrain-agent '):
+            for script in ('product_identity.py', 'ci_release_cache.py'):
+                arguments = ['release'] if script == 'product_identity.py' else ['--sentry', '0']
+                with self.subTest(value=value, script=script):
+                    result = subprocess.run([sys.executable, '-I', '-B', mw.SCRIPTS / script, *arguments],
+                                            env={**environment, 'MAKEWORK_PRODUCT': value}, capture_output=True, text=True)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn('MAKEWORK_PRODUCT must be one of', result.stderr)
+
+    def test_feed_and_cask(self):
         feed = up.body('v1.10.0-b67-abcdabcd', 67, 123, base64.b64encode(b's' * 64).decode(), '1.10.0', 'Tue, 22 Dec 2026 00:00:00 GMT').decode()
         self.assertIn('<channel><title>Minibrain Agent</title><item>\n<title>Minibrain Agent 1.10.0 (67)</title>\n', feed)
         self.assertIn('url="https://github.com/make-work/agent/releases/download/v1.10.0-b67-abcdabcd/MakeWork-signed.zip"', feed)
@@ -94,19 +150,20 @@ class DistributionNameTests(unittest.TestCase):
             (root / 'MakeWork-Agent-arm64.dmg').write_bytes(b'image')
             sha = hashlib.sha256(b'image').hexdigest()
             (root / 'receipt.json').write_text(json.dumps(dict(dmg=sha)))
-            self.assertEqual(mw.render_cask(root, 'v1'), f"""cask "make-work-agent" do
+            self.assertEqual(mw.render_cask(root, 'v1'), f"""cask "minibrain-agent" do
   version "v1"
   sha256 "{sha}"
 
   url "https://github.com/make-work/agent/releases/download/#{{version}}/MakeWork-Agent-arm64.dmg"
   name "Minibrain Agent"
-  desc "RepoPrompt CE build for Apple Silicon"
+  desc "Minibrain Agent for Apple Silicon"
   homepage "https://github.com/make-work/agent"
 
   auto_updates true
+  conflicts_with cask: "make-work-agent"
   depends_on arch: :arm64
 
-  app "RepoPrompt CE.app"
+  app "Minibrain Agent.app"
 end
 """)
 
@@ -154,7 +211,7 @@ class SigningTests(unittest.TestCase):
             for key in ('REPOPROMPT_CODEX_ARCH', 'REPOPROMPT_RELEASE_ARCHS', 'REPOPROMPT_EXPECTED_ARCHITECTURES',
                         'SENTRY_DSN', 'LOCAL_SELF_SIGNED_RELEASE', 'REPOPROMPT_IDENTITY_MIGRATION_PHASE',
                         'REPOPROMPT_TIP_ARCHIVE_CONTRACT', 'REPOPROMPT_STABLE_RELEASE_CONTEXT', 'SIGN_IDENTITY',
-                        'REPOPROMPT_RELEASE_BUILD_NUMBER_OVERRIDE', 'EXPECTED_SIGN_IDENTITY', 'BUNDLE_ID'):
+                        'REPOPROMPT_RELEASE_BUILD_NUMBER_OVERRIDE', 'EXPECTED_SIGN_IDENTITY', 'BUNDLE_ID', 'MAKEWORK_PRODUCT'):
                 with self.assertRaises(SystemExit):
                     mw.context({**env, key: 'bad'})
 
@@ -206,12 +263,28 @@ class SigningTests(unittest.TestCase):
     def test_unsigned_metadata_and_extra_code(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(mw, 'run'), patch.object(mw, 'output', return_value=b'arm64'), \
                 patch.object(subprocess, 'check_output', return_value=b'Signature=adhoc\n'):
-            app = Path(tmp)
-            (app / 'Contents').mkdir()
+            app = self.distribution_app(tmp)
             info = app / 'Contents/Info.plist'
-            info.write_bytes(plistlib.dumps(dict(TEMPLATE, RepoPromptSigningMode='release-candidate-adhoc',
-                                                 RepoPromptIdentityMigrationPhase='disabled', RepoPromptSentryDSN='')))
+            info.write_bytes(plistlib.dumps(candidate_info()))
             mw.candidate(app)
+            for change, reason in [(dict(RepoPromptSigningMode='makework-developer-id'), 'candidate markers'),
+                                   (dict(RepoPromptIdentityMigrationPhase='legacy-preparer'), 'candidate markers'),
+                                   (dict(CFBundleIdentifier=mw.BUNDLE), 'product names'), (dict(CFBundleIdentifier='com.repoprompt.ce'), 'product names'),
+                                   (dict(CFBundleExecutable='RepoPrompt'), 'product names'), (dict(CFBundleDisplayName='RepoPrompt CE'), 'product names'),
+                                   (dict(CFBundleURLTypes=TEMPLATE['CFBundleURLTypes']), 'product registrations'),
+                                   (dict(CFBundleURLTypes=[dict(CFBundleURLSchemes=['minibrain-agent', 'repoprompt-ce'])]), 'product registrations'),
+                                   (dict(UTExportedTypeDeclarations=TEMPLATE['UTExportedTypeDeclarations']), 'product registrations'),
+                                   (dict(NSBonjourServices=['_mcp._tcp']), 'product registrations'),
+                                   (dict(SUFeedURL=mw.FEED.replace('/minibrain-agent/', '/main/')), 'Sparkle policy')]:
+                info.write_bytes(plistlib.dumps(candidate_info(**change)))
+                with self.subTest(change=change), self.assertRaisesRegex(SystemExit, reason):
+                    mw.candidate(app)
+            info.write_bytes(plistlib.dumps(candidate_info()))
+            stale = app / 'Contents/MacOS/RepoPrompt'
+            stale.touch()
+            with self.assertRaisesRegex(SystemExit, 'executable inventory'):
+                mw.candidate(app)
+            stale.unlink()
             with patch.object(subprocess, 'check_output', side_effect=[b'Signature=adhoc', b'Authority=other']):
                 with self.assertRaisesRegex(SystemExit, 'ad-hoc candidate'):
                     mw.candidate(app)
@@ -228,7 +301,7 @@ class SigningTests(unittest.TestCase):
         binaries.mkdir(parents=True)
         for path in (app, app / 'Contents', binaries):
             path.chmod(0o755)
-        for name in ('RepoPrompt', 'repoprompt-mcp'):
+        for name in ('MinibrainAgent', 'repoprompt-mcp'):
             (binaries / name).touch()
             (binaries / name).chmod(0o755)
         return app
@@ -362,8 +435,9 @@ class SigningTests(unittest.TestCase):
                     output.chmod(0o666 & ~umask)
                 elif tool == mw.SCRIPTS / 'smoke_packaged_mcp_roundtrip.sh':
                     self.assertEqual(env['REPOPROMPT_EXPECTED_ARCHITECTURES'], 'arm64')
-                    self.assertEqual(json.loads(args[-1].read_bytes())['bundle']['build_number'], '51')
-                    smoke.append(args[-1])
+                    self.assertEqual(args[-1], 'minibrain-agent')
+                    self.assertEqual(json.loads(args[-2].read_bytes())['bundle']['build_number'], '51')
+                    smoke.append(args[-2])
             with patch.object(mw, 'run', run), patch.dict(os.environ, GITHUB_ACTIONS='true', GITHUB_RUN_NUMBER='7'):
                 previous = os.umask(0o077)
                 try:
@@ -440,7 +514,7 @@ class SigningTests(unittest.TestCase):
                 args[1].mkdir()
             if tool == 'hdiutil':
                 payload = args[args.index('-srcfolder') + 1]
-                self.assertEqual({p.name for p in payload.iterdir()}, {'RepoPrompt CE.app', 'Applications'})
+                self.assertEqual({p.name for p in payload.iterdir()}, {'Minibrain Agent.app', 'Applications'})
                 self.assertEqual(os.readlink(payload / 'Applications'), '/Applications')
                 self.assertEqual(payload.stat().st_mode & 0o777, 0o755)
                 self.assertEqual(args[:5], ('create', '-fs', 'HFS+', '-format', 'UDZO'))
@@ -486,8 +560,10 @@ class SigningTests(unittest.TestCase):
             self.assertEqual(cask, mw.render_cask(root, 'v1.0_test-1'))
             for line in ('auto_updates true', 'version "v1.0_test-1"', f'sha256 "{sha}"', 'depends_on arch: :arm64',
                          'https://github.com/make-work/agent/releases/download/#{version}/MakeWork-Agent-arm64.dmg',
-                         'name "Minibrain Agent"', 'app "RepoPrompt CE.app"'):
+                         'name "Minibrain Agent"', 'app "Minibrain Agent.app"'):
                 self.assertIn(line, cask)
+            # Uninstalling must never remove user data or anything RepoPrompt CE owns.
+            self.assertNotRegex(cask, r'zap|uninstall|preflight|postflight|RepoPrompt')
             (root / mw.DMG).write_bytes(b'changed')
             with self.assertRaisesRegex(SystemExit, 'image digest'):
                 mw.render_cask(root, 'v1')
@@ -500,7 +576,7 @@ class SigningTests(unittest.TestCase):
             helper.parent.mkdir(parents=True)
             helper.touch()
             for wrong in (b'x86_64', b'x86_64 arm64'):
-                for pair, name in [([wrong, b'arm64'], 'RepoPrompt'), ([b'arm64', wrong], 'repoprompt-mcp')]:
+                for pair, name in [([wrong, b'arm64'], 'MinibrainAgent'), ([b'arm64', wrong], 'repoprompt-mcp')]:
                     for verify in (mw.candidate, mw.signed):
                         output.side_effect = pair
                         with self.assertRaisesRegex(SystemExit, name + ' architectures'):
@@ -668,7 +744,7 @@ esac''',
         self.assertEqual([(job, step['uses']) for job, step in caches],
                          [('build', f'actions/cache/{op}@{pin}') for op in ('restore', 'save')])
         restore, save = [step for _, step in caches]
-        prefix = 'makework-arm64-${{ steps.compatibility.outputs.key }}-'
+        prefix = 'minibrain-agent-arm64-${{ steps.compatibility.outputs.key }}-'
         scratch = '.build/public-release-swiftpm'
         self.assertEqual(restore['with'], {'path': scratch, 'key': prefix + '${{ github.sha }}', 'restore-keys': prefix})
         self.assertEqual(save['with'], {'path': scratch, 'key': '${{ steps.swiftpm.outputs.cache-primary-key }}'})
@@ -680,6 +756,10 @@ esac''',
         self.assertEqual(key['if'], restore['if'])
         build = next(step for step in steps if './conductor release artifact' in step.get('run', ''))
         self.assertEqual(build['env']['REPOPROMPT_RELEASE_ARCHS'], 'arm64')
+        # The build job alone chooses a product. Signing and publishing take it from the reviewed checkout.
+        self.assertEqual({job: config['env']['MAKEWORK_PRODUCT'] for job, config in jobs.items() if 'MAKEWORK_PRODUCT' in config.get('env', {})},
+                         {'build': 'minibrain-agent'})
+        self.assertEqual(path.read_text().count('MAKEWORK_PRODUCT'), 1)
         self.assertEqual(build['env']['REPOPROMPT_CLEAN_PUBLIC_SWIFTPM_BUILDS'], "${{ inputs.clean_cache && '1' || '0' }}")
         stage = next(step for step in steps if step.get('id') == 'stage')
         self.assertTrue(steps.index(key) < steps.index(restore) < steps.index(build) < steps.index(stage) < steps.index(save))
@@ -736,7 +816,7 @@ class UpdateTests(unittest.TestCase):
         with patch.dict(os.environ, GITHUB_ACTIONS='true', GITHUB_REPOSITORY=up.SOURCE, GITHUB_REF='refs/heads/main', GITHUB_REF_PROTECTED='true',
                 GITHUB_EVENT_NAME='workflow_dispatch', GITHUB_RUN_NUMBER='7', GITHUB_SHA='a'*40, GITHUB_EVENT_PATH=str(event), RUNNER_TEMP=str(self.root),
                 PREDECESSOR='c'*40, STAGE_SHA256='s', RECEIPT_SHA256='r', XML_SHA256='0'*64), patch.object(up,'api',return_value=None), \
-                patch.object(up,'main_ref',return_value='a'*40), patch.object(up,'snapshot',return_value=('c'*40,)), patch.object(up,'emit') as emit:
+                patch.object(up,'branch_head',return_value='a'*40), patch.object(up,'snapshot',return_value=('c'*40,)), patch.object(up,'emit') as emit:
             for pub in (False,'false',True,'true'):
                 event.write_text(json.dumps(dict(inputs=dict(publish_release=pub, clean_cache=pub, release_tag='v1'))))
                 os.environ['GH_TOKEN'] = 'fixture'
@@ -875,7 +955,7 @@ class UpdateTests(unittest.TestCase):
             return run(['git','-c','core.hooksPath=/dev/null','-c','user.name=fixture','-c','user.email=test@example.invalid',*args],cwd=self.root).decode().strip()
         def local(cmd, **kw):
             return run([self.root.as_uri() if str(a).startswith('https://') else a for a in cmd],stderr=subprocess.DEVNULL,**kw)
-        git('init','-q','-b','main')
+        git('init','-q','-b','minibrain-agent')
         git('config','--local','uploadpack.allowFilter','true')
         state = dict(schema=1,highWater=44,stable=None,pending=None)
         def save():
@@ -883,8 +963,20 @@ class UpdateTests(unittest.TestCase):
             git('add','.')
             git('commit','-qm','metadata')
             return git('rev-parse','HEAD')
+        genesis = save()
+        # The anchor is the last release `main` serves. Builds after it exist only on the new branch.
+        feed = self.root / up.STABLE
+        last = dict(record, build=50, tag='v0', predecessor=genesis)
+        state.update(highWater=50, pending=last)
+        save()
+        state.update(stable=last, pending=None)
+        feed.parent.mkdir()
+        feed.write_bytes(b'x')
         start = record['predecessor'] = save()
-        with patch.object(subprocess,'check_output',local), patch.object(up,'GENESIS',start), patch.object(up,'verify'):
+        git('branch','main',start)
+        self.git = git
+        with patch.object(subprocess,'check_output',local), patch.object(up,'verify'), \
+                patch.multiple(up, GENESIS=genesis, ANCHOR=start, ANCHOR_BUILD=50, ANCHOR_XML_SHA256=hashlib.sha256(b'x').hexdigest()):
             yield start, state, save
 
     def test_lowered_floor_cannot_be_reused(self):
@@ -914,13 +1006,13 @@ class UpdateTests(unittest.TestCase):
                 with self.assertRaisesRegex(SystemExit, 'duplicate JSON keys'): up.snapshot(52)
             with patch.object(up, 'read_blob', return_value=json.dumps(state)):
                 with self.assertRaisesRegex(SystemExit, 'metadata genesis'): up.snapshot(52)
-            with patch.object(up, 'read_state', return_value=(dict(state, highWater=44), None)):
+            with patch.object(up, 'read_state', return_value=(dict(schema=1, highWater=44, stable=None, pending=None), None)):
                 with self.assertRaisesRegex(SystemExit, 'nonlinear'):
                     up.history(lambda *args: f'head {start} other'.encode(), 'head')
         for label, mutate, error in [
             ('abandonment raises highWater', lambda s, f: s.update(highWater=9999, pending=None), 'invalid abandonment'),
-            ('advancement raises highWater', lambda s, f: (f.parent.mkdir(), f.write_bytes(b'x'), s.update(highWater=52, stable=s['pending'], pending=None)), 'invalid advancement'),
-            ('advancement xml hash mismatch', lambda s, f: (f.parent.mkdir(), f.write_bytes(b'y'), s.update(stable=s['pending'], pending=None)), 'stable feed'),
+            ('advancement raises highWater', lambda s, f: (f.write_bytes(b'x'), s.update(highWater=52, stable=s['pending'], pending=None)), 'invalid advancement'),
+            ('advancement xml hash mismatch', lambda s, f: (f.write_bytes(b'y'), s.update(stable=s['pending'], pending=None)), 'stable feed'),
         ]:
             with self.subTest(case=label), tempfile.TemporaryDirectory() as sub_tmp:
                 saved_root = self.root
@@ -947,7 +1039,7 @@ class UpdateTests(unittest.TestCase):
                 up.metadata(start,state,'new',record,feed,False)
             replies = [dict(full_name=up.META,id=1504312782),dict(object=dict(sha=start)),dict(tree=dict(sha='base')),dict(sha='tree'),dict(sha='child'),OSError()]
             with patch.object(up,'api',side_effect=replies) as api, self.assertRaises(OSError): up.metadata(start,state,'new',record,feed,False)
-            self.assertEqual(api.call_args.args,('/git/refs/heads/main','PATCH',dict(sha='child',force=False)))
+            self.assertEqual(api.call_args.args,('/git/refs/heads/minibrain-agent','PATCH',dict(sha='child',force=False)))
             save()
             self.assertEqual(up.snapshot(51,start,record)[2],'resume')
             with self.assertRaises(SystemExit): up.snapshot(51,start,dict(record,qaId='4'))
@@ -959,7 +1051,6 @@ class UpdateTests(unittest.TestCase):
             record = dict(record, predecessor=parent, build=52, tag='v2')
             state.update(highWater=52, pending=record)
             reservation = save()
-            feed.parent.mkdir()
             feed.write_bytes(b'x')
             done = dict(state, stable=record, pending=None)
             state.update(done)
@@ -972,17 +1063,85 @@ class UpdateTests(unittest.TestCase):
                 self.assertEqual(tree[2]['base_tree'], 'base')
                 self.assertEqual({f['path']:f['content'] for f in tree[2]['tree']}, {up.STABLE:'x', 'state.json':json.dumps(done, sort_keys=True)+'\n'})
                 self.assertEqual(commit, ('/git/commits','POST',dict(message='Release v2', tree='tree', parents=[reservation])))
-                self.assertEqual(ref, ('/git/refs/heads/main','PATCH',dict(sha=head,force=False)))
+                self.assertEqual(ref, ('/git/refs/heads/minibrain-agent','PATCH',dict(sha=head,force=False)))
                 raw.assert_called_once_with(mw.FEED, timeout=30)
             head, done, mode = up.snapshot(52,parent,record)
             self.assertEqual(mode,'completed')
             with patch.object(up,'api',side_effect=[replies[0],dict(object=dict(sha=head))]) as api, patch.object(up.http,'open',return_value=feed.open('rb')):
                 up.metadata(head,done,mode,record,feed,True)
-                self.assertEqual([call.args for call in api.call_args_list], [(),('/git/ref/heads/main',)])
+                self.assertEqual([call.args for call in api.call_args_list], [(),('/git/ref/heads/minibrain-agent',)])
             feed.unlink()
             state.update(stable=None)
             save()
             with self.assertRaisesRegex(SystemExit,'invalid reservation'): up.snapshot(53)
+
+    def test_anchor_is_the_last_release_that_shared_an_identity(self):
+        self.assertEqual((up.ANCHOR, up.ANCHOR_BUILD, up.ANCHOR_XML_SHA256), (
+            '23751510c69178c946a8550e730da09e8ac0b6e6', 67, 'cdc6ed6c81283db6483011c647ab8d859f10aa04591bea4e2fb1e7d3700d3afe'))
+        self.assertEqual((up.SOURCE_BRANCH, up.META_BRANCH, up.FROZEN_BRANCH), ('main', 'minibrain-agent', 'main'))
+        self.assertEqual(mw.FEED, 'https://raw.githubusercontent.com/make-work/agent-updates/minibrain-agent/stable/appcast.xml')
+        channel = (mw.ROOT / 'Sources/RepoPrompt/App/Sparkle/UpdateChannel.swift').read_text()
+        self.assertIn(f'lastSharedIdentityBuild = {up.ANCHOR_BUILD}\n', channel)
+        # Each feed is spelled once in Swift and once here. A literal elsewhere could disagree.
+        for path in ('Sources/RepoPrompt/App/Sparkle/UpdateChannel.swift', 'Scripts/release.sh', 'AppBundle/Info.plist.template'):
+            self.assertNotIn('agent-updates/', (mw.ROOT / path).read_text(), path)
+
+    def test_missing_metadata_branch_never_falls_back(self):
+        with self.metadata_repo() as (start, state, save), patch.object(up, 'api') as api, patch.object(up.http, 'open') as network:
+            self.git('checkout', '-q', 'main')
+            self.git('branch', '-q', '-D', 'minibrain-agent')
+            for arguments in ((51,), (51, start), (51, start, self.record)):
+                with self.assertRaises(subprocess.CalledProcessError):
+                    up.snapshot(*arguments)
+            event = self.root / 'event'
+            event.write_text(json.dumps(dict(inputs=dict(publish_release=True))))
+            with patch.dict(os.environ, GITHUB_ACTIONS='true', GITHUB_REPOSITORY=up.SOURCE, GITHUB_REF='refs/heads/main', GITHUB_REF_PROTECTED='true',
+                            GITHUB_EVENT_NAME='workflow_dispatch', GITHUB_RUN_NUMBER='30', GITHUB_SHA='a'*40, GITHUB_EVENT_PATH=str(event), GH_TOKEN='fixture'), \
+                    patch.object(up, 'branch_head', return_value='a'*40), patch.object(up, 'emit') as emit, self.assertRaises(subprocess.CalledProcessError):
+                api.return_value = None
+                up.main('preflight')
+            emit.assert_not_called()
+            network.assert_not_called()
+            self.assertFalse([call for call in api.call_args_list if len(call.args) > 1])
+
+    def test_metadata_must_descend_from_the_anchor_and_leave_main_alone(self):
+        with self.metadata_repo() as (start, state, save):
+            self.assertEqual(up.snapshot(51)[0], start)
+            for build in (45, 50):
+                with self.assertRaisesRegex(SystemExit, 'stale build'):
+                    up.snapshot(build)
+            for wrong in (dict(ANCHOR_BUILD=49), dict(ANCHOR_XML_SHA256='0'*64)):
+                with self.subTest(wrong=wrong), patch.multiple(up, **wrong), self.assertRaisesRegex(SystemExit, 'anchor release'):
+                    up.snapshot(51)
+            parent = self.git('rev-parse', start + '^')
+            self.git('update-ref', 'refs/heads/minibrain-agent', parent)
+            with self.assertRaisesRegex(SystemExit, 'without the anchor'):
+                up.snapshot(51)
+            self.git('update-ref', 'refs/heads/minibrain-agent', start)
+            for moved in (parent, None):
+                if moved is None:
+                    state.update(highWater=51, pending=self.record)
+                    moved = save()
+                self.git('update-ref', 'refs/heads/main', moved)
+                with self.subTest(main=moved), self.assertRaisesRegex(SystemExit, 'frozen metadata branch moved'):
+                    up.snapshot(51, start, self.record)
+            self.git('update-ref', 'refs/heads/main', start)
+            self.assertEqual(up.snapshot(51, start, self.record)[2], 'resume')
+
+    def test_source_and_metadata_heads_are_never_confused(self):
+        record, paths = self.record, {name: self.root/name for name in up.FILES}
+        def api(path='', *args, **kwargs):
+            if path == '/git/ref/heads/main': return dict(object=dict(sha='f'*40))
+            if path.startswith('/git/ref/'): return None
+            return [] if '?per_page' in path else dict(full_name=up.META, id=1504312782)
+        with patch.object(up, 'api', side_effect=api) as calls:
+            with self.assertRaisesRegex(SystemExit, 'source main moved'):
+                up.source('head', 'new', record, paths, False)
+            self.assertNotIn('/git/ref/heads/minibrain-agent', [call.args[0] for call in calls.call_args_list])
+            calls.reset_mock()
+            with self.assertRaises(TypeError):  # The new branch is absent and `main` is not consulted for it.
+                up.metadata('f'*40, {}, 'new', record, paths[up.XML], False)
+            self.assertEqual([call.args for call in calls.call_args_list], [(), ('/git/ref/heads/minibrain-agent',)])
 
     def test_release_recovery(self):
         record, paths, drafts, writes = self.record, {n:self.root/n for n in up.FILES}, [], []
@@ -1005,8 +1164,8 @@ class UpdateTests(unittest.TestCase):
             if method == 'PATCH': drafts[0].update(data,immutable=True)
             return drafts[0]
         publish = lambda mode: up.source('head',mode,record,paths,True)
-        with patch.object(up,'api',api), patch.object(up,'main_ref',return_value=record['commit']), patch.object(up,'snapshot',return_value=('head',)), patch.object(up,'download') as get:
-            with patch.object(up,'main_ref',return_value='stale'), self.assertRaises(SystemExit): publish('resume')
+        with patch.object(up,'api',api), patch.object(up,'branch_head',return_value=record['commit']), patch.object(up,'snapshot',return_value=('head',)), patch.object(up,'download') as get:
+            with patch.object(up,'branch_head',return_value='stale'), self.assertRaises(SystemExit): publish('resume')
             interrupt = True
             with self.assertRaises(OSError): publish('resume')
             interrupt, draft = False, drafts[0]

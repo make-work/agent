@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptShared
 
 /// Kind of an app notification. Raw values are part of the `userInfo` contract.
 enum AppNotificationKind: String, CaseIterable {
@@ -154,40 +155,40 @@ struct AppNotificationPayload: Equatable {
 /// Stable identifiers make re-posting replace a delivered notification instead of stacking a new one,
 /// and let the app retract a notification when its interaction resolves elsewhere.
 enum AppNotificationIdentifier {
-    static let prefix = "rp."
+    static let prefix = MCPFilesystemIdentity.current.notificationIdentifierPrefix
 
     static func interaction(_ interactionID: UUID) -> String {
-        "rp.agent.interaction.\(interactionID.uuidString)"
+        "\(prefix)agent.interaction.\(interactionID.uuidString)"
     }
 
     static func turnComplete(tabID: UUID) -> String {
-        "rp.agent.turn.\(tabID.uuidString)"
+        "\(prefix)agent.turn.\(tabID.uuidString)"
     }
 
     static func turnFailed(tabID: UUID) -> String {
-        "rp.agent.failure.\(tabID.uuidString)"
+        "\(prefix)agent.failure.\(tabID.uuidString)"
     }
 
     /// One at a time, matching the single active approval.
-    static let mcpApproval = "rp.mcp.approval"
+    static let mcpApproval = "\(prefix)mcp.approval"
 
     static func feedback(_ id: UUID) -> String {
-        "rp.feedback.\(id.uuidString)"
+        "\(prefix)feedback.\(id.uuidString)"
     }
 
     static func chatComplete(tabID: UUID?) -> String {
-        "rp.chat.\((tabID ?? UUID()).uuidString)"
+        "\(prefix)chat.\((tabID ?? UUID()).uuidString)"
     }
 
     static func contextBuilderComplete(tabID: UUID?) -> String {
-        "rp.cb.\((tabID ?? UUID()).uuidString)"
+        "\(prefix)cb.\((tabID ?? UUID()).uuidString)"
     }
 
     static func sessionThread(tabID: UUID, sessionID: UUID?) -> String {
-        "rp.agent.session.\((sessionID ?? tabID).uuidString)"
+        "\(prefix)agent.session.\((sessionID ?? tabID).uuidString)"
     }
 
     static func composeThread(tabID: UUID?) -> String {
-        tabID.map { "rp.compose.\($0.uuidString)" } ?? "rp.compose"
+        tabID.map { "\(prefix)compose.\($0.uuidString)" } ?? "\(prefix)compose"
     }
 }

@@ -1,4 +1,5 @@
 import AppKit
+import RepoPromptShared
 
 @MainActor
 final class MCPBackgroundModeCoordinator: NSObject {
@@ -119,6 +120,15 @@ final class MCPBackgroundModeCoordinator: NSObject {
 
     private func smallAppIconImage() -> NSImage? {
         let size = NSSize(width: 20, height: 20)
+        switch MCPFilesystemIdentity.current.product {
+        case .repoPromptCE: break
+        case .minibrainAgent:
+            // Both products can sit in the menu bar, so this one must not show the shared logo.
+            if let glyph = NSImage(systemSymbolName: "brain", accessibilityDescription: MCPFilesystemIdentity.current.shortDisplayName) {
+                glyph.isTemplate = true
+                return glyph
+            }
+        }
         if let image = NSImage(named: "RepoPromptLogoNoBg_Monochrome") {
             image.size = size
             image.isTemplate = false
@@ -138,14 +148,14 @@ final class MCPBackgroundModeCoordinator: NSObject {
         workspaceItem.isEnabled = false
         menu.addItem(workspaceItem)
         menu.addItem(.separator())
-        let showItem = NSMenuItem(title: "Show RepoPrompt", action: #selector(restoreAction(_:)), keyEquivalent: "")
+        let showItem = NSMenuItem(title: "Show \(MCPFilesystemIdentity.current.shortDisplayName)", action: #selector(restoreAction(_:)), keyEquivalent: "")
         showItem.target = self
         menu.addItem(showItem)
         let connectionsItem = NSMenuItem(title: "Show MCP Connections…", action: #selector(showConnectionsDashboardAction(_:)), keyEquivalent: "")
         connectionsItem.target = self
         menu.addItem(connectionsItem)
         menu.addItem(.separator())
-        let quitItem = NSMenuItem(title: "Quit RepoPrompt", action: #selector(quitAction(_:)), keyEquivalent: "q")
+        let quitItem = NSMenuItem(title: "Quit \(MCPFilesystemIdentity.current.shortDisplayName)", action: #selector(quitAction(_:)), keyEquivalent: "q")
         quitItem.target = self
         menu.addItem(quitItem)
         item.menu = menu

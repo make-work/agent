@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptShared
 
 /// The user's global Overseer auto-approve ("yolo") setting, Settings › Agent Permissions › Overseer.
 ///
@@ -8,7 +9,7 @@ import Foundation
 /// Settings toggle; deliberately not exposed through MCP `app_settings`, so an agent cannot turn it on.
 @MainActor
 enum OverseerGlobalAutoApprove {
-    static let defaultsKey = "agentMode.delegation.autoApproveAllRequests"
+    static let defaultsKey = MCPFilesystemIdentity.current.authorityPreferenceKey("agentMode.delegation.autoApproveAllRequests")
 
     /// Injectable for tests; production reads the user's stored setting.
     static var isEnabled: @MainActor () -> Bool = {

@@ -90,6 +90,8 @@ RELEASE_BUILD_NUMBER_OVERRIDE="${REPOPROMPT_RELEASE_BUILD_NUMBER_OVERRIDE:-}"
 remove_stale_artifact_manifests
 source "$CONTROL_PLANE_SCRIPTS_DIR/load_release_metadata.sh"
 load_release_metadata "$ROOT_DIR"
+identity_assignments="$(python3 -B "$CONTROL_PLANE_SCRIPTS_DIR/product_identity.py" "$CONF")" || exit
+eval "$identity_assignments"
 if [[ -n "$RELEASE_BUILD_NUMBER_OVERRIDE" ]]; then
     [[ "$RELEASE_BUILD_NUMBER_OVERRIDE" =~ ^[0-9]{1,4}(\.[0-9]{1,2}){0,2}$ ]] ||
         fail "REPOPROMPT_RELEASE_BUILD_NUMBER_OVERRIDE must be a valid numeric build version"
@@ -120,6 +122,24 @@ else
     BUNDLE_NAME="RepoPromptDebug"
     PACKAGED_APP_EXECUTABLE="RepoPromptDebug"
     ICON_NAME="AppIconDebug"
+fi
+if [[ "$IDENTITY_PRODUCT" != repoprompt-ce ]]; then
+    # version.env describes RepoPrompt CE. Everything else this package is called comes from the product.
+    [[ -z "$BUNDLE_ID_OVERRIDE$SIGNING_TEAM_ID_OVERRIDE${REPOPROMPT_STABLE_RELEASE_CONTEXT:-}${REPOPROMPT_TIP_ARCHIVE_CONTRACT:-}" &&
+        "$IDENTITY_MIGRATION_PHASE" == disabled ]] || fail "MAKEWORK_PRODUCT=$IDENTITY_PRODUCT cannot use another release identity"
+    ! sentry_linking_enabled || fail "MAKEWORK_PRODUCT=$IDENTITY_PRODUCT is built without telemetry"
+    BUNDLE_ID="$IDENTITY_BUNDLE_ID"
+    DISPLAY_NAME="$IDENTITY_DISPLAY_NAME"
+    BUNDLE_NAME="$IDENTITY_DISPLAY_NAME"
+    PACKAGED_APP_EXECUTABLE="$IDENTITY_EXECUTABLE"
+    if (( IS_RELEASE )); then
+        # Only the Make Work workflow signs a release. The app refuses to open its data under this identifier.
+        [[ -z "${SIGN_IDENTITY:-}" ]] && ! truthy "${LOCAL_SELF_SIGNED_RELEASE:-}" || fail "$DISPLAY_NAME releases are signed by the Make Work workflow"
+        BUNDLE_ID="$BUNDLE_ID.candidate"
+    else
+        [[ "${DEBUG_SECURE_STORAGE_BACKEND:-alternate-in-memory}" == alternate-in-memory ]] || fail "$DISPLAY_NAME keeps secrets in memory only"
+        DEBUG_SECURE_STORAGE_BACKEND=alternate-in-memory
+    fi
 fi
 if [[ -n "${REPOPROMPT_STABLE_RELEASE_CONTEXT:-}" ]]; then
     validate_stable_release_context \
@@ -239,6 +259,12 @@ SWIFT_BUILD_ARGS=(-c "$CONF")
 if sentry_linking_enabled; then
     SWIFT_BUILD_ARGS+=(-debug-info-format dwarf)
 fi
+SWIFT_SCRATCH="$ROOT_DIR/.build"
+if [[ -n "$IDENTITY_SWIFT_CONDITION" ]]; then
+    # Products compile differently from the same sources, so they never share intermediates.
+    SWIFT_SCRATCH="$ROOT_DIR/.build/measure/$IDENTITY_PRODUCT"
+    SWIFT_BUILD_ARGS+=(-Xswiftc "-D$IDENTITY_SWIFT_CONDITION" --scratch-path "$SWIFT_SCRATCH")
+fi
 PUBLIC_RELEASE=0
 ARCHITECTURE_POLICY="matching"
 if (( IS_RELEASE )) && (( ! USE_LOCAL_SELF_SIGNED_RELEASE )); then
@@ -275,7 +301,7 @@ if (( PUBLIC_RELEASE )); then
         "$CONTROL_PLANE_SCRIPTS_DIR/build_swiftpm_release_products.sh" "$BUILD_DIR" "$ARCHITECTURE_POLICY"
 else
     phase "Patching KeyboardShortcuts resource lookup"
-    run "$CONTROL_PLANE_SCRIPTS_DIR/patch_keyboard_shortcuts_resource_lookup.sh" "$ROOT_DIR"
+    run env REPOPROMPT_SWIFTPM_SCRATCH_PATH="$SWIFT_SCRATCH" "$CONTROL_PLANE_SCRIPTS_DIR/patch_keyboard_shortcuts_resource_lookup.sh" "$ROOT_DIR"
 
     phase "Building $APP_NAME ($CONF, host-native)"
     run "$RUN_WITHOUT_GITHUB_TOKENS" swift build "${SWIFT_BUILD_ARGS[@]}" --product "$APP_NAME"
@@ -284,17 +310,18 @@ else
     run "$RUN_WITHOUT_GITHUB_TOKENS" swift build "${SWIFT_BUILD_ARGS[@]}" --product repoprompt-mcp
 
     phase "Resolving build artifact paths"
-    echo_cmd "$RUN_WITHOUT_GITHUB_TOKENS" swift build -c "$CONF" --show-bin-path
-    BUILD_DIR="$("$RUN_WITHOUT_GITHUB_TOKENS" swift build -c "$CONF" --show-bin-path)"
+    echo_cmd "$RUN_WITHOUT_GITHUB_TOKENS" swift build "${SWIFT_BUILD_ARGS[@]}" --show-bin-path
+    BUILD_DIR="$("$RUN_WITHOUT_GITHUB_TOKENS" swift build "${SWIFT_BUILD_ARGS[@]}" --show-bin-path)"
 fi
 if (( PUBLIC_RELEASE )); then
     APP_BUNDLE="$ROOT_DIR/.build/release/$APP_NAME.app"
 elif (( IS_RELEASE )); then
     APP_BUNDLE="$BUILD_DIR/$APP_NAME.app"
 else
-    APP_BUNDLE="${REPOPROMPT_DEBUG_APP_BUNDLE:-$HOME/Library/Application Support/RepoPrompt CE/DebugApps/$APP_NAME.app}"
+    APP_BUNDLE="${REPOPROMPT_DEBUG_APP_BUNDLE:-$HOME/Library/Application Support/$IDENTITY_DEBUG_APP}"
 fi
 COMPAT_APP_BUNDLE="$ROOT_DIR/.build/$CONF/$APP_NAME.app"
+if [[ "$IDENTITY_PRODUCT" != repoprompt-ce ]] && (( ! IS_RELEASE )); then COMPAT_APP_BUNDLE="$SWIFT_SCRATCH/$DISPLAY_NAME.app"; fi
 CLI_PATH="$BUILD_DIR/repoprompt-mcp"
 printf 'BUILD_DIR=%s\nAPP_BUNDLE=%s\nCOMPAT_APP_BUNDLE=%s\nCLI_PATH=%s\nAD_HOC_SIGNING=%s\nARCHITECTURE_POLICY=%s\n' "$BUILD_DIR" "$APP_BUNDLE" "$COMPAT_APP_BUNDLE" "$CLI_PATH" "$USE_ADHOC_SIGNING" "$ARCHITECTURE_POLICY"
 
@@ -354,7 +381,7 @@ run "$CONTROL_PLANE_SCRIPTS_DIR/validate_required_swiftpm_resource_bundles.sh" "
 
 phase "Writing Info.plist"
 run python3 "$CONTROL_PLANE_SCRIPTS_DIR/makework_artifact.py" render-plist \
-    AppBundle/Info.plist.template "$APP_BUNDLE/Contents/Info.plist" \
+    AppBundle/Info.plist.template "$APP_BUNDLE/Contents/Info.plist" "$IDENTITY_PRODUCT" "$CONF" \
     "__BUNDLE_NAME__=$BUNDLE_NAME" \
     "__EXECUTABLE_NAME__=$PACKAGED_APP_EXECUTABLE" \
     "__ICON_NAME__=$ICON_NAME" \
@@ -572,7 +599,7 @@ if (( PUBLIC_RELEASE )); then
         --expected-architectures "$ARCHITECTURE_POLICY"
 fi
 run "$CONTROL_PLANE_SCRIPTS_DIR/validate_embedded_mcp_helper_layout.sh" "$APP_BUNDLE" "Packaged app MCP helper layout"
-run "$RUN_WITHOUT_GITHUB_TOKENS" "$CONTROL_PLANE_SCRIPTS_DIR/smoke_embedded_mcp_helper.sh" "$APP_BUNDLE" "Packaged app MCP helper"
+run "$RUN_WITHOUT_GITHUB_TOKENS" "$CONTROL_PLANE_SCRIPTS_DIR/smoke_embedded_mcp_helper.sh" "$APP_BUNDLE" "Packaged app MCP helper" "$IDENTITY_COMMAND"
 if truthy "${REPOPROMPT_UPLOAD_SENTRY_SYMBOLS:-}"; then
     sentry_linking_enabled || fail "REPOPROMPT_UPLOAD_SENTRY_SYMBOLS requires REPOPROMPT_ENABLE_SENTRY=1."
     require_sentry_upload_credentials

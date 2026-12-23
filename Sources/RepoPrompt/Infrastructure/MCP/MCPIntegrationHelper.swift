@@ -9,15 +9,20 @@ import RepoPromptShared
 /// Centralised helpers for installing the RepoPrompt MCP server
 /// into third-party editors and copying the JSON configuration.
 enum MCPIntegrationHelper {
-    private static let codexCommandsVersionDefaultsKey = "CodexCommandsVersion"
-    private static let codexCLICommandsVersionDefaultsKey = "CodexCommandsVersionCLI"
-    private static let claudeCommandsVersionDefaultsKey = "ClaudeCommandsVersionByWorkspace"
-    private static let claudeCLICommandsVersionDefaultsKey = "ClaudeCommandsVersionCLIByWorkspace"
-    private static let agentsSkillsVersionDefaultsKey = "AgentsSkillsVersion"
-    private static let agentsCLISkillsVersionDefaultsKey = "AgentsSkillsVersionCLI"
-    private static let agentsSkillsPerProjectVersionDefaultsKey = "AgentsSkillsVersionByWorkspace"
-    private static let agentsCLISkillsPerProjectVersionDefaultsKey = "AgentsSkillsVersionCLIByWorkspace"
-    private static let mcpServerInstalledDefaultsKey = "MCPServerInstalled"
+    /// Installing into a client is a choice the user makes for this product.
+    private static func installationKey(_ key: String) -> String {
+        MCPFilesystemIdentity.current.authorityPreferenceKey(key)
+    }
+
+    private static let codexCommandsVersionDefaultsKey = installationKey("CodexCommandsVersion")
+    private static let codexCLICommandsVersionDefaultsKey = installationKey("CodexCommandsVersionCLI")
+    private static let claudeCommandsVersionDefaultsKey = installationKey("ClaudeCommandsVersionByWorkspace")
+    private static let claudeCLICommandsVersionDefaultsKey = installationKey("ClaudeCommandsVersionCLIByWorkspace")
+    private static let agentsSkillsVersionDefaultsKey = installationKey("AgentsSkillsVersion")
+    private static let agentsCLISkillsVersionDefaultsKey = installationKey("AgentsSkillsVersionCLI")
+    private static let agentsSkillsPerProjectVersionDefaultsKey = installationKey("AgentsSkillsVersionByWorkspace")
+    private static let agentsCLISkillsPerProjectVersionDefaultsKey = installationKey("AgentsSkillsVersionCLIByWorkspace")
+    private static let mcpServerInstalledDefaultsKey = installationKey("MCPServerInstalled")
 
     typealias CLIToolContext = AgentCLIToolContext
     typealias CodexServerEntry = CodexIntegrationConfiguration.ServerEntry
@@ -96,7 +101,6 @@ enum MCPIntegrationHelper {
 
     /// Stable path exposed via the user-space symlink. Editors should
     /// reference this so app moves or updates don't break integrations.
-    /// Falls back to bundle path if symlink is invalid.
     static var repoPromptMCPConfiguration: RepoPromptMCPServerConfiguration {
         .repoPrompt
     }
@@ -471,7 +475,8 @@ enum MCPIntegrationHelper {
     // MARK: – Installers -------------------------------------------------------
 
     /// Opens a Cursor deeplink that installs the MCP server config.
-    static func installInCursor() {
+    static func installInCursor() throws {
+        try repoPromptMCPConfiguration.requiringManagedCommand()
         guard
             let jsonData = try? JSONSerialization.data(withJSONObject: mcpConfigDict, options: []),
             let jsonString = String(data: jsonData, encoding: .utf8)
@@ -503,7 +508,8 @@ enum MCPIntegrationHelper {
     /// VS Code expects a single JSON object containing at least a `name`
     /// field plus the server configuration. Omitting `name` causes the
     /// entry to appear as "undefined" in its UI.
-    static func installInVSCode() {
+    static func installInVSCode() throws {
+        try repoPromptMCPConfiguration.requiringManagedCommand()
         let payload: [String: Any] = [
             "name": repoPromptMCPConfiguration.name,
             "command": repoPromptMCPConfiguration.command,
@@ -596,7 +602,8 @@ enum MCPIntegrationHelper {
     // MARK: – Clipboard --------------------------------------------------------
 
     /// Copies the JSON snippet (uses the stable symlink path) to the clipboard.
-    static func copyConfigToClipboard() {
+    static func copyConfigToClipboard() throws {
+        try repoPromptMCPConfiguration.requiringManagedCommand()
         let pb = NSPasteboard.general
         pb.clearContents()
         pb.setString(jsonSnippet, forType: .string)
@@ -1594,15 +1601,13 @@ enum MCPIntegrationHelper {
 
     // MARK: - CLI PATH Installation ------------------------------------------------
 
-    /// Installs the CLI to /usr/local/bin as rpce-cli (release) or rpce-cli-debug (debug).
-    /// Uses AppleScript to request admin privileges.
+    /// Installs the CLI command where the current product keeps it. RepoPrompt CE asks for admin privileges.
     @MainActor
     static func installCLIToPath() async throws {
         try await CLIPathInstaller.install()
     }
 
-    /// Uninstalls the CLI from /usr/local/bin.
-    /// Uses AppleScript to request admin privileges.
+    /// Uninstalls the CLI command. RepoPrompt CE asks for admin privileges.
     @MainActor
     static func uninstallCLIFromPath() async throws {
         try await CLIPathInstaller.uninstall()
@@ -1631,16 +1636,15 @@ enum MCPIntegrationHelper {
 
     // MARK: - claude-rp Wrapper Installation ----------------------------------------
 
-    /// Installs the claude-rp wrapper to /usr/local/bin.
+    /// Installs the Claude wrapper beside the CLI command.
     /// This wrapper runs Claude Code with RepoPrompt's MCP tools preferred over built-in tools.
-    /// Uses AppleScript to request admin privileges.
+    /// RepoPrompt CE asks for admin privileges.
     @MainActor
     static func installClaudeRP() async throws {
         try await CLIPathInstaller.installClaudeRP()
     }
 
-    /// Uninstalls the claude-rp wrapper from /usr/local/bin.
-    /// Uses AppleScript to request admin privileges.
+    /// Uninstalls the Claude wrapper. RepoPrompt CE asks for admin privileges.
     @MainActor
     static func uninstallClaudeRP() async throws {
         try await CLIPathInstaller.uninstallClaudeRP()

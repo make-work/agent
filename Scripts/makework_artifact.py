@@ -17,6 +17,10 @@ import sys
 import tempfile
 import uuid
 
+if __name__ == '__main__':
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+import product_identity
+
 SCRIPTS = Path(__file__).resolve().parent
 ROOT = SCRIPTS.parent
 TEAM = 'USTGZADT6L'
@@ -32,42 +36,60 @@ def requirement(identifier):
 REQUIREMENT = requirement(BUNDLE)
 # The names packaging, signing and delivery share. The signing requirements above and the
 # Sparkle pins below are trust decisions and never derive from these.
+AGENT = product_identity.IDENTITIES[product_identity.MINIBRAIN_AGENT, 'release']
 STAGE = 'RepoPrompt'
-EXECUTABLE = 'RepoPrompt'
+EXECUTABLE = AGENT.executable
 HELPER = 'repoprompt-mcp'
 BUILD = Path('.build/release')
 APP = BUILD / f'{STAGE}.app'
-# People see PRODUCT; installed copies and local tooling are located by FINAL, which must not change with it.
-PRODUCT = 'Minibrain Agent'
-FINAL = 'RepoPrompt CE.app'
-CASK = 'make-work-agent'
-CASK_DESCRIPTION = 'RepoPrompt CE build for Apple Silicon'
+PRODUCT = AGENT.display_name
+FINAL = f'{PRODUCT}.app'
+# An unsigned candidate must not run as the product, so it carries an identifier no build accepts.
+CANDIDATE_BUNDLE = BUNDLE + '.candidate'
+CASK = 'minibrain-agent'
+# The cask that installs builds up to 67. Both apps use this bundle identifier, so only one may be installed.
+EARLIER_CASK = 'make-work-agent'
 MANIFEST = f'{STAGE}-artifact-manifest.json'
 ZIP = 'MakeWork-signed.zip'
 DMG = 'MakeWork-Agent-arm64.dmg'
 DMG_ID = BUNDLE + '.dmg'
 ARCHS = 'arm64'
 FLOOR = 44
-FEED = 'https://raw.githubusercontent.com/make-work/agent-updates/main/stable/appcast.xml'
+FEED = 'https://raw.githubusercontent.com/make-work/agent-updates/minibrain-agent/stable/appcast.xml'
+# Builds up to 67 read this feed. RepoPrompt CE still names it but cannot start the updater.
+REPOPROMPT_CE_FEED = 'https://raw.githubusercontent.com/make-work/agent-updates/main/stable/appcast.xml'
 PUBLIC_KEY = 'yA5f285WxOqZNz9yHjx6tw0sSjO4jr9gXPVgqOsN6+U='
 MIN_OS = '14.0'
-# Product registrations in Info.plist that no build setting supplies.
-PLIST_IDENTITY = {
-    '__PRODUCT_NAME__': 'RepoPrompt CE',
-    '__URL_NAME__': 'com.pvncher.repoprompt.ce',
-    '__URL_SCHEME__': 'repoprompt-ce',
-    '__DOCUMENT_TYPE__': 'com.pvncher.repoprompt.ce.document',
-}
 
 
-def render_info_plist(template, fields):
+def plist_identity(product, configuration):
+    """Product registrations in Info.plist that no build setting supplies."""
+    identity = product_identity.IDENTITIES[product, configuration]
+    # Release and debug builds of RepoPrompt CE share these names.
+    name = 'RepoPrompt CE' if product == product_identity.REPOPROMPT_CE else identity.display_name
+    return {'__PRODUCT_NAME__': name, '__URL_NAME__': identity.url_name, '__URL_SCHEME__': identity.url_scheme,
+            '__DOCUMENT_TYPE__': identity.document_type, '__UPDATE_FEED__': product_feed(product)}
+
+
+def product_feed(product):
+    return {product_identity.REPOPROMPT_CE: REPOPROMPT_CE_FEED, product_identity.MINIBRAIN_AGENT: FEED}[product]
+
+
+def render_info_plist(template, fields, product=product_identity.REPOPROMPT_CE, configuration='release'):
     """Render the reviewed template for packaging and for the staged-release comparison."""
     text = template.read_text(encoding='utf-8')
-    for token, value in {**fields, **PLIST_IDENTITY}.items():
+    for token, value in {**fields, **plist_identity(product, configuration)}.items():
         text = text.replace(token, value)
     unresolved = sorted(set(re.findall('__[A-Z0-9_]+__', text)))
     require(not unresolved, f'unresolved Info.plist fields: {unresolved}')
-    return text
+    if product == product_identity.REPOPROMPT_CE:
+        return text
+    # MCP uses a UNIX socket and no Bonjour service. Only Remote reaches the local network.
+    info = plistlib.loads(text.encode())
+    del info['NSBonjourServices']
+    info['NSLocalNetworkUsageDescription'] = (
+        f"{info['CFBundleDisplayName']} uses the local network when you turn on Remote, so your paired devices can connect directly.")
+    return plistlib.dumps(info).decode()
 
 
 def build_number():
@@ -82,11 +104,11 @@ def canonical(value, size):
     return value
 
 
-def policy(info):
+def policy(info, feed=FEED):
     upstream = json.loads((SCRIPTS / 'apple_identity_policy.json').read_bytes())['sparkle'].values()
-    require(canonical(PUBLIC_KEY, 32) not in upstream and FEED not in upstream, 'upstream Sparkle policy')
+    require(canonical(PUBLIC_KEY, 32) not in upstream and feed not in upstream, 'upstream Sparkle policy')
     require(len(set(base64.b64decode(PUBLIC_KEY))) > 1, 'degenerate Sparkle key')
-    expected = dict(SUFeedURL=FEED, SUPublicEDKey=PUBLIC_KEY, SUBundleName=PRODUCT, LSMinimumSystemVersion=MIN_OS,
+    expected = dict(SUFeedURL=feed, SUPublicEDKey=PUBLIC_KEY, SUBundleName=PRODUCT, LSMinimumSystemVersion=MIN_OS,
                     SUVerifyUpdateBeforeExtraction=True, SURequireSignedFeed=True, SUSignedFeedFailureExpirationInterval=0,
                     SUEnableAutomaticChecks=False, SUAutomaticallyUpdate=False, SUAllowsAutomaticUpdates=False)
     require(all(type(info.get(k)) is type(v) and info[k] == v for k, v in expected.items()), 'Sparkle policy')
@@ -133,7 +155,7 @@ def context(env):
         'BUNDLE_ID', 'SIGNING_TEAM_ID', 'RELEASE_TAG', 'RELEASE_ALLOW_ADHOC_SIGNING', 'CODESIGN', 'LIPO',
         'REPOPROMPT_RELEASE_BUILD_NUMBER_OVERRIDE', 'REPOPROMPT_ENABLE_SENTRY', 'REPOPROMPT_UPLOAD_SENTRY_SYMBOLS',
         'REPOPROMPT_RELEASE_ARCHS', 'REPOPROMPT_CODEX_ARCH', 'REPOPROMPT_EXPECTED_ARCHITECTURES',
-        'REPOPROMPT_CONTROL_PLANE_SCRIPTS_DIR'}), 'mixed release context')
+        'REPOPROMPT_CONTROL_PLANE_SCRIPTS_DIR', 'MAKEWORK_PRODUCT'}), 'mixed release context')
     require(env.get('SIGN_IDENTITY') == LABEL, 'identity label')
     profile = Path(env.get('REPOPROMPT_PROVISIONING_PROFILE', ''))
     require(profile.is_absolute() and not profile.is_symlink() and ROOT not in profile.resolve().parents
@@ -163,10 +185,21 @@ def check_architectures(app):
         require(output('lipo', '-archs', binary).decode().split() == [ARCHS], f'{name} architectures')
 
 
+def product_metadata(app, info, bundle):
+    """The package is this product throughout, and nothing else registers or runs from it."""
+    require({path.name for path in (app / 'Contents/MacOS').iterdir()} == {EXECUTABLE, HELPER}, 'executable inventory')
+    expected = dict(CFBundleIdentifier=bundle, CFBundleExecutable=EXECUTABLE, CFBundleName=PRODUCT, CFBundleDisplayName=PRODUCT)
+    require(all(info.get(key) == value for key, value in expected.items()), 'product names')
+    require([scheme for entry in info['CFBundleURLTypes'] for scheme in entry['CFBundleURLSchemes']] == [AGENT.url_scheme]
+            and [entry['UTTypeIdentifier'] for entry in info['UTExportedTypeDeclarations']] == [AGENT.document_type]
+            and 'NSBonjourServices' not in info, 'product registrations')
+
+
 def candidate(app):
     check_architectures(app)
     info = plistlib.loads((app / 'Contents/Info.plist').read_bytes())
     policy(info)
+    product_metadata(app, info, CANDIDATE_BUNDLE)
     require(info['RepoPromptIdentityMigrationPhase'] == 'disabled' and not info['RepoPromptSentryDSN']
             and info['RepoPromptSigningMode'] == 'release-candidate-adhoc', 'candidate markers')
     run('codesign', '--verify', '--deep', '--strict', '--all-architectures', app)
@@ -219,7 +252,8 @@ def signed(app, selected=None):
     policy(info)
     if os.environ.get('GITHUB_ACTIONS') == 'true':
         require(info['CFBundleVersion'] == build_number(), 'signed build number')
-    require(info['CFBundleIdentifier'] == BUNDLE and info['RepoPromptSigningMode'] == 'makework-developer-id'
+    product_metadata(app, info, BUNDLE)
+    require(info['RepoPromptSigningMode'] == 'makework-developer-id'
             and info['RepoPromptIdentityMigrationPhase'] == 'disabled' and not info['RepoPromptSentryDSN']
             and info['RepoPromptDebugSecureStorageBackend'] == 'keychain', 'signed app metadata')
     profile = app / 'Contents/embedded.provisionprofile'
@@ -429,10 +463,11 @@ def render_cask(directory, requested):
 
   url "https://github.com/make-work/agent/releases/download/#{{version}}/{DMG}"
   name "{PRODUCT}"
-  desc "{CASK_DESCRIPTION}"
+  desc "{PRODUCT} for Apple Silicon"
   homepage "https://github.com/make-work/agent"
 
   auto_updates true
+  conflicts_with cask: "{EARLIER_CASK}"
   depends_on arch: :arm64
 
   app "{FINAL}"
@@ -450,7 +485,7 @@ def qualify(directory, commit, stage_hash, receipt_hash):
         signed(app)
         run('xcrun', 'stapler', 'validate', app)
         run('spctl', '--assess', '--type', 'execute', '--verbose=4', app)
-        run(SCRIPTS / 'smoke_packaged_mcp_roundtrip.sh', app, 'Make Work QA', directory / MANIFEST,
+        run(SCRIPTS / 'smoke_packaged_mcp_roundtrip.sh', app, 'Make Work QA', directory / MANIFEST, product_identity.MINIBRAIN_AGENT,
             env=dict(os.environ, REPOPROMPT_EXPECTED_ARCHITECTURES=ARCHS))
     verify_return(directory, commit, stage_hash, receipt_hash)
 
@@ -462,9 +497,14 @@ if __name__ == '__main__':
     elif command == 'build-number':
         print(build_number())
     elif command == 'policy':
-        policy(plistlib.loads(Path(args[0]).read_bytes()))
+        template, product = Path(args[0]), args[1]
+        fields = dict.fromkeys(re.findall('__[A-Z0-9_]+__', template.read_text(encoding='utf-8')), 'preflight')
+        for configuration in ('release', 'debug'):
+            policy(plistlib.loads(render_info_plist(template, fields, product, configuration).encode()), product_feed(product))
     elif command == 'render-plist':
-        Path(args[1]).write_text(render_info_plist(Path(args[0]), dict(field.split('=', 1) for field in args[2:])), encoding='utf-8')
+        template, destination, product, configuration, *fields = args
+        rendered = render_info_plist(Path(template), dict(field.split('=', 1) for field in fields), product, configuration)
+        Path(destination).write_text(rendered, encoding='utf-8')
     elif command == 'context':
         context(os.environ)
         reviewed(os.environ['RELEASE_COMMIT'])

@@ -1,5 +1,6 @@
 import Foundation
 import RepoPromptAIContracts
+import RepoPromptShared
 
 /// Persisted chat mode, independent of the prompt presentation view model.
 package enum SettingsPlanActMode: String, CaseIterable, Codable {
@@ -77,6 +78,11 @@ extension GlobalSettingsStore: GlobalIgnoreSettingsProviding {
             enableHierarchicalIgnores: enableHierarchicalIgnores()
         )
     }
+}
+
+package extension GlobalSettingsStore {
+    /// Named here because the design system cannot import the product identity.
+    nonisolated static let fontScaleNotificationName = MCPFilesystemIdentity.current.fontScaleNotificationName
 }
 
 /// Retains the existing DEBUG XCTest isolation without depending on app launch wiring.

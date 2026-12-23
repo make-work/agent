@@ -2,6 +2,7 @@ import CryptoKit
 import Foundation
 import RepoPromptRemoteProtocol
 import RepoPromptSecureStorage
+import RepoPromptShared
 import Security
 
 enum RemoteGatewaySecurityError: LocalizedError {
@@ -279,7 +280,7 @@ final class RemotePairingManager {
 
     convenience init() {
         let decoder = JSONDecoder()
-        let key = "RepoPrompt.remote.desktopInstanceID"
+        let key = MCPFilesystemIdentity.current.authorityPreferenceKey("RepoPrompt.remote.desktopInstanceID")
         let desktopInstanceID: String
         if let existing = UserDefaults.standard.string(forKey: key), !existing.isEmpty {
             desktopInstanceID = existing

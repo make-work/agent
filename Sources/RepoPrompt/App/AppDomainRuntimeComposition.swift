@@ -236,12 +236,18 @@ final class AppDomainRuntimeComposition: Sendable {
         let locations = AppProfileLocations.current
         let root = locations.applicationSupportRoot
         let defaults = UserDefaults.standard
-        let customStoragePath = WorkspaceStoragePreference.customStoragePath(defaults: defaults)
-        var legacyRuntimeDefaults = Self.collectLegacyRuntimeDefaults(from: defaults)
+        let customStoragePath = WorkspaceStoragePreference.customStoragePath(
+            key: locations.identity.customStoragePreferenceKey, defaults: defaults
+        )
+        // Rollback evidence for RepoPrompt CE's own approvals. Minibrain has no earlier approvals.
+        var legacyRuntimeDefaults: [String: Data] = switch locations.identity.product {
+        case .repoPromptCE: Self.collectLegacyRuntimeDefaults(from: defaults)
+        case .minibrainAgent: [:]
+        }
         if let customStoragePath,
            let bytes = try? JSONEncoder().encode(customStoragePath)
         {
-            legacyRuntimeDefaults["GlobalCustomStorageURL"] = bytes
+            legacyRuntimeDefaults[locations.identity.customStoragePreferenceKey] = bytes
         }
         let workspaceStorageDirectory = customStoragePath.map {
             locations.customWorkspaceDirectory(selectedDirectory: URL(fileURLWithPath: $0, isDirectory: true))
@@ -256,7 +262,7 @@ final class AppDomainRuntimeComposition: Sendable {
                 temporaryDirectory: MCPFilesystemIdentity.current.temporaryRootURL(),
                 legacyRuntimeDefaults: legacyRuntimeDefaults,
                 metrics: AppDomainRuntimeMetrics.editFlowSink,
-                metadataPathPolicy: locations.identity.buildFlavor == .debug
+                metadataPathPolicy: locations.identity.isolatesState
                     ? AppMetadataPathPolicy(locations: locations, roots: [root, workspaceStorageDirectory]) : nil,
                 durableReplacementGuard: WorkspaceUnreadableDocumentBackup.durableReplacementGuard
             )

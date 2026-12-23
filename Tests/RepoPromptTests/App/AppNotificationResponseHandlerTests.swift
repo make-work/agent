@@ -1,5 +1,6 @@
 import Foundation
 @testable import RepoPromptApp
+import RepoPromptShared
 import XCTest
 
 @MainActor
@@ -53,6 +54,16 @@ final class AppNotificationResponseHandlerTests: XCTestCase {
             preferences: FakeNotificationPreferencesProvider(),
             postFeedback: { [unowned self] _, body, _ in feedback.append(body) }
         )
+    }
+
+    /// Build 67 posted notifications under the bundle identifier Minibrain now uses.
+    func testOnlyThisProductsNotificationsCarryARoute() {
+        let userInfo: [AnyHashable: Any] = ["windowID": 2]
+        let own = AppNotificationIdentifier.turnComplete(tabID: UUID())
+        XCTAssertEqual(AppNotificationResponse.ownedUserInfo(userInfo, requestIdentifier: own).count, 1)
+        let other = MCPFilesystemIdentity.current.product == .repoPromptCE ? MCPFilesystemIdentity.minibrainAgent(.release) : .repoPromptCE(.release)
+        let foreign = "\(other.notificationIdentifierPrefix)agent.turn.\(UUID().uuidString)"
+        XCTAssertTrue(AppNotificationResponse.ownedUserInfo(userInfo, requestIdentifier: foreign).isEmpty)
     }
 
     private func response(

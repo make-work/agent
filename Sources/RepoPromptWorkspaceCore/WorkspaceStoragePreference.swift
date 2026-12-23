@@ -1,6 +1,7 @@
 import Foundation
 
-/// The user's custom workspace storage location (`GlobalCustomStorageURL`), read through one seam.
+/// The user's custom workspace storage location, read through one seam. Callers name the key
+/// because each product keeps its own selection and this module cannot import the product identity.
 ///
 /// A test fixture killed before restoring this key leaves it pinned in the xctest tool's defaults,
 /// which cfprefsd keeps outside the runner's sandboxed HOME, so every later test process would adopt
@@ -10,11 +11,11 @@ import Foundation
 /// test's own fixtures set are always honored. Nothing is written or deleted. Without the runner's
 /// variables (every product launch) the stored value is used as is.
 public enum WorkspaceStoragePreference {
-    public static let key = "GlobalCustomStorageURL"
     public static let testSandboxEnvironmentKey = "REPOPROMPT_TEST_SANDBOX_ROOT"
     public static let inheritedPreferenceEnvironmentKey = "REPOPROMPT_TEST_INHERITED_STORAGE_PREFERENCE"
 
     public static func customStoragePath(
+        key: String,
         defaults: UserDefaults = .standard,
         environment: [String: String] = ProcessInfo.processInfo.environment
     ) -> String? {

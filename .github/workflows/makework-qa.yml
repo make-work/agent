@@ -24,6 +24,9 @@ jobs:
     if: github.event_name == 'workflow_dispatch' && github.repository == 'make-work/agent' && github.ref == 'refs/heads/main' && github.ref_protected
     runs-on: macos-26
     timeout-minutes: 180
+    # Chooses what this job compiles. The signing jobs take the product from the reviewed checkout.
+    env:
+      MAKEWORK_PRODUCT: minibrain-agent
     outputs:
       artifact: ${{ steps.upload.outputs.artifact-id }}
       digest: ${{ steps.stage.outputs.digest }}
@@ -50,8 +53,8 @@ jobs:
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: .build/public-release-swiftpm
-          key: makework-arm64-${{ steps.compatibility.outputs.key }}-${{ github.sha }}
-          restore-keys: makework-arm64-${{ steps.compatibility.outputs.key }}-
+          key: minibrain-agent-arm64-${{ steps.compatibility.outputs.key }}-${{ github.sha }}
+          restore-keys: minibrain-agent-arm64-${{ steps.compatibility.outputs.key }}-
       - name: Build arm64 candidate without credentials
         env:
           REPOPROMPT_RELEASE_ARCHS: arm64
@@ -310,16 +313,16 @@ jobs:
           assets="$RUNNER_TEMP/return"
           python3 -I Scripts/makework_artifact.py verify-return "$assets" "$GITHUB_SHA" "$STAGE_SHA256" "$RECEIPT_SHA256"
           tag=$(python3 -I Scripts/makework_artifact.py release-tag "$assets" "$REQUESTED_TAG")
-          python3 -I Scripts/makework_artifact.py render-cask "$assets" "$tag" > "$RUNNER_TEMP/make-work-agent.rb"
+          python3 -I Scripts/makework_artifact.py render-cask "$assets" "$tag" > "$RUNNER_TEMP/minibrain-agent.rb"
           {
-            echo '### make-work/homebrew-tap — Casks/make-work-agent.rb'
+            echo '### make-work/homebrew-tap — Casks/minibrain-agent.rb'
             echo '```ruby'
-            cat "$RUNNER_TEMP/make-work-agent.rb"
+            cat "$RUNNER_TEMP/minibrain-agent.rb"
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         with:
           name: MakeWork-Cask-${{ github.run_id }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/make-work-agent.rb
+          path: ${{ runner.temp }}/minibrain-agent.rb
           if-no-files-found: error
           retention-days: 7

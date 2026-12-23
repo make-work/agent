@@ -318,7 +318,7 @@ struct WorkspaceModel: Codable, Identifiable, Equatable {
         copy.registeredStorageRoot = nil
         let root = document.deletingLastPathComponent().deletingLastPathComponent().standardizedFileURL
         if customStoragePath == nil, root.path != AppProfileLocations.current.workspaceRoot.standardizedFileURL.path,
-           let selected = WorkspaceStoragePreference.customStoragePath(),
+           let selected = WorkspaceStoragePreference.customStoragePath(key: MCPFilesystemIdentity.current.customStoragePreferenceKey),
            root.path == AppProfileLocations.current.customWorkspaceDirectory(selectedDirectory: URL(fileURLWithPath: selected)).standardizedFileURL.path
         {
             copy.registeredStorageRoot = root

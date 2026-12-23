@@ -56,8 +56,16 @@ final class MCPConfigLease: LaunchConfigLease, @unchecked Sendable {
 
     fileprivate static func identity(atPath path: String) -> FileIdentity? {
         var info = stat()
-        guard lstat(path, &info) == 0 else { return nil }
-        return FileIdentity(
+        return lstat(path, &info) == 0 ? identity(from: info) : nil
+    }
+
+    fileprivate static func identity(ofDescriptor descriptor: Int32) -> FileIdentity? {
+        var info = stat()
+        return fstat(descriptor, &info) == 0 ? identity(from: info) : nil
+    }
+
+    private static func identity(from info: stat) -> FileIdentity {
+        FileIdentity(
             device: info.st_dev,
             inode: info.st_ino,
             owner: info.st_uid,
@@ -100,14 +108,16 @@ actor MCPConfigExportService {
     private let launchConfigDirectoryURL: URL
     private let directoryValidationRootURL: URL
     private let renderServerConfig: ServerConfigRenderer
+    private let beforeLaunchConfigHandoff: (@Sendable (URL) -> Void)?
 
     init(
         identity: MCPFilesystemIdentity = MCPConfigExportService.identity,
         fileManager: FileManager = .default,
         configDirectoryURL: URL? = nil,
         renderServerConfig: @escaping ServerConfigRenderer = {
-            try RepoPromptMCPServerConfiguration.repoPrompt.prettyPrintedWrappedSettingsJSON()
-        }
+            try RepoPromptMCPServerConfiguration.repoPrompt.requiringManagedCommand().prettyPrintedWrappedSettingsJSON()
+        },
+        beforeLaunchConfigHandoff: (@Sendable (URL) -> Void)? = nil
     ) {
         self.identity = identity
         self.fileManager = fileManager
@@ -123,6 +133,7 @@ actor MCPConfigExportService {
             directoryValidationRootURL = resolvedConfigDirectoryURL.deletingLastPathComponent()
         }
         self.renderServerConfig = renderServerConfig
+        self.beforeLaunchConfigHandoff = beforeLaunchConfigHandoff
     }
 
     /// Writes the retained config referenced by the installed Claude wrapper.
@@ -163,6 +174,9 @@ actor MCPConfigExportService {
     }
 
     private func prepareSecureDirectory(at targetURL: URL) throws {
+        // Folders above the product's own state belong to the user and other apps: they are
+        // checked, never changed.
+        let ownedRoot = configDirectoryURL.standardizedFileURL.deletingLastPathComponent()
         for directoryURL in try directoryComponents(to: targetURL) {
             if Self.directoryIdentity(atPath: directoryURL.path) == nil {
                 do {
@@ -175,11 +189,11 @@ actor MCPConfigExportService {
                     guard Self.directoryIdentity(atPath: directoryURL.path) != nil else { throw error }
                 }
             }
-            try secureExistingDirectory(at: directoryURL)
+            try secureExistingDirectory(at: directoryURL, isOwned: Self.isDescendant(directoryURL, of: ownedRoot))
         }
     }
 
-    private func secureExistingDirectory(at url: URL) throws {
+    private func secureExistingDirectory(at url: URL, isOwned: Bool) throws {
         guard let pathIdentity = Self.directoryIdentity(atPath: url.path),
               pathIdentity.fileType == mode_t(S_IFDIR),
               pathIdentity.owner == getuid()
@@ -194,8 +208,12 @@ actor MCPConfigExportService {
         defer { Darwin.close(descriptor) }
 
         guard let descriptorIdentity = Self.directoryIdentity(forDescriptor: descriptor),
-              descriptorIdentity == pathIdentity,
-              fchmod(descriptor, mode_t(0o700)) == 0,
+              descriptorIdentity == pathIdentity
+        else {
+            throw DirectorySecurityError.insecureDirectory(url.path)
+        }
+        guard isOwned else { return }
+        guard fchmod(descriptor, mode_t(0o700)) == 0,
               let securedDescriptorIdentity = Self.directoryIdentity(forDescriptor: descriptor),
               securedDescriptorIdentity.fileType == mode_t(S_IFDIR),
               securedDescriptorIdentity.owner == getuid(),
@@ -257,22 +275,22 @@ actor MCPConfigExportService {
         let flavor = identity.buildFlavor == .debug ? "D" : "R"
         let url = launchConfigDirectoryURL
             .appendingPathComponent("\(prefix)-\(flavor)-\(UUID().uuidString).json", isDirectory: false)
-        try contents.write(to: url, atomically: true, encoding: .utf8)
-        guard let createdIdentity = MCPConfigLease.identity(atPath: url.path),
-              createdIdentity.owner == getuid(),
-              createdIdentity.fileType == mode_t(S_IFREG)
-        else {
-            try? fileManager.removeItem(at: url)
-            throw CocoaError(.fileWriteUnknown)
-        }
+        let descriptor = Darwin.open(url.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        guard descriptor >= 0 else { throw CocoaError(.fileWriteUnknown) }
+        let handle = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
+        // Without an identity there is no way to tell this file from a replacement, so it stays.
+        guard let created = MCPConfigLease.identity(ofDescriptor: descriptor) else { throw CocoaError(.fileWriteUnknown) }
         do {
-            try fileManager.setAttributes([.posixPermissions: 0o400], ofItemAtPath: url.path)
-            guard MCPConfigLease.identity(atPath: url.path) == createdIdentity else {
-                throw CocoaError(.fileWriteUnknown)
-            }
-            return MCPConfigLease(url: url, fileManager: fileManager, identity: createdIdentity)
+            try handle.write(contentsOf: Data(contents.utf8))
+            beforeLaunchConfigHandoff?(url)
+            guard created.owner == getuid(),
+                  created.fileType == mode_t(S_IFREG),
+                  fchmod(descriptor, 0o400) == 0,
+                  MCPConfigLease.identity(atPath: url.path) == created
+            else { throw CocoaError(.fileWriteUnknown) }
+            return MCPConfigLease(url: url, fileManager: fileManager, identity: created)
         } catch {
-            if MCPConfigLease.identity(atPath: url.path) == createdIdentity {
+            if MCPConfigLease.identity(atPath: url.path) == created {
                 try? fileManager.removeItem(at: url)
             }
             throw error

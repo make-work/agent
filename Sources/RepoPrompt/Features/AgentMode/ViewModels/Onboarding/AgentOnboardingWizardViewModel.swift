@@ -348,11 +348,9 @@ final class AgentOnboardingWizardViewModel: ObservableObject {
     func installMCPServer(in client: String) {
         switch client {
         case "Cursor":
-            MCPIntegrationHelper.installInCursor()
-            showInstallFeedback("Cursor configured")
+            showInstallResult("Cursor configured") { try MCPIntegrationHelper.installInCursor() }
         case "VS Code":
-            MCPIntegrationHelper.installInVSCode()
-            showInstallFeedback("VS Code configured")
+            showInstallResult("VS Code configured") { try MCPIntegrationHelper.installInVSCode() }
         case "Codex CLI":
             Task { @MainActor in
                 let result = await MCPIntegrationHelper.installInCodex()
@@ -380,6 +378,15 @@ final class AgentOnboardingWizardViewModel: ObservableObject {
             }
         default:
             return
+        }
+    }
+
+    private func showInstallResult(_ success: String, of action: () throws -> Void) {
+        do {
+            try action()
+            showInstallFeedback(success)
+        } catch {
+            showInstallFeedback(error.localizedDescription, isError: true)
         }
     }
 

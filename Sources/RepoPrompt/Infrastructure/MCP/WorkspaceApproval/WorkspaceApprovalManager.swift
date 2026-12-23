@@ -9,6 +9,7 @@ import AppKit
 import Combine
 import Foundation
 import RepoPromptDomainRuntime
+import RepoPromptShared
 
 /// AppKit presenter and compatibility-policy façade for the domain mutation approval broker.
 /// Queueing, timeout, cancellation, and late-response authority are AppKit-free and runtime-owned.
@@ -25,7 +26,7 @@ public final class WorkspaceApprovalManager: ObservableObject {
     @Published public var isApprovalOverlayVisible: Bool = false
     @Published public private(set) var settings: WorkspaceApprovalSettings
 
-    private static let settingsKey = "workspace.approvalSettings"
+    private static let settingsKey = MCPFilesystemIdentity.current.authorityPreferenceKey("workspace.approvalSettings")
     private let broker = AppDomainRuntimeComposition.shared.runtime.mutationApprovalBroker
     private var requestsByID: [UUID: WorkspaceApprovalRequest] = [:]
     private var outstandingRequestIDs: Set<UUID> = []

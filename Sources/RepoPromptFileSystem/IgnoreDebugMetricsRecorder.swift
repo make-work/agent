@@ -273,7 +273,7 @@
         private static func secureDumpOutputURL() -> URL? {
             let fileManager = FileManager.default
             let directoryURL = fileManager.temporaryDirectory
-                .appendingPathComponent("com.repoprompt.ignore-metrics.\(getuid())", isDirectory: true)
+                .appendingPathComponent("com.repoprompt.ignore-metrics.\(ProcessInfo.processInfo.processName).\(getuid())", isDirectory: true)
             let directoryPath = directoryURL.path
             if fileManager.fileExists(atPath: directoryPath) {
                 guard isDirectoryAndNotSymlink(directoryURL) else { return nil }

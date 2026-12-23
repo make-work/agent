@@ -8,15 +8,15 @@ import RepoPromptTestSandboxPreflight
 import XCTest
 
 final class AppProfileLocationsTests: XCTestCase {
-    func testMakeWorkLaunchPrefersContainingAppAndPreservesDebugFallback() throws {
+    func testLaunchPrefersContainingAppAndFallsBackToItsOwnBundle() throws {
         try withFixture { directory, _ in
             let app = directory.appendingPathComponent("RepoPrompt CE.app", isDirectory: true)
             try FileManager.default.createDirectory(at: app, withIntermediateDirectories: true)
             let helper = app.appendingPathComponent("Contents/MacOS/repoprompt-mcp")
-            XCTAssertEqual(repoPromptLaunchArguments(executableURL: helper, flavor: .release), [app.path])
+            XCTAssertEqual(repoPromptLaunchArguments(executableURL: helper, identity: .repoPromptCE(.release)), [app.path])
             let standalone = directory.appendingPathComponent("bin/repoprompt-mcp")
-            XCTAssertEqual(repoPromptLaunchArguments(executableURL: standalone, flavor: .release), ["-b", "dev.minibrain.agent"])
-            XCTAssertEqual(repoPromptLaunchArguments(executableURL: standalone, flavor: .debug), ["-b", "com.repoprompt.ce.debug"])
+            XCTAssertEqual(repoPromptLaunchArguments(executableURL: standalone, identity: .repoPromptCE(.release)), ["-b", "com.repoprompt.ce"])
+            XCTAssertEqual(repoPromptLaunchArguments(executableURL: standalone, identity: .repoPromptCE(.debug)), ["-b", "com.repoprompt.ce.debug"])
         }
     }
 

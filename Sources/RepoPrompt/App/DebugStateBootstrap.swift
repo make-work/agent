@@ -5,7 +5,7 @@ import RepoPromptC
 import RepoPromptDomainRuntime
 import RepoPromptShared
 
-/// Opens the independent debug profile before app stores acquire it. Production
+/// Opens the independent RepoPrompt CE debug profile before app stores acquire it. Production
 /// is imported only into an empty profile; clean mode explicitly resets it.
 enum DebugStateBootstrap {
     static let cleanSlateArgument = "--debug-clean-slate"
@@ -51,7 +51,7 @@ enum DebugStateBootstrap {
     }
 
     @MainActor static func runIfNeeded(forceCleanSlate: Bool = false) throws {
-        guard MCPFilesystemIdentity.current.buildFlavor == .debug,
+        guard MCPFilesystemIdentity.current == .repoPromptCE(.debug),
               !AppLaunchConfiguration.isUnitTestProcess,
               !AppLaunchConfiguration.current.suppressesNonessentialLaunchSideEffects else { return }
         // If the handler cannot be installed, SIGTERM keeps its default (immediate) behavior.
@@ -93,7 +93,7 @@ enum DebugStateBootstrap {
         afterCapture: ((Int) throws -> Void)? = nil
     ) throws -> DebugStateSnapshot.Receipt {
         let startedAt = Date()
-        guard locations.identity.buildFlavor == .debug else { throw DebugStateSnapshot.Failure.unsafeDestination }
+        guard locations.identity == .repoPromptCE(.debug) else { throw DebugStateSnapshot.Failure.unsafeDestination }
         let lease = try profileLease ?? DebugProfileAccessLease.acquire(locations: locations, exclusive: true)
         defer { withExtendedLifetime(lease) {} }
         let priorData: Data

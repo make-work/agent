@@ -24,8 +24,11 @@ enum DirectHeadlessRuntimeLocationResolver {
     /// The app's selected storage directory, read where a runtime is composed. An isolated
     /// profile names its own domain because a helper's standard domain is not the app's.
     static func selectedCustomWorkspaceStoragePath(identity: MCPFilesystemIdentity) -> String? {
-        let defaults = identity.isolatesState ? UserDefaults(suiteName: identity.preferencesDomain) : UserDefaults.standard
-        return defaults?.string(forKey: "GlobalCustomStorageURL")
+        let defaults = switch identity.product {
+        case .repoPromptCE: identity.isolatesState ? UserDefaults(suiteName: identity.preferencesDomain) : UserDefaults.standard
+        case .minibrainAgent: identity.preferences
+        }
+        return defaults?.string(forKey: identity.customStoragePreferenceKey)
     }
 
     static func resolve(
@@ -36,7 +39,8 @@ enum DirectHeadlessRuntimeLocationResolver {
         customWorkspaceStoragePath: String?,
         identity: MCPFilesystemIdentity = .current
     ) throws -> DirectHeadlessRuntimeLocations {
-        let profile = sanitizedProfileIdentifier(environment["REPOPROMPT_MCP_HEADLESS_PROFILE"] ?? "default")
+        let profileName = environment["REPOPROMPT_MCP_HEADLESS_PROFILE"] ?? "default"
+        let profile = sanitizedProfileIdentifier(profileName)
         let explicitProfilePath = environment["REPOPROMPT_MCP_HEADLESS_PROFILE_DIR"]?
             .trimmingCharacters(in: .whitespacesAndNewlines)
         let usesExplicitProfileDirectory = explicitProfilePath?.isEmpty == false
@@ -51,7 +55,11 @@ enum DirectHeadlessRuntimeLocationResolver {
         let runtimeTemporaryDirectory: URL
         if let explicitProfilePath, !explicitProfilePath.isEmpty {
             let root = URL(fileURLWithPath: explicitProfilePath, isDirectory: true).standardizedFileURL
-            let profileRoot = try locations.customWorkspaceRoot(selectedDirectory: root)
+            let profileRoot = try locations.explicitProfileRoot(
+                parent: root,
+                uniqueName: profileName == "default" ? nil
+                    : (DomainPersistenceCoordinator.runtimeDirectoryName(profileIdentifier: profileName) as NSString).lastPathComponent
+            )
             let resolvedRoot = profileRoot.resolvingSymlinksInPath()
             storageDirectory = resolvedRoot
             workspaceStorageDirectory = resolvedRoot.appendingPathComponent("Workspaces", isDirectory: true)

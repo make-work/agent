@@ -160,6 +160,7 @@ enum OpenCodeIntegrationConfiguration {
     /// modes are provided by per-process overlays and are never written here.
     @discardableResult
     static func ensurePersistentMCPConfig() throws -> PersistentMCPConfigResult {
+        let configuration = try RepoPromptMCPServerConfiguration.repoPrompt.requiringManagedCommand()
         let fm = FileManager.default
         let dirURL = configDirectoryURL()
         let configURL = configURL()
@@ -178,7 +179,7 @@ enum OpenCodeIntegrationConfiguration {
         var servers = root["mcp"] as? [String: Any] ?? [:]
         let existingEntry = servers[repoPromptMCPServerName] as? [String: Any]
         let wasMCPServerAlreadyPresent = existingEntry != nil
-        servers[repoPromptMCPServerName] = mcpConfigDict()
+        servers[repoPromptMCPServerName] = mcpConfigDict(for: configuration)
         root["mcp"] = servers
 
         let newData = try JSONSerialization.data(withJSONObject: root, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes])
@@ -211,6 +212,12 @@ enum OpenCodeIntegrationConfiguration {
     /// wrote into the user's persistent `~/.config/opencode/opencode.json`.
     @discardableResult
     static func cleanupLegacyACPConfigIfNeeded(preserveExplicitMCPInstall: Bool) -> Bool {
+        // Only RepoPrompt CE ever wrote these entries, and its filenames are too broad to
+        // prove ownership from another product.
+        switch MCPFilesystemIdentity.current.product {
+        case .repoPromptCE: break
+        case .minibrainAgent: return false
+        }
         let fm = FileManager.default
         let configURL = configURL()
         guard fm.fileExists(atPath: configURL.path) else { return false }
