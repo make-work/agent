@@ -15,11 +15,11 @@ import sys
 import tempfile
 from pathlib import Path
 
-RELEASE_SOCKET_PATTERN = re.compile(r"^repoprompt-ce-[0-9]+\.sock$")
-BOUND_IDENTITY_RECORD_PREFIX = "repoprompt-ce-socket-identity-v1"
-BOUND_IDENTITY_RECORD_PATTERN = re.compile(
-    re.escape(BOUND_IDENTITY_RECORD_PREFIX).encode() + rb" ([0-9]+) ([0-9]+)\n"
-)
+import product_identity
+
+# Set by select_product. Another product's socket or ownership record never matches.
+RELEASE_SOCKET_PATTERN: re.Pattern[str]
+BOUND_IDENTITY_RECORD_PATTERN: re.Pattern[bytes]
 TEMPORARY_UNAVAILABLE = 75
 
 # Values and layouts below come from macOS <sys/proc_info.h> and
@@ -37,6 +37,14 @@ SOCKADDR_UN_PATH_OFFSET = 2
 SOCKADDR_UN_MAX_SIZE = 106
 TRANSIENT_PROCESS_ERRORS = {errno.ENOENT, errno.ESRCH}
 TRANSIENT_DESCRIPTOR_ERRORS = TRANSIENT_PROCESS_ERRORS | {errno.EBADF}
+
+
+def select_product(product: str) -> product_identity.Identity:
+    global RELEASE_SOCKET_PATTERN, BOUND_IDENTITY_RECORD_PATTERN
+    identity = product_identity.IDENTITIES[product, "release"]
+    RELEASE_SOCKET_PATTERN = re.compile(rf"^{re.escape(identity.socket_stem)}-[0-9]+\.sock$")
+    BOUND_IDENTITY_RECORD_PATTERN = re.compile(re.escape(identity.socket_record).encode() + rb" ([0-9]+) ([0-9]+)\n")
+    return identity
 
 
 class OwnershipError(RuntimeError):
@@ -643,31 +651,51 @@ def verify_owner(path: Path, expected_pid: int, expected_executable: Path) -> No
     validate_expected_process(expected_pid, expected_executable)
 
 
-def selftest() -> None:
+def selftest(product: str) -> None:
+    """One product's live listener and ownership record count. Another product's never do."""
+    others = [product_identity.IDENTITIES[other, "release"] for other in product_identity.PRODUCTS if other != product]
+    identity = select_product(product)
     with tempfile.TemporaryDirectory(prefix="rp-mcp-owner.", dir="/tmp") as temporary:
         directory = Path(temporary)
         directory.chmod(0o700)
-        listening_path = directory / "repoprompt-ce-1.sock"
-        bound_path = directory / "repoprompt-ce-2.sock"
-        listening = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        bound = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        listening_path = directory / f"{identity.socket_stem}-1.sock"
+        listeners = [listening_path, *(directory / f"{other.socket_stem}-1.sock" for other in others)]
+        sockets = [socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) for _ in range(len(listeners) + 1)]
         try:
-            listening.bind(os.fspath(listening_path))
-            listening.listen(1)
-            bound.bind(os.fspath(bound_path))
+            for listening, path in zip(sockets, listeners):
+                listening.bind(os.fspath(path))
+                listening.listen(1)
+            sockets[-1].bind(os.fspath(directory / f"{identity.socket_stem}-2.sock"))
             names = listening_release_names(os.getpid(), directory.resolve(strict=True), expected_process=True)
             if names != {listening_path.name}:
                 raise OwnershipError(
                     "macOS libproc UNIX listener self-test failed: "
                     f"expected {listening_path.name}, got {', '.join(sorted(names or set())) or 'none'}"
                 )
+            bound_identity = filesystem_identity(listening_path.lstat())
+            with ownership_lock_path(listening_path).open("w", encoding="utf-8") as lock:
+                os.fchmod(lock.fileno(), 0o600)
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                for record, valid in [(identity.socket_record, True), *((other.socket_record, False) for other in others)]:
+                    lock.seek(0)
+                    lock.truncate()
+                    lock.write(f"{record} {bound_identity[0]} {bound_identity[1]}\n")
+                    lock.flush()
+                    try:
+                        validate_bound_identity_evidence(listening_path, os.getpid(), bound_identity)
+                        accepted = True
+                    except OwnershipError:
+                        accepted = False
+                    if accepted != valid:
+                        raise OwnershipError(f"ownership record self-test failed for {record}")
         finally:
-            bound.close()
-            listening.close()
+            for opened in sockets:
+                opened.close()
 
 
 def parser() -> argparse.ArgumentParser:
     result = argparse.ArgumentParser(description=__doc__)
+    result.add_argument("--product", choices=product_identity.PRODUCTS, default=product_identity.REPOPROMPT_CE)
     subparsers = result.add_subparsers(dest="command", required=True)
     preflight_parser = subparsers.add_parser("preflight")
     preflight_parser.add_argument("directory", type=Path)
@@ -687,6 +715,7 @@ def parser() -> argparse.ArgumentParser:
 
 def main() -> int:
     arguments = parser().parse_args()
+    select_product(arguments.product)
     try:
         if arguments.command == "preflight":
             preflight(arguments.directory)
@@ -700,7 +729,7 @@ def main() -> int:
         elif arguments.command == "process-path":
             print(process_path(arguments.pid))
         elif arguments.command == "selftest":
-            selftest()
+            selftest(arguments.product)
         else:
             raise OwnershipError(f"unsupported command: {arguments.command}")
     except (OSError, OwnershipError) as error:

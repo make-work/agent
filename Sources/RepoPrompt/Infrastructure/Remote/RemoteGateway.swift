@@ -12,7 +12,7 @@ import RepoPromptShared
 /// typed application services through the snapshot and command boundaries.
 @MainActor
 final class RemoteGatewayController: NSObject, ObservableObject {
-    private static let unpairLogger = Logger(subsystem: "com.pvncher.repoprompt.ce", category: "RemoteUnpair")
+    private static let unpairLogger = Logger(subsystem: MCPFilesystemIdentity.current.logSubsystem, category: "RemoteUnpair")
 
     @Published private(set) var isRunning = false
     @Published private(set) var pairingCode: String?
@@ -63,9 +63,9 @@ final class RemoteGatewayController: NSObject, ObservableObject {
         }
     }
 
-    private static let workspaceVoiceConsentKey = "RepoPrompt.remote.workspaceVoiceOpenAIDataSharing"
-    private static let enabledKey = "RepoPrompt.remote.gatewayEnabled"
-    private static let defaultAuthorityKey = "RepoPrompt.remote.defaultAuthority"
+    private static let workspaceVoiceConsentKey = MCPFilesystemIdentity.current.authorityPreferenceKey("RepoPrompt.remote.workspaceVoiceOpenAIDataSharing")
+    private static let enabledKey = MCPFilesystemIdentity.current.authorityPreferenceKey("RepoPrompt.remote.gatewayEnabled")
+    private static let defaultAuthorityKey = MCPFilesystemIdentity.current.authorityPreferenceKey("RepoPrompt.remote.defaultAuthority")
 
     private weak var windowStatesManager: WindowStatesManager?
     // Each service owns its device's staged uploads, including quota and expiry.

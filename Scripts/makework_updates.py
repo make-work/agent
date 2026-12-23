@@ -17,6 +17,12 @@ from makework_artifact import require, ZIP, DMG, MANIFEST
 
 SOURCE, META = 'make-work/agent', 'make-work/agent-updates'
 GENESIS = 'a439da765d6a6c1ae088dadbb4cbc098988ae9bc'
+SOURCE_BRANCH, META_BRANCH, FROZEN_BRANCH = 'main', 'minibrain-agent', 'main'
+# Build 67 is the last release that shared RepoPrompt CE's identity. Its feed stays at this exact commit on
+# FROZEN_BRANCH for the copies that read it. META_BRANCH continues from the same commit with later builds.
+ANCHOR = '23751510c69178c946a8550e730da09e8ac0b6e6'
+ANCHOR_BUILD = 67
+ANCHOR_XML_SHA256 = 'cdc6ed6c81283db6483011c647ab8d859f10aa04591bea4e2fb1e7d3700d3afe'
 XML, STABLE, LIMIT = 'appcast.xml', 'stable/appcast.xml', 1 << 20
 FILES = (ZIP, DMG, MANIFEST, 'SHA256SUMS', XML)
 DOWNLOAD = f'https://github.com/{SOURCE}/releases/download/'
@@ -122,7 +128,7 @@ def read_blob(git, oid):
 def history(git, head):
     previous, feed = read_state(git, GENESIS)
     require(previous == dict(schema=1, highWater=mw.FLOOR, stable=None, pending=None) and feed is None, 'metadata genesis')
-    parent = GENESIS
+    parent, anchored = GENESIS, False
     # Each reservation consumes at least one build and permits only one closing commit.
     limit = 2 * (9999 - mw.FLOOR) + 1
     chain = git('log', '--first-parent', '--reverse', '--format=%H %P', f'--max-count={limit}', f'{GENESIS}..{head}')
@@ -143,8 +149,13 @@ def history(git, head):
             verify(xml, stable['tag'], high, stable['assets'][ZIP]['size'])
         else:
             require(pending is None and high == old_high and stable == previous['stable'] and current_feed == feed, 'invalid abandonment')
+        if sha == ANCHOR:
+            require(high == ANCHOR_BUILD and pending is None and stable is not None and stable['build'] == ANCHOR_BUILD
+                    and stable['assets'][XML]['sha256'] == ANCHOR_XML_SHA256, 'anchor release')
+            anchored = True
         previous, feed, parent = state, current_feed, sha
     require(parent == head, 'incomplete metadata history')
+    require(anchored, 'metadata history without the anchor release')
     return previous
 
 def snapshot(build, predecessor='', record=None):
@@ -153,8 +164,11 @@ def snapshot(build, predecessor='', record=None):
             return subprocess.check_output(['git', '-c', 'protocol.version=2', '-c', 'core.hooksPath=/dev/null',
                 '-c', 'http.followRedirects=false', *args], cwd=tmp, env=dict(PATH=ENV['PATH'], HOME=tmp,
                 GIT_CONFIG_NOSYSTEM='1', GIT_TERMINAL_PROMPT='0'), timeout=120)
-        git('clone', '--bare', '--single-branch', '--branch', 'main', '--no-tags', '--filter=blob:none', f'https://github.com/{META}.git', '.')
-        head = git('rev-parse', 'refs/heads/main').decode().strip()
+        # A missing branch fails here. No other branch is a substitute.
+        git('clone', '--bare', '--single-branch', '--branch', META_BRANCH, '--no-tags', '--filter=blob:none', f'https://github.com/{META}.git', '.')
+        git('fetch', '--no-tags', '--filter=blob:none', 'origin', f'refs/heads/{FROZEN_BRANCH}:refs/frozen')
+        require(git('rev-parse', 'refs/frozen').decode().strip() == ANCHOR, 'frozen metadata branch moved')
+        head = git('rev-parse', f'refs/heads/{META_BRANCH}').decode().strip()
         git('merge-base', '--is-ancestor', GENESIS, head)
         state = history(git, head)
         high, stable, pending = state['highWater'], state['stable'], state['pending']
@@ -204,12 +218,13 @@ def download(url, expected):
             sha.update(block)
         require(expected == dict(size=size, sha256=sha.hexdigest()), 'public asset')
 
-def main_ref():
-    return api('/git/ref/heads/main')['object']['sha']
+def branch_head(branch):
+    return api('/git/ref/heads/' + branch)['object']['sha']
 
 def metadata(head, state, mode, record, xml, advance):
     identity = api()
-    require(identity['full_name'] == META and type(identity['id']) is int and identity['id'] == 1504312782 and main_ref() == head, 'metadata identity or ref')
+    require(identity['full_name'] == META and type(identity['id']) is int and identity['id'] == 1504312782
+            and branch_head(META_BRANCH) == head, 'metadata identity or ref')
     if (advance and mode == 'resume') or (not advance and mode == 'new'):
         if advance:
             state.update(stable=state['pending'], pending=None)
@@ -222,8 +237,8 @@ def metadata(head, state, mode, record, xml, advance):
         tree = [dict(path=k, mode='100644', type='blob', content=v) for k,v in changes.items()]
         sha = api('/git/trees', 'POST', dict(base_tree=base, tree=tree))['sha']
         head = api('/git/commits', 'POST', dict(message='Release ' + record['tag'], tree=sha, parents=[head]))['sha']
-        api('/git/refs/heads/main', 'PATCH', dict(sha=head, force=False))
-        require(main_ref() == head and snapshot(record['build'], record['predecessor'], record)[:2] == (head, state), 'metadata readback')
+        api('/git/refs/heads/' + META_BRANCH, 'PATCH', dict(sha=head, force=False))
+        require(branch_head(META_BRANCH) == head and snapshot(record['build'], record['predecessor'], record)[:2] == (head, state), 'metadata readback')
     if not advance:
         return emit('head', head)
     for delay in (0, 5, 15, 30, 60, 120, 120):
@@ -238,7 +253,7 @@ def metadata(head, state, mode, record, xml, advance):
 
 def source(head, mode, record, paths, publish):
     tag, commit, assets = record['tag'], record['commit'], record['assets']
-    notes = ('Apple Silicon (arm64) only. Shares RepoPrompt CE Application Support state. Back up your data and avoid concurrent writers. '
+    notes = ('Apple Silicon (arm64) only. Keeps its own data, settings and command line tool, separate from RepoPrompt CE. '
              f"Licensed under Apache 2.0. Source commit {commit}. Run {record['runId']}.")
     require(api('/git/ref/heads/' + tag, missing=True) is None, 'ambiguous branch')
     ref = '/git/ref/tags/' + tag
@@ -265,7 +280,7 @@ def source(head, mode, record, paths, publish):
     if release is not None: check(release, release['draft'])
     public = release and release['draft'] is False
     require((not public or target) and (mode != 'completed' or public), 'missing public release')
-    require(public or main_ref() == commit, 'source main moved')
+    require(public or branch_head(SOURCE_BRANCH) == commit, 'source main moved')
     if not publish:
         return emit('head', head)
     if not public:
@@ -278,7 +293,7 @@ def source(head, mode, record, paths, publish):
         for name in sorted(check(api(path), True)):
             api(path + '/assets?name=' + name, 'POST', paths[name])
         require(not check(api(path), True) and snapshot(record['build'], record['predecessor'], record)[0] == head
-                and main_ref() == commit, 'draft or reservation changed')
+                and branch_head(SOURCE_BRANCH) == commit, 'draft or reservation changed')
         api(path, 'PATCH', dict(draft=False, prerelease=False))
     check_tag(api(ref))
     check(api('/releases/tags/' + tag), False)
@@ -300,7 +315,7 @@ def main(action):
     tag = mw.validate_tag(inputs.get('release_tag') or f'v{version}-b{build}-{commit[:8]}')
     if action == 'preflight':
         if release:
-            require(token and main_ref() == commit and not api('/git/ref/heads/' + tag, missing=True)
+            require(token and branch_head(SOURCE_BRANCH) == commit and not api('/git/ref/heads/' + tag, missing=True)
                     and not api('/git/ref/tags/' + tag, missing=True), 'source head or tag')
         return emit('predecessor', snapshot(build)[0] if release else '')
     directory, xml = Path(ENV['RUNNER_TEMP'])/'return', Path(ENV['RUNNER_TEMP'])/'xml'/XML

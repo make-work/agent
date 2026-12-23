@@ -2,6 +2,7 @@ import Foundation
 import OSLog
 import RepoPromptCodexProvider
 import RepoPromptRemoteProtocol
+import RepoPromptShared
 
 enum RemoteWorkspaceVoiceError: LocalizedError {
     case unavailable
@@ -119,7 +120,7 @@ final class RemoteWorkspaceVoiceService {
 extension RemoteWorkspaceVoiceService {
     @MainActor
     private final class Call {
-        private static let logger = Logger(subsystem: "com.pvncher.repoprompt.ce", category: "WorkspaceVoice")
+        private static let logger = Logger(subsystem: MCPFilesystemIdentity.current.logSubsystem, category: "WorkspaceVoice")
 
         let id: UUID
         let peerEndpointID: String

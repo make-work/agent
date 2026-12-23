@@ -23,8 +23,13 @@ public struct AppProfileLocations: Sendable {
         // Capture read-only release preferences at profile composition, not on
         // every workspace/session write. A changed selection is picked up by
         // the next runtime composition; canonical/symlink checks still run per IO.
-        protectedCustomRoots = identity.isolatesState
-            ? (releaseCustomStorageRoots ?? Self.releaseCustomRoots(identity: identity)) : []
+        // Minibrain reads other products' domains only while admitting a custom root.
+        let probesAtComposition = switch identity.product {
+        case .repoPromptCE: identity.isolatesState
+        case .minibrainAgent: false
+        }
+        protectedCustomRoots = releaseCustomStorageRoots.map { identity.isolatesState ? $0 : [] }
+            ?? (probesAtComposition ? Self.foreignCustomRoots(identity: identity) : [])
     }
 
     public static let current = AppProfileLocations(identity: .current)
@@ -45,6 +50,11 @@ public struct AppProfileLocations: Sendable {
         applicationSupportDirectory.appendingPathComponent(identity.savedPromptsRelativePath, isDirectory: true)
     }
 
+    /// Beside the state directory: archived profiles and unpublished first-run stages.
+    public var recoveryRoot: URL {
+        applicationSupportDirectory.appendingPathComponent(identity.debugRecoveryDirectoryName, isDirectory: true)
+    }
+
     public var preferencesDomain: String {
         identity.preferencesDomain
     }
@@ -58,13 +68,9 @@ public struct AppProfileLocations: Sendable {
         Self(identity: identity.releaseCounterpart, homeDirectory: homeDirectory)
     }
 
-    /// Read-only legacy sources are never a fallback write destination.
+    /// Read-only sources and other products' state are never a fallback write destination.
     public var releaseStateRoots: [URL] {
-        let release = releaseCounterpart
-        return [
-            release.applicationSupportRoot,
-            release.savedPromptsRoot
-        ]
+        identity.protectedStateRelativePaths.map { applicationSupportDirectory.appendingPathComponent($0, isDirectory: true) }
     }
 
     public func validateWritableRoot(_ url: URL, additionalReleaseRoots: [URL] = []) throws {
@@ -82,13 +88,22 @@ public struct AppProfileLocations: Sendable {
     }
 
     private func validateProtectedPath(_ url: URL, additionalReleaseRoots: [URL], rejectAncestors: Bool) throws {
-        let canonical = try Self.canonicalURL(url)
-        for source in releaseStateRoots + additionalReleaseRoots {
-            let protected = try Self.canonicalURL(source)
-            if Self.contains(protected, canonical) || (rejectAncestors && Self.contains(canonical, protected)) {
-                throw ProfileLocationError.releaseAlias(url.path)
-            }
+        try validateProtectedPath(
+            url, ProfilePathIdentity(url),
+            protected: protectedPathIdentities(additionalReleaseRoots: additionalReleaseRoots), rejectAncestors: rejectAncestors
+        )
+    }
+
+    private func validateProtectedPath(_ url: URL, _ candidate: ProfilePathIdentity, protected: [ProfilePathIdentity], rejectAncestors: Bool) throws {
+        guard !protected.contains(where: { $0.contains(candidate) || (rejectAncestors && candidate.contains($0)) }) else {
+            throw ProfileLocationError.releaseAlias(url.path)
         }
+    }
+
+    private func protectedPathIdentities(additionalReleaseRoots: [URL]) throws -> [ProfilePathIdentity] {
+        let applicationSupport = try ProfilePathIdentity(applicationSupportDirectory)
+        return try identity.protectedStateRelativePaths.map(applicationSupport.appending)
+            + additionalReleaseRoots.map { try ProfilePathIdentity($0) }
     }
 
     /// Read-only guard for paths outside debug-owned metadata roots: refuses any path
@@ -109,11 +124,13 @@ public struct AppProfileLocations: Sendable {
         try validateDirectory(root)
         // The containment parent is not itself the mutation target. A safe sibling
         // file/directory can share an ancestor with production (for example temp HOME).
-        try validateProtectedPath(root, additionalReleaseRoots: protectedCustomRoots, rejectAncestors: false)
-        try validateProtectedPath(url, additionalReleaseRoots: protectedCustomRoots, rejectAncestors: true)
+        let protected = try protectedPathIdentities(additionalReleaseRoots: protectedCustomRoots)
+        let rootIdentity = try ProfilePathIdentity(root)
+        let targetIdentity = try ProfilePathIdentity(url)
+        try validateProtectedPath(root, rootIdentity, protected: protected, rejectAncestors: false)
+        try validateProtectedPath(url, targetIdentity, protected: protected, rejectAncestors: true)
         let target = url.standardizedFileURL
-        let canonicalRoot = try Self.canonicalURL(root)
-        guard Self.contains(root.standardizedFileURL, target), try Self.contains(canonicalRoot, Self.canonicalURL(target)) else {
+        guard target.pathComponents.starts(with: root.standardizedFileURL.pathComponents), rootIdentity.contains(targetIdentity) else {
             throw ProfileLocationError.outsideOwnedRoot(url.path)
         }
         var component = target
@@ -145,10 +162,62 @@ public struct AppProfileLocations: Sendable {
             ? selectedDirectory : selectedDirectory.appendingPathComponent(name, isDirectory: true)
     }
 
+    /// Reopens a selection. Minibrain also requires proof that this profile created the directory.
     public func customWorkspaceRoot(selectedDirectory: URL) throws -> URL {
         let root = customWorkspaceDirectory(selectedDirectory: selectedDirectory)
         try validateWritableRoot(root, additionalReleaseRoots: protectedCustomRoots)
+        switch identity.product {
+        case .repoPromptCE: break
+        case .minibrainAgent: try requireOwnershipStamp(in: root)
+        }
         return root
+    }
+
+    /// Accepts a new selection from the user. For Minibrain this is the one place that reads where
+    /// other products keep custom storage, only to refuse those locations.
+    public func admitCustomWorkspaceRoot(selectedDirectory: URL) throws -> URL {
+        switch identity.product {
+        case .repoPromptCE: return try customWorkspaceRoot(selectedDirectory: selectedDirectory)
+        case .minibrainAgent: break
+        }
+        let root = customWorkspaceDirectory(selectedDirectory: selectedDirectory)
+        try validateWritableRoot(root, additionalReleaseRoots: protectedCustomRoots + Self.foreignCustomRoots(identity: identity))
+        let candidate = try ProfilePathIdentity(root)
+        guard candidate.isOnLocalVolume else { throw ProfileLocationError.notLocal(root.path) }
+        let ownState = try ProfilePathIdentity(applicationSupportRoot)
+        guard !ownState.contains(candidate), !candidate.contains(ownState) else { throw ProfileLocationError.invalidRoot(root.path) }
+
+        let receipt = try MinibrainProfileReceipt.requireReady(in: applicationSupportRoot, domain: preferencesDomain)
+        let contents = try? FileManager.default.contentsOfDirectory(atPath: root.path)
+        if contents?.isEmpty == false {
+            try requireOwnershipStamp(in: root)
+        } else {
+            try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+            try validateWritableRoot(root)
+            try receipt.create(in: root)
+        }
+        return root
+    }
+
+    /// An explicit headless profile owns one product- and flavor-named child of the given parent.
+    /// The digest keeps names that sanitize alike from sharing state.
+    public func explicitProfileRoot(parent: URL, uniqueName: String?) throws -> URL {
+        switch identity.product {
+        case .repoPromptCE: return try customWorkspaceRoot(selectedDirectory: parent)
+        case .minibrainAgent: break
+        }
+        let container = uniqueName.map { parent.appendingPathComponent($0, isDirectory: true) } ?? parent
+        let root = customWorkspaceDirectory(selectedDirectory: container)
+        try validateWritableRoot(root, additionalReleaseRoots: protectedCustomRoots + [applicationSupportRoot])
+        return root
+    }
+
+    private func requireOwnershipStamp(in root: URL) throws {
+        let profile = try MinibrainProfileReceipt.requireReady(in: applicationSupportRoot, domain: preferencesDomain)
+        guard let stamp = try MinibrainProfileReceipt.load(from: root, domain: preferencesDomain) else {
+            throw ProfileLocationError.unavailable(root.path)
+        }
+        guard stamp.transactionID == profile.transactionID else { throw ProfileLocationError.outsideOwnedRoot(root.path) }
     }
 
     /// Persisted/imported absolute custom references cannot opt out of the
@@ -161,42 +230,20 @@ public struct AppProfileLocations: Sendable {
         try validateMetadataFile(url)
     }
 
-    private static func releaseCustomRoots(identity: MCPFilesystemIdentity) -> [URL] {
-        identity.protectedPreferencesDomains.compactMap { domain in
-            guard let path = UserDefaults.standard.persistentDomain(forName: domain)?["GlobalCustomStorageURL"] as? String,
-                  !path.isEmpty else { return nil }
+    static func foreignCustomRoots(
+        identity: MCPFilesystemIdentity,
+        selection: (_ domain: String, _ key: String) -> Any? = { UserDefaults.standard.persistentDomain(forName: $0)?[$1] }
+    ) -> [URL] {
+        identity.protectedCustomStorageSelections.compactMap { domain, key in
+            guard let path = selection(domain, key) as? String, !path.isEmpty else { return nil }
             return URL(fileURLWithPath: path, isDirectory: true)
         }
-    }
-
-    /// Foundation does not reliably resolve an existing symlink parent when
-    /// the final child is absent. Resolve the nearest existing ancestor first.
-    private static func canonicalURL(_ url: URL) throws -> URL {
-        var existing = url.standardizedFileURL
-        var missing: [String] = []
-        var status = stat()
-        while lstat(existing.path, &status) != 0 {
-            guard errno == ENOENT else { throw ProfileLocationError.unavailable(existing.path) }
-            missing.append(existing.lastPathComponent)
-            guard existing.path != "/" else { throw ProfileLocationError.invalidRoot(url.path) }
-            existing.deleteLastPathComponent()
-        }
-        var canonical = existing.resolvingSymlinksInPath()
-        for component in missing.reversed() {
-            canonical.appendPathComponent(component)
-        }
-        return canonical.standardizedFileURL
-    }
-
-    private static func contains(_ root: URL, _ child: URL) -> Bool {
-        let components = root.pathComponents
-        return child.pathComponents.starts(with: components)
     }
 }
 
 public enum ProfileLocationError: Error, Equatable, LocalizedError {
     case invalidRoot(String), notDirectory(String), unavailable(String)
-    case releaseAlias(String), outsideOwnedRoot(String), symlink(String)
+    case releaseAlias(String), outsideOwnedRoot(String), symlink(String), notLocal(String)
     public var errorDescription: String? {
         "Application profile location rejected: \(self). No alternate profile will be used."
     }
@@ -228,13 +275,18 @@ public final class AppMetadataPathPolicy: @unchecked Sendable {
         }
     }
 
-    /// Called before a headless runtime opens the default shared debug profile.
+    /// Called before a headless runtime opens the default shared profile. Setup belongs to the app,
+    /// so a Minibrain profile without a ready receipt stays closed here.
     /// The policy is retained by runtime configuration for the lifetime of its stores.
     public func acquireProfileAccess() throws {
         guard locations.identity.isolatesState,
               roots.contains(where: { $0.standardizedFileURL.pathComponents.starts(with: locations.applicationSupportRoot.standardizedFileURL.pathComponents) }) else { return }
         try lock.withLock {
-            if profileLease == nil { profileLease = try DebugProfileAccessLease.acquire(locations: locations, exclusive: false) }
+            guard profileLease == nil else { return }
+            profileLease = switch locations.identity.product {
+            case .repoPromptCE: try DebugProfileAccessLease.acquire(locations: locations, exclusive: false)
+            case .minibrainAgent: try MinibrainProfileAdmission.joinReady(locations)
+            }
         }
     }
 

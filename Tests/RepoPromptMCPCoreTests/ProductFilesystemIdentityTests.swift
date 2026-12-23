@@ -11,7 +11,26 @@ import XCTest
 final class ProductFilesystemIdentityTests: XCTestCase {
     private let release = MCPFilesystemIdentity.repoPromptCE(.release)
     private let debug = MCPFilesystemIdentity.repoPromptCE(.debug)
+    private let minibrain = MCPFilesystemIdentity.minibrainAgent(.release)
+    private let minibrainDebug = MCPFilesystemIdentity.minibrainAgent(.debug)
     private let home = URL(fileURLWithPath: "/Users/golden", isDirectory: true)
+
+    /// The compiled selection. Everything below it takes an explicit identity and proves nothing
+    /// about which product a build contains.
+    func testCurrentIsTheProductThisBuildWasCompiledFor() {
+        #if MINIBRAIN_AGENT && DEBUG
+            let (expected, command) = (minibrainDebug, "minibrain-agent-debug")
+        #elseif MINIBRAIN_AGENT
+            let (expected, command) = (minibrain, "minibrain-agent")
+        #elseif DEBUG
+            let (expected, command) = (debug, "rpce-cli-debug")
+        #else
+            let (expected, command) = (release, "rpce-cli")
+        #endif
+        XCTAssertEqual(MCPFilesystemIdentity.current, expected)
+        XCTAssertEqual(MCPFilesystemIdentity.current.pathCLICommandName, command)
+        XCTAssertEqual(AppProfileLocations.current.identity, expected)
+    }
 
     func testFlavorSpecificNames() {
         let rows: [(name: KeyPath<MCPFilesystemIdentity, String>, release: String, debug: String)] = [
@@ -82,18 +101,155 @@ final class ProductFilesystemIdentityTests: XCTestCase {
         }
     }
 
-    /// The distributed Make Work app is signed as `dev.minibrain.agent` but keeps CE's runtime names.
-    func testCurrentMakeWorkDistributionSharesReleaseNames() {
-        XCTAssertEqual(release.launchBundleIdentifier, "dev.minibrain.agent")
+    /// RepoPrompt CE launches and protects only RepoPrompt CE.
+    func testRepoPromptCENeverNamesAnotherProduct() {
+        XCTAssertEqual(release.launchBundleIdentifier, "com.repoprompt.ce")
         XCTAssertEqual(debug.launchBundleIdentifier, "com.repoprompt.ce.debug")
-        XCTAssertEqual(
-            debug.protectedPreferencesDomains,
-            ["com.pvncher.repoprompt.ce", "com.repoprompt.ce", "dev.minibrain.agent"]
-        )
+        XCTAssertEqual(debug.protectedCustomStorageSelections.map(\.domain), ["com.pvncher.repoprompt.ce", "com.repoprompt.ce"])
+        XCTAssertEqual(Set(debug.protectedCustomStorageSelections.map(\.key)), ["GlobalCustomStorageURL"])
+        XCTAssertEqual(release.customStoragePreferenceKey, "GlobalCustomStorageURL")
+        XCTAssertEqual(release.authorityPreferenceKey("agentModeAutoEditEnabled"), "agentModeAutoEditEnabled")
+        XCTAssertTrue(release.appliesEditsWithoutReviewByDefault)
+        XCTAssertEqual(debug.protectedStateRelativePaths, ["RepoPrompt CE", "com.pvncher.repoprompt"])
         XCTAssertEqual(
             repoPromptLaunchArguments(executableURL: URL(fileURLWithPath: "/usr/local/bin/rpce-cli"), identity: release),
-            ["-b", "dev.minibrain.agent"]
+            ["-b", "com.repoprompt.ce"]
         )
+    }
+
+    func testMinibrainNames() {
+        let rows: [(name: KeyPath<MCPFilesystemIdentity, String>, release: String, debug: String)] = [
+            (\.productDisplayName, "Minibrain Agent", "Minibrain Agent Debug"),
+            (\.shortDisplayName, "Minibrain Agent", "Minibrain Agent Debug"),
+            (\.preferencesDomain, "dev.minibrain.agent", "dev.minibrain.agent.debug"),
+            (\.launchBundleIdentifier, "dev.minibrain.agent", "dev.minibrain.agent.debug"),
+            (\.appExecutableName, "MinibrainAgent", "MinibrainAgentDebug"),
+            (\.customStoragePreferenceKey, "MinibrainCustomStorageURL", "MinibrainCustomStorageURL"),
+            (\.applicationSupportDirectoryName, "Minibrain Agent", "Minibrain Agent Debug"),
+            (\.applicationStateDirectoryName, "Minibrain Agent", "Minibrain Agent Debug"),
+            (\.savedPromptsRelativePath, "Minibrain Agent/SavedPrompts", "Minibrain Agent Debug/SavedPrompts"),
+            (\.userDataBackupDirectoryName, "Minibrain-Agent-Backup", "Minibrain-Agent-Debug-Backup"),
+            (\.deviceIdentityRelativePath, "Minibrain Agent/MCP/device-id", "Minibrain Agent Debug/MCP/device-id"),
+            (\.overseerProfileName, "minibrain-agent-release-overseer-v1", "minibrain-agent-debug-overseer-v1"),
+            (\.debugSeedLockFileName, ".minibrain-agent-profile.lock", ".minibrain-agent-debug-seed.lock"),
+            (\.debugRecoveryDirectoryName, "Minibrain Agent Recovery", "Minibrain Agent Debug Recovery"),
+            (\.oracleRetentionDirectoryPrefix, "mba-oracle-retention-", "mba-oracle-retention-"),
+            (\.codexStateRelativePath, "Minibrain Agent/Codex", "Minibrain Agent Debug/Codex"),
+            (\.codexProjectionManifestFileName, ".minibrain-agents-projection.json", ".minibrain-agents-projection.json"),
+            (\.socketDirectoryName, "minibrain-agent-mcp", "minibrain-agent-mcp-d"),
+            (\.bootstrapSocketName, "minibrain-agent-7.sock", "minibrain-agent-D-7.sock"),
+            (\.socketOwnershipRecordPrefix, "minibrain-agent-socket-identity-v1", "minibrain-agent-debug-socket-identity-v1"),
+            (\.externalEventsDirectoryName, "MCPEvents-MBA-7", "MCPEvents-MBA-D-7"),
+            (\.killSignalsDirectoryName, "MCPKillSignals-MBA-7", "MCPKillSignals-MBA-D-7"),
+            (\.stableWrapperConfigFileName, "discovery.json", "discovery_debug.json"),
+            (\.networkConfigFileName, "mcp-config.json", "mcp-config_debug.json"),
+            (\.routingStateFileName, "mcp-routing.json", "mcp-routing_debug.json"),
+            (\.userSpaceCLIDirectoryName, ".minibrain/bin", ".minibrain-debug/bin"),
+            (\.userSpaceCLIFileName, "minibrain-agent", "minibrain-agent-debug"),
+            (\.pathCLICommandName, "minibrain-agent", "minibrain-agent-debug"),
+            (\.documentedCLICommandName, "minibrain-agent", "minibrain-agent-debug"),
+            (\.cliClientNamePrefix, "Minibrain Agent CLI", "Minibrain Agent Debug CLI"),
+            (\.claudeWrapperCommandName, "claude-minibrain-agent", "claude-minibrain-agent-debug"),
+            (\.claudeWrapperLabel, "claude-minibrain-agent", "claude-minibrain-agent-debug"),
+            (\.claudeWrapperTemporaryPrefix, "claude-mba-", "claude-mba-"),
+            (\.mcpServerName, "MinibrainAgent", "MinibrainAgentDebug"),
+            (\.grokRuntimeServerName, "MinibrainAgentGrokRuntime", "MinibrainAgentDebugGrokRuntime"),
+            (\.mcpToolNamespace, "mcp__MinibrainAgent", "mcp__MinibrainAgentDebug"),
+            (\.cursorInstallName, "MinibrainAgent", "MinibrainAgentDebug"),
+            (\.workflowCommandPrefix, "mba-", "mba-debug-"),
+            (\.managedSkillKeyPrefix, "minibrain_agent_", "minibrain_agent_debug_"),
+            (\.openCodeModePrefix, "minibrain_agent_", "minibrain_agent_debug_"),
+            (\.providerScratchDirectoryPrefix, "MinibrainAgent", "MinibrainAgentDebug"),
+            (\.discoveryScratchDirectoryName, "Minibrain Agent/Discover", "Minibrain Agent Debug/Discover"),
+            (\.headlessChildDirectoryPrefix, "mb-h-", "mbd-h-"),
+            (\.headlessReadSlotDirectoryName, "minibrain-agent-headless-file-reads", "minibrain-agent-debug-headless-file-reads"),
+            (\.urlScheme, "minibrain-agent", "minibrain-agent-debug"),
+            (\.spotlightItemPrefix, "mba-spotlight.v1.", "mba-debug-spotlight.v1."),
+            (\.spotlightDomainSuffix, "b15.open-windows", "b15.open-windows"),
+            (\.notificationIdentifierPrefix, "mba-b15.", "mba-debug-b15."),
+            (\.fontScaleNotificationName, "dev.minibrain.agent.fontScaleDidChange", "dev.minibrain.agent.debug.fontScaleDidChange"),
+            (\.logSubsystem, "dev.minibrain.agent", "dev.minibrain.agent.debug"),
+            (\.worktreeContainerDirectoryName, ".minibrain-worktrees", ".minibrain-debug-worktrees"),
+            (\.worktreeNamePrefix, "mba", "mba-debug"),
+            (\.worktreeMutexDirectoryName, "minibrain-agent-mutex", "minibrain-agent-debug-mutex")
+        ]
+        for row in rows {
+            XCTAssertEqual(minibrain[keyPath: row.name], row.release)
+            XCTAssertEqual(minibrainDebug[keyPath: row.name], row.debug)
+        }
+        for identity in [minibrain, minibrainDebug] {
+            XCTAssertTrue(identity.isolatesState)
+            XCTAssertFalse(identity.appliesEditsWithoutReviewByDefault)
+            XCTAssertEqual(identity.authorityPreferenceKey("agentModeAutoEditEnabled"), "b15.agentModeAutoEditEnabled")
+            // Minibrain answers no links, commands or configuration another product created.
+            XCTAssertEqual(identity.legacyURLSchemes, [])
+            XCTAssertEqual(identity.legacyOpenCodeCommandNames, [])
+            XCTAssertEqual(identity.legacyOpenCodeInstallDirectories, [])
+        }
+    }
+
+    func testMinibrainProtectsEveryOtherProfile() {
+        let shared = ["RepoPrompt CE", "RepoPrompt CE Debug", "RepoPrompt CE Debug Recovery", "com.pvncher.repoprompt", "com.repoprompt"]
+        XCTAssertEqual(minibrain.protectedStateRelativePaths, shared + ["Minibrain Agent Debug", "Minibrain Agent Debug Recovery"])
+        XCTAssertEqual(minibrainDebug.protectedStateRelativePaths, shared + ["Minibrain Agent", "Minibrain Agent Recovery"])
+        func selections(_ identity: MCPFilesystemIdentity) -> [String] {
+            identity.protectedCustomStorageSelections.map { "\($0.domain) \($0.key)" }
+        }
+        // Build 67 kept RepoPrompt CE's own selection in the domain Minibrain now uses.
+        let foreign = ["com.pvncher.repoprompt.ce", "com.repoprompt.ce", "com.repoprompt.ce.debug", "dev.minibrain.agent"]
+            .map { "\($0) GlobalCustomStorageURL" }
+        XCTAssertEqual(selections(minibrain), foreign + ["dev.minibrain.agent.debug MinibrainCustomStorageURL"])
+        XCTAssertEqual(selections(minibrainDebug), foreign + ["dev.minibrain.agent MinibrainCustomStorageURL"])
+    }
+
+    /// Builds up to 67 were signed as `dev.minibrain.agent` but ran as RepoPrompt CE release. That
+    /// combination exists only in installed copies, and neither product may resolve to it again.
+    func testNoProductKeepsTheEarlierMixedIdentity() {
+        for identity in [release, debug, minibrain, minibrainDebug] {
+            let isMinibrain = identity.launchBundleIdentifier.hasPrefix("dev.minibrain.agent")
+            XCTAssertEqual(isMinibrain, identity.preferencesDomain.hasPrefix("dev.minibrain.agent"))
+            XCTAssertEqual(isMinibrain, identity.applicationStateDirectoryName.hasPrefix("Minibrain Agent"))
+            XCTAssertEqual(isMinibrain, identity.bootstrapSocketName.hasPrefix("minibrain-agent"))
+        }
+    }
+
+    /// `sun_path` holds 104 bytes including the terminator. The longest user ID leaves room to spare,
+    /// with `/private/tmp` as the resolved form.
+    func testSocketPathsFitEveryUserID() {
+        for (identity, count) in [(release, 54), (debug, 56), (minibrain, 58), (minibrainDebug, 62)] {
+            let path = identity.bootstrapSocketURL(userID: .max).path
+            XCTAssertEqual(path.utf8.count, count)
+            XCTAssertLessThanOrEqual("/private\(path)".utf8.count, 103)
+        }
+        for (identity, count) in [(minibrain, 49), (minibrainDebug, 50)] {
+            let path = "/tmp/\(identity.headlessChildDirectoryPrefix)\(uid_t.max)-01234567/c-0123456789AB.sock"
+            XCTAssertEqual(path.utf8.count, count)
+        }
+    }
+
+    func testSocketPathLimitIs103Bytes() async throws {
+        // Two bytes per letter, so a character count would accept a path that does not fit.
+        for letter in ["a", "ß"] {
+            for (length, fits) in [(103, true), (104, false)] {
+                let base = "/tmp/mb-test-\(UUID().uuidString.prefix(8))"
+                let socketName = "/c-0123456789AB.sock"
+                let padding = length - base.utf8.count - socketName.utf8.count
+                let directory = base + String(repeating: letter, count: padding / letter.utf8.count)
+                    + String(repeating: "b", count: padding % letter.utf8.count)
+                defer { try? FileManager.default.removeItem(atPath: directory) }
+                let endpoint = DirectHeadlessChildEndpoint(
+                    directory: URL(fileURLWithPath: directory, isDirectory: true), logger: log
+                )
+                XCTAssertEqual(endpoint.socketURL.path.utf8.count, length)
+                do {
+                    try await endpoint.start { _, _, _ in }
+                    XCTAssertTrue(fits, "\(letter) \(length)")
+                } catch DirectHeadlessChildEndpoint.EndpointError.pathTooLong {
+                    XCTAssertFalse(fits, "\(letter) \(length)")
+                }
+                await endpoint.stop()
+            }
+        }
     }
 
     func testDerivedIdentitiesKeepProductAndProtocol() {
@@ -153,12 +309,13 @@ final class ProductFilesystemIdentityTests: XCTestCase {
     }
 
     func testGeneratedIntegrationsKeepPublishedNames() throws {
+        let identity = MCPFilesystemIdentity.current
         XCTAssertEqual(
             try RepoPromptMCPServerConfiguration(command: "/bin/helper", args: ["--flag"]).prettyPrintedWrappedSettingsJSON(),
             """
             {
               "mcpServers" : {
-                "RepoPromptCE" : {
+                "\(identity.mcpServerName)" : {
                   "args" : [
                     "--flag"
                   ],
@@ -169,17 +326,18 @@ final class ProductFilesystemIdentityTests: XCTestCase {
             """
         )
         XCTAssertEqual(RepoPromptWorkflowID.allCases.map(\.commandName).sorted(), [
-            "rp-build", "rp-deep-plan", "rp-investigate", "rp-optimize", "rp-oracle-export",
-            "rp-orchestrate", "rp-refactor", "rp-reminder", "rp-review"
-        ])
+            "build", "deep-plan", "investigate", "optimize", "oracle-export", "orchestrate", "refactor", "reminder", "review"
+        ].map { identity.workflowCommandPrefix + $0 })
         let skill = RepoPromptWorkflowPrompts.render(id: .reminder, variant: .cli)
         XCTAssertEqual(skill.split(separator: "\n").prefix(7).map(String.init), [
-            "---", "name: \"rp-reminder\"", "description: \"Reminder to use rpce-cli\"", "repoprompt_managed: true",
-            "repoprompt_skills_version: \(RepoPromptWorkflowPrompts.skillsVersion)", "repoprompt_variant: cli", "---"
+            "---", "name: \"\(identity.workflowCommandPrefix)reminder\"",
+            "description: \"Reminder to use \(identity.documentedCLICommandName)\"", "\(identity.managedSkillKeyPrefix)managed: true",
+            "\(identity.managedSkillKeyPrefix)skills_version: \(RepoPromptWorkflowPrompts.skillsVersion)",
+            "\(identity.managedSkillKeyPrefix)variant: cli", "---"
         ])
         XCTAssertEqual(
             GitWorktreeDefaultPathPlanner.defaultContainer(forMainWorktreeRoot: URL(fileURLWithPath: "/src/app", isDirectory: true)).path,
-            "/src/.repoprompt-worktrees/app"
+            "/src/\(identity.worktreeContainerDirectoryName)/app"
         )
     }
 }

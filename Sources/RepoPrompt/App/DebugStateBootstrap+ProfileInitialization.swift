@@ -26,7 +26,7 @@ extension DebugStateBootstrap {
         preferenceSourceURL: URL? = nil,
         cancellation: DebugStateSnapshot.Cancellation? = nil
     ) throws -> Preparation {
-        guard locations.identity.buildFlavor == .debug else { throw DebugStateSnapshot.Failure.unsafeDestination }
+        guard locations.identity == .repoPromptCE(.debug) else { throw DebugStateSnapshot.Failure.unsafeDestination }
         try cancellation?.check()
         let preferenceDirectory = locations.homeDirectory.appendingPathComponent("Library/Preferences")
         let previousPreferencesURL = preferenceDirectory.appendingPathComponent(locations.preferencesDomain + ".plist")

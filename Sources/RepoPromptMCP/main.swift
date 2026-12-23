@@ -19,6 +19,9 @@ signal(SIGPIPE, SIG_IGN)
 /// Parse CLI mode
 let mode = parseCLIMode()
 
+/// Held until the process exits.
+let profileAdmission = admitMCPCLIProcess()
+
 if case let .operatorPresence(validArguments) = mode {
     await exit(OperatorPresenceCLI.run(validArguments: validArguments))
 }

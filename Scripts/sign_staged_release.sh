@@ -61,6 +61,8 @@ else
 fi
 IDENTITY_MIGRATION_TARGET_REQUIREMENT="$EXPECTED_MIGRATION_ANCHOR_REQUIREMENT"
 APP_BUNDLE="$ROOT_DIR/.build/release/$APP_NAME.app"
+APP_EXECUTABLE="$APP_NAME"
+(( ! makework )) || APP_EXECUTABLE=MinibrainAgent
 STAGED_SPARKLE_FRAMEWORK="$APP_BUNDLE/Contents/Frameworks/Sparkle.framework"
 CODEX_BUNDLE="$APP_BUNDLE/Contents/Resources/BundledRuntimes/Codex"
 ARTIFACT_MANIFEST="$ROOT_DIR/.build/release/$APP_NAME-artifact-manifest.json"
@@ -236,7 +238,7 @@ if (( makework )); then
 else
     sign_path "$APP_BUNDLE/Contents/MacOS/repoprompt-mcp"
 fi
-sign_path "$APP_BUNDLE/Contents/MacOS/$APP_NAME"
+sign_path "$APP_BUNDLE/Contents/MacOS/$APP_EXECUTABLE"
 sign_path "$APP_BUNDLE" --entitlements "$app_entitlements"
 codesign --verify --deep --strict --verbose=2 "$APP_BUNDLE"
 python3 "$SCRIPT_DIR/embedded_provisioning_profile.py" validate \

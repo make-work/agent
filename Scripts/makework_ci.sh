@@ -15,7 +15,7 @@ notary-status)
     ;;
 *) exit 1 ;;
 esac
-app="$RUNNER_TEMP/RepoPrompt CE.app"
+app="$RUNNER_TEMP/Minibrain Agent.app"
 private=$(mktemp -d "$RUNNER_TEMP/makework.XXXXXXXX")
 keychain="$private/signing.keychain-db"
 restore=0

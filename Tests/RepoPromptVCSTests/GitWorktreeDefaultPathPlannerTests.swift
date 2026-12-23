@@ -3,6 +3,17 @@ import RepoPromptVCS
 import XCTest
 
 final class GitWorktreeDefaultPathPlannerTests: XCTestCase {
+    #if MINIBRAIN_AGENT && DEBUG
+        private let container = ".minibrain-debug-worktrees"
+        private let namePrefix = "mba-debug"
+    #elseif MINIBRAIN_AGENT
+        private let container = ".minibrain-worktrees"
+        private let namePrefix = "mba"
+    #else
+        private let container = ".repoprompt-worktrees"
+        private let namePrefix = "rp"
+    #endif
+
     private var tempRoot: URL!
 
     override func setUpWithError() throws {
@@ -34,13 +45,13 @@ final class GitWorktreeDefaultPathPlannerTests: XCTestCase {
         ))
 
         let expectedContainer = tempRoot
-            .appendingPathComponent(".repoprompt-worktrees", isDirectory: true)
+            .appendingPathComponent(container, isDirectory: true)
             .appendingPathComponent("repo", isDirectory: true)
             .standardizedFileURL
         XCTAssertEqual(plan.appManagedContainer, expectedContainer)
         XCTAssertTrue(plan.path.path.hasPrefix(expectedContainer.path + "/"))
-        XCTAssertTrue(plan.path.lastPathComponent.hasPrefix("rp-worktree-worktree-"))
-        XCTAssertEqual(plan.branch, "rp/worktree/20260122-worktree")
+        XCTAssertTrue(plan.path.lastPathComponent.hasPrefix("\(namePrefix)-worktree-worktree-"))
+        XCTAssertEqual(plan.branch, "\(namePrefix)/worktree/20260122-worktree")
         XCTAssertEqual(plan.createRequest.mainWorktreeRoot, mainRoot.standardizedFileURL)
         XCTAssertEqual(plan.createRequest.appManagedContainer, expectedContainer)
         XCTAssertFalse(plan.createRequest.allowExternalPath)
@@ -71,8 +82,8 @@ final class GitWorktreeDefaultPathPlannerTests: XCTestCase {
             purpose: .agentStart(sessionID: "ABCDEF1234567890")
         ))
 
-        XCTAssertEqual(plan.branch, "rp/agent/abcdef12-feature-long-branch-name")
-        XCTAssertTrue(plan.path.lastPathComponent.hasPrefix("rp-agent-abcdef12-feature-long-branch-name"))
+        XCTAssertEqual(plan.branch, "\(namePrefix)/agent/abcdef12-feature-long-branch-name")
+        XCTAssertTrue(plan.path.lastPathComponent.hasPrefix("\(namePrefix)-agent-abcdef12-feature-long-branch-name"))
         XCTAssertTrue(plan.createRequest.cloneTrackedCheckout)
     }
 

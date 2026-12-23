@@ -170,10 +170,16 @@ package final class IdentityTransitionDiagnostics: @unchecked Sendable {
     }
 
     /// SecureStorage names its own ledger directory because it cannot import the product identity.
-    /// `Scripts/test_minibrain_identity.py` ties the value to that owner.
-    private static let applicationSupportDirectoryName = "RepoPrompt CE"
+    /// `Scripts/test_minibrain_identity.py` ties the values to that owner.
+    static func applicationSupportDirectoryName(bundleIdentifier: String?) -> String {
+        switch bundleIdentifier {
+        case RuntimeCodeSigningPolicy.makeWorkBundleIdentifier: "Minibrain Agent"
+        case RuntimeCodeSigningPolicy.makeWorkDebugBundleIdentifier: "Minibrain Agent Debug"
+        default: "RepoPrompt CE"
+        }
+    }
 
-    private static func defaultFileURL(fileManager: FileManager = .default) -> URL? {
+    private static func defaultFileURL(fileManager: FileManager = .default, bundle: Bundle = .main) -> URL? {
         guard let supportURL = fileManager.urls(
             for: .applicationSupportDirectory,
             in: .userDomainMask
@@ -181,7 +187,7 @@ package final class IdentityTransitionDiagnostics: @unchecked Sendable {
             return nil
         }
         return supportURL
-            .appendingPathComponent(applicationSupportDirectoryName, isDirectory: true)
+            .appendingPathComponent(applicationSupportDirectoryName(bundleIdentifier: bundle.bundleIdentifier), isDirectory: true)
             .appendingPathComponent("Diagnostics", isDirectory: true)
             .appendingPathComponent("identity-transition-v1.json", isDirectory: false)
     }

@@ -670,12 +670,10 @@ struct MCPServerPopoverContent: View {
                 Menu {
                     Section("MCP Server") {
                         Button("Cursor") {
-                            installInCursor()
-                            showMCPFeedback("Cursor configured")
+                            showMCPResult("Cursor configured") { try MCPIntegrationHelper.installInCursor() }
                         }
                         Button("VS Code") {
-                            MCPIntegrationHelper.installInVSCode()
-                            showMCPFeedback("VS Code configured")
+                            showMCPResult("VS Code configured") { try MCPIntegrationHelper.installInVSCode() }
                         }
                         Button("Codex CLI") {
                             Task { @MainActor in
@@ -897,8 +895,7 @@ struct MCPServerPopoverContent: View {
 
                 // Copy JSON (minimal)
                 Button(action: {
-                    copyMCPConfigToClipboard()
-                    showMCPFeedback("Copied to clipboard")
+                    showMCPResult("Copied to clipboard") { try MCPIntegrationHelper.copyConfigToClipboard() }
                 }) {
                     Image(systemName: "doc.on.doc")
                 }
@@ -912,6 +909,15 @@ struct MCPServerPopoverContent: View {
                 .foregroundColor(.secondary)
                 .lineLimit(3)
                 .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    private func showMCPResult(_ success: String, of action: () throws -> Void) {
+        do {
+            try action()
+            showMCPFeedback(success)
+        } catch {
+            showMCPFeedback(error.localizedDescription, isError: true)
         }
     }
 
@@ -1047,22 +1053,6 @@ struct MCPServerPopoverContent: View {
         alert.alertStyle = .informational
         alert.addButton(withTitle: "OK")
         alert.runModal()
-    }
-
-    // MARK: – Clipboard helper
-
-    /// Copies a JSON configuration block that points to the **stable user-space
-    /// symlink** (~/Library/Application Support/RepoPrompt/RepoPrompt) so editor
-    /// integrations keep working after the app moves or updates.
-    private func copyMCPConfigToClipboard() {
-        MCPIntegrationHelper.copyConfigToClipboard()
-    }
-
-    /// Builds a Cursor deeplink and opens it to install the MCP server
-    /// configuration. Uses the stable user-space symlink so future app moves
-    /// don't break the integration.
-    private func installInCursor() {
-        MCPIntegrationHelper.installInCursor()
     }
 
     /// Attempts to merge RepoPrompt MCP entry into Claude Desktop config.

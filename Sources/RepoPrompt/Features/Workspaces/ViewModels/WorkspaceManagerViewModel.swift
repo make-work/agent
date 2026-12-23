@@ -564,9 +564,9 @@ class WorkspaceManagerViewModel: ObservableObject {
     @Published var globalCustomStorageURL: URL? {
         didSet {
             if let url = globalCustomStorageURL {
-                UserDefaults.standard.set(url.path, forKey: "GlobalCustomStorageURL")
+                UserDefaults.standard.set(url.path, forKey: MCPFilesystemIdentity.current.customStoragePreferenceKey)
             } else {
-                UserDefaults.standard.removeObject(forKey: "GlobalCustomStorageURL")
+                UserDefaults.standard.removeObject(forKey: MCPFilesystemIdentity.current.customStoragePreferenceKey)
             }
         }
     }
@@ -833,7 +833,7 @@ class WorkspaceManagerViewModel: ObservableObject {
         self.promptViewModel.attachWorkspaceManager(self)
         self.fileManager.setWorkspaceManager(self)
 
-        if let path = WorkspaceStoragePreference.customStoragePath() {
+        if let path = WorkspaceStoragePreference.customStoragePath(key: MCPFilesystemIdentity.current.customStoragePreferenceKey) {
             globalCustomStorageURL = AppProfileLocations.current.customWorkspaceDirectory(selectedDirectory: URL(fileURLWithPath: path))
         }
 

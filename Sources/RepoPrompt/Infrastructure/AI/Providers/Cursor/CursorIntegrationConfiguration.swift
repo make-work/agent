@@ -109,6 +109,7 @@ enum CursorIntegrationConfiguration {
         repoPromptMCPConfiguration: RepoPromptMCPServerConfiguration = .repoPrompt,
         cleanupAfterRun: Bool = true
     ) throws -> ACPLaunchCleanupArtifact? {
+        try repoPromptMCPConfiguration.requiringManagedCommand()
         fileLock.lock()
         defer { fileLock.unlock() }
 

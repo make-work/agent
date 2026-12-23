@@ -84,6 +84,48 @@ final class ProductManagedCLIPathTests: XCTestCase {
         }
     }
 
+    /// Minibrain repairs links to its own app in the places it can be installed. A build 67 link, the
+    /// opposite flavor and every RepoPrompt CE path belong to someone else.
+    func testMinibrainOwnsOnlyItsOwnFlavorsLinks() throws {
+        let home = FileManager.default.homeDirectoryForCurrentUser.standardizedFileURL.path
+        for name in ["Minibrain Agent", "Minibrain Agent Debug"] {
+            let helper = "\(name).app/Contents/MacOS/repoprompt-mcp"
+            let destinations = ManagedCLIPathPolicy.managedDestinations(currentBundledCLIPath: nil, identity: name == "Minibrain Agent" ? .minibrainAgent(.release) : .minibrainAgent(.debug))
+            XCTAssertEqual(destinations, [
+                "/Applications/\(helper)", "\(home)/Applications/\(helper)", "\(home)/Library/Application Support/\(name) Apps/\(helper)"
+            ])
+            func classify(_ destination: String) throws -> ManagedCLIPathPolicy.SymlinkClassification {
+                try ManagedCLIPathPolicy.classifySymlink(
+                    at: directory.appendingPathComponent(link(to: destination)).path,
+                    desiredDestination: "/nowhere/\(helper)", managedDestinations: destinations
+                )
+            }
+            let translocated = "/private/var/folders/x/AppTranslocation/ABC/d/\(helper)"
+            for own in ["/Applications/\(helper)", translocated] {
+                XCTAssertEqual(try classify(own), .managedStale(destination: own))
+            }
+            let otherFlavor = name == "Minibrain Agent" ? "Minibrain Agent Debug" : "Minibrain Agent"
+            for foreign in [
+                bundled, "/Applications/RepoPrompt.app/Contents/MacOS/repoprompt-mcp", "\(home)/RepoPrompt/repoprompt_ce_cli",
+                "/Applications/\(otherFlavor).app/Contents/MacOS/repoprompt-mcp", "/private/var/folders/x/AppTranslocation/ABC/d/RepoPrompt CE.app/Contents/MacOS/repoprompt-mcp"
+            ] {
+                XCTAssertEqual(try classify(foreign), .unmanaged, foreign)
+            }
+        }
+    }
+
+    func testMinibrainOwnsOnlyItsOwnWrapper() {
+        let marker = "# claude-minibrain-agent: Claude Code wrapper configured for Minibrain Agent"
+        XCTAssertEqual(ManagedCLIPathPolicy.claudeWrapperMarker(for: .minibrainAgent(.release)), marker)
+        XCTAssertTrue(ManagedCLIPathPolicy.isManagedWrapper("#!/bin/sh\n\(marker)\n", identity: .minibrainAgent(.release)))
+        XCTAssertFalse(ManagedCLIPathPolicy.isManagedWrapper("#!/bin/sh\n\(marker)\n", identity: .minibrainAgent(.debug)))
+        let ce = ManagedCLIPathPolicy.claudeWrapperMarker(for: .repoPromptCE(.release))
+        for foreign in [ce] + ManagedCLIPathPolicy.legacyClaudeWrapperMarkers(for: .repoPromptCE(.release)) {
+            XCTAssertFalse(ManagedCLIPathPolicy.isManagedWrapper("#!/bin/sh\n\(foreign)\n", identity: .minibrainAgent(.release)), foreign)
+        }
+        XCTAssertFalse(ManagedCLIPathPolicy.isManagedWrapper("#!/bin/sh\n\(marker)\n", identity: .repoPromptCE(.release)))
+    }
+
     private func link(to destination: String) throws -> String {
         let name = UUID().uuidString
         try FileManager.default.createSymbolicLink(

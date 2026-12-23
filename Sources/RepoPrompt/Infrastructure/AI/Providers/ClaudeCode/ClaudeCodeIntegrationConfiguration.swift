@@ -165,6 +165,7 @@ enum ClaudeCodeIntegrationConfiguration {
         guard FileManager.default.fileExists(atPath: folderURL.path) else { return false }
 
         do {
+            try configuration.requiringManagedCommand()
             // Load existing JSON (if any)
             var root: [String: Any] = [:]
             if let data = try? Data(contentsOf: fileURL),
@@ -210,6 +211,11 @@ enum ClaudeCodeIntegrationConfiguration {
         workspacePath: String? = nil,
         configuration: RepoPromptMCPServerConfiguration = .repoPrompt
     ) async -> InstallResult {
+        do {
+            try configuration.requiringManagedCommand()
+        } catch {
+            return InstallResult(success: false, errorMessage: error.localizedDescription, wasAlreadyPresent: false)
+        }
         let config = CLIProcessConfiguration(
             command: "claude",
             workingDirectory: workspacePath,

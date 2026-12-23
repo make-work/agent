@@ -14,12 +14,14 @@ cd "$ROOT_DIR"
 source "$CONTROL_PLANE_SCRIPTS_DIR/load_release_metadata.sh"
 source "$CONTROL_PLANE_SCRIPTS_DIR/release_sentry_symbols.sh"
 load_release_metadata "$ROOT_DIR"
+identity_assignments="$(python3 -B "$CONTROL_PLANE_SCRIPTS_DIR/product_identity.py" release)" || exit
+eval "$identity_assignments"
 configure_release_architectures
 configure_release_sentry_symbol_mappings "$APP_NAME"
 
 DIST_DIR="${DIST_DIR:-$ROOT_DIR/dist}"
 APP_BUNDLE="$ROOT_DIR/.build/release/$APP_NAME.app"
-DISTRIBUTION_APP_BUNDLE_NAME="$DISPLAY_NAME.app"
+DISTRIBUTION_APP_BUNDLE_NAME="$IDENTITY_DISPLAY_NAME.app"
 ARCHIVE_BASENAME="${APP_NAME}-${MARKETING_VERSION}-${BUILD_NUMBER}"
 UPDATE_ZIP="$DIST_DIR/$ARCHIVE_BASENAME.zip"
 DMG="$DIST_DIR/$ARCHIVE_BASENAME.dmg"
@@ -38,7 +40,7 @@ STAGE_ARCHIVE="$DIST_DIR/$ARCHIVE_BASENAME-stage.zip"
 STAGE_ARCHIVE_CHECKSUM="$STAGE_ARCHIVE.sha256"
 RELEASE_TAG="${RELEASE_TAG:-}"
 GITHUB_REPOSITORY="${GITHUB_REPOSITORY:-repoprompt/repoprompt-ce}"
-EXPECTED_FEED_URL="https://raw.githubusercontent.com/make-work/agent-updates/main/stable/appcast.xml"
+EXPECTED_FEED_URL="https://raw.githubusercontent.com/make-work/agent-updates/minibrain-agent/stable/appcast.xml"
 SPARKLE_FRAMEWORK_INFO="$ROOT_DIR/Vendor/Sparkle/Sparkle.xcframework/macos-arm64_x86_64/Sparkle.framework/Versions/B/Resources/Info.plist"
 TMP_DIR=""
 RUN_WITHOUT_GITHUB_TOKENS="$CONTROL_PLANE_SCRIPTS_DIR/run_without_github_tokens.sh"
@@ -153,6 +155,7 @@ run_source_preflight() {
     require_file "$CONTROL_PLANE_SCRIPTS_DIR/upload_sentry_debug_symbols.sh"
     require_file "$CONTROL_PLANE_SCRIPTS_DIR/release_sentry_symbols.sh"
     require_file "$CONTROL_PLANE_SCRIPTS_DIR/build_swiftpm_release_products.sh"
+    require_file "$CONTROL_PLANE_SCRIPTS_DIR/product_identity.py"
     require_file "$CONTROL_PLANE_SCRIPTS_DIR/compare_swiftpm_release_resources.py"
     require_file "$CONTROL_PLANE_SCRIPTS_DIR/smoke_embedded_mcp_helper.sh"
     require_file "$CONTROL_PLANE_SCRIPTS_DIR/smoke_packaged_mcp_roundtrip.sh"
@@ -185,7 +188,7 @@ run_source_preflight() {
     feed_url="$(plutil -extract SUFeedURL raw "$ROOT_DIR/AppBundle/Info.plist.template")"
     [[ "$sparkle_version" == "2.9.2" ]] || fail "Expected vendored Sparkle 2.9.2, got $sparkle_version"
     [[ "$feed_url" == "$EXPECTED_FEED_URL" ]] || fail "Expected Make Work Sparkle feed $EXPECTED_FEED_URL, got $feed_url"
-    python3 -I "$CONTROL_PLANE_SCRIPTS_DIR/makework_artifact.py" policy "$ROOT_DIR/AppBundle/Info.plist.template"
+    python3 -I "$CONTROL_PLANE_SCRIPTS_DIR/makework_artifact.py" policy "$ROOT_DIR/AppBundle/Info.plist.template" "$IDENTITY_PRODUCT"
     python3 "$CONTROL_PLANE_SCRIPTS_DIR/validate_sparkle_installer_launcher.py" \
         --info-plist "$ROOT_DIR/AppBundle/Info.plist.template" \
         --entitlements "$ROOT_DIR/AppBundle/RepoPrompt.entitlements.template" \
@@ -200,7 +203,7 @@ run_source_preflight() {
         "$CONTROL_PLANE_SCRIPTS_DIR/sync_mcp_cli_version.sh" --check
 
     printf 'OK: release preflight passed for %s %s (%s) with Sparkle %s.\n' \
-        "$DISPLAY_NAME" "$MARKETING_VERSION" "$BUILD_NUMBER" "$sparkle_version"
+        "$IDENTITY_DISPLAY_NAME" "$MARKETING_VERSION" "$BUILD_NUMBER" "$sparkle_version"
 }
 
 sync_mcp_cli_version() {
@@ -864,6 +867,9 @@ publish_staged_release() {
 }
 
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+    # The stage and publish modes release RepoPrompt CE. The Make Work workflow signs its own candidate.
+    [[ "$IDENTITY_PRODUCT" == repoprompt-ce || "$MODE" == preflight || "$MODE" == artifact ]] ||
+        fail "$MODE does not support MAKEWORK_PRODUCT=$IDENTITY_PRODUCT"
     case "$MODE" in
         sync-cli-version) sync_mcp_cli_version ;;
         preflight) run_preflight ;;

@@ -168,10 +168,280 @@ final class MCPConfigExportServiceTests: XCTestCase {
         second.release()
     }
 
+    /// Another process can swap the file between its creation and the moment a client is told about it.
+    func testReplacementBeforeHandoffIsNeitherLeasedNorRemoved() async throws {
+        let root = temporaryRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let service = MCPConfigExportService(
+            identity: .minibrainAgent(.release),
+            configDirectoryURL: root.appendingPathComponent("MCP", isDirectory: true),
+            renderServerConfig: { "{\"mcpServers\":{}}" },
+            beforeLaunchConfigHandoff: { url in
+                try? FileManager.default.removeItem(at: url)
+                try? Data("replacement".utf8).write(to: url)
+            }
+        )
+        await XCTAssertThrowsErrorAsync { _ = try await service.prepareLaunchConfig() }
+        let directory = root.appendingPathComponent("MCP/LaunchConfigs", isDirectory: true)
+        let left = try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
+        XCTAssertEqual(try left.map { try String(contentsOf: $0, encoding: .utf8) }, ["replacement"])
+    }
+
+    /// Only folders below the product's own state are tightened. The ones above belong to the user.
+    func testFoldersAboveTheProductKeepTheirPermissions() async throws {
+        let shared = temporaryRoot()
+        defer { try? FileManager.default.removeItem(at: shared) }
+        let state = shared.appendingPathComponent("Minibrain Agent", isDirectory: true)
+        try FileManager.default.createDirectory(at: state, withIntermediateDirectories: true)
+        for directory in [shared, state] {
+            try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: directory.path)
+        }
+        let service = MCPConfigExportService(
+            identity: .minibrainAgent(.release),
+            configDirectoryURL: state.appendingPathComponent("MCP", isDirectory: true),
+            renderServerConfig: { "{\"mcpServers\":{}}" }
+        )
+        let lease = try await service.prepareLaunchConfig()
+        defer { lease.release() }
+        func mode(_ url: URL) throws -> Int? {
+            try FileManager.default.attributesOfItem(atPath: url.path)[.posixPermissions] as? Int
+        }
+        XCTAssertEqual(try mode(shared), 0o755)
+        XCTAssertEqual(try mode(state), 0o700)
+    }
+
     private func temporaryRoot() -> URL {
         FileManager.default.temporaryDirectory
             .appendingPathComponent("MCPConfigExportServiceTests-\(UUID().uuidString)", isDirectory: true)
     }
+}
+
+/// What a Minibrain launch checks, and what it leaves alone.
+final class MinibrainAppIsolationTests: XCTestCase {
+    /// Preference domains are shared with the apps installed on this Mac, so nothing here writes one.
+    private final class MemoryDefaults: UserDefaults, @unchecked Sendable {
+        var values: [String: Any]
+
+        init(_ values: [String: Any]) {
+            self.values = values
+            super.init(suiteName: "minibrain-isolation-\(UUID().uuidString)")!
+        }
+
+        override func string(forKey defaultName: String) -> String? {
+            values[defaultName] as? String
+        }
+
+        override func removeObject(forKey defaultName: String) {
+            values[defaultName] = nil
+        }
+
+        override func persistentDomain(forName _: String) -> [String: Any]? {
+            values
+        }
+
+        override func removePersistentDomain(forName _: String) {
+            values = [:]
+        }
+    }
+
+    private var sandbox = URL(fileURLWithPath: "/")
+    private var support: URL {
+        sandbox.appendingPathComponent("home/Library/Application Support", isDirectory: true)
+    }
+
+    private var release: AppProfileLocations {
+        AppProfileLocations(identity: .minibrainAgent(.release), homeDirectory: sandbox.appendingPathComponent("home", isDirectory: true))
+    }
+
+    override func setUpWithError() throws {
+        // Resolved, because link destinations are compared as absolute paths.
+        sandbox = FileManager.default.temporaryDirectory.resolvingSymlinksInPath()
+            .appendingPathComponent("mba-app-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
+    }
+
+    override func tearDownWithError() throws {
+        try FileManager.default.removeItem(at: sandbox)
+    }
+
+    func testOnlyASignedLaterBuildOpensTheReleaseProfile() {
+        func verify(
+            bundle: String? = "dev.minibrain.agent", executable: String? = "MinibrainAgent", build: String? = "68",
+            signed: Bool = true, identity: MCPFilesystemIdentity = .minibrainAgent(.release)
+        ) throws {
+            try MinibrainProfileBootstrap.verify(
+                .init(bundleIdentifier: bundle, executableName: executable, buildNumber: build, isMakeWorkSigned: { signed }), identity: identity
+            )
+        }
+        XCTAssertNoThrow(try verify())
+        XCTAssertThrowsError(try verify(bundle: "dev.minibrain.agent.candidate"))
+        XCTAssertThrowsError(try verify(bundle: nil))
+        XCTAssertThrowsError(try verify(executable: "RepoPrompt"))
+        for build in ["67", "1", "068", "68.1", "", nil] {
+            XCTAssertThrowsError(try verify(build: build), build ?? "nil")
+        }
+        XCTAssertThrowsError(try verify(signed: false))
+        // A debug build has no distribution signature or release number. It has its own profile.
+        XCTAssertNoThrow(try verify(
+            bundle: "dev.minibrain.agent.debug", executable: "MinibrainAgentDebug", build: nil, signed: false, identity: .minibrainAgent(.debug)
+        ))
+        XCTAssertThrowsError(try verify(build: "68", signed: true, identity: .minibrainAgent(.debug)))
+    }
+
+    /// Build 67 left its preferences in this domain. Choices such as appearance stay. Grants kept from
+    /// a Minibrain profile that no longer exists go, and build 67's own grants stay unread.
+    func testFirstLaunchDropsGrantsFromAMissingProfileOnly() throws {
+        let kept: [String: Any] = ["appearance": "dark", "agentModeAutoEditEnabled": true, "GlobalCustomStorageURL": "/Volumes/Work"]
+        let defaults = MemoryDefaults(kept.merging(["b15.agentModeAutoEditEnabled": true, "b15.mcp.alwaysAllowedClients": ["x"]]) { $1 })
+        _ = try MinibrainProfileBootstrap.open(locations: release, defaults: defaults)
+        XCTAssertEqual(defaults.values as NSDictionary, kept as NSDictionary)
+
+        defaults.values["b15.agentModeAutoEditEnabled"] = true
+        _ = try MinibrainProfileBootstrap.open(locations: release, defaults: defaults)
+        XCTAssertEqual(defaults.values["b15.agentModeAutoEditEnabled"] as? Bool, true, "A live profile keeps its grants")
+    }
+
+    func testLostProfileWithACustomFolderStopsUntilTheUserDecides() throws {
+        let folder = sandbox.appendingPathComponent("Work").path
+        let defaults = MemoryDefaults(["MinibrainCustomStorageURL": folder])
+        XCTAssertThrowsError(try MinibrainProfileBootstrap.open(locations: release, defaults: defaults)) {
+            XCTAssertEqual($0 as? MinibrainProfileBootstrap.Failure, .orphanedCustomStorage(folder))
+        }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: release.applicationSupportRoot.path))
+        XCTAssertNotNil(defaults.values["MinibrainCustomStorageURL"])
+        _ = try MinibrainProfileBootstrap.open(locations: release, defaults: defaults, discardsOrphanedStorage: true)
+        XCTAssertNil(defaults.values["MinibrainCustomStorageURL"])
+    }
+
+    func testDisconnectedCustomFolderBlocksLaunchAndKeepsTheSelection() throws {
+        let defaults = MemoryDefaults([:])
+        _ = try MinibrainProfileBootstrap.open(locations: release, defaults: defaults)
+        let folder = sandbox.appendingPathComponent("Unplugged").path
+        defaults.values["MinibrainCustomStorageURL"] = folder
+        XCTAssertThrowsError(try MinibrainProfileBootstrap.open(locations: release, defaults: defaults)) {
+            guard case .unsafeCustomStorage(folder, _) = $0 as? MinibrainProfileBootstrap.Failure else { return XCTFail("\($0)") }
+        }
+        XCTAssertEqual(defaults.values["MinibrainCustomStorageURL"] as? String, folder)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: folder))
+    }
+
+    /// macOS keeps a login item that build 67 registered under the same bundle identifier.
+    @MainActor func testInheritedLoginItemIsNotShownAsAChoice() {
+        for (registered, chosen, minibrain) in [(true, false, false), (true, true, true), (false, true, false)] {
+            XCTAssertEqual(
+                RemoteAvailabilityController.showsLaunchAtLogin(isRegistered: registered, wasChosen: chosen, product: .minibrainAgent), minibrain
+            )
+            XCTAssertEqual(
+                RemoteAvailabilityController.showsLaunchAtLogin(isRegistered: registered, wasChosen: chosen, product: .repoPromptCE), registered
+            )
+        }
+    }
+
+    // MARK: - Command directory
+
+    func testCommandDirectoryIsCheckedButNeverChanged() throws {
+        let directory = sandbox.appendingPathComponent(".minibrain/bin", isDirectory: true)
+        try UserSpaceCLIDirectory.prepare(directory)
+        let parent = directory.deletingLastPathComponent().path
+        for (mode, accepted) in [(0o755, true), (0o775, false), (0o777, false)] {
+            chmod(parent, mode_t(mode))
+            if accepted { XCTAssertNoThrow(try UserSpaceCLIDirectory.prepare(directory)) }
+            else { XCTAssertThrowsError(try UserSpaceCLIDirectory.prepare(directory)) }
+            XCTAssertEqual(try FileManager.default.attributesOfItem(atPath: parent)[.posixPermissions] as? Int, mode)
+        }
+        let linked = sandbox.appendingPathComponent("linked", isDirectory: true)
+        try FileManager.default.createSymbolicLink(at: linked, withDestinationURL: directory)
+        XCTAssertThrowsError(try UserSpaceCLIDirectory.prepare(linked.appendingPathComponent("bin")))
+    }
+
+    func testFileThatAppearsDuringAnUpdateSurvives() throws {
+        let entry = sandbox.appendingPathComponent("command")
+        func ownership(_ path: String) -> UserSpaceCLIDirectory.Ownership {
+            guard let text = try? String(contentsOfFile: path, encoding: .utf8) else { return .missing }
+            return text == "ours" ? .managed : .unmanaged
+        }
+        for existing in [nil, "ours"] {
+            if let existing { try Data(existing.utf8).write(to: entry) }
+            let temporary = UserSpaceCLIDirectory.temporaryEntry(for: entry)
+            try Data("ours".utf8).write(to: temporary)
+            XCTAssertThrowsError(try UserSpaceCLIDirectory.commit(temporary, to: entry, ownership: ownership) {
+                try? Data("theirs".utf8).write(to: entry)
+            })
+            XCTAssertEqual(try String(contentsOf: entry, encoding: .utf8), "theirs")
+            XCTAssertThrowsError(try UserSpaceCLIDirectory.remove(entry, ownership: ownership))
+            XCTAssertEqual(try String(contentsOf: entry, encoding: .utf8), "theirs")
+            try FileManager.default.removeItem(at: entry)
+        }
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: sandbox.path), ["home"])
+    }
+
+    func testDeepLinksForAnotherProductAreRefused() throws {
+        let everyScheme = ["repoprompt", "repoprompt-ce", "minibrain-agent", "minibrain-agent-debug"]
+        #if MINIBRAIN_AGENT && DEBUG
+            let own = ["minibrain-agent-debug"]
+        #elseif MINIBRAIN_AGENT
+            let own = ["minibrain-agent"]
+        #else
+            let own = ["repoprompt", "repoprompt-ce"]
+        #endif
+        for scheme in everyScheme {
+            let url = try XCTUnwrap(URL(string: "\(scheme)://prompt?content=hello"))
+            XCTAssertEqual(AppDeepLinkRoute.parse(url: url), own.contains(scheme) ? .route(.legacyURL(url)) : .unsupported, scheme)
+        }
+    }
+
+    #if MINIBRAIN_AGENT
+        func testStableCommandIsThisAppsLinkOrAnError() throws {
+            let link = sandbox.appendingPathComponent(".minibrain/bin/minibrain-agent")
+            func helper(_ name: String) throws -> URL {
+                let url = sandbox.appendingPathComponent("\(name)/repoprompt-mcp")
+                try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try Data("#!/bin/sh\n".utf8).write(to: url)
+                chmod(url.path, 0o755)
+                return url
+            }
+            func destination() throws -> String {
+                try FileManager.default.destinationOfSymbolicLink(atPath: link.path)
+            }
+            let current = try helper("Current Copy")
+            XCTAssertEqual(try CLISymlinkManagerUserSpace.requireLink(at: link, helper: current), link.path)
+            XCTAssertEqual(try destination(), current.path)
+            XCTAssertEqual(try CLISymlinkManagerUserSpace.requireLink(at: link, helper: current), link.path)
+
+            // Our own app at an installed location can be repaired. Everyone else's stays.
+            let installed = "/Applications/\(MCPFilesystemIdentity.current.productDisplayName).app/Contents/MacOS/repoprompt-mcp"
+            try FileManager.default.removeItem(at: link)
+            try FileManager.default.createSymbolicLink(atPath: link.path, withDestinationPath: installed)
+            XCTAssertEqual(try CLISymlinkManagerUserSpace.requireLink(at: link, helper: current), link.path)
+            for foreign in ["/Applications/RepoPrompt CE.app/Contents/MacOS/repoprompt-mcp", "/usr/bin/true"] {
+                try FileManager.default.removeItem(at: link)
+                try FileManager.default.createSymbolicLink(atPath: link.path, withDestinationPath: foreign)
+                XCTAssertThrowsError(try CLISymlinkManagerUserSpace.requireLink(at: link, helper: current), foreign)
+                XCTAssertThrowsError(try CLISymlinkManagerUserSpace.removeLink(at: link, helper: current), foreign)
+                XCTAssertEqual(try destination(), foreign)
+            }
+            let spaced = sandbox.appendingPathComponent("Home Folder/.minibrain/bin/minibrain-agent")
+            XCTAssertThrowsError(try CLISymlinkManagerUserSpace.requireLink(at: spaced, helper: current)) {
+                XCTAssertEqual($0 as? CLISymlinkManagerUserSpace.LinkFailure, .unsupportedPath(spaced.path))
+            }
+        }
+
+        /// Names an earlier product registered can appear in transcripts. They approve nothing.
+        func testOnlyThisServersToolNamesAreRecognized() {
+            let server = MCPFilesystemIdentity.current.mcpServerName
+            XCTAssertTrue(MCPIntegrationHelper.isRepoPromptToolNameWithServerPrefix("mcp__\(server)__read_file"))
+            for other in ["RepoPromptCE", "RepoPrompt", "\(server)Other"] {
+                XCTAssertFalse(MCPIntegrationHelper.isRepoPromptToolNameWithServerPrefix("mcp__\(other)__read_file"), other)
+            }
+        }
+
+        func testEditsNeedReviewEvenIfBuild67AppliedThemDirectly() {
+            let defaults = UserDefaults.standard
+            defaults.set(true, forKey: "agentModeAutoEditEnabled")
+            defer { defaults.removeObject(forKey: "agentModeAutoEditEnabled") }
+            XCTAssertFalse(ApplyEditsApprovalStore.globalDefaultAutoEditEnabled())
+        }
+    #endif
 }
 
 private func XCTAssertThrowsErrorAsync(

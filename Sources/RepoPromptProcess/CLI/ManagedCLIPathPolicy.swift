@@ -31,6 +31,8 @@ package enum ManagedCLIPathPolicy {
                 "# claude-rp-ce: Claude Code wrapper configured for RepoPrompt CE",
                 "# claude-rp: Claude Code wrapper configured for RepoPrompt"
             ]
+        case .minibrainAgent:
+            []
         }
     }
 
@@ -88,30 +90,46 @@ package enum ManagedCLIPathPolicy {
         identity: MCPFilesystemIdentity = .current,
         fileManager: FileManager = .default
     ) -> Set<String> {
-        var paths = historicalDestinations(for: identity, home: fileManager.homeDirectoryForCurrentUser)
-        paths.insert(identity.withBuildFlavor(.debug).userSpaceCLIURL(fileManager: fileManager).path)
-        paths.insert(identity.releaseCounterpart.userSpaceCLIURL(fileManager: fileManager).path)
+        let home = fileManager.homeDirectoryForCurrentUser
+        var paths: Set<String> = switch identity.product {
+        case .repoPromptCE:
+            historicalDestinations(home: home).union([
+                identity.withBuildFlavor(.debug).userSpaceCLIURL(fileManager: fileManager).path,
+                identity.releaseCounterpart.userSpaceCLIURL(fileManager: fileManager).path
+            ])
+        case .minibrainAgent:
+            installedAppHelpers(for: identity, home: home)
+        }
         if let currentBundledCLIPath {
             paths.insert(currentBundledCLIPath)
         }
         return Set(paths.map(standardized))
     }
 
-    /// Locations earlier releases of the same product linked to. A link to one is repairable.
-    private static func historicalDestinations(for identity: MCPFilesystemIdentity, home: URL) -> Set<String> {
-        switch identity.product {
-        case .repoPromptCE:
-            let appSupport = home.appendingPathComponent("Library/Application Support/RepoPrompt CE", isDirectory: true)
-            return [
-                appSupport.appendingPathComponent("repoprompt_ce_cli_debug").path,
-                appSupport.appendingPathComponent("repoprompt_ce_cli").path,
-                appSupport.appendingPathComponent("repoprompt_cli_debug").path,
-                appSupport.appendingPathComponent("repoprompt_cli").path,
-                appSupport.appendingPathComponent("DebugApps/RepoPrompt.app/Contents/MacOS/repoprompt-mcp").path,
-                "/Applications/RepoPrompt.app/Contents/MacOS/repoprompt-mcp",
-                home.appendingPathComponent("Applications/RepoPrompt.app/Contents/MacOS/repoprompt-mcp").path
-            ]
-        }
+    /// Locations earlier RepoPrompt CE releases linked to. A link to one is repairable.
+    private static func historicalDestinations(home: URL) -> Set<String> {
+        let appSupport = home.appendingPathComponent("Library/Application Support/RepoPrompt CE", isDirectory: true)
+        return [
+            appSupport.appendingPathComponent("repoprompt_ce_cli_debug").path,
+            appSupport.appendingPathComponent("repoprompt_ce_cli").path,
+            appSupport.appendingPathComponent("repoprompt_cli_debug").path,
+            appSupport.appendingPathComponent("repoprompt_cli").path,
+            appSupport.appendingPathComponent("DebugApps/RepoPrompt.app/Contents/MacOS/repoprompt-mcp").path,
+            "/Applications/RepoPrompt.app/Contents/MacOS/repoprompt-mcp",
+            home.appendingPathComponent("Applications/RepoPrompt.app/Contents/MacOS/repoprompt-mcp").path
+        ]
+    }
+
+    /// Where this flavor's own app can be installed. The opposite flavor and other products
+    /// are never repairable destinations.
+    private static func installedAppHelpers(for identity: MCPFilesystemIdentity, home: URL) -> Set<String> {
+        let helper = "\(identity.productDisplayName).app/Contents/MacOS/repoprompt-mcp"
+        let directories = [
+            "/Applications",
+            home.appendingPathComponent("Applications").path,
+            home.appendingPathComponent("Library/Application Support/\(identity.productDisplayName) Apps").path
+        ]
+        return Set(directories.map { "\($0)/\(helper)" })
     }
 
     package static func isRecognizedCECommand(

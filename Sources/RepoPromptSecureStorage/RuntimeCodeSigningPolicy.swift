@@ -114,6 +114,7 @@ struct RuntimeSecureStorageDecision: Equatable {
 
 package enum RuntimeCodeSigningPolicy {
     static let makeWorkBundleIdentifier = "dev.minibrain.agent"
+    static let makeWorkDebugBundleIdentifier = "dev.minibrain.agent.debug"
     static let makeWorkTeamIdentifier = "USTGZADT6L"
     static let makeWorkRequirement =
         "anchor apple generic and identifier \"\(makeWorkBundleIdentifier)\" and certificate leaf[subject.OU] = \"\(makeWorkTeamIdentifier)\" and certificate leaf[field.1.2.840.113635.100.6.1.13] exists"
@@ -138,6 +139,10 @@ package enum RuntimeCodeSigningPolicy {
     private static let debugStoragePlistKey = "RepoPromptDebugSecureStorageBackend"
     private static let localSigningFingerprintPlistKey = "RepoPromptLocalSigningCertificateSHA256"
     private static let localServiceGenerationPlistKey = "RepoPromptLocalSecureStorageGeneration"
+
+    static func isMarkedLocalSelfSigned(bundle: Bundle = .main) -> Bool {
+        normalized(bundle.object(forInfoDictionaryKey: signingModePlistKey) as? String) == "local-self-signed"
+    }
 
     static func currentLocalSigningContext(
         bundle: Bundle = .main,
@@ -182,7 +187,7 @@ package enum RuntimeCodeSigningPolicy {
 
     static func currentDecision(
         signingInfo: RuntimeCodeSigningInfo,
-        localSigningContext: RuntimeLocalSigningContext
+        localSigningContext: RuntimeLocalSigningContext?
     ) -> RuntimeSecureStorageDecision {
         let bundle = Bundle.main
         return decision(

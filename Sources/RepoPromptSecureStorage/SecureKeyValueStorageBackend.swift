@@ -115,21 +115,23 @@ package enum SecureKeyValueStorageFactory {
         }
     }
 
-    private static let cachedSelection: SecureKeyValueStorageSelection = {
-        let localSigningContext = RuntimeCodeSigningPolicy.currentLocalSigningContext()
-        let signingInfo = RuntimeCodeSigningDetector.currentProcessSigningInfo(
-            localSigningExpectation: localSigningContext.expectation
-        )
-        return selection(
-            for: RuntimeCodeSigningPolicy.currentDecision(
-                signingInfo: signingInfo,
-                localSigningContext: localSigningContext
-            )
+    /// Who signed this process. Startup checks this before any Keychain policy or registry exists,
+    /// so it must not build a backend, and only a locally signed build reads the local registry.
+    private static let cachedDecision: RuntimeSecureStorageDecision = {
+        let localSigningContext = RuntimeCodeSigningPolicy.isMarkedLocalSelfSigned()
+            ? RuntimeCodeSigningPolicy.currentLocalSigningContext() : nil
+        return RuntimeCodeSigningPolicy.currentDecision(
+            signingInfo: RuntimeCodeSigningDetector.currentProcessSigningInfo(
+                localSigningExpectation: localSigningContext?.expectation
+            ),
+            localSigningContext: localSigningContext
         )
     }()
 
+    private static let cachedSelection = selection(for: cachedDecision)
+
     package static func defaultBackend() -> SecureKeyValueStorageBackend {
-        guard officialOverrideApplies(to: cachedSelection.decision.domain) else {
+        guard officialOverrideApplies(to: cachedDecision.domain) else {
             return cachedSelection.backend
         }
         return State.shared.officialBackend(fallback: cachedSelection.backend)
@@ -147,11 +149,11 @@ package enum SecureKeyValueStorageFactory {
     }
 
     static func currentDecision() -> RuntimeSecureStorageDecision {
-        cachedSelection.decision
+        cachedDecision
     }
 
     package static var isMakeWorkDeveloperIDSigned: Bool {
-        cachedSelection.decision.domain == .makeWorkDeveloperID
+        cachedDecision.domain == .makeWorkDeveloperID
     }
 
     /// Must be called during process bootstrap, before services capture the default backend.
@@ -161,7 +163,7 @@ package enum SecureKeyValueStorageFactory {
 
     private static func makeWorkBackend() -> SecureKeyValueStorageBackend {
         do {
-            return try KeychainService.makeWork(bundleURL: Bundle.main.bundleURL)
+            return try AuthorityScopedSecureStorageBackend(base: KeychainService.makeWork(bundleURL: Bundle.main.bundleURL))
         } catch {
             NSLog("Make Work secure storage unavailable. Could not construct the trusted application ACL.")
             return UnavailableSecureKeyValueStore.shared

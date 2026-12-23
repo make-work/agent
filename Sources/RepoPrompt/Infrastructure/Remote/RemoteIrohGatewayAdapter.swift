@@ -2,6 +2,7 @@ import Foundation
 import OSLog
 import RepoPromptRemoteNetworking
 import RepoPromptRemoteProtocol
+import RepoPromptShared
 
 enum RemoteIrohPhoneReadiness: Equatable {
     case offline
@@ -54,8 +55,8 @@ struct RemoteIrohGatewayDiagnostics: Equatable {
 /// performs pairing, credential/binding checks, routing, and Codable framing.
 @MainActor
 final class RemoteIrohGatewayAdapter {
-    private static let syncLogger = Logger(subsystem: "com.pvncher.repoprompt.ce", category: "RemoteSync")
-    private static let unpairLogger = Logger(subsystem: "com.pvncher.repoprompt.ce", category: "RemoteUnpair")
+    private static let syncLogger = Logger(subsystem: MCPFilesystemIdentity.current.logSubsystem, category: "RemoteSync")
+    private static let unpairLogger = Logger(subsystem: MCPFilesystemIdentity.current.logSubsystem, category: "RemoteUnpair")
 
     typealias StateChanged = (RemoteIrohGatewayDiagnostics) -> Void
     typealias RequestCallback = () -> Void

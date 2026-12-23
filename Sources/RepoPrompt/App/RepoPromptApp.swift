@@ -276,8 +276,11 @@ public enum RepoPromptApplication {
         return disposition
     }
 
+    /// RepoPrompt CE's key. Only the import from its domain reads it here.
+    private nonisolated static let customStorageImportKey = MCPFilesystemIdentity.repoPromptCE(.release).customStoragePreferenceKey
+
     nonisolated static let makeWorkImportKeys: [String] = [
-        WorkspaceStoragePreference.key,
+        customStorageImportKey,
         AgentOnboardingGate.hasSeenOnboardingKey,
         SettingKeys.agentModeShowComposeTabsWithoutAgentSessions,
         WindowStatesManager.startupRestorePolicyDefaultsKey,
@@ -289,8 +292,8 @@ public enum RepoPromptApplication {
     ) -> [String: MakeWorkDefaultsMigration.PreferenceValue] {
         var normalized: [String: MakeWorkDefaultsMigration.PreferenceValue] = [:]
 
-        if let path = normalizedAbsoluteFilesystemPath(raw[WorkspaceStoragePreference.key]) {
-            normalized[WorkspaceStoragePreference.key] = .string(path)
+        if let path = normalizedAbsoluteFilesystemPath(raw[customStorageImportKey]) {
+            normalized[customStorageImportKey] = .string(path)
         }
         if let onboardingSeen = MakeWorkDefaultsMigration.exactBool(raw[AgentOnboardingGate.hasSeenOnboardingKey]) {
             normalized[AgentOnboardingGate.hasSeenOnboardingKey] = .bool(onboardingSeen)
@@ -523,16 +526,7 @@ public enum RepoPromptApplication {
         return set(&proposed) == 0
     }
 
-    public static func main() {
-        if let code = ClaudeCLIUsageCollector.runIfInvoked(arguments: ProcessInfo.processInfo.arguments) { exit(code) }
-        if let code = AntigravityCLIUsageCollector.runIfInvoked(arguments: ProcessInfo.processInfo.arguments) { exit(code) }
-        // Set the app's soft limit before the first HostResourceCapacity.baseline sample.
-        raiseDescriptorLimitAtLaunch()
-        // Before defaults migration, provider launch snapshots, property wrappers,
-        // or any settings/session singleton can observe or normalize this profile.
-        let bootstrapSpan = StartupPhaseLog.begin(.bootstrap)
-        Self.checkDebugStateBoundary()
-        GlobalSettingsStore.installApplicationModelIdentityPolicy()
+    private static func migrateEarlierDefaults() {
         let defaultsReport = BundleIdentityDefaultsMigration.migrateIfNeeded()
         let defaultsOutcome: IdentityTransitionDiagnosticEvent.Outcome = switch defaultsReport.outcome {
         case .skipped: .skipped
@@ -550,7 +544,27 @@ public enum RepoPromptApplication {
             ]
         )
 
-        Self.prepareMakeWorkDefaultsMigration()
+        prepareMakeWorkDefaultsMigration()
+    }
+
+    public static func main() {
+        if let code = ClaudeCLIUsageCollector.runIfInvoked(arguments: ProcessInfo.processInfo.arguments) { exit(code) }
+        if let code = AntigravityCLIUsageCollector.runIfInvoked(arguments: ProcessInfo.processInfo.arguments) { exit(code) }
+        // Set the app's soft limit before the first HostResourceCapacity.baseline sample.
+        raiseDescriptorLimitAtLaunch()
+        // Before defaults migration, provider launch snapshots, property wrappers,
+        // or any settings/session singleton can observe or normalize this profile.
+        let bootstrapSpan = StartupPhaseLog.begin(.bootstrap)
+        switch MCPFilesystemIdentity.current.product {
+        case .repoPromptCE: Self.checkDebugStateBoundary()
+        case .minibrainAgent: MinibrainProfileBootstrap.admitOrExit()
+        }
+        GlobalSettingsStore.installApplicationModelIdentityPolicy()
+        switch MCPFilesystemIdentity.current.product {
+        case .repoPromptCE: Self.migrateEarlierDefaults()
+        // Minibrain never reads another product's preferences at launch.
+        case .minibrainAgent: break
+        }
 
         // Capture after the defaults migration attempt because it may copy a persisted Codex
         // selection, but before bootstrap can create Settings or provider clients.

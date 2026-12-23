@@ -2881,7 +2881,7 @@ final class WindowRestoreCoordinatorTests: XCTestCase {
 
         let offlinePath = "/Volumes/OfflineDrive/RepoPrompt Workspaces"
         let lastActive = try runTransfer(sourceValues: excludedKeys.merging([
-            WorkspaceStoragePreference.key: offlinePath,
+            "GlobalCustomStorageURL": offlinePath,
             AgentOnboardingGate.hasSeenOnboardingKey: NSNumber(value: false),
             SettingKeys.agentModeShowComposeTabsWithoutAgentSessions: NSNumber(value: true),
             WindowStatesManager.startupRestorePolicyDefaultsKey: WindowStartupRestorePolicy.lastActiveWindow.rawValue,
@@ -2895,7 +2895,7 @@ final class WindowRestoreCoordinatorTests: XCTestCase {
             .lastActiveWindow
         )
         XCTAssertEqual(MakeWorkDefaultsMigration.exactBool(lastActive.exact[WindowStatesManager.autoRestoreDefaultsKey]), true)
-        XCTAssertEqual(WorkspaceStoragePreference.customStoragePath(defaults: lastActive.defaults, environment: [:]), offlinePath)
+        XCTAssertEqual(WorkspaceStoragePreference.customStoragePath(key: "GlobalCustomStorageURL", defaults: lastActive.defaults, environment: [:]), offlinePath)
         XCTAssertEqual(MakeWorkDefaultsMigration.exactBool(lastActive.exact[AgentOnboardingGate.hasSeenOnboardingKey]), false)
         XCTAssertEqual(MakeWorkDefaultsMigration.exactBool(lastActive.exact[SettingKeys.agentModeShowComposeTabsWithoutAgentSessions]), true)
         for key in excludedKeys.keys {
@@ -2930,7 +2930,7 @@ final class WindowRestoreCoordinatorTests: XCTestCase {
         let malformedPaths = ["", "relative/path", "./Workspaces", "~/Workspaces", "file:///Users/alice/Workspaces", "//host/share", "/Users/alice\0/bad"]
         for badPath in malformedPaths {
             let normalized = RepoPromptApplication.normalizeMakeWorkImportValues([
-                WorkspaceStoragePreference.key: badPath,
+                "GlobalCustomStorageURL": badPath,
                 AgentOnboardingGate.hasSeenOnboardingKey: NSNumber(value: 1),
                 SettingKeys.agentModeShowComposeTabsWithoutAgentSessions: "true",
                 WindowStatesManager.startupRestorePolicyDefaultsKey: NSNumber(value: 42),

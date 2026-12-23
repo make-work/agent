@@ -5,11 +5,15 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 APP_BUNDLE="${1:-}"
 SMOKE_LABEL="${2:-Packaged MCP roundtrip}"
 ARTIFACT_MANIFEST="${3:-}"
+PRODUCT="${4:-repoprompt-ce}"
+identity_assignments="$(python3 -B "$SCRIPT_DIR/product_identity.py" release --product "$PRODUCT")" || exit
+eval "$identity_assignments"
 EXPECTED_ARCHITECTURES="${REPOPROMPT_EXPECTED_ARCHITECTURES:-arm64,x86_64}"
 ROUNDTRIP_TIMEOUT="${REPOPROMPT_PACKAGED_SMOKE_TIMEOUT:-60}"
 HELPER_REQUEST_TIMEOUT="${REPOPROMPT_PACKAGED_SMOKE_HELPER_TIMEOUT:-30}"
 SOCKET_OWNER_HELPER="$SCRIPT_DIR/verify_packaged_mcp_socket_owner.py"
-MCP_SOCKET_DIR="${REPOPROMPT_PACKAGED_SMOKE_SOCKET_DIR:-/tmp/repoprompt-ce-mcp-$(id -u)}"
+SOCKET_OWNER=("$SOCKET_OWNER_HELPER" --product "$PRODUCT")
+MCP_SOCKET_DIR="${REPOPROMPT_PACKAGED_SMOKE_SOCKET_DIR:-/tmp/$IDENTITY_SOCKET_DIRECTORY-$(id -u)}"
 APP_PID=""
 APP_COMMAND=""
 APP_START=""
@@ -98,9 +102,9 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 130' INT TERM
 
-[[ -n "$APP_BUNDLE" ]] || fail "usage: $0 <app-bundle> [label] [artifact-manifest]"
+[[ -n "$APP_BUNDLE" ]] || fail "usage: $0 <app-bundle> [label] [artifact-manifest] [product]"
 [[ -x "$SOCKET_OWNER_HELPER" ]] || fail "missing packaged MCP socket ownership verifier: $SOCKET_OWNER_HELPER"
-"$SOCKET_OWNER_HELPER" selftest || fail "packaged MCP socket ownership verifier failed its passive libproc self-test"
+"${SOCKET_OWNER[@]}" selftest || fail "packaged MCP socket ownership verifier failed its passive libproc self-test"
 [[ "$ROUNDTRIP_TIMEOUT" =~ ^[0-9]+$ && "$ROUNDTRIP_TIMEOUT" -gt 0 ]] ||
     fail "REPOPROMPT_PACKAGED_SMOKE_TIMEOUT must be a positive integer, got $ROUNDTRIP_TIMEOUT"
 [[ "$HELPER_REQUEST_TIMEOUT" =~ ^[0-9]+$ && "$HELPER_REQUEST_TIMEOUT" -gt 0 ]] ||
@@ -141,7 +145,8 @@ APP_EXECUTABLE="$(printf '%s\n' "$CANONICAL_PATHS" | sed -n '1p')"
 MCP_HELPER="$(printf '%s\n' "$CANONICAL_PATHS" | sed -n '2p')"
 [[ -n "$APP_EXECUTABLE" && -n "$MCP_HELPER" ]] || fail "could not resolve contained packaged executables"
 
-"$SCRIPT_DIR/smoke_embedded_mcp_helper.sh" "$APP_BUNDLE" "$SMOKE_LABEL early helper"
+"$SCRIPT_DIR/smoke_embedded_mcp_helper.sh" "$APP_BUNDLE" "$SMOKE_LABEL early helper" "$IDENTITY_COMMAND"
+[[ "$(basename "$APP_EXECUTABLE")" == "$IDENTITY_EXECUTABLE" ]] || fail "$SMOKE_LABEL is not a packaged $IDENTITY_DISPLAY_NAME: $APP_EXECUTABLE"
 
 TEMP_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/repoprompt-packaged-smoke.XXXXXX")"
 ISOLATED_HOME="$TEMP_ROOT/home"
@@ -150,7 +155,21 @@ APP_LOG="$TEMP_ROOT/app.log"
 mkdir -p "$ISOLATED_HOME/Library/Keychains" "$ISOLATED_HOME/Library/Preferences" "$ISOLATED_TMP"
 chmod 700 "$TEMP_ROOT" "$ISOLATED_HOME" "$ISOLATED_HOME/Library" \
     "$ISOLATED_HOME/Library/Keychains" "$ISOLATED_HOME/Library/Preferences" "$ISOLATED_TMP"
-HELPER_DEBUG_LOG="$ISOLATED_HOME/Library/Application Support/RepoPrompt CE/socket-proxy-debug.log"
+HELPER_DEBUG_LOG="$ISOLATED_HOME/Library/Application Support/$IDENTITY_SUPPORT_DIRECTORY/socket-proxy-debug.log"
+if [[ "$PRODUCT" == minibrain-agent ]]; then
+    # This covers an ordinary launch, so start from the profile that a finished setup leaves behind.
+    PROFILE="$ISOLATED_HOME/Library/Application Support/$IDENTITY_STATE_DIRECTORY"
+    (umask 077 && mkdir -p "$PROFILE" && python3 - "$PROFILE/profile.json" "$IDENTITY_BUNDLE_ID" <<'PYTHON'
+import json, sys, uuid
+from datetime import datetime, timezone
+
+receipt = dict(version=1, transactionID=str(uuid.uuid4()).upper(), kind="fresh", phase="ready", domain=sys.argv[2],
+               createdAt=datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"))
+with open(sys.argv[1], "x", encoding="utf-8") as file:
+    json.dump(receipt, file)
+PYTHON
+    )
+fi
 # The signed app must exercise its production Keychain backend, but the isolated HOME has no
 # login keychain. Supply a short-lived unlocked default so first-launch writes cannot request UI.
 SMOKE_KEYCHAIN_PATH="$ISOLATED_HOME/Library/Keychains/repoprompt-packaged-smoke.keychain-db"
@@ -162,7 +181,7 @@ isolated_security unlock-keychain -p "$SMOKE_KEYCHAIN_PASSWORD" "$SMOKE_KEYCHAIN
 isolated_security list-keychains -d user -s "$SMOKE_KEYCHAIN_PATH"
 isolated_security default-keychain -d user -s "$SMOKE_KEYCHAIN_PATH"
 
-"$SOCKET_OWNER_HELPER" preflight "$MCP_SOCKET_DIR" ||
+"${SOCKET_OWNER[@]}" preflight "$MCP_SOCKET_DIR" ||
     fail "$SMOKE_LABEL requires no pre-existing live release MCP socket in $MCP_SOCKET_DIR"
 
 MINIMAL_PATH="/usr/bin:/bin:/usr/sbin:/sbin"
@@ -235,13 +254,13 @@ PYTHON
 }
 
 run_external_initialize_request() {
-    python3 - "$MCP_HELPER" "$ISOLATED_HOME" "$ISOLATED_TMP" "$HELPER_REQUEST_TIMEOUT" <<'PYTHON'
+    python3 - "$MCP_HELPER" "$ISOLATED_HOME" "$ISOLATED_TMP" "$HELPER_REQUEST_TIMEOUT" "$IDENTITY_CLIENT_NAME" <<'PYTHON'
 import json
 import os
 import subprocess
 import sys
 
-helper, home, temporary, helper_timeout = sys.argv[1:]
+helper, home, temporary, helper_timeout, client_name = sys.argv[1:]
 environment = {
     "PATH": "/usr/bin:/bin:/usr/sbin:/sbin",
     "HOME": home,
@@ -271,10 +290,10 @@ frames = [
             },
             "clientInfo": {
                 # Admission policy (#1346): the app auto-approves only a kernel-verified bundled
-                # helper whose clientInfo.name starts with "RepoPrompt CLI" (or a live managed
+                # helper whose clientInfo.name starts with its own CLI name (or a live managed
                 # agent). Any other name waits for manual approval (300s) and trips the watchdog.
                 # The name is not trust; the exact helper and socket ownership checks still apply.
-                "name": "RepoPrompt CLI (Packaged Smoke)",
+                "name": f"{client_name} (Packaged Smoke)",
                 "title": "Codex",
                 "version": "0.154.0",
             },
@@ -347,7 +366,7 @@ while (( $(date +%s) <= deadline )); do
     process_matches || fail "packaged app exited before MCP bootstrap completed"
     if [[ -z "$MCP_SOCKET_PATH" ]]; then
         set +e
-        MCP_SOCKET_PATH="$("$SOCKET_OWNER_HELPER" find-owner "$MCP_SOCKET_DIR" "$APP_PID" "$APP_EXECUTABLE" 2>"$TEMP_ROOT/socket-owner.err")"
+        MCP_SOCKET_PATH="$("${SOCKET_OWNER[@]}" find-owner "$MCP_SOCKET_DIR" "$APP_PID" "$APP_EXECUTABLE" 2>"$TEMP_ROOT/socket-owner.err")"
         owner_status=$?
         set -e
         if (( owner_status == 75 )); then
@@ -364,7 +383,7 @@ while (( $(date +%s) <= deadline )); do
         log_phase "$SMOKE_LABEL found owned MCP socket: $MCP_SOCKET_PATH"
     fi
 
-    "$SOCKET_OWNER_HELPER" verify-owner "$MCP_SOCKET_PATH" "$APP_PID" "$APP_EXECUTABLE" ||
+    "${SOCKET_OWNER[@]}" verify-owner "$MCP_SOCKET_PATH" "$APP_PID" "$APP_EXECUTABLE" ||
         fail "$SMOKE_LABEL launched app no longer owns the release MCP socket: $MCP_SOCKET_PATH"
     attempt=$((attempt + 1))
     attempt_stdout="$TEMP_ROOT/windows-attempt-${attempt}.out"
@@ -401,7 +420,7 @@ while (( $(date +%s) <= deadline )); do
             fi
             fail "$SMOKE_LABEL external initialize probe failed with exit $external_status"
         fi
-        "$SOCKET_OWNER_HELPER" verify-owner "$MCP_SOCKET_PATH" "$APP_PID" "$APP_EXECUTABLE" ||
+        "${SOCKET_OWNER[@]}" verify-owner "$MCP_SOCKET_PATH" "$APP_PID" "$APP_EXECUTABLE" ||
             fail "$SMOKE_LABEL release MCP socket ownership changed during the helper request"
         printf 'OK: %s completed bootstrap and windows request with exact helper %s against launched pid %s socket %s\n' \
             "$SMOKE_LABEL" "$MCP_HELPER" "$APP_PID" "$MCP_SOCKET_PATH"

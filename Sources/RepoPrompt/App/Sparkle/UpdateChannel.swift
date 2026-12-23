@@ -29,7 +29,7 @@ struct MakeWorkReleasePolicy: Equatable {
     }
 
     static let production = Self(
-        feedURLString: "https://raw.githubusercontent.com/make-work/agent-updates/main/stable/appcast.xml",
+        feedURLString: "https://raw.githubusercontent.com/make-work/agent-updates/minibrain-agent/stable/appcast.xml",
         publicEd25519: "yA5f285WxOqZNz9yHjx6tw0sSjO4jr9gXPVgqOsN6+U=",
         releaseDownloadPrefix: "https://github.com/make-work/agent/releases/download/",
         releaseAssetFilename: "MakeWork-signed.zip"
@@ -39,6 +39,10 @@ struct MakeWorkReleasePolicy: Equatable {
     let publicEd25519: String
     let releaseDownloadPrefix: String
     let releaseAssetFilename: String
+
+    /// The last build that shipped as RepoPrompt CE under this bundle identifier. It is the first
+    /// entry in this product's update history and must never be installed over it.
+    static let lastSharedIdentityBuild = 67
 
     static func currentAdmission(
         policy: Self = .production,

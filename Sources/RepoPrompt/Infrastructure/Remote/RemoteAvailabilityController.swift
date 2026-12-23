@@ -1,6 +1,7 @@
 import AppKit
 import IOKit.pwr_mgt
 import RepoPromptRemoteProtocol
+import RepoPromptShared
 import ServiceManagement
 
 /// Owns desktop availability policy for the Remote surface. The assertion is
@@ -8,7 +9,7 @@ import ServiceManagement
 /// for input; an idle gateway does not keep the Mac awake.
 @MainActor
 final class RemoteAvailabilityController: ObservableObject {
-    private static let launchAtLoginKey = "RepoPrompt.remote.launchAtLogin"
+    private static let launchAtLoginKey = MCPFilesystemIdentity.current.authorityPreferenceKey("RepoPrompt.remote.launchAtLogin")
 
     @Published private(set) var launchAtLoginEnabled: Bool
     @Published private(set) var preventsIdleSleepForActiveRun = false
@@ -39,9 +40,22 @@ final class RemoteAvailabilityController: ObservableObject {
 
     func refreshLaunchAtLoginStatus() {
         let status = SMAppService.mainApp.status
-        launchAtLoginEnabled = status == .enabled || status == .requiresApproval
+        launchAtLoginEnabled = Self.showsLaunchAtLogin(
+            isRegistered: status == .enabled || status == .requiresApproval,
+            wasChosen: UserDefaults.standard.bool(forKey: Self.launchAtLoginKey),
+            product: MCPFilesystemIdentity.current.product
+        )
         if status == .notFound {
             lastError = "The installed app bundle does not expose a launch-at-login registration."
+        }
+    }
+
+    /// macOS files login items by bundle identifier, so an earlier Make Work build of RepoPrompt CE
+    /// can leave one that Minibrain appears to own. Only a choice made in Minibrain counts.
+    static func showsLaunchAtLogin(isRegistered: Bool, wasChosen: Bool, product: MCPFilesystemIdentity.Product) -> Bool {
+        switch product {
+        case .repoPromptCE: isRegistered
+        case .minibrainAgent: isRegistered && wasChosen
         }
     }
 

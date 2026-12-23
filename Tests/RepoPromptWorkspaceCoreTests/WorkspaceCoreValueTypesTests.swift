@@ -31,6 +31,7 @@ final class WorkspaceCoreValueTypesTests: XCTestCase {
 
     func testWorkspaceStoragePreferenceIgnoresInheritedOutsideSandbox() throws {
         let suiteName = "WorkspaceCoreValueTypesTests.\(UUID().uuidString)"
+        let key = "SelectedStorage"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
@@ -40,9 +41,9 @@ final class WorkspaceCoreValueTypesTests: XCTestCase {
             .appendingPathComponent("rp-outside-\(UUID().uuidString)", isDirectory: true).path
         let insidePath = sandboxRoot.appendingPathComponent("custom", isDirectory: true).path
 
-        defaults.set(outsidePath, forKey: WorkspaceStoragePreference.key)
+        defaults.set(outsidePath, forKey: key)
         XCTAssertEqual(
-            WorkspaceStoragePreference.customStoragePath(defaults: defaults, environment: [:]),
+            WorkspaceStoragePreference.customStoragePath(key: key, defaults: defaults, environment: [:]),
             outsidePath
         )
 
@@ -51,16 +52,16 @@ final class WorkspaceCoreValueTypesTests: XCTestCase {
             WorkspaceStoragePreference.inheritedPreferenceEnvironmentKey: outsidePath
         ]
         XCTAssertNil(
-            WorkspaceStoragePreference.customStoragePath(defaults: defaults, environment: envIgnoringOutside)
+            WorkspaceStoragePreference.customStoragePath(key: key, defaults: defaults, environment: envIgnoringOutside)
         )
 
-        defaults.set(insidePath, forKey: WorkspaceStoragePreference.key)
+        defaults.set(insidePath, forKey: key)
         let envInsideSandbox = [
             WorkspaceStoragePreference.testSandboxEnvironmentKey: sandboxRoot.path,
             WorkspaceStoragePreference.inheritedPreferenceEnvironmentKey: insidePath
         ]
         XCTAssertEqual(
-            WorkspaceStoragePreference.customStoragePath(defaults: defaults, environment: envInsideSandbox),
+            WorkspaceStoragePreference.customStoragePath(key: key, defaults: defaults, environment: envInsideSandbox),
             insidePath
         )
     }

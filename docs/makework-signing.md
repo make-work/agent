@@ -2,21 +2,29 @@
 
 This local seed starts at upstream `00bd90a416359119c87ceaa95e6dee99f7c4e05a`. Its only intended destination is `make-work/agent`. The 13 upstream workflows live as inert fixtures in `.github/upstream-workflows`. Keep that separation during upstream syncs. Make Work QA is the only active workflow. Dispatch it manually on reviewed, protected `main`. Upstream release instructions, publishers and the local self-signed installer do not apply to these builds.
 
+## Which product this builds
+
+One checkout builds two products. Make Work QA builds **Minibrain Agent**: `Minibrain Agent.app`, executable `MinibrainAgent`, bundle ID `dev.minibrain.agent`, command `minibrain-agent`. It keeps its own data, settings, sockets and links. Every other build remains RepoPrompt CE.
+
+`MAKEWORK_PRODUCT=minibrain-agent` selects Minibrain and compiles every target with `MINIBRAIN_AGENT`. The app has no runtime switch. Only an absent variable means RepoPrompt CE; an empty or unknown value stops the build. The build job sets it. The signing scripts refuse to run with it set and take the product from `--makework` instead, so the selector never reaches a job that holds credentials. `MCPFilesystemIdentity` owns the names in Swift, `Scripts/product_identity.py` repeats those the scripts need, and `Scripts/test_minibrain_identity.py` keeps them in step.
+
+Staged paths keep their old names for both products: `.build/release/RepoPrompt.app` and `RepoPrompt-artifact-manifest.json`. The ad-hoc Minibrain candidate uses bundle ID `dev.minibrain.agent.candidate`, so an installed copy can never answer for the real app. At launch a release build opens its data only if its bundle ID, executable, Make Work signature and a build number above 67 all match.
+
 ## Apple Silicon builds and cache
 
 Make Work QA supports Apple Silicon only. The app and MCP helper must each contain exactly `arm64`. The build omits Sentry and stages only `aarch64-apple-darwin` for Codex. The signer derives the same policy from `--makework` and rejects extra runtime targets. Vendored Sparkle and its helpers keep their verified universal slices. Ordinary release candidates still build both architectures.
 
-Only the credential-free build job restores and saves `.build/public-release-swiftpm`. The key includes the toolchain, dependency manifests, build policy, workflow and commit. A compatible earlier commit can seed a new build. After stage validation and upload, a cache miss or prefix hit saves the new commit’s entry. A cache hit never skips packaging or verification. Select `clean_cache` at dispatch to clear scratch and skip both restore and save for that run. This leaves existing entries unchanged. Signing and qualification use separate runners and never access this cache.
+Only the credential-free build job restores and saves `.build/public-release-swiftpm`. The key includes the product, toolchain, dependency manifests, build policy, workflow and commit. A compatible earlier commit can seed a new build. After stage validation and upload, a cache miss or prefix hit saves the new commit’s entry. A cache hit never skips packaging or verification. Select `clean_cache` at dispatch to clear scratch and skip both restore and save for that run. This leaves existing entries unchanged. Signing and qualification use separate runners and never access this cache.
 
 ## Identity and custody
 
 Use the explicit macOS App ID `USTGZADT6L.dev.minibrain.agent`, a `Developer ID Application: Make Work Ltd (USTGZADT6L)` identity with its private key, and a matching unexpired Developer ID provisioning profile. The signed claims `com.apple.application-identifier` and `com.apple.developer.team-identifier` are retained. No extra capabilities, Installer certificate or Keychain Sharing are requested. See [Apple TN3125](https://developer.apple.com/documentation/technotes/tn3125-inside-code-signing-provisioning-profiles).
 
-The `makework-developer-id` mode uses the classic service `dev.minibrain.agent.developer-id.keychain.v1` with one trusted Developer ID requirement. It does not consult the official migration journal or import existing credentials. Keep the service and requirement stable across renewals. Check profile expiry before distribution.
+The `makework-developer-id` mode uses the classic service `dev.minibrain.agent.developer-id.keychain.v1` with one trusted Developer ID requirement. It does not consult the official migration journal or import existing credentials. Keep the service and requirement stable across renewals. Builds up to 67 used the same service under the name RepoPrompt CE. Minibrain can still read the provider keys they saved, but it keeps agent permissions and remote pairing under new `b15.` account names, so nobody inherits an approval they gave to the earlier app. Check profile expiry before distribution.
 
 ## Local path for an authorized operator
 
-Work from a clean, reviewed commit. With enough disk space, run `REPOPROMPT_RELEASE_ARCHS=arm64 ./conductor release artifact` without signing credentials. Use an absolute, private output directory outside the checkout. The first command prints the stage SHA-256. Check the SHA and digest against independent build evidence before signing. Never install the ad-hoc candidate.
+Work from a clean, reviewed commit. With enough disk space, run `MAKEWORK_PRODUCT=minibrain-agent REPOPROMPT_RELEASE_ARCHS=arm64 ./conductor release artifact` without signing credentials. Use an absolute, private output directory outside the checkout. The first command prints the stage SHA-256. Check the SHA and digest against independent build evidence before signing. Never install the ad-hoc candidate.
 
 ```sh
 python3 -I Scripts/makework_artifact.py stage "$OUT/stage.zip" "$REVIEWED_SHA"
@@ -27,7 +35,7 @@ For local signing, keep the identity in the operator's Keychain. Set `REPOPROMPT
 
 ```sh
 export SIGN_IDENTITY='Developer ID Application: Make Work Ltd (USTGZADT6L)'
-python3 -I Scripts/makework_artifact.py sign "$OUT/stage.zip" "$REVIEWED_SHA" "$STAGE_SHA256" "$OUT/RepoPrompt CE.app"
+python3 -I Scripts/makework_artifact.py sign "$OUT/stage.zip" "$REVIEWED_SHA" "$STAGE_SHA256" "$OUT/Minibrain Agent.app"
 ```
 
 This stops before notarization and keeps the local stage build number. Never distribute a local stage. In CI only, after validating the candidate and before signing, both QA and Release use `CFBundleVersion = 44 + GITHUB_RUN_NUMBER`. Retries retain B, gaps are fine. Stop on a counter reset or before exceeding 9999; review a forward-only offset before replacing this workflow. Neither marketing versions nor attempts order updates.
@@ -94,10 +102,29 @@ Use the restricted **Make Work Signing** 1Password vault. Exact titles follow `<
 | `sign_updates` · `makework-sparkle-signing` | `MAKEWORK_SPARKLE_SEED` only | `Make Work Agent — Sparkle Ed25519 Seed` (Document `seed.b64`) |
 | `publish` · `makework-updates-publish` | `MAKEWORK_UPDATES_TOKEN` only | `Make Work Agent — Updates GitHub Token` (Password) |
 
-1. Before merge, audit the distributed floor (44). Require immutable releases on `make-work/agent` and an active **all tags** ruleset: restrict updates and deletion, allow creation, no bypass. Verify generated and custom tags are covered. On public `make-work/agent-updates` (ID `1504312782`), disable Actions. Verify genesis `a439da765d6a6c1ae088dadbb4cbc098988ae9bc` contains only `state.json` with `{"schema":1,"highWater":44,"stable":null,"pending":null}`. Protect `main` including admins, restrict pushes to the token owner, allow direct fast-forwards only, no force or deletion. Audit admins and inherited rules.
+1. Before merge, audit the distributed floor (44). Require immutable releases on `make-work/agent` and an active **all tags** ruleset: restrict updates and deletion, allow creation, no bypass. Verify generated and custom tags are covered. On public `make-work/agent-updates` (ID `1504312782`), disable Actions. Verify genesis `a439da765d6a6c1ae088dadbb4cbc098988ae9bc` contains only `state.json` with `{"schema":1,"highWater":44,"stable":null,"pending":null}`. Protect `main` including admins, restrict pushes to the token owner, allow direct fast-forwards only, no force or deletion. Audit admins and inherited rules. This was the setup for builds up to 67. See *Metadata branches* for later builds.
 2. Use a trusted private Mac with tracing, core dumps and recording disabled. Independently review the stdin helper at `233d8bf9c0d1615c5a80cc59f745dc59cf3ed22a` (SHA-256 `78bd5fffda301f84c22812873e43e9b027eadd6ecd89e667b48d826b0f316f95`) and verify the vendored signer. Generate 32 random bytes once, canonical base64 without newline, directly into the Document by stdin. Restore twice by ID into `xcrun swift Scripts/derive_sparkle_public_key.swift -`. Compare the public results and record the public key, feed URL and date in Notes. Pin the derived public key in the template and Python policy. Protect recovery access: losing this seed can require manual bootstrap.
 3. **Merge PR 1 before uploading new secrets.** Confirm Apple inventory with `--check`; do not reprovision. Create the two empty environments in `make-work/agent`. All three need Selected branches and tags, one Branch rule `main`, zero tags, zero reviewers, admin bypass off. Use an expiring fine-grained PAT owned by `make-work` for `agent-updates` alone, Contents read/write and implicit Metadata read. Verify approval, record scope and schedule renewal. No source, workflow or tap access.
 4. From the clean reviewed revision, verify the helper hash and restored public pin again. Pipe each nonempty value by ID via stdin to `gh secret set` with explicit repository and environment, once, only after checking the name is absent. Never use arguments, files, logs, clipboard, repository or organization secrets. On interruption inspect inventory before resuming. Run `--check-updates`.
+
+## Metadata branches
+
+Builds up to 67 shipped as RepoPrompt CE and read their feed from `main` in `make-work/agent-updates`. Those installations must never be offered Minibrain Agent, because Sparkle would replace the app without moving its data. The two feeds therefore live on separate branches.
+
+| Branch | State | Served to |
+| --- | --- | --- |
+| `main` | Frozen at build 67, commit `23751510c69178c946a8550e730da09e8ac0b6e6` | Installed builds up to 67 |
+| `minibrain-agent` | Starts at that commit and only moves forward | Minibrain Agent |
+
+`Scripts/makework_updates.py` clones only `minibrain-agent`, then requires `main` to equal the pinned commit and the new branch to descend from it. If either check fails, or the branch is missing, publication stops before any write. It never falls back to `main`. Source lookups in `make-work/agent` still use its own `main`.
+
+Creating the branch enables publication, so leave it absent until a release is approved. Then, each with its own explicit approval:
+
+1. Protect `main` in `agent-updates` against every write, including by the publishing token.
+2. Protect the name `minibrain-agent` with the rules `main` had: restricted pushes, fast-forward only, no deletion.
+3. Confirm no ref of that name exists. Create it at exactly the commit above. Stop if one is already there.
+
+If a build above 67 ever reaches `main`, stop. The pin needs a reviewed change; do not guess a new one.
 
 ## Release-only publication
 
@@ -105,14 +132,18 @@ Default `publish_release=false` uses Apple only. Test cached and `clean_cache=tr
 
 The isolated update signer signs the opaque final ZIP and single-item default-channel feed. Qualification verifies both signatures and the exact enclosure against independent evidence before extraction, then rechecks the five root files and separate XML after smoke. Only the serialized macOS publisher has source contents write. It consumes the qualified and XML artifact IDs, not another run's files. Record the SHA, B, tag, run and artifact IDs, stage/receipt/XML hashes and metadata commits.
 
-1. Reserve B in `state.json` (`highWater` and `pending`) with the metadata PAT, retaining the old feed. The approved source main and pinned predecessor must still match.
+1. Reserve B in `state.json` (`highWater` and `pending`) on `minibrain-agent` with the metadata PAT, retaining the old feed. The approved source main and pinned predecessor must still match.
 2. With the source workflow token, create the tag and regular draft, upload ZIP, DMG, manifest, `SHA256SUMS` and signed `appcast.xml`, **not** `receipt.json`. Verify all digests, publish with prerelease false, check the immutable release and anonymous downloads.
-3. With the PAT, move the identical reservation to `stable`, clear `pending` and advance XML together. Verify commit and propagation at `https://raw.githubusercontent.com/make-work/agent-updates/main/stable/appcast.xml`. CDN lag warrants read retries, not another write. Review the resulting `auto_updates true` cask in the summary or seven-day `MakeWork-Cask-<run>-<attempt>` artifact. No tap credentials in CI.
+3. With the PAT, move the identical reservation to `stable`, clear `pending` and advance XML together. Verify commit and propagation at `https://raw.githubusercontent.com/make-work/agent-updates/minibrain-agent/stable/appcast.xml`. CDN lag warrants read retries, not another write. Review the resulting `auto_updates true` cask in the summary or seven-day `MakeWork-Cask-<run>-<attempt>` artifact. No tap credentials in CI.
 
 On interruption inspect first. Rerun **only publish** within seven days with identical artifacts. A matching reservation can resume an orphan tag, missing draft uploads or a public release awaiting feed advancement. A completed match repeats reads and cask rendering only. Stop on conflicting work, unknown drafts, partial `starter` uploads, changed bytes or superseding heads. Never overwrite, re-sign, delete, force or lower the floor. After expiry an operator may complete an already public release only with matching immutable assets, verified signatures, approved SHA and successful QA evidence. Otherwise abandon by reviewed forward commit preserving high water and the old feed, burn the tag and use a higher build.
 
-Bootstrap manually from the DMG (`RepoPrompt CE.app` in Applications). Prove a second higher release updates in-app before a separate `make-work/homebrew-tap` cask PR.
+Bootstrap manually from the DMG (`Minibrain Agent.app` in Applications). Prove a second higher release updates in-app before a separate `make-work/homebrew-tap` PR adds `Casks/minibrain-agent.rb`. The cask conflicts with `make-work-agent`, installs only `Minibrain Agent.app` and has no `zap` stanza, so uninstalling never deletes data. Disable the old cask in its own approved PR. Homebrew does not migrate anyone from one to the other.
 
 ## Installation checks
 
-Before daily adoption, verify two distinct builds on supported Macs using disposable test data and a non-sensitive credential. Confirm persistence and permission behavior after restart, including locked Keychain behavior. Prompt-free operation is unproven. Re-enter credentials, permissions and remote pairing deliberately. Defaults start fresh. Reselect any custom storage location before opening workspaces. CE workspace data, saved prompts, `repoprompt-ce://` and the release MCP socket are shared. Avoid concurrent writers and check the URL handler, direct headless preferences and bundled helper path. Stop on an existing socket owner. Verify only Release updates are offered on signed Make Work builds (no Tip channel, history browser or recovery links), and that updates stay disabled on Debug, test or non-Make-Work builds. Replacing or launching a production app requires separate approval.
+Before daily adoption, verify two distinct builds on supported Macs using disposable test data and a non-sensitive credential. Confirm persistence and permission behavior after restart, including locked Keychain behavior. Prompt-free operation is unproven. Re-enter credentials, permissions and remote pairing deliberately. Minibrain Agent runs beside RepoPrompt CE and beside a Make Work build up to 67. It has its own workspaces, sessions, saved prompts, socket, `minibrain-agent://` links, worktree folders and command. It starts with an empty profile and does not copy data from either app. Reselect any custom storage location; Minibrain creates its own folder inside it and refuses one that overlaps RepoPrompt CE's data.
+
+Preferences are the exception. Builds up to 67 already used the `dev.minibrain.agent` domain, so harmless choices such as appearance carry over. Approvals, remote access, launch at login and the custom storage location do not. Do not run a build up to 67 and Minibrain together, because both write that domain.
+
+Two apps can open the same Git clone, but their locks do not see each other. Use separate clones for parallel work. On first launch, check that `~/.minibrain/bin/minibrain-agent` points into the installed app. If another file occupies that path, Minibrain leaves it alone and turns off the integrations that need it until you move the file. Stop on an existing socket owner. Verify only Release updates are offered on signed Make Work builds (no Tip channel, history browser or recovery links), and that updates stay disabled on Debug, test or non-Make-Work builds. Replacing or launching a production app requires separate approval.

@@ -20,6 +20,7 @@ public extension MCPFilesystemIdentity {
         switch (product, buildFlavor) {
         case (.repoPromptCE, .debug): true
         case (.repoPromptCE, .release): false
+        case (.minibrainAgent, _): true
         }
     }
 
@@ -28,6 +29,15 @@ public extension MCPFilesystemIdentity {
     var productDisplayName: String {
         switch product {
         case .repoPromptCE: "RepoPrompt CE"
+        case .minibrainAgent: applicationStateDirectoryName
+        }
+    }
+
+    /// The name used in menus.
+    var shortDisplayName: String {
+        switch product {
+        case .repoPromptCE: "RepoPrompt"
+        case .minibrainAgent: productDisplayName
         }
     }
 
@@ -35,22 +45,101 @@ public extension MCPFilesystemIdentity {
         switch (product, buildFlavor) {
         case (.repoPromptCE, .debug): "com.repoprompt.ce.debug"
         case (.repoPromptCE, .release): "com.pvncher.repoprompt.ce"
+        case (.minibrainAgent, .debug): "dev.minibrain.agent.debug"
+        case (.minibrainAgent, .release): "dev.minibrain.agent"
         }
     }
 
-    /// Release domains whose custom storage roots an isolated profile must avoid.
-    var protectedPreferencesDomains: [String] {
+    /// This product's preferences as both the app and its helper see them. A helper started through
+    /// a link has no bundle identity, so it opens the domain by name. Inside the app's bundle that
+    /// name is refused because it already is the standard domain.
+    var preferences: UserDefaults {
+        let own: UserDefaults? = switch product {
+        case .repoPromptCE: nil
+        case .minibrainAgent: UserDefaults(suiteName: preferencesDomain)
+        }
+        return own ?? .standard
+    }
+
+    /// Preference domains and keys that may name another profile's custom storage root. Minibrain
+    /// lists its own release domain: a Make Work build of RepoPrompt CE stored a selection there.
+    var protectedCustomStorageSelections: [(domain: String, key: String)] {
+        let ce = Self.repoPromptCE(.release)
+        let release = ce.customStoragePreferenceKey
+        let domains = [ce.preferencesDomain, ce.launchBundleIdentifier].map { (domain: $0, key: release) }
         switch product {
-        case .repoPromptCE: ["com.pvncher.repoprompt.ce", "com.repoprompt.ce", "dev.minibrain.agent"]
+        case .repoPromptCE: return domains
+        case .minibrainAgent:
+            let otherFlavor = withBuildFlavor(buildFlavor == .debug ? .release : .debug)
+            return domains + [
+                (Self.repoPromptCE(.debug).preferencesDomain, release),
+                (withBuildFlavor(.release).preferencesDomain, release),
+                (otherFlavor.preferencesDomain, otherFlavor.customStoragePreferenceKey)
+            ]
         }
     }
 
-    /// The bundle a standalone helper asks Launch Services to open. CE release targets the
-    /// distributed app's signed identifier, which differs from its preferences domain.
+    /// Where this product keeps the custom storage selection within its own domain.
+    var customStoragePreferenceKey: String {
+        switch product {
+        case .repoPromptCE: "GlobalCustomStorageURL"
+        case .minibrainAgent: "MinibrainCustomStorageURL"
+        }
+    }
+
+    /// Leads preferences that grant access or start work unattended.
+    static let authorityPreferencePrefix = "b15."
+
+    /// The stored key for a preference that grants access or starts work unattended. Make Work builds
+    /// of RepoPrompt CE saved such choices in the domain Minibrain now uses. They were not given to
+    /// this product, so it neither reads nor deletes them.
+    func authorityPreferenceKey(_ key: String) -> String {
+        switch product {
+        case .repoPromptCE: key
+        case .minibrainAgent: Self.authorityPreferencePrefix + key
+        }
+    }
+
+    /// Whether edits apply without review until the user chooses otherwise.
+    var appliesEditsWithoutReviewByDefault: Bool {
+        switch product {
+        case .repoPromptCE: true
+        case .minibrainAgent: false
+        }
+    }
+
+    /// State, relative to Application Support, that this profile may never open or contain.
+    var protectedStateRelativePaths: [String] {
+        switch product {
+        case .repoPromptCE:
+            return [releaseCounterpart.applicationStateDirectoryName, releaseCounterpart.savedPromptsRelativePath]
+        case .minibrainAgent:
+            let (release, debug) = (Self.repoPromptCE(.release), Self.repoPromptCE(.debug))
+            let otherFlavor = withBuildFlavor(buildFlavor == .debug ? .release : .debug)
+            return [
+                release.applicationStateDirectoryName, debug.applicationStateDirectoryName, debug.debugRecoveryDirectoryName,
+                release.savedPromptsRelativePath, (release.deviceIdentityRelativePath as NSString).deletingLastPathComponent,
+                otherFlavor.applicationStateDirectoryName, otherFlavor.debugRecoveryDirectoryName
+            ]
+        }
+    }
+
+    /// The main executable inside this product's app bundle.
+    var appExecutableName: String {
+        switch (product, buildFlavor) {
+        case (.repoPromptCE, .debug): "RepoPromptDebug"
+        case (.repoPromptCE, .release): "RepoPrompt"
+        case (.minibrainAgent, .debug): "MinibrainAgentDebug"
+        case (.minibrainAgent, .release): "MinibrainAgent"
+        }
+    }
+
+    /// The bundle a standalone helper asks Launch Services to open.
     var launchBundleIdentifier: String {
         switch (product, buildFlavor) {
         case (.repoPromptCE, .debug): "com.repoprompt.ce.debug"
-        case (.repoPromptCE, .release): "dev.minibrain.agent"
+        case (.repoPromptCE, .release): "com.repoprompt.ce"
+        case (.minibrainAgent, _): preferencesDomain
         }
     }
 
@@ -59,6 +148,7 @@ public extension MCPFilesystemIdentity {
         switch (product, buildFlavor) {
         case (.repoPromptCE, .debug): "\(applicationStateDirectoryName)/SavedPrompts"
         case (.repoPromptCE, .release): "com.pvncher.repoprompt"
+        case (.minibrainAgent, _): "\(applicationStateDirectoryName)/SavedPrompts"
         }
     }
 
@@ -66,6 +156,8 @@ public extension MCPFilesystemIdentity {
         switch (product, buildFlavor) {
         case (.repoPromptCE, .debug): "RepoPrompt-Debug-Backup"
         case (.repoPromptCE, .release): "RepoPrompt-Backup"
+        case (.minibrainAgent, .debug): "Minibrain-Agent-Debug-Backup"
+        case (.minibrainAgent, .release): "Minibrain-Agent-Backup"
         }
     }
 
@@ -73,6 +165,7 @@ public extension MCPFilesystemIdentity {
     var deviceIdentityRelativePath: String {
         switch product {
         case .repoPromptCE: "com.repoprompt/device-id"
+        case .minibrainAgent: "\(applicationStateDirectoryName)/MCP/device-id"
         }
     }
 
@@ -80,26 +173,35 @@ public extension MCPFilesystemIdentity {
         switch (product, buildFlavor) {
         case (.repoPromptCE, .debug): "repoprompt-ce-debug-overseer-v1"
         case (.repoPromptCE, .release): "repoprompt-ce-release-overseer-v1"
+        case (.minibrainAgent, .debug): "minibrain-agent-debug-overseer-v1"
+        case (.minibrainAgent, .release): "minibrain-agent-release-overseer-v1"
         }
     }
 
-    // MARK: - Debug profile seeding
+    // MARK: - Profile admission
 
+    /// Beside the state directory, so that publishing or replacing the directory never moves the lock.
     var debugSeedLockFileName: String {
-        switch product {
-        case .repoPromptCE: ".repoprompt-ce-debug-seed.lock"
+        switch (product, buildFlavor) {
+        case (.repoPromptCE, _): ".repoprompt-ce-debug-seed.lock"
+        case (.minibrainAgent, .debug): ".minibrain-agent-debug-seed.lock"
+        case (.minibrainAgent, .release): ".minibrain-agent-profile.lock"
         }
     }
 
+    /// Beside the state directory. Holds archived debug profiles and unpublished first-run stages.
     var debugRecoveryDirectoryName: String {
-        switch product {
-        case .repoPromptCE: "RepoPrompt CE Debug Recovery"
+        switch (product, buildFlavor) {
+        case (.repoPromptCE, _): "RepoPrompt CE Debug Recovery"
+        case (.minibrainAgent, .debug): "Minibrain Agent Debug Recovery"
+        case (.minibrainAgent, .release): "Minibrain Agent Recovery"
         }
     }
 
     var oracleRetentionDirectoryPrefix: String {
         switch product {
         case .repoPromptCE: "rpce-oracle-retention-"
+        case .minibrainAgent: "mba-oracle-retention-"
         }
     }
 
@@ -110,26 +212,31 @@ public extension MCPFilesystemIdentity {
         switch (product, buildFlavor) {
         case (.repoPromptCE, .debug): "RepoPrompt CE/Codex/Debug"
         case (.repoPromptCE, .release): "RepoPrompt CE/Codex/Release"
+        case (.minibrainAgent, _): "\(applicationStateDirectoryName)/Codex"
         }
     }
 
     var codexProjectionManifestFileName: String {
         switch product {
         case .repoPromptCE: ".repoprompt-agents-projection.json"
+        case .minibrainAgent: ".minibrain-agents-projection.json"
         }
     }
 
     // MARK: - MCP integration
 
     var mcpServerName: String {
-        switch product {
-        case .repoPromptCE: "RepoPromptCE"
+        switch (product, buildFlavor) {
+        case (.repoPromptCE, _): "RepoPromptCE"
+        case (.minibrainAgent, .debug): "MinibrainAgentDebug"
+        case (.minibrainAgent, .release): "MinibrainAgent"
         }
     }
 
     var grokRuntimeServerName: String {
         switch product {
         case .repoPromptCE: "RepoPromptCEGrokRuntime"
+        case .minibrainAgent: "\(mcpServerName)GrokRuntime"
         }
     }
 
@@ -140,6 +247,7 @@ public extension MCPFilesystemIdentity {
     var cursorInstallName: String {
         switch product {
         case .repoPromptCE: "RepoPrompt"
+        case .minibrainAgent: mcpServerName
         }
     }
 
@@ -147,6 +255,7 @@ public extension MCPFilesystemIdentity {
     var cliClientNamePrefix: String {
         switch product {
         case .repoPromptCE: "RepoPrompt CLI"
+        case .minibrainAgent: "\(productDisplayName) CLI"
         }
     }
 
@@ -154,12 +263,14 @@ public extension MCPFilesystemIdentity {
     var claudeWrapperLabel: String {
         switch product {
         case .repoPromptCE: "claude-rpce"
+        case .minibrainAgent: claudeWrapperCommandName
         }
     }
 
     var claudeWrapperTemporaryPrefix: String {
         switch product {
         case .repoPromptCE: "claude-rp-"
+        case .minibrainAgent: "claude-mba-"
         }
     }
 
@@ -167,27 +278,34 @@ public extension MCPFilesystemIdentity {
     var documentedCLICommandName: String {
         switch product {
         case .repoPromptCE: releaseCounterpart.pathCLICommandName
+        case .minibrainAgent: pathCLICommandName
         }
     }
 
     /// Leads generated skill and slash-command names.
     var workflowCommandPrefix: String {
-        switch product {
-        case .repoPromptCE: "rp-"
+        switch (product, buildFlavor) {
+        case (.repoPromptCE, _): "rp-"
+        case (.minibrainAgent, .debug): "mba-debug-"
+        case (.minibrainAgent, .release): "mba-"
         }
     }
 
     /// Leads the frontmatter keys that mark a generated skill as this product's to update or remove.
     var managedSkillKeyPrefix: String {
-        switch product {
-        case .repoPromptCE: "repoprompt_"
+        switch (product, buildFlavor) {
+        case (.repoPromptCE, _): "repoprompt_"
+        case (.minibrainAgent, .debug): "minibrain_agent_debug_"
+        case (.minibrainAgent, .release): "minibrain_agent_"
         }
     }
 
     /// Leads the OpenCode mode identifiers this product provides to the runs it launches.
     var openCodeModePrefix: String {
-        switch product {
-        case .repoPromptCE: "repoprompt_"
+        switch (product, buildFlavor) {
+        case (.repoPromptCE, _): "repoprompt_"
+        case (.minibrainAgent, .debug): "minibrain_agent_debug_"
+        case (.minibrainAgent, .release): "minibrain_agent_"
         }
     }
 
@@ -195,6 +313,7 @@ public extension MCPFilesystemIdentity {
     var legacyOpenCodeCommandNames: Set<String> {
         switch product {
         case .repoPromptCE: ["repoprompt_cli", "repoprompt_cli_debug", "repoprompt-mcp"]
+        case .minibrainAgent: []
         }
     }
 
@@ -202,6 +321,7 @@ public extension MCPFilesystemIdentity {
     var legacyOpenCodeInstallDirectories: [String] {
         switch product {
         case .repoPromptCE: ["/repoprompt/"]
+        case .minibrainAgent: []
         }
     }
 
@@ -209,36 +329,47 @@ public extension MCPFilesystemIdentity {
     var providerScratchDirectoryPrefix: String {
         switch product {
         case .repoPromptCE: "RepoPrompt"
+        case .minibrainAgent: mcpServerName
         }
     }
 
+    /// Launch prompt scratch, relative to the temporary directory.
     var discoveryScratchDirectoryName: String {
-        "\(providerScratchDirectoryPrefix)Discover"
+        switch product {
+        case .repoPromptCE: "RepoPromptDiscover"
+        case .minibrainAgent: "\(applicationStateDirectoryName)/Discover"
+        }
     }
 
     var headlessChildDirectoryPrefix: String {
-        switch product {
-        case .repoPromptCE: "rpce-h-"
+        switch (product, buildFlavor) {
+        case (.repoPromptCE, _): "rpce-h-"
+        case (.minibrainAgent, .debug): "mbd-h-"
+        case (.minibrainAgent, .release): "mb-h-"
         }
     }
 
     var headlessReadSlotDirectoryName: String {
         switch product {
         case .repoPromptCE: "repoprompt-ce-headless-file-reads"
+        case .minibrainAgent: "\(pathCLICommandName)-headless-file-reads"
         }
     }
 
     var socketOwnershipRecordPrefix: String {
         switch product {
         case .repoPromptCE: "repoprompt-ce-socket-identity-v1"
+        case .minibrainAgent: "\(pathCLICommandName)-socket-identity-v1"
         }
     }
 
     // MARK: - System routing
 
     var urlScheme: String {
-        switch product {
-        case .repoPromptCE: "repoprompt-ce"
+        switch (product, buildFlavor) {
+        case (.repoPromptCE, _): "repoprompt-ce"
+        case (.minibrainAgent, .debug): "minibrain-agent-debug"
+        case (.minibrainAgent, .release): "minibrain-agent"
         }
     }
 
@@ -246,33 +377,72 @@ public extension MCPFilesystemIdentity {
     var legacyURLSchemes: [String] {
         switch product {
         case .repoPromptCE: ["repoprompt"]
+        case .minibrainAgent: []
+        }
+    }
+
+    /// Follows the bundle identifier. Items indexed under another suffix stay untouched.
+    var spotlightDomainSuffix: String {
+        switch product {
+        case .repoPromptCE: "open-windows"
+        case .minibrainAgent: "b15.open-windows"
+        }
+    }
+
+    /// Leads notification request and thread identifiers.
+    var notificationIdentifierPrefix: String {
+        switch product {
+        case .repoPromptCE: "rp."
+        case .minibrainAgent: "\(workflowCommandPrefix)b15."
+        }
+    }
+
+    /// Darwin notifications reach every process on the Mac, so each product posts its own.
+    var fontScaleNotificationName: String {
+        switch product {
+        case .repoPromptCE: "com.repoprompt.fontScaleDidChange"
+        case .minibrainAgent: "\(preferencesDomain).fontScaleDidChange"
+        }
+    }
+
+    /// The unified logging subsystem people filter by when they collect logs.
+    var logSubsystem: String {
+        switch product {
+        case .repoPromptCE: "com.pvncher.repoprompt.ce"
+        case .minibrainAgent: preferencesDomain
         }
     }
 
     var spotlightItemPrefix: String {
         switch product {
         case .repoPromptCE: "rpce.spotlight.v1."
+        case .minibrainAgent: "\(workflowCommandPrefix)spotlight.v1."
         }
     }
 
     // MARK: - Git
 
     var worktreeContainerDirectoryName: String {
-        switch product {
-        case .repoPromptCE: ".repoprompt-worktrees"
+        switch (product, buildFlavor) {
+        case (.repoPromptCE, _): ".repoprompt-worktrees"
+        case (.minibrainAgent, .debug): ".minibrain-debug-worktrees"
+        case (.minibrainAgent, .release): ".minibrain-worktrees"
         }
     }
 
     /// Leads generated worktree directories (`rp-agent-…`) and branches (`rp/agent/…`).
     var worktreeNamePrefix: String {
-        switch product {
-        case .repoPromptCE: "rp"
+        switch (product, buildFlavor) {
+        case (.repoPromptCE, _): "rp"
+        case (.minibrainAgent, .debug): "mba-debug"
+        case (.minibrainAgent, .release): "mba"
         }
     }
 
     var worktreeMutexDirectoryName: String {
         switch product {
         case .repoPromptCE: "repoprompt-mutex"
+        case .minibrainAgent: "\(pathCLICommandName)-mutex"
         }
     }
 }

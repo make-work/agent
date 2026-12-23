@@ -43,7 +43,7 @@ final actor ServerController: ObservableObject {
 
     /// Default ("Always allow") mode deliberately trusts self-reported names, as before #1346.
     /// Strict mode ignores both this persisted list and the built-in set.
-    private static let alwaysAllowedKey = "mcp.alwaysAllowedClients"
+    private static let alwaysAllowedKey = MCPFilesystemIdentity.current.authorityPreferenceKey("mcp.alwaysAllowedClients")
     private static let defaultAlwaysAllowedClients: Set<String> = [
         "claude-code", "codex-mcp-client", "gemini-cli-mcp-client",
         "opencode", "cursor", "cursor-mcp-client", "claude-ai"
@@ -459,7 +459,7 @@ final actor ServerController: ObservableObject {
     }
 
     /// Key for auto-approve all clients setting
-    private static let autoApproveAllClientsKey = "mcpAutoApproveAllClients"
+    private static let autoApproveAllClientsKey = MCPFilesystemIdentity.current.authorityPreferenceKey("mcpAutoApproveAllClients")
 
     /// Whether to auto-approve all new clients without user confirmation
     private var autoApproveAllClients: Bool {

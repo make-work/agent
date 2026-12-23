@@ -27,14 +27,21 @@ struct AppNotificationResponse: Equatable {
     }
 
     init(response: UNNotificationResponse) {
-        let userInfo = response.notification.request.content.userInfo
+        let request = response.notification.request
+        let userInfo = Self.ownedUserInfo(request.content.userInfo, requestIdentifier: request.identifier)
         self.init(
-            requestIdentifier: response.notification.request.identifier,
+            requestIdentifier: request.identifier,
             actionIdentifier: response.actionIdentifier,
             userText: (response as? UNTextInputNotificationResponse)?.userText,
             payload: AppNotificationPayload.parse(userInfo),
             route: AgentSessionDeepLinkRoute.parse(notificationUserInfo: userInfo)
         )
+    }
+
+    /// Notification Center keeps what an earlier app with this bundle identifier posted. Its
+    /// windows and sessions are not this product's, so a click only opens the app.
+    static func ownedUserInfo(_ userInfo: [AnyHashable: Any], requestIdentifier: String) -> [AnyHashable: Any] {
+        requestIdentifier.hasPrefix(AppNotificationIdentifier.prefix) ? userInfo : [:]
     }
 }
 

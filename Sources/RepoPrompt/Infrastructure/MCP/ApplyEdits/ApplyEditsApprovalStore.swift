@@ -1,5 +1,6 @@
 import Foundation
 import RepoPromptAgentRuntime
+import RepoPromptShared
 
 struct ApplyEditsApprovalSnapshot: Equatable {
     let scope: ApplyEditsApprovalScope
@@ -11,13 +12,13 @@ struct ApplyEditsApprovalSnapshot: Equatable {
 actor ApplyEditsApprovalStore: Sendable {
     static let shared = ApplyEditsApprovalStore()
 
-    private static let autoEditEnabledDefaultsKey = "agentModeAutoEditEnabled"
+    private static let autoEditEnabledDefaultsKey = MCPFilesystemIdentity.current.authorityPreferenceKey("agentModeAutoEditEnabled")
 
     nonisolated static func globalDefaultAutoEditEnabled() -> Bool {
         if let value = UserDefaults.standard.object(forKey: autoEditEnabledDefaultsKey) as? Bool {
             return value
         }
-        return true
+        return MCPFilesystemIdentity.current.appliesEditsWithoutReviewByDefault
     }
 
     nonisolated static func setGlobalDefaultAutoEditEnabled(_ enabled: Bool) {

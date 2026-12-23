@@ -92,9 +92,16 @@ else
 fi
 source "$SCRIPT_DIR/load_release_metadata.sh"
 load_release_metadata "$APPROVED_SOURCE_ROOT"
+product=repoprompt-ce
+[[ "${1:-}" != --makework ]] || product=minibrain-agent
+# The caller's arguments choose the product. The environment and the stage cannot.
+identity_assignments="$(python3 -B "$SCRIPT_DIR/product_identity.py" release --product "$product")" || exit
+eval "$identity_assignments"
 if [[ $# == 1 && $1 == --makework ]]; then
     [[ -z "$TIP_ROLLOUT_DECLARATION_NAME" ]] || fail 'Mixed Make Work and Tip policy'
     configure_release_architectures arm64
+    DISPLAY_NAME="$IDENTITY_DISPLAY_NAME"
+    BUNDLE_ID="$IDENTITY_BUNDLE_ID.candidate"
 else
     [[ $# == 0 ]] || fail 'Unknown staged validation arguments'
     configure_release_architectures
@@ -109,7 +116,7 @@ fi
 
 APP_BUNDLE="$ROOT_DIR/.build/release/$APP_NAME.app"
 
-python3 - "$ROOT_DIR" "$APP_BUNDLE" "$TIP_ROLLOUT_DECLARATION_NAME" <<'PYTHON'
+python3 - "$ROOT_DIR" "$APP_BUNDLE" "$TIP_ROLLOUT_DECLARATION_NAME" "$IDENTITY_EXECUTABLE" <<'PYTHON'
 import os
 import stat
 import sys
@@ -118,6 +125,7 @@ from pathlib import Path
 root = Path(sys.argv[1])
 app = Path(sys.argv[2])
 tip_rollout_declaration_name = sys.argv[3]
+executable = sys.argv[4]
 
 def fail(message: str) -> None:
     raise SystemExit(f"ERROR: {message}")
@@ -159,12 +167,15 @@ for path in [
     root / "RELEASE_COMMIT",
     app / "Contents" / "Info.plist",
     root / ".build" / "release" / "RepoPrompt-artifact-manifest.json",
-    app / "Contents" / "MacOS" / "RepoPrompt",
+    app / "Contents" / "MacOS" / executable,
     app / "Contents" / "MacOS" / "repoprompt-mcp",
 ]:
     require_regular_file(path)
 if tip_rollout_declaration_name:
     require_regular_file(root / tip_rollout_declaration_name)
+executables = {path.name for path in (app / "Contents" / "MacOS").iterdir()}
+if executables != {executable, "repoprompt-mcp"}:
+    fail(f"unexpected staged executables: {sorted(executables ^ {executable, 'repoprompt-mcp'})}")
 
 top_level = {path.name for path in root.iterdir()}
 expected_top_level = {".build", "LICENSE", "RELEASE_COMMIT", "THIRD_PARTY_NOTICES.md", "ThirdPartyLicenses", "version.env"}
@@ -201,7 +212,7 @@ if [[ -n "$TIP_ROLLOUT_DECLARATION_NAME" ]]; then
         fail "Staged Tip rollout declaration does not match approved source"
 fi
 
-"$SCRIPT_DIR/validate_required_swiftpm_resource_bundles.sh" "$APP_BUNDLE" "Staged app SwiftPM resource bundle layout"
+"$SCRIPT_DIR/validate_required_swiftpm_resource_bundles.sh" "$APP_BUNDLE" "Staged app SwiftPM resource bundle layout" "$IDENTITY_EXECUTABLE"
 "$SCRIPT_DIR/validate_embedded_mcp_helper_layout.sh" "$APP_BUNDLE" "Staged app MCP helper layout"
 "$SCRIPT_DIR/validate_app_architectures.sh" "$APP_BUNDLE" "$RELEASE_ARCHS" "Staged public app"
 python3 "$SCRIPT_DIR/codex_runtime_artifact.py" \
@@ -225,13 +236,13 @@ REPOPROMPT_RELEASE_SOURCE_ROOT="$APPROVED_SOURCE_ROOT" \
     "$SCRIPT_DIR/validate_packaged_legal.sh" "$APP_BUNDLE"
 
 PYTHONDONTWRITEBYTECODE=1 python3 - "$SCRIPT_DIR" "$APPROVED_SOURCE_ROOT/AppBundle/Info.plist.template" "$APP_BUNDLE/Contents/Info.plist" \
-    "$APP_NAME" "$DISPLAY_NAME" "$BUNDLE_ID" "$MARKETING_VERSION" "$BUILD_NUMBER" \
-    "${REPOPROMPT_IDENTITY_MIGRATION_PHASE:-disabled}" <<'PYTHON'
+    "$IDENTITY_EXECUTABLE" "$DISPLAY_NAME" "$BUNDLE_ID" "$MARKETING_VERSION" "$BUILD_NUMBER" \
+    "${REPOPROMPT_IDENTITY_MIGRATION_PHASE:-disabled}" "$IDENTITY_PRODUCT" <<'PYTHON'
 import plistlib
 import sys
 from pathlib import Path
 
-scripts, template, actual, app_name, display_name, bundle_id, version, build, identity_migration_phase = sys.argv[1:]
+scripts, template, actual, app_name, display_name, bundle_id, version, build, identity_migration_phase, product = sys.argv[1:]
 sys.path.insert(0, scripts)
 from makework_artifact import render_info_plist
 
@@ -248,7 +259,7 @@ text = render_info_plist(Path(template), {
     "__LOCAL_SIGNING_CERTIFICATE_SHA256__": "",
     "__LOCAL_SECURE_STORAGE_GENERATION__": "",
     "__IDENTITY_MIGRATION_PHASE__": identity_migration_phase,
-})
+}, product)
 expected_plist = plistlib.loads(text.encode("utf-8"))
 actual_plist = plistlib.loads(Path(actual).read_bytes())
 if expected_plist != actual_plist:

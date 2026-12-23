@@ -15,7 +15,11 @@ extension CodeMapArtifactRuntime {
             applicationSupportRootURL: identity.applicationSupportRootURL(),
             postSuccessfulInitialization: {
                 #if !DEBUG
-                    CodeMapV6CacheDeletionScheduler.schedule()
+                    // Only RepoPrompt CE ever wrote a V6 cache.
+                    switch identity.product {
+                    case .repoPromptCE: CodeMapV6CacheDeletionScheduler.schedule()
+                    case .minibrainAgent: break
+                    }
                 #endif
             },
             globalCodeMapsDisabled: {

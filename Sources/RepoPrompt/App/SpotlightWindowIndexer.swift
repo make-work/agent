@@ -48,7 +48,7 @@ enum SpotlightWindowItemID: Hashable {
     static func domainIdentifier(bundleIdentifier: String? = Bundle.main.bundleIdentifier) -> String {
         let trimmed = bundleIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines)
         let base = (trimmed?.isEmpty == false ? trimmed : nil) ?? MCPFilesystemIdentity.current.releaseCounterpart.launchBundleIdentifier
-        return "\(base).open-windows"
+        return "\(base).\(MCPFilesystemIdentity.current.spotlightDomainSuffix)"
     }
 
     init?(rawValue: String) {

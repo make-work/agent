@@ -10,12 +10,18 @@ import os
 from pathlib import Path
 import platform
 import subprocess
+import sys
+
+if __name__ == '__main__':
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+import product_identity
 
 
 POLICY_FILES = (
     'Scripts/ci_release_cache.py',
     '.github/workflows/makework-qa.yml',
     'Scripts/makework_artifact.py',
+    'Scripts/product_identity.py',
     'Scripts/load_release_metadata.sh',
     'Scripts/codex_runtime_artifact.py',
     'Scripts/validate_app_architectures.sh',
@@ -44,7 +50,7 @@ def _package_directories(source: Path):
         yield from os.walk(source / name)
 
 
-def key(source: Path, tooling: Path, sentry: bool, toolchain: dict) -> str:
+def key(source: Path, tooling: Path, sentry: bool, toolchain: dict, product: str = product_identity.REPOPROMPT_CE) -> str:
     files = {}
     for path in ('Package.swift', 'Package.resolved'):
         files['source/' + path] = (source / path).read_bytes().hex()
@@ -61,7 +67,7 @@ def key(source: Path, tooling: Path, sentry: bool, toolchain: dict) -> str:
         files['tooling/' + path.relative_to(tooling).as_posix()] = path.read_bytes().hex()
     identity = {'schema': 1, 'source_path': str(source.resolve()),
                 'tooling_path': str(tooling.resolve()), 'sentry': sentry,
-                'toolchain': toolchain, 'files': files}
+                'toolchain': toolchain, 'files': files, 'product': product}
     digest = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
     return 'swiftpm-release-v2-' + digest
 
@@ -85,7 +91,7 @@ def main() -> None:
     parser.add_argument('--sentry', choices=('0', '1'), required=True)
     args = parser.parse_args()
     print(key(args.source_root.resolve(), args.tooling_root.resolve(),
-              args.sentry == '1', installed_toolchain()))
+              args.sentry == '1', installed_toolchain(), product_identity.selected()))
 
 
 if __name__ == '__main__':

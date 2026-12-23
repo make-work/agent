@@ -8,6 +8,7 @@ import Foundation
 public struct MCPFilesystemIdentity: Equatable, Sendable {
     public enum Product: String, Sendable {
         case repoPromptCE
+        case minibrainAgent
     }
 
     public enum BuildFlavor: String, Sendable {
@@ -15,8 +16,12 @@ public struct MCPFilesystemIdentity: Equatable, Sendable {
         case release
     }
 
-    // The one build-flavor selection for app, CLI, and shared state writers.
-    #if DEBUG
+    // The one product and build-flavor selection for app, CLI, and shared state writers.
+    #if MINIBRAIN_AGENT && DEBUG
+        public static let current = minibrainAgent(.debug)
+    #elseif MINIBRAIN_AGENT
+        public static let current = minibrainAgent(.release)
+    #elseif DEBUG
         public static let current = repoPromptCE(.debug)
     #else
         public static let current = repoPromptCE(.release)
@@ -42,10 +47,18 @@ public struct MCPFilesystemIdentity: Equatable, Sendable {
         Self(product: .repoPromptCE, buildFlavor: buildFlavor)
     }
 
+    public static func minibrainAgent(_ buildFlavor: BuildFlavor) -> Self {
+        Self(product: .minibrainAgent, buildFlavor: buildFlavor)
+    }
+
     public var socketDirectoryName: String {
-        switch product {
-        case .repoPromptCE:
+        switch (product, buildFlavor) {
+        case (.repoPromptCE, _):
             "repoprompt-ce-mcp"
+        case (.minibrainAgent, .debug):
+            "minibrain-agent-mcp-d"
+        case (.minibrainAgent, .release):
+            "minibrain-agent-mcp"
         }
     }
 
@@ -55,6 +68,10 @@ public struct MCPFilesystemIdentity: Equatable, Sendable {
             "repoprompt-ce-D-\(protocolVersion).sock"
         case (.repoPromptCE, .release):
             "repoprompt-ce-\(protocolVersion).sock"
+        case (.minibrainAgent, .debug):
+            "minibrain-agent-D-\(protocolVersion).sock"
+        case (.minibrainAgent, .release):
+            "minibrain-agent-\(protocolVersion).sock"
         }
     }
 
@@ -64,12 +81,17 @@ public struct MCPFilesystemIdentity: Equatable, Sendable {
             "MCPEvents-CE-D-\(protocolVersion)"
         case (.repoPromptCE, .release):
             "MCPEvents-CE-\(protocolVersion)"
+        case (.minibrainAgent, .debug):
+            "MCPEvents-MBA-D-\(protocolVersion)"
+        case (.minibrainAgent, .release):
+            "MCPEvents-MBA-\(protocolVersion)"
         }
     }
 
     public var applicationSupportDirectoryName: String {
         switch product {
         case .repoPromptCE: "RepoPrompt CE"
+        case .minibrainAgent: applicationStateDirectoryName
         }
     }
 
@@ -79,6 +101,8 @@ public struct MCPFilesystemIdentity: Equatable, Sendable {
         switch (product, buildFlavor) {
         case (.repoPromptCE, .release): "RepoPrompt CE"
         case (.repoPromptCE, .debug): "RepoPrompt CE Debug"
+        case (.minibrainAgent, .debug): "Minibrain Agent Debug"
+        case (.minibrainAgent, .release): "Minibrain Agent"
         }
     }
 
@@ -88,6 +112,10 @@ public struct MCPFilesystemIdentity: Equatable, Sendable {
             "MCPKillSignals-CE-D-\(protocolVersion)"
         case (.repoPromptCE, .release):
             "MCPKillSignals-CE-\(protocolVersion)"
+        case (.minibrainAgent, .debug):
+            "MCPKillSignals-MBA-D-\(protocolVersion)"
+        case (.minibrainAgent, .release):
+            "MCPKillSignals-MBA-\(protocolVersion)"
         }
     }
 
@@ -96,6 +124,10 @@ public struct MCPFilesystemIdentity: Equatable, Sendable {
         case (.repoPromptCE, .debug):
             "discovery_debug.json"
         case (.repoPromptCE, .release):
+            "discovery.json"
+        case (.minibrainAgent, .debug):
+            "discovery_debug.json"
+        case (.minibrainAgent, .release):
             "discovery.json"
         }
     }
@@ -106,6 +138,10 @@ public struct MCPFilesystemIdentity: Equatable, Sendable {
             "mcp-config_debug.json"
         case (.repoPromptCE, .release):
             "mcp-config.json"
+        case (.minibrainAgent, .debug):
+            "mcp-config_debug.json"
+        case (.minibrainAgent, .release):
+            "mcp-config.json"
         }
     }
 
@@ -114,6 +150,10 @@ public struct MCPFilesystemIdentity: Equatable, Sendable {
         case (.repoPromptCE, .debug):
             "mcp-routing_debug.json"
         case (.repoPromptCE, .release):
+            "mcp-routing.json"
+        case (.minibrainAgent, .debug):
+            "mcp-routing_debug.json"
+        case (.minibrainAgent, .release):
             "mcp-routing.json"
         }
     }
@@ -124,6 +164,8 @@ public struct MCPFilesystemIdentity: Equatable, Sendable {
             "repoprompt_ce_cli_debug"
         case (.repoPromptCE, .release):
             "repoprompt_ce_cli"
+        case (.minibrainAgent, _):
+            pathCLICommandName
         }
     }
 
@@ -133,6 +175,10 @@ public struct MCPFilesystemIdentity: Equatable, Sendable {
             "rpce-cli-debug"
         case (.repoPromptCE, .release):
             "rpce-cli"
+        case (.minibrainAgent, .debug):
+            "minibrain-agent-debug"
+        case (.minibrainAgent, .release):
+            "minibrain-agent"
         }
     }
 
@@ -142,6 +188,10 @@ public struct MCPFilesystemIdentity: Equatable, Sendable {
             "claude-rpce-debug"
         case (.repoPromptCE, .release):
             "claude-rpce"
+        case (.minibrainAgent, .debug):
+            "claude-minibrain-agent-debug"
+        case (.minibrainAgent, .release):
+            "claude-minibrain-agent"
         }
     }
 
@@ -200,9 +250,13 @@ public struct MCPFilesystemIdentity: Equatable, Sendable {
 
     /// User-space CLI directory relative to the home directory.
     public var userSpaceCLIDirectoryName: String {
-        switch product {
-        case .repoPromptCE:
+        switch (product, buildFlavor) {
+        case (.repoPromptCE, _):
             "RepoPrompt"
+        case (.minibrainAgent, .debug):
+            ".minibrain-debug/bin"
+        case (.minibrainAgent, .release):
+            ".minibrain/bin"
         }
     }
 
