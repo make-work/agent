@@ -159,9 +159,11 @@ extension MinibrainImportPlanBuilder {
         guard FileManager.default.fileExists(atPath: volume) else { throw MinibrainSourceTree.Failure.missing(volume) }
     }
 
+    /// The startup disk usually does not tell `/volumes` from `/Volumes`.
     static func volume(of folder: URL) -> String? {
         let components = folder.pathComponents
-        return components.count > 2 && components[1] == "Volumes" ? "/Volumes/" + components[2] : nil
+        guard components.count > 2, components[1].caseInsensitiveCompare("Volumes") == .orderedSame else { return nil }
+        return "/Volumes/" + components[2]
     }
 
     static func contains(_ folder: URL, _ url: URL) -> Bool {

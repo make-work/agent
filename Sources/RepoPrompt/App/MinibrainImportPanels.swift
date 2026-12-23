@@ -70,7 +70,7 @@ struct MinibrainImportPanels: MinibrainImportInterface {
         let space = ByteCountFormatter.string(fromByteCount: plan.requiredBytes, countStyle: .file)
         let left = plan.omissions.map(line)
         return (
-            ["Read from:"] + plan.trees.map { "  " + $0.root.path }.sorted() + ["Settings from: \(plan.source.domain)", "Space needed: \(space)"]
+            ["Read from:"] + plan.trees.filter { !$0.isAbsent }.map { "  " + $0.root.path }.sorted() + ["Settings from: \(plan.source.domain)", "Space needed: \(space)"]
                 + (left.isEmpty ? [] : ["Left behind:"] + left)
         ).joined(separator: "\n")
     }

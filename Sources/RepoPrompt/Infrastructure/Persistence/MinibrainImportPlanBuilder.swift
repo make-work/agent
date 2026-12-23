@@ -84,10 +84,16 @@ struct MinibrainImportPlanBuilder {
             let directory = url.deletingLastPathComponent().standardizedFileURL
             let tree = tree(outside[directory] ?? state.root)
             let relative = Self.relative(directory, in: tree.root)
+            let stamp = try tree.stamp(relative)
             guard let workspace = try workspace(id, url, tree, relative, journals[id], state) else { continue }
-            if let stamp = try tree.stamp(relative),
-               directories.updateValue(id, forKey: [UInt64(UInt32(bitPattern: stamp.device)), stamp.inode]) != nil
-            { throw MinibrainImportFailure.conflicting(tree.path(relative)) }
+            if let stamp {
+                guard directories.updateValue(id, forKey: [UInt64(UInt32(bitPattern: stamp.device)), stamp.inode]) == nil else {
+                    throw MinibrainImportFailure.conflicting(tree.path(relative))
+                }
+            } else if outside[directory] != nil {
+                // The journal kept the document, but conversations were only ever in the folder.
+                omit("Workspaces/\(workspace.destinationName): conversations", .unavailable)
+            }
             workspaces.append(workspace)
             try addWorkspaceFiles(workspace, index: workspaces.count - 1)
         }
@@ -302,7 +308,7 @@ struct MinibrainImportPlanBuilder {
     }
 
     /// Whether nothing remains to ask the user about. On another disk, or if in doubt, the folder may
-    /// only be out of reach. The tree remembers the absence, so a folder that comes back stops the import.
+    /// only be out of reach. A folder that comes back stops the import unread.
     private mutating func isGone(_ folder: URL) -> Bool {
         Self.volume(of: folder) == nil && (try? tree(folder).exists("")) == false
     }

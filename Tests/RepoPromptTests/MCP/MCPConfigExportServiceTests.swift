@@ -1220,6 +1220,71 @@ final class MinibrainImportPlanTests: XCTestCase {
         XCTAssertEqual(try fixture.publish(confirming: [present]).omissions, [omission])
     }
 
+    /// Nobody agreed to read it, so from the moment it was missing nothing in it is looked at.
+    func testAVanishedFolderThatComesBackIsNotReadBeforeTheImportStops() throws {
+        // The first one is inspected after the missing folder was looked for and before its document is.
+        let first = try XCTUnwrap(UUID(uuidString: "00000000-0000-4000-8000-000000000000"))
+        let gone = try XCTUnwrap(UUID(uuidString: "FFFFFFFF-FFFF-4FFF-BFFF-FFFFFFFFFFFF"))
+        let trigger = try fixture.workspace("Work", first)
+        let direct = fixture.home.appendingPathComponent("T/Tests-1", isDirectory: true)
+        let custom = fixture.home.appendingPathComponent("Custom", isDirectory: true)
+        fixture.preferences.domains["com.repoprompt.ce"] = ["GlobalCustomStorageURL": custom.path]
+        for (root, directory) in [(direct, direct), (custom, fixture.directory("Back", gone, in: custom))] {
+            for working in try [nil, bytes(gone, "Restored")] {
+                let document = directory.appendingPathComponent("workspace.json")
+                try fixture.catalog([(first, trigger), (gone, document)])
+                try fixture.journal(gone, document, working: working)
+                func comeBack() {
+                    do {
+                        try fixture.workspace("Back", gone, at: directory)
+                        try fixture.session(UUID(), in: directory, workspace: gone)
+                    } catch { XCTFail("\(error)") }
+                }
+                var touched: [String] = []
+                fixture.fileFlags = { path, flags in
+                    if path == trigger.path, !self.fixture.exists(root) { comeBack() }
+                    if path.contains("/\(root.lastPathComponent)/") { touched.append(path) }
+                    return flags
+                }
+                let plan = try fixture.readyPlan()
+                XCTAssertTrue(fixture.exists(document), "It came back while the plan was made")
+                XCTAssertEqual(plan.workspaces.map(\.name), working == nil ? ["Work"] : ["Work", "Restored"])
+                XCTAssertEqual(plan.conversationCount, 0)
+                XCTAssertThrowsError(try fixture.importer().run(plan)) {
+                    XCTAssertEqual($0 as? MinibrainSourceTree.Failure, .changed(root.path))
+                }
+                XCTAssertEqual(touched, [])
+                XCTAssertFalse(fixture.exists(fixture.minibrain.applicationSupportRoot))
+                fixture.fileFlags = { $1 }
+                try FileManager.default.removeItem(at: root)
+            }
+        }
+    }
+
+    func testVanishedFoldersAreNotListedAsReadAndTheirLostHistoryIsReported() throws {
+        let (restored, gone, draft) = (UUID(), UUID(), UUID())
+        let vanished = fixture.home.appendingPathComponent("T", isDirectory: true)
+        let document = vanished.appendingPathComponent("Tests-1/workspace.json")
+        try fixture.catalog([(restored, document), (gone, vanished.appendingPathComponent("Tests-2/workspace.json"))])
+        try fixture.journal(restored, document, working: bytes(restored, "Restored"))
+        // Never saved, so it has no history to lose.
+        try fixture.journal(draft, fixture.directory("Draft", draft).appendingPathComponent("workspace.json"), working: bytes(draft, "Draft"))
+
+        let plan = try fixture.readyPlan()
+        XCTAssertEqual(plan.workspaces.map(\.name).sorted(), ["Draft", "Restored"])
+        let history = "Workspaces/\(fixture.directory("Restored", restored).lastPathComponent): conversations"
+        XCTAssertEqual(Set(plan.omissions.map(\.item)), [gone.uuidString, history])
+        XCTAssertEqual(plan.omissions.map(\.reason), [.unavailable, .unavailable])
+        let summary = MinibrainImportPanels.summary(plan)
+        XCTAssertTrue(summary.contains("Read from:\n  " + fixture.ce.applicationSupportRoot.path), summary)
+        XCTAssertFalse(summary.contains(vanished.path), summary)
+        XCTAssertTrue(summary.contains(history), summary)
+
+        XCTAssertEqual(try fixture.publish().omissions, plan.omissions)
+        let report = fixture.minibrain.applicationSupportRoot.appendingPathComponent("import-report.json")
+        XCTAssertFalse(try String(contentsOf: report, encoding: .utf8).contains(fixture.home.path))
+    }
+
     /// Normalizing first would turn these into ordinary paths on this Mac.
     func testLocationsThatAreNotPlainPathsOnThisMacAreRefused() throws {
         let id = UUID()
@@ -1332,7 +1397,8 @@ final class MinibrainImportPlanTests: XCTestCase {
         try FileManager.default.createSymbolicLink(atPath: link.path, withDestinationPath: volume)
         // Folders on the way are named without the system's /var link.
         let real = link.path.hasPrefix("/var/") ? "/private" + link.path : link.path
-        for (path, expected) in [(volume, MinibrainSourceTree.Failure.missing(volume)), (link.path, .unsafe(real))] {
+        let others = ["/volumes", "/VOLUMES"].map { ($0 + volume.dropFirst("/Volumes".count), MinibrainSourceTree.Failure.missing(volume)) }
+        for (path, expected) in [(volume, .missing(volume)), (link.path, .unsafe(real))] + others {
             let folder = URL(fileURLWithPath: path + "/Work", isDirectory: true)
             try fixture.catalog([(id, folder.appendingPathComponent("workspace.json"))])
             guard case .needsConfirmation([folder]) = try fixture.plan() else { return XCTFail("Taken for a deleted folder: \(path)") }
