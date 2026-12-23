@@ -143,7 +143,7 @@ struct SettingsView: View {
             List(selection: sidebarSelection) {
                 ForEach(Self.sidebarSectionOrder, id: \.self) { section in
                     Section {
-                        ForEach(tabs(in: section), id: \.self) { tab in
+                        ForEach(Self.tabs(in: section), id: \.self) { tab in
                             sidebarRow(for: tab)
                                 .tag(Optional(tab))
                         }
@@ -239,13 +239,13 @@ struct SettingsView: View {
 
     /// Canonical per-section tab order. Kept here (not on the enum) so display
     /// order is easy to tweak without touching the enum declaration.
-    private func tabs(in section: TabSection) -> [SettingsTab] {
+    static func tabs(in section: TabSection) -> [SettingsTab] {
         switch section {
         case .agentMode:
             // Overview (formerly "Behavior") is the top-level entry point that
             // deep-links into each of the other Agent Mode settings surfaces, so
             // it sits first in the sidebar.
-            [.agentMode, .cliProviders, .agentModels, .agentPermissions, .agentWorkflows, .modelRouter, .contextBuilder]
+            [.agentMode, .cliProviders, .agentModels, .agentPermissions, .agentWorkflows, .modelRouter, .contextBuilder, .operatorPresence]
         case .mcp:
             [.mcp, .mcpTools, .permissions, .modelPresets]
         case .api:
@@ -426,6 +426,9 @@ struct SettingsView: View {
                 onNavigate: { tab in selectedTab = tab }
             )
             .transition(.opacity.animation(.easeInOut(duration: 0.15)))
+        case .operatorPresence:
+            OperatorPresenceSettingsView()
+                .transition(.opacity.animation(.easeInOut(duration: 0.15)))
         case .agentMode:
             AgentModeGeneralSettingsView(
                 promptVM: promptViewModel,
@@ -619,6 +622,7 @@ enum SettingsTab: String, CaseIterable {
     case copyPresets // Copy presets management (legacy deep-link → workflowPresets with Copy scope)
     case chatPresets // Chat presets management (legacy deep-link → workflowPresets with Chat scope)
     case contextBuilder // Context builder settings
+    case operatorPresence
     case agentMode // Agent Mode "Overview" tab (formerly labeled "Agent Mode Behavior")
     case modelRouter // Agent Decisions settings (Model Router, Auto Effort, decision services)
     case agentModels // NEW: Unified model config shell (Phase 1 IA scaffolding)
@@ -652,6 +656,7 @@ enum SettingsTab: String, CaseIterable {
         case .copyPresets: "Copy Presets"
         case .chatPresets: "Chat Presets"
         case .contextBuilder: "Context Builder"
+        case .operatorPresence: "Operator Presence"
         case .agentMode: "Overview"
         case .modelRouter: "Agent Decisions"
         case .agentModels: "Agent Models"
@@ -687,6 +692,7 @@ enum SettingsTab: String, CaseIterable {
         case .copyPresets: "doc.on.clipboard"
         case .chatPresets: "bubble.left.and.bubble.right"
         case .contextBuilder: "sparkles"
+        case .operatorPresence: "person.wave.2"
         case .agentMode: "brain.head.profile"
         case .modelRouter: "point.3.connected.trianglepath.dotted"
         case .agentModels: "brain"
@@ -704,6 +710,7 @@ enum SettingsTab: String, CaseIterable {
              .agentWorkflows,
              .modelRouter,
              .contextBuilder,
+             .operatorPresence,
              .agentMode:
             .agentMode
 
@@ -1188,9 +1195,20 @@ enum SettingsTab: String, CaseIterable {
                 "ui runs",
                 "mcp runs"
             ]
+        case .operatorPresence:
+            [
+                "operator presence",
+                "presence-aware chats",
+                "auto-set presence",
+                "here",
+                "away",
+                "inactivity",
+                "announce away",
+                "i'm back",
+                "i'm away"
+            ]
         case .agentMode:
             [
-                "operator presence", "auto-set presence", "here", "away", "inactivity", "announce away",
                 "agent mode",
                 "overview",
                 "behavior",
