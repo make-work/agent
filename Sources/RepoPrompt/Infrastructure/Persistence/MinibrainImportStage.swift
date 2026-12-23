@@ -126,7 +126,8 @@ extension MinibrainImportFailure.Blocker {
         let detail = switch finding.reason {
         case .product: ""
         case let .writing(file): " is writing to \(file)"
-        case .unknown: " hides which files it has open"
+        case .unidentified: " could not be identified"
+        case .hidesFiles: " hides which files it has open"
         }
         self.init(pid: finding.pid, path: finding.path.isEmpty ? "Unknown process" : finding.path, detail: detail)
     }

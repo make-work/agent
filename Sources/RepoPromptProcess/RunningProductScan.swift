@@ -10,9 +10,29 @@ package enum RunningProductScan {
         package let pid: Int32
         /// Together with the PID, tells this process from a later one that reuses the PID.
         package let startedAt: UInt64
-        /// Nil when the system did not reveal it.
-        package let executablePath: String?
+        package let executable: Executable
         package let files: Files
+
+        package enum Executable: Equatable {
+            case file(String)
+            /// The file is gone, as after an update that did not restart the process. `launchPath` is what
+            /// was asked to run, possibly a link. `names` are the kernel's own, taken from the file itself.
+            case replaced(launchPath: String, names: [String])
+            case unidentified
+
+            var path: String {
+                switch self {
+                case let .file(path), let .replaced(path, _): path
+                case .unidentified: ""
+                }
+            }
+
+            /// Every name that could tell what this is. A link and the file behind it often differ.
+            var names: [String] {
+                let kernelNames = if case let .replaced(_, names) = self { names } else { [String]() }
+                return kernelNames + [(path as NSString).lastPathComponent]
+            }
+        }
 
         package enum Files: Equatable {
             /// Files and directories open for writing, and how many could not be examined at all. The path
@@ -25,10 +45,10 @@ package enum RunningProductScan {
             }
         }
 
-        package init(pid: Int32, startedAt: UInt64, executablePath: String?, files: Files) {
+        package init(pid: Int32, startedAt: UInt64, executable: Executable, files: Files) {
             self.pid = pid
             self.startedAt = startedAt
-            self.executablePath = executablePath
+            self.executable = executable
             self.files = files
         }
     }
@@ -51,8 +71,10 @@ package enum RunningProductScan {
             /// A build of either product, or the command-line helper of one.
             case product
             case writing(String)
-            /// The system hid what this process has open.
-            case unknown
+            /// The system did not reveal which program this is.
+            case unidentified
+            /// The system did not reveal everything that this process has open.
+            case hidesFiles
         }
 
         package let pid: Int32
@@ -77,7 +99,10 @@ package enum RunningProductScan {
 
     package static let bundleIdentifiers = Set(identities.flatMap { [$0.launchBundleIdentifier, $0.preferencesDomain] })
     static let executableNames = Set(identities.flatMap {
-        [$0.appExecutableName, $0.pathCLICommandName, (ManagedCLIPathPolicy.bundledHelper(for: $0) as NSString).lastPathComponent]
+        [
+            $0.appExecutableName, $0.pathCLICommandName, $0.userSpaceCLIFileName,
+            (ManagedCLIPathPolicy.bundledHelper(for: $0) as NSString).lastPathComponent
+        ]
     })
 
     package static func isProduct(bundleIdentifier: String?) -> Bool {
@@ -98,34 +123,33 @@ package enum RunningProductScan {
             found[pid] = Finding(pid: pid, path: application.bundlePath ?? application.bundleIdentifier, reason: .product)
         }
         for process in processes where process.pid != ownPID && found[process.pid] == nil {
-            guard let path = process.executablePath else {
-                found[process.pid] = Finding(pid: process.pid, path: "", reason: .unknown)
-                continue
+            if let reason = reason(process, protected: protected) {
+                found[process.pid] = Finding(pid: process.pid, path: process.executable.path, reason: reason)
             }
-            let reason: Finding.Reason? = if executableNames.contains((path as NSString).lastPathComponent) {
-                .product
-            } else {
-                switch process.files {
-                case let .visible(writable, hidden):
-                    writable.first { file in
-                        guard !file.isEmpty else { return false }
-                        let components = URL(fileURLWithPath: file).standardizedFileURL.pathComponents
-                        return protected.contains { components.starts(with: $0) }
-                    }.map(Finding.Reason.writing)
-                        ?? (writable.contains("") || (hidden > 0 && !isSystemAgent(path)) ? .unknown : nil)
-                case .denied: .unknown
-                }
-            }
-            if let reason { found[process.pid] = Finding(pid: process.pid, path: path, reason: reason) }
         }
         return found.values.sorted { $0.pid < $1.pid }
     }
 
+    private static func reason(_ process: Process, protected: [[String]]) -> Finding.Reason? {
+        guard executableNames.isDisjoint(with: process.executable.names) else { return .product }
+        if case let .visible(writable, _) = process.files, let file = writable.first(where: { file in
+            guard !file.isEmpty else { return false }
+            let components = URL(fileURLWithPath: file).standardizedFileURL.pathComponents
+            return protected.contains { components.starts(with: $0) }
+        }) { return .writing(file) }
+        if process.executable == .unidentified { return .unidentified }
+        return switch process.files {
+        case .denied: .hidesFiles
+        case let .visible(writable, hidden): writable.contains("") || (hidden > 0 && !isSystemAgent(process.executable)) ? .hidesFiles : nil
+        }
+    }
+
     /// macOS withholds some files that its own background agents have open, and restarts those agents, so
     /// the user could not get past them. These are the only places where such agents were found. Apps,
-    /// shells and tools elsewhere in the system are not among them.
-    private static func isSystemAgent(_ path: String) -> Bool {
-        ["/System/Library/Frameworks/", "/System/Library/PrivateFrameworks/", "/usr/libexec/"].contains { path.hasPrefix($0) }
+    /// shells and tools elsewhere in the system are not among them, nor is a program whose file is gone.
+    private static func isSystemAgent(_ executable: Process.Executable) -> Bool {
+        guard case let .file(path) = executable else { return false }
+        return ["/System/Library/Frameworks/", "/System/Library/PrivateFrameworks/", "/usr/libexec/"].contains { path.hasPrefix($0) }
     }
 
     // MARK: - Observation
@@ -156,37 +180,59 @@ package enum RunningProductScan {
         }
     }
 
-    /// Which process a PID stands for at one moment.
+    /// Which process a PID stands for at one moment, and which program it runs.
     enum Identity: Equatable {
-        case running(since: UInt64), exited, refused
-
-        /// Whether `later`, asked for the same PID, proves that this process has exited.
-        func hasExited(by later: Self) -> Bool {
-            switch (self, later) {
-            case (_, .exited): true
-            case let (.running(first), .running(second)): first != second
-            default: false
-            }
-        }
+        case running(since: UInt64, names: [String]), exited, refused
     }
 
     /// Nil only when the process has exited. One that hides itself is reported as such.
     static func observe(pid: Int32) -> Process? {
-        let identity = identity(pid)
-        let startedAt: UInt64
-        switch identity {
-        case let .running(since): startedAt = since
-        case .refused: startedAt = 0
-        case .exited: return nil
-        }
-        var path = [CChar](repeating: 0, count: 4 * Int(MAXPATHLEN))
-        let hasPath = proc_pidpath(pid, &path, UInt32(path.count)) > 0
-        let files = identity == .refused ? .denied : openFiles(pid)
-        if !hasPath || !files.isComplete {
-            // What is missing may be missing because the process exited meanwhile.
-            if identity.hasExited(by: self.identity(pid)) { return nil }
-        }
-        return Process(pid: pid, startedAt: startedAt, executablePath: hasPath ? String(cString: path) : nil, files: files)
+        let first = identity(pid)
+        if first == .exited { return nil }
+        var buffer = [UInt8](repeating: 0, count: 4 * Int(MAXPATHLEN))
+        errno = 0
+        let length = Int(proc_pidpath(pid, &buffer, UInt32(buffer.count)))
+        let code = errno
+        let path = length > 0 ? String(decoding: buffer.prefix(length), as: UTF8.self) : nil
+        let launchPath = path == nil && code == ENOENT ? launchPath(of: pid) : nil
+        let files = first == .refused ? .denied : openFiles(pid)
+        // What is missing may be missing because the process exited or became another one meanwhile.
+        let last = path == nil || !files.isComplete ? identity(pid) : first
+        if last == .exited { return nil }
+        let startedAt: UInt64 = if case let .running(since, _) = first { since } else { 0 }
+        return Process(
+            pid: pid, startedAt: startedAt,
+            executable: executable(path: path, code: code, launchPath: launchPath, first: first, last: last), files: files
+        )
+    }
+
+    /// What a process runs, given the answers about its path between `first` and `last`. Only ENOENT says
+    /// that the file is gone. Any other failure hides the program, and so does a process that changed.
+    static func executable(path: String?, code: Int32, launchPath: String?, first: Identity, last: Identity) -> Process.Executable {
+        if case .running = first, case .running = last, first != last { return .unidentified }
+        if let path { return .file(path) }
+        guard code == ENOENT, first == last, case let .running(_, names) = first, !names.isEmpty, let launchPath else { return .unidentified }
+        return .replaced(launchPath: launchPath, names: names)
+    }
+
+    /// The path that was given to the system when this program was started.
+    private static func launchPath(of pid: Int32) -> String? {
+        var limit: Int32 = 0
+        var size = MemoryLayout<Int32>.size
+        guard sysctlbyname("kern.argmax", &limit, &size, nil, 0) == 0, limit > 0 else { return nil }
+        // A smaller buffer would receive the end of the arguments, not their beginning.
+        var arguments = [UInt8](repeating: 0, count: Int(limit))
+        var request = [CTL_KERN, KERN_PROCARGS2, pid]
+        size = arguments.count
+        guard sysctl(&request, UInt32(request.count), &arguments, &size, nil, 0) == 0 else { return nil }
+        return launchPath(in: arguments.prefix(size))
+    }
+
+    /// The path comes after the argument count and before the arguments, which a process may word freely.
+    static func launchPath(in arguments: ArraySlice<UInt8>) -> String? {
+        let text = arguments.dropFirst(MemoryLayout<Int32>.size)
+        guard let end = text.firstIndex(of: 0), end > text.startIndex else { return nil }
+        return String(bytes: text[..<end], encoding: .utf8)
     }
 
     /// A process that has exited can no longer write, whether or not its parent has noticed.
@@ -199,8 +245,17 @@ package enum RunningProductScan {
         case .gone: .exited
         case .refused: .refused
         case .known where info.pbi_status == UInt32(SZOMB): .exited
-        case .known: .running(since: info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec)
+        case .known:
+            .running(
+                since: info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec,
+                names: [text(info.pbi_name), text(info.pbi_comm)].filter { !$0.isEmpty }
+            )
         }
+    }
+
+    /// A string that the system stored in a fixed array.
+    private static func text(_ array: some Any) -> String {
+        withUnsafeBytes(of: array) { String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self) }
     }
 
     private static func openFiles(_ pid: Int32) -> Process.Files {
@@ -227,8 +282,7 @@ package enum RunningProductScan {
                 continue
             }
             guard info.pfi.fi_openflags & UInt32(FWRITE) != 0 else { continue }
-            let path = withUnsafeBytes(of: info.pvip.vip_path) { String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self) }
-            writable.append(path)
+            writable.append(text(info.pvip.vip_path))
         }
         return .visible(writable: writable, hidden: hidden)
     }

@@ -836,7 +836,7 @@ final class MinibrainProfileAdmissionTests: XCTestCase {
     @MainActor func testRunningSourceBlocksTheCopyButNotAFreshStart() throws {
         try fixture.workspace("Work", UUID())
         fixture.processes = [.init(
-            pid: 4242, startedAt: 1, executablePath: "/Applications/RepoPrompt CE.app/Contents/MacOS/RepoPrompt", files: .visible(writable: [], hidden: 0)
+            pid: 4242, startedAt: 1, executable: .file("/Applications/RepoPrompt CE.app/Contents/MacOS/RepoPrompt"), files: .visible(writable: [], hidden: 0)
         )]
         let script = Script([.importCopy])
         script.recoveries = [.checkAgain, .startFresh]
@@ -1745,7 +1745,7 @@ final class MinibrainImportTransactionTests: XCTestCase {
         for step in [Step.verification, .publication] {
             let file = fixture.ce.applicationSupportRoot.appendingPathComponent("x").path
             fixture.willBegin = { [fixture] in
-                if $0 == step { fixture?.processes = [.init(pid: 9, startedAt: 1, executablePath: "/opt/tool", files: .visible(writable: [file], hidden: 0))] }
+                if $0 == step { fixture?.processes = [.init(pid: 9, startedAt: 1, executable: .file("/opt/tool"), files: .visible(writable: [file], hidden: 0))] }
             }
             try requireStopped(at: step, { try fixture.publish() }) {
                 XCTAssertEqual($0 as? MinibrainImportFailure, .running([.init(pid: 9, path: "/opt/tool", detail: " is writing to \(file)")]))
@@ -1757,15 +1757,20 @@ final class MinibrainImportTransactionTests: XCTestCase {
     /// Checking a large profile takes a while, so the last look comes after it.
     func testWriterThatStartsDuringTheLastCheckStopsPublication() throws {
         let file = fixture.ce.applicationSupportRoot.appendingPathComponent("x").path
-        for (path, files, detail) in [
-            ("/opt/tool", .visible(writable: [file], hidden: 0), " is writing to \(file)"),
-            ("/bin/zsh", .denied, " hides which files it has open")
-        ] as [(String, RunningProductScan.Process.Files, String)] {
+        let gone = { RunningProductScan.Process.Executable.replaced(launchPath: $0, names: [$1]) }
+        let quiet = RunningProductScan.Process.Files.visible(writable: [], hidden: 0)
+        for (executable, files, path, detail) in [
+            (.file("/opt/tool"), .visible(writable: [file], hidden: 0), "/opt/tool", " is writing to \(file)"),
+            (.file("/bin/zsh"), .denied, "/bin/zsh", " hides which files it has open"),
+            (gone("/opt/host", "host"), .visible(writable: [], hidden: 1), "/opt/host", " hides which files it has open"),
+            (gone("/opt/link", "repoprompt-mcp"), quiet, "/opt/link", ""),
+            (.unidentified, quiet, "Unknown process", " could not be identified")
+        ] as [(RunningProductScan.Process.Executable, RunningProductScan.Process.Files, String, String)] {
             var isPublishing = false
             fixture.processes = []
             fixture.willBegin = { isPublishing = $0 == .publication }
             fixture.fileFlags = { [fixture] _, flags in
-                if isPublishing { fixture?.processes = [.init(pid: 9, startedAt: 1, executablePath: path, files: files)] }
+                if isPublishing { fixture?.processes = [.init(pid: 9, startedAt: 1, executable: executable, files: files)] }
                 return flags
             }
             try requireStopped(at: .publication, { try fixture.publish() }) {
