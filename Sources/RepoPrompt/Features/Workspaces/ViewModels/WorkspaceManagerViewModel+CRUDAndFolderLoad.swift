@@ -829,7 +829,10 @@ extension WorkspaceManagerViewModel {
                 case .clear:
                     break
                 case .unowned, .retired, .incomplete, .unavailable, .stale:
-                    cancelAuthorityRestoreClassification()
+                    // This check may have yielded to a newer scoped check, which must finish.
+                    if authorityRestoreClassificationCoverage.pendingScopedAttemptID == nil {
+                        cancelAuthorityRestoreClassification()
+                    }
                     authorityIncompleteConsolidatedRestoreIDs.insert(updated.id)
                     publishPendingConsolidatedRestoreIDs()
                 }

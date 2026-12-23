@@ -1338,6 +1338,7 @@ class WorkspaceManagerViewModel: ObservableObject {
     #if DEBUG
         var catalogRecordDecodeFailureForTesting: ((UUID) -> Error?)?
         var beforeAuthorityRestoreSavedReadForTesting: ((UUID?) async -> Void)?
+        var afterAuthorityRestoreSnapshotForTesting: ((UUID) async -> Void)?
     #endif
 
     // MARK: Catalog failure identity (#1142)

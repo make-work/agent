@@ -1038,6 +1038,36 @@ extension WorkspaceManagerViewModel {
         case unreadable
     }
 
+    private struct SavedFileIdentity: Equatable {
+        let device: dev_t
+        let inode: ino_t
+        let size: off_t
+        let modifiedSeconds: Int
+        let modifiedNanoseconds: Int
+        let changedSeconds: Int
+        let changedNanoseconds: Int
+
+        init?(_ fileURL: URL) {
+            var info = stat()
+            guard stat(fileURL.path, &info) == 0 else { return nil }
+            device = info.st_dev
+            inode = info.st_ino
+            size = info.st_size
+            modifiedSeconds = info.st_mtimespec.tv_sec
+            modifiedNanoseconds = info.st_mtimespec.tv_nsec
+            changedSeconds = info.st_ctimespec.tv_sec
+            changedNanoseconds = info.st_ctimespec.tv_nsec
+        }
+    }
+
+    /// A completed saved read. The authority keeps its record in memory, so an identical snapshot
+    /// does not prove that the saved file is still the one that was read.
+    private struct ConsolidatedRestoreEvidence {
+        let authoritative: DomainWorkspaceSnapshot
+        let savedFile: SavedFileIdentity
+        let savedStatus: SavedConsolidationMarkerStatus
+    }
+
     struct AuthorityIncompleteRestoreState {
         let workspace: WorkspaceModel
         let fileURL: URL
@@ -1245,22 +1275,49 @@ extension WorkspaceManagerViewModel {
         return completedAuthorityRestoreClassification(result) ? result : .superseded
     }
 
+    /// Limits how often one check follows newer projections before it fails closed.
+    static let maxConsolidatedRestoreClassificationAttempts = 8
+
     /// Revalidates one workspace's consolidated-restore state against the authority.
     ///
     /// Read only the target's authoritative document and recovery state. Catalog-wide bootstrap
-    /// and reconciliation must not hold the window's only workspace switch.
+    /// and reconciliation must not hold the window's only workspace switch. A newer projection
+    /// usually concerns another workspace, so check the target again instead of refusing it.
     func refreshAuthorityConsolidatedRestoreClassification(
         workspaceID: UUID
     ) async -> AuthorityConsolidatedRestoreClassification {
+        var evidence: ConsolidatedRestoreEvidence?
+        for attempt in 0 ..< Self.maxConsolidatedRestoreClassificationAttempts {
+            if let classification = await attemptAuthorityConsolidatedRestoreClassification(
+                workspaceID: workspaceID, isRetry: attempt > 0, evidence: &evidence
+            ) {
+                return classification
+            }
+            if isPreparingForWindowClose || Task.isCancelled { break }
+        }
+        return .stale
+    }
+
+    /// Returns nil when a newer projection superseded this attempt and the target may be rechecked.
+    private func attemptAuthorityConsolidatedRestoreClassification(
+        workspaceID: UUID,
+        isRetry: Bool,
+        evidence: inout ConsolidatedRestoreEvidence?
+    ) async -> AuthorityConsolidatedRestoreClassification? {
         guard let domainWorkspaceAuthorityClient else { return .clear }
         guard let target = workspace(withID: workspaceID) else { return .unavailable }
         let snapshot = await domainWorkspaceAuthorityClient.activationSnapshot(
             workspaceID: workspaceID,
             fileURL: workspaceFileURL(for: target)
         )
+        #if DEBUG
+            await afterAuthorityRestoreSnapshotForTesting?(workspaceID)
+        #endif
+        // A retry must not revoke a scoped check that started while it awaited the snapshot.
+        guard !isRetry || authorityRestoreClassificationCoverage.pendingScopedAttemptID == nil else { return .stale }
         // Even unknown scoped evidence supersedes an older bulk classifier. It cannot authorize
         // a saved-phase read, but must revoke that older attempt before preserving the live guard.
-        guard let attemptID = beginAuthorityRestoreClassification(publicationSequence: snapshot.publicationSequence) else { return .stale }
+        guard let attemptID = beginAuthorityRestoreClassification(publicationSequence: snapshot.publicationSequence) else { return nil }
         authorityRestoreClassificationCoverage.protectedIDs.insert(workspaceID)
         authorityRestoreClassificationCoverage.pendingScopedAttemptID = attemptID
         defer {
@@ -1282,25 +1339,42 @@ extension WorkspaceManagerViewModel {
             return .clear
         }
 
-        let candidate = AuthorityIncompleteRestoreCandidate(
-            workspaceID: workspaceID,
-            savedFileURL: authoritative.document.fileURL
-        )
-        #if DEBUG
-            await beforeAuthorityRestoreSavedReadForTesting?(workspaceID)
-        #endif
-        guard ownsAuthorityRestoreClassification(attemptID, publicationSequence: snapshot.publicationSequence) else { return .stale }
-        let savedStatus = await Task.detached(priority: .utility) {
-            Self.savedConsolidationMarkerStatus(for: candidate)
-        }.value
-        guard ownsAuthorityRestoreClassification(attemptID, publicationSequence: snapshot.publicationSequence) else { return .stale }
+        let savedFileURL = authoritative.document.fileURL
+        let savedStatus: SavedConsolidationMarkerStatus
+        // Reused unmarked evidence must not clear a guard that a newer check may have recorded.
+        if let evidence, evidence.authoritative == authoritative,
+           evidence.savedFile == SavedFileIdentity(savedFileURL),
+           evidence.savedStatus != .unmarked || !authorityIncompleteConsolidatedRestoreIDs.contains(workspaceID)
+        {
+            savedStatus = evidence.savedStatus
+        } else {
+            let candidate = AuthorityIncompleteRestoreCandidate(workspaceID: workspaceID, savedFileURL: savedFileURL)
+            #if DEBUG
+                await beforeAuthorityRestoreSavedReadForTesting?(workspaceID)
+            #endif
+            // Identify the file before reading it, so a replacement during the read is not reused.
+            let (savedFile, status) = await Task.detached(priority: .utility) {
+                (SavedFileIdentity(savedFileURL), Self.savedConsolidationMarkerStatus(for: candidate))
+            }.value
+            savedStatus = status
+            evidence = savedFile.map {
+                ConsolidatedRestoreEvidence(authoritative: authoritative, savedFile: $0, savedStatus: status)
+            }
+        }
+        guard ownsAuthorityRestoreClassification(attemptID, publicationSequence: snapshot.publicationSequence) else {
+            // Another owner that still protects this workspace, such as a projection reporting it
+            // unavailable, outranks this read. Any other supersession leaves the target checkable.
+            let isProtectedByNewerOwner = authorityRestoreClassificationAttemptID != attemptID
+                && authorityRestoreClassificationCoverage.protectedIDs.contains(workspaceID)
+            return isProtectedByNewerOwner ? .stale : nil
+        }
         switch savedStatus {
         case .marked:
             authorityIncompleteConsolidatedRestoreIDs.insert(workspaceID)
             publishPendingConsolidatedRestoreIDs()
             return .incomplete(AuthorityIncompleteRestoreState(
                 workspace: working,
-                fileURL: authoritative.document.fileURL,
+                fileURL: savedFileURL,
                 revisions: authoritative.revisions,
                 contentDigest: authoritative.document.contentDigest,
                 health: authoritative.health,
