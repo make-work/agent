@@ -46,6 +46,11 @@ final class SessionCatalogDatabase {
 
     deinit { sqlite3_close_v2(connection) }
 
+    /// The connection never outlives `body`.
+    func withConnection<T>(_ body: (OpaquePointer) throws -> T) rethrows -> T {
+        try body(connection)
+    }
+
     func resetCounters() {
         counters = SessionCatalogReadCounters()
     }

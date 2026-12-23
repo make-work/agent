@@ -207,6 +207,21 @@ package final class OverseerContinuityStore: @unchecked Sendable {
         return try readRows(connection(), kind: kind)
     }
 
+    /// Link rows from a closed private copy, without those of deleted sessions. They are history and
+    /// never authority: opening a copy read-only cannot adopt its grants.
+    package func linkRowsInPrivateCopy() throws -> [OverseerContinuityRow] {
+        let db = try SessionCatalogDatabase(url: databaseURL, readOnly: true)
+        let version = try Int(db.integer("PRAGMA user_version") ?? 0)
+        guard version == 1 else { throw OverseerContinuityError.incompatibleSchema(version) }
+        guard try db.rows("SELECT profile FROM profile_state WHERE singleton=1", map: { try SessionCatalogDatabase.string($0) }).first == profile else {
+            throw OverseerContinuityError.profileMismatch
+        }
+        let deleted = try Set(db.rows("SELECT id FROM deleted_sessions") { try SessionCatalogDatabase.string($0).uppercased() })
+        return try readRows(db, kind: .link).filter { row in
+            ![row.ownerID, row.anchorID].contains { $0.map { deleted.contains($0.uppercased()) } == true }
+        }
+    }
+
     private func readRows(_ db: SessionCatalogDatabase, kind: OverseerContinuityKind) throws -> [OverseerContinuityRow] {
         try db.rows("SELECT id,parent_id,owner_id,anchor_id,workspace_id,capabilities,expires,payload,terminal,revision FROM continuity_rows WHERE kind=? ORDER BY id", [.text(kind.rawValue)]) { statement in
             func optional(_ index: Int32) -> String? {

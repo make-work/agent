@@ -120,7 +120,7 @@ package enum ManagedCLIPathPolicy {
         ]
     }
 
-    private static func bundledHelper(for identity: MCPFilesystemIdentity) -> String {
+    static func bundledHelper(for identity: MCPFilesystemIdentity) -> String {
         "\(identity.productDisplayName).app/Contents/MacOS/repoprompt-mcp"
     }
 

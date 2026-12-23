@@ -16,7 +16,8 @@ public final class DebugProfileAccessLease: @unchecked Sendable {
         }
     }
 
-    private let descriptor: Int32
+    private let lock = NSLock()
+    private var descriptor: Int32?
     private init(descriptor: Int32) {
         self.descriptor = descriptor
     }
@@ -49,14 +50,24 @@ public final class DebugProfileAccessLease: @unchecked Sendable {
 
     /// Called before app stores open; keep admission without excluding other writers.
     public func allowWriters() throws {
-        while flock(descriptor, LOCK_SH | LOCK_NB) != 0 {
-            if errno == EINTR { continue }
-            throw Failure.unsafeLock
+        try lock.withLock {
+            guard let descriptor else { throw Failure.unsafeLock }
+            while flock(descriptor, LOCK_SH | LOCK_NB) != 0 {
+                if errno == EINTR { continue }
+                throw Failure.unsafeLock
+            }
         }
     }
 
-    deinit {
-        flock(descriptor, LOCK_UN)
-        close(descriptor)
+    /// Gives the profile up now, even if finished work still holds a reference.
+    public func release() {
+        lock.withLock {
+            guard let descriptor else { return }
+            flock(descriptor, LOCK_UN)
+            close(descriptor)
+            self.descriptor = nil
+        }
     }
+
+    deinit { release() }
 }

@@ -156,8 +156,13 @@ enum DebugStateBootstrap {
         var retainedWorkspaceIDs = Set<String>()
         var plan = DebugStateSnapshot.Plan()
         var mappings: [(URL, URL)] = [] {
-            didSet { mappingsContextID = nil }
+            didSet {
+                mappingsContextID = nil
+                records = nil
+            }
         }
+
+        var records: MinibrainImportRecordTransform?
 
         var mappingsContextID: Int?
         var source: AppProfileLocations {
@@ -209,6 +214,13 @@ enum DebugStateBootstrap {
             DomainPersistenceCoordinator.runtimeDirectoryName(profileIdentifier: source.profileIdentifier)
         }
 
+        mutating func recordTransform() -> MinibrainImportRecordTransform {
+            if let records { return records }
+            let transform = MinibrainImportRecordTransform(mappings: mappings, workspaceRoot: locations.workspaceRoot)
+            records = transform
+            return transform
+        }
+
         mutating func object(_ url: URL) throws -> Any {
             try JSONSerialization.jsonObject(with: plan.read(url))
         }
@@ -223,11 +235,11 @@ enum DebugStateBootstrap {
 
         /// Parse/rebase/re-encode work dominates a capture; retries reuse an unchanged
         /// source's record instead of transforming every session again.
-        mutating func derived(_ url: URL, kind: String, transform: (Self, Data) throws -> Data) throws -> Data {
+        mutating func derived(_ url: URL, kind: String, transform: (MinibrainImportRecordTransform, Data) throws -> Data) throws -> Data {
             let context = mappingsContext()
             if let data = try plan.cachedDerivation(url, kind: kind, context: context) { return data }
             let source = try plan.capture(url, retain: false)
-            let data = try transform(self, source.data)
+            let data = try transform(recordTransform(), source.data)
             plan.cache.storeDerived(data, kind: kind, url: url, stamp: source.stamp, context: context)
             return data
         }
@@ -381,7 +393,8 @@ enum DebugStateBootstrap {
                         throw DebugStateSnapshot.Failure.unsafeFile
                     }
                     workspace.removeValue(forKey: "customStoragePath")
-                    data = try json(rebase(workspace))
+                    let records = recordTransform()
+                    data = try records.json(records.rebase(workspace))
                     plan.cache.storeDerived(data, kind: "workspace-document", url: documentURL, stamp: documentStamp, context: context)
                 }
                 if saved != nil { try plan.add(url, as: relative + "/workspace.json", replacement: data) }
@@ -416,26 +429,16 @@ enum DebugStateBootstrap {
                 if try DebugStateSnapshot.kind(url) == .directory { try addTree(url, relative: target) }
                 else if name.hasPrefix("AgentSession-"), url.pathExtension == "json" {
                     let baseline = retainedIdentities == nil
-                    let data = try derived(url, kind: baseline ? "agent-session-baseline-account-binding-v2" : "agent-session-retained") { builder, bytes in
+                    let data = try derived(url, kind: baseline ? "agent-session-baseline-account-binding-v2" : "agent-session-retained") { records, bytes in
                         guard var session = try JSONSerialization.jsonObject(with: bytes) as? [String: Any] else { throw DebugStateSnapshot.Failure.unsafeFile }
-                        if baseline {
-                            if session.keys.contains("subscriptionAccountBinding") {
-                                session["subscriptionAccountBinding"] = AgentSessionSubscriptionBinding.detachedSnapshotValue
-                            }
-                            for key in ["providerSessionID", "providerCleanupHandle", "codexConversationID", "codexWindowResumeThreadID", "codexRolloutPath", "codexInstructionMode", "codexMcpSessionKey", "delegationScopeID", "lastRunState", "selfCompactState"] {
-                                session.removeValue(forKey: key)
-                            }
-                            for key in ["autoWakeOnOversightUpdates", "routineWakeIntervalEnabled", "periodicIdleWakeEnabled"] {
-                                session[key] = false
-                            }
-                            session["worktreeMergeOperations"] = []
-                        }
-                        return try builder.json(builder.rebaseManagedAttachments(in: builder.rebase(session) as? [String: Any] ?? session))
+                        if baseline { records.detachSession(&session) }
+                        return try records.json(records.rebaseManagedAttachments(in: records.rebase(session)))
                     }
                     try plan.add(url, as: target, replacement: data)
                 } else if url.pathExtension == "json", relative.contains("/Chats") {
-                    let data = try derived(url, kind: "chat") { builder, bytes in
-                        try builder.json(builder.rebase(JSONSerialization.jsonObject(with: bytes)))
+                    let data = try derived(url, kind: "chat") { records, bytes in
+                        let chat = try JSONSerialization.jsonObject(with: bytes)
+                        return try records.json((chat as? [String: Any]).map(records.rebase) ?? chat)
                     }
                     try plan.add(url, as: target, replacement: data)
                 } else {
@@ -446,26 +449,6 @@ enum DebugStateBootstrap {
 
         func json(_ value: Any) throws -> Data {
             try JSONSerialization.data(withJSONObject: value, options: [.sortedKeys, .fragmentsAllowed])
-        }
-
-        /// Rewrite schema-owned metadata references only, never arbitrary
-        /// transcript text, prompts, tool payloads or user repository paths.
-        func rebase(_ value: Any, key: String? = nil) -> Any {
-            if let dictionary = value as? [String: Any] {
-                return dictionary.reduce(into: [String: Any]()) { result, pair in
-                    result[pair.key] = ["fileURL", "customStoragePath", "workspaceFileURL", "agentSessionFileURL", "chatSessionFileURL"].contains(pair.key)
-                        ? rebase(pair.value, key: pair.key) : pair.value
-                }
-            }
-            if let array = value as? [Any] { return array.map { rebase($0, key: key) } }
-            guard let string = value as? String, let key,
-                  ["fileURL", "customStoragePath", "workspaceFileURL", "agentSessionFileURL", "chatSessionFileURL"].contains(key),
-                  let url = URL(string: string), url.isFileURL else { return value }
-            for (old, new) in mappings where url.standardizedFileURL.pathComponents.starts(with: old.standardizedFileURL.pathComponents) {
-                let suffix = url.standardizedFileURL.pathComponents.dropFirst(old.standardizedFileURL.pathComponents.count)
-                return suffix.reduce(new) { $0.appendingPathComponent($1) }.absoluteString
-            }
-            return value
         }
     }
 }

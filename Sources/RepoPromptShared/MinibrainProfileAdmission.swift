@@ -81,7 +81,7 @@ public enum MinibrainProfileAdmission {
         rmdir(transaction.deletingLastPathComponent().path)
     }
 
-    private static func makeTransactionDirectory(_ locations: AppProfileLocations, id: UUID) throws -> URL {
+    package static func makeTransactionDirectory(_ locations: AppProfileLocations, id: UUID) throws -> URL {
         let recovery = locations.recoveryRoot
         try locations.validateWritableRoot(recovery)
         if !FileManager.default.fileExists(atPath: recovery.path) { try makePrivateDirectory(recovery) }
@@ -90,18 +90,19 @@ public enum MinibrainProfileAdmission {
         return transaction
     }
 
-    private static func makePrivateDirectory(_ url: URL) throws {
+    package static func makePrivateDirectory(_ url: URL) throws {
         guard mkdir(url.path, 0o700) == 0 else { throw Failure.unavailable(url.path, code: errno) }
     }
 
-    private static func publish(_ source: URL, to destination: URL) throws {
+    /// An exclusive rename: whatever already exists at `destination` is kept and the caller fails.
+    package static func publish(_ source: URL, to destination: URL) throws {
         guard renamex_np(source.path, destination.path, UInt32(RENAME_EXCL)) == 0 else {
             throw errno == EEXIST ? Failure.appearedDuringSetup(destination.path) : Failure.unavailable(destination.path, code: errno)
         }
         try synchronize(destination.deletingLastPathComponent())
     }
 
-    private static func synchronize(_ directory: URL) throws {
+    package static func synchronize(_ directory: URL) throws {
         let descriptor = Darwin.open(directory.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
         guard descriptor >= 0 else { throw Failure.unavailable(directory.path, code: errno) }
         defer { close(descriptor) }
