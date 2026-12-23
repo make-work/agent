@@ -38,6 +38,8 @@ struct MinibrainImportPlan {
         let name: String
         let isSystem: Bool
         let isHidden: Bool
+        /// Kept only for recovery, beside the workspace it was merged into. Both can hold the same conversations.
+        let isConsolidated: Bool
         let fileURL: URL
         let tree: MinibrainSourceTree
         /// The workspace directory within `tree`.
@@ -72,6 +74,23 @@ struct MinibrainImportPlan {
     let omissions: [MinibrainImportReport.Omission]
     let requiredBytes: Int64
     let pendingPreferences: [String: MinibrainProfileReceipt.PreferenceValue]
+
+    /// The folders that were there to be read.
+    var readRoots: [URL] {
+        trees.filter { !$0.isAbsent }.map(\.root)
+    }
+
+    /// `location` without links on the way. Nothing in a folder that was missing is looked at, even if it
+    /// comes back, so such a location stays as it is recorded.
+    func resolved(_ location: URL) -> URL {
+        trees.contains { $0.isAbsent && MinibrainImportPlanBuilder.contains($0.root, location) }
+            ? location.standardizedFileURL : location.resolvingSymlinksInPath()
+    }
+
+    /// The folders as they are recorded, and as they are named without links on the way.
+    func spellings(_ folders: [URL]) -> [URL] {
+        folders + folders.map(resolved)
+    }
 
     var conversationCount: Int {
         files.count { if case .session = $0.content { true } else { false } }
@@ -153,10 +172,15 @@ enum MinibrainImportFailure: Error, Equatable, LocalizedError {
 extension MinibrainImportPlanBuilder {
     /// Workspaces on a disk that is not connected look the same as deleted ones.
     static func requireMounted(_ folder: URL) throws {
-        let components = folder.pathComponents
-        guard components.count > 2, components[1] == "Volumes" else { return }
-        let volume = "/Volumes/" + components[2]
+        guard let volume = volume(of: folder) else { return }
         guard FileManager.default.fileExists(atPath: volume) else { throw MinibrainSourceTree.Failure.missing(volume) }
+    }
+
+    /// The startup disk usually does not tell `/volumes` from `/Volumes`.
+    static func volume(of folder: URL) -> String? {
+        let components = folder.pathComponents
+        guard components.count > 2, components[1].caseInsensitiveCompare("Volumes") == .orderedSame else { return nil }
+        return "/Volumes/" + components[2]
     }
 
     static func contains(_ folder: URL, _ url: URL) -> Bool {

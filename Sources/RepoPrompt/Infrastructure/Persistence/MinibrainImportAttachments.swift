@@ -9,9 +9,10 @@ final class MinibrainImportAttachments {
 
     /// Folders that hold nothing but the old profile.
     private let profileFolders: [URL]
-    private let customFolder: URL?
+    private let customFolders: [URL]
     private let chosenFolders: [URL]
     private let state: URL
+    let plan: MinibrainImportPlan
     /// Copied attachment files by their place in the new profile.
     private let planned: [String: Int64]
     private var referenced = Set<String>()
@@ -19,20 +20,16 @@ final class MinibrainImportAttachments {
 
     init(_ plan: MinibrainImportPlan, state: URL) throws {
         self.state = state.standardizedFileURL
+        self.plan = plan
         let profile = [plan.source.locations.applicationSupportRoot, plan.source.locations.savedPromptsRoot]
-        profileFolders = Self.spellings(profile)
-        customFolder = try plan.source.customFolder()
-        chosenFolders = Self.spellings(plan.workspaces.map { $0.fileURL.deletingLastPathComponent() }.filter { folder in
+        profileFolders = plan.spellings(profile)
+        customFolders = try plan.spellings(plan.source.customFolder().map { [$0] } ?? [])
+        chosenFolders = plan.spellings(plan.workspaces.map { $0.fileURL.deletingLastPathComponent() }.filter { folder in
             !profile.contains { MinibrainImportPlanBuilder.contains($0, folder) }
         })
         planned = Dictionary(plan.files.compactMap { file in
             if case .attachment = file.content { (file.destination, file.bytes) } else { nil }
         }, uniquingKeysWith: { first, _ in first })
-    }
-
-    /// The folders as they are recorded, and as they are named without links on the way.
-    static func spellings(_ folders: [URL]) -> [URL] {
-        folders + folders.map { $0.resolvingSymlinksInPath() }
     }
 
     /// Whether RepoPrompt CE put the file where it is. Folders that the user chose may hold their own files too.
@@ -42,7 +39,7 @@ final class MinibrainImportAttachments {
             return MinibrainImportPlanBuilder.relative(url, in: folder).split(separator: "/").first
         }
         return profileFolders.contains { first($0) != nil }
-            || Self.spellings(customFolder.map { [$0] } ?? []).contains { first($0).map(Self.isWorkspaceFolder) == true }
+            || customFolders.contains { first($0).map(Self.isWorkspaceFolder) == true }
             || chosenFolders.contains { first($0).map { Self.ownFolders.contains(String($0)) } == true }
     }
 

@@ -140,7 +140,7 @@ struct MinibrainImportRecordTransform {
         case let .url(text): URL(string: text).flatMap { $0.isFileURL ? $0 : nil }
         }
         // The user's own files keep their place, but a link to the old profile is followed.
-        guard let url, let source = [url, url.resolvingSymlinksInPath()].first(where: attachments.isFromProfile) else { return nil }
+        guard let url, let source = [url, attachments.plan.resolved(url)].first(where: attachments.isFromProfile) else { return nil }
         return attachments.location(of: attachment, from: source, to: destination(of: source))
     }
 }

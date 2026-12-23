@@ -103,10 +103,13 @@ extension MinibrainProfileImporter {
 
     /// Folders that belong to RepoPrompt CE: its own state, and the checkouts it created.
     struct ForeignFolders {
+        private let plan: MinibrainImportPlan
         private let roots: [URL]
         private let container: String
 
-        init(_ source: AppProfileLocations) {
+        init(_ plan: MinibrainImportPlan) {
+            self.plan = plan
+            let source = plan.source.locations
             roots = [source.applicationSupportRoot, source.savedPromptsRoot].map { $0.resolvingSymlinksInPath() }
             container = source.identity.worktreeContainerDirectoryName
         }
@@ -114,7 +117,7 @@ extension MinibrainProfileImporter {
         /// A folder counts wherever it is reached from, including through a link.
         func contains(_ path: String) -> Bool {
             let folder = URL(fileURLWithPath: (path as NSString).expandingTildeInPath)
-            return [folder.standardizedFileURL, folder.resolvingSymlinksInPath()].contains { candidate in
+            return [folder.standardizedFileURL, plan.resolved(folder)].contains { candidate in
                 candidate.pathComponents.contains(container) || roots.contains { MinibrainImportPlanBuilder.contains($0, candidate) }
             }
         }

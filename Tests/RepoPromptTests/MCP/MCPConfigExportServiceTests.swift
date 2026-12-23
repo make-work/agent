@@ -556,8 +556,8 @@ final class ImportFixture {
     var fileFlags: (String, UInt32) -> UInt32 = { $1 }
     var willBegin: (MinibrainProfileImporter.Step) throws -> Void = { _ in }
 
-    init() throws {
-        home = FileManager.default.temporaryDirectory.resolvingSymlinksInPath()
+    init(in parent: URL = FileManager.default.temporaryDirectory) throws {
+        home = parent.resolvingSymlinksInPath()
             .appendingPathComponent("mba-import-\(UUID().uuidString)", isDirectory: true)
         ce = AppProfileLocations(identity: .repoPromptCE(.release), homeDirectory: home)
         minibrain = AppProfileLocations(identity: .minibrainAgent(.release), homeDirectory: home)
@@ -637,6 +637,12 @@ final class ImportFixture {
         let session = AgentSession(id: id, workspaceID: workspace, name: name, fileURL: url)
         let record = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(session)) as? [String: Any])
         return try write(json: record.merging(extra) { $1 }, url)
+    }
+
+    @discardableResult
+    func chat(_ id: UUID, in directory: URL, workspace: UUID, name: String = "Oracle", _ extra: [String: Any] = [:]) throws -> URL {
+        let record = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(ChatSession(id: id, workspaceID: workspace, name: name))) as? [String: Any])
+        return try write(json: record.merging(extra) { $1 }, directory.appendingPathComponent("Chats/ChatSession-\(id.uuidString).json"))
     }
 
     func continuity(_ mutations: [OverseerContinuityMutation]) throws {
@@ -1114,15 +1120,48 @@ final class MinibrainImportPlanTests: XCTestCase {
         XCTAssertEqual(failure(), .ambiguousHistory(directory.path))
     }
 
-    func testOneConversationCannotBelongToTwoWorkspaces() throws {
-        let (first, second, session) = (UUID(), UUID(), UUID())
-        let urls = try [(first, fixture.workspace("First", first)), (second, fixture.workspace("Second", second))]
-        try fixture.catalog(urls)
-        for (id, url) in urls {
-            try fixture.session(session, in: url.deletingLastPathComponent(), workspace: id)
+    /// Such names differ only in case, so the fixture needs a volume that tells them apart.
+    func testOneWorkspaceCannotHoldAConversationTwice() throws {
+        func hdiutil(_ arguments: String...) throws -> Bool {
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: "/usr/bin/hdiutil")
+            process.arguments = arguments + ["-quiet"]
+            try process.run()
+            process.waitUntilExit()
+            return process.terminationStatus == 0
         }
-        guard case .conflicting = failure() else { return XCTFail("Accepted twice") }
+        let volume = fixture.home.appendingPathComponent("volume", isDirectory: true)
+        let image = fixture.home.appendingPathComponent("image.sparseimage")
+        try FileManager.default.createDirectory(at: volume, withIntermediateDirectories: true)
+        guard try hdiutil("create", "-size", "16m", "-type", "SPARSE", "-fs", "Case-sensitive APFS", image.path),
+              try hdiutil("attach", "-nobrowse", "-mountpoint", volume.path, image.path)
+        else { throw XCTSkip("This environment cannot mount a disk image") }
+        defer { XCTAssertTrue(try hdiutil("detach", "-force", volume.path)) }
 
+        let sensitive = try ImportFixture(in: volume)
+        let id = UUID()
+        let document = try sensitive.workspace("Work", id)
+        try sensitive.catalog([(id, document)])
+        for write in [
+            { try sensitive.session(UUID(), in: document.deletingLastPathComponent(), workspace: id) },
+            { try sensitive.chat(UUID(), in: document.deletingLastPathComponent(), workspace: id) }
+        ] {
+            let record = try write()
+            XCTAssertNoThrow(try sensitive.plan())
+            let twin = record.deletingLastPathComponent().appendingPathComponent(record.lastPathComponent.replacingOccurrences(
+                of: record.lastPathComponent.suffix(41), with: record.lastPathComponent.suffix(41).lowercased()
+            ))
+            try FileManager.default.copyItem(at: record, to: twin)
+            XCTAssertThrowsError(try sensitive.plan()) {
+                XCTAssertEqual($0 as? MinibrainSourceTree.Failure, .collision(record.deletingLastPathComponent().path))
+            }
+            try FileManager.default.removeItem(at: twin)
+        }
+    }
+
+    func testTwoWorkspacesCannotShareAFolderOrAnID() throws {
+        let (first, second) = (UUID(), UUID())
+        let urls = try [(first, fixture.workspace("First", first)), (second, fixture.workspace("Second", second))]
         try fixture.catalog([urls[0], (second, urls[0].1)])
         guard case .conflicting = failure() else { return XCTFail("Two workspaces share a folder") }
         try fixture.write(json: [Self.entry(first, "A"), Self.entry(first, "B")], fixture.ce.workspaceRoot.appendingPathComponent("workspacesIndex.json"))
@@ -1152,6 +1191,157 @@ final class MinibrainImportPlanTests: XCTestCase {
         try fixture.leavingSourceUntouched([folder]) { try fixture.publish(confirming: [folder]) }
         let copy = try fixture.object(fixture.imported("Work", id).appendingPathComponent("workspace.json"))
         XCTAssertNil(copy["customStoragePath"])
+    }
+
+    func testVanishedFoldersAreLeftBehindWithoutAsking() throws {
+        let (gone, kept) = (UUID(), UUID())
+        let vanished = fixture.home.appendingPathComponent("T/Tests-1", isDirectory: true)
+        let present = fixture.home.appendingPathComponent("code/app", isDirectory: true)
+        let stale = (gone, vanished.appendingPathComponent("workspace.json"))
+        try fixture.journal(gone, stale.1)
+        try fixture.catalog([stale])
+        let omission = MinibrainImportReport.Omission(item: gone.uuidString, reason: .unavailable)
+        XCTAssertEqual(try fixture.readyPlan().omissions, [omission])
+
+        try fixture.catalog([stale, (kept, fixture.workspace("App", kept, at: present))])
+        guard case .needsConfirmation([present]) = try fixture.plan() else { return XCTFail("Asks only about the folder that is there") }
+        XCTAssertEqual(try names([present]), ["App"])
+
+        // A folder that comes back holds something the user was never asked about.
+        fixture.willBegin = { step in
+            if step == .verification { try FileManager.default.createDirectory(at: vanished, withIntermediateDirectories: true) }
+        }
+        XCTAssertThrowsError(try fixture.publish(confirming: [present])) {
+            XCTAssertEqual($0 as? MinibrainSourceTree.Failure, .changed(vanished.path))
+        }
+        fixture.willBegin = { _ in }
+        guard case .needsConfirmation = try fixture.plan(confirming: [present]) else { return XCTFail("Not asked") }
+        try FileManager.default.removeItem(at: vanished)
+        XCTAssertEqual(try fixture.publish(confirming: [present]).omissions, [omission])
+    }
+
+    /// Nobody agreed to read it, so from the moment it was missing nothing in it is looked at.
+    func testAVanishedFolderThatComesBackIsNotReadBeforeTheImportStops() throws {
+        // The first one is inspected after the missing folder was looked for and before its document is.
+        let first = try XCTUnwrap(UUID(uuidString: "00000000-0000-4000-8000-000000000000"))
+        let gone = try XCTUnwrap(UUID(uuidString: "FFFFFFFF-FFFF-4FFF-BFFF-FFFFFFFFFFFF"))
+        let trigger = try fixture.workspace("Work", first)
+        let direct = fixture.home.appendingPathComponent("T/Tests-1", isDirectory: true)
+        let custom = fixture.home.appendingPathComponent("Custom", isDirectory: true)
+        fixture.preferences.domains["com.repoprompt.ce"] = ["GlobalCustomStorageURL": custom.path]
+        for (root, directory) in [(direct, direct), (custom, fixture.directory("Back", gone, in: custom))] {
+            for working in try [nil, bytes(gone, "Restored")] {
+                let document = directory.appendingPathComponent("workspace.json")
+                try fixture.catalog([(first, trigger), (gone, document)])
+                try fixture.journal(gone, document, working: working)
+                func comeBack() {
+                    do {
+                        try fixture.workspace("Back", gone, at: directory)
+                        try fixture.session(UUID(), in: directory, workspace: gone)
+                    } catch { XCTFail("\(error)") }
+                }
+                var touched: [String] = []
+                fixture.fileFlags = { path, flags in
+                    if path == trigger.path, !self.fixture.exists(root) { comeBack() }
+                    if path.contains("/\(root.lastPathComponent)/") { touched.append(path) }
+                    return flags
+                }
+                let plan = try fixture.readyPlan()
+                XCTAssertTrue(fixture.exists(document), "It came back while the plan was made")
+                XCTAssertEqual(plan.workspaces.map(\.name), working == nil ? ["Work"] : ["Work", "Restored"])
+                XCTAssertEqual(plan.conversationCount, 0)
+                XCTAssertThrowsError(try fixture.importer().run(plan)) {
+                    XCTAssertEqual($0 as? MinibrainSourceTree.Failure, .changed(root.path))
+                }
+                XCTAssertEqual(touched, [])
+                XCTAssertFalse(fixture.exists(fixture.minibrain.applicationSupportRoot))
+                fixture.fileFlags = { $1 }
+                try FileManager.default.removeItem(at: root)
+            }
+        }
+    }
+
+    /// Following the link would change what is staged: the checkout it leads to belongs to RepoPrompt CE,
+    /// and references into it would be taken for references into the restored workspace.
+    func testALinkInAVanishedFolderThatComesBackIsNotFollowed() throws {
+        let first = try XCTUnwrap(UUID(uuidString: "00000000-0000-4000-8000-000000000000"))
+        let gone = try XCTUnwrap(UUID(uuidString: "FFFFFFFF-FFFF-4FFF-BFFF-FFFFFFFFFFFF"))
+        let session = UUID()
+        let custom = fixture.home.appendingPathComponent("Custom", isDirectory: true)
+        let directory = fixture.directory("Back", gone, in: custom)
+        let document = directory.appendingPathComponent("workspace.json")
+        let checkout = fixture.home.appendingPathComponent("code/.repoprompt-worktrees/app", isDirectory: true)
+        let image = try fixture.write(Data([1]), checkout.appendingPathComponent("AgentSessions/image.png"))
+        fixture.preferences.domains["com.repoprompt.ce"] = ["GlobalCustomStorageURL": custom.path]
+
+        let trigger = try fixture.workspace("Work", first)
+        var item = AgentChatItem(kind: .user, text: "")
+        item.attachments = [image, directory.appendingPathComponent("AgentSessions/image.png")].map { .init(source: .localFile(path: $0.path)) }
+        let items = try JSONSerialization.jsonObject(with: JSONEncoder().encode([AgentChatItemPersist(from: item)]))
+        try fixture.session(session, in: trigger.deletingLastPathComponent(), workspace: first, ["items": items, "fileURL": image.absoluteString])
+        try fixture.catalog([(first, trigger), (gone, document)])
+        try fixture.journal(gone, document, working: JSONSerialization.data(withJSONObject: [
+            "id": gone.uuidString, "name": "Restored", "repoPaths": [directory.path]
+        ]))
+        func comeBack() {
+            do {
+                try FileManager.default.createDirectory(at: custom, withIntermediateDirectories: true)
+                try FileManager.default.createSymbolicLink(at: directory, withDestinationURL: checkout)
+            } catch { XCTFail("\(error)") }
+        }
+        fixture.fileFlags = { path, flags in
+            if path == trigger.path, !self.fixture.exists(custom) { comeBack() }
+            return flags
+        }
+        let plan = try fixture.readyPlan()
+        XCTAssertTrue(fixture.exists(directory), "It came back while the plan was made")
+
+        var staged: [String: Data] = [:]
+        fixture.willBegin = { step in
+            guard step == .verification else { return }
+            let stage = self.fixture.minibrain.recoveryRoot
+            for path in try self.fixture.files(below: stage) {
+                staged[(path as NSString).lastPathComponent] = try Data(contentsOf: stage.appendingPathComponent(path))
+                if path.hasSuffix("Restored-\(gone.uuidString)/workspace.json") {
+                    staged["restored"] = try Data(contentsOf: stage.appendingPathComponent(path))
+                }
+            }
+        }
+        XCTAssertThrowsError(try fixture.importer().run(plan)) {
+            XCTAssertEqual($0 as? MinibrainSourceTree.Failure, .changed(custom.path))
+        }
+        let restored = try JSONSerialization.jsonObject(with: XCTUnwrap(staged["restored"])) as? [String: Any]
+        XCTAssertEqual(restored?["repoPaths"] as? [String], [directory.path])
+        let copy = try JSONDecoder().decode(AgentSession.self, from: XCTUnwrap(staged["AgentSession-\(session.uuidString).json"]))
+        XCTAssertEqual(copy.fileURL?.path, image.path)
+        XCTAssertEqual(copy.items.first?.attachments.first?.source, .localFile(path: image.path))
+        guard case let .localFile(lost) = copy.items.first?.attachments.last?.source else { return XCTFail("No reference") }
+        XCTAssertTrue(lost.hasPrefix(fixture.minibrain.applicationSupportRoot.path + "/Not Imported/"), lost)
+        XCTAssertFalse(fixture.exists(fixture.minibrain.applicationSupportRoot))
+    }
+
+    func testVanishedFoldersAreNotListedAsReadAndTheirLostHistoryIsReported() throws {
+        let (restored, gone, draft) = (UUID(), UUID(), UUID())
+        let vanished = fixture.home.appendingPathComponent("T", isDirectory: true)
+        let document = vanished.appendingPathComponent("Tests-1/workspace.json")
+        try fixture.catalog([(restored, document), (gone, vanished.appendingPathComponent("Tests-2/workspace.json"))])
+        try fixture.journal(restored, document, working: bytes(restored, "Restored"))
+        // Never saved, so it has no history to lose.
+        try fixture.journal(draft, fixture.directory("Draft", draft).appendingPathComponent("workspace.json"), working: bytes(draft, "Draft"))
+
+        let plan = try fixture.readyPlan()
+        XCTAssertEqual(plan.workspaces.map(\.name).sorted(), ["Draft", "Restored"])
+        let history = "Workspaces/\(fixture.directory("Restored", restored).lastPathComponent): conversations"
+        XCTAssertEqual(Set(plan.omissions.map(\.item)), [gone.uuidString, history])
+        XCTAssertEqual(plan.omissions.map(\.reason), [.unavailable, .unavailable])
+        let summary = MinibrainImportPanels.summary(plan)
+        XCTAssertTrue(summary.contains("Read from:\n  " + fixture.ce.applicationSupportRoot.path), summary)
+        XCTAssertFalse(summary.contains(vanished.path), summary)
+        XCTAssertTrue(summary.contains(history), summary)
+
+        XCTAssertEqual(try fixture.publish().omissions, plan.omissions)
+        let report = fixture.minibrain.applicationSupportRoot.appendingPathComponent("import-report.json")
+        XCTAssertFalse(try String(contentsOf: report, encoding: .utf8).contains(fixture.home.path))
     }
 
     /// Normalizing first would turn these into ordinary paths on this Mac.
@@ -1262,9 +1452,16 @@ final class MinibrainImportPlanTests: XCTestCase {
             XCTAssertEqual(failure([folder]), .insideDestination(folder.path))
         }
         let volume = "/Volumes/mba-missing-\(UUID().uuidString)"
-        try fixture.catalog([(id, URL(fileURLWithPath: volume + "/Work/workspace.json"))])
-        XCTAssertThrowsError(try fixture.plan(confirming: [URL(fileURLWithPath: volume + "/Work", isDirectory: true)])) {
-            XCTAssertEqual($0 as? MinibrainSourceTree.Failure, .missing(volume))
+        let link = fixture.home.appendingPathComponent("disk")
+        try FileManager.default.createSymbolicLink(atPath: link.path, withDestinationPath: volume)
+        // Folders on the way are named without the system's /var link.
+        let real = link.path.hasPrefix("/var/") ? "/private" + link.path : link.path
+        let others = ["/volumes", "/VOLUMES"].map { ($0 + volume.dropFirst("/Volumes".count), MinibrainSourceTree.Failure.missing(volume)) }
+        for (path, expected) in [(volume, .missing(volume)), (link.path, .unsafe(real))] + others {
+            let folder = URL(fileURLWithPath: path + "/Work", isDirectory: true)
+            try fixture.catalog([(id, folder.appendingPathComponent("workspace.json"))])
+            guard case .needsConfirmation([folder]) = try fixture.plan() else { return XCTFail("Taken for a deleted folder: \(path)") }
+            XCTAssertThrowsError(try fixture.plan(confirming: [folder])) { XCTAssertEqual($0 as? MinibrainSourceTree.Failure, expected) }
         }
     }
 
@@ -1545,6 +1742,102 @@ final class MinibrainImportTransactionTests: XCTestCase {
         XCTAssertFalse(try String(contentsOf: new.appendingPathComponent("import-report.json"), encoding: .utf8).contains(fixture.home.path))
     }
 
+    private func group(_ workspace: UUID, _ name: String) async throws -> OracleGroupDocument {
+        let models = try ["one", "two"].map { try OracleModelReference(providerID: "fixture", modelID: $0) }
+        let turn = try OracleTurnRecord(
+            input: OracleInput(mode: .chat, userMessage: text), state: .prepared, startedAt: Date(timeIntervalSince1970: 1000)
+        )
+        return try await OracleGroupDocument(
+            group: OracleGroupDescriptor(size: 2), owner: OracleViewModel.oracleGroupOwner(workspaceID: workspace, tabID: tab), name: name,
+            revision: 1, createdAt: turn.startedAt, updatedAt: turn.startedAt,
+            roster: OracleRoster(primary: models[0], additional: [models[1]]),
+            members: models.enumerated().map { index, model in
+                try OracleGroupMember(laneID: OracleLaneID(index: index), publicChatID: "\(name)-\(index)", model: model, providerConversationID: "remote")
+            },
+            turns: [turn]
+        )
+    }
+
+    private func persistence(_ locations: AppProfileLocations) -> (DomainPersistenceCoordinator, DomainRuntimeIdentity) {
+        let identity = DomainRuntimeIdentity(runtimeID: UUID(), lifecycleGeneration: 1, processID: 42, mode: .standalone, createdAt: Date())
+        return (DomainPersistenceCoordinator(configuration: .init(
+            mode: .standalone, profileIdentifier: locations.profileIdentifier, storageDirectory: locations.applicationSupportRoot,
+            eventDirectory: locations.applicationSupportRoot.appendingPathComponent("Events"),
+            temporaryDirectory: locations.applicationSupportRoot.appendingPathComponent("Temporary"), externalReloadInterval: nil
+        ), identity: identity), identity)
+    }
+
+    /// Consolidating a workspace leaves a recoverable copy whose conversations keep their IDs.
+    func testWorkspacesThatShareConversationsKeepTheirOwnCopies() async throws {
+        // One sorts before the workspace in use and one after, so order alone cannot pick the right one.
+        let retired = try ["00000000-0000-4000-8000-000000000000", "FFFFFFFF-FFFF-4FFF-BFFF-FFFFFFFFFFFF"].map { try XCTUnwrap(UUID(uuidString: $0)) }
+        let chat = UUID()
+        var documents = [(workspace, directory.appendingPathComponent("workspace.json"))]
+        for id in retired {
+            let document = try fixture.workspace("Old", id, ["consolidatedIntoWorkspaceID": workspace.uuidString])
+            documents.append((id, document))
+            try fixture.session(session, in: document.deletingLastPathComponent(), workspace: id, name: "Old first")
+            try fixture.session(other, in: document.deletingLastPathComponent(), workspace: id, name: "Old second")
+        }
+        try fixture.catalog(documents)
+        for (id, document) in documents {
+            try fixture.chat(chat, in: document.deletingLastPathComponent(), workspace: id, name: id.uuidString)
+        }
+        try fixture.continuity([ImportFixture.manageLink(session, other)])
+        let windows = documents.map { id, _ in
+            WindowSessionEntry(windowKind: .standard, workspaceID: id, workspaceName: nil, isEphemeral: false, primaryRepoPath: nil, lastFocused: false)
+        }
+        try fixture.write(
+            JSONEncoder().encode(WindowSessionSnapshot(version: 6, windows: windows)),
+            fixture.ce.applicationSupportRoot.appendingPathComponent("windowSessions.json")
+        )
+        let groups = try await [group(workspace, "shared"), group(retired[0], "shared")]
+        do {
+            let (source, identity) = persistence(fixture.ce)
+            let store = DomainOracleConversationStore(persistence: source, identity: identity)
+            for document in groups {
+                try await store.create(document)
+            }
+        }
+
+        var published: MinibrainImportReport?
+        try fixture.leavingSourceUntouched { published = try fixture.publish() }
+        let report = try XCTUnwrap(published)
+        XCTAssertEqual([report.counts.workspaces, report.counts.conversations, report.counts.chats, report.counts.oracleConversations], [3, 6, 3, 2])
+        for (id, _) in documents {
+            let isRetired = id != workspace
+            let folder = fixture.imported(isRetired ? "Old" : "Work", id)
+            let model = WorkspaceModel(id: id, name: "", repoPaths: [], customStoragePath: folder)
+            for service in [AgentSessionDataService(), AgentSessionDataService()] {
+                let records = try await service.metadataRecords(for: model)
+                XCTAssertEqual(Set(records.map(\.workspaceID)), [id])
+                XCTAssertEqual(
+                    Dictionary(uniqueKeysWithValues: records.map { ($0.id, $0.name) }),
+                    isRetired ? [session: "Old first", other: "Old second"] : [session: "First", other: "Second"]
+                )
+            }
+            XCTAssertTrue(fixture.exists(folder.appendingPathComponent("AgentSessions/AgentSessionIndex.json")))
+            let copy = try JSONDecoder().decode(ChatSession.self, from: Data(contentsOf: folder.appendingPathComponent("Chats/ChatSession-\(chat.uuidString).json")))
+            XCTAssertEqual([copy.id, copy.workspaceID], [chat, id])
+            XCTAssertEqual(copy.name, id.uuidString)
+        }
+
+        let link = try XCTUnwrap(report.links.first)
+        XCTAssertEqual(report.links.count, 1)
+        XCTAssertEqual([link.first.workspaceID, link.second.workspaceID], [workspace, workspace], "A consolidated copy cannot be opened by a link")
+        XCTAssertEqual(Set([link.first.name, link.second.name]), ["First", "Second"])
+        let state = fixture.minibrain.applicationSupportRoot
+        let restored = try JSONDecoder().decode(WindowSessionSnapshot.self, from: Data(contentsOf: state.appendingPathComponent("windowSessions.json")))
+        XCTAssertEqual(restored.windows.map(\.workspaceID), documents.map(\.0))
+
+        let (new, identity) = persistence(fixture.minibrain)
+        let oracle = DomainOracleConversationStore(persistence: new, identity: identity)
+        for expected in groups {
+            let loaded = try await oracle.load(member: .init(publicChatID: "shared-0"), owner: expected.owner)
+            XCTAssertEqual(loaded?.group.id, expected.group.id)
+        }
+    }
+
     /// The stores of the new profile, not the importer, have the last word on what was written.
     func testImportedProfileOpensWithTheAppsOwnStores() async throws {
         let id = UUID()
@@ -1564,29 +1857,6 @@ final class MinibrainImportTransactionTests: XCTestCase {
             fixture.ce.applicationSupportRoot.appendingPathComponent("Settings/globalSettings.json")
         )
 
-        func group(_ workspace: UUID, _ name: String) async throws -> OracleGroupDocument {
-            let models = try ["one", "two"].map { try OracleModelReference(providerID: "fixture", modelID: $0) }
-            let turn = try OracleTurnRecord(
-                input: OracleInput(mode: .chat, userMessage: text), state: .prepared, startedAt: Date(timeIntervalSince1970: 1000)
-            )
-            return try await OracleGroupDocument(
-                group: OracleGroupDescriptor(size: 2), owner: OracleViewModel.oracleGroupOwner(workspaceID: workspace, tabID: tab), name: name,
-                revision: 1, createdAt: turn.startedAt, updatedAt: turn.startedAt,
-                roster: OracleRoster(primary: models[0], additional: [models[1]]),
-                members: models.enumerated().map { index, model in
-                    try OracleGroupMember(laneID: OracleLaneID(index: index), publicChatID: "\(name)-\(index)", model: model, providerConversationID: "remote")
-                },
-                turns: [turn]
-            )
-        }
-        func persistence(_ locations: AppProfileLocations) -> (DomainPersistenceCoordinator, DomainRuntimeIdentity) {
-            let identity = DomainRuntimeIdentity(runtimeID: UUID(), lifecycleGeneration: 1, processID: 42, mode: .standalone, createdAt: Date())
-            return (DomainPersistenceCoordinator(configuration: .init(
-                mode: .standalone, profileIdentifier: locations.profileIdentifier, storageDirectory: locations.applicationSupportRoot,
-                eventDirectory: locations.applicationSupportRoot.appendingPathComponent("Events"),
-                temporaryDirectory: locations.applicationSupportRoot.appendingPathComponent("Temporary"), externalReloadInterval: nil
-            ), identity: identity), identity)
-        }
         let (kept, stranger) = try await (group(workspace, "kept"), group(UUID(), "stranger"))
         do {
             let (source, identity) = persistence(fixture.ce)
@@ -1675,6 +1945,14 @@ final class MinibrainImportTransactionTests: XCTestCase {
             }
             XCTAssertNil(try fixture.receipt())
         }
+        try fixture.session(other, in: directory, workspace: workspace)
+        for key in ["id", "workspaceID"] {
+            let chat = try fixture.chat(UUID(), in: directory, workspace: workspace, [key: UUID().uuidString])
+            XCTAssertThrowsError(try fixture.publish(), key) { XCTAssertEqual($0 as? MinibrainImportFailure, .conflicting(chat.path)) }
+            XCTAssertNil(try fixture.receipt())
+            try FileManager.default.removeItem(at: chat)
+        }
+        XCTAssertNoThrow(try fixture.publish())
     }
 
     func testReadOnlySourceCanBeCopied() throws {

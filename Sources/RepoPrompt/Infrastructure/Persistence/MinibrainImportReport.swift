@@ -26,7 +26,7 @@ struct MinibrainImportReport: Codable, Equatable {
             case notTransferred
             case unrecognized
             case unsupportedOrDamaged
-            /// Listed by RepoPrompt CE although neither a document nor any history remains.
+            /// Listed by RepoPrompt CE, but the workspace or its conversations no longer exist.
             case unavailable
             case managedCheckout
             /// A conversation refers to a file in RepoPrompt CE's own folders that was not copied.

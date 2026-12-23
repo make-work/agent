@@ -80,9 +80,16 @@ package final class MinibrainSourceTree {
         try stamp(relative) != nil
     }
 
+    /// Whether the root was looked for and nothing was there. From then on nothing below it is looked
+    /// at, even if it comes back, and `verify` reports that it did.
+    package var isAbsent: Bool {
+        if case .some(.none) = stamps[""] { true } else { false }
+    }
+
     /// Nil when nothing is there. The answer, including absence, is part of what `verify` checks.
     package func stamp(_ relative: String) throws -> Stamp? {
         if let known = stamps[relative] { return known }
+        if isAbsent { return nil }
         let current = try inspect(relative)
         stamps[relative] = .some(current)
         return current
