@@ -60,8 +60,23 @@ final class RunningProductScanTests: XCTestCase {
             process(2, nil), process(3, "/opt/tool", hidden: 1), denied(4, "/opt/tool"),
             process(5, "/System/Library/PrivateFrameworks/X/agent", hidden: 4), process(6, "/usr/libexec/routined", hidden: 1), denied(7, "/usr/libexec/routined"),
             denied(8, "/bin/zsh"), denied(9, "/usr/bin/python3"), process(10, "/bin/bash", hidden: 1), process(11, "/usr/bin/vim", hidden: 1),
-            process(12, "/bin/zsh"), process(13, "/usr/sbin/cfprefsd", hidden: 1)
-        ]), [2: .unknown, 3: .unknown, 4: .unknown, 7: .unknown, 8: .unknown, 9: .unknown, 10: .unknown, 11: .unknown])
+            process(12, "/bin/zsh"), process(13, "/usr/sbin/cfprefsd", hidden: 1),
+            process(14, "/System/Applications/TextEdit.app/Contents/MacOS/TextEdit", hidden: 1),
+            process(15, "/System/Volumes/Data/Users/someone/tool", hidden: 1), process(16, "/System/Library/CoreServices/Finder", hidden: 1)
+        ]), [2: .unknown, 3: .unknown, 4: .unknown, 7: .unknown, 8: .unknown, 9: .unknown, 10: .unknown, 11: .unknown, 13: .unknown, 14: .unknown, 15: .unknown, 16: .unknown])
+    }
+
+    /// Being part of the system excuses files that cannot be examined, not one that is known to be written.
+    func testWritableFileWithoutANameStopsTheCopyWhateverHasItOpen() {
+        let paths = [
+            "/opt/tool", "/usr/libexec/routined", "/usr/sbin/cfprefsd", "/System/Library/PrivateFrameworks/X.framework/agent",
+            "/System/Applications/TextEdit.app/Contents/MacOS/TextEdit", "/System/Volumes/Data/Users/someone/tool"
+        ]
+        let found = reasons(paths.enumerated().map { process(Int32($0.offset + 2), $0.element, writable: ["/tmp/x", ""]) })
+        XCTAssertEqual(found.count, paths.count)
+        XCTAssertTrue(found.values.allSatisfy { $0 == .unknown })
+        XCTAssertEqual(reasons([process(2, "/opt/tool", writable: ["", root.path + "/x"])]), [2: .writing(root.path + "/x")])
+        XCTAssertFalse(RunningProductScan.Process.Files.visible(writable: [""], hidden: 0).isComplete)
     }
 
     /// Only the error that means "no longer there" proves it. Everything else hides something.

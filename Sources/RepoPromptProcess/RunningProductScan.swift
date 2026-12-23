@@ -15,12 +15,13 @@ package enum RunningProductScan {
         package let files: Files
 
         package enum Files: Equatable {
-            /// Files and directories open for writing, and how many could not be examined.
+            /// Files and directories open for writing, and how many could not be examined at all. The path
+            /// of a writable file is empty when the system did not reveal it.
             case visible(writable: [String], hidden: Int)
             case denied
 
             var isComplete: Bool {
-                if case .visible(_, 0) = self { true } else { false }
+                if case let .visible(writable, 0) = self { !writable.contains("") } else { false }
             }
         }
 
@@ -107,9 +108,11 @@ package enum RunningProductScan {
                 switch process.files {
                 case let .visible(writable, hidden):
                     writable.first { file in
+                        guard !file.isEmpty else { return false }
                         let components = URL(fileURLWithPath: file).standardizedFileURL.pathComponents
                         return protected.contains { components.starts(with: $0) }
-                    }.map(Finding.Reason.writing) ?? (hidden > 0 && !isSystemAgent(path) ? .unknown : nil)
+                    }.map(Finding.Reason.writing)
+                        ?? (writable.contains("") || (hidden > 0 && !isSystemAgent(path)) ? .unknown : nil)
                 case .denied: .unknown
                 }
             }
@@ -119,9 +122,10 @@ package enum RunningProductScan {
     }
 
     /// macOS withholds some files that its own background agents have open, and restarts those agents, so
-    /// the user could not get past them. Shells and tools in `/bin` and `/usr/bin` can run anything.
+    /// the user could not get past them. These are the only places where such agents were found. Apps,
+    /// shells and tools elsewhere in the system are not among them.
     private static func isSystemAgent(_ path: String) -> Bool {
-        ["/System/", "/usr/libexec/", "/usr/sbin/"].contains { path.hasPrefix($0) }
+        ["/System/Library/Frameworks/", "/System/Library/PrivateFrameworks/", "/usr/libexec/"].contains { path.hasPrefix($0) }
     }
 
     // MARK: - Observation
@@ -224,7 +228,7 @@ package enum RunningProductScan {
             }
             guard info.pfi.fi_openflags & UInt32(FWRITE) != 0 else { continue }
             let path = withUnsafeBytes(of: info.pvip.vip_path) { String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self) }
-            if path.isEmpty { hidden += 1 } else { writable.append(path) }
+            writable.append(path)
         }
         return .visible(writable: writable, hidden: hidden)
     }

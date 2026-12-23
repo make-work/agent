@@ -528,7 +528,7 @@ final class MinibrainAppIsolationTests: XCTestCase {
 
 /// A disposable home folder with a RepoPrompt CE profile. Processes, preferences and free space are
 /// made up, so nothing here looks at this Mac.
-private final class ImportFixture {
+final class ImportFixture {
     /// Preference domains by name. No real domain is read or written.
     final class Preferences: @unchecked Sendable {
         var domains: [String: [String: Any]] = [:]
@@ -948,7 +948,7 @@ final class MinibrainProfileAdmissionTests: XCTestCase {
     @MainActor func testUserIsToldWhatIsSharedAndWhatIsNot() throws {
         let terms = MinibrainImportPanels.terms(source: "Old", product: "New")
         for text in [
-            "same IDs", "starts a new session with the AI provider", "chat, models, providers and automation",
+            "same IDs", "No conversation can control another", "starts a new session with the AI provider", "chat, models, providers and automation",
             "New creates its own device identity and MCP configuration"
         ] {
             XCTAssertTrue(terms.replacingOccurrences(of: "\n", with: " ").contains(text), text)
@@ -1409,34 +1409,6 @@ final class MinibrainImportTransactionTests: XCTestCase {
         XCTAssertEqual((document["composeTabs"] as? [[String: Any]])?.first?["promptText"] as? String, text)
     }
 
-    /// An owner may delete the conversations it owns, and both keep their IDs.
-    func testImportedOwnerOwnsNothing() async throws {
-        try fixture.session(other, in: directory, workspace: workspace, ["ownedSubagentOf": session.uuidString, "parentSessionID": session.uuidString])
-        try fixture.publish()
-        func candidates(_ folder: URL, _ service: AgentSessionDataService) async throws -> [UUID] {
-            let model = WorkspaceModel(id: workspace, name: "Work", repoPaths: [], customStoragePath: folder)
-            let header = try await service.ownedSubagentHeader(sessionID: other, ownerID: session, workspace: model)
-            let found = try await service.ownedSubagentCensus(ownerID: session, workspace: model, checkBudget: {})
-            XCTAssertEqual(header.map { [$0.id] } ?? [], found)
-            return found
-        }
-        let before = try await candidates(directory, AgentSessionDataService())
-        XCTAssertEqual(before, [other], "The original keeps its owner")
-
-        let service = AgentSessionDataService()
-        let unindexed = try await candidates(copy, service)
-        XCTAssertEqual(unindexed, [])
-        let records = try await service.metadataRecords(for: WorkspaceModel(id: workspace, name: "Work", repoPaths: [], customStoragePath: copy))
-        XCTAssertEqual(Set(records.map(\.id)), [session, other])
-        XCTAssertEqual(records.compactMap(\.ownedSubagentOf), [])
-        XCTAssertEqual(records.first { $0.id == other }?.parentSessionID, session, "Where it came from is history")
-        XCTAssertTrue(fixture.exists(copy.appendingPathComponent("AgentSessions/AgentSessionIndex.json")))
-        for service in [service, AgentSessionDataService()] {
-            let rebuilt = try await candidates(copy, service)
-            XCTAssertEqual(rebuilt, [])
-        }
-    }
-
     /// A reference into the old profile must lead to a copied file or nowhere.
     func testAttachmentsNeverLeadBackToTheOldProfile() throws {
         let state = fixture.ce.applicationSupportRoot
@@ -1482,7 +1454,7 @@ final class MinibrainImportTransactionTests: XCTestCase {
         let document = try fixture.workspace("App", id, at: project)
         try fixture.catalog([(workspace, directory.appendingPathComponent("workspace.json")), (id, document)])
         let paths = [
-            "code/app/AgentSessions/attachments/a.png", "code/app/docs/mock.png", "Custom/notes.png",
+            "code/app/AgentSessions/attachments/a.png", "code/app/docs/mock.png", "Custom/Workspace-notes/docs/photo.png",
             "code/app/_git_data/b.png", "Custom/\(fixture.directory("Old", UUID()).lastPathComponent)/agent_attachments/c.png"
         ]
         let files = try paths.map { try fixture.write(Data([1]), fixture.home.appendingPathComponent($0)) }

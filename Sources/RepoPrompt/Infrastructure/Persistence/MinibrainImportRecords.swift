@@ -56,9 +56,13 @@ extension MinibrainImportRecordTransform {
         for key in session.keys where key.hasPrefix("pendingHandoff") && key != Self.blockedKey {
             session.removeValue(forKey: key)
         }
-        // An owner may delete the conversations it owns. IDs stay the same, so that right would come along.
+        // A parent may steer its children, an owner may delete them, and all of these place a conversation
+        // in somebody's tree. IDs stay the same, so those rights would come along.
+        for key in ["parentSessionID", "createdByOverseerSessionID", "organizationalParentID", "ownedSubagentOf"] {
+            session.removeValue(forKey: key)
+        }
         for key in [
-            "ownedSubagentOf", "agentSessionLinkAutoWakeTargetSessionIDs", "periodicIdleWakeAllowsStandalone", "claudeWakeCompactionSpentConversation"
+            "agentSessionLinkAutoWakeTargetSessionIDs", "periodicIdleWakeAllowsStandalone", "claudeWakeCompactionSpentConversation"
         ] {
             session.removeValue(forKey: key)
         }

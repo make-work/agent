@@ -182,6 +182,16 @@ final class MinibrainSQLiteSnapshotTests: XCTestCase {
             bytes[offset] ^= 0xFF
             return bytes
         }
+        func salted(first: Int, second: Int = 0, damagesPage: Bool = false) -> Data {
+            var bytes = intact
+            for (offset, change) in [(8, first), (12, second)] {
+                let range = (intact.count - frame + offset) ..< (intact.count - frame + offset + 4)
+                let salt = bytes[range].reduce(UInt32(0)) { $0 << 8 | UInt32($1) } &+ UInt32(truncatingIfNeeded: change)
+                bytes.replaceSubrange(range, with: withUnsafeBytes(of: salt.bigEndian) { Data($0) })
+            }
+            if damagesPage { bytes[intact.count - 1] ^= 0xFF }
+            return bytes
+        }
         let cases: [(String, Data, MinibrainSQLiteSnapshot.Failure)] = [
             ("cut within the last frame", intact.dropLast(100), .unfinishedWrite(log.path)),
             ("cut within a frame header", intact.prefix(32 + frame + 10), .unfinishedWrite(log.path)),
@@ -191,6 +201,10 @@ final class MinibrainSQLiteSnapshotTests: XCTestCase {
             ("page", flipped(32 + 24 + 50), .unfinishedWrite(log.path)), ("frame checksum", flipped(32 + 16), .unfinishedWrite(log.path)),
             ("frame salt", flipped(32 + 8), .unfinishedWrite(log.path)), ("second frame salt", flipped(32 + frame + 12), .unfinishedWrite(log.path)),
             ("page of the last commit", flipped(intact.count - 1), .unfinishedWrite(log.path)),
+            // As a restart would leave it, except that the other salt, or the checksum, says otherwise.
+            ("first salt of the last commit less one", salted(first: -1), .unfinishedWrite(log.path)),
+            ("both salts of the last commit", salted(first: -1, second: 1), .unfinishedWrite(log.path)),
+            ("first salt and page of the last commit", salted(first: -1, damagesPage: true), .unfinishedWrite(log.path)),
             ("blank last frame", intact.dropLast(frame) + Data(count: frame), .unfinishedWrite(log.path))
         ]
         for (name, bytes, failure) in cases {
@@ -200,6 +214,35 @@ final class MinibrainSQLiteSnapshotTests: XCTestCase {
         }
         try intact.write(to: log)
         XCTAssertEqual(try capture(), ["checkpointed", "first", "second"])
+    }
+
+    /// The log agrees with the database and its header verifies, so only the size itself is wrong.
+    func testImpossiblePageSizesAreRefused() throws {
+        func words(_ values: [UInt32]) -> Data {
+            values.reduce(into: Data()) { data, value in withUnsafeBytes(of: value.bigEndian) { data.append(contentsOf: $0) } }
+        }
+        func check(_ pageSize: Int) throws {
+            var header = Data(count: 100)
+            header[16] = UInt8(pageSize == 65536 ? 0 : pageSize >> 8)
+            header[17] = UInt8(pageSize == 65536 ? 1 : pageSize & 0xFF)
+            let start: [UInt32] = [0x377F_0683, 3_007_000, UInt32(pageSize), 0, 1, 2]
+            var sum: (UInt32, UInt32) = (0, 0)
+            for index in stride(from: 0, to: start.count, by: 2) {
+                sum.0 = sum.0 &+ start[index] &+ sum.1
+                sum.1 = sum.1 &+ start[index + 1] &+ sum.0
+            }
+            // An uncommitted frame that does not verify, which a valid log may end with.
+            let log = words(start + [sum.0, sum.1]) + words([1, 0, 1, 2, 0, 0]) + Data(count: pageSize)
+            let url = sandbox.appendingPathComponent("log")
+            try log.write(to: url)
+            try MinibrainSQLiteSnapshot.requireWholeLog(at: url, databaseHeader: header, path: "log") {}
+        }
+        for size in [0, 2, 256, 511, 513, 1000, 4095, 4100, 65535] {
+            XCTAssertThrowsError(try check(size), "\(size)") { XCTAssertEqual($0 as? MinibrainSQLiteSnapshot.Failure, .damaged("log"), "\(size)") }
+        }
+        for size in [512, 4096, 65536] {
+            XCTAssertNoThrow(try check(size), "\(size)")
+        }
     }
 
     /// The system's SQLite shortens a restarted log to 32 KB, in the middle of a frame.

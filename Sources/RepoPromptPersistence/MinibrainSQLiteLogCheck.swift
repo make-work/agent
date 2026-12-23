@@ -23,14 +23,14 @@ extension MinibrainSQLiteSnapshot {
         guard let header = try handle.read(upToCount: logHeaderSize), header.count == logHeaderSize else { throw Failure.unfinishedWrite(path) }
 
         let words = bigEndianWords(header)
-        let databasePageSize = Int(databaseHeader[databaseHeader.startIndex + 16]) << 8 | Int(databaseHeader[databaseHeader.startIndex + 17])
-        let pageSize = Int(words[2])
+        let storedPageSize = Int(databaseHeader[databaseHeader.startIndex + 16]) << 8 | Int(databaseHeader[databaseHeader.startIndex + 17])
+        // 1 stands for 65,536, which does not fit into the field.
+        let pageSize = storedPageSize == 1 ? 65536 : storedPageSize
+        guard (512 ... 65536).contains(pageSize), pageSize.nonzeroBitCount == 1, words[2] == pageSize else { throw Failure.damaged(path) }
         var sum = LogChecksum(isBigEndian: words[0] & 1 == 1)
         sum.add(header.prefix(24))
-        // The last bit of the magic number names the byte order of the checksums. A page size of 1 stands for 65,536.
-        guard words[0] & ~1 == 0x377F_0682, words[1] == 3_007_000, pageSize == (databasePageSize == 1 ? 65536 : databasePageSize),
-              [words[6], words[7]] == sum.values
-        else { throw Failure.damaged(path) }
+        // The last bit of the magic number names the byte order of the checksums.
+        guard words[0] & ~1 == 0x377F_0682, words[1] == 3_007_000, [words[6], words[7]] == sum.values else { throw Failure.damaged(path) }
 
         let frameSize = frameHeaderSize + pageSize
         let salts = [words[4], words[5]]
@@ -42,14 +42,19 @@ extension MinibrainSQLiteSnapshot {
                 let words = bigEndianWords(frame.prefix(frameHeaderSize))
                 let isCurrent = [words[2], words[3]] == salts
                 guard words[0] != 0, !isCurrent || frame.count == frameSize else { throw Failure.unfinishedWrite(path) }
-                if isCurrent, !isLeftover {
+                if !isLeftover, frame.count == frameSize {
                     sum.add(frame.prefix(8))
                     sum.add(frame.dropFirst(frameHeaderSize))
-                    if [words[4], words[5]] == sum.values { return }
+                    if [words[4], words[5]] == sum.values {
+                        // The checksum leaves out the salts. A frame that continues it is current, whatever they say.
+                        guard isCurrent else { throw Failure.unfinishedWrite(path) }
+                        return
+                    }
                 }
                 isLeftover = true
-                // A restart adds one to the first salt, so a frame from before it has a smaller one.
-                let isBeforeRestart = (1 ... UInt32(Int32.max)).contains(salts[0] &- words[2])
+                // A restart adds one to the first salt and draws the second one anew, so a frame from
+                // before it differs in both.
+                let isBeforeRestart = (1 ... UInt32(Int32.max)).contains(salts[0] &- words[2]) && words[3] != salts[1]
                 let marksCommit = words[1] != 0
                 guard isBeforeRestart || !marksCommit else { throw Failure.unfinishedWrite(path) }
             }

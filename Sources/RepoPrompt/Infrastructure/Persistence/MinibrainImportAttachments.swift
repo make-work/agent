@@ -42,8 +42,13 @@ final class MinibrainImportAttachments {
             return MinibrainImportPlanBuilder.relative(url, in: folder).split(separator: "/").first
         }
         return profileFolders.contains { first($0) != nil }
-            || Self.spellings(customFolder.map { [$0] } ?? []).contains { first($0)?.hasPrefix("Workspace-") == true }
+            || Self.spellings(customFolder.map { [$0] } ?? []).contains { first($0).map(Self.isWorkspaceFolder) == true }
             || chosenFolders.contains { first($0).map { Self.ownFolders.contains(String($0)) } == true }
+    }
+
+    /// The app ends the names of its own workspace folders with the ID, so other folders are the user's.
+    private static func isWorkspaceFolder(_ name: Substring) -> Bool {
+        name.hasPrefix("Workspace-") && name.dropLast(36).hasSuffix("-") && UUID(uuidString: String(name.suffix(36))) != nil
     }
 
     /// `destination` is where the file at `source` would be in the new profile, if its folder has a place there.
