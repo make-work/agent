@@ -172,27 +172,63 @@ final class RunningProductScanTests: XCTestCase {
             let (file, link) = (directory.appendingPathComponent(name), directory.appendingPathComponent("link"))
             try FileManager.default.copyItem(at: program, to: file)
             try FileManager.default.createSymbolicLink(at: link, withDestinationURL: file)
-            var pid = pid_t()
-            var arguments: [UnsafeMutablePointer<CChar>?] = [strdup("anything"), nil]
-            defer { free(arguments[0]) }
-            XCTAssertEqual(posix_spawn(&pid, link.path, nil, nil, &arguments, nil), 0)
-            defer { kill(pid, SIGKILL)
-                waitpid(pid, nil, 0)
-            }
-            // Started completely, so that nothing needs the file any more.
-            var status: Int32 = 0
-            XCTAssertEqual(waitpid(pid, &status, WUNTRACED), pid)
-            XCTAssertEqual(status & 0xFF, 0x7F, "Stopped, not ended")
+            // Started completely once it stops, so that nothing needs the file any more.
+            let child = try StoppedChild(running: link.path)
+            defer { child.end() }
             try FileManager.default.removeItem(at: file)
             try FileManager.default.removeItem(at: link)
 
-            let process = try XCTUnwrap(RunningProductScan.observe(pid: pid))
+            let process = try XCTUnwrap(RunningProductScan.observe(pid: child.pid))
             guard case let .replaced(launchPath, names) = process.executable else { return XCTFail("\(process.executable)") }
             XCTAssertEqual(launchPath, link.path)
             XCTAssertTrue(names.contains(name), "\(names)")
+            XCTAssertEqual(process.files, .visible(writable: [], hidden: 0), "Nothing is inherited from this process")
             let found = RunningProductScan.findings(processes: [process], applications: [], roots: [root])
             XCTAssertEqual(found.first?.reason, reason)
         }
+    }
+
+    /// A PID of zero or less stands for whole groups, and one that was reaped may already be somebody else's.
+    func testOnlyAnOwnedChildIsEverWaitedForOrSignalled() throws {
+        let stopped: Int32 = SIGSTOP << 8 | 0x7F
+        var answers: [(pid: pid_t, status: Int32, code: Int32)] = []
+        var waited: [pid_t] = [], killed: [pid_t] = []
+        func start(_ code: Int32 = 0, _ pid: pid_t = 42, _ next: [(pid: pid_t, status: Int32, code: Int32)] = []) throws -> StoppedChild {
+            (answers, waited, killed) = (next, [], [])
+            return try StoppedChild(running: "/opt/tool", system: .init(
+                spawn: { _ in (code, pid) },
+                wait: { pid, _ in
+                    waited.append(pid)
+                    return answers.isEmpty ? (-1, 0, ECHILD) : answers.removeFirst()
+                },
+                kill: { killed.append($0) }
+            ))
+        }
+
+        for (code, pid) in [(ENOENT, 0), (ENOENT, 42), (0, 0), (0, -1)] as [(Int32, pid_t)] {
+            XCTAssertThrowsError(try start(code, pid)) { XCTAssertEqual($0 as? StoppedChild.Failure, .notStarted(code)) }
+            XCTAssertEqual(waited, [])
+            XCTAssertEqual(killed, [])
+        }
+        for status in [0, 1 << 8, SIGKILL] {
+            XCTAssertThrowsError(try start(0, 42, [(42, status, 0)])) { XCTAssertEqual($0 as? StoppedChild.Failure, .ended(status)) }
+            XCTAssertEqual(waited, [42], "Reaped by the first wait")
+            XCTAssertEqual(killed, [])
+        }
+        XCTAssertThrowsError(try start(0, 42, [(-1, 0, ECHILD)])) { XCTAssertEqual($0 as? StoppedChild.Failure, .notWaitable(ECHILD)) }
+        XCTAssertEqual(killed, [], "No longer a child of this process")
+        XCTAssertThrowsError(try start(0, 42, [(-1, 0, EINVAL), (42, SIGKILL, 0)])) {
+            XCTAssertEqual($0 as? StoppedChild.Failure, .notWaitable(EINVAL))
+        }
+        XCTAssertEqual(killed, [42], "Still running")
+
+        let child = try start(0, 42, [(-1, 0, EINTR), (-1, 0, EINTR), (42, stopped, 0), (-1, 0, EINTR), (42, SIGKILL, 0)])
+        XCTAssertEqual(waited, [42, 42, 42])
+        XCTAssertEqual(killed, [])
+        child.end()
+        child.end()
+        XCTAssertEqual(waited, [42, 42, 42, 42, 42])
+        XCTAssertEqual(killed, [42])
     }
 
     /// Only the error that means "no longer there" proves it. Everything else hides something.
@@ -268,5 +304,72 @@ final class RunningProductScanTests: XCTestCase {
         XCTAssertGreaterThan(own.startedAt, 0)
         XCTAssertTrue(try RunningProductScan.observe().contains { $0.pid == getpid() && $0.startedAt == own.startedAt })
         XCTAssertNil(RunningProductScan.observe(pid: Int32.max))
+    }
+}
+
+/// A child process that was started and has stopped itself. It is signalled only until it is reaped.
+private final class StoppedChild {
+    enum Failure: Error, Equatable { case notStarted(Int32), ended(Int32), notWaitable(Int32) }
+
+    struct System {
+        var spawn: (String) -> (code: Int32, pid: pid_t) = System.spawn
+        var wait: (pid_t, Int32) -> (pid: pid_t, status: Int32, code: Int32) = { pid, options in
+            var status: Int32 = 0
+            let answer = waitpid(pid, &status, options)
+            return (answer, status, errno)
+        }
+
+        var kill: (pid_t) -> Void = { _ = Darwin.kill($0, SIGKILL) }
+
+        /// Starts a program that inherits no descriptors.
+        private static func spawn(_ path: String) -> (code: Int32, pid: pid_t) {
+            var attributes: posix_spawnattr_t?
+            var code = posix_spawnattr_init(&attributes)
+            guard code == 0 else { return (code, 0) }
+            defer { posix_spawnattr_destroy(&attributes) }
+            code = posix_spawnattr_setflags(&attributes, Int16(POSIX_SPAWN_CLOEXEC_DEFAULT))
+            guard code == 0 else { return (code, 0) }
+            var arguments: [UnsafeMutablePointer<CChar>?] = [strdup("anything"), nil]
+            defer { free(arguments[0]) }
+            var pid = pid_t()
+            code = posix_spawn(&pid, path, nil, &attributes, &arguments, nil)
+            return (code, pid)
+        }
+    }
+
+    let pid: pid_t
+    private let system: System
+    private var isOwned = true
+
+    init(running path: String, system: System = .init()) throws {
+        let started = system.spawn(path)
+        guard started.code == 0, started.pid > 0 else { throw Failure.notStarted(started.code) }
+        pid = started.pid
+        self.system = system
+        let answer = wait(WUNTRACED)
+        guard answer.pid == pid else {
+            if answer.code == ECHILD { isOwned = false }
+            end()
+            throw Failure.notWaitable(answer.code)
+        }
+        // What WIFSTOPPED tests. Any other status means that this wait has reaped the child.
+        guard answer.status & 0x7F == 0x7F else {
+            isOwned = false
+            throw Failure.ended(answer.status)
+        }
+    }
+
+    func end() {
+        guard isOwned else { return }
+        isOwned = false
+        system.kill(pid)
+        _ = wait(0)
+    }
+
+    private func wait(_ options: Int32) -> (pid: pid_t, status: Int32, code: Int32) {
+        while true {
+            let answer = system.wait(pid, options)
+            if answer.pid != -1 || answer.code != EINTR { return answer }
+        }
     }
 }
