@@ -1393,6 +1393,7 @@ extension CodexNativeSessionController {
             hasCompleteTurnMetadata: hasCompleteTurnMetadata,
             latestTerminalTurnID: latestTerminalTurnID,
             latestTurnStatus: latestTurnStatus,
+            newestTurnStatus: turns.last.flatMap { parseTerminalTurnStatus(from: firstString(in: $0, keys: ["status"])) },
             latestTurnFailure: latestTurnFailure,
             activeToolItems: activeToolItems,
             hasAuthoritativeActiveTurnItems: hasAuthoritativeActiveTurnItems
@@ -1644,7 +1645,7 @@ extension CodexNativeSessionController {
         case "notloaded", "not_loaded":
             return .notLoaded
         default:
-            return .notLoaded
+            return .unknown
         }
     }
 

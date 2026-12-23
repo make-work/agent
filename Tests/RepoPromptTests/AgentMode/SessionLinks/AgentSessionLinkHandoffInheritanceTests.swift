@@ -2385,6 +2385,37 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
             }
         }
 
+        func testSwitchAfterFailedCodexTurnAppliesForTerminalThreadButNotLiveThread() async throws {
+            let cases: [(status: CodexNativeSessionController.ThreadSnapshot.RuntimeStatus, applies: Bool)] = [
+                (.systemError, true), (.notLoaded, true), (.active(activeFlags: []), false)
+            ]
+            for (status, applies) in cases {
+                try await withFixture { fixture in
+                    let vm = fixture.viewModel
+                    let session = fixture.sourceSession
+                    let recorder = LifecycleRecorder()
+                    let controller = LifecycleNoopCodexController(
+                        recorder: recorder, snapshotLatestTurnStatus: .failed, snapshotRuntimeStatus: status
+                    )
+                    session.selectedAgent = .codexExec
+                    session.runState = .failed
+                    session.codexController = controller
+                    vm.test_setAgentSessionSaver { _, _, _ in fixture.rootURL.appendingPathComponent("failed-codex.json") }
+                    await vm.openProviderSwitchPreview(agent: .openCode, model: "unknown-window", tabID: session.tabID)
+                    let preview = try XCTUnwrap(vm.providerSwitchPreview)
+                    XCTAssertNil(preview.failure, "\(status)")
+                    XCTAssertEqual(vm.providerSwitchTransitionAdmission(session), .clear, "\(status)")
+                    let applied = await vm.applyProviderSwitch(preview.id)
+                    XCTAssertEqual(applied, applies, "\(status)")
+                    XCTAssertEqual(session.selectedAgent, applies ? .openCode : .codexExec, "\(status)")
+                    XCTAssertEqual(session.codexController == nil, applies, "\(status)")
+                    XCTAssertEqual(recorder.events.contains("codex:shutdown"), applies, "\(status)")
+                    XCTAssertEqual(session.pendingHandoff.providerSwitchDelivery, applies ? .ready : nil, "\(status)")
+                    XCTAssertEqual(vm.providerSwitchPreview?.failure == nil, applies, "\(status)")
+                }
+            }
+        }
+
         func testSwitchRollbackRequiresPrewriteEvidenceAndRetirementCannotSaveEmptyContext() async throws {
             enum Fault: Error { case possibleWrite }
             for fault in ["prewrite", "possibleWrite"] {

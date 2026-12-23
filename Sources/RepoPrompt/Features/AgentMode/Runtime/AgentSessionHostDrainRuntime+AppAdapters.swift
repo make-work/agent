@@ -37,10 +37,8 @@ extension AgentSessionHostDrainRuntime.Adapters {
                 guard current(), !busy else { return false }
             }
             if let codex {
-                let snapshot = try await codex.readThreadSnapshot(includeTurns: false, timeout: 2)
-                guard current(), snapshot.runtimeStatus == .idle, !snapshot.hasActiveTurn else { return false }
-                let tools = await codex.outstandingBlockingNativeToolCallNames()
-                guard current(), tools.isEmpty else { return false }
+                let idle = try await codex.isVerifiedIdle(timeout: 2)
+                guard current(), idle else { return false }
             }
             if let id = session.activeAgentSessionID {
                 let registered = await AgentRunSessionStore.hasActiveRegistration(sessionID: id)
