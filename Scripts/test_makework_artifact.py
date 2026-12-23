@@ -26,7 +26,7 @@ import setup_makework_signing as setup
 import write_app_artifact_manifest as manifest
 
 
-TEMPLATE = plistlib.loads((mw.ROOT / 'AppBundle/Info.plist.template').read_bytes())
+TEMPLATE = {**plistlib.loads((mw.ROOT / 'AppBundle/Info.plist.template').read_bytes()), 'SUFeedURL': mw.FEED}
 
 
 def candidate_info(**changes):
@@ -72,6 +72,7 @@ class DistributionNameTests(unittest.TestCase):
             # RepoPrompt still names keys, never a value a person or Launch Services reads.
             values = json.dumps([value for key, value in info.items() if key != 'RepoPromptIdentityMigrationAnchorRelativePath'])
             self.assertNotRegex(values.replace('REPOPROMPT_LAUNCH_SOURCE', ''), r'(?i)repoprompt|pvncher')
+            self.assertEqual(info['SUFeedURL'], 'https://raw.githubusercontent.com/make-work/agent-updates/minibrain-agent/stable/appcast.xml')
             mw.policy(info)
 
     def test_rendered_plists_are_unchanged(self):
@@ -98,7 +99,11 @@ class DistributionNameTests(unittest.TestCase):
                              'allowing external tools to connect and interact with your workspace.')
             self.assertEqual((info['RepoPromptSigningMode'], info['RepoPromptIdentityMigrationPhase']), ('release-candidate-adhoc', 'disabled'))
             self.assertEqual(info['SUBundleName'], 'Minibrain Agent')
-            mw.policy(info)
+            # Neither product may be offered the other's updates.
+            self.assertEqual(info['SUFeedURL'], 'https://raw.githubusercontent.com/make-work/agent-updates/main/stable/appcast.xml')
+            mw.policy(info, mw.product_feed('repoprompt-ce'))
+            with self.assertRaisesRegex(SystemExit, 'Sparkle policy'):
+                mw.policy(info)
         with self.assertRaisesRegex(SystemExit, 'unresolved Info.plist fields.*__BUNDLE_ID__'):
             mw.render_info_plist(template, {k: v for k, v in {**self.FIELDS, **self.RELEASE}.items() if k != '__BUNDLE_ID__'})
 
@@ -1076,9 +1081,10 @@ class UpdateTests(unittest.TestCase):
         self.assertEqual((up.SOURCE_BRANCH, up.META_BRANCH, up.FROZEN_BRANCH), ('main', 'minibrain-agent', 'main'))
         self.assertEqual(mw.FEED, 'https://raw.githubusercontent.com/make-work/agent-updates/minibrain-agent/stable/appcast.xml')
         channel = (mw.ROOT / 'Sources/RepoPrompt/App/Sparkle/UpdateChannel.swift').read_text()
-        self.assertIn(f'"{mw.FEED}"', channel)
         self.assertIn(f'lastSharedIdentityBuild = {up.ANCHOR_BUILD}\n', channel)
-        self.assertNotIn('agent-updates/main/', channel + (mw.SCRIPTS / 'release.sh').read_text() + (mw.ROOT / 'AppBundle/Info.plist.template').read_text())
+        # Each feed is spelled once in Swift and once here. A literal elsewhere could disagree.
+        for path in ('Sources/RepoPrompt/App/Sparkle/UpdateChannel.swift', 'Scripts/release.sh', 'AppBundle/Info.plist.template'):
+            self.assertNotIn('agent-updates/', (mw.ROOT / path).read_text(), path)
 
     def test_missing_metadata_branch_never_falls_back(self):
         with self.metadata_repo() as (start, state, save), patch.object(up, 'api') as api, patch.object(up.http, 'open') as network:

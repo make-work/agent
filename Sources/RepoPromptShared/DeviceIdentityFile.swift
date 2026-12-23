@@ -1,13 +1,36 @@
 import Darwin
 import Foundation
 
-/// One UUID in a file. The app and its helper may both create it on first use; exactly one wins
-/// and the other reads the winner.
+/// The file that identifies a product on this Mac account to the app and its helper.
 public enum DeviceIdentityFile {
     public enum Failure: Error, Equatable {
         case unsafe(String), unreadable(String), unavailable(String, code: Int32)
     }
 
+    /// Nil only for Minibrain, when its file is unusable. A substitute would look like a different
+    /// device on every launch.
+    public static func identifier(for product: MCPFilesystemIdentity.Product, at url: URL) -> String? {
+        switch product {
+        case .repoPromptCE: storedTextOrNewID(at: url)
+        case .minibrainAgent: try? loadOrCreate(at: url)
+        }
+    }
+
+    /// RepoPrompt CE keeps any text it finds, because servers may already know this Mac by it.
+    private static func storedTextOrNewID(at url: URL) -> String {
+        if let data = try? Data(contentsOf: url),
+           let text = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty
+        {
+            return text
+        }
+        let id = UUID().uuidString
+        try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try? Data(id.utf8).write(to: url, options: .atomic)
+        return id
+    }
+
+    /// One UUID. The app and its helper may both create it on first use; exactly one wins and the
+    /// other reads the winner.
     public static func loadOrCreate(at url: URL) throws -> String {
         if let existing = try load(url) { return existing }
         let directory = url.deletingLastPathComponent()

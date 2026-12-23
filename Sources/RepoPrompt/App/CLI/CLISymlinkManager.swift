@@ -44,23 +44,24 @@ enum CLISymlinkManagerUserSpace {
     }
 
     /// The command an integration may store or launch. Minibrain has no substitute for its
-    /// own link, so an occupied, misdirected or unusable path is an error.
-    static func requireStableCLIPath() throws -> String {
+    /// own link, so an occupied, misdirected or unusable path is an error. Pass `repairsMovedApp`
+    /// only when the user asked to install or update the command.
+    static func requireStableCLIPath(repairsMovedApp: Bool = false) throws -> String {
         switch identity.product {
         case .repoPromptCE:
             return repairedOrBundledCLIPath
         case .minibrainAgent:
             guard let helper = Bundle.main.url(forAuxiliaryExecutable: "repoprompt-mcp") else { throw LinkFailure.helperMissing }
-            return try requireLink(at: URL(fileURLWithPath: userSymlinkPath), helper: helper)
+            return try requireLink(at: URL(fileURLWithPath: userSymlinkPath), helper: helper, repairsMovedApp: repairsMovedApp)
         }
     }
 
-    static func requireLink(at link: URL, helper: URL) throws -> String {
+    static func requireLink(at link: URL, helper: URL, repairsMovedApp: Bool = false) throws -> String {
         guard link.path.hasPrefix("/"), link.path.rangeOfCharacter(from: .whitespacesAndNewlines) == nil else {
             throw LinkFailure.unsupportedPath(link.path)
         }
         do {
-            try installLink(at: link, helper: helper)
+            try installLink(at: link, helper: helper, repairsMovedApp: repairsMovedApp)
         } catch {
             throw LinkFailure.unavailable(path: link.path, reason: error.localizedDescription)
         }
@@ -120,6 +121,7 @@ enum CLISymlinkManagerUserSpace {
     private static func installLink(
         at link: URL,
         helper: URL,
+        repairsMovedApp: Bool = false,
         fileManager: FileManager = .default,
         beforeCommit: (() -> Void)? = nil
     ) throws {
@@ -144,9 +146,14 @@ enum CLISymlinkManagerUserSpace {
                 fileManager: fileManager
             )
         }
+        func leftByMovedApp(_ path: String) -> Bool {
+            ManagedCLIPathPolicy.isLinkToMovedApp(at: path, fileManager: fileManager)
+        }
         switch classification(link.path) {
         case .managedCurrent: return
-        case .unmanaged: throw UserSpaceCLIDirectory.Failure.occupied(path: link.path)
+        case .unmanaged:
+            guard leftByMovedApp(link.path) else { throw UserSpaceCLIDirectory.Failure.occupied(path: link.path) }
+            guard repairsMovedApp else { throw UserSpaceCLIDirectory.Failure.movedApp(path: link.path) }
         case .missing, .managedStale: break
         }
 
@@ -155,16 +162,19 @@ enum CLISymlinkManagerUserSpace {
         try UserSpaceCLIDirectory.commit(
             temporary,
             to: link,
-            ownership: { classification($0).ownership },
+            ownership: { repairsMovedApp && leftByMovedApp($0) ? .managed : classification($0).ownership },
             beforeCommit: beforeCommit
         )
     }
 
-    /// Removes the current product's link and nothing else.
+    /// Removes the current product's link and nothing else. Only the user asks for this, so it includes
+    /// a link that a moved copy of the app left behind.
     static func removeLink(at link: URL, helper: URL) throws {
         let allowlist = ManagedCLIPathPolicy.managedDestinations(currentBundledCLIPath: helper.path)
         try UserSpaceCLIDirectory.remove(link) {
-            ManagedCLIPathPolicy.classifySymlink(at: $0, desiredDestination: helper.path, managedDestinations: allowlist).ownership
+            ManagedCLIPathPolicy.isLinkToMovedApp(at: $0)
+                ? .managed
+                : ManagedCLIPathPolicy.classifySymlink(at: $0, desiredDestination: helper.path, managedDestinations: allowlist).ownership
         }
     }
 

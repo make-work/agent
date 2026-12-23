@@ -120,16 +120,40 @@ package enum ManagedCLIPathPolicy {
         ]
     }
 
+    private static func bundledHelper(for identity: MCPFilesystemIdentity) -> String {
+        "\(identity.productDisplayName).app/Contents/MacOS/repoprompt-mcp"
+    }
+
     /// Where this flavor's own app can be installed. The opposite flavor and other products
     /// are never repairable destinations.
     private static func installedAppHelpers(for identity: MCPFilesystemIdentity, home: URL) -> Set<String> {
-        let helper = "\(identity.productDisplayName).app/Contents/MacOS/repoprompt-mcp"
+        let helper = bundledHelper(for: identity)
         let directories = [
             "/Applications",
             home.appendingPathComponent("Applications").path,
             home.appendingPathComponent("Library/Application Support/\(identity.productDisplayName) Apps").path
         ]
         return Set(directories.map { "\($0)/\(helper)" })
+    }
+
+    /// Whether a link names this product's own helper in a copy of the app that is gone, for example one
+    /// opened from Downloads and then moved. The name alone does not prove who made the link, so only
+    /// an action the user takes on it may replace or remove it.
+    package static func isLinkToMovedApp(
+        at path: String,
+        identity: MCPFilesystemIdentity = .current,
+        fileManager: FileManager = .default
+    ) -> Bool {
+        switch identity.product {
+        case .repoPromptCE: return false
+        case .minibrainAgent: break
+        }
+        guard fileType(atPath: path) == mode_t(S_IFLNK),
+              let destination = try? fileManager.destinationOfSymbolicLink(atPath: path),
+              appBundleRelativeSuffix(destination) == bundledHelper(for: identity)
+        else { return false }
+        var target = stat()
+        return stat(path, &target) != 0 && (errno == ENOENT || errno == ENOTDIR)
     }
 
     package static func isRecognizedCECommand(

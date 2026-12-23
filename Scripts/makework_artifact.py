@@ -56,6 +56,8 @@ DMG_ID = BUNDLE + '.dmg'
 ARCHS = 'arm64'
 FLOOR = 44
 FEED = 'https://raw.githubusercontent.com/make-work/agent-updates/minibrain-agent/stable/appcast.xml'
+# Builds up to 67 read this feed. RepoPrompt CE still names it but cannot start the updater.
+REPOPROMPT_CE_FEED = 'https://raw.githubusercontent.com/make-work/agent-updates/main/stable/appcast.xml'
 PUBLIC_KEY = 'yA5f285WxOqZNz9yHjx6tw0sSjO4jr9gXPVgqOsN6+U='
 MIN_OS = '14.0'
 
@@ -66,7 +68,11 @@ def plist_identity(product, configuration):
     # Release and debug builds of RepoPrompt CE share these names.
     name = 'RepoPrompt CE' if product == product_identity.REPOPROMPT_CE else identity.display_name
     return {'__PRODUCT_NAME__': name, '__URL_NAME__': identity.url_name, '__URL_SCHEME__': identity.url_scheme,
-            '__DOCUMENT_TYPE__': identity.document_type}
+            '__DOCUMENT_TYPE__': identity.document_type, '__UPDATE_FEED__': product_feed(product)}
+
+
+def product_feed(product):
+    return {product_identity.REPOPROMPT_CE: REPOPROMPT_CE_FEED, product_identity.MINIBRAIN_AGENT: FEED}[product]
 
 
 def render_info_plist(template, fields, product=product_identity.REPOPROMPT_CE, configuration='release'):
@@ -98,11 +104,11 @@ def canonical(value, size):
     return value
 
 
-def policy(info):
+def policy(info, feed=FEED):
     upstream = json.loads((SCRIPTS / 'apple_identity_policy.json').read_bytes())['sparkle'].values()
-    require(canonical(PUBLIC_KEY, 32) not in upstream and FEED not in upstream, 'upstream Sparkle policy')
+    require(canonical(PUBLIC_KEY, 32) not in upstream and feed not in upstream, 'upstream Sparkle policy')
     require(len(set(base64.b64decode(PUBLIC_KEY))) > 1, 'degenerate Sparkle key')
-    expected = dict(SUFeedURL=FEED, SUPublicEDKey=PUBLIC_KEY, SUBundleName=PRODUCT, LSMinimumSystemVersion=MIN_OS,
+    expected = dict(SUFeedURL=feed, SUPublicEDKey=PUBLIC_KEY, SUBundleName=PRODUCT, LSMinimumSystemVersion=MIN_OS,
                     SUVerifyUpdateBeforeExtraction=True, SURequireSignedFeed=True, SUSignedFeedFailureExpirationInterval=0,
                     SUEnableAutomaticChecks=False, SUAutomaticallyUpdate=False, SUAllowsAutomaticUpdates=False)
     require(all(type(info.get(k)) is type(v) and info[k] == v for k, v in expected.items()), 'Sparkle policy')
@@ -491,11 +497,10 @@ if __name__ == '__main__':
     elif command == 'build-number':
         print(build_number())
     elif command == 'policy':
-        policy(plistlib.loads(Path(args[0]).read_bytes()))
-        # The template and what each build makes of it must both keep the pinned feed and names.
-        for configuration in ('release', 'debug') if len(args) > 1 else ():
-            fields = dict.fromkeys(re.findall('__[A-Z0-9_]+__', Path(args[0]).read_text(encoding='utf-8')), 'preflight')
-            policy(plistlib.loads(render_info_plist(Path(args[0]), fields, args[1], configuration).encode()))
+        template, product = Path(args[0]), args[1]
+        fields = dict.fromkeys(re.findall('__[A-Z0-9_]+__', template.read_text(encoding='utf-8')), 'preflight')
+        for configuration in ('release', 'debug'):
+            policy(plistlib.loads(render_info_plist(template, fields, product, configuration).encode()), product_feed(product))
     elif command == 'render-plist':
         template, destination, product, configuration, *fields = args
         rendered = render_info_plist(Path(template), dict(field.split('=', 1) for field in fields), product, configuration)

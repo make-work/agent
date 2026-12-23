@@ -328,6 +328,20 @@ final class MinibrainProfileTests: XCTestCase {
         XCTAssertThrowsError(try DeviceIdentityFile.loadOrCreate(at: url))
     }
 
+    func testUnusualDeviceIdentityIsKeptByRepoPromptCEAndRefusedByMinibrain() throws {
+        let url = sandbox.appendingPathComponent("ids/device-id")
+        XCTAssertNotNil(try UUID(uuidString: XCTUnwrap(DeviceIdentityFile.identifier(for: .repoPromptCE, at: url))), "Created on first use")
+        for (text, kept) in [("mac-studio\n", "mac-studio"), ("  \n", nil)] {
+            try Data(text.utf8).write(to: url)
+            XCTAssertNil(DeviceIdentityFile.identifier(for: .minibrainAgent, at: url), text)
+            XCTAssertEqual(try Data(contentsOf: url), Data(text.utf8))
+
+            let first = try XCTUnwrap(DeviceIdentityFile.identifier(for: .repoPromptCE, at: url))
+            if let kept { XCTAssertEqual(first, kept) } else { XCTAssertNotNil(UUID(uuidString: first), "An empty file is replaced") }
+            XCTAssertEqual(DeviceIdentityFile.identifier(for: .repoPromptCE, at: url), first, "The same on the next launch")
+        }
+    }
+
     // MARK: - Launching the app from the helper
 
     func testHelperOpensOnlyTheIntactAppAroundIt() throws {

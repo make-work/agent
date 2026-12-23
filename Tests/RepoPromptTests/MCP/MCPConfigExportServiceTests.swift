@@ -325,6 +325,57 @@ final class MinibrainAppIsolationTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: folder))
     }
 
+    func testOnlyTheUsersChoiceGivesUpAnUnusableCustomFolder() throws {
+        let defaults = MemoryDefaults(["appearance": "dark"])
+        _ = try MinibrainProfileBootstrap.open(locations: release, defaults: defaults)
+        let folder = sandbox.appendingPathComponent("Dead Drive").path
+        defaults.values["MinibrainCustomStorageURL"] = folder
+        // Retry and Quit change nothing, however often the launch is repeated.
+        for _ in 0 ..< 2 {
+            XCTAssertThrowsError(try MinibrainProfileBootstrap.open(locations: release, defaults: defaults)) {
+                XCTAssertEqual(MinibrainProfileBootstrap.Recovery($0), .useDefaultStorage(insteadOf: folder))
+            }
+            XCTAssertEqual(defaults.values["MinibrainCustomStorageURL"] as? String, folder)
+        }
+        for failure in [MinibrainProfileBootstrap.Failure.unverifiedBuild(""), .anotherCopyRunning("")] {
+            XCTAssertNil(MinibrainProfileBootstrap.Recovery(failure))
+        }
+
+        func useDefault(insteadOf path: String) throws {
+            try MinibrainProfileBootstrap.useDefaultStorage(insteadOf: path, locations: release, defaults: defaults)
+        }
+        // The choice covers the folder that was shown, and waits for a helper that still has the profile open.
+        try useDefault(insteadOf: "/Volumes/Another")
+        let helper = try MinibrainProfileAdmission.joinReady(release)
+        XCTAssertThrowsError(try useDefault(insteadOf: folder))
+        XCTAssertEqual(defaults.values["MinibrainCustomStorageURL"] as? String, folder)
+        withExtendedLifetime(helper) {}
+    }
+
+    func testDefaultStorageOpensOnceTheUserChoosesIt() throws {
+        let defaults = MemoryDefaults(["appearance": "dark"])
+        _ = try MinibrainProfileBootstrap.open(locations: release, defaults: defaults)
+        let profile = try MinibrainProfileReceipt.requireReady(in: release.applicationSupportRoot, domain: release.preferencesDomain)
+        let parent = sandbox.appendingPathComponent("Drive", isDirectory: true)
+        try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
+        let folder = try release.admitCustomWorkspaceRoot(selectedDirectory: parent)
+        defaults.values["MinibrainCustomStorageURL"] = folder.path
+
+        // The drive came back before the choice took effect.
+        try MinibrainProfileBootstrap.useDefaultStorage(insteadOf: folder.path, locations: release, defaults: defaults)
+        XCTAssertEqual(defaults.values["MinibrainCustomStorageURL"] as? String, folder.path)
+
+        let unplugged = sandbox.appendingPathComponent("Unplugged", isDirectory: true)
+        try FileManager.default.moveItem(at: parent, to: unplugged)
+        let before = try FileManager.default.subpathsOfDirectory(atPath: unplugged.path)
+        try MinibrainProfileBootstrap.useDefaultStorage(insteadOf: folder.path, locations: release, defaults: defaults)
+        _ = try MinibrainProfileBootstrap.open(locations: release, defaults: defaults)
+        XCTAssertEqual(defaults.values as NSDictionary, ["appearance": "dark"])
+        XCTAssertEqual(try MinibrainProfileReceipt.requireReady(in: release.applicationSupportRoot, domain: release.preferencesDomain), profile)
+        XCTAssertEqual(try FileManager.default.subpathsOfDirectory(atPath: unplugged.path), before)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: parent.path))
+    }
+
     /// macOS keeps a login item that build 67 registered under the same bundle identifier.
     @MainActor func testInheritedLoginItemIsNotShownAsAChoice() {
         for (registered, chosen, minibrain) in [(true, false, false), (true, true, true), (false, true, false)] {
@@ -420,6 +471,28 @@ final class MinibrainAppIsolationTests: XCTestCase {
                 XCTAssertThrowsError(try CLISymlinkManagerUserSpace.removeLink(at: link, helper: current), foreign)
                 XCTAssertEqual(try destination(), foreign)
             }
+            // The user moved the app after its first launch. Only their own request replaces the dead link.
+            let moved = sandbox.appendingPathComponent("Downloads/\(MCPFilesystemIdentity.current.productDisplayName).app/Contents/MacOS/repoprompt-mcp").path
+            func relink() throws {
+                try? FileManager.default.removeItem(at: link)
+                try FileManager.default.createSymbolicLink(atPath: link.path, withDestinationPath: moved)
+            }
+            try relink()
+            XCTAssertThrowsError(try CLISymlinkManagerUserSpace.requireLink(at: link, helper: current)) {
+                XCTAssertTrue($0.localizedDescription.contains("choose Update"), $0.localizedDescription)
+            }
+            XCTAssertFalse(CLISymlinkManagerUserSpace.ensureLocalSymlink(userSymlinkURL: link, bundledCLIURL: current), "Launch does not repair it")
+            XCTAssertEqual(try destination(), moved)
+            XCTAssertEqual(try CLISymlinkManagerUserSpace.requireLink(at: link, helper: current, repairsMovedApp: true), link.path)
+            XCTAssertEqual(try destination(), current.path)
+            try relink()
+            XCTAssertNoThrow(try CLISymlinkManagerUserSpace.removeLink(at: link, helper: current))
+            XCTAssertThrowsError(try destination())
+            // Asking for a repair gives no right to anything else.
+            try FileManager.default.createSymbolicLink(atPath: link.path, withDestinationPath: "/usr/bin/true")
+            XCTAssertThrowsError(try CLISymlinkManagerUserSpace.requireLink(at: link, helper: current, repairsMovedApp: true))
+            XCTAssertEqual(try destination(), "/usr/bin/true")
+
             let spaced = sandbox.appendingPathComponent("Home Folder/.minibrain/bin/minibrain-agent")
             XCTAssertThrowsError(try CLISymlinkManagerUserSpace.requireLink(at: spaced, helper: current)) {
                 XCTAssertEqual($0 as? CLISymlinkManagerUserSpace.LinkFailure, .unsupportedPath(spaced.path))

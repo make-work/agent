@@ -86,6 +86,7 @@ final class ProductFilesystemIdentityTests: XCTestCase {
             (\.headlessReadSlotDirectoryName, "repoprompt-ce-headless-file-reads"),
             (\.socketOwnershipRecordPrefix, "repoprompt-ce-socket-identity-v1"),
             (\.urlScheme, "repoprompt-ce"),
+            (\.updateFeedURL, "https://raw.githubusercontent.com/make-work/agent-updates/main/stable/appcast.xml"),
             (\.spotlightItemPrefix, "rpce.spotlight.v1."),
             (\.worktreeContainerDirectoryName, ".repoprompt-worktrees"),
             (\.worktreeNamePrefix, "rp"),
@@ -164,6 +165,11 @@ final class ProductFilesystemIdentityTests: XCTestCase {
             (\.headlessChildDirectoryPrefix, "mb-h-", "mbd-h-"),
             (\.headlessReadSlotDirectoryName, "minibrain-agent-headless-file-reads", "minibrain-agent-debug-headless-file-reads"),
             (\.urlScheme, "minibrain-agent", "minibrain-agent-debug"),
+            (
+                \.updateFeedURL,
+                "https://raw.githubusercontent.com/make-work/agent-updates/minibrain-agent/stable/appcast.xml",
+                "https://raw.githubusercontent.com/make-work/agent-updates/minibrain-agent/stable/appcast.xml"
+            ),
             (\.spotlightItemPrefix, "mba-spotlight.v1.", "mba-debug-spotlight.v1."),
             (\.spotlightDomainSuffix, "b15.open-windows", "b15.open-windows"),
             (\.notificationIdentifierPrefix, "mba-b15.", "mba-debug-b15."),

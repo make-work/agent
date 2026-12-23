@@ -2,6 +2,7 @@
 
 import Foundation
 import RepoPromptSecureStorage
+import RepoPromptShared
 import Sparkle
 
 enum UpdateChannel: String, Identifiable {
@@ -29,7 +30,7 @@ struct MakeWorkReleasePolicy: Equatable {
     }
 
     static let production = Self(
-        feedURLString: "https://raw.githubusercontent.com/make-work/agent-updates/minibrain-agent/stable/appcast.xml",
+        feedURLString: MCPFilesystemIdentity.current.updateFeedURL,
         publicEd25519: "yA5f285WxOqZNz9yHjx6tw0sSjO4jr9gXPVgqOsN6+U=",
         releaseDownloadPrefix: "https://github.com/make-work/agent/releases/download/",
         releaseAssetFilename: "MakeWork-signed.zip"

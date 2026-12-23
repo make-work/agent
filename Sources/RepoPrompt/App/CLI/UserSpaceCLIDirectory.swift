@@ -14,6 +14,7 @@ enum UserSpaceCLIDirectory {
     enum Failure: LocalizedError, Equatable {
         case unsafeDirectory(path: String)
         case occupied(path: String)
+        case movedApp(path: String)
         case notCommitted(path: String)
 
         var errorDescription: String? {
@@ -22,6 +23,8 @@ enum UserSpaceCLIDirectory {
                 "\(path) is not a private folder owned by you. Remove write access for other users, or move it aside, then try again."
             case let .occupied(path):
                 "Another file already exists at \(path). Move it aside, then try again."
+            case let .movedApp(path):
+                "\(path) points to a copy of this app that is no longer there. In Settings > MCP, choose Update under CLI Tools to use this copy instead."
             case let .notCommitted(path):
                 "\(path) could not be updated. Check its permissions, then try again."
             }

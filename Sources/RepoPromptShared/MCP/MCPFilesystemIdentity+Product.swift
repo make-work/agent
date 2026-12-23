@@ -420,6 +420,17 @@ public extension MCPFilesystemIdentity {
         }
     }
 
+    // MARK: - Updates
+
+    /// The only feed a signed build accepts. RepoPrompt CE's is the one builds up to 67 read. It never
+    /// moves past build 67, and only a Make Work signature starts the updater.
+    var updateFeedURL: String {
+        switch product {
+        case .repoPromptCE: "https://raw.githubusercontent.com/make-work/agent-updates/main/stable/appcast.xml"
+        case .minibrainAgent: "https://raw.githubusercontent.com/make-work/agent-updates/minibrain-agent/stable/appcast.xml"
+        }
+    }
+
     // MARK: - Git
 
     var worktreeContainerDirectoryName: String {

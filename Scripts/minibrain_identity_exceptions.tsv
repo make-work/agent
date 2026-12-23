@@ -11,7 +11,7 @@ bundle	Sources/RepoPrompt/Infrastructure/Telemetry/SentryTelemetryBootstrap.swif
 bundle	Sources/RepoPromptDomainRuntime/MCPDomainCanonicalToolDefinitions.swift	1	Provenance(generatedFrom:	Sources/RepoPromptDomainRuntime/MCPDomainCanonicalToolDefinitions.swift
 bundle	Sources/RepoPromptMCPCore/MCPCLIProcess.swift	1	if invokedName ==	repoprompt-mcp
 bundle	Sources/RepoPromptMCPCore/MCPCLIStartup.swift	1	app.appendingPathComponent(	Contents/MacOS/repoprompt-mcp
-bundle	Sources/RepoPromptProcess/CLI/ManagedCLIPathPolicy.swift	1	let helper =	.app/Contents/MacOS/repoprompt-mcp
+bundle	Sources/RepoPromptProcess/CLI/ManagedCLIPathPolicy.swift	1		.app/Contents/MacOS/repoprompt-mcp
 bundle	Sources/RepoPromptSecureStorage/RuntimeCodeSigningPolicy.swift	1	private static let debugStoragePlistKey =	RepoPromptDebugSecureStorageBackend
 bundle	Sources/RepoPromptSecureStorage/RuntimeCodeSigningPolicy.swift	1	private static let localServiceGenerationPlistKey =	RepoPromptLocalSecureStorageGeneration
 bundle	Sources/RepoPromptSecureStorage/RuntimeCodeSigningPolicy.swift	1	private static let localSigningFingerprintPlistKey =	RepoPromptLocalSigningCertificateSHA256
@@ -68,23 +68,21 @@ distribution	.github/workflows/makework-qa.yml	1	path=	minibrain-agent.rb
 distribution	.github/workflows/makework-qa.yml	1	python3	minibrain-agent.rb
 distribution	.github/workflows/makework-qa.yml	1	restore-keys:	minibrain-agent-arm64-
 distribution	AppBundle/Info.plist.template	1	<key>SUBundleName</key><string>Minibrain	Minibrain Agent
-distribution	AppBundle/Info.plist.template	1	<key>SUFeedURL</key><string>https://raw.githubusercontent.com/make-work/agent-updates/minibrain-agent/stable/appcast.xml</string>	minibrain-agent
 distribution	Scripts/makework_artifact.py	1	BUNDLE=	dev.minibrain.agent
 distribution	Scripts/makework_artifact.py	1	CASK=	minibrain-agent
 distribution	Scripts/makework_artifact.py	1	FEED=	minibrain-agent
+distribution	Scripts/makework_artifact.py	1	REPOPROMPT_CE_FEED=	agent-updates/main/stable/appcast.xml
 distribution	Scripts/makework_artifact.py	1	name=	RepoPrompt CE
 distribution	Scripts/makework_ci.sh	1	app=	Minibrain Agent.app
 distribution	Scripts/makework_updates.py	1	SOURCE_BRANCH,	minibrain-agent
 distribution	Scripts/package_app.sh	1	APP_NAME=	RepoPrompt CE
 distribution	Scripts/package_app.sh	1	BUNDLE_ID=	com.repoprompt.ce.debug
 distribution	Scripts/package_app.sh	1	DISPLAY_NAME=	RepoPrompt CE Debug
-distribution	Scripts/release.sh	1	EXPECTED_FEED_URL=	minibrain-agent
 distribution	Scripts/release.sh	1	[[	repoprompt-ce
 distribution	Scripts/sign_staged_release.sh	1		MinibrainAgent
 distribution	Scripts/sign_staged_release.sh	1	BUNDLE_ID=	dev.minibrain.agent
 distribution	Scripts/validate_staged_release.sh	1	[[	minibrain-agent
 distribution	Scripts/validate_staged_release.sh	1	product=	repoprompt-ce
-distribution	Sources/RepoPrompt/App/Sparkle/UpdateChannel.swift	1	Self(feedURLString:	https://raw.githubusercontent.com/make-work/agent-updates/minibrain-agent/stable/appcast.xml
 in-process	Sources/RepoPrompt/App/Sparkle/UpdateChannel.swift	1	private static let errorDomain =	dev.minibrain.agent.sparkle
 in-process	Sources/RepoPrompt/App/SpotlightWindowIndexer.swift	1	init(label:	com.repoprompt.spotlight.scheduler
 in-process	Sources/RepoPrompt/App/WindowState.swift	1	static let mainWindowTabbingIdentifier: NSWindow.TabbingIdentifier =	com.repoprompt.main

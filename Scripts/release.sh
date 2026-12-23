@@ -40,7 +40,6 @@ STAGE_ARCHIVE="$DIST_DIR/$ARCHIVE_BASENAME-stage.zip"
 STAGE_ARCHIVE_CHECKSUM="$STAGE_ARCHIVE.sha256"
 RELEASE_TAG="${RELEASE_TAG:-}"
 GITHUB_REPOSITORY="${GITHUB_REPOSITORY:-repoprompt/repoprompt-ce}"
-EXPECTED_FEED_URL="https://raw.githubusercontent.com/make-work/agent-updates/minibrain-agent/stable/appcast.xml"
 SPARKLE_FRAMEWORK_INFO="$ROOT_DIR/Vendor/Sparkle/Sparkle.xcframework/macos-arm64_x86_64/Sparkle.framework/Versions/B/Resources/Info.plist"
 TMP_DIR=""
 RUN_WITHOUT_GITHUB_TOKENS="$CONTROL_PLANE_SCRIPTS_DIR/run_without_github_tokens.sh"
@@ -183,11 +182,9 @@ run_source_preflight() {
     require_file "$SPARKLE_FRAMEWORK_INFO"
     require_file "$CONTROL_PLANE_SCRIPTS_DIR/build_identity_transition_pkg.sh"
 
-    local sparkle_version feed_url
+    local sparkle_version
     sparkle_version="$(plutil -extract CFBundleShortVersionString raw "$SPARKLE_FRAMEWORK_INFO")"
-    feed_url="$(plutil -extract SUFeedURL raw "$ROOT_DIR/AppBundle/Info.plist.template")"
     [[ "$sparkle_version" == "2.9.2" ]] || fail "Expected vendored Sparkle 2.9.2, got $sparkle_version"
-    [[ "$feed_url" == "$EXPECTED_FEED_URL" ]] || fail "Expected Make Work Sparkle feed $EXPECTED_FEED_URL, got $feed_url"
     python3 -I "$CONTROL_PLANE_SCRIPTS_DIR/makework_artifact.py" policy "$ROOT_DIR/AppBundle/Info.plist.template" "$IDENTITY_PRODUCT"
     python3 "$CONTROL_PLANE_SCRIPTS_DIR/validate_sparkle_installer_launcher.py" \
         --info-plist "$ROOT_DIR/AppBundle/Info.plist.template" \

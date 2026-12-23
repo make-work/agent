@@ -51,7 +51,7 @@ ROLES = {
 }
 
 BRAND = r"(?:RepoPrompt(?: CE)?|Minibrain(?: Agent)?)(?: Debug)?"
-TERM = re.compile(r"repoprompt|pvncher|rpce|minibrain|\b(?:claude-)?mba\b|\bmbd?-h-|\bb15\.|CustomStorageURL|\bMCP(?:Events|KillSignals)-|\brp-ce-cli|\brp-cli|claude-rp|\brp-(?:build|investigate|deep-plan|reminder|oracle-export"
+TERM = re.compile(r"repoprompt|agent-updates/|pvncher|rpce|minibrain|\b(?:claude-)?mba\b|\bmbd?-h-|\bb15\.|CustomStorageURL|\bMCP(?:Events|KillSignals)-|\brp-ce-cli|\brp-cli|claude-rp|\brp-(?:build|investigate|deep-plan|reminder|oracle-export"
                   r"|review|refactor|orchestrate|optimize|agent-|worktree-)|\brp/(?:agent|worktree)/", re.IGNORECASE)
 TOKEN = re.compile(r"(?:(?:RepoPrompt (?:CLI|CE Debug Recovery|CE Debug|CE)|Minibrain Agent(?: Debug)?(?: CLI| Recovery)?)\b|[\w./:@~$%+-])+")
 PROSE_BRAND = re.compile(rf"(?:{BRAND}|REPOPROMPT)(?:-[a-z]+)?[.:]*")
@@ -74,6 +74,7 @@ SCRIPT_TOKEN = re.compile(
     r"|dev\.minibrain[\w.-]*|Minibrain[\w-]*(?: Agent)?(?: Debug)?(?: CLI| Recovery| Apps)?(?:\.app)?|\.?(?<!test_)minibrain[\w.-]*|(?<![\w-])(?:claude-)?mba-[\w-]*|(?<![\w-])mbd?-h-|MCP(?:Events|KillSignals)-MBA[\w-]*|RepoPromptCE[\w.-]*|RepoPrompt CE Debug Recovery|RepoPrompt(?:-Debug)?-Backup"
     r"|MCP(?:Events|KillSignals)-CE[\w-]*|\.repoprompt-(?:worktrees|agents-projection|ce-)[\w.-]*|(?<!\brepoprompt/)(?<!\w)repoprompt-(?:ce|mutex)[\w.-]*"
     r"|repoprompt_(?:ce_)?cli\w*|rpce-(?:cli|h-|oracle-retention-)[\w-]*|rpce\.spotlight\.[\w.]*|claude-rp[\w-]*|(?<=['\"/-])RepoPrompt CE(?: Debug)?(?=['\"/}])"
+    r"|agent-updates/main/[\w./-]*"
 )
 
 
@@ -477,7 +478,7 @@ class OwnerParityTests(unittest.TestCase):
         signer = (ROOT / "Scripts/sign_staged_release.sh").read_text(encoding="utf-8")
         self.assertIn(f"BUNDLE_ID='{mw.BUNDLE}'", signer)
         self.assertIn(f"APP_EXECUTABLE={mw.EXECUTABLE}", signer)
-        self.assertIn(f'"{mw.FEED}"', (ROOT / "Sources/RepoPrompt/App/Sparkle/UpdateChannel.swift").read_text(encoding="utf-8"))
+        self.assertEqual((mw.REPOPROMPT_CE_FEED, mw.FEED), tuple(self.owner("updateFeedURL", product) for product in ("repoPromptCE", "minibrainAgent")))
 
     def test_debug_tooling(self):
         package = (ROOT / "Scripts/package_app.sh").read_text(encoding="utf-8")

@@ -145,7 +145,7 @@ enum CLIPathInstaller {
         case .managedStale:
             return .installedButStale
         case .unmanaged:
-            return .installedByOther
+            return ManagedCLIPathPolicy.isLinkToMovedApp(at: installPath) ? .installedButStale : .installedByOther
         }
     }
 
@@ -159,6 +159,8 @@ enum CLIPathInstaller {
                 CLISymlinkManagerUserSpace.LinkFailure.unsupportedPath(installPath).localizedDescription
             } else if status == .installedByOther {
                 UserSpaceCLIDirectory.Failure.occupied(path: installPath).localizedDescription
+            } else if status == .installedButStale, ManagedCLIPathPolicy.isLinkToMovedApp(at: installPath) {
+                UserSpaceCLIDirectory.Failure.movedApp(path: installPath).localizedDescription
             } else {
                 nil
             }
@@ -244,7 +246,7 @@ enum CLIPathInstaller {
         }
         switch identity.product {
         case .minibrainAgent:
-            _ = try CLISymlinkManagerUserSpace.requireStableCLIPath()
+            _ = try CLISymlinkManagerUserSpace.requireStableCLIPath(repairsMovedApp: true)
             return
         case .repoPromptCE:
             break

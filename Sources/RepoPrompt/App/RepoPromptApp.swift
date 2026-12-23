@@ -554,11 +554,12 @@ public enum RepoPromptApplication {
         raiseDescriptorLimitAtLaunch()
         // Before defaults migration, provider launch snapshots, property wrappers,
         // or any settings/session singleton can observe or normalize this profile.
-        let bootstrapSpan = StartupPhaseLog.begin(.bootstrap)
         switch MCPFilesystemIdentity.current.product {
         case .repoPromptCE: Self.checkDebugStateBoundary()
         case .minibrainAgent: MinibrainProfileBootstrap.admitOrExit()
         }
+        // A launch that is refused, or that waits for the user, is not a startup to time.
+        let bootstrapSpan = StartupPhaseLog.begin(.bootstrap)
         GlobalSettingsStore.installApplicationModelIdentityPolicy()
         switch MCPFilesystemIdentity.current.product {
         case .repoPromptCE: Self.migrateEarlierDefaults()

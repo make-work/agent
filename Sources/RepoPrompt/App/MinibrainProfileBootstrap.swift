@@ -21,7 +21,7 @@ enum MinibrainProfileBootstrap {
             case let .orphanedCustomStorage(path):
                 "This app's data is missing, but it was last set to keep workspaces in \(path). Restore the data from a backup, or start without that folder. Its contents will not be changed."
             case let .unsafeCustomStorage(path, reason):
-                "The custom workspace folder \(path) could not be opened safely. \(reason) Reconnect or restore the folder, then retry."
+                "The custom workspace folder \(path) could not be opened safely. \(reason) Reconnect or restore the folder, then retry. If it is gone, you can use the default storage instead. Nothing in that folder will be changed, and its workspaces will not be shown."
             }
         }
     }
@@ -51,11 +51,16 @@ enum MinibrainProfileBootstrap {
     @MainActor static func admitOrExit() {
         guard !AppLaunchConfiguration.isUnitTestProcess else { return }
         var discardsOrphanedStorage = false
+        var abandonedFolder: String?
         while true {
             do {
                 try verify(.current, identity: .current)
                 try requireOnlyCopy()
                 let locations = AppProfileLocations.current
+                if let folder = abandonedFolder {
+                    abandonedFolder = nil
+                    try useDefaultStorage(insteadOf: folder, locations: locations, defaults: .standard)
+                }
                 if locations.identity.buildFlavor == .debug,
                    ProcessInfo.processInfo.arguments.contains(DebugStateBootstrap.cleanSlateArgument), profileLease == nil
                 {
@@ -68,7 +73,8 @@ enum MinibrainProfileBootstrap {
             } catch {
                 switch presentFailure(error) {
                 case .retry: continue
-                case .startWithoutCustomStorage: discardsOrphanedStorage = true
+                case .recover(.startWithoutFolder): discardsOrphanedStorage = true
+                case let .recover(.useDefaultStorage(folder)): abandonedFolder = folder
                 case .quit: exit(EXIT_FAILURE)
                 }
             }
@@ -123,6 +129,19 @@ enum MinibrainProfileBootstrap {
         return lease
     }
 
+    /// Forgets the custom folder the user gave up on, so the next `open` uses the default storage. Every
+    /// other user of this profile is excluded meanwhile. A folder that works again stays selected.
+    static func useDefaultStorage(insteadOf folder: String, locations: AppProfileLocations, defaults: UserDefaults) throws {
+        let lease = try DebugProfileAccessLease.acquire(locations: locations, exclusive: true)
+        defer { withExtendedLifetime(lease) {} }
+        _ = try MinibrainProfileReceipt.requireReady(in: locations.applicationSupportRoot, domain: locations.preferencesDomain)
+        let storageKey = locations.identity.customStoragePreferenceKey
+        guard defaults.string(forKey: storageKey) == folder,
+              (try? locations.customWorkspaceRoot(selectedDirectory: URL(fileURLWithPath: folder, isDirectory: true))) == nil
+        else { return }
+        defaults.removeObject(forKey: storageKey)
+    }
+
     static func resetDebugProfile(locations: AppProfileLocations, defaults: UserDefaults) throws {
         let preferences = defaults.persistentDomain(forName: locations.preferencesDomain) ?? [:]
         try MinibrainProfileAdmission.archive(locations, preferences: preferences)
@@ -140,7 +159,28 @@ enum MinibrainProfileBootstrap {
         }
     }
 
-    private enum Choice { case retry, startWithoutCustomStorage, quit }
+    /// A way to open the profile that changes what it uses, so only the user may choose it.
+    enum Recovery: Equatable {
+        case startWithoutFolder
+        case useDefaultStorage(insteadOf: String)
+
+        init?(_ error: Error) {
+            switch error as? Failure {
+            case .orphanedCustomStorage: self = .startWithoutFolder
+            case let .unsafeCustomStorage(folder, _): self = .useDefaultStorage(insteadOf: folder)
+            case .unverifiedBuild, .anotherCopyRunning, nil: return nil
+            }
+        }
+
+        var title: String {
+            switch self {
+            case .startWithoutFolder: "Start Without That Folder"
+            case .useDefaultStorage: "Use Default Storage"
+            }
+        }
+    }
+
+    private enum Choice { case retry, recover(Recovery), quit }
 
     @MainActor private static func presentFailure(_ error: Error) -> Choice {
         let alert = NSAlert()
@@ -148,12 +188,11 @@ enum MinibrainProfileBootstrap {
         alert.informativeText = error.localizedDescription
         alert.addButton(withTitle: "Quit")
         alert.addButton(withTitle: "Retry")
-        if case .orphanedCustomStorage = error as? Failure {
-            alert.addButton(withTitle: "Start Without That Folder")
-        }
-        switch alert.runModal() {
-        case .alertSecondButtonReturn: return .retry
-        case .alertThirdButtonReturn: return .startWithoutCustomStorage
+        let recovery = Recovery(error)
+        if let recovery { alert.addButton(withTitle: recovery.title) }
+        switch (alert.runModal(), recovery) {
+        case (.alertSecondButtonReturn, _): return .retry
+        case let (.alertThirdButtonReturn, recovery?): return .recover(recovery)
         default: return .quit
         }
     }

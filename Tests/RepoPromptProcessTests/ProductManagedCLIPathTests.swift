@@ -114,6 +114,49 @@ final class ProductManagedCLIPathTests: XCTestCase {
         }
     }
 
+    /// The app was opened from an ordinary folder, linked its helper there, and was then moved.
+    func testOnlyADeadLinkToOwnHelperCountsAsAMovedApp() throws {
+        func helper(_ app: String, in folder: String) -> String {
+            directory.appendingPathComponent("\(folder)/\(app).app/Contents/MacOS/repoprompt-mcp").path
+        }
+        func moved(_ destination: String, debug: Bool = false) throws -> Bool {
+            try ManagedCLIPathPolicy.isLinkToMovedApp(
+                at: directory.appendingPathComponent(link(to: destination)).path, identity: debug ? .minibrainAgent(.debug) : .minibrainAgent(.release)
+            )
+        }
+        let own = helper("Minibrain Agent", in: "Downloads")
+        XCTAssertTrue(try moved(own))
+        XCTAssertTrue(try moved(helper("Minibrain Agent Debug", in: "Downloads"), debug: true))
+        XCTAssertTrue(try moved("Downloads/Minibrain Agent.app/Contents/MacOS/repoprompt-mcp"))
+
+        XCTAssertFalse(try moved(own, debug: true), "The other flavor owns that link")
+        let ceLink = try directory.appendingPathComponent(link(to: helper("RepoPrompt CE", in: "Downloads"))).path
+        XCTAssertFalse(ManagedCLIPathPolicy.isLinkToMovedApp(at: ceLink, identity: .repoPromptCE(.release)), "RepoPrompt CE keeps its rules")
+        for foreign in [
+            helper("RepoPrompt CE", in: "Downloads"),
+            directory.appendingPathComponent("Downloads/repoprompt-mcp").path,
+            directory.appendingPathComponent("Downloads/Minibrain Agent.app/Contents/MacOS/MinibrainAgent").path,
+            directory.appendingPathComponent("Downloads/Minibrain Agent.app/Contents/Helpers/repoprompt-mcp").path
+        ] {
+            XCTAssertFalse(try moved(foreign), foreign)
+        }
+        // Automatic repair still leaves the link alone.
+        XCTAssertEqual(
+            try ManagedCLIPathPolicy.classifySymlink(
+                at: directory.appendingPathComponent(link(to: own)).path, desiredDestination: helper("Minibrain Agent", in: "Applications"),
+                managedDestinations: ManagedCLIPathPolicy.managedDestinations(currentBundledCLIPath: nil, identity: .minibrainAgent(.release))
+            ), .unmanaged
+        )
+
+        // The copy is still there, so the link may be someone's choice.
+        try FileManager.default.createDirectory(
+            at: URL(fileURLWithPath: own).deletingLastPathComponent(), withIntermediateDirectories: true
+        )
+        try Data().write(to: URL(fileURLWithPath: own))
+        XCTAssertFalse(try moved(own))
+        XCTAssertFalse(ManagedCLIPathPolicy.isLinkToMovedApp(at: own, identity: .minibrainAgent(.release)), "A file is not a link")
+    }
+
     func testMinibrainOwnsOnlyItsOwnWrapper() {
         let marker = "# claude-minibrain-agent: Claude Code wrapper configured for Minibrain Agent"
         XCTAssertEqual(ManagedCLIPathPolicy.claudeWrapperMarker(for: .minibrainAgent(.release)), marker)
