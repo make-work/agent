@@ -5672,6 +5672,61 @@ import XCTest
             }
         }
 
+        func testRestoreSaveThatYieldsKeepsItsGuardWithoutCancellingNewerScopedCheck() async throws {
+            var consolidated = Fixture.model(id: Fixture.aardvarkID, name: "Aardvark")
+            consolidated.isHiddenInMenus = true
+            consolidated.consolidatedIntoWorkspaceID = Fixture.requestedID
+            let seeds = [consolidated, Fixture.model(id: Fixture.requestedID, name: "Z requested")]
+            try await Fixture.run(seeds: seeds) { f in
+                let manager = f.makeManager()
+                let base = await f.runtime.workspaceStore.snapshot()
+                XCTAssertNotNil(try manager.applyDomainWorkspaceCatalog(
+                    base, projection: .full(f.decoded(base)), preferredActiveWorkspaceID: nil, rootMapPolicy: .snapshotMetadata
+                ).receipt)
+                await manager.awaitAuthorityIncompleteRestoreClassificationForTesting()
+                let restoring = try XCTUnwrap(manager.workspace(withID: consolidated.id))
+                let newerEntered = Signal("newer scoped check owns classification")
+                let newerGate = f.makeGate()
+                var newer: Task<WorkspaceManagerViewModel.AuthorityConsolidatedRestoreClassification, Never>?
+                var snapshots = 0
+                manager.beforeAuthorityRestoreSavedReadForTesting = { id in
+                    if id == Fixture.requestedID { await newerGate.wait { newerEntered.fire() } }
+                }
+                manager.afterAuthorityRestoreSnapshotForTesting = { id in
+                    guard id == restoring.id else { return }
+                    snapshots += 1
+                    do {
+                        if snapshots == 1 {
+                            // Overtake the check that follows the save, so that it retries.
+                            try await self.publishEditDuringRestoreClassification(
+                                f, manager: manager, workspaceID: Fixture.requestedID, sequenceOnly: true
+                            ) { $0.currentPromptText = "Unrelated edit" }
+                        } else if snapshots == 2 {
+                            newer = f.startOwned {
+                                await manager.refreshAuthorityConsolidatedRestoreClassification(workspaceID: Fixture.requestedID)
+                            }
+                            try await f.wait(newerEntered)
+                        }
+                    } catch {
+                        XCTFail("overlap setup failed: \(error)")
+                    }
+                }
+                let restored = try await manager.setWorkspaceHiddenFromSnapshot(restoring, hidden: false)
+                XCTAssertNil(restored.consolidatedIntoWorkspaceID)
+                XCTAssertEqual(snapshots, 2, "the check after the save must retry once and then yield")
+                XCTAssertTrue(manager.pendingConsolidatedRestoreIDs.contains(restoring.id), "an unverified restore stays guarded")
+                newerGate.release()
+                let newerResult = try await XCTUnwrap(newer).value
+                guard case .clear = newerResult else {
+                    return XCTFail("the yielding restore cancelled the newer check: \(newerResult)")
+                }
+                XCTAssertTrue(manager.pendingConsolidatedRestoreIDs.contains(restoring.id), "the newer check covers only its own workspace")
+                let settled = await manager.refreshAuthorityConsolidatedRestoreClassification(workspaceID: restoring.id)
+                guard case .clear = settled else { return XCTFail("the restored workspace did not recover: \(settled)") }
+                XCTAssertFalse(manager.pendingConsolidatedRestoreIDs.contains(restoring.id))
+            }
+        }
+
         func testClassificationRetryRereadsSavedFileWhenEarlierReadIsNoLongerProven() async throws {
             enum Change: CaseIterable { case replacedWithMarked, deleted, newerCheckRecordedGuard }
             for change in Change.allCases {
