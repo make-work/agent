@@ -5442,6 +5442,188 @@ import XCTest
             }
         }
 
+        /// Publishes one authority edit and lets the window observe it, as another window's
+        /// startup work does while this window is still reading a saved workspace.
+        private func publishEditDuringRestoreClassification(
+            _ f: Fixture,
+            manager: WorkspaceManagerViewModel,
+            workspaceID: UUID,
+            sequenceOnly: Bool,
+            edit: (inout WorkspaceModel) -> Void
+        ) async throws {
+            let client = DomainWorkspaceAuthorityClient(store: f.runtime.workspaceStore, windowID: -12054)
+            let before = await client.snapshot()
+            let record = try XCTUnwrap(before.workspaces.first { $0.document.workspaceID == workspaceID })
+            var working = try XCTUnwrap(f.decoded(before).first { $0.id == workspaceID })
+            edit(&working)
+            let outcome = try await client.replaceWorkingFailClosed(
+                working, fileURL: record.document.fileURL, expectedWorkspaceRevision: record.revisions.workingRevision
+            )
+            XCTAssertEqual(outcome.disposition, .applied)
+            let after = await client.snapshot()
+            XCTAssertGreaterThan(after.publicationSequence, manager.lastDomainProjectionSequence)
+            if sequenceOnly {
+                // An accepted self echo advances the floor without scheduling a bulk classifier.
+                manager.lastDomainProjectionSequence = after.publicationSequence
+            } else {
+                XCTAssertNotNil(try manager.applyDomainWorkspaceCatalog(
+                    after, projection: .full(f.decoded(after)), preferredActiveWorkspaceID: nil, rootMapPolicy: .snapshotMetadata
+                ).receipt)
+            }
+        }
+
+        func testDirtyWorkspaceOpensWhileUnrelatedProjectionsSupersedeItsSavedRead() async throws {
+            for sequenceOnly in [false, true] {
+                try await Fixture.run { f in
+                    let manager = f.makeManager()
+                    let (_, target) = try await prepareRestoreClassificationRace(f, manager: manager, initiallyPending: false)
+                    manager.activeWorkspace = manager.workspace(withID: Fixture.defaultID)
+                    var reads = 0
+                    manager.beforeAuthorityRestoreSavedReadForTesting = { id in
+                        guard id == target.id else { return }
+                        reads += 1
+                        do {
+                            try await self.publishEditDuringRestoreClassification(
+                                f, manager: manager, workspaceID: Fixture.requestedID, sequenceOnly: sequenceOnly
+                            ) { $0.currentPromptText = "Unrelated edit \(reads)" }
+                        } catch {
+                            XCTFail("unrelated edit failed: \(error)")
+                        }
+                    }
+                    defer { manager.beforeAuthorityRestoreSavedReadForTesting = nil }
+                    let classification = await manager.refreshAuthorityConsolidatedRestoreClassification(workspaceID: target.id)
+                    guard case .clear = classification else {
+                        return XCTFail("unrelated projection blocked a healthy workspace: \(classification) (sequenceOnly=\(sequenceOnly))")
+                    }
+                    XCTAssertEqual(reads, 1, "an unchanged target reuses its completed read, so churn cannot starve it")
+                    let result = await manager.requestWorkspaceSwitch(to: target, saveState: false)
+                    XCTAssertTrue(result.didSwitch, "\(result) (sequenceOnly=\(sequenceOnly))")
+                    XCTAssertEqual(manager.activeWorkspaceID, target.id)
+                    XCTAssertFalse(manager.pendingConsolidatedRestoreIDs.contains(target.id))
+                }
+            }
+        }
+
+        func testSupersededSavedReadStillBlocksUnsafeWorkspace() async throws {
+            enum Unsafe: CaseIterable { case marked, unreadable, retiredDuringRead, deletedDuringRead }
+            for unsafe in Unsafe.allCases {
+                try await Fixture.run { f in
+                    let manager = f.makeManager()
+                    let (_, target) = try await prepareRestoreClassificationRace(f, manager: manager, initiallyPending: unsafe == .marked)
+                    if unsafe == .unreadable {
+                        try Data("{broken workspace".utf8).write(to: f.workspaceURL(for: target), options: .atomic)
+                    }
+                    manager.activeWorkspace = manager.workspace(withID: Fixture.defaultID)
+                    var reads = 0
+                    manager.beforeAuthorityRestoreSavedReadForTesting = { id in
+                        guard id == target.id else { return }
+                        reads += 1
+                        do {
+                            switch unsafe {
+                            case .marked, .unreadable:
+                                try await self.publishEditDuringRestoreClassification(
+                                    f, manager: manager, workspaceID: Fixture.requestedID, sequenceOnly: false
+                                ) { $0.currentPromptText = "Unrelated edit \(reads)" }
+                            case .retiredDuringRead:
+                                try await self.publishEditDuringRestoreClassification(
+                                    f, manager: manager, workspaceID: target.id, sequenceOnly: true
+                                ) { $0.consolidatedIntoWorkspaceID = Fixture.requestedID }
+                            case .deletedDuringRead:
+                                let client = DomainWorkspaceAuthorityClient(store: f.runtime.workspaceStore, windowID: -12055)
+                                let current = await client.snapshot()
+                                let record = try XCTUnwrap(current.workspaces.first { $0.document.workspaceID == target.id })
+                                let deleted = await client.delete(
+                                    workspaceID: target.id, expectedCatalogRevision: current.catalogRevision,
+                                    expectedWorkspaceRevision: record.revisions.workingRevision
+                                )
+                                XCTAssertEqual(deleted.disposition, .applied)
+                                manager.lastDomainProjectionSequence = await client.snapshot().publicationSequence
+                                // Healthy-looking bytes must not outrank the authority's deletion.
+                                try f.writeDocument(target)
+                            }
+                        } catch {
+                            XCTFail("\(unsafe) edit failed: \(error)")
+                        }
+                    }
+                    defer { manager.beforeAuthorityRestoreSavedReadForTesting = nil }
+                    let classification = await manager.refreshAuthorityConsolidatedRestoreClassification(workspaceID: target.id)
+                    switch (unsafe, classification) {
+                    case (.marked, .incomplete), (.unreadable, .unavailable), (.retiredDuringRead, .retired), (.deletedDuringRead, .unowned):
+                        break
+                    default:
+                        XCTFail("\(unsafe) resolved to \(classification)")
+                    }
+                    XCTAssertEqual(reads, 1)
+                    let result = await manager.requestWorkspaceSwitch(to: target, saveState: false)
+                    XCTAssertFalse(result.didSwitch, "\(unsafe) must stay blocked")
+                    XCTAssertNotEqual(manager.activeWorkspaceID, target.id)
+                }
+            }
+        }
+
+        func testCancelledSwitchDoesNotRetrySupersededSavedRead() async throws {
+            for closing in [false, true] {
+                try await Fixture.run { f in
+                    let manager = f.makeManager()
+                    let (_, target) = try await prepareRestoreClassificationRace(f, manager: manager, initiallyPending: false)
+                    manager.activeWorkspace = manager.workspace(withID: Fixture.defaultID)
+                    var reads = 0
+                    manager.beforeAuthorityRestoreSavedReadForTesting = { id in
+                        guard id == target.id else { return }
+                        reads += 1
+                        do {
+                            // Changing the target would force a second read if the loop continued.
+                            try await self.publishEditDuringRestoreClassification(
+                                f, manager: manager, workspaceID: target.id, sequenceOnly: false
+                            ) { $0.currentPromptText = "Target edit \(reads)" }
+                        } catch {
+                            XCTFail("target edit failed: \(error)")
+                        }
+                        if closing {
+                            manager.prepareForWindowClose()
+                        } else {
+                            withUnsafeCurrentTask { $0?.cancel() }
+                        }
+                    }
+                    defer { manager.beforeAuthorityRestoreSavedReadForTesting = nil }
+                    let result = await f.startOwned { await manager.requestWorkspaceSwitch(to: target, saveState: false) }.value
+                    guard case .cancelled = result else {
+                        return XCTFail("expected cancellation, got \(result) (closing=\(closing))")
+                    }
+                    XCTAssertEqual(reads, 1)
+                    XCTAssertNotEqual(manager.activeWorkspaceID, target.id)
+                }
+            }
+        }
+
+        func testContinuouslyChangingWorkspaceStopsAtClassificationLimitAndStaysBlocked() async throws {
+            try await Fixture.run { f in
+                let manager = f.makeManager()
+                let (_, target) = try await prepareRestoreClassificationRace(f, manager: manager, initiallyPending: false)
+                manager.activeWorkspace = manager.workspace(withID: Fixture.defaultID)
+                var reads = 0
+                manager.beforeAuthorityRestoreSavedReadForTesting = { id in
+                    guard id == target.id else { return }
+                    reads += 1
+                    do {
+                        try await self.publishEditDuringRestoreClassification(
+                            f, manager: manager, workspaceID: target.id, sequenceOnly: false
+                        ) { $0.currentPromptText = "Target edit \(reads)" }
+                    } catch {
+                        XCTFail("target edit failed: \(error)")
+                    }
+                }
+                defer { manager.beforeAuthorityRestoreSavedReadForTesting = nil }
+                let blocked = await manager.requestWorkspaceSwitch(to: target, saveState: false)
+                XCTAssertFalse(blocked.didSwitch)
+                XCTAssertNotEqual(manager.activeWorkspaceID, target.id)
+                XCTAssertEqual(reads, WorkspaceManagerViewModel.maxConsolidatedRestoreClassificationAttempts)
+                manager.beforeAuthorityRestoreSavedReadForTesting = nil
+                let settled = await manager.requestWorkspaceSwitch(to: target, saveState: false)
+                XCTAssertTrue(settled.didSwitch, "\(settled)")
+            }
+        }
+
         func testScopedUnknownResultRevokesOlderBulkSavedClassification() async throws {
             for inventoryPath in [false, true] {
                 for missingRecord in [false, true] {
