@@ -276,6 +276,28 @@ extension CodexSessionControlling {
         []
     }
 
+    /// Whether Codex reports that this thread has no turn or native tool running. Throws when the
+    /// thread cannot be read, which is never evidence that it is idle.
+    func isVerifiedIdle(timeout: TimeInterval) async throws -> Bool {
+        let snapshot = try await readThreadSnapshot(includeTurns: false, timeout: timeout)
+        guard !snapshot.hasActiveTurn else { return false }
+        switch snapshot.runtimeStatus {
+        case .idle, .notLoaded:
+            break
+        case .systemError:
+            // Codex also reports this for errors that leave the turn running, such as a rejected
+            // steer, and then lists the live turn as interrupted. Only a latest turn that failed or
+            // completed proves that nothing is running.
+            let latest = try await readThreadSnapshot(includeTurns: true, timeout: timeout)
+            guard latest.runtimeStatus == .systemError, !latest.hasActiveTurn,
+                  latest.latestTurnStatus == .failed || latest.latestTurnStatus == .completed
+            else { return false }
+        case .active, .unknown:
+            return false
+        }
+        return await outstandingBlockingNativeToolCallNames().isEmpty
+    }
+
     func listHooksForCurrentWorkspace() async throws -> CodexHookInventory {
         throw CodexHookTrustError.unsupportedMethod(method: "hooks/list")
     }
@@ -540,6 +562,8 @@ extension CodexNativeSessionController {
 
     struct ThreadSnapshot: Equatable {
         enum RuntimeStatus: Equatable {
+            /// Codex sent no status, or one this version does not recognize.
+            case unknown
             case notLoaded
             case idle
             case systemError

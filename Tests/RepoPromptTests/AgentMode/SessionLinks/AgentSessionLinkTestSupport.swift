@@ -314,6 +314,7 @@ final class LifecycleNoopCodexController: CodexSessionControllerTurnDispatchTest
     private let recorder: LifecycleRecorder
     private let resumeGate: TestReleaseFence?
     private let snapshotLatestTurnStatus: CodexNativeSessionController.TurnStatus?
+    private let snapshotRuntimeStatus: CodexNativeSessionController.ThreadSnapshot.RuntimeStatus
     private let shutdownDelay: Duration?
     private(set) var hasActiveThread = false
 
@@ -321,11 +322,13 @@ final class LifecycleNoopCodexController: CodexSessionControllerTurnDispatchTest
         recorder: LifecycleRecorder,
         resumeGate: TestReleaseFence? = nil,
         snapshotLatestTurnStatus: CodexNativeSessionController.TurnStatus? = nil,
+        snapshotRuntimeStatus: CodexNativeSessionController.ThreadSnapshot.RuntimeStatus = .idle,
         shutdownDelay: Duration? = nil
     ) {
         self.recorder = recorder
         self.resumeGate = resumeGate
         self.snapshotLatestTurnStatus = snapshotLatestTurnStatus
+        self.snapshotRuntimeStatus = snapshotRuntimeStatus
         self.shutdownDelay = shutdownDelay
     }
 
@@ -389,7 +392,7 @@ final class LifecycleNoopCodexController: CodexSessionControllerTurnDispatchTest
             rolloutPath: nil,
             model: nil,
             reasoningEffort: nil,
-            runtimeStatus: .idle,
+            runtimeStatus: snapshotRuntimeStatus,
             currentTurnID: nil,
             activeTurnIDs: [],
             latestTurnStatus: snapshotLatestTurnStatus

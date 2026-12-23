@@ -608,14 +608,13 @@ final class AgentSessionWorktreeRuntime {
             throw MCPError.invalidParams("The ACP runtime still has execution in flight. Wait for it to settle before switching worktrees.")
         }
         if let controller = codexController {
-            let snapshot: CodexNativeSessionController.ThreadSnapshot
-            do { snapshot = try await controller.readThreadSnapshot(includeTurns: false, timeout: 2) }
+            let isIdle: Bool
+            do { isIdle = try await controller.isVerifiedIdle(timeout: 2) }
             catch is CancellationError { throw CancellationError() }
             catch {
                 throw MCPError.invalidParams("Could not verify that the Codex runtime is idle. Its execution binding and runtime were not changed. Wait for it to settle and inspect the session before retrying. \(error.localizedDescription)")
             }
-            let outstandingTools = await controller.outstandingBlockingNativeToolCallNames()
-            guard snapshot.runtimeStatus == .idle, !snapshot.hasActiveTurn, outstandingTools.isEmpty else {
+            guard isIdle else {
                 throw MCPError.invalidParams("The Codex runtime still has a turn or native tool in flight. Wait for it to settle before switching worktrees.")
             }
         }

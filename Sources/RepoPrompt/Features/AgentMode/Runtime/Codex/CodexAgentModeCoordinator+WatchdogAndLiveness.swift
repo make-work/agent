@@ -769,6 +769,8 @@ extension CodexAgentModeCoordinator {
         _ snapshot: CodexNativeSessionController.ThreadSnapshot
     ) -> String {
         let runtimeKind = switch snapshot.runtimeStatus {
+        case .unknown:
+            "unknown"
         case .notLoaded:
             "not-loaded"
         case .idle:

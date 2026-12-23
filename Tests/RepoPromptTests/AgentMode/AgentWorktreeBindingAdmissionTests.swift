@@ -507,10 +507,68 @@ final class AgentWorktreeBindingAdmissionTests: XCTestCase {
         }
     }
 
-    func testCodexNotLoadedIsNotAssumedIdle() async {
-        let (viewModel, session, sessionID) = fixture()
-        session.codexController = WorktreeProbeCodexController(runtimeStatus: .notLoaded)
-        await assertRemovalRejected(viewModel, session: session, sessionID: sessionID)
+    func testCodexIdleProbeAdmitsOnlyRecognizedStatusesWithoutLiveWork() async throws {
+        // Codex reports an error that leaves its turn running as `systemError`, and then lists that
+        // live turn as interrupted or in progress. Only a finished latest turn proves it ended.
+        let cases: [(name: String, status: Any?, latestTurn: String?, admitted: Bool)] = [
+            ("idle", ["type": "idle"], nil, true),
+            ("not loaded", ["type": "notLoaded"], nil, true),
+            ("system error after a failed turn", ["type": "systemError"], "failed", true),
+            ("system error after a completed turn", ["type": "systemError"], "completed", true),
+            ("system error with an interrupted turn", ["type": "systemError"], "interrupted", false),
+            ("system error with a live turn", ["type": "systemError"], "inProgress", false),
+            ("system error without turns", ["type": "systemError"], nil, false),
+            ("active", ["type": "active"], nil, false),
+            ("missing", nil, nil, false),
+            ("unrecognized", ["type": "futureStatus"], nil, false)
+        ]
+        for testCase in cases {
+            var thread: [String: Any] = ["id": "thread-fixture", "turns": [[String: Any]]()]
+            thread["status"] = testCase.status
+            let withoutTurns = try JSONSerialization.data(withJSONObject: ["thread": thread])
+            thread["turns"] = testCase.latestTurn.map { [["id": "turn", "status": $0]] } ?? []
+            let withTurns = try JSONSerialization.data(withJSONObject: ["thread": thread])
+            let controller = CodexNativeSessionController(
+                client: CodexAppServerClient(), runID: UUID(), tabID: UUID(), windowID: 1,
+                workspacePaths: .uniform(NSTemporaryDirectory()), options: nil,
+                requestExecutor: { method, params, _ in
+                    XCTAssertEqual(method, "thread/read")
+                    let response = params?["includeTurns"] as? Bool == true ? withTurns : withoutTurns
+                    return try XCTUnwrap(JSONSerialization.jsonObject(with: response) as? [String: Any])
+                }
+            )
+            controller.test_installThreadState(threadID: "thread-fixture", routingTurnID: nil)
+            let (_, session, _) = fixture()
+            session.codexController = controller
+            let admitted = await providerIsIdle(session)
+            XCTAssertEqual(admitted, testCase.admitted, testCase.name)
+            let drain = AgentSessionHostDrainRuntime.Adapters.live(managedInput: nil, selfCompact: nil, finishProvider: { _ in })
+            let drained = try await drain.captureProvider(session).probe { true }
+            XCTAssertEqual(drained, testCase.admitted, "\(testCase.name) drain")
+            XCTAssertTrue(session.codexController === controller, testCase.name)
+        }
+    }
+
+    func testCodexTerminalStatusWithOutstandingNativeToolIsNotIdle() async {
+        for status in [CodexNativeSessionController.ThreadSnapshot.RuntimeStatus.systemError, .notLoaded] {
+            for tools in [[], ["exec_command"]] {
+                let (_, session, _) = fixture()
+                session.codexController = WorktreeProbeCodexController(
+                    runtimeStatus: status, latestTurnStatus: .failed, outstandingTools: tools
+                )
+                let admitted = await providerIsIdle(session)
+                XCTAssertEqual(admitted, tools.isEmpty, "\(status) \(tools)")
+            }
+        }
+    }
+
+    private func providerIsIdle(_ session: AgentModeViewModel.TabSession) async -> Bool {
+        do {
+            try await AgentSessionWorktreeRuntime.requireIdleProvider(session)
+            return true
+        } catch {
+            return false
+        }
     }
 
     func testCancellationAfterProviderTeardownPersistsVisibleOldRootRecovery() async throws {
@@ -2252,10 +2310,23 @@ private final class WorktreeProbeCodexController: CodexSessionControllerPassiveS
     private var deadlines: [TimeInterval?] = []
     private let failSnapshot: Bool
     private let runtimeStatus: CodexNativeSessionController.ThreadSnapshot.RuntimeStatus
+    private let latestTurnStatus: CodexNativeSessionController.TurnStatus?
+    private let outstandingTools: [String]
 
-    init(failSnapshot: Bool = false, runtimeStatus: CodexNativeSessionController.ThreadSnapshot.RuntimeStatus = .idle) {
+    init(
+        failSnapshot: Bool = false,
+        runtimeStatus: CodexNativeSessionController.ThreadSnapshot.RuntimeStatus = .idle,
+        latestTurnStatus: CodexNativeSessionController.TurnStatus? = nil,
+        outstandingTools: [String] = []
+    ) {
         self.failSnapshot = failSnapshot
         self.runtimeStatus = runtimeStatus
+        self.latestTurnStatus = latestTurnStatus
+        self.outstandingTools = outstandingTools
+    }
+
+    func outstandingBlockingNativeToolCallNames() async -> [String] {
+        outstandingTools
     }
 
     var requestedTimeouts: [TimeInterval?] {
@@ -2269,7 +2340,7 @@ private final class WorktreeProbeCodexController: CodexSessionControllerPassiveS
     func readThreadSnapshot(includeTurns _: Bool, timeout: TimeInterval?) async throws -> CodexNativeSessionController.ThreadSnapshot {
         lock.withLock { deadlines.append(timeout) }
         if failSnapshot { throw CodexAppServerClient.ClientError.invalidResponse }
-        return .init(conversationID: "test", rolloutPath: nil, model: nil, reasoningEffort: nil, runtimeStatus: runtimeStatus, currentTurnID: nil, activeTurnIDs: [], latestTurnStatus: nil)
+        return .init(conversationID: "test", rolloutPath: nil, model: nil, reasoningEffort: nil, runtimeStatus: runtimeStatus, currentTurnID: nil, activeTurnIDs: [], latestTurnStatus: latestTurnStatus)
     }
 
     func shutdown() async {}

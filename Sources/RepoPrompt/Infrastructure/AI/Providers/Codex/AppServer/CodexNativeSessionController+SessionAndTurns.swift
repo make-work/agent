@@ -1644,7 +1644,7 @@ extension CodexNativeSessionController {
         case "notloaded", "not_loaded":
             return .notLoaded
         default:
-            return .notLoaded
+            return .unknown
         }
     }
 
