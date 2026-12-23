@@ -47,6 +47,7 @@ diagnostics	Sources/RepoPrompt/Features/Diagnostics/MCP/MCPToolDurationInventory
 diagnostics	Sources/RepoPromptFileSystem/IgnoreDebugMetricsRecorder.swift	1	.appendingPathComponent(	com.repoprompt.ignore-metrics.
 diagnostics	Sources/RepoPromptFileSystem/IgnoreDebugMetricsRecorder.swift	1	private static let dumpEnabledDefaultsKey =	RepoPromptIgnoreMetricsDumpEnabled
 diagnostics	Sources/RepoPromptFileSystem/IgnoreDebugMetricsRecorder.swift	1	private static let enabledDefaultsKey =	RepoPromptIgnoreMetricsEnabled
+display	Sources/RepoPrompt/App/MinibrainImportPanels.swift	1	explicit product	repoPromptCE(
 display	Sources/RepoPrompt/App/Notifications/AppNotificationResponseHandler.swift	2	postFeedback(	RepoPrompt
 display	Sources/RepoPrompt/Features/AgentMode/Runtime/Codex/CodexComputerUseWorkflow.swift	1	return	non-RepoPrompt
 display	Sources/RepoPrompt/Features/Prompt/ViewModels/PromptViewModel+StoredPromptsAndPresets.swift	4	return	@pvncher
@@ -108,6 +109,9 @@ migration	Sources/RepoPrompt/App/DebugStateBootstrap.swift	1	preferences.removeV
 migration	Sources/RepoPrompt/App/DebugStateOwnedRetention.swift	1	if let path = previousPreferences	GlobalCustomStorageURL
 migration	Sources/RepoPrompt/App/RepoPromptApp.swift	1	explicit product	repoPromptCE(
 migration	Sources/RepoPrompt/Infrastructure/AI/Providers/OpenCode/OpenCodeIntegrationConfiguration.swift	1	return options	repoPromptManaged
+migration	Sources/RepoPrompt/Infrastructure/Persistence/MinibrainImportPlan.swift	2	explicit product	repoPromptCE(
+migration	Sources/RepoPromptProcess/RunningProductScan.swift	2	explicit product	minibrainAgent(
+migration	Sources/RepoPromptProcess/RunningProductScan.swift	2	explicit product	repoPromptCE(
 migration	Sources/RepoPromptSecureStorage/BundleIdentityDefaultsMigration.swift	1	package static let completionMarker =	RepoPromptIdentityDefaultsMigrationV1Completed
 migration	Sources/RepoPromptSecureStorage/BundleIdentityDefaultsMigration.swift	1	package static let markerKey =	MakeWorkRPCEReopenMigrationV1
 preference	Sources/RepoPrompt/App/Sparkle/SparkleUpdateManager.swift	1	private nonisolated static let passiveAppcastChecksKey =	RepoPromptPassiveAppcastChecksEnabled

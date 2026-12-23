@@ -8,6 +8,25 @@ public struct MinibrainProfileReceipt: Codable, Equatable, Sendable {
     public enum Kind: String, Codable, Sendable { case fresh, imported }
     public enum Phase: String, Codable, Sendable { case pendingPreferences, ready }
 
+    /// The only preference types an import may carry.
+    public enum PreferenceValue: Codable, Equatable, Sendable {
+        case bool(Bool), string(String)
+
+        public init(from decoder: Decoder) throws {
+            let container = try decoder.singleValueContainer()
+            if let flag = try? container.decode(Bool.self) { self = .bool(flag) }
+            else { self = try .string(container.decode(String.self)) }
+        }
+
+        public func encode(to encoder: Encoder) throws {
+            var container = encoder.singleValueContainer()
+            switch self {
+            case let .bool(flag): try container.encode(flag)
+            case let .string(text): try container.encode(text)
+            }
+        }
+    }
+
     public enum Failure: Error, Equatable, LocalizedError {
         case missing(String), unclassified(String), unsafe(String), unreadable(String)
         case unsupportedVersion(Int), wrongDomain(String), pending
@@ -34,9 +53,16 @@ public struct MinibrainProfileReceipt: Codable, Equatable, Sendable {
     public let kind: Kind
     public let createdAt: Date
     public let domain: String
-    public let phase: Phase
+    public private(set) var phase: Phase
+    /// Values still to be written to the preferences domain. Present exactly in `pendingPreferences`.
+    public private(set) var pendingPreferences: [String: PreferenceValue]?
+    /// Set until an imported profile has shown its workspace chooser once. It does not depend on `phase`.
+    public private(set) var chooserPending: Bool?
 
-    public init(transactionID: UUID = UUID(), kind: Kind, createdAt: Date = Date(), domain: String, phase: Phase) {
+    public init(
+        transactionID: UUID = UUID(), kind: Kind, createdAt: Date = Date(), domain: String, phase: Phase,
+        pendingPreferences: [String: PreferenceValue]? = nil, chooserPending: Bool? = nil
+    ) {
         version = Self.currentVersion
         self.transactionID = transactionID
         self.kind = kind
@@ -44,6 +70,22 @@ public struct MinibrainProfileReceipt: Codable, Equatable, Sendable {
         self.createdAt = Date(timeIntervalSince1970: createdAt.timeIntervalSince1970.rounded(.down))
         self.domain = domain
         self.phase = phase
+        self.pendingPreferences = pendingPreferences
+        self.chooserPending = chooserPending
+    }
+
+    /// The receipt once every pending preference has been written and read back.
+    public func finishingPreferences() -> Self {
+        var receipt = self
+        receipt.phase = .ready
+        receipt.pendingPreferences = nil
+        return receipt
+    }
+
+    public func acknowledgingChooser() -> Self {
+        var receipt = self
+        receipt.chooserPending = nil
+        return receipt
     }
 
     /// Nil when `directory` does not exist. Anything present but not provably this profile throws.
@@ -81,7 +123,25 @@ public struct MinibrainProfileReceipt: Codable, Equatable, Sendable {
 
     /// Creates the file durably and never replaces one that is already there.
     public func create(in directory: URL) throws {
+        try write(to: directory.appendingPathComponent(Self.fileName))
+    }
+
+    /// Replaces the same transaction's receipt in one step, so a crash leaves the old or the new one.
+    public func replace(in directory: URL) throws {
         let url = directory.appendingPathComponent(Self.fileName)
+        guard let current = try Self.load(from: directory, domain: domain), current.transactionID == transactionID else {
+            throw Failure.unclassified(directory.path)
+        }
+        let staged = directory.appendingPathComponent(".\(Self.fileName).\(UUID().uuidString)")
+        try write(to: staged)
+        guard rename(staged.path, url.path) == 0 else {
+            unlink(staged.path)
+            throw Failure.unsafe(url.path)
+        }
+        try MinibrainProfileAdmission.synchronize(directory)
+    }
+
+    private func write(to url: URL) throws {
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
@@ -102,6 +162,14 @@ public struct MinibrainProfileReceipt: Codable, Equatable, Sendable {
         guard header.version == currentVersion else { throw Failure.unsupportedVersion(header.version) }
         guard let receipt = try? decoder.decode(Self.self, from: bytes) else { throw Failure.unreadable(path) }
         guard receipt.domain == domain else { throw Failure.wrongDomain(receipt.domain) }
+        let isConsistent = switch receipt.phase {
+        // Only an import is published before it is complete, and it always owes the chooser as well.
+        // Without either part, recovery would open the profile unprotected.
+        case .pendingPreferences: receipt.kind == .imported && receipt.pendingPreferences != nil && receipt.chooserPending == true
+        // A ready profile's preferences belong to the user, so nothing may be left to replay.
+        case .ready: receipt.pendingPreferences == nil && (receipt.kind == .imported || receipt.chooserPending == nil)
+        }
+        guard isConsistent else { throw Failure.unreadable(path) }
         return receipt
     }
 }

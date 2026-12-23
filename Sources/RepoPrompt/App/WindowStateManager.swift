@@ -417,8 +417,8 @@ class WindowStatesManager: ObservableObject {
     /// but in this example we rely on a callback approach from each WindowState.
     private var focusCancellables = Set<AnyCancellable>()
 
-    static let autoRestoreDefaultsKey = "autoRestoreWorkspacesEnabled_v2"
-    static let startupRestorePolicyDefaultsKey = "startupRestorePolicy_v1"
+    nonisolated static let autoRestoreDefaultsKey = "autoRestoreWorkspacesEnabled_v2"
+    nonisolated static let startupRestorePolicyDefaultsKey = "startupRestorePolicy_v1"
 
     nonisolated static func resolveStartupRestorePolicy(policyRawValue: String?, legacyAutoRestoreEnabled: Bool?) -> WindowStartupRestorePolicy? {
         if let policyRawValue, let parsed = WindowStartupRestorePolicy(rawValue: policyRawValue) { return parsed }
@@ -843,7 +843,7 @@ class WindowStatesManager: ObservableObject {
     }
 
     var usesNativeWindowRestoration: Bool {
-        startupRestorePolicy == .allSavedWindows && !AppLaunchConfiguration.current.suppressesWindowRestore
+        startupRestorePolicy == .allSavedWindows && !AppLaunchConfiguration.current.suppressesWindowRestore && !MinibrainProfileBootstrap.blocksNativeWindowRestoration
     }
 
     func nativeRestorationFinished() {

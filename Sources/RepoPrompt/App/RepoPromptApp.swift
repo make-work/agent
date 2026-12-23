@@ -276,6 +276,11 @@ public enum RepoPromptApplication {
         return disposition
     }
 
+    /// Opens the workspace chooser instead of saved windows, and leaves the saved windows untouched.
+    static func protectSavedWindowsForThisLaunch() {
+        pendingWindowSessionLaunchMigration = .protectedChooser
+    }
+
     /// RepoPrompt CE's key. Only the import from its domain reads it here.
     private nonisolated static let customStorageImportKey = MCPFilesystemIdentity.repoPromptCE(.release).customStoragePreferenceKey
 

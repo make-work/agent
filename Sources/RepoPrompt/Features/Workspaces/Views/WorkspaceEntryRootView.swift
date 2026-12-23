@@ -84,6 +84,11 @@ struct WorkspaceEntryRootView: View {
             }
         )
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
+        .background {
+            if MinibrainProfileBootstrap.isChooserDue {
+                WindowPresentationObserver { MinibrainProfileBootstrap.acknowledgeChooser() }
+            }
+        }
     }
 
     @MainActor

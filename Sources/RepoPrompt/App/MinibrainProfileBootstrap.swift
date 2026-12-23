@@ -44,14 +44,43 @@ enum MinibrainProfileBootstrap {
         }
     }
 
+    /// What must happen before the profile can be opened.
+    enum Step: Equatable {
+        case open
+        /// No profile exists yet. The user decides, once, how it starts.
+        case offerSetup
+        /// An import was published but its preferences were not confirmed.
+        case finishPreferences
+
+        init(_ receipt: MinibrainProfileReceipt?, flavor: MCPFilesystemIdentity.BuildFlavor, startsFresh: Bool) {
+            switch (receipt?.phase, flavor) {
+            case (.pendingPreferences, _): self = .finishPreferences
+            case (nil, .release) where !startsFresh: self = .offerSetup
+            case (.ready, _), (nil, _): self = .open
+            }
+        }
+    }
+
     /// Held until the process exits, because stores stay open that long.
     @MainActor private static var profileLease: DebugProfileAccessLease?
+    /// Windows that macOS saved for an earlier app with this identity must not reopen in a new profile,
+    /// nor in an imported one before its workspace chooser was shown.
+    @MainActor private(set) static var blocksNativeWindowRestoration = false
+    /// The import whose profile this launch opened, until its workspace chooser was shown.
+    @MainActor private static var chooserTransaction: UUID?
+    @MainActor static var isChooserDue: Bool {
+        chooserTransaction != nil
+    }
 
     /// Returns only when the profile is safe to open.
     @MainActor static func admitOrExit() {
         guard !AppLaunchConfiguration.isUnitTestProcess else { return }
         var discardsOrphanedStorage = false
         var abandonedFolder: String?
+        var startsFresh = false
+        var keepsExistingPreferences = false
+        var importReport: MinibrainImportReport?
+        var hasOfferedCleanup = false
         while true {
             do {
                 try verify(.current, identity: .current)
@@ -66,18 +95,68 @@ enum MinibrainProfileBootstrap {
                 {
                     try resetDebugProfile(locations: locations, defaults: .standard)
                 }
+                let receipt = try MinibrainProfileReceipt.load(from: locations.applicationSupportRoot, domain: locations.preferencesDomain)
+                let isSettingUp = receipt == nil || receipt?.chooserPending == true
+                if isSettingUp, !hasOfferedCleanup {
+                    hasOfferedCleanup = true
+                    offerCleanup(locations)
+                }
+                switch Step(receipt, flavor: locations.identity.buildFlavor, startsFresh: startsFresh) {
+                case .offerSetup:
+                    if !discardsOrphanedStorage { try requireNoOrphanedStorage(locations: locations, defaults: .standard) }
+                    let controller = MinibrainImportController(locations: locations) {
+                        try clearOrphanedPreferences(locations: locations, defaults: .standard, discardsOrphanedStorage: true)
+                    }
+                    // Check again afterwards: another copy may have started while the user was deciding.
+                    switch controller.offerSetup() {
+                    case .startFresh: startsFresh = true
+                    case let .imported(report): importReport = report
+                    case .profileAppeared: break
+                    case .quit: exit(EXIT_SUCCESS)
+                    }
+                    continue
+                case .finishPreferences:
+                    try MinibrainImportPreferences.finish(locations, store: .live, keepsExisting: keepsExistingPreferences)
+                    continue
+                case .open: break
+                }
                 profileLease = try open(
                     locations: locations, defaults: .standard, discardsOrphanedStorage: discardsOrphanedStorage
                 )
+                let admitted = try MinibrainProfileReceipt.requireReady(in: locations.applicationSupportRoot, domain: locations.preferencesDomain)
+                blocksNativeWindowRestoration = receipt == nil || admitted.chooserPending == true
+                if admitted.chooserPending == true {
+                    chooserTransaction = admitted.transactionID
+                    RepoPromptApplication.protectSavedWindowsForThisLaunch()
+                    if let report = completionReport(importReport, admitted, locations: locations) { MinibrainImportPanels().showCompletion(report) }
+                }
                 return
             } catch {
                 switch presentFailure(error) {
                 case .retry: continue
                 case .recover(.startWithoutFolder): discardsOrphanedStorage = true
+                case .recover(.keepCurrentSettings): keepsExistingPreferences = true
                 case let .recover(.useDefaultStorage(folder)): abandonedFolder = folder
                 case .quit: exit(EXIT_FAILURE)
                 }
             }
+        }
+    }
+
+    /// What to tell the user about an import. After a crash the profile itself has the answer.
+    static func completionReport(
+        _ report: MinibrainImportReport?, _ receipt: MinibrainProfileReceipt, locations: AppProfileLocations
+    ) -> MinibrainImportReport? {
+        if let report, report.transactionID == receipt.transactionID { return report }
+        return MinibrainImportReport.load(from: locations.applicationSupportRoot, transactionID: receipt.transactionID)
+    }
+
+    /// Leftovers do no harm, so a failure here never stops a launch.
+    @MainActor private static func offerCleanup(_ locations: AppProfileLocations) {
+        do {
+            try MinibrainAbandonedImports.offerCleanup(locations, confirm: MinibrainImportPanels().confirmCleanup)
+        } catch {
+            NSLog("Unfinished setup data was kept: %@", error.localizedDescription)
         }
     }
 
@@ -109,15 +188,7 @@ enum MinibrainProfileBootstrap {
     ) throws -> DebugProfileAccessLease {
         let storageKey = locations.identity.customStoragePreferenceKey
         let lease = try MinibrainProfileAdmission.open(locations) {
-            // The profile is gone but its preferences survived. None of them may take effect again.
-            if let path = defaults.string(forKey: storageKey) {
-                guard discardsOrphanedStorage else { throw Failure.orphanedCustomStorage(path) }
-                defaults.removeObject(forKey: storageKey)
-            }
-            let domain = defaults.persistentDomain(forName: locations.preferencesDomain) ?? [:]
-            for key in domain.keys where key.hasPrefix(MCPFilesystemIdentity.authorityPreferencePrefix) {
-                defaults.removeObject(forKey: key)
-            }
+            try clearOrphanedPreferences(locations: locations, defaults: defaults, discardsOrphanedStorage: discardsOrphanedStorage)
         }
         if let path = defaults.string(forKey: storageKey) {
             do {
@@ -127,6 +198,42 @@ enum MinibrainProfileBootstrap {
             }
         }
         return lease
+    }
+
+    private static func requireNoOrphanedStorage(locations: AppProfileLocations, defaults: UserDefaults) throws {
+        if let path = defaults.string(forKey: locations.identity.customStoragePreferenceKey) { throw Failure.orphanedCustomStorage(path) }
+    }
+
+    /// The profile is gone but its preferences survived. None of them may take effect again.
+    static func clearOrphanedPreferences(
+        locations: AppProfileLocations, defaults: UserDefaults, discardsOrphanedStorage: Bool
+    ) throws {
+        if !discardsOrphanedStorage { try requireNoOrphanedStorage(locations: locations, defaults: defaults) }
+        defaults.removeObject(forKey: locations.identity.customStoragePreferenceKey)
+        let domain = defaults.persistentDomain(forName: locations.preferencesDomain) ?? [:]
+        for key in domain.keys where key.hasPrefix(MCPFilesystemIdentity.authorityPreferencePrefix) {
+            defaults.removeObject(forKey: key)
+        }
+    }
+
+    /// The chooser is on screen, so later launches may restore windows as usual. If this cannot be
+    /// saved, the next launch shows the chooser again.
+    @MainActor static func acknowledgeChooser() {
+        guard let transaction = chooserTransaction else { return }
+        do {
+            try acknowledgeChooser(of: transaction, locations: .current)
+            chooserTransaction = nil
+        } catch {
+            NSLog("The first workspace chooser could not be recorded: %@", error.localizedDescription)
+        }
+    }
+
+    /// Changes nothing when another profile has taken the place of the one that `transaction` created.
+    static func acknowledgeChooser(of transaction: UUID, locations: AppProfileLocations) throws {
+        let state = locations.applicationSupportRoot
+        let receipt = try MinibrainProfileReceipt.requireReady(in: state, domain: locations.preferencesDomain)
+        guard receipt.transactionID == transaction, receipt.chooserPending == true else { return }
+        try receipt.acknowledgingChooser().replace(in: state)
     }
 
     /// Forgets the custom folder the user gave up on, so the next `open` uses the default storage. Every
@@ -163,8 +270,13 @@ enum MinibrainProfileBootstrap {
     enum Recovery: Equatable {
         case startWithoutFolder
         case useDefaultStorage(insteadOf: String)
+        case keepCurrentSettings
 
         init?(_ error: Error) {
+            if case .preferenceConflict = error as? MinibrainImportFailure {
+                self = .keepCurrentSettings
+                return
+            }
             switch error as? Failure {
             case .orphanedCustomStorage: self = .startWithoutFolder
             case let .unsafeCustomStorage(folder, _): self = .useDefaultStorage(insteadOf: folder)
@@ -176,6 +288,7 @@ enum MinibrainProfileBootstrap {
             switch self {
             case .startWithoutFolder: "Start Without That Folder"
             case .useDefaultStorage: "Use Default Storage"
+            case .keepCurrentSettings: "Keep Current Settings"
             }
         }
     }

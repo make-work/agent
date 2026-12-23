@@ -275,6 +275,22 @@ package actor AgentSessionLinkActivityRecorder {
         }
     }
 
+    /// When each pair in a closed private copy last did anything. History only.
+    package static func lastActivityInPrivateCopy(_ url: URL) throws -> [(observer: UUID, target: UUID, at: Date)] {
+        let db = try SessionCatalogDatabase(url: url, readOnly: true)
+        return try db.rows("""
+        SELECT observer_session_id, target_session_id, max(coalesce(last_wake_at, 0), coalesce(last_instruction_at, 0),
+            coalesce(last_watch_at, 0), coalesce(last_attention_at, 0)) FROM link_activity ORDER BY 1, 2
+        """) { row -> (observer: UUID, target: UUID, at: Date)? in
+            let time = sqlite3_column_double(row, 2)
+            guard let observer = try UUID(uuidString: SessionCatalogDatabase.string(row)),
+                  let target = try UUID(uuidString: SessionCatalogDatabase.string(row, column: 1)),
+                  time > 0, time <= Date().timeIntervalSince1970
+            else { return nil }
+            return (observer, target, Date(timeIntervalSince1970: time))
+        }.compactMap(\.self)
+    }
+
     private static func bind(_ link: Link, preservingHistory: Bool, in db: SessionCatalogDatabase) throws {
         let bindings = link.pair.bindings + [.text(link.id.uuidString)]
         let previousRows = "WHERE observer_session_id = ? AND target_session_id = ? AND link_id != ?"

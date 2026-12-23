@@ -129,7 +129,7 @@ struct DomainDeletionTombstone: Codable {
     }
 }
 
-struct DomainFileMetadata: Codable, Equatable, Sendable {
+struct DomainFileMetadata: Codable, Equatable {
     let exists: Bool
     let byteCount: UInt64
     let modificationNanoseconds: Int64
@@ -153,7 +153,7 @@ enum DomainExternalDocumentProbe {
     case cancelled
 }
 
-enum DomainSavedConsolidationMarkerStatus: Sendable {
+enum DomainSavedConsolidationMarkerStatus {
     case unmarked
     case marked
     case unreadable
@@ -186,7 +186,7 @@ struct DomainPersistenceBootstrap {
     let catalogRevision: UInt64
 }
 
-struct DomainPersistenceFastCatalogSummary: Sendable {
+struct DomainPersistenceFastCatalogSummary {
     let entries: [DomainWorkspaceCatalogEntry]
     let unavailableWorkspaceIDs: Set<UUID>
     let health: DomainAuthorityHealth
@@ -229,7 +229,7 @@ enum DomainPersistenceError: Error, Equatable {
     case recoveryBackupRequired(location: String, reason: String)
 }
 
-package struct DomainPersistenceDataSnapshot: Sendable {
+package struct DomainPersistenceDataSnapshot {
     package let data: Data?
     package let digest: String?
 
@@ -276,7 +276,7 @@ package enum DomainBlockingIO {
 }
 
 package struct DomainPersistenceCoordinator {
-    private struct RuntimeWorkspaceCatalog: Codable {
+    struct RuntimeWorkspaceCatalog: Codable {
         static let schemaVersion = 1
 
         struct Entry: Codable, Equatable {
@@ -355,7 +355,7 @@ package struct DomainPersistenceCoordinator {
         let updatedAt: Date
     }
 
-    private struct LegacyWorkspaceIndexEntry: Codable {
+    struct LegacyWorkspaceIndexEntry: Codable {
         let id: UUID
         let name: String
         let customStoragePath: URL?
@@ -515,13 +515,33 @@ package struct DomainPersistenceCoordinator {
         runtimeRoot.appendingPathComponent("oracle", isDirectory: true)
     }
 
-    private var journalDirectory: URL { runtimeRoot.appendingPathComponent("working-journals", isDirectory: true) }
-    private var revisionDirectory: URL { runtimeRoot.appendingPathComponent("revisions", isDirectory: true) }
-    private var deletionDirectory: URL { runtimeRoot.appendingPathComponent("deletion-tombstones", isDirectory: true) }
-    private var lockDirectory: URL { runtimeRoot.appendingPathComponent("locks", isDirectory: true) }
-    private var settingsDirectory: URL { runtimeRoot.appendingPathComponent("settings", isDirectory: true) }
-    private var rollbackRoot: URL { runtimeRoot.appendingPathComponent("rollback", isDirectory: true) }
-    private var policyURL: URL { settingsDirectory.appendingPathComponent("runtime-policy.json") }
+    private var journalDirectory: URL {
+        runtimeRoot.appendingPathComponent("working-journals", isDirectory: true)
+    }
+
+    private var revisionDirectory: URL {
+        runtimeRoot.appendingPathComponent("revisions", isDirectory: true)
+    }
+
+    private var deletionDirectory: URL {
+        runtimeRoot.appendingPathComponent("deletion-tombstones", isDirectory: true)
+    }
+
+    private var lockDirectory: URL {
+        runtimeRoot.appendingPathComponent("locks", isDirectory: true)
+    }
+
+    private var settingsDirectory: URL {
+        runtimeRoot.appendingPathComponent("settings", isDirectory: true)
+    }
+
+    private var rollbackRoot: URL {
+        runtimeRoot.appendingPathComponent("rollback", isDirectory: true)
+    }
+
+    private var policyURL: URL {
+        settingsDirectory.appendingPathComponent("runtime-policy.json")
+    }
 
     private var protectedMutationPolicyURL: URL {
         settingsDirectory.appendingPathComponent("protected-mutations.json")
@@ -570,9 +590,17 @@ package struct DomainPersistenceCoordinator {
             .appendingPathComponent("agent-sessions.json")
     }
 
-    private var catalogURL: URL { runtimeRoot.appendingPathComponent("workspace-catalog.json") }
-    private var catalogCacheURL: URL { runtimeRoot.appendingPathComponent("workspace-catalog-cache.json") }
-    private var indexURL: URL { workspaceRoot.appendingPathComponent("workspacesIndex.json") }
+    private var catalogURL: URL {
+        runtimeRoot.appendingPathComponent("workspace-catalog.json")
+    }
+
+    private var catalogCacheURL: URL {
+        runtimeRoot.appendingPathComponent("workspace-catalog-cache.json")
+    }
+
+    private var indexURL: URL {
+        workspaceRoot.appendingPathComponent("workspacesIndex.json")
+    }
 
     private func journalURL(_ workspaceID: UUID) -> URL {
         journalDirectory.appendingPathComponent("\(workspaceID.uuidString).json")
@@ -1624,14 +1652,7 @@ package struct DomainPersistenceCoordinator {
     private func legacyCatalogEntries() throws -> [RuntimeWorkspaceCatalog.Entry] {
         guard fileManager.fileExists(atPath: indexURL.path) else { return [] }
         return try decoder.decode([LegacyWorkspaceIndexEntry].self, from: Data(contentsOf: indexURL)).map { entry in
-            let fileURL = entry.customStoragePath?.appendingPathComponent("workspace.json")
-                ?? workspaceRoot
-                .appendingPathComponent(
-                    DomainWorkspaceStoragePath.directoryName(name: entry.name, id: entry.id),
-                    isDirectory: true
-                )
-                .appendingPathComponent("workspace.json")
-            return RuntimeWorkspaceCatalog.Entry(workspaceID: entry.id, fileURL: fileURL)
+            RuntimeWorkspaceCatalog.Entry(workspaceID: entry.id, fileURL: entry.documentURL(workspaceRoot: workspaceRoot))
         }
     }
 
@@ -2631,7 +2652,7 @@ package struct DomainPersistenceCoordinator {
         guard journal.workspaceID == expectedWorkspaceID,
               let pendingSave = journal.pendingSave,
               let savedBytes = try? Data(contentsOf: journal.fileURL),
-              DomainContentDigest.sha256(savedBytes) == pendingSave.documentDigest,
+              journal.pendingSaveReached(savedBytes),
               let document = decodeWorkspaceDocument(
                   savedBytes,
                   fileURL: journal.fileURL,
@@ -2981,7 +3002,7 @@ package enum DomainPersistenceLock {
         }
         defer { flock(descriptor, LOCK_UN) }
         try cancellation?.check()
-        return .locked(try body())
+        return try .locked(body())
     }
 
     static func atomicWrite(_ data: Data, to destination: URL) throws {
@@ -3036,7 +3057,7 @@ package enum DomainPersistenceLock {
     /// Injects a recovery-backup refusal at a persistence entry point, so tests can exercise the
     /// authority's handling on recovery sub-paths that rarely discard bytes in practice.
     package enum DomainPersistenceRecoveryFaultsForTesting {
-        package enum Site: String, Sendable {
+        package enum Site: String {
             case working
             case conflictRebase
             case externalReload

@@ -86,6 +86,27 @@ final class MinibrainProfileTests: XCTestCase {
         XCTAssertEqual(saved as? [String: Bool], ["choice": true])
     }
 
+    /// Holding a lock is worth nothing once other processes lock a different file.
+    func testExclusiveAdmissionIsProvenAgainstTheLockOthersFind() throws {
+        let file = support.appendingPathComponent(release.identity.debugSeedLockFileName)
+        let lease = try DebugProfileAccessLease.acquire(locations: release, exclusive: true)
+        XCTAssertNoThrow(try lease.requireExclusive(over: release))
+        XCTAssertThrowsError(try lease.requireExclusive(over: debug), "Another profile's lock")
+
+        try FileManager.default.removeItem(at: file)
+        XCTAssertThrowsError(try lease.requireExclusive(over: release), "Removed")
+        let other = try DebugProfileAccessLease.acquire(locations: release, exclusive: true)
+        XCTAssertThrowsError(try lease.requireExclusive(over: release), "Replaced")
+        XCTAssertNoThrow(try other.requireExclusive(over: release))
+
+        try other.allowWriters()
+        let reader = try DebugProfileAccessLease.acquire(locations: release, exclusive: false)
+        XCTAssertThrowsError(try other.requireExclusive(over: release), "Shared with a reader")
+        reader.release()
+        other.release()
+        XCTAssertThrowsError(try other.requireExclusive(over: release), "Released")
+    }
+
     func testRefusedSetupPublishesNothingAndCanBeRetried() throws {
         struct Refused: Error {}
         XCTAssertThrowsError(try MinibrainProfileAdmission.open(release) { throw Refused() })
@@ -130,16 +151,22 @@ final class MinibrainProfileTests: XCTestCase {
         let state = release.applicationSupportRoot
         let file = state.appendingPathComponent("profile.json")
         let domain = release.preferencesDomain
-        func json(version: Int = 1, domain: String = "dev.minibrain.agent", phase: String = "ready") -> String {
+        func json(version: Int = 1, domain: String = "dev.minibrain.agent", kind: String = "fresh", phase: String = "ready", _ more: String = "") -> String {
             """
-            {"version": \(version), "transactionID": "\(UUID().uuidString)", "kind": "fresh",
-             "createdAt": "2026-12-23T00:00:00Z", "domain": "\(domain)", "phase": "\(phase)"}
+            {"version": \(version), "transactionID": "\(UUID().uuidString)", "kind": "\(kind)",
+             "createdAt": "2026-12-23T00:00:00Z", "domain": "\(domain)", "phase": "\(phase)"\(more)}
             """
         }
         let cases: [(String, MinibrainProfileReceipt.Failure)] = [
             (json(version: 2), .unsupportedVersion(2)),
             (json(domain: "dev.minibrain.agent.debug"), .wrongDomain("dev.minibrain.agent.debug")),
-            (json(phase: "pendingPreferences"), .pending),
+            (json(kind: "imported", phase: "pendingPreferences", #", "pendingPreferences": {}, "chooserPending": true"#), .pending),
+            // Recovery would open these without the preferences or the chooser they still owe.
+            (json(kind: "imported", phase: "pendingPreferences", #", "pendingPreferences": {}"#), .unreadable(file.path)),
+            (json(kind: "imported", phase: "pendingPreferences", #", "pendingPreferences": {}, "chooserPending": false"#), .unreadable(file.path)),
+            (json(kind: "imported", phase: "pendingPreferences", #", "chooserPending": true"#), .unreadable(file.path)),
+            (json(phase: "pendingPreferences", #", "pendingPreferences": {}, "chooserPending": true"#), .unreadable(file.path)),
+            (json(#", "chooserPending": true"#), .unreadable(file.path)),
             (json(phase: "future"), .unreadable(file.path)),
             ("{}", .unreadable(file.path)),
             (String(repeating: " ", count: 64 * 1024 + 1), .unreadable(file.path))
@@ -158,6 +185,44 @@ final class MinibrainProfileTests: XCTestCase {
         XCTAssertThrowsError(try MinibrainProfileAdmission.open(release)) {
             XCTAssertEqual($0 as? MinibrainProfileReceipt.Failure, .unclassified(state.path))
         }
+    }
+
+    /// Finishing an import and showing the chooser are separate steps that a crash can separate.
+    func testReceiptAdvancesInPlaceForItsOwnTransactionOnly() throws {
+        let state = release.applicationSupportRoot
+        try FileManager.default.createDirectory(at: state, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        let pending = MinibrainProfileReceipt(
+            kind: .imported, domain: release.preferencesDomain, phase: .pendingPreferences,
+            pendingPreferences: ["flag": .bool(true), "policy": .string("all")], chooserPending: true
+        )
+        func stored() throws -> MinibrainProfileReceipt? {
+            try MinibrainProfileReceipt.load(from: state, domain: release.preferencesDomain)
+        }
+        try pending.create(in: state)
+        XCTAssertEqual(try stored(), pending)
+
+        let ready = pending.finishingPreferences()
+        try ready.replace(in: state)
+        XCTAssertEqual(try stored(), ready)
+        XCTAssertEqual(ready.phase, .ready)
+        XCTAssertNil(ready.pendingPreferences)
+        XCTAssertEqual(ready.chooserPending, true)
+        try ready.acknowledgingChooser().replace(in: state)
+        XCTAssertNil(try stored()?.chooserPending)
+        XCTAssertEqual(try mode(state.appendingPathComponent("profile.json")), 0o600)
+        XCTAssertEqual(try contents(state), ["profile.json"])
+
+        let stranger = MinibrainProfileReceipt(kind: .imported, domain: release.preferencesDomain, phase: .ready)
+        XCTAssertThrowsError(try stranger.replace(in: state))
+        XCTAssertEqual(try stored(), ready.acknowledgingChooser())
+
+        // A ready receipt that still lists values would replay them over the user's own.
+        let url = state.appendingPathComponent("profile.json")
+        var record = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
+        record["pendingPreferences"] = ["flag": true]
+        try JSONSerialization.data(withJSONObject: record).write(to: url)
+        chmod(url.path, 0o600)
+        XCTAssertThrowsError(try stored()) { XCTAssertEqual($0 as? MinibrainProfileReceipt.Failure, .unreadable(url.path)) }
     }
 
     func testReceiptMustBeOnePrivateRegularFile() throws {

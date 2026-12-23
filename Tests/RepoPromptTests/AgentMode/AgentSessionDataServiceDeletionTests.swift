@@ -1,6 +1,7 @@
 import Foundation
 import RepoPromptAgentRuntime
 @testable import RepoPromptApp
+import RepoPromptDomainRuntime
 import XCTest
 
 final class AgentSessionDataServiceDeletionTests: XCTestCase {
@@ -1700,6 +1701,117 @@ final class AgentSessionMetadataCommitTests: XCTestCase {
         if let expectedItemCount {
             XCTAssertEqual(diskRecord?.itemCount, expectedItemCount, file: file, line: line)
             XCTAssertEqual(diskRecord?.lastUserMessageAt, expectedLastUserMessageAt, file: file, line: line)
+        }
+    }
+}
+
+/// Conversations keep their IDs when a RepoPrompt CE profile is copied. The rights that one had over
+/// another must not come along.
+@MainActor
+final class MinibrainImportedConversationAuthorityTests: XCTestCase {
+    private let (workspace, parent, child, lane) = (UUID(), UUID(), UUID(), UUID())
+    private var fixture: ImportFixture!
+
+    override func setUp() async throws {
+        fixture = try ImportFixture()
+        let directory = fixture.directory("Work", workspace)
+        try fixture.catalog([(workspace, fixture.workspace("Work", workspace))])
+        try fixture.session(parent, in: directory, workspace: workspace)
+        let origin = parent.uuidString
+        try fixture.session(child, in: directory, workspace: workspace, [
+            "parentSessionID": origin, "ownedSubagentOf": origin, "organizationalParentID": origin, "isMCPOriginated": true
+        ])
+        try fixture.session(lane, in: directory, workspace: workspace, ["createdByOverseerSessionID": origin])
+        try fixture.publish()
+    }
+
+    override func tearDown() async throws {
+        try fixture.remove()
+    }
+
+    private func model(_ folder: URL) -> WorkspaceModel {
+        WorkspaceModel(id: workspace, name: "Work", repoPaths: [], customStoragePath: folder)
+    }
+
+    /// Which of the parent's requests to `record` are granted. No link is involved.
+    private func granted(_ record: AgentSessionMetadataRecord) async -> Set<String> {
+        let caller = DomainAgentSessionCallerIdentity.agentSession(parent)
+        let provenance = DomainAgentSessionTargetProvenance.known(
+            targetSessionID: record.id, parentSessionID: record.agentSessionMeta().parentSessionID
+        )
+        var granted = Set<String>()
+        for operation in [DomainAgentSessionTargetOperation.runSteer, .runCancel, .runRespond, .manageResume, .manageStop, .manageGetLog] {
+            if (try? AgentSessionTargetOperationGuard.require(operation: operation, caller: caller, provenance: provenance, reference: "x")) != nil {
+                granted.insert(operation.rawValue)
+            }
+        }
+        let worktree = try? await AgentSessionTargetOperationGuard.requireWorktreeBindingAuthority(
+            targetSessionID: record.id, caller: caller, resolveObserverEndpoint: { nil }, resolveTargetProvenance: { _ in provenance },
+            hasManageGrant: { _, _ in nil }
+        )
+        if worktree != nil { granted.insert("worktree") }
+        let placement = DelegationSessionProvenance(
+            sessionID: record.id, workspaceID: record.workspaceID, parentSessionID: record.parentSessionID,
+            createdByOverseerSessionID: record.createdByOverseerSessionID, organizationalParentID: record.organizationalParentID, isLive: false
+        )
+        if placement.effectiveOrganizationalParentID != nil { granted.insert("tree") }
+        if record.createdByOverseerSessionID == parent { granted.insert("creator") }
+        return granted
+    }
+
+    func testFormerParentHasNoRightsBeforeOrAfterTheIndexIsRebuilt() async throws {
+        let previous = OverseerGlobalAutoApprove.isEnabled
+        defer { OverseerGlobalAutoApprove.isEnabled = previous }
+        OverseerGlobalAutoApprove.isEnabled = { false }
+
+        let source = model(fixture.directory("Work", workspace))
+        let original = try await AgentSessionDataService().metadataRecordForSessionID(child, for: source)
+        let originalRights = try await granted(XCTUnwrap(original))
+        XCTAssertEqual(originalRights, [
+            "agent_run.steer", "agent_run.cancel", "agent_run.respond", "agent_manage.resume_session", "agent_manage.stop_session",
+            "agent_manage.get_log", "worktree", "tree"
+        ], "The original keeps its parent")
+        let originalLane = try await AgentSessionDataService().metadataRecordForSessionID(lane, for: source)
+        let originalLaneRights = try await granted(XCTUnwrap(originalLane))
+        XCTAssertEqual(originalLaneRights, ["tree", "creator"])
+
+        let copy = model(fixture.imported("Work", workspace))
+        let service = AgentSessionDataService()
+        for id in [child, lane] {
+            let record = try await service.metadataRecordForSessionID(id, for: copy)
+            let rights = try await granted(XCTUnwrap(record))
+            XCTAssertEqual(rights, [], "Before there is an index")
+        }
+        for service in [service, AgentSessionDataService()] {
+            let records = try await service.metadataRecords(for: copy)
+            XCTAssertEqual(Set(records.map(\.id)), [parent, child, lane])
+            for record in records where record.id != parent {
+                let rights = await granted(record)
+                XCTAssertEqual(rights, [])
+            }
+            XCTAssertEqual(records.first { $0.id == child }?.isMCPOriginated, true, "A former subagent is not taken for the user's own chat")
+        }
+    }
+
+    func testFormerOwnerHasNothingToCleanUp() async throws {
+        func candidates(_ folder: URL, _ service: AgentSessionDataService) async throws -> [UUID] {
+            let header = try await service.ownedSubagentHeader(sessionID: child, ownerID: parent, workspace: model(folder))
+            let found = try await service.ownedSubagentCensus(ownerID: parent, workspace: model(folder), checkBudget: {})
+            XCTAssertEqual(header.map { [$0.id] } ?? [], found)
+            return found
+        }
+        let before = try await candidates(fixture.directory("Work", workspace), AgentSessionDataService())
+        XCTAssertEqual(before, [child], "The original keeps its owner")
+
+        let copy = fixture.imported("Work", workspace)
+        let service = AgentSessionDataService()
+        let unindexed = try await candidates(copy, service)
+        XCTAssertEqual(unindexed, [])
+        _ = try await service.metadataRecords(for: model(copy))
+        XCTAssertTrue(fixture.exists(copy.appendingPathComponent("AgentSessions/AgentSessionIndex.json")))
+        for service in [service, AgentSessionDataService()] {
+            let rebuilt = try await candidates(copy, service)
+            XCTAssertEqual(rebuilt, [])
         }
     }
 }

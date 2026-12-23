@@ -16,7 +16,8 @@ public final class DebugProfileAccessLease: @unchecked Sendable {
         }
     }
 
-    private let descriptor: Int32
+    private let lock = NSLock()
+    private var descriptor: Int32?
     private init(descriptor: Int32) {
         self.descriptor = descriptor
     }
@@ -49,14 +50,41 @@ public final class DebugProfileAccessLease: @unchecked Sendable {
 
     /// Called before app stores open; keep admission without excluding other writers.
     public func allowWriters() throws {
-        while flock(descriptor, LOCK_SH | LOCK_NB) != 0 {
-            if errno == EINTR { continue }
-            throw Failure.unsafeLock
+        try lock.withLock {
+            guard let descriptor else { throw Failure.unsafeLock }
+            while flock(descriptor, LOCK_SH | LOCK_NB) != 0 {
+                if errno == EINTR { continue }
+                throw Failure.unsafeLock
+            }
         }
     }
 
-    deinit {
-        flock(descriptor, LOCK_UN)
-        close(descriptor)
+    /// Proves that this still is exclusive admission to `locations`. The lock file may have been removed
+    /// or replaced since, and a lock on a file that nobody else can find excludes nobody.
+    public func requireExclusive(over locations: AppProfileLocations) throws {
+        let path = locations.applicationSupportRoot.deletingLastPathComponent()
+            .appendingPathComponent(locations.identity.debugSeedLockFileName).path
+        try lock.withLock {
+            var held = stat(), named = stat()
+            guard let descriptor, fstat(descriptor, &held) == 0, lstat(path, &named) == 0, held.st_mode & S_IFMT == S_IFREG,
+                  held.st_dev == named.st_dev, held.st_ino == named.st_ino, held.st_nlink == 1
+            else { throw Failure.unsafeLock }
+            while flock(descriptor, LOCK_EX | LOCK_NB) != 0 {
+                if errno == EINTR { continue }
+                throw Failure.unsafeLock
+            }
+        }
     }
+
+    /// Gives the profile up now, even if finished work still holds a reference.
+    public func release() {
+        lock.withLock {
+            guard let descriptor else { return }
+            flock(descriptor, LOCK_UN)
+            close(descriptor)
+            self.descriptor = nil
+        }
+    }
+
+    deinit { release() }
 }
