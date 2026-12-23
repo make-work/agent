@@ -46,42 +46,6 @@ enum CodexHookApprovalWorkspaceSetting: CaseIterable, Hashable {
     }
 }
 
-struct OperatorPresenceSettingsSection: View {
-    @AppStorage(SettingKeys.agentModeOperatorPresenceEnabled) private(set) var enabled = false
-    @AppStorage(SettingKeys.agentModeOperatorPresenceAutoHereOnFocus) private(set) var autoHereOnFocus = false
-    @AppStorage(OperatorPresencePreferences.scopeKey) private var scope = OperatorPresencePreferences.Scope.overseersAndOptedIn
-    @AppStorage(OperatorPresencePreferences.inactivityKey) private var storedMinutes = OperatorPresencePreferences.defaultInactivityMinutes
-    @AppStorage(OperatorPresencePreferences.announcesAwayKey) private(set) var announcesAway = false
-
-    var body: some View {
-        SettingSection(
-            title: "Operator Presence",
-            description: "Tell participating agents whether you are Here or Away. Presence is information only. It never approves, answers or interrupts anything, and it resets when RepoPrompt quits."
-        ) {
-            Toggle("Enable Operator Presence", isOn: $enabled)
-            Group {
-                Picker("Presence-aware chats", selection: $scope) {
-                    Text("Overseers + opted-in chats").tag(OperatorPresencePreferences.Scope.overseersAndOptedIn)
-                    Text("Opted-in chats only").tag(OperatorPresencePreferences.Scope.optedInOnly)
-                }
-                Picker("Set Away after inactivity", selection: Binding(
-                    get: { OperatorPresencePreferences.normalizedMinutes(storedMinutes) }, set: { storedMinutes = $0 }
-                )) {
-                    ForEach(OperatorPresenceAnnouncement.inactivityMinutes, id: \.self) { Text("\($0) minutes").tag($0) }
-                    Text("Never").tag(0)
-                }
-                Toggle("Auto-set presence to Here when opening/focusing a window", isOn: $autoHereOnFocus)
-                SettingToggle(
-                    title: "Announce automatic Away changes as messages",
-                    description: "Sends one message to each idle participating chat when inactivity sets it Away. Each message uses a turn. Pause all automatic wakes also pauses these messages.",
-                    isOn: $announcesAway
-                )
-            }
-            .disabled(!enabled)
-        }
-    }
-}
-
 /// Consolidated settings view for Agent Mode — the "Overview" tab.
 ///
 /// Model choices (Oracle, Context Builder Agent, Agent Role Defaults) are now
@@ -95,7 +59,7 @@ struct OperatorPresenceSettingsSection: View {
 /// SEARCH-HELPER: Agent Mode Overview, Agent Mode Behavior, Agent Chats,
 /// Show MCP-created chats, Compose tabs without Agent sessions, Safe Managed summary, Oracle Model summary,
 /// Context Builder summary, Agent Role Defaults summary, CLI provider status,
-/// Direct-Agent Permissions deep link, Sub-Agent Permissions deep link
+/// Direct-Agent Permissions deep link, Sub-Agent Permissions deep link, Operator Presence summary
 ///
 /// Related:
 /// - Agent Models:      /RepoPrompt/Views/Settings/AgentModelsSettingsView.swift
@@ -114,6 +78,8 @@ struct AgentModeGeneralSettingsView: View {
     @State private var subagentPolicyRevision = 0
     @AppStorage(SettingKeys.agentModeShowComposeTabsWithoutAgentSessions)
     private var showComposeTabsWithoutAgentSessions = false
+    @AppStorage(SettingKeys.agentModeOperatorPresenceEnabled) private var operatorPresenceEnabled = false
+    @AppStorage(OperatorPresencePreferences.inactivityKey) private var operatorPresenceMinutes = OperatorPresencePreferences.defaultInactivityMinutes
 
     @State private var handoffInstructionsDraft = ""
     @State private var handoffInstructionsBaseline = ""
@@ -187,10 +153,6 @@ struct AgentModeGeneralSettingsView: View {
                         )
                     )
                 }
-
-                Divider()
-
-                OperatorPresenceSettingsSection()
             }
             .padding(fontPreset.scaledClamped(20, max: 28))
             .frame(maxWidth: .infinity, alignment: .topLeading)
@@ -279,6 +241,13 @@ struct AgentModeGeneralSettingsView: View {
             )
 
             agentWorkflowsLinkRow
+
+            linkRow(
+                icon: SettingsTab.operatorPresence.iconName,
+                title: SettingsTab.operatorPresence.title,
+                detail: "Tell participating agents whether you are Here or Away. Currently: \(OperatorPresenceSettingsView.summary(enabled: operatorPresenceEnabled, storedMinutes: operatorPresenceMinutes)).",
+                tab: .operatorPresence
+            )
 
             agentChatsCard
         }

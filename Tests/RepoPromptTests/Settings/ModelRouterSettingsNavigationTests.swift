@@ -34,9 +34,33 @@ final class ExperimentalSettingsNavigationTests: XCTestCase {
         XCTAssertTrue(SettingsTab.experimental.searchTags.contains("re-prompt"))
         XCTAssertTrue(SettingsTab.experimental.searchTags.contains("computer use"))
         XCTAssertTrue(SettingsTab.experimental.searchTags.contains("code maps"))
-        for term in ["operator presence", "here", "away", "inactivity"] {
-            XCTAssertEqual(SettingsTab.allCases.filter { $0.searchTags.contains(term) }, [.agentMode], term)
+    }
+
+    func testOperatorPresenceIsItsOwnAgentModePage() {
+        XCTAssertEqual(SettingsTab.operatorPresence.title, "Operator Presence")
+        XCTAssertEqual(SettingsTab.operatorPresence.section, .agentMode)
+        for term in ["operator presence", "here", "away", "inactivity", "i'm back", "i'm away", "presence-aware chats"] {
+            XCTAssertEqual(SettingsTab.allCases.filter { $0.searchTags.contains(term) }, [.operatorPresence], term)
         }
+    }
+
+    func testSidebarListsEveryPageOnceInItsOwnSection() {
+        for section in SettingsView.sidebarSectionOrder {
+            for tab in SettingsView.tabs(in: section) {
+                XCTAssertEqual(tab.section, section, tab.rawValue)
+            }
+        }
+        let listed = SettingsView.sidebarSectionOrder.flatMap(SettingsView.tabs(in:))
+        XCTAssertEqual(listed.count, Set(listed).count)
+        XCTAssertEqual(Set(SettingsTab.allCases).subtracting(listed), [.copyPresets, .chatPresets])
+    }
+
+    func testOperatorPresenceOverviewSummaryFollowsStoredPreferences() {
+        let summary = OperatorPresenceSettingsView.summary
+        XCTAssertEqual(summary(false, 10), "Off")
+        XCTAssertEqual(summary(true, 10), "On · Away after 10 minutes of inactivity")
+        XCTAssertEqual(summary(true, 0), "On · Never set Away for inactivity")
+        XCTAssertEqual(summary(true, 7), "On · Away after 25 minutes of inactivity", "An unsupported value uses the default")
     }
 
     func testOperatorPresencePreferencesAreClosedAndNeverReplaceUnreadableChatModes() throws {
@@ -71,26 +95,33 @@ final class ExperimentalSettingsNavigationTests: XCTestCase {
         let defaults = UserDefaults.standard
         let enabledKey = "agentModeOperatorPresenceEnabled"
         let focusKey = "agentModeOperatorPresenceAutoHereOnFocus"
-        let previousEnabled = defaults.object(forKey: enabledKey)
-        let previousFocus = defaults.object(forKey: focusKey)
-        defer {
-            defaults.set(previousEnabled, forKey: enabledKey)
-            defaults.set(previousFocus, forKey: focusKey)
-        }
+        let scopeKey = "agentModeOperatorPresenceScope"
+        let inactivityKey = "agentModeOperatorPresenceInactivityMinutes"
+        let announceKey = "agentModeOperatorPresenceAnnounceAutomaticAway"
+        let previous = [enabledKey, focusKey, scopeKey, inactivityKey, announceKey].map { ($0, defaults.object(forKey: $0)) }
+        defer { previous.forEach { defaults.set($1, forKey: $0) } }
 
-        defaults.removeObject(forKey: enabledKey)
-        defaults.removeObject(forKey: focusKey)
-        let fresh = OperatorPresenceSettingsSection()
+        previous.forEach { defaults.removeObject(forKey: $0.0) }
+        let fresh = OperatorPresenceSettingsView()
         XCTAssertFalse(fresh.enabled)
         XCTAssertFalse(fresh.autoHereOnFocus)
+        XCTAssertEqual(fresh.scope, .overseersAndOptedIn)
+        XCTAssertEqual(fresh.storedMinutes, 25)
+        XCTAssertFalse(fresh.announcesAway)
         XCTAssertFalse(WindowOperatorPresence.enabled)
 
         defaults.set(true, forKey: focusKey)
-        let disabled = OperatorPresenceSettingsSection()
-        XCTAssertTrue(disabled.autoHereOnFocus, "Disabling presence must retain the focus preference")
+        defaults.set("optedInOnly", forKey: scopeKey)
+        defaults.set(10, forKey: inactivityKey)
+        defaults.set(true, forKey: announceKey)
+        let disabled = OperatorPresenceSettingsView()
+        XCTAssertTrue(disabled.autoHereOnFocus, "Disabling presence must retain the other preferences")
+        XCTAssertEqual(disabled.scope, .optedInOnly)
+        XCTAssertEqual(disabled.storedMinutes, 10)
+        XCTAssertTrue(disabled.announcesAway)
         XCTAssertFalse(disabled.enabled)
         defaults.set(true, forKey: enabledKey)
-        XCTAssertTrue(OperatorPresenceSettingsSection().enabled)
+        XCTAssertTrue(OperatorPresenceSettingsView().enabled)
         XCTAssertTrue(WindowOperatorPresence.enabled)
     }
 }
