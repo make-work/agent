@@ -5624,6 +5624,107 @@ import XCTest
             }
         }
 
+        func testClassificationRetryYieldsToNewerScopedCheck() async throws {
+            try await Fixture.run { f in
+                let manager = f.makeManager()
+                let (_, older) = try await prepareRestoreClassificationRace(f, manager: manager, initiallyPending: false)
+                let newerEntered = Signal("newer scoped check owns classification")
+                let newerGate = f.makeGate()
+                var newer: Task<WorkspaceManagerViewModel.AuthorityConsolidatedRestoreClassification, Never>?
+                var snapshots = 0
+                manager.beforeAuthorityRestoreSavedReadForTesting = { id in
+                    if id == Fixture.requestedID {
+                        await newerGate.wait { newerEntered.fire() }
+                    } else if id == older.id, snapshots == 1 {
+                        do {
+                            try await self.publishEditDuringRestoreClassification(
+                                f, manager: manager, workspaceID: Fixture.requestedID, sequenceOnly: false
+                            ) { $0.currentPromptText = "Unrelated edit" }
+                        } catch {
+                            XCTFail("unrelated edit failed: \(error)")
+                        }
+                    }
+                }
+                manager.afterAuthorityRestoreSnapshotForTesting = { id in
+                    guard id == older.id else { return }
+                    snapshots += 1
+                    guard snapshots == 2 else { return }
+                    newer = f.startOwned {
+                        await manager.refreshAuthorityConsolidatedRestoreClassification(workspaceID: Fixture.requestedID)
+                    }
+                    do {
+                        try await f.wait(newerEntered)
+                    } catch {
+                        XCTFail("newer check never started: \(error)")
+                    }
+                }
+                let olderResult = await manager.refreshAuthorityConsolidatedRestoreClassification(workspaceID: older.id)
+                newerGate.release()
+                let newerResult = try await XCTUnwrap(newer).value
+                guard case .clear = newerResult else {
+                    return XCTFail("the older retry revoked the newer check: \(newerResult)")
+                }
+                guard case .stale = olderResult else {
+                    return XCTFail("the older retry did not yield: \(olderResult)")
+                }
+                let settled = await manager.refreshAuthorityConsolidatedRestoreClassification(workspaceID: older.id)
+                guard case .clear = settled else { return XCTFail("the yielded check did not recover: \(settled)") }
+            }
+        }
+
+        func testClassificationRetryRereadsSavedFileWhenEarlierReadIsNoLongerProven() async throws {
+            enum Change: CaseIterable { case replacedWithMarked, deleted, newerCheckRecordedGuard }
+            for change in Change.allCases {
+                try await Fixture.run { f in
+                    let manager = f.makeManager()
+                    let (_, target) = try await prepareRestoreClassificationRace(f, manager: manager, initiallyPending: false)
+                    var reads = 0
+                    var snapshots = 0
+                    manager.beforeAuthorityRestoreSavedReadForTesting = { id in
+                        guard id == target.id else { return }
+                        reads += 1
+                        guard reads == 1 else { return }
+                        do {
+                            try await self.publishEditDuringRestoreClassification(
+                                f, manager: manager, workspaceID: Fixture.requestedID, sequenceOnly: true
+                            ) { $0.currentPromptText = "Unrelated edit" }
+                        } catch {
+                            XCTFail("unrelated edit failed: \(error)")
+                        }
+                    }
+                    manager.afterAuthorityRestoreSnapshotForTesting = { id in
+                        guard id == target.id else { return }
+                        snapshots += 1
+                        guard snapshots == 2 else { return }
+                        do {
+                            // The authority's in-memory record stays identical through each change.
+                            switch change {
+                            case .replacedWithMarked:
+                                var marked = target
+                                marked.consolidatedIntoWorkspaceID = Fixture.requestedID
+                                try f.writeDocument(marked)
+                            case .deleted:
+                                try FileManager.default.removeItem(at: f.workspaceURL(for: target))
+                            case .newerCheckRecordedGuard:
+                                manager.authorityIncompleteConsolidatedRestoreIDs.insert(target.id)
+                            }
+                        } catch {
+                            XCTFail("\(change) failed: \(error)")
+                        }
+                    }
+                    let classification = await manager.refreshAuthorityConsolidatedRestoreClassification(workspaceID: target.id)
+                    switch (change, classification) {
+                    case (.replacedWithMarked, .incomplete), (.deleted, .unavailable), (.newerCheckRecordedGuard, .clear):
+                        break
+                    default:
+                        XCTFail("\(change) resolved to \(classification)")
+                    }
+                    XCTAssertEqual(reads, 2, "\(change) requires a fresh read")
+                    XCTAssertEqual(manager.pendingConsolidatedRestoreIDs.contains(target.id), change != .newerCheckRecordedGuard)
+                }
+            }
+        }
+
         func testScopedUnknownResultRevokesOlderBulkSavedClassification() async throws {
             for inventoryPath in [false, true] {
                 for missingRecord in [false, true] {
@@ -9347,6 +9448,7 @@ import XCTest
                 manager.setWorkspaceSwitchRecoveryWillBeginHandlerForTesting(nil)
                 manager.setCatalogRecordDecodeFailureForTesting(nil)
                 manager.beforeAuthorityRestoreSavedReadForTesting = nil
+                manager.afterAuthorityRestoreSnapshotForTesting = nil
                 manager.beforeFailedSaveCatalogApplicationForTesting = nil
                 for id in manager.pendingConsolidatedRestoreIDs {
                     manager.setActiveConsolidatedRestoreProtectionForTesting(id, isProtected: false)
