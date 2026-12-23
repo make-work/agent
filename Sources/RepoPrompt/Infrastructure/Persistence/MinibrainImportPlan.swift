@@ -38,6 +38,8 @@ struct MinibrainImportPlan {
         let name: String
         let isSystem: Bool
         let isHidden: Bool
+        /// Kept only for recovery, beside the workspace it was merged into. Both can hold the same conversations.
+        let isConsolidated: Bool
         let fileURL: URL
         let tree: MinibrainSourceTree
         /// The workspace directory within `tree`.
@@ -153,10 +155,13 @@ enum MinibrainImportFailure: Error, Equatable, LocalizedError {
 extension MinibrainImportPlanBuilder {
     /// Workspaces on a disk that is not connected look the same as deleted ones.
     static func requireMounted(_ folder: URL) throws {
-        let components = folder.pathComponents
-        guard components.count > 2, components[1] == "Volumes" else { return }
-        let volume = "/Volumes/" + components[2]
+        guard let volume = volume(of: folder) else { return }
         guard FileManager.default.fileExists(atPath: volume) else { throw MinibrainSourceTree.Failure.missing(volume) }
+    }
+
+    static func volume(of folder: URL) -> String? {
+        let components = folder.pathComponents
+        return components.count > 2 && components[1] == "Volumes" ? "/Volumes/" + components[2] : nil
     }
 
     static func contains(_ folder: URL, _ url: URL) -> Bool {

@@ -24,8 +24,6 @@ struct MinibrainImportPlanBuilder {
     private var files: [MinibrainImportPlan.File] = []
     private var omissions: [MinibrainImportReport.Omission] = []
     private var destinations = Set<String>()
-    private var conversations = Set<UUID>()
-    private var chats = Set<UUID>()
     private var customFolder: URL?
 
     init(
@@ -72,7 +70,7 @@ struct MinibrainImportPlanBuilder {
             if Self.contains(state.root, directory) { continue }
             outside[directory] = customFolder.flatMap { Self.contains($0, directory) ? $0 : nil } ?? directory
         }
-        let unconfirmed = Set(outside.values).subtracting(source.confirmedFolders)
+        let unconfirmed = Set(outside.values).subtracting(source.confirmedFolders).filter { !isGone($0) }
         guard unconfirmed.isEmpty else { return .needsConfirmation(unconfirmed.sorted { $0.path < $1.path }) }
         for folder in Set(outside.values) {
             try requireSeparate(folder)
@@ -154,6 +152,7 @@ struct MinibrainImportPlanBuilder {
         let name = DomainWorkspaceStoragePath.directoryName(name: document.metadata.name, id: id)
         return .init(
             id: id, name: document.metadata.name, isSystem: document.metadata.isSystemWorkspace, isHidden: document.metadata.isHiddenInMenus,
+            isConsolidated: document.metadata.consolidatedIntoWorkspaceID != nil,
             fileURL: url, tree: tree, directory: directory, destinationName: name, journal: journal?.path
         )
     }
@@ -172,7 +171,6 @@ struct MinibrainImportPlanBuilder {
             case "AgentSessions":
                 for entry in try tree.names(in: path) {
                     if let id = Self.identifier(entry, prefix: "AgentSession-") {
-                        guard conversations.insert(id).inserted else { throw MinibrainImportFailure.conflicting(tree.path(path + "/" + entry)) }
                         try add(tree, path + "/" + entry, to: "\(target)/\(name)/AgentSession-\(id.uuidString).json", .session(id, workspace: index))
                     } else if entry == "attachments" {
                         try addDirectory(tree, path + "/" + entry, to: "\(target)/\(name)/\(entry)")
@@ -186,7 +184,6 @@ struct MinibrainImportPlanBuilder {
                         omit("\(target)/\(name)/\(entry)", .unrecognized)
                         continue
                     }
-                    guard chats.insert(id).inserted else { throw MinibrainImportFailure.conflicting(tree.path(path + "/" + entry)) }
                     try add(tree, path + "/" + entry, to: "\(target)/\(name)/ChatSession-\(id.uuidString).json", .chat(id, workspace: index))
                 }
             case "agent_attachments": try addDirectory(tree, path, to: target + "/" + name)
@@ -302,6 +299,12 @@ struct MinibrainImportPlanBuilder {
         let tree = MinibrainSourceTree(root: root, fileFlags: fileFlags, checkCancellation: checkCancellation)
         trees[root] = tree
         return tree
+    }
+
+    /// Whether nothing remains to ask the user about. On another disk, or if in doubt, the folder may
+    /// only be out of reach. The tree remembers the absence, so a folder that comes back stops the import.
+    private mutating func isGone(_ folder: URL) -> Bool {
+        Self.volume(of: folder) == nil && (try? tree(folder).exists("")) == false
     }
 
     /// A source may not contain, or lie in, anything this app writes.

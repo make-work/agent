@@ -208,7 +208,8 @@ struct MinibrainProfileImporter {
                             file.tree.read(file.source), id: id, workspaceID: owner,
                             workspaceLostFolders: lostFolders.contains(position), blockedReason: blockedReason
                         )
-                        sessions[id] = (owner, result.name)
+                        // Former links name no workspace, and a consolidated one cannot be opened through a link.
+                        if sessions[id] == nil || !plan.workspaces[position].isConsolidated { sessions[id] = (owner, result.name) }
                         report.counts.conversations += 1
                         if result.isBlocked { report.counts.blockedConversations += 1 }
                         report.omissions += attachments.takeMissing().map { .init(item: file.destination + ": " + $0, reason: .attachmentUnavailable) }
