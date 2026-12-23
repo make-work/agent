@@ -35,6 +35,14 @@ class ProtocolCompatibilityTests(unittest.TestCase):
             self.assertEqual(conductor.compatible_daemon_status_or_stop_idle_mismatch(mock.Mock()), (None, None))
         self.assertEqual(request.call_args_list[1].args[1], {"type": "stop", "force": False})
 
+    def test_product_choice_reaches_the_daemon_or_replaces_it(self) -> None:
+        # A protocol 18 daemon drops the variable without a word and builds RepoPrompt CE instead.
+        self.assertGreater(conductor.PROTOCOL_VERSION, 18)
+        with mock.patch.dict(os.environ, {"MAKEWORK_PRODUCT": "minibrain-agent"}):
+            sent = conductor.OperationRegistry.client_env_snapshot()
+        received = conductor.OperationRegistry._request_env_snapshot({"env": sent})
+        self.assertEqual(received.get("MAKEWORK_PRODUCT"), "minibrain-agent")
+
 
 def make_job(log_path: Path = Path("/tmp/ticket-1.log"), **overrides: object) -> conductor.Job:
     fields = dict(
