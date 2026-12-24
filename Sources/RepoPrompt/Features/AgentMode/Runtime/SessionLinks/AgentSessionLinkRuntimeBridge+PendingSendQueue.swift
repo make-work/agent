@@ -460,7 +460,7 @@ extension AgentSessionLinkRuntimeBridge {
                 assertionFailure("A queued send cannot produce a compaction-only outcome.")
                 clear(.failed(failure))
             case .managementRevoked, .targetAwaitingInteraction, .targetBusy, .targetStopped,
-                 .steerUnavailable, .steerNotAccepted, .steerImageUnreadable, .steerUnconfirmed:
+                 .steerUnavailable, .steerNotAccepted, .steerUnconfirmed:
                 // Steer-only outcomes: a queued `send` never produces them. Settle rather than loop.
                 clear(.failed(failure))
             case .endpointClaim:

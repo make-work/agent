@@ -249,8 +249,8 @@ extension AgentSessionLinkExecutionRuntime {
                 deliveryState: state,
                 resultingRunState: resultingRunState.rawValue
             ))
-        case let .notAccepted(_, failure):
-            return .blocked(failure)
+        case .notAccepted:
+            return .blocked(.steerNotAccepted)
         case .unconfirmed:
             return .blocked(.steerUnconfirmed)
         }

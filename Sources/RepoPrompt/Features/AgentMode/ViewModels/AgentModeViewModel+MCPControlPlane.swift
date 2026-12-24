@@ -1435,7 +1435,7 @@ extension AgentModeViewModel {
             )
             switch outcome {
             case .delivered, nil: return delivery
-            case let .notAccepted(message, _), let .unconfirmed(message): throw MCPError.invalidParams(message)
+            case let .notAccepted(message), let .unconfirmed(message): throw MCPError.invalidParams(message)
             }
         }
     }

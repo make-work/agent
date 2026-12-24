@@ -2916,7 +2916,7 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
         }
     }
 
-    func testManagedSteerRefusedForMissingImageSaysWhyAndWhenToRetry() async throws {
+    func testManagedSteerRefusedForMissingImageIsNeitherLostNorRepeated() async throws {
         let fixture = try await makeRealFixture(providerID: .openCode, extraEnv: ["ACP_TEST_IMAGE_INPUT": "1"])
         let vm = fixture.viewModel
         let session = fixture.session
@@ -2927,7 +2927,7 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
         try FileManager.default.removeItem(atPath: path(of: image))
 
         let outcome = await managedSteer(fixture, "Managed direction")
-        XCTAssertEqual(outcome, .blocked(.steerImageUnreadable))
+        XCTAssertEqual(outcome, .blocked(.steerNotAccepted))
         XCTAssertEqual(session.runState, .running)
         XCTAssertFalse(session.items.contains { $0.text == "Managed direction" })
         XCTAssertTrue(session.draftText.isEmpty)
@@ -3140,6 +3140,28 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
             let prompt = try await fixture.scheduler.waitForPrompt(2)
             XCTAssertTrue(prompt.text.contains("Stop that"))
             fixture.scheduler.complete(2, stopReason: "end_turn")
+        }
+
+        func testApprovalLeftUnansweredByAnEarlierTurnDoesNotHoldSteers() async throws {
+            let fixture = try await makeRealFixture(providerID: .openCode)
+            let vm = fixture.viewModel
+            let session = fixture.session
+            let tabID = session.tabID
+            vm.submitUserTurn(text: "Start working", tabID: tabID)
+            _ = try await fixture.scheduler.waitForPrompt(1)
+            try await showApproval(fixture, prompt: 1)
+            let controller = try XCTUnwrap(session.acpController)
+            fixture.scheduler.complete(1, stopReason: "end_turn")
+            try await AsyncTestWait.waitUntil("the first turn completes", timeout: 4.0) { session.runState == .completed }
+
+            vm.submitUserTurn(text: "Next task", tabID: tabID)
+            _ = try await fixture.scheduler.waitForPrompt(2)
+            XCTAssertTrue(session.acpController === controller)
+            vm.submitUserTurn(text: "Change course", tabID: tabID)
+            try await fixture.scheduler.waitForCancel(1)
+            let prompt = try await fixture.scheduler.waitForPrompt(3)
+            XCTAssertTrue(prompt.text.contains("Change course"))
+            fixture.scheduler.complete(3, stopReason: "end_turn")
         }
 
         /// Return after an approval interrupts, and takes the older waiting message with it. A later approval holds both.
