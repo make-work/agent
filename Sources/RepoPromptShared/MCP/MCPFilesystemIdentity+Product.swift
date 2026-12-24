@@ -117,6 +117,14 @@ public extension MCPFilesystemIdentity {
         }
     }
 
+    /// Whether agents may change their own wake settings until the user chooses otherwise.
+    var allowsSelfWakeConfigurationByDefault: Bool {
+        switch product {
+        case .repoPromptCE: false
+        case .minibrainAgent: true
+        }
+    }
+
     /// State, relative to Application Support, that this profile may never open or contain.
     var protectedStateRelativePaths: [String] {
         switch product {
