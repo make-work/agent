@@ -114,20 +114,9 @@ extension AgentModeViewModel {
               !onlyIfDefaultName || (tab.hasDefaultName && tab.name != validatedName),
               promptManager.renameComposeTab(target.tabID, to: validatedName)
         else { return false }
-        guard let identitySessionID = target.identity?.sessionID, let session else { return true }
-        if var entry = ownerValidatedSessionIndex[identitySessionID] {
-            entry.name = validatedName
-            applyLocalSessionIndexUpsert(entry)
+        if let identitySessionID = target.identity?.sessionID {
+            saveRenamedSession(identitySessionID, tabID: target.tabID, name: validatedName, source: "renameSession.lifecycleAuthority")
         }
-        session.isDirty = true
-        persistenceRuntime.scheduleSave(for: target.tabID)
-        mcpRuntime.handleObservedMCPStateChange(for: session)
-        codexCoordinator.scheduleCodexThreadNameSyncIfPossible(
-            for: session,
-            name: validatedName,
-            explicitThreadID: session.codexConversationID,
-            source: "renameSession.lifecycleAuthority"
-        )
         return true
     }
 
@@ -136,40 +125,52 @@ extension AgentModeViewModel {
         let validatedName = AgentSession.validatedName(newName)
         guard !validatedName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
 
-        promptManager?.renameComposeTab(tabID, to: validatedName)
+        // A tab that refuses the new name must not leave its chat's file with a different one.
+        guard promptManager?.renameComposeTab(tabID, to: validatedName) != false else { return }
 
         guard let sessionID = boundSessionID(for: tabID) else { return }
+        if let session = sessions[tabID], session.activeAgentSessionID == nil {
+            _ = installPersistentSessionBindingUpdatingInferredWorkspace(
+                sessionID: sessionID,
+                on: session,
+                invalidateAsyncWork: true
+            )
+        }
+        saveRenamedSession(sessionID, tabID: tabID, name: validatedName, source: "renameSession")
+    }
+
+    /// Every chat rename ends here, after its tab has the new name. While a chat is open anywhere,
+    /// only its owner writes the file; rewriting it from here could replace newer messages.
+    private func saveRenamedSession(_ sessionID: UUID, tabID: UUID, name: String, source: String) {
         if var entry = ownerValidatedSessionIndex[sessionID] {
-            entry.name = validatedName
+            entry.name = name
             applyLocalSessionIndexUpsert(entry)
         }
-
-        if let session = sessions[tabID] {
-            if session.activeAgentSessionID == nil {
-                _ = installPersistentSessionBindingUpdatingInferredWorkspace(
-                    sessionID: sessionID,
-                    on: session,
-                    invalidateAsyncWork: true
-                )
-            }
-            session.isDirty = true
-            persistenceRuntime.scheduleSave(for: tabID)
-            mcpRuntime.handleObservedMCPStateChange(for: session)
-            codexCoordinator.scheduleCodexThreadNameSyncIfPossible(
-                for: session,
-                name: validatedName,
-                explicitThreadID: session.codexConversationID,
-                source: "renameSession"
-            )
-        } else if let workspace = workspaceManager?.activeWorkspace ?? lastKnownWorkspaceSnapshot {
+        let session = sessions[tabID]
+        let workspace = workspaceManager?.activeWorkspace ?? lastKnownWorkspaceSnapshot
+        switch runtimeSessionStore.resolveWriter(sessionID: sessionID, expectedWorkspaceID: workspace?.id) {
+        case let .unique(writer):
+            writer.scope.executableHost?.workspaceActivation?.renameSavedSession(sessionID, to: name)
+            let owner = writer.scope === runtimeSessionStore ? persistenceRuntime : writer.scope.persistence
+            owner.rename(writer.session, to: name)
+        case .unavailable(.absent) where session == nil:
+            guard let workspace else { return }
             Task { [dataService] in
-                try? await dataService.renameAgentSession(
-                    id: sessionID,
-                    to: validatedName,
-                    for: workspace
-                )
+                try? await dataService.renameAgentSession(id: sessionID, to: name, for: workspace)
             }
+        case .unavailable, .conflicting:
+            // The owner is changing, or two claim the chat. The tab has the name for the next save.
+            // A copy open here also keeps it, and cannot write until it is the only owner.
+            if let session { persistenceRuntime.rename(session, to: name) }
         }
+        guard let session else { return }
+        mcpRuntime.handleObservedMCPStateChange(for: session)
+        codexCoordinator.scheduleCodexThreadNameSyncIfPossible(
+            for: session,
+            name: name,
+            explicitThreadID: session.codexConversationID,
+            source: source
+        )
     }
 
     func cleanupACPStateForDeletedSession(_ session: TabSession) async {

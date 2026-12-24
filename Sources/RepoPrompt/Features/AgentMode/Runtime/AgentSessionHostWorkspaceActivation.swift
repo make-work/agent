@@ -86,6 +86,12 @@ final class AgentSessionHostWorkspaceActivation {
         return oversightTitle(for: endpoint)
     }
 
+    /// A saved chat running without a window has no tab to read its title from.
+    func renameSavedSession(_ sessionID: UUID, to name: String) {
+        guard savedTarget?.entry.id == sessionID else { return }
+        savedTitle = name
+    }
+
     private(set) var oversightPrimaryRoot: String?
     private(set) var oversightWorkspaceName: String?
     private var oversightWorkingRevision: UInt64?
