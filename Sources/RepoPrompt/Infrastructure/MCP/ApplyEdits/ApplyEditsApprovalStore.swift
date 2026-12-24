@@ -12,11 +12,11 @@ struct ApplyEditsApprovalSnapshot: Equatable {
 actor ApplyEditsApprovalStore: Sendable {
     static let shared = ApplyEditsApprovalStore()
 
-    private static let autoEditKey = "agentModeAutoEditEnabled"
-    private static let autoEditEnabledDefaultsKey = MCPFilesystemIdentity.current.authorityPreferenceKey(autoEditKey)
+    private static let autoEditEnabledDefaultsKey = MCPFilesystemIdentity.current
+        .authorityPreferenceKey(AgentSessionAutoEditPreference.defaultsKey)
 
     nonisolated static func globalDefaultAutoEditEnabled() -> Bool {
-        MCPFilesystemIdentity.current.authorityChoice(autoEditKey, in: .standard, default: true)
+        AgentSessionAutoEditPreference.appDefault()
     }
 
     nonisolated static func setGlobalDefaultAutoEditEnabled(_ enabled: Bool) {

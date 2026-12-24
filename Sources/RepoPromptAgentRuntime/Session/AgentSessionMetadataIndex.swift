@@ -122,6 +122,7 @@ package struct AgentSessionMetadataRecord: Codable, Equatable, Identifiable {
     package var originWorkflowDisplayName: String?
     package var lastRunStartedAt: Date?
     package var autoEditEnabled: Bool
+    package let autoEditSettled = AgentSessionAutoEditPreference.settledMark
     /// Deliberately **not** listed in `lacksTranscriptDerivedFields`: this is session configuration,
     /// not a transcript-derived completeness signal, so a record missing it is not stale.
     package var autoWakeOnOversightUpdates: Bool
@@ -301,6 +302,7 @@ package struct AgentSessionMetadataRecord: Codable, Equatable, Identifiable {
         case originWorkflowDisplayName
         case lastRunStartedAt
         case autoEditEnabled
+        case autoEditSettled
         case autoWakeOnOversightUpdates
         case agentSessionLinkAutoWakeTargetSessionIDs
         case routineWakeIntervalEnabled
@@ -353,7 +355,10 @@ package struct AgentSessionMetadataRecord: Codable, Equatable, Identifiable {
         originWorkflowID = try container.decodeIfPresent(String.self, forKey: .originWorkflowID)
         originWorkflowDisplayName = try container.decodeIfPresent(String.self, forKey: .originWorkflowDisplayName)
         lastRunStartedAt = try container.decodeIfPresent(Date.self, forKey: .lastRunStartedAt)
-        autoEditEnabled = try container.decodeIfPresent(Bool.self, forKey: .autoEditEnabled) ?? true
+        autoEditEnabled = try AgentSessionAutoEditPreference.loaded(
+            container.decodeIfPresent(Bool.self, forKey: .autoEditEnabled) ?? true,
+            isSettled: container.decodeIfPresent(Bool.self, forKey: .autoEditSettled)
+        )
         let wakePreferences = try AgentSessionWakePreferences(from: decoder)
         autoWakeOnOversightUpdates = wakePreferences.autoWakeOnOversightUpdates
         agentSessionLinkAutoWakeTargetSessionIDs = wakePreferences.agentSessionLinkAutoWakeTargetSessionIDs
