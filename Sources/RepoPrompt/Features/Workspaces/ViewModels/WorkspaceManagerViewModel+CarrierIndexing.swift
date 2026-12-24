@@ -276,6 +276,24 @@ extension WorkspaceManagerViewModel {
         return true
     }
 
+    /// Publishes a projection built from the current rows. The indexes update in place when only the
+    /// row at `index` differs; a repair elsewhere is an ordinary assignment and rebuilds them.
+    func publishProjectedWorkspaceRow(_ projection: [WorkspaceModel], at index: Int) {
+        guard projection != workspaces else { return }
+        guard projection.count == workspaces.count,
+              projection[index].id == workspaces[index].id,
+              projection.indices.allSatisfy({ $0 == index || projection[$0] == workspaces[$0] })
+        else {
+            workspaces = projection
+            return
+        }
+        composeTabCarrierPublication = WorkspacePublication(
+            kind: .carriers, index: index, count: workspaces.count,
+            previous: workspaces[index], replacement: projection[index]
+        )
+        workspaces[index] = projection[index]
+    }
+
     /// Selection changes no physical carrier. Preserve the caller's existing optional-ID policy.
     /// As with carrier publication, true acknowledges admission rather than a durable postcondition.
     @discardableResult

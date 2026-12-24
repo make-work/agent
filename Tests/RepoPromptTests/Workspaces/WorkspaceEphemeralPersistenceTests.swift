@@ -2379,22 +2379,23 @@ import XCTest
                     let stash = try XCTUnwrap(restored.stashedTabs.first { $0.tab.id == fixture.restoredTab.id })
                     restored.stashedTabs.removeAll { $0.id == stash.id }
                     restored.composeTabs.append(stash.tab)
-                    // Working and saved events can produce full then metadata receipts. Keep
+                    // The working event replaces the document and the saved event only its revisions. Keep
                     // the actual target adoption evidence before the latest checkpoint advances.
                     let observation = fixture.bridge.projectionObservationStateForTesting
-                    var fullProjectionEvidence: [(revision: UInt64, digest: String)] = []
+                    var projectionEvidence: [(revision: UInt64, digest: String)] = []
                     let projectionToken = fixture.bridge.projectionObservationPublisherForTesting.sink { event in
                         guard case let .applied(checkpoint) = event,
                               checkpoint.runID == observation.runID,
                               checkpoint.generation > observation.generation,
-                              checkpoint.catalogReceipt?.kind == .full,
+                              checkpoint.catalogReceipt?.kind == .full
+                              || checkpoint.application == .row(replacedDocument: true),
                               let projected = manager.workspace(withID: observed.id),
                               projected.composeTabs.map(\.id) == restored.composeTabs.map(\.id),
                               !projected.stashedTabs.contains(where: { $0.tab.id == fixture.restoredTab.id })
                         else { return }
                         let baseline = manager.debugDomainAuthorityBaseline(for: observed.id)
                         if let revision = baseline.revisions?.workingRevision, let digest = baseline.digest {
-                            fullProjectionEvidence.append((revision, digest))
+                            projectionEvidence.append((revision, digest))
                         }
                     }
                     defer { projectionToken.cancel() }
@@ -2413,9 +2414,9 @@ import XCTest
                         afterGeneration: observation.generation, through: catalog.publicationSequence, requireCatalogApplication: true
                     )
                     _ = try XCTUnwrap(checkpoint)
-                    XCTAssertTrue(fullProjectionEvidence.contains {
+                    XCTAssertTrue(projectionEvidence.contains {
                         $0.revision == accepted.revisions.workingRevision && $0.digest == accepted.document.contentDigest
-                    }, "The restored target must have been adopted by an accepted full projection")
+                    }, "The restored target must have been adopted by an accepted projection")
                     XCTAssertEqual(manager.workspace(withID: observed.id)?.composeTabs.map(\.id), restored.composeTabs.map(\.id))
                     XCTAssertEqual(
                         manager.debugStateVersionForWorkspace(observed.id),

@@ -9162,6 +9162,356 @@ import XCTest
             }
         }
 
+        /// Applying one saved row must leave a window exactly as a full pass over the catalog would.
+        func testOneSavedWorkspaceLeavesTheSameWindowAsAFullPass() async throws {
+            enum Change: CaseIterable {
+                case tabAdded, tabArchived, promptEdited, selectionEdited, rootsChanged, activeWorkspace, unsentDraft
+            }
+            for change in Change.allCases {
+                let isActive = change == .activeWorkspace || change == .unsentDraft
+                var seeds = Fixture.standardSeeds
+                let index = try XCTUnwrap(seeds.firstIndex { $0.id == Fixture.aardvarkID })
+                seeds[index].composeTabs.append(ComposeTabState(name: "Second"))
+                if !isActive {
+                    for tab in seeds[index].composeTabs.indices {
+                        seeds[index].composeTabs[tab].activeAgentSessionID = UUID()
+                    }
+                }
+                try await Fixture.run(seeds: seeds) { f in
+                    let (rowWindow, rowManager, _, events) = await f.makeWindowWithHeldInitialProjection()
+                    let (fullWindow, fullManager, _, _) = await f.makeWindowWithHeldInitialProjection()
+                    let draft = ComposeTabState(name: "Unsent draft")
+                    var lifecycle: [[LifecyclePass]] = [[], []]
+                    for (position, window) in [rowWindow, fullWindow].enumerated() {
+                        window.restartDomainWorkspaceProjectionForTesting()
+                        try await f.awaitCatalogProjection(window)
+                        let manager = window.workspaceManager
+                        if change == .unsentDraft {
+                            let current = try XCTUnwrap(manager.workspace(withID: Fixture.aardvarkID))
+                            manager.replaceComposeTabCarriers(
+                                workspaceID: current.id, composeTabs: current.composeTabs + [draft],
+                                stashedTabs: current.stashedTabs
+                            )
+                            manager.recordLocalUnpublishedComposeTab(draft.id, workspaceID: current.id)
+                        }
+                        if isActive {
+                            let active = try XCTUnwrap(manager.workspace(withID: Fixture.aardvarkID))
+                            manager.activeWorkspace = active
+                            window.promptManager.loadComposeTabsFromWorkspace(active, syncPromptText: true)
+                        }
+                        let reconcile = try XCTUnwrap(manager.agentSessionProjectionReconciler)
+                        manager.agentSessionProjectionReconciler = { projected, current, baselines in
+                            let outcome = reconcile(projected, current, baselines)
+                            lifecycle[position].append(LifecyclePass(projected: projected, baselines: baselines, outcome: outcome))
+                            return outcome
+                        }
+                    }
+                    // This window misses the events, so its restart applies the whole catalog.
+                    await fullWindow.joinDomainWorkspaceBridgeForTesting()
+                    lifecycle = [[], []]
+                    let start = events.applications.count
+                    let before = try XCTUnwrap(rowManager.workspace(withID: Fixture.aardvarkID))
+
+                    try await f.savePeerEdit(of: Fixture.aardvarkID) { workspace in
+                        switch change {
+                        case .tabAdded, .unsentDraft:
+                            workspace.composeTabs.append(ComposeTabState(name: "Added", activeAgentSessionID: UUID()))
+                        case .tabArchived:
+                            workspace.stashedTabs.append(StashedTab(tab: workspace.composeTabs.removeLast()))
+                        case .promptEdited, .activeWorkspace:
+                            workspace.composeTabs[1].promptText = "Edited in another window"
+                        case .selectionEdited:
+                            workspace.composeTabs[1].selection = StoredSelection(selectedPaths: ["/peer/README.md"])
+                        case .rootsChanged:
+                            workspace.repoPaths = [f.base.path]
+                        }
+                    }
+                    try await f.awaitCaughtUpWithCatalogBaseline(rowWindow)
+                    fullWindow.restartDomainWorkspaceProjectionForTesting()
+                    let reference = try await f.awaitCatalogProjection(fullWindow)
+                    XCTAssertEqual(reference.catalogReceipt?.kind, .full, "\(change)")
+                    XCTAssertEqual(
+                        Array(events.applications.dropFirst(start)),
+                        [.row(replacedDocument: true), .row(replacedDocument: false)],
+                        "\(change): the save must update one row once"
+                    )
+
+                    let changed = try XCTUnwrap(rowManager.workspace(withID: Fixture.aardvarkID))
+                    XCTAssertEqual(changed.composeTabs.contains { $0.id == draft.id }, change == .unsentDraft, "\(change)")
+                    XCTAssertNotEqual(changed, before, "\(change)")
+
+                    // Manager
+                    XCTAssertEqual(rowManager.workspaces, fullManager.workspaces, "\(change)")
+                    XCTAssertEqual(rowManager.activeWorkspaceID, fullManager.activeWorkspaceID, "\(change)")
+                    XCTAssertEqual(rowManager.activeWorkspaceID, isActive ? Fixture.aardvarkID : nil, "\(change)")
+                    for id in Fixture.standardIDs {
+                        let row = rowManager.debugDomainAuthorityBaseline(for: id)
+                        let full = fullManager.debugDomainAuthorityBaseline(for: id)
+                        XCTAssertEqual(row.revisions, full.revisions, "\(change)")
+                        XCTAssertEqual(row.digest, full.digest, "\(change)")
+                        XCTAssertEqual(row.health, full.health, "\(change)")
+                        let digest = try XCTUnwrap(full.digest)
+                        XCTAssertTrue(rowManager.hasAdoptedFullDocumentBaseline(workspaceID: id, contentDigest: digest), "\(change)")
+                        XCTAssertTrue(fullManager.hasAdoptedFullDocumentBaseline(workspaceID: id, contentDigest: digest), "\(change)")
+                        let rowRoots = rowManager.canonicalRootStateByWorkspaceID[id]
+                        let fullRoots = fullManager.canonicalRootStateByWorkspaceID[id]
+                        XCTAssertEqual(rowRoots?.repoPaths, fullRoots?.repoPaths, "\(change)")
+                        XCTAssertEqual(rowRoots?.manifest, fullRoots?.manifest, "\(change)")
+                        XCTAssertEqual(rowRoots?.revisions, fullRoots?.revisions, "\(change)")
+                    }
+                    XCTAssertEqual(rowWindow.promptManager.currentComposeTabs, fullWindow.promptManager.currentComposeTabs, "\(change)")
+                    XCTAssertEqual(rowWindow.promptManager.activeComposeTabID, fullWindow.promptManager.activeComposeTabID, "\(change)")
+
+                    // Lifecycle
+                    XCTAssertEqual(lifecycle[0].count, 1, "\(change)")
+                    XCTAssertEqual(lifecycle[0].last, lifecycle[1].last, "\(change)")
+
+                    // Chooser: only the catalog stamp may differ, because one row certifies no catalog.
+                    guard case let .ready(rowRows, rowRefresh) = rowManager.workspaceChooserPresentation,
+                          case let .ready(fullRows, fullRefresh) = fullManager.workspaceChooserPresentation
+                    else { return XCTFail("\(change): both choosers must be ready") }
+                    XCTAssertEqual(rowRows.workspaces, fullRows.workspaces, "\(change)")
+                    XCTAssertEqual(rowRefresh, fullRefresh, "\(change)")
+
+                    // Session index
+                    XCTAssertEqual(SessionIndex(rowManager), SessionIndex(fullManager), "\(change)")
+                }
+            }
+        }
+
+        private struct LifecyclePass: Equatable {
+            let projected: [WorkspaceModel]
+            let baselines: [UUID: AgentSessionLifecycleAuthority.ProjectionRepairBaseline]
+            let outcome: AgentSessionLifecycleAuthority.ProjectionOutcome
+        }
+
+        /// Every derived position. A bucket's order carries no meaning, and neither does an empty one.
+        private struct SessionIndex: Equatable {
+            let workspaces: [UUID: Int]
+            let tabRoutes: [UUID: [UUID: Int]]
+            let tabs: [UUID: Set<WorkspaceManagerViewModel.SessionCarrierPosition>]
+            let sessions: [UUID: Set<WorkspaceManagerViewModel.SessionCarrierPosition>]
+            let bindings: [WorkspaceManagerViewModel.LifecycleBindingKey: [Int]]
+            let lifecycleSessions: [UUID: [UUID: Set<[Int]>]]
+
+            @MainActor
+            init(_ manager: WorkspaceManagerViewModel) {
+                workspaces = manager.workspaceIndexMap
+                tabRoutes = manager.modelRoutingTabIndexes.filter { !$0.value.isEmpty }
+                tabs = manager.sessionCarrierPositionsByTabID.mapValues { Set($0) }
+                sessions = manager.sessionCarrierPositionsBySessionID.mapValues { Set($0) }
+                bindings = manager.lifecycleBindingPositions.mapValues { [$0.workspace, $0.tab] }
+                lifecycleSessions = manager.lifecycleSessionPositions
+                    .mapValues { $0.mapValues { Set($0.map { [$0.workspace, $0.tab] }) } }
+                    .filter { !$0.value.isEmpty }
+            }
+        }
+
+        func testOneSavedWorkspaceVisitsNoUnrelatedTabs() async throws {
+            var visited: [Int] = []
+            for unrelatedCount in [0, 4000] {
+                try await Fixture.run { f in
+                    let (window, manager, _, events) = await f.makeWindowWithHeldInitialProjection()
+                    window.restartDomainWorkspaceProjectionForTesting()
+                    try await f.awaitCatalogProjection(window)
+                    let unrelated = WorkspaceModel(
+                        name: "Unrelated retained carriers", repoPaths: [], ephemeralFlag: true,
+                        composeTabs: (0 ..< unrelatedCount).map {
+                            ComposeTabState(name: "Unrelated \($0)", activeAgentSessionID: UUID())
+                        }
+                    )
+                    manager.workspaces.append(unrelated)
+                    let rebuilds = manager.test_sessionCarrierIndexRebuildCount
+                    manager.test_sessionCarrierIndexMaintenanceRowsVisited = 0
+                    let start = events.applications.count
+
+                    let added = ComposeTabState(name: "Added", activeAgentSessionID: UUID())
+                    try await f.savePeerEdit(of: Fixture.aardvarkID) { $0.composeTabs.append(added) }
+                    try await f.awaitCaughtUpWithCatalogBaseline(window)
+
+                    XCTAssertEqual(
+                        try manager.sessionCarriers(sessionIDs: [XCTUnwrap(added.activeAgentSessionID)]).map(\.tab.id), [added.id]
+                    )
+                    XCTAssertEqual(manager.test_sessionCarrierIndexRebuildCount, rebuilds, "One save must not rebuild the index")
+                    XCTAssertGreaterThan(manager.test_sessionCarrierIndexMaintenanceRowsVisited, 0)
+                    visited.append(manager.test_sessionCarrierIndexMaintenanceRowsVisited)
+                    XCTAssertEqual(
+                        Array(events.applications.dropFirst(start)),
+                        [.row(replacedDocument: true), .row(replacedDocument: false)]
+                    )
+                    XCTAssertEqual(manager.workspace(withID: unrelated.id), unrelated)
+                }
+            }
+            XCTAssertEqual(visited.count, 2)
+            XCTAssertEqual(visited.first, visited.last, "Unrelated tabs must not add work")
+        }
+
+        func testChangesBeyondOneRowApplyTheWholeCatalog() async throws {
+            enum Change: CaseIterable {
+                case created, deleted, reloaded, renamed, hidden, consolidated
+                case unavailableMember, duplicateRow, fullPassOwed, recoveryBackupBlocked
+            }
+            for change in Change.allCases {
+                let unavailable: Set<UUID> = change == .unavailableMember ? [Fixture.requestedID] : []
+                try await Fixture.run(unavailableSeedIDs: unavailable) { f in
+                    let (window, manager, _, events) = await f.makeWindowWithHeldInitialProjection()
+                    window.restartDomainWorkspaceProjectionForTesting()
+                    try await f.awaitCatalogProjection(window)
+                    let aardvark = try XCTUnwrap(manager.workspace(withID: Fixture.aardvarkID))
+                    let client = DomainWorkspaceAuthorityClient(store: f.runtime.workspaceStore, windowID: -11282)
+                    let start = events.applications.count
+                    let edit = "Edited in another window"
+
+                    switch change {
+                    case .created:
+                        try await f.commitWorkspace(named: "Created", window: window)
+                    case .deleted:
+                        let current = await client.canonicalWorkspaceSnapshot(Fixture.requestedID)
+                        let deleted = try await client.delete(
+                            workspaceID: Fixture.requestedID, expectedCatalogRevision: nil,
+                            expectedWorkspaceRevision: XCTUnwrap(current).revisions.workingRevision
+                        )
+                        XCTAssertEqual(deleted.disposition, .applied)
+                    case .reloaded:
+                        let current = await client.canonicalWorkspaceSnapshot(aardvark.id)
+                        var external = aardvark
+                        external.currentPromptText = edit
+                        try JSONEncoder().encode(external).write(to: XCTUnwrap(current).document.fileURL, options: .atomic)
+                        _ = await f.runtime.workspaceStore.reloadExternalChanges()
+                    case .renamed:
+                        try await f.savePeerEdit(of: aardvark.id) { $0.name = "Zebra" }
+                    case .hidden:
+                        try await f.savePeerEdit(of: aardvark.id) { $0.isHiddenInMenus = true }
+                    case .consolidated:
+                        try await f.savePeerEdit(of: aardvark.id) { $0.consolidatedIntoWorkspaceID = Fixture.requestedID }
+                    case .unavailableMember:
+                        try await f.savePeerEdit(of: aardvark.id) { $0.currentPromptText = edit }
+                    case .duplicateRow:
+                        manager.workspaces.append(aardvark)
+                        try await f.savePeerEdit(of: aardvark.id) { $0.currentPromptText = edit }
+                    case .fullPassOwed:
+                        manager.setRequiresFullCatalogReconciliation(true)
+                        try await f.savePeerEdit(of: aardvark.id) { $0.currentPromptText = edit }
+                    case .recoveryBackupBlocked:
+                        let blocked = try XCTUnwrap(manager.workspace(withID: Fixture.requestedID))
+                        manager.recordRecoveryBackupBlockForTesting(
+                            workspaceID: blocked.id, draft: blocked,
+                            stateVersion: manager.debugStateVersionForWorkspace(blocked.id), phase: .saved
+                        )
+                        try await f.savePeerEdit(of: aardvark.id) { $0.currentPromptText = edit }
+                    }
+                    try await f.awaitCaughtUpWithCatalogBaseline(window)
+
+                    guard case let .catalog(receipt) = events.applications.dropFirst(start).first else {
+                        return XCTFail("\(change): expected the whole catalog, got \(events.applications.dropFirst(start))")
+                    }
+                    XCTAssertEqual(receipt.kind, .full, "\(change)")
+                    let catalog = await client.snapshot()
+                    let canonical = try f.decoded(catalog)
+                    XCTAssertEqual(manager.workspaces.map(\.id), canonical.map(\.id), "\(change)")
+                    XCTAssertEqual(manager.workspaces.map(\.name), canonical.map(\.name), "\(change)")
+                    XCTAssertEqual(manager.workspaces.map(\.isHiddenInMenus), canonical.map(\.isHiddenInMenus), "\(change)")
+                    XCTAssertEqual(
+                        manager.workspaces.map(\.consolidatedIntoWorkspaceID),
+                        canonical.map(\.consolidatedIntoWorkspaceID), "\(change)"
+                    )
+                    XCTAssertEqual(manager.workspaces.map(\.currentPromptText), canonical.map(\.currentPromptText), "\(change)")
+                }
+            }
+        }
+
+        /// An own rename keeps the row's place. A later save elsewhere still restores the catalog order.
+        func testSaveElsewhereRestoresTheOrderAfterAnOwnRename() async throws {
+            try await Fixture.run { f in
+                let (window, manager, _, _) = await f.makeWindowWithHeldInitialProjection()
+                window.restartDomainWorkspaceProjectionForTesting()
+                try await f.awaitCatalogProjection(window)
+                try manager.renameWorkspace(XCTUnwrap(manager.workspace(withID: Fixture.aardvarkID)), newName: "Zz last")
+                let deadline = ContinuousClock.now.advanced(by: .seconds(10))
+                while manager.hasPendingWorkspaceRenameIntentForTesting(workspaceID: Fixture.aardvarkID) {
+                    guard ContinuousClock.now < deadline else { return XCTFail("The rename did not finish") }
+                    try await Task.sleep(for: .milliseconds(10))
+                }
+                try await f.awaitCaughtUpWithCatalogBaseline(window)
+
+                try await f.savePeerEdit(of: Fixture.requestedID) { $0.currentPromptText = "Edited in another window" }
+                try await f.awaitCaughtUpWithCatalogBaseline(window)
+                let catalog = await f.runtime.workspaceStore.snapshot()
+                XCTAssertEqual(catalog.workspaces.last?.document.workspaceID, Fixture.aardvarkID)
+                XCTAssertEqual(manager.workspaces.map(\.id), catalog.workspaces.map(\.document.workspaceID))
+                XCTAssertEqual(manager.workspace(withID: Fixture.requestedID)?.currentPromptText, "Edited in another window")
+            }
+        }
+
+        func testSavesArrivingWhileAWindowIsBusyCostOneUpdateEach() async throws {
+            try await Fixture.run { f in
+                let (window, manager, _, events) = await f.makeWindowWithHeldInitialProjection()
+                window.restartDomainWorkspaceProjectionForTesting()
+                try await f.awaitCatalogProjection(window)
+                let hold = f.holdNextDocument(in: window)
+                let start = events.applications.count
+                var publishes = 0
+                let subscription = manager.$workspaces.dropFirst().sink { _ in publishes += 1 }
+                defer { subscription.cancel() }
+
+                try await f.savePeerEdit(of: Fixture.aardvarkID) { $0.currentPromptText = "First" }
+                try await f.wait(hold.entered)
+                try await f.savePeerEdit(of: Fixture.aardvarkID) { $0.currentPromptText = "Second" }
+                try await f.savePeerEdit(of: Fixture.aardvarkID) { $0.currentPromptText = "Third" }
+                try await f.savePeerEdit(of: Fixture.requestedID) { $0.currentPromptText = "Other workspace" }
+                hold.gate.release()
+                try await f.awaitCaughtUpWithCatalogBaseline(window)
+
+                // The held first document, then one update for all later saves of the same workspace.
+                XCTAssertEqual(
+                    Array(events.applications.dropFirst(start)),
+                    [true, true, false, false, false, false, true, false].map {
+                        DomainWorkspacePresentationBridge.ProjectionApplication.row(replacedDocument: $0)
+                    }
+                )
+                XCTAssertEqual(publishes, 3)
+                XCTAssertEqual(manager.workspace(withID: Fixture.aardvarkID)?.currentPromptText, "Third")
+                XCTAssertEqual(manager.workspace(withID: Fixture.requestedID)?.currentPromptText, "Other workspace")
+            }
+        }
+
+        func testMoreSavesThanTheEventBufferHoldsApplyTheWholeCatalog() async throws {
+            try await Fixture.run { f in
+                let (window, manager, _, events) = await f.makeWindowWithHeldInitialProjection()
+                window.restartDomainWorkspaceProjectionForTesting()
+                try await f.awaitCatalogProjection(window)
+                let hold = f.holdNextDocument(in: window)
+                let start = events.applications.count
+                try await f.savePeerEdit(of: Fixture.aardvarkID) { $0.currentPromptText = "Held" }
+                try await f.wait(hold.entered)
+
+                // The store keeps the newest 256 events for a busy window; one more drops the oldest.
+                let client = DomainWorkspaceAuthorityClient(store: f.runtime.workspaceStore, windowID: -11282)
+                let current = await client.canonicalWorkspaceSnapshot(Fixture.aardvarkID)
+                let record = try XCTUnwrap(current)
+                var model = try manager.decodeDomainWorkspaceCatalogRecord(record)
+                var revision = record.revisions.workingRevision
+                for edit in 0 ... 256 {
+                    model.currentPromptText = "Edit \(edit)"
+                    let outcome = try await client.replaceWorkingFailClosed(
+                        model, fileURL: record.document.fileURL, expectedWorkspaceRevision: revision
+                    )
+                    guard outcome.disposition == .applied else { return XCTFail("Edit \(edit) failed: \(outcome)") }
+                    revision = try XCTUnwrap(outcome.workspace).revisions.workingRevision
+                }
+                hold.gate.release()
+                try await f.awaitCaughtUpWithCatalogBaseline(window)
+
+                let applications = events.applications.dropFirst(start)
+                XCTAssertEqual(applications.first, .row(replacedDocument: true))
+                guard case let .catalog(receipt) = applications.dropFirst().first else {
+                    return XCTFail("Missed events need the whole catalog, got \(applications)")
+                }
+                XCTAssertEqual(receipt.kind, .full)
+                XCTAssertEqual(manager.workspace(withID: Fixture.aardvarkID)?.currentPromptText, "Edit 256")
+            }
+        }
+
         func testUnregisteredSameWindowDocumentCommitRequiresFreshProjection() async throws {
             try await Fixture.run { f in
                 let (window, manager, _, _) = await f.makeWindowWithHeldInitialProjection()
@@ -9192,8 +9542,8 @@ import XCTest
                 )
                 let checkpoint = try XCTUnwrap(observed)
                 XCTAssertEqual(
-                    checkpoint.catalogReceipt?.kind,
-                    .full,
+                    checkpoint.application,
+                    .row(replacedDocument: true),
                     "matching a window ID does not prove that the manager adopted the submitted bytes"
                 )
                 XCTAssertEqual(targetDecodes, 1, "an unproven newer document must be freshly decoded")
@@ -9594,6 +9944,10 @@ import XCTest
 
         var catalogCheckpoints: [DomainWorkspacePresentationBridge.ProjectionCheckpoint] {
             events.compactMap { if case let .applied(checkpoint) = $0, checkpoint.catalogReceipt != nil { checkpoint } else { nil } }
+        }
+
+        var applications: [DomainWorkspacePresentationBridge.ProjectionApplication] {
+            events.compactMap { if case let .applied(checkpoint) = $0 { checkpoint.application } else { nil } }
         }
 
         func resolution(through sequence: UInt64) -> Signal {
@@ -10169,6 +10523,17 @@ import XCTest
             return hold
         }
 
+        /// Parks the window's bridge after it decodes its next document.
+        func holdNextDocument(in window: WindowState) -> Hold {
+            let hold = Hold(gate: makeGate(), entered: Signal("bridge decoded a document"))
+            window.domainWorkspacePresentationBridgeForTesting?.catalogPreparationDidFinishForTesting = { _ in
+                guard hold.entered.count == 0 else { return }
+                hold.entered.fire()
+                await hold.gate.wait()
+            }
+            return hold
+        }
+
         func holdHydrationSpawn(_ manager: WorkspaceManagerViewModel, of workspaceID: UUID) -> Hold {
             let hold = Hold(gate: makeGate(), entered: Signal("published switch reached hydration spawn"))
             manager.setWorkspaceRootHydrationWillSpawnHandlerForTesting { id in
@@ -10205,8 +10570,9 @@ import XCTest
             throw Failure.timedOut("projection waiter registration")
         }
 
-        /// Requires an accepted catalog THROUGH the current authority sequence. Receipt/completeness
-        /// assertions must use this, never a silently older receipt beneath a later self echo.
+        /// Requires an accepted application THROUGH the current authority sequence, never an older one
+        /// beneath a later self echo. A save made elsewhere may arrive as a one-row update, which has
+        /// no catalog receipt; receipt and completeness assertions must also unwrap that receipt.
         @discardableResult
         func awaitCatalogProjection(
             _ window: WindowState
@@ -10286,6 +10652,23 @@ import XCTest
         }
 
         // MARK: Canonical updates
+
+        /// Edits one workspace's current document and saves it from a window this fixture does not show.
+        func savePeerEdit(of workspaceID: UUID, _ edit: (inout WorkspaceModel) -> Void) async throws {
+            let client = DomainWorkspaceAuthorityClient(store: runtime.workspaceStore, windowID: -11282)
+            let current = await client.canonicalWorkspaceSnapshot(workspaceID)
+            let record = try XCTUnwrap(current)
+            var model = try WorkspaceManagerViewModel.decodeDomainWorkspaceProjection(
+                documentBytes: record.document.documentBytes, fileURL: record.document.fileURL
+            )
+            edit(&model)
+            let outcome = try await client.saveFailClosed(
+                model, fileURL: record.document.fileURL,
+                expectedWorkspaceRevision: record.revisions.workingRevision,
+                expectedContentDigest: record.document.contentDigest
+            )
+            XCTAssertEqual(outcome.saved?.disposition, .applied)
+        }
 
         /// Commits a new canonical record through a distinct authority window (no self-echo bypass)
         /// and waits for the window's bridge to apply it.

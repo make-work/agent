@@ -744,6 +744,9 @@ final class DomainWorkspacePresentationBridge {
     /// run's first accepted full reconciliation. A mismatch (manager-owned reload or cleanup) forces
     /// a complete decode/reconcile before the caches are trusted again.
     private var acceptedReconciliationGeneration: UInt64?
+    /// This window renamed a workspace through a self-echo, which leaves the list in its old order.
+    /// The next event from elsewhere takes the complete pass, which restores it.
+    private var hasUnorderedRename = false
     /// The sole explicit catalog refresh (Retry or import fence); its ID coalesces repeated requests.
     private var catalogRefreshTask: Task<Void, Never>?
     private var catalogRefreshID: UUID?
@@ -783,6 +786,7 @@ final class DomainWorkspacePresentationBridge {
         projectedDigests.removeAll(keepingCapacity: false)
         projectedModels.removeAll(keepingCapacity: false)
         projectedAdoptionGenerations.removeAll(keepingCapacity: false)
+        hasUnorderedRename = false
         #if DEBUG
             projectionCheckpoint = nil
             catalogProjectionCheckpoint = nil
@@ -862,6 +866,9 @@ final class DomainWorkspacePresentationBridge {
         case catalog(DomainCatalogApplicationReceipt)
         /// One-record baseline refresh; never a catalog certification.
         case selfEchoBaseline
+        /// One workspace changed elsewhere; never a catalog certification. False when this window
+        /// already held the document and only its revisions advanced.
+        case row(replacedDocument: Bool)
     }
 
     #if DEBUG
@@ -1070,7 +1077,10 @@ final class DomainWorkspacePresentationBridge {
         guard event.sequence > lastPublicationSequence, let manager = workspaceManager else { return }
         let attempt = manager.beginDomainCatalogAttempt()
         let gap = lastPublicationSequence != 0 && event.sequence != lastPublicationSequence &+ 1
-        if !gap, await suppressSelfEcho(for: event, runID: runID) { return }
+        if !gap {
+            if await suppressSelfEcho(for: event, runID: runID) { return }
+            if await applyWorkspaceRow(for: event, runID: runID) { return }
+        }
         guard isCurrentRun(runID) else { return }
         let snapshot = await client.snapshot()
         guard isCurrentRun(runID) else { return }
@@ -1202,12 +1212,85 @@ final class DomainWorkspacePresentationBridge {
         // Manager acceptance proves this canonical document belongs to the local edit lineage.
         // Preserve a newer local edit without treating an unrelated newer canonical snapshot as
         // its write baseline. Cached overlays remain subject to the same per-record witness.
+        if projectedModels[workspaceID]?.name != model.name { hasUnorderedRename = true }
         projectedModels[workspaceID] = model
         projectedDigests[workspaceID] = workspace.document.contentDigest
         projectedAdoptionGenerations[workspaceID] = generation
         lastPublicationSequence = event.sequence
         didApplyProjection(runID: runID, publicationSequence: event.sequence, application: .selfEchoBaseline)
         return true
+    }
+
+    /// Updates the one row a commit changed, whichever window made it. The point read returns the
+    /// newest document, so later events of the same burst only advance the row's revisions. Declining
+    /// is always safe: the caller then applies the complete snapshot.
+    private func applyWorkspaceRow(for event: DomainWorkspaceEvent, runID: UUID) async -> Bool {
+        guard isCurrentRun(runID),
+              event.kind == .workingStateCommitted || event.kind == .savedDocumentCommitted,
+              let workspaceID = event.workspaceID,
+              projectedModels[workspaceID] != nil, !hasUnorderedRename,
+              let baselineGeneration = acceptedReconciliationGeneration,
+              let manager = workspaceManager,
+              let record = await client.canonicalWorkspaceSnapshot(workspaceID)
+        else { return false }
+        /// Rechecked after every suspension: a refresh or a newer event may have won meanwhile.
+        func isAdmitted() -> Bool {
+            isCurrentRun(runID) && event.sequence == lastPublicationSequence &+ 1
+                && manager.admitsDomainWorkspaceRow(record, event: event, baselineGeneration: baselineGeneration)
+        }
+        /// These exact bytes are already here, possibly with newer local edits that must stay.
+        func holdsDocument() -> Bool {
+            manager.hasAdoptedFullDocumentBaseline(
+                workspaceID: workspaceID, contentDigest: record.document.contentDigest
+            )
+        }
+        guard isAdmitted() else { return false }
+        var decoded: WorkspaceModel?
+        if !holdsDocument() {
+            decoded = await decodeRow(record, manager: manager)
+            guard decoded != nil, isAdmitted() else { return false }
+        }
+        let model = holdsDocument() ? nil : decoded
+        guard manager.applyDomainWorkspaceRow(record, model: model, publicationSequence: event.sequence),
+              isCurrentRun(runID),
+              let generation = manager.adoptedFullDocumentGeneration(
+                  workspaceID: workspaceID, contentDigest: record.document.contentDigest
+              ),
+              let current = manager.workspace(withID: workspaceID)
+        else { return false }
+        projectedModels[workspaceID] = current
+        projectedDigests[workspaceID] = record.document.contentDigest
+        projectedAdoptionGenerations[workspaceID] = generation
+        lastPublicationSequence = event.sequence
+        didApplyProjection(
+            runID: runID, publicationSequence: event.sequence, application: .row(replacedDocument: model != nil)
+        )
+        return true
+    }
+
+    private func decodeRow(_ record: DomainWorkspaceSnapshot, manager: WorkspaceManagerViewModel) async -> WorkspaceModel? {
+        let workspaceID = record.document.workspaceID
+        do {
+            try manager.checkDomainWorkspaceCatalogRecordDecoding(record)
+            if let shared = catalogStore?.cachedDecodedModel(
+                workspaceID: workspaceID,
+                contentDigest: record.document.contentDigest,
+                fileURL: record.document.fileURL
+            ) {
+                #if DEBUG
+                    await catalogPreparationDidFinishForTesting?(false)
+                #endif
+                return shared
+            }
+            let prepared = try await WorkspaceFileDecodeCache.shared.documentPreparation.decode([record])
+            #if DEBUG
+                await catalogPreparationDidFinishForTesting?(prepared.wasOnMainThread)
+            #endif
+            catalogStore?.storeDecodedModels(prepared.models, for: [record])
+            return prepared.models[workspaceID]
+        } catch {
+            return nil
+        }
     }
 
     /// Applies one complete snapshot through the manager's accepted-catalog boundary. Candidate
@@ -1446,6 +1529,7 @@ final class DomainWorkspacePresentationBridge {
         projectedDigests = digests
         lastPublicationSequence = receipt.publicationSequence
         acceptedReconciliationGeneration = receipt.reconciliationGeneration
+        if receipt.kind == .full { hasUnorderedRename = false }
         didApplyProjection(runID: runID, publicationSequence: receipt.publicationSequence, application: .catalog(receipt))
     }
 
