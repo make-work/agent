@@ -346,6 +346,18 @@ final class AgentTranscriptIncrementalPerformanceParityTests: XCTestCase {
     }
 
     #if DEBUG
+        func testBashMetadataWithOversizedCapturesIsNotRemembered() {
+            let long = String(repeating: "x", count: 1000)
+            for (status, processID, expectedParses) in [("completed", "7", 1), (long, "7", 2), ("completed", long, 2)] {
+                let raw = #"{"id":"\#(UUID())","status":"\#(status)","processId":"\#(processID)"}"#
+                let parses = BashToolResultParser.metadataParseCountForTesting
+                for _ in 0 ..< 2 {
+                    XCTAssertEqual(BashToolResultParser.parseMetadata(raw: raw).processID, processID)
+                }
+                XCTAssertEqual(BashToolResultParser.metadataParseCountForTesting - parses, expectedParses)
+            }
+        }
+
         @MainActor
         func testRefreshingLongTranscriptDoesNotParseFinishedBashResultsAgain() {
             let session = AgentTabSession(tabID: UUID(), reconcileContextWindow: { _ in })

@@ -366,13 +366,15 @@ package enum BashToolResultParser {
             if let cached = lock.withLock({ metadataByDigest[digest] }) { return cached }
             let value = compute()
             lock.withLock {
+                #if DEBUG
+                    metadataParses += 1
+                #endif
+                // Captured words come from command output and can be as long as the scanned text.
+                guard (value.statusWord?.utf8.count ?? 0) + (value.processID?.utf8.count ?? 0) <= 256 else { return }
                 if metadataByDigest.count >= 4096 {
                     metadataByDigest.removeAll(keepingCapacity: true)
                 }
                 metadataByDigest[digest] = value
-                #if DEBUG
-                    metadataParses += 1
-                #endif
             }
             return value
         }
