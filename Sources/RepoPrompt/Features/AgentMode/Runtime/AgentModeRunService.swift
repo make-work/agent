@@ -653,6 +653,10 @@ final class AgentModeRunService {
         session: AgentTabSession,
         steeringID: UUID
     ) {
+        // Claude may have reported cooperative support since this was queued. Such a steer supersedes nothing.
+        releaseUnconsumedClaudeSupersedingProtection(
+            for: session.refreshClaudeSteeringDelivery(includingCooperative: false), session: session
+        )
         guard session.selectedAgent.usesClaudeNativeRuntime,
               session.runState == .running || session.runState == .waitingForApproval,
               let runID = session.runID,
@@ -874,9 +878,9 @@ final class AgentModeRunService {
 
                 // Keep recoverable input in the queue while preparation suspends. Current-owner
                 // withdrawal can then restore it, rather than losing an already-dequeued draft.
-                let steering = session.pendingClaudeSteeringInstructions[0]
-                if steering.runtimeInputAdmission?.isCurrent() == false {
-                    restoreQueuedClaudeSteeringDrafts(tabID: tabID, session: session, strategy: .prependAlways, matching: { $0.id == steering.id })
+                let queued = session.pendingClaudeSteeringInstructions[0]
+                if queued.runtimeInputAdmission?.isCurrent() == false {
+                    restoreQueuedClaudeSteeringDrafts(tabID: tabID, session: session, strategy: .prependAlways, matching: { $0.id == queued.id })
                     if !session.pendingNonCodexUserInputTokenQueue.isEmpty { session.pendingNonCodexUserInputTokenQueue.removeFirst() }
                     continue
                 }
@@ -884,33 +888,33 @@ final class AgentModeRunService {
                 @MainActor func admitsPreparation() -> Bool {
                     if !ownsFlush()
                         || !self.isCurrentClaudeSteeringAttempt(session: session, runID: runID, runAttemptID: runAttemptID)
-                        || session.pendingClaudeSteeringInstructions.first?.id != steering.id
+                        || session.pendingClaudeSteeringInstructions.first?.id != queued.id
                     {
                         preparationRefused = true
                     }
                     return !preparationRefused
                 }
                 let augmentedSteeringText = await hooks.providerInput.augmentUserMessageForProviderSend(
-                    steering.providerText,
-                    steering.attachments,
-                    steering.providerTaggedFileAttachments ?? steering.taggedFileAttachments,
-                    session, steering.skipsSlashExpansion, admitsPreparation
+                    queued.providerText,
+                    queued.attachments,
+                    queued.providerTaggedFileAttachments ?? queued.taggedFileAttachments,
+                    session, queued.skipsSlashExpansion, admitsPreparation
                 )
                 guard ownsFlush() else { return }
                 // A queued direct send can lose its target during the waits above. Ask the owner
                 // before anything interrupts the current turn, then re-prove this flush and its head.
-                let targetIsOwned = await steering.runtimeInputAdmission?.externalInputFence?.revalidate?() ?? true
+                let targetIsOwned = await queued.runtimeInputAdmission?.externalInputFence?.revalidate?() ?? true
                 guard ownsFlush() else { return }
-                let ownershipLost = !targetIsOwned && session.pendingClaudeSteeringInstructions.first?.id == steering.id
-                if steering.runtimeInputAdmission != nil,
-                   ownershipLost || steering.runtimeInputAdmission?.isCurrent() == false || !augmentedSteeringText.dispatchIsCurrent()
+                let ownershipLost = !targetIsOwned && session.pendingClaudeSteeringInstructions.first?.id == queued.id
+                if queued.runtimeInputAdmission != nil,
+                   ownershipLost || queued.runtimeInputAdmission?.isCurrent() == false || !augmentedSteeringText.dispatchIsCurrent()
                 {
-                    restoreQueuedClaudeSteeringDrafts(tabID: tabID, session: session, strategy: .prependAlways, matching: { $0.id == steering.id })
+                    restoreQueuedClaudeSteeringDrafts(tabID: tabID, session: session, strategy: .prependAlways, matching: { $0.id == queued.id })
                     if !session.pendingNonCodexUserInputTokenQueue.isEmpty { session.pendingNonCodexUserInputTokenQueue.removeFirst() }
                     continue
                 }
                 guard augmentedSteeringText.dispatchIsCurrent(), admitsPreparation() else {
-                    if session.pendingClaudeSteeringInstructions.first?.id != steering.id,
+                    if session.pendingClaudeSteeringInstructions.first?.id != queued.id,
                        isCurrentClaudeSteeringAttempt(session: session, runID: runID, runAttemptID: runAttemptID)
                     {
                         continue
@@ -924,7 +928,7 @@ final class AgentModeRunService {
                 // Once dequeued, Stop cannot see this input. Recover it only when
                 // the original writer survives and Claude never received the input.
                 let sendFence = AgentRunStartStopFence(session: session)
-                session.pendingClaudeSteeringInstructions.removeFirst()
+                let steering = session.pendingClaudeSteeringInstructions.removeFirst()
                 let dequeuedUserInputTokens: Int? = {
                     guard !session.pendingNonCodexUserInputTokenQueue.isEmpty else { return nil }
                     return session.pendingNonCodexUserInputTokenQueue.removeFirst()
@@ -932,6 +936,7 @@ final class AgentModeRunService {
                 let cooperativeSteering = ClaudeAgentModeCoordinator.CooperativeSteeringContext(steering, attemptID: runAttemptID)
                 steeringDebugLog("[AgentRunSteeringWake] Claude flush sending native \(cooperativeSteering != nil ? "cooperative" : "interrupt") id=\(steering.id) tab=\(tabID) runID=\(runID) attempt=\(runAttemptID)")
                 var inputWasAttempted = false
+                var becameCooperative = false
                 let sendOutcome = await dependencies.claudeCoordinator.sendClaudeNativeMessage(
                     session: session,
                     text: augmentedSteeringText.text,
@@ -942,6 +947,7 @@ final class AgentModeRunService {
                     // fails closed if it never arrives.
                     allowsCatalogRouteControllerRecovery: false,
                     cooperativeSteering: cooperativeSteering,
+                    steeringBecameCooperative: cooperativeSteering == nil ? { becameCooperative = true } : nil,
                     inputAttemptChanged: { inputWasAttempted = $0 },
                     providerLaunchInput: augmentedSteeringText.providerLaunchInput,
                     inputResourcesAreCurrent: {
@@ -961,6 +967,16 @@ final class AgentModeRunService {
                         return
                     }
                     self.restoreClaudeSteeringDrafts([steering], session: session, strategy: .prependAlways)
+                }
+                // Nothing was interrupted or written. Put it back first; the next pass sends it cooperatively.
+                if becameCooperative, ownsFlush(),
+                   isCurrentClaudeSteeringAttempt(session: session, runID: runID, runAttemptID: runAttemptID)
+                {
+                    session.pendingClaudeSteeringInstructions.insert(steering, at: 0)
+                    if let dequeuedUserInputTokens {
+                        session.pendingNonCodexUserInputTokenQueue.insert(dequeuedUserInputTokens, at: 0)
+                    }
+                    continue
                 }
                 switch sendOutcome {
                 case .sent:

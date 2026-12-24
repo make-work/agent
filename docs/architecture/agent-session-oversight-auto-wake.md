@@ -574,8 +574,10 @@ ownership is lost or the last outbound link is removed, and a timed-out wait rec
 ordinary turn on a reused controller with a missing route still recycles immediately. Steering never
 recycles: when its wait runs out it is refused and its text and files go back to the sender. A steer
 queued while the turn's own first message is still unsent stays in the existing steering queue until
-that message is settled, so it cannot overtake it. Each wait that runs out logs one `route-unavailable`
-line with a fixed reason code, steering or first send, hashed IDs and the time waited. Every
+that message is settled, so it cannot overtake it. Its delivery is chosen again at that point, before it
+claims the turn, and Claude is asked once more just before an interrupt: a steer queued before Claude
+reported cooperative support must not interrupt the turn or cancel its approvals. Each wait that runs
+out logs one `route-unavailable` line with a fixed reason code, steering or first send, hashed IDs and the time waited. Every
 route-recovery recycle re-arms the run's one-shot admission policy through the run's bootstrap lease
 (`MCPBootstrapLease.reinstallPolicyForReplacementProcess`), because the retired process's child
 consumed the original. When an initial run send is still refused (`[route:*]`, nothing dispatched),

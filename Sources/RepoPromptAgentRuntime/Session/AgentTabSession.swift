@@ -405,7 +405,11 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
     /// Only legacy superseding inputs reset accumulated predecessor outcomes and live provider successors.
     package var claudeLegacyHostTurnIDs: Set<UUID> = []
     package func acceptClaudeHostTurn(_ turnID: UUID, isCooperative: Bool = false) {
-        claudeOpeningInputAttemptID = nil
+        if let openingAttemptID = claudeOpeningInputAttemptID {
+            claudeOpeningInputAttemptID = nil
+            // Steers queued during startup chose a delivery before this turn's process was known.
+            if openingAttemptID == activeRunAttemptID { refreshClaudeSteeringDelivery(includingCooperative: true) }
+        }
         claudeExpectedTurnIDs.insert(turnID)
         claudeAcceptedHostTurnIDs.insert(turnID)
         guard !isCooperative else { return }
@@ -948,7 +952,7 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
         package let targetRunID: UUID?
         /// The Claude runner attempt this steering message was queued against.
         package let targetRunAttemptID: UUID?
-        package let deliveryMode: ClaudeSteeringDeliveryMode
+        package fileprivate(set) var deliveryMode: ClaudeSteeringDeliveryMode
         /// The text we actually send to the provider (may include workflow wrapping, etc.)
         package let providerText: String
         package let attachments: [AgentFileAttachment]
@@ -1052,6 +1056,44 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
             return false
         }
         return !current.holdIDs.isEmpty
+    }
+
+    /// How a steer for the active turn would be delivered right now.
+    package var currentClaudeSteeringDeliveryMode: ClaudeSteeringDeliveryMode {
+        guard selectedAgent.usesClaudeNativeRuntime,
+              runState == .running || runState == .waitingForApproval,
+              runID != nil, activeRunAttemptID != nil,
+              let claudeController, supportsClaudeCooperativeSteeringForCurrentController
+        else { return .legacyInterrupt }
+        return .cooperativeNext(controllerID: ObjectIdentifier(claudeController as AnyObject))
+    }
+
+    /// Chooses again for steers still queued for the active attempt. Claude can report cooperative
+    /// support after a steer was queued, and that steer must then not interrupt the turn.
+    /// A steer already chosen as cooperative keeps its exact process unless `includingCooperative`.
+    /// Returns the steers, as they were, whose turn protection the caller must now release.
+    @discardableResult
+    package func refreshClaudeSteeringDelivery(includingCooperative: Bool) -> [ClaudeSteeringInstruction] {
+        guard let attemptID = activeRunAttemptID else { return [] }
+        let mode = currentClaudeSteeringDeliveryMode
+        var releasing: [ClaudeSteeringInstruction] = []
+        for index in pendingClaudeSteeringInstructions.indices {
+            let steering = pendingClaudeSteeringInstructions[index]
+            guard steering.targetRunID == runID, steering.targetRunAttemptID == attemptID,
+                  steering.deliveryMode != mode, includingCooperative || !steering.isCooperative
+            else { continue }
+            pendingClaudeSteeringInstructions[index].deliveryMode = mode
+            if mode == .legacyInterrupt {
+                releaseClaudeCooperativeSettlementHold(id: steering.id, attemptID: attemptID)
+            } else {
+                acquireClaudeCooperativeSettlementHold(id: steering.id, attemptID: attemptID)
+                if !steering.supersedingProtectedTurnIDs.isEmpty {
+                    pendingClaudeSteeringInstructions[index].supersedingProtectedTurnIDs.removeAll()
+                    releasing.append(steering)
+                }
+            }
+        }
+        return releasing
     }
 
     package var pendingClaudeSteeringInstructions: [ClaudeSteeringInstruction] = [] {
