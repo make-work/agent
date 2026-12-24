@@ -482,6 +482,33 @@ final class ClaudeNativeTurnCorrelationTests: XCTestCase {
         XCTAssertEqual(writes.count, 2)
     }
 
+    func testRefusedSwitchToFullAccessKeepsToolsAllowedForTheSession() async throws {
+        let controller = await controller()
+        await controller.test_installConfigurationTransport(write: { _ in })
+        addTeardownBlock { await controller.shutdown() }
+        try await feed(initFrame, to: controller)
+        try await feed(permissionFrame(id: "allow", tool: "Read"), to: controller)
+        let allow = try await nextApproval(controller)
+        await controller.respondToPermissionRequest(
+            id: allow.requestID.displayValue, decision: .acceptForSession, rememberExplicitSessionApproval: true
+        )
+
+        // Full Access is refused and keeps the grant. Going back is an ordinary change and clears it.
+        var answered: [String] = []
+        for (mode, isApplied, keepsGrant) in [("bypassPermissions", false, true), ("default", true, false)] {
+            let revision = try XCTUnwrap(controller.stagePermissionPolicy(.init(mode: mode, allowsSessionToolGrants: true)))
+            let applied = await controller.applyStagedPermissionPolicy(revision: revision)
+            XCTAssertEqual(applied, isApplied, mode)
+            try await feed(permissionFrame(id: "after-\(mode)", tool: "Read"), to: controller)
+            let request = try await nextApproval(controller, expectedCancellations: answered)
+            let approved = await controller.autoApproveAdmittedPermissionRequest(
+                id: request.requestID.displayValue, admission: { _ in .automatic }
+            )
+            XCTAssertEqual(approved, keepsGrant, mode)
+            answered = approved ? [request.requestID.displayValue] : []
+        }
+    }
+
     func testLivePermissionDowngradeRequiresItsNativeAcknowledgment() async throws {
         for accepted in [true, false] {
             let controller = ClaudeNativeProcessSessionController(

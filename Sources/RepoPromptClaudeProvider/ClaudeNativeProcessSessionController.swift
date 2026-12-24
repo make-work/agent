@@ -715,7 +715,8 @@ package final actor ClaudeNativeProcessSessionController: NativeAgentRuntimeCont
     package func applyStagedPermissionPolicy(revision: UInt64) async -> Bool {
         let intent = permissionIntent.withLock { $0 }
         guard !isShuttingDown, intent.revision == revision else { return false }
-        sessionAllowedToolNames.removeAll()
+        // Asking for more access withdraws nothing the user already allowed in this process.
+        if !refusesFullAccess(intent.policy) { sessionAllowedToolNames.removeAll() }
         if intent.policy.requiresRestart {
             await failProtocolAndShutdown(message: "Claude stopped to apply the new permission settings. Send another message to continue.")
             return false
@@ -733,13 +734,17 @@ package final actor ClaudeNativeProcessSessionController: NativeAgentRuntimeCont
         return result
     }
 
+    /// An existing process can enter bypass mode only if it was opted in at launch.
+    private func refusesFullAccess(_ policy: NativeAgentRuntimePermissionPolicy) -> Bool {
+        Self.isFullAccess(policy.mode) && !Self.isFullAccess(config.permissionMode)
+    }
+
     private func applyPermissionIntent(_ intent: PermissionIntent) async -> Bool {
         guard !isShuttingDown, permissionIntent.withLock({ $0.revision }) == intent.revision else { return false }
         if intent.policy.mode != appliedPermissionMode {
-            // An existing process can enter bypass mode only if it was opted in at launch.
             // Leave a narrower live process intact. The next turn can launch with the new setting.
             // Nothing is left to confirm, so this process keeps accepting input at its own level.
-            if Self.isFullAccess(intent.policy.mode), !Self.isFullAccess(config.permissionMode) {
+            if refusesFullAccess(intent.policy) {
                 appliedPermissionRevision = intent.revision
                 return false
             }
