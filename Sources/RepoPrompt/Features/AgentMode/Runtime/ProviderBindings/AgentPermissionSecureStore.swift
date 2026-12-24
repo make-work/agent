@@ -2,6 +2,7 @@ import Foundation
 import RepoPromptAgentProviderContracts
 import RepoPromptAIContracts
 import RepoPromptSecureStorage
+import RepoPromptShared
 
 // SEARCH-HELPER: Secure Agent Permission Storage, Keychain-backed permission documents, fail-closed permissions
 
@@ -380,6 +381,7 @@ final class AgentPermissionSecureStore: @unchecked Sendable {
     static let shared = AgentPermissionSecureStore(secureStrings: SecureKeysService())
 
     private let secureStrings: SecurePlainStringStoring
+    private let identity: MCPFilesystemIdentity
     private let lock = NSRecursiveLock()
     private let encoder = JSONEncoder()
     private let decoder = JSONDecoder()
@@ -442,10 +444,12 @@ final class AgentPermissionSecureStore: @unchecked Sendable {
 
     init(
         secureStrings: SecurePlainStringStoring,
+        identity: MCPFilesystemIdentity = .current,
         notificationCenter: NotificationCenter = .default,
         now: @escaping () -> Date = Date.init
     ) {
         self.secureStrings = secureStrings
+        self.identity = identity
         self.notificationCenter = notificationCenter
         self.now = now
         encoder.outputFormatting = [.sortedKeys]
@@ -806,6 +810,9 @@ final class AgentPermissionSecureStore: @unchecked Sendable {
         loadLocked(
             domain: .claude,
             cache: &claudeCache,
+            missingDocument: SecureClaudePermissionDocument(
+                updatedAt: now(), bashToolEnabled: identity.enablesClaudeBashToolByDefault
+            ),
             failClosedDocument: SecureClaudePermissionDocument.failClosedDocument(now: now()),
             normalize: normalizeClaude,
             deferred: &effects

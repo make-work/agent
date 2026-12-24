@@ -60,8 +60,6 @@ struct AgentStatusPillsRow: View {
                 HStack(spacing: 12) {
                     leadingPills
                     Spacer(minLength: 0)
-                    autoEditGuidance
-                    Spacer(minLength: 0)
                     trailingPills
                 }
             } else {
@@ -211,18 +209,6 @@ struct AgentStatusPillsRow: View {
             if let stagedSlashCommand = snapshot.stagedSlashCommand {
                 AgentStagedSlashCommandPill(staged: stagedSlashCommand)
             }
-        }
-    }
-
-    @ViewBuilder private var autoEditGuidance: some View {
-        if let guidance = snapshot.autoEditPermissionGuidance, let agentModeVM {
-            AgentAutoEditGuidanceBubble(
-                agentModeVM: agentModeVM,
-                runState: snapshot.runState,
-                guidance: guidance
-            )
-            .frame(maxWidth: 720)
-            .transition(.opacity.combined(with: .move(edge: .top)))
         }
     }
 
