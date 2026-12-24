@@ -511,8 +511,9 @@ extension AgentSessionComposerSubmitRuntime {
         // Pending-start Stop has already recovered the input. A late receipt cannot
         // reattach files the user removed after Stop.
         if claim.cancellation.isWithdrawn { return true }
-        let restored = rollbackCanonicalPublication(turn, claim: claim, message: message, releasedFiles: releasedFiles)
         let session = turn.publication.command.writer.session
+        if turn.publication.command.writer.ownsPersistentClaim { session.holdWaitingMessages() }
+        let restored = rollbackCanonicalPublication(turn, claim: claim, message: message, releasedFiles: releasedFiles)
         session.settleLocalComposerOrigin(turn.options.localComposerCandidate, disposition: restored ? .rolledBack : .retained)
         if restored {
             rejectedPresentation?(message)

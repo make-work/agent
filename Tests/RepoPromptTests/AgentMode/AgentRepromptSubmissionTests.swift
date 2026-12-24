@@ -73,6 +73,139 @@ final class AgentRepromptSubmissionTests: XCTestCase {
         XCTAssertEqual(session.composerState.recoveredQueue.flatMap(\.attachments), [file])
     }
 
+    /// A restored Claude session whose agent is waiting for an approval.
+    private func makeBusyFixture() async throws -> AgentRepromptTestFixture {
+        let fixture = try await AgentRepromptTestFixture()
+        try fixture.installPersistentWriter()
+        fixture.session.hasLoadedPersistedState = true
+        fixture.session.recordRestorationAuthoritative(.persistedPayloadApplied)
+        fixture.session.installRunID(UUID())
+        fixture.session.runState = .waitingForApproval
+        return fixture
+    }
+
+    private func enqueue(
+        _ text: String, _ delivery: AgentQueuedComposerTurn.Delivery, files: [AgentFileAttachment] = [],
+        tags: [AgentTaggedFileAttachment] = [], in fixture: AgentRepromptTestFixture
+    ) -> AgentModeViewModel.QueueComposerMessageResult {
+        fixture.session.pendingFileAttachments = files
+        fixture.session.pendingTaggedFileAttachments = tags
+        return fixture.viewModel.enqueueComposerMessage(tabID: fixture.session.tabID, rawDraftSnapshot: text, delivery: delivery)
+    }
+
+    private let unreadableTag = AgentTaggedFileAttachment(relativePath: "Unavailable.swift", displayName: "Unavailable.swift")
+
+    func testReturnWaitsAheadOfAfterTurnMessages() async throws {
+        let fixture = try await makeBusyFixture()
+        defer { fixture.cleanUp() }
+        let session = fixture.session
+        let rows = session.items
+        XCTAssertEqual(enqueue("after", .afterTurn, in: fixture), .queued)
+        XCTAssertEqual(enqueue("first", .steerWhenReady, in: fixture), .queued)
+        XCTAssertEqual(enqueue("second", .steerWhenReady, in: fixture), .queued)
+        XCTAssertEqual(session.pendingInstructions.map { $0.queuedTurn?.displayText }, ["first", "second", "after"])
+        XCTAssertEqual(session.items, rows, "A waiting message has no transcript row")
+    }
+
+    func testReplyToWaitingAgentNeverQueuesBehindOlderMessage() async throws {
+        let fixture = try await makeBusyFixture()
+        defer { fixture.cleanUp() }
+        let session = fixture.session
+        XCTAssertEqual(enqueue("older", .steerWhenReady, in: fixture), .queued)
+        var reply: AgentModeViewModel.QueueComposerMessageResult?
+        let wait = Task { @MainActor in
+            try await withCheckedThrowingContinuation {
+                installInstructionWaitForTest(session: session, runtime: fixture.viewModel.linkExecutionRuntime, continuation: $0)
+                session.runState = .waitingForUser
+                reply = enqueue("reply", .steerWhenReady, in: fixture)
+            }
+        }
+        defer {
+            if let continuation = session.instructionContinuation {
+                session.instructionWait = nil
+                continuation.resume(throwing: CancellationError())
+            }
+        }
+        // The question is also the first safe opening, so the older message answers it when the user has not.
+        try await AsyncTestWait.waitUntil("the older message leaves the queue") { reply != nil && session.pendingInstructions.isEmpty }
+        XCTAssertEqual(reply, .notEligible, "The reply goes straight to the waiting agent")
+        try await AsyncTestWait.waitUntil("the wait is answered") { session.instructionContinuation == nil }
+        let answer = try await wait.value
+        XCTAssertTrue(answer.text?.contains("older") == true)
+    }
+
+    func testReservedSuccessorRefusesNewQueueEntries() async throws {
+        let fixture = try await makeBusyFixture()
+        defer { fixture.cleanUp() }
+        let session = fixture.session
+        XCTAssertEqual(enqueue("head", .steerWhenReady, in: fixture), .queued)
+        let reserved = session.pendingInstructions
+        session.mcpFollowUpRunPending = true
+        XCTAssertEqual(enqueue("text", .steerWhenReady, in: fixture), .notEligible)
+        let file = AgentFileAttachment(source: .localFile(path: "/late.png"))
+        guard case .refused = enqueue("with a file", .steerWhenReady, files: [file], in: fixture) else {
+            return XCTFail("A file must not fall through to the ordinary send path")
+        }
+        XCTAssertEqual(session.pendingFileAttachments, [file])
+        XCTAssertEqual(session.pendingInstructions, reserved)
+    }
+
+    func testRefusedPromotionHoldsLaterWaitingMessages() async throws {
+        let fixture = try await makeBusyFixture()
+        defer { fixture.cleanUp() }
+        let session = fixture.session
+        let vm = fixture.viewModel
+        XCTAssertEqual(enqueue("read this", .steerWhenReady, tags: [unreadableTag], in: fixture), .queued)
+        XCTAssertEqual(enqueue("then fix it", .steerWhenReady, in: fixture), .queued)
+        session.runState = .running
+        vm.sendReadyMessages(in: session, mayInterrupt: true)
+        XCTAssertEqual(session.pendingInstructions.map { $0.queuedTurn?.displayText }, ["then fix it"])
+        try await AsyncTestWait.waitUntil("the refused message returns") {
+            session.draftText == "read this" && session.activeComposerSubmitAttempt == nil
+        }
+        XCTAssertEqual(session.pendingTaggedFileAttachments, [unreadableTag])
+
+        vm.sendReadyMessages(in: session, mayInterrupt: true)
+        let held = try XCTUnwrap(session.pendingInstructions.first?.queuedTurn)
+        XCTAssertEqual(held.displayText, "then fix it")
+        XCTAssertEqual(held.delivery, .afterTurn)
+        XCTAssertTrue(vm.canPromoteQueuedComposerMessage(held, for: session), "The user can still send it")
+        XCTAssertFalse(session.items.contains { $0.text == "then fix it" })
+    }
+
+    func testBlockedPromotionLeavesTurnQueued() async throws {
+        let fixture = try await makeBusyFixture()
+        defer { fixture.cleanUp() }
+        let session = fixture.session
+        let vm = fixture.viewModel
+        XCTAssertEqual(enqueue("waiting", .steerWhenReady, in: fixture), .queued)
+        session.runState = .running
+        let claim = try fixture.claim(text: "another send")
+        defer { vm.releaseComposerSubmitClaim(claim) }
+        let queued = session.pendingInstructions
+        let id = try XCTUnwrap(queued.first?.queuedTurn?.id)
+        guard case .blocked = vm.promoteQueuedComposerMessageToSteer(tabID: session.tabID, id: id) else {
+            return XCTFail("One composer submission at a time")
+        }
+        vm.sendReadyMessages(in: session, mayInterrupt: true)
+        XCTAssertEqual(session.pendingInstructions, queued)
+        XCTAssertTrue(session.composerState.dispatchingFiles.isEmpty)
+    }
+
+    func testStopReturnsWaitingMessagesWithFilesInOrder() async throws {
+        let fixture = try await makeBusyFixture()
+        defer { fixture.cleanUp() }
+        let session = fixture.session
+        let files = ["one", "two", "three"].map { AgentFileAttachment(source: .localFile(path: "/\($0).png")) }
+        XCTAssertEqual(enqueue("third", .afterTurn, files: [files[2]], in: fixture), .queued)
+        XCTAssertEqual(enqueue("first", .steerWhenReady, files: [files[0]], in: fixture), .queued)
+        XCTAssertEqual(enqueue("second", .steerWhenReady, files: [files[1]], in: fixture), .queued)
+        fixture.viewModel.runService.withdrawQueuedWorkForManagedStop(tabID: session.tabID, session: session)
+        XCTAssertEqual(session.draftText.split(separator: "\n"), ["first", "second", "third"])
+        XCTAssertEqual(session.pendingFileAttachments, files)
+        XCTAssertTrue(session.pendingInstructions.isEmpty)
+    }
+
     func testAcceptedClaudeTaskRestoresUnwrittenQueuedTagsOnlyOnce() async throws {
         let fixture = try await AgentRepromptTestFixture()
         defer { fixture.cleanUp() }
@@ -431,6 +564,32 @@ final class AgentRepromptSubmissionTests: XCTestCase {
     }
 
     #if DEBUG
+        func testRefusedPromotionReleasesItsFilesEvenAfterTheTabIsRebound() async throws {
+            for rebinds in [false, true] {
+                let fixture = try await makeBusyFixture()
+                defer { fixture.cleanUp() }
+                let session = fixture.session
+                let vm = fixture.viewModel
+                let file = AgentFileAttachment(source: .localFile(path: "/queued.png"))
+                XCTAssertEqual(enqueue("read this", .steerWhenReady, files: [file], tags: [unreadableTag], in: fixture), .queued)
+                let id = try XCTUnwrap(session.pendingInstructions.first?.queuedTurn?.id)
+                let binding = try XCTUnwrap(session.persistentSessionBindingIdentity)
+                vm.test_beforeProviderSwitchScheduledAdmission = { session in
+                    if rebinds {
+                        session.installPersistentSessionBinding(.init(tabID: session.tabID, sessionID: UUID(), workspaceID: binding.workspaceID))
+                    }
+                }
+                session.runState = .running
+                XCTAssertEqual(vm.promoteQueuedComposerMessageToSteer(tabID: session.tabID, id: id), .submitted)
+                XCTAssertEqual(session.composerState.dispatchingFiles, [id: [file]], "The files are held while the message is prepared")
+                try await AsyncTestWait.waitUntil("the hold is released") { session.composerState.dispatchingFiles.isEmpty }
+                XCTAssertEqual(session.draftText, rebinds ? "" : "read this")
+                XCTAssertEqual(session.pendingFileAttachments, rebinds ? [] : [file])
+                XCTAssertEqual(session.pendingTaggedFileAttachments, rebinds ? [] : [unreadableTag])
+                XCTAssertTrue(session.pendingInstructions.isEmpty)
+            }
+        }
+
         func testQueuedTurnRefusesUnavailableFileBeforeProviderDispatch() async throws {
             let fixture = try await AgentRepromptTestFixture()
             defer { fixture.cleanUp() }
