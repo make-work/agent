@@ -228,6 +228,10 @@ struct ComposeTabState: Codable, Identifiable, Equatable {
         self.contextBuilder = contextBuilder
     }
 
+    /// Set in a decoder's `userInfo` to leave `selection` empty. It is the costliest field to decode,
+    /// and damage in it never makes a tab unreadable, so skipping it changes no other outcome.
+    static let omitsSelection = CodingUserInfoKey(rawValue: "ComposeTabState.omitsSelection")!
+
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         id = try c.decodeIfPresent(UUID.self, forKey: .id) ?? WorkspaceDecodeSynthesis.mark(UUID())
@@ -245,7 +249,9 @@ struct ComposeTabState: Codable, Identifiable, Equatable {
         activeChatSessionID = try c.decodeIfPresent(UUID.self, forKey: .activeChatSessionID)
         activeAgentSessionID = try c.decodeIfPresent(UUID.self, forKey: .activeAgentSessionID)
         isForegroundAgentDraft = activeAgentSessionID == nil && (try? c.decode(Bool.self, forKey: .isForegroundAgentDraft)) == true
-        selection = (try? c.decodeIfPresent(StoredSelection.self, forKey: .selection)) ?? .init()
+        selection = decoder.userInfo[Self.omitsSelection] != nil
+            ? .init()
+            : (try? c.decodeIfPresent(StoredSelection.self, forKey: .selection)) ?? .init()
         expandedFolders = try c.decodeIfPresent([String].self, forKey: .expandedFolders) ?? []
         promptText = try c.decodeIfPresent(String.self, forKey: .promptText) ?? ""
         selectedMetaPromptIDs = try c.decodeIfPresent([UUID].self, forKey: .selectedMetaPromptIDs) ?? []
