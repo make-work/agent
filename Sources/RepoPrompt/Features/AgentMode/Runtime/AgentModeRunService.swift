@@ -555,7 +555,7 @@ final class AgentModeRunService {
         let runtimePermission = dependencies.providerRuntimePermissionResolver(selectedAgent, session.permissionProfile)
         guard selectedAgent.acpProviderID != nil,
               session.runState == .running,
-              attachments.isEmpty || targetController.steersWithoutCancellingPrompt,
+              attachments.isEmpty || selectedAgent.acceptsFileAttachments,
               session.runID == targetRunID,
               session.activeRunAttemptID == targetRunAttemptID,
               session.acpController === targetController

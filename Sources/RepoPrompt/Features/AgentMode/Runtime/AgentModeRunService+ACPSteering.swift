@@ -163,6 +163,7 @@ extension AgentModeRunService {
                     AgentACPSteeringAttemptLedger.ReplayableUserIntent(
                         sourceID: instruction.optimisticUserItemID ?? instruction.id,
                         providerText: instruction.providerText,
+                        attachments: instruction.attachments,
                         managed: instruction.managed,
                         runtimeInputAdmission: instruction.runtimeInputAdmission
                     )
@@ -177,6 +178,9 @@ extension AgentModeRunService {
                         }
                     )
                     : []
+                var promptFileIDs = Set<UUID>()
+                let promptFiles = (interruptedIntents.flatMap(\.attachments) + steeringBatch.flatMap(\.attachments))
+                    .filter { promptFileIDs.insert($0.id).inserted }
                 let interruptedIntentsAreCurrent = { [weak session] () -> Bool in
                     guard let session else { return false }
                     return interruptedIntents.allSatisfy { intent in
@@ -227,7 +231,7 @@ extension AgentModeRunService {
                 var preparationRefused = false
                 let augmentedSteeringText = await hooks.providerInput.augmentUserMessageForProviderSend(
                     providerTextForSend,
-                    steeringBatch.flatMap(\.attachments),
+                    promptFiles,
                     steeringBatch.flatMap { $0.providerTaggedFileAttachments ?? $0.taggedFileAttachments },
                     session, steeringBatch.contains(where: \.skipsSlashExpansion),
                     {
@@ -291,7 +295,7 @@ extension AgentModeRunService {
                 let sent = await submitActiveACPPromptIfSupported(
                     session: session,
                     messageForRun: augmentedSteeringText.text,
-                    attachments: steeringBatch.flatMap(\.attachments),
+                    attachments: promptFiles,
                     targetRunID: runID,
                     targetRunAttemptID: runAttemptID,
                     targetController: controller,
@@ -302,6 +306,9 @@ extension AgentModeRunService {
                         augmentedSteeringText.dispatchIsCurrent()
                             && ledger.canWrite(batchID: batchID)
                             && interruptedIntentsAreCurrent()
+                            // Never cancel a tool approved after these messages were sent; they go out next turn.
+                            && (!cancelFirst || ledger.inFlight?.wasActuallyCancelled == true
+                                || steeringBatch.contains { $0.createdAt > session.lastACPApprovalAnsweredAt ?? .distantPast })
                             && steeringBatch.allSatisfy { instruction in
                                 instruction.runtimeInputAdmission?.isCurrent() != false
                                     && instruction.managed.map { session.admitsManagedACPSteering($0) } != false
@@ -570,27 +577,29 @@ extension AgentModeRunService {
         interrupted: [AgentACPSteeringAttemptLedger.ReplayableUserIntent] = [],
         cancelFirst: Bool
     ) -> String {
-        let steeringTexts = instructions
+        let nonblankTexts = instructions
             .map(\.providerText)
             .filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
-        guard !steeringTexts.isEmpty else { return "" }
-        guard cancelFirst else { return steeringTexts.joined(separator: "\n\n") }
+        guard cancelFirst else { return nonblankTexts.joined(separator: "\n\n") }
 
+        // An accepted message without text carries files.
+        let framed = { (text: String) in
+            text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "(attached files)" : text
+        }
+        let steeringTexts = instructions.map { framed($0.providerText) }
         let steeringSourceIDs = Set(instructions.map { $0.optimisticUserItemID ?? $0.id })
         var seenInterruptedSourceIDs = Set<UUID>()
         let interruptedTexts = interrupted.compactMap { intent -> String? in
-            let text = intent.providerText
-            guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-                  !steeringSourceIDs.contains(intent.sourceID),
+            guard !steeringSourceIDs.contains(intent.sourceID),
                   seenInterruptedSourceIDs.insert(intent.sourceID).inserted
             else {
                 return nil
             }
-            return text
+            return framed(intent.providerText)
         }
 
         guard !interruptedTexts.isEmpty || steeringTexts.count > 1 else {
-            return steeringTexts[0]
+            return nonblankTexts.first ?? ""
         }
 
         let interruptedSection = interruptedTexts.isEmpty ? "" : """

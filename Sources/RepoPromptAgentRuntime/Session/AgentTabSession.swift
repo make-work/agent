@@ -569,6 +569,8 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
     }
 
     package private(set) var pendingApprovals: [AgentApprovalRequest] = []
+    /// When an ACP approval card was last answered. A steer sent before then must not cancel the approved tool.
+    package private(set) var lastACPApprovalAnsweredAt: Date?
 
     @Published package private(set) var pendingApproval: AgentApprovalRequest? = nil {
         didSet { noteMonitorObservationInputsChanged() }
@@ -618,6 +620,8 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
     package func removePendingApproval(id: UUID) -> AgentApprovalRequest? {
         guard let index = pendingApprovals.firstIndex(where: { $0.id == id }) else { return nil }
         let removed = pendingApprovals.remove(at: index)
+        // Answers remove by card ID; a provider withdrawing its request removes by request ID.
+        if case .acp = removed.requestID { lastACPApprovalAnsweredAt = Date() }
         syncPendingApproval()
         return removed
     }

@@ -1,5 +1,6 @@
 import Foundation
 import RepoPromptACPProviders
+import RepoPromptDomainRuntime
 
 /// In-memory, attempt-scoped owner for ACP active steering readiness, single in-flight batch
 /// reservation, exact terminal cut, and bounded logical predecessor provenance.
@@ -45,23 +46,26 @@ package final class AgentACPSteeringAttemptLedger {
     package struct ReplayableUserIntent: Equatable {
         package let sourceID: UUID
         package let providerText: String
+        package let attachments: [AgentFileAttachment]
         package let managed: AgentTabSession.ACPSteeringManagedContext?
         package let runtimeInputAdmission: AgentProviderInputAdmission?
 
         package init(
             sourceID: UUID,
             providerText: String,
+            attachments: [AgentFileAttachment] = [],
             managed: AgentTabSession.ACPSteeringManagedContext? = nil,
             runtimeInputAdmission: AgentProviderInputAdmission? = nil
         ) {
             self.sourceID = sourceID
             self.providerText = providerText
+            self.attachments = attachments
             self.managed = managed
             self.runtimeInputAdmission = runtimeInputAdmission
         }
 
         package static func == (lhs: Self, rhs: Self) -> Bool {
-            lhs.sourceID == rhs.sourceID && lhs.providerText == rhs.providerText
+            lhs.sourceID == rhs.sourceID && lhs.providerText == rhs.providerText && lhs.attachments == rhs.attachments
         }
     }
 
@@ -228,7 +232,9 @@ package final class AgentACPSteeringAttemptLedger {
         guard case let .confirmed(intents) = predecessorProvenance else { return [] }
         return intents.filter { intent in
             guard !excludedSourceIDs.contains(intent.sourceID) else { return false }
-            guard !intent.providerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            guard !intent.providerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                || !intent.attachments.isEmpty
+            else {
                 return false
             }
             if let managed = intent.managed {

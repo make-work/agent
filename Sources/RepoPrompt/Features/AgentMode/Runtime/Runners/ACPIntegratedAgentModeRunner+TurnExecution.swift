@@ -225,10 +225,11 @@ extension ACPIntegratedAgentModeRunner {
             let initialProvenance: [AgentACPSteeringAttemptLedger.ReplayableUserIntent] = if !isRowlessSystemOrWakeTurn {
                 if let explicit = startOutcome?.acpInitialProvenance {
                     explicit
-                } else if !trimmedInitialUserMessage.isEmpty {
+                } else if !trimmedInitialUserMessage.isEmpty || !attachments.isEmpty {
                     [AgentACPSteeringAttemptLedger.ReplayableUserIntent(
                         sourceID: UUID(),
-                        providerText: initialUserMessage
+                        providerText: initialUserMessage,
+                        attachments: attachments
                     )]
                 } else {
                     []

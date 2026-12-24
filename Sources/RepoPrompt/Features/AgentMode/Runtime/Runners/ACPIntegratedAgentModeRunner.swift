@@ -764,6 +764,16 @@ final class ACPIntegratedAgentModeRunner {
             onContentRefusal("This agent does not accept images. Your message is back in the composer.")
             return false
         }
+        let steersWithoutCancel = controller.steersWithoutCancellingPrompt
+        if !steersWithoutCancel, !attachments.isEmpty {
+            // Read the files as the send will, so an unreadable one never costs the user the running turn.
+            do {
+                try await Task.detached { _ = try ACPPromptContentBuilder.blocks(text: "", attachments: attachments) }.value
+            } catch {
+                onContentRefusal(error.localizedDescription)
+                return false
+            }
+        }
         guard inputResourcesAreCurrent(), session.runState == .running,
               session.runID == runID,
               session.activeRunAttemptID == runAttemptID,
@@ -778,7 +788,6 @@ final class ACPIntegratedAgentModeRunner {
         // locks provider selection while a run is active, and reapplying Cursor/OpenCode
         // dynamic model aliases (notably Cursor `auto`) can fail before session/cancel.
 
-        let steersWithoutCancel = controller.steersWithoutCancellingPrompt
         var replacementToken: ACPAgentSessionController.SteeringReplacementToken?
         let abandonReplacementIfNeeded = { [controller] in
             if let token = replacementToken {
