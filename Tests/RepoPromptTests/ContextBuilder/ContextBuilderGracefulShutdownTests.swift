@@ -1,4 +1,5 @@
 import Foundation
+import MCP
 import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 @testable import RepoPromptApp
@@ -338,6 +339,161 @@ final class ContextBuilderGracefulShutdownTests: XCTestCase {
             settle: { _ = viewModel.finalizeRunForTesting($0, outcome: .completed) }
         )
     }
+
+    func testWindowObserversExistOnlyWhileContextBuilderIsOn() {
+        let settings = GlobalSettingsStore.shared
+        defer { settings.setFeatures([.contextBuilder: true]) }
+        settings.setFeatures([.contextBuilder: false])
+        let window = makeWindow()
+        let viewModel = window.contextBuilderAgentViewModel
+        let baseSaveListeners = window.workspaceManager.test_beforeSaveListenerCount()
+
+        for isOn in [false, true, false, true] {
+            settings.setFeatures([.contextBuilder: isOn])
+            // An unrelated switch must not add a second set of observers.
+            settings.setFeatures([.spotlight: false])
+            settings.setFeatures([.spotlight: true])
+            XCTAssertEqual(window.workspaceManager.test_workspaceDidSwitchListenerCount(label: "discover"), isOn ? 1 : 0)
+            XCTAssertEqual(window.workspaceManager.test_beforeSaveListenerCount(), baseSaveListeners + (isOn ? 1 : 0))
+            XCTAssertEqual(viewModel.tabCloseListenerToken != nil, isOn)
+            XCTAssertEqual(viewModel.cancellables.isEmpty, !isOn)
+        }
+
+        viewModel.prepareForWindowClose()
+        settings.setFeatures([.contextBuilder: false])
+        settings.setFeatures([.contextBuilder: true])
+        XCTAssertNil(viewModel.tabCloseListenerToken, "A closing window must not start observing again")
+        XCTAssertTrue(viewModel.cancellables.isEmpty)
+    }
+
+    func testSwitchingOffCancelsAndDrainsARunningRun() async {
+        let settings = GlobalSettingsStore.shared
+        defer { settings.setFeatures([.contextBuilder: true, .history: true]) }
+        settings.setFeatures([.contextBuilder: true])
+        let window = makeWindow()
+        let viewModel = window.contextBuilderAgentViewModel
+        let provider = GatedHeadlessAgentProvider()
+        let executionGate = ContextBuilderTestGate()
+        let record = makeRecord()
+        XCTAssertTrue(record.installProvider(provider))
+        record.executionTask = Task { await executionGate.wait() }
+        XCTAssertTrue(viewModel.registerRunRecordForTesting(record, makeCurrent: true))
+        viewModel.insertActiveContextBuilderRunTab(record.tabID)
+
+        settings.setFeatures([.history: false])
+        XCTAssertFalse(record.isTerminal, "Another feature's switch must not touch the run")
+
+        settings.setFeatures([.contextBuilder: false])
+        await provider.waitUntilDisposeStarted()
+        XCTAssertEqual(record.terminalOutcome, .cancelled)
+        XCTAssertNil(viewModel.runRegistry.activeRecord(tabID: record.tabID))
+        await provider.allowDispose()
+        await executionGate.open()
+        await record.awaitTeardownSettlement()
+        let disposeCallCount = await provider.disposeCallCount()
+        XCTAssertEqual(disposeCallCount, 1)
+    }
+
+    func testRequestRunsWhileOnAndIsCancelledAndAwaitedWhenSwitchedOff() async throws {
+        let suite = "context-builder-switch-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent("\(suite).json")
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: file)
+        }
+        let settings = GlobalSettingsStore(defaults: defaults, fileStore: GlobalSettingsFileStore(fileURL: file))
+        let refusal = "Context Builder is turned off. Turn it on in Settings → Experimental."
+        var calls = 0
+        var ended = 0
+        let entered = ContextBuilderTestGate()
+
+        let answer = try await ContextBuilderExecutionService.whileSwitchedOn(settings: settings) {
+            calls += 1
+            return "answer"
+        }
+        XCTAssertEqual(answer, "answer")
+        XCTAssertEqual(calls, 1)
+
+        let running = Task {
+            try await ContextBuilderExecutionService.whileSwitchedOn(settings: settings) {
+                calls += 1
+                defer { ended += 1 }
+                await entered.open()
+                try await Task.sleep(for: .seconds(600))
+            }
+        }
+        await entered.wait()
+        settings.setFeatures([.contextBuilder: false])
+        do {
+            try await running.value
+            XCTFail("Switching off must end the request")
+        } catch {
+            XCTAssertTrue(error.localizedDescription.contains(refusal), error.localizedDescription)
+        }
+        XCTAssertEqual(ended, 1, "The caller is answered only after the request has ended")
+
+        do {
+            try await ContextBuilderExecutionService.whileSwitchedOn(settings: settings) { calls += 1 }
+            XCTFail("A new request must be refused")
+        } catch {
+            XCTAssertTrue(error.localizedDescription.contains(refusal), error.localizedDescription)
+        }
+        XCTAssertEqual(calls, 2)
+    }
+
+    #if DEBUG
+        /// Calls the run directly, so only the check beside registration can refuse it.
+        func testRunValidatedBeforeSwitchOffNeverRegisters() async throws {
+            let settings = GlobalSettingsStore.shared
+            for isOn in [true, false] {
+                try await ContextBuilderMultiRootDiscoveryDriver.withDriver { driver in
+                    defer { settings.setFeatures([.contextBuilder: true]) }
+                    let context = try await driver.resolve()
+                    let authority = try await driver.authority(context)
+                    settings.setFeatures([.contextBuilder: isOn])
+                    do {
+                        let completion = try await driver.fixture.perform("run after validation") {
+                            try await driver.run(context, authority: authority)
+                        }
+                        XCTAssertTrue(isOn, "A run started after the switch went off")
+                        try await driver.assertReleased(runID: completion.runID)
+                    } catch let error as MCPError {
+                        XCTAssertFalse(isOn, error.localizedDescription)
+                        XCTAssertTrue(error.localizedDescription.contains("Context Builder is turned off."), error.localizedDescription)
+                        XCTAssertTrue(driver.vm.runRegistry.retainedRecordsSnapshot().isEmpty)
+                    }
+                    XCTAssertEqual(driver.constructed, isOn ? 1 : 0)
+                    XCTAssertEqual(driver.streamStarts, isOn ? 1 : 0)
+                }
+            }
+        }
+
+        func testSwitchingOffDuringValidationRefusesTheClientAndNeverRegisters() async throws {
+            let settings = GlobalSettingsStore.shared
+            try await ContextBuilderMultiRootDiscoveryDriver.withDriver(routedRuntime: true) { driver in
+                defer { settings.setFeatures([.contextBuilder: true]) }
+                let context = try await driver.resolve()
+                let parent = try await driver.fixture.perform("invoking socket") {
+                    try await driver.connectInvokingAgent(context)
+                }
+                var validations = 0
+                driver.providerValidationBody = {
+                    validations += 1
+                    settings.setFeatures([.contextBuilder: false])
+                }
+                let reply = try await driver.fixture.perform("switch off during validation") {
+                    try await driver.invoke(using: parent)
+                }
+                let text = ContextBuilderMultiRootDiscoveryDriver.text(reply)
+                XCTAssertEqual(validations, 1)
+                XCTAssertEqual(reply.isError, true, text)
+                XCTAssertTrue(text.contains("Context Builder is turned off."), text)
+                XCTAssertEqual(driver.constructed, 0)
+                XCTAssertTrue(driver.vm.runRegistry.retainedRecordsSnapshot().isEmpty)
+            }
+        }
+    #endif
 
     private func assertWaiterResolvesBeforeTeardown(
         viewModel: ContextBuilderAgentViewModel,

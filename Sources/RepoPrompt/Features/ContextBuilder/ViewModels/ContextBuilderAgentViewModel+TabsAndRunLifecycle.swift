@@ -468,6 +468,13 @@ extension ContextBuilderAgentViewModel {
                     return
                 }
 
+                // Validation above suspends, and switching off cannot see a run before it registers.
+                if let refusal = settingsManager.optionalFeatures().refusal(for: .contextBuilder) {
+                    restoreConfiguration()
+                    continuation.resume(throwing: MCPError.invalidRequest(refusal))
+                    return
+                }
+
                 let ownership = session.beginRunAttempt(source: "contextBuilder.mcp")
                 let record = ContextBuilderRunRecord(
                     runID: runID,

@@ -670,6 +670,10 @@ final class ContextBuilderAgentViewModel: ObservableObject {
     /// Track which agents are running (for cleanup)
     var activeAgentRuns: Set<UUID> = []
 
+    /// Follows the feature switch for the lifetime of the window.
+    private var featureSubscription: AnyCancellable?
+    private var workspaceSwitchListenerToken: UUID?
+    private var beforeSaveListenerToken: UUID?
     /// Token for tab-close listener (to remove on deinit if needed)
     var tabCloseListenerToken: UUID?
     var codexModelsSubscriptionTask: Task<Void, Never>?
@@ -706,11 +710,41 @@ final class ContextBuilderAgentViewModel: ObservableObject {
         self.automaticModelPollingEnabled = automaticModelPollingEnabled
         self.perfRecorder = perfRecorder
         self.providerFactory = providerFactory
+        // Projection-only removal leaves Context Builder state intact, so admit only idle tabs.
+        promptManager.hasActiveContextBuilderWorkForTab = { [weak self] tabID in
+            self?.hasActiveWork(forTabID: tabID) == true
+        }
+        featureSubscription = settingsManager.optionalFeatureChanges.sink { [weak self] features in
+            self?.applyFeatureSwitch(features)
+        }
+        applyFeatureSwitch(settingsManager.optionalFeatures())
+    }
+
+    /// Observers and model polling exist only while Context Builder is on.
+    private func applyFeatureSwitch(_ features: OptionalFeatureSnapshot) {
+        let isObserving = workspaceSwitchListenerToken != nil
+        guard features.isOn(.contextBuilder) != isObserving else { return }
+        guard isObserving else { return startObserving() }
+        persistCurrentSession()
+        stopObserving()
+        if let workspaceSwitchListenerToken {
+            workspaceManager?.removeWorkspaceDidSwitchListener(workspaceSwitchListenerToken)
+            self.workspaceSwitchListenerToken = nil
+        }
+        if let beforeSaveListenerToken {
+            workspaceManager?.removeBeforeSaveListener(beforeSaveListenerToken)
+            self.beforeSaveListenerToken = nil
+        }
+        Task { await cancelAllActiveRuns() }
+    }
+
+    private func startObserving() {
+        guard let workspaceManager else { return }
         refreshAvailableAgents()
 
         handleWorkspaceSwitch(workspaceManager.activeWorkspace)
 
-        workspaceManager.addWorkspaceDidSwitchListener(label: "discover") { [weak self] workspace in
+        workspaceSwitchListenerToken = workspaceManager.addWorkspaceDidSwitchListener(label: "discover") { [weak self] workspace in
             guard let self else { return }
             Task { @MainActor in
                 self.handleWorkspaceSwitch(workspace)
@@ -723,7 +757,7 @@ final class ContextBuilderAgentViewModel: ObservableObject {
             }
             .store(in: &cancellables)
 
-        workspaceManager.addBeforeSaveListener { [weak self] _ in
+        beforeSaveListenerToken = workspaceManager.addBeforeSaveListener { [weak self] _ in
             guard let self else { return }
             persistCurrentSession()
         }
@@ -785,11 +819,6 @@ final class ContextBuilderAgentViewModel: ObservableObject {
             }
             .store(in: &cancellables)
 
-        // Projection-only removal leaves Context Builder state intact, so admit only idle tabs.
-        promptManager.hasActiveContextBuilderWorkForTab = { [weak self] tabID in
-            self?.hasActiveWork(forTabID: tabID) == true
-        }
-
         // Register for tab-close events to cancel running tasks before tabs are removed
         tabCloseListenerToken = promptManager.addComposeTabsWillCloseListener { [weak self] tabIDs in
             guard let self else { return }
@@ -801,12 +830,19 @@ final class ContextBuilderAgentViewModel: ObservableObject {
     func prepareForWindowClose() {
         guard !hasPreparedForWindowClose else { return }
         hasPreparedForWindowClose = true
+        featureSubscription = nil
+        // The workspace's final save still needs the before-save listener.
+        stopObserving()
+    }
+
+    private func stopObserving() {
         backgroundPlanUIRefreshTask?.cancel()
         backgroundPlanUIRefreshTask = nil
         pendingBackgroundPlanRefreshTabIDs.removeAll()
         stopCodexModelsSubscription()
         stopOpenCodeModelsSubscription()
         stopCursorModelsSubscription()
+        stopGrokBuildModelsSubscription()
         if let tabCloseListenerToken {
             promptManager.removeComposeTabsWillCloseListener(tabCloseListenerToken)
             self.tabCloseListenerToken = nil
@@ -905,7 +941,8 @@ final class ContextBuilderAgentViewModel: ObservableObject {
     }
 
     func updateDynamicModelPolling(startCursorPolling: Bool = true) {
-        guard automaticModelPollingEnabled, !hasPreparedForWindowClose else { return }
+        guard automaticModelPollingEnabled, !hasPreparedForWindowClose,
+              settingsManager.optionalFeatures().isOn(.contextBuilder) else { return }
         updateCodexModelPolling()
         updateOpenCodeModelPolling()
         updateCursorModelPolling(startPolling: startCursorPolling)

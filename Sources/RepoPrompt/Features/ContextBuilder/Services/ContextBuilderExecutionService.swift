@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 import MCP
 import RepoPromptAgentProviderContracts
@@ -11,6 +12,34 @@ import RepoPromptWorkspaceCore
 enum ContextBuilderExecutionService {
     nonisolated static let missingConfiguredOracleModelMessage =
         "Context Builder requires an Oracle model for plan, question, or review responses. Select an Oracle model in Agent Models or use an exposed compatible Model Preset. To gather context and continue planning or review yourself, omit response_type, oracle_preset, and export_response."
+
+    /// Runs one request while Context Builder is on. Switching it off cancels the whole request,
+    /// including a follow-up answer, waits for it to end and tells the caller why.
+    static func whileSwitchedOn<T: Sendable>(
+        settings: GlobalSettingsStore = .shared,
+        operation: @escaping @MainActor () async throws -> T
+    ) async throws -> T {
+        if let refusal = settings.optionalFeatures().refusal(for: .contextBuilder) {
+            throw MCPError.invalidRequest(refusal)
+        }
+        let request = Task { try await operation() }
+        let switchOff = settings.optionalFeatureChanges
+            .filter { !$0.isOn(.contextBuilder) }
+            .sink { _ in request.cancel() }
+        defer { switchOff.cancel() }
+        do {
+            return try await withTaskCancellationHandler {
+                try await request.value
+            } onCancel: {
+                request.cancel()
+            }
+        } catch {
+            if let refusal = settings.optionalFeatures().refusal(for: .contextBuilder) {
+                throw MCPError.invalidRequest(refusal)
+            }
+            throw error
+        }
+    }
 
     static func startDiscovery(
         runID: UUID, agent: AgentProviderKind, routeID: Int, tabID: UUID?, behavior: ContextBuilderRunBehavior,

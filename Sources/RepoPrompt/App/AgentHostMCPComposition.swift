@@ -93,7 +93,9 @@ extension MCPHostRouteResources {
                 case .manageSelection:
                     return try await host.executeHostSelection(args: args, invocation: invocation)
                 case .contextBuilder:
-                    return try await host.executeHostContextBuilder(args, invocation: invocation)
+                    return try await ContextBuilderExecutionService.whileSwitchedOn {
+                        try await host.executeHostContextBuilder(args, invocation: invocation)
+                    }
                 case .askOracle, .oracleChatLog:
                     return try await host.executeHostOracle(name: name, args: args, invocation: invocation)
                 case .git:
