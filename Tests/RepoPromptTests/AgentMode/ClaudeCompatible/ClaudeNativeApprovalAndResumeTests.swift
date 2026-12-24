@@ -5,6 +5,7 @@ import RepoPromptAIContracts
 @testable import RepoPromptApp
 import RepoPromptClaudeProvider
 import RepoPromptDomainRuntime
+import RepoPromptMCPServer
 import RepoPromptProviderQuota
 import RepoPromptSettingsCore
 import XCTest
@@ -3358,6 +3359,140 @@ final class ClaudeNativeProviderTurnLifecycleTests: XCTestCase {
         XCTAssertEqual(session.draftText, expectedDraft)
         let sends = await controller.sentCount
         XCTAssertEqual(sends, 0)
+        await h.host.claudeCoordinator.shutdownClaudeSession(session)
+    }
+
+    /// The route of a live process, as the steering wait sees it: linked but not connected yet.
+    @MainActor
+    private final class SteerRoute {
+        var isLinked = true
+        var isConnected = false
+        var callerIsCurrent = true
+        private(set) var checks = 0
+
+        init(host: AgentModeViewModel, tabID: UUID) throws {
+            let endpoint = try XCTUnwrap(host.linkExecutionRuntime.agentSessionLinkObserverEndpoint(tabID: tabID))
+            let connectionID = UUID()
+            host.test_agentSessionLinkHasActiveOutboundLink = { @MainActor _ in self.isLinked }
+            host.test_agentSessionLinkAuthoritativeRunCatalogRouteToken = { @MainActor runID, _, _ in
+                self.checks += 1
+                guard self.isConnected else { return nil }
+                return AgentSessionLinkRunCatalogRouteToken(
+                    runID: runID, observerEndpoint: endpoint, connectionID: connectionID,
+                    routingAuthorityGeneration: 1, connectionLifecycleGeneration: 1
+                )
+            }
+            host.test_agentSessionLinkCurrentRunCatalogRouteToken = { token, _ in token.connectionID == connectionID }
+        }
+    }
+
+    private func unroutedSteerFixture() async throws -> (
+        AgentSessionLinkRunnerHarness, AgentTabSession, MonitorFakeNativeController, AgentModeRunService, SteerRoute
+    ) {
+        let (h, session, controller, _) = try await spyFixture()
+        let service = h.host.test_initializeRunService(expectedPIDPolicyArmer: { _ in true })
+        await controller.emit(.providerTurnStarted(turnID: UUID()))
+        await until("the turn to steer is running") { session.runState == .running }
+        return try (h, session, controller, service, SteerRoute(host: h.host, tabID: session.tabID))
+    }
+
+    func testSteersWaitForALateRouteAndGoOutOnceInOrder() async throws {
+        let (h, session, controller, service, route) = try await unroutedSteerFixture()
+        try queueSteer("first steer", in: session, service: service)
+        _ = await service.submitQueuedClaudeSteeringIfSupported(session: session)
+        await until("the first steer waits for its route") { route.checks >= 3 }
+        try queueSteer("second steer", in: session, service: service)
+        _ = await service.submitQueuedClaudeSteeringIfSupported(session: session)
+        let early = await controller.sentCount
+        XCTAssertEqual(early, 0, "nothing is written without a route")
+
+        let flush = try XCTUnwrap(session.claudeSteeringFlushTask)
+        route.isConnected = true
+        await flush.task.value
+
+        let sent = await controller.sentMessages
+        let shutdowns = await controller.shutdownCount
+        XCTAssertEqual(sent.count, 2)
+        XCTAssertTrue(sent.first?.contains("first steer") == true)
+        XCTAssertTrue(sent.last?.contains("second steer") == true)
+        XCTAssertEqual(shutdowns, 0, "steering never replaces the process")
+        XCTAssertFalse(session.items.contains { $0.kind == .error })
+        XCTAssertEqual(session.draftText, "")
+        await service.cancelRun(tabID: session.tabID, session: session, completion: .terminalTeardownCompleted)
+        await h.host.claudeCoordinator.shutdownClaudeSession(session)
+    }
+
+    func testStopEndsASteersRouteWaitAndReturnsItOnce() async throws {
+        let (h, session, controller, service, route) = try await unroutedSteerFixture()
+        let held = AgentFileAttachment(source: .url("https://example.invalid/held.png"))
+        try queueSteer("stopped steer", in: session, service: service, files: [held])
+        _ = await service.submitQueuedClaudeSteeringIfSupported(session: session)
+        await until("the steer waits for its route") { route.checks >= 3 }
+        let flush = try XCTUnwrap(session.claudeSteeringFlushTask)
+
+        let stopped = ContinuousClock.now
+        await service.cancelRun(tabID: session.tabID, session: session, completion: .terminalTeardownCompleted)
+        await flush.task.value
+        XCTAssertLessThan(ContinuousClock.now - stopped, .seconds(5), "Stop does not sit out the 10 s wait")
+
+        route.isConnected = true
+        let sent = await controller.sentCount
+        XCTAssertEqual(sent, 0)
+        XCTAssertEqual(session.draftText, "stopped steer")
+        XCTAssertEqual(session.pendingFileAttachments, [held])
+        await h.host.claudeCoordinator.shutdownClaudeSession(session)
+    }
+
+    func testSteerWhoseRouteNeverArrivesIsReturnedOnceWithItsFiles() async throws {
+        let (h, session, controller, service, route) = try await unroutedSteerFixture()
+        h.host.claudeCoordinator.test_setProviderInputRouteWaitBudget(perWaitSeconds: 0.3, totalSeconds: 0.3)
+        let held = AgentFileAttachment(source: .url("https://example.invalid/held.png"))
+        let newer = AgentFileAttachment(source: .url("https://example.invalid/newer.png"))
+        try queueSteer("unrouted steer", in: session, service: service, files: [held])
+        _ = await service.submitQueuedClaudeSteeringIfSupported(session: session)
+        await until("the steer waits for its route") { route.checks >= 3 }
+        session.draftText = "newer draft"
+        session.pendingFileAttachments = [newer]
+        await session.claudeSteeringFlushTask?.task.value
+
+        let sent = await controller.sentCount
+        let shutdowns = await controller.shutdownCount
+        XCTAssertEqual(sent, 0)
+        XCTAssertEqual(shutdowns, 0, "steering never replaces the process")
+        XCTAssertEqual(session.draftText, "unrouted steer\nnewer draft", "text and files come back together")
+        XCTAssertEqual(session.pendingFileAttachments, [held, newer])
+        XCTAssertEqual(session.items.count { $0.kind == .error && $0.text.contains("[route:unavailable]") }, 1)
+        XCTAssertEqual(session.runState, .running, "the turn being steered carries on")
+        await service.cancelRun(tabID: session.tabID, session: session, completion: .terminalTeardownCompleted)
+        await h.host.claudeCoordinator.shutdownClaudeSession(session)
+    }
+
+    func testRouteWaitEndsEarlyWhenTheLinkOrItsCallerIsGone() async throws {
+        let (h, session, _, service, route) = try await unroutedSteerFixture()
+        let started = ContinuousClock.now
+        let unlinked = Task { @MainActor in
+            await h.host.linkExecutionRuntime.qualifyProviderInputRoute(
+                for: session, routeWait: .init(timeout: 30, isSteering: true, isCurrent: { true })
+            )
+        }
+        await until("the wait starts") { route.checks >= 3 }
+        route.isLinked = false
+        let withoutLink = await unlinked.value
+        XCTAssertEqual(withoutLink, .notRequired, "a session with no link left needs no route")
+
+        route.isLinked = true
+        let checks = route.checks
+        let finished = Task { @MainActor in
+            await h.host.linkExecutionRuntime.qualifyProviderInputRoute(
+                for: session, routeWait: .init(timeout: 30, isSteering: true, isCurrent: { route.callerIsCurrent })
+            )
+        }
+        await until("the second wait starts") { route.checks >= checks + 3 }
+        route.callerIsCurrent = false
+        let withoutCaller = await finished.value
+        XCTAssertEqual(withoutCaller, .superseded)
+        XCTAssertLessThan(ContinuousClock.now - started, .seconds(10), "neither wait runs to its limit")
+        await service.cancelRun(tabID: session.tabID, session: session, completion: .terminalTeardownCompleted)
         await h.host.claudeCoordinator.shutdownClaudeSession(session)
     }
 

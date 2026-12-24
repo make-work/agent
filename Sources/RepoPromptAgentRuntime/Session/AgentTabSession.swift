@@ -405,6 +405,7 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
     /// Only legacy superseding inputs reset accumulated predecessor outcomes and live provider successors.
     package var claudeLegacyHostTurnIDs: Set<UUID> = []
     package func acceptClaudeHostTurn(_ turnID: UUID, isCooperative: Bool = false) {
+        claudeOpeningInputAttemptID = nil
         claudeExpectedTurnIDs.insert(turnID)
         claudeAcceptedHostTurnIDs.insert(turnID)
         guard !isCooperative else { return }
@@ -1102,6 +1103,9 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
 
     /// Task that drains `pendingClaudeSteeringInstructions` one-by-one, waiting for MCP tool idle between each.
     package var claudeSteeringFlushTask: ClaudeSteeringFlushTask?
+
+    /// The attempt whose own first message has not reached Claude yet. Steering for it stays queued.
+    package var claudeOpeningInputAttemptID: UUID?
 
     /// ACP steering queue — carries text accepted for serialized live steering.
     package typealias ACPSteeringManagedContext = AgentACPSteeringManagedContext

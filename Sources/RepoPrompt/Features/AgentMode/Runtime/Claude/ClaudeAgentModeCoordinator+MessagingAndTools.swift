@@ -256,8 +256,8 @@ extension ClaudeAgentModeCoordinator {
 
         // A controller this send launched (fresh start, or a replacement after a recycle) has a
         // RepoPrompt MCP child that may not have connected and committed its route yet, so its route
-        // qualification may wait, boundedly, for the server-owned route token. A reused controller
-        // never waits: a missing route there is a lost route and recycles at once, as before.
+        // qualification may wait, boundedly, for the server-owned route token. An ordinary turn on a
+        // reused controller never waits: a missing route there is a lost route and recycles at once.
         var controllersLaunchedBySend: Set<ObjectIdentifier> = []
         var routeWaitSecondsSpent: TimeInterval = 0
         var hasRecycledAfterRouteWait = false
@@ -361,20 +361,22 @@ extension ClaudeAgentModeCoordinator {
 
             // A control command carries no oversight supplement, so its ordinary native route
             // and conversation fences suffice without the additional oversight route proof.
-            // Steering (recovery disallowed) never waits: it must keep failing closed at once.
+            // Steering (recovery disallowed) may not replace the process, whose child may still be
+            // connecting for the turn being steered. It waits instead, and then still fails closed.
+            let isSteering = !allowsCatalogRouteControllerRecovery
             let mayWaitForRoute = !isMaintenance
-                && allowsCatalogRouteControllerRecovery
-                && controllersLaunchedBySend.contains(ensuredControllerID)
+                && (isSteering || controllersLaunchedBySend.contains(ensuredControllerID))
             var routeWait: AgentSessionLinkExecutionRuntime.ProviderInputRouteWait?
             let routeWaitBudget = min(
                 providerInputRouteWaitTimeoutSeconds,
                 providerInputRouteTotalWaitBudgetSeconds - routeWaitSecondsSpent
             )
             if mayWaitForRoute, routeWaitBudget > 0 {
-                routeWait = .init(timeout: routeWaitBudget) { [weak self] in
+                routeWait = .init(timeout: routeWaitBudget, isSteering: isSteering) { [weak self] in
                     guard let self else { return false }
                     return intentIsCurrent(intent, for: session)
                         && sessionOwnsClaudeController(controller, for: session)
+                        && inputResourcesAreCurrent() && allowsDispatch?() != false
                 }
             }
             let routeWaitStartedAt = Date()

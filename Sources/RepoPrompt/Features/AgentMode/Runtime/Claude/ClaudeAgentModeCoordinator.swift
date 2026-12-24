@@ -53,7 +53,7 @@ final class ClaudeAgentModeCoordinator {
         weak var sessionRuntime: AgentSessionRuntimeStore.Scope?
         let stageClaudeResumeRecoveryHandoff: @MainActor (_ session: AgentTabSession) async -> Bool
         let prependPendingHandoff: @MainActor (_ text: String, _ session: AgentTabSession) -> String
-        /// `routeWait` is non-nil only for a controller this send launched; see
+        /// `routeWait` is non-nil only for steering or a controller this send launched; see
         /// `AgentModeViewModel.qualifyProviderInputRoute(for:routeWait:)`.
         let qualifyAgentSessionLinkProviderInputRoute: @MainActor (
             _ session: AgentTabSession,
@@ -211,7 +211,7 @@ final class ClaudeAgentModeCoordinator {
     private let hasActiveChildAgentRunWaits: ActiveAgentRunWaitQuery
     private let steeringInterruptSafePointTimeoutSeconds: TimeInterval
     let autoEffortConfigurationProvider: @MainActor () -> AutoEffortConfiguration
-    /// Longest single wait for the exact oversight route of a controller this send launched.
+    /// Longest single wait for the exact oversight route, for steering or a controller this send launched.
     private(set) var providerInputRouteWaitTimeoutSeconds: TimeInterval
     /// Cap on the total route waiting one send may do across its controller attempts.
     private(set) var providerInputRouteTotalWaitBudgetSeconds: TimeInterval

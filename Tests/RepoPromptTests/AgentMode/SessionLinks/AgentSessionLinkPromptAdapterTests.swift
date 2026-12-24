@@ -5015,13 +5015,112 @@ final class AgentSessionLinkNativeAndHeadlessPromptAdapterTests: XCTestCase {
             return XCTFail("expected route loss to fail closed, got \(outcome)")
         }
         XCTAssertTrue(message.contains("could not verify the exact RepoPrompt MCP route"))
-        XCTAssertFalse(routeWaitOffered, "steering never waits for a route")
+        XCTAssertTrue(routeWaitOffered, "steering waits for a late route instead of recycling")
         XCTAssertEqual(policyReinstalls, 0, "steering never recycles, so it never re-arms a policy")
         XCTAssertEqual(factoryCalls, 1)
         XCTAssertEqual(physicalDispatchNotAttemptedCount, 1)
         XCTAssertEqual(shutdownCount, 0)
         XCTAssertEqual(sentCount, 0)
         XCTAssertTrue(session.claudeController === controller)
+    }
+
+    private enum OpeningOutcome { case routeArrives, routeNeverArrives, stopped }
+
+    /// Messages sent while a turn is still starting never overtake its first message, and none is lost.
+    func testClaudeSteersSentWhileTheTurnIsStartingFollowItsFirstMessage() async throws {
+        #if DEBUG
+            for outcome in [OpeningOutcome.routeArrives, .routeNeverArrives, .stopped] {
+                let controller = MonitorFakeNativeController()
+                let policies = MonitorRunPolicyInstallRecorder()
+                let fixture = try await makeFixture(
+                    agent: .claudeCode, claudeController: controller, connectionPolicyInstaller: policies.installer
+                )
+                fixture.inventory.publish(revision: 1, targetCount: 1)
+                let viewModel = fixture.viewModel
+                let session = fixture.session
+                let tabID = fixture.tabID
+                let endpoint = try XCTUnwrap(viewModel.linkExecutionRuntime.agentSessionLinkObserverEndpoint(tabID: tabID))
+                let clientName = try XCTUnwrap(AgentProviderKind.claudeCode.mcpClientNameHint)
+                let connectionID = UUID()
+                addTeardownBlock { @MainActor in
+                    await viewModel.cancelAgentRun(tabID: tabID)
+                    for runID in Set(policies.installedRunIDs) {
+                        await ServerNetworkManager.shared.revokeClientConnectionPolicy(
+                            for: clientName, windowID: endpoint.windowID, runID: runID
+                        )
+                    }
+                }
+                if outcome == .routeNeverArrives {
+                    viewModel.test_claudeCoordinator.test_setProviderInputRouteWaitBudget(perWaitSeconds: 0.5, totalSeconds: 1)
+                }
+                var routeChecks = 0
+                var isConnected = false
+                viewModel.test_agentSessionLinkAuthoritativeRunCatalogRouteToken = { @MainActor runID, _, _ in
+                    routeChecks += 1
+                    guard isConnected else { return nil }
+                    return AgentSessionLinkRunCatalogRouteToken(
+                        runID: runID, observerEndpoint: endpoint, connectionID: connectionID,
+                        routingAuthorityGeneration: 1, connectionLifecycleGeneration: 1
+                    )
+                }
+                viewModel.test_agentSessionLinkCurrentRunCatalogRouteToken = { candidate, _ in
+                    candidate.connectionID == connectionID
+                }
+
+                XCTAssertEqual(viewModel.submitUserTurn(text: "opening message", tabID: tabID), .submitted)
+                try await AsyncTestWait.waitUntil("the first message to wait for its route", timeout: 10) {
+                    routeChecks >= 3
+                }
+                let steers = ["steer one", "steer two"]
+                for steer in steers {
+                    XCTAssertEqual(viewModel.submitUserTurn(text: steer, tabID: tabID), .submitted)
+                }
+                XCTAssertEqual(session.pendingClaudeSteeringInstructions.count, 2, "\(outcome)")
+
+                switch outcome {
+                case .routeArrives:
+                    isConnected = true
+                    try await AsyncTestWait.waitUntil("all three messages to go out", timeout: 10) {
+                        await controller.sentCount >= 3
+                    }
+                case .stopped:
+                    await viewModel.cancelAgentRun(tabID: tabID)
+                    fallthrough
+                case .routeNeverArrives:
+                    try await AsyncTestWait.waitUntil("both steers to come back", timeout: 10) {
+                        session.pendingClaudeSteeringInstructions.isEmpty && !session.runState.isActive
+                    }
+                }
+                await session.claudeSteeringFlushTask?.task.value
+
+                let sent = await controller.sentMessages
+                let expected = outcome == .routeArrives ? ["opening message"] + steers : []
+                XCTAssertEqual(sent.count, expected.count, "\(outcome)")
+                for (message, text) in zip(sent, expected) {
+                    XCTAssertTrue(message.contains(text), "\(outcome): \(text) went out in order")
+                }
+                let draft = viewModel.draftRuntime.text(for: tabID)
+                for steer in steers {
+                    XCTAssertEqual(
+                        draft.components(separatedBy: steer).count - 1, outcome == .routeArrives ? 0 : 1, "\(outcome): \(draft)"
+                    )
+                }
+            }
+        #else
+            throw XCTSkip("Route authority seams require DEBUG helpers.")
+        #endif
+    }
+
+    func testRouteWaitLogLineCarriesAReasonAndNoRawIdentifiers() async {
+        let runID = UUID(), tabID = UUID()
+        let gap = await ServerNetworkManager.shared.runCatalogRouteGap(runID: runID, windowID: 1, tabID: tabID, attemptID: nil)
+        XCTAssertEqual(gap, .policy, "an unknown run has no registration")
+        let line = AgentSessionLinkCatalogDiagnostics.routeUnavailable(
+            gap, isSteering: true, runID: runID, tabID: tabID, waited: .milliseconds(1250)
+        )
+        XCTAssertTrue(line.hasPrefix("event=route-unavailable reason=policy input=steering run="), line)
+        XCTAssertTrue(line.hasSuffix(" waitedMs=1250"), line)
+        XCTAssertFalse(line.contains(runID.uuidString) || line.contains(tabID.uuidString), line)
     }
 
     /// After an app restart the first oversight send launches a fresh Claude process whose MCP child
