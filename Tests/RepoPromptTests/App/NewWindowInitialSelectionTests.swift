@@ -1209,7 +1209,7 @@ import XCTest
             }
         }
 
-        func testLinkDoesNotRaiseTheWindowWhenItsTabStartsShowingAnotherChat() async throws {
+        func testLinkSaysItFailedWhenItsTabStartsShowingAnotherChat() async throws {
             try await verifyTablessSessionReachesIndependentHost(
                 isStashed: false, isRunning: true, isMinimized: false, replacesSession: true
             )
@@ -1282,12 +1282,13 @@ import XCTest
                     let index = try XCTUnwrap(window.workspaceManager.workspaces.firstIndex { $0.id == active.id })
                     let resolver = vm.ui.sharedSession.resolveActions
                     defer { vm.ui.sharedSession.resolveActions = resolver }
-                    var frontsWhenReplaced: Int?
+                    let frontsBeforeLink = native.fronts
+                    var replaced = false
                     if replacesSession {
                         // The route's last check runs once the tab is selected. Swap the tab's chat there.
                         vm.ui.sharedSession.resolveActions = { _, tabID in
-                            if frontsWhenReplaced == nil, window.promptManager.activeComposeTabID == tabID {
-                                frontsWhenReplaced = native.fronts
+                            if !replaced, window.promptManager.activeComposeTabID == tabID {
+                                replaced = true
                                 window.workspaceManager.workspaces[index].composeTabs[1].activeAgentSessionID = UUID()
                             }
                             return nil
@@ -1295,12 +1296,16 @@ import XCTest
                     }
                     await router.route(url: url)
 
+                    let notice = window.workspaceManager.pendingWorkspaceSwitchBlockedNotice
                     if replacesSession {
                         window.workspaceManager.workspaces[index].composeTabs[1].activeAgentSessionID = sessionID
+                        XCTAssertTrue(replaced)
                         XCTAssertEqual(window.promptManager.activeComposeTabID, tab.id)
-                        XCTAssertEqual(native.fronts, try XCTUnwrap(frontsWhenReplaced), "Another chat's tab must not raise the window")
+                        XCTAssertEqual(native.fronts, frontsBeforeLink + 1, "Only the click itself may raise the window")
+                        XCTAssertEqual(notice?.title, "Couldn\u{2019}t Open Chat")
                         return
                     }
+                    XCTAssertNil(notice, label)
                     XCTAssertGreaterThan(native.fronts, 0, label)
                     XCTAssertFalse(native.isMiniaturized, label)
                     if isRunning {

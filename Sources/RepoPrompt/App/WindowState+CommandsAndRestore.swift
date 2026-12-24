@@ -454,10 +454,36 @@ extension WindowState {
     func routeToAgentSession(
         _ route: AgentSessionDeepLinkRoute, validatedWorkspace: WorkspaceModel, canReadRunningTranscript: Bool = false
     ) async -> AgentSessionRouteResult {
-        await AgentSharedSessionRouter.route(
+        let result = await AgentSharedSessionRouter.route(
             window: self, route: route, validatedWorkspace: validatedWorkspace,
             canReadRunningTranscript: canReadRunningTranscript
         )
+        reportAgentRouteFailure(result, route: route)
+        return result
+    }
+
+    /// A link brings the window forward before it navigates. If it then fails, say so instead of
+    /// leaving another chat in front with no explanation.
+    private func reportAgentRouteFailure(_ result: AgentSessionRouteResult, route: AgentSessionDeepLinkRoute) {
+        let shownSessionID = workspaceManager.activeAgentSessionID(forTabID: route.tabID, inWorkspaceID: route.workspaceID)
+        let showsTarget = workspaceManager.activeWorkspaceID == route.workspaceID
+            && promptManager.activeComposeTabID == route.tabID
+            && (route.sessionID == nil || shownSessionID == route.sessionID)
+        guard !showsTarget, !Task.isCancelled, !isClosing else { return }
+        let message: String
+        switch result {
+        case .routed, .workspaceSwitchBlocked:
+            // A blocked project switch already shows its own notice.
+            return
+        case .blockedByActiveDifferentSession:
+            // Unless another chat is running in that tab, the link is waiting and opens the chat by itself.
+            guard let running = agentModeViewModel.sessions[route.tabID], running.runState.isActive,
+                  running.activeAgentSessionID != route.sessionID else { return }
+            message = "Its tab is running another agent. Try again after that agent finishes."
+        case .workspaceUnavailable, .tabUnavailable, .sessionUnavailable, .sessionMismatch:
+            message = "This window is still showing another chat. The linked chat may have been closed, moved or deleted."
+        }
+        workspaceManager.setPendingWorkspaceSwitchBlockedNotice(.init(title: "Couldn\u{2019}t Open Chat", message: message))
     }
 
     func finishAgentRoutePresentation(_ route: AgentSessionDeepLinkRoute) {
