@@ -56,6 +56,7 @@ package extension AgentSessionDataService {
         let providerCleanupHandle: ProviderConversationCleanupHandle?
         let subscriptionAccountBinding: AgentSessionSubscriptionBinding
         let autoEditEnabled: Bool
+        let autoEditSettled: Bool?
         /// Optional because synthesized `Decodable` ignores property defaults: a pre-version-8 file
         /// carries no key at all, and a non-optional would fail the whole header decode.
         let autoWakeOnOversightUpdates: Bool?

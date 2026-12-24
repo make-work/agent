@@ -137,87 +137,20 @@ final class AgentModeProviderBindingService {
         return nil
     }
 
-    func autoEditGuidance(
-        for session: AgentTabSession
-    ) -> AgentModeViewModel.AutoEditPermissionGuidance? {
-        autoEditGuidance(
-            agent: session.selectedAgent,
-            autoEditEnabled: session.autoEditEnabled
-        )
-    }
-
-    func autoEditGuidance(
-        agent: AgentProviderKind,
-        autoEditEnabled: Bool
-    ) -> AgentModeViewModel.AutoEditPermissionGuidance? {
-        guard autoEditEnabled == false else { return nil }
-
-        if agent == .codexExec {
-            let level: CodexAgentToolPreferences.PermissionLevel
-            if let store = preferences.securePermissions {
-                guard let document = store.presentationDocuments(for: .codex).codex else { return nil }
-                level = document.permissionLevel()
-            } else {
-                level = CodexAgentToolPreferences.permissionLevel(defaults: preferences.defaults)
-            }
-            guard level != .readOnly else { return nil }
-            return AgentModeViewModel.AutoEditPermissionGuidance(
-                provider: .codex,
-                message: "Codex sandbox allows file edits — set Read Only",
-                actionTitle: "Set Read Only",
-                action: .setCodexReadOnly
-            )
-        }
-
-        if agent.usesClaudeTooling {
-            let level: ClaudeAgentToolPreferences.PermissionLevel
-            if let store = preferences.securePermissions {
-                guard let document = store.presentationDocuments(for: .claude).claude else { return nil }
-                level = document.permissionLevel()
-            } else {
-                level = ClaudeAgentToolPreferences.permissionLevel(defaults: preferences.defaults)
-            }
-            guard level != .requireApproval else { return nil }
-            return AgentModeViewModel.AutoEditPermissionGuidance(
-                provider: .claude,
-                message: "Claude sandbox allows file edits — set Require Approval",
-                actionTitle: "Set Require Approval",
-                action: .setClaudeRequireApproval
-            )
-        }
-
-        return nil
-    }
-
-    @discardableResult
-    func applyAutoEditGuidanceAction(
-        _ action: AgentModeViewModel.AutoEditPermissionGuidance.Action
-    ) -> AgentProviderBindingID {
-        switch action {
-        case .setCodexReadOnly:
-            setPermissionLevel(.codex(.readOnly))
-        case .setClaudeRequireApproval:
-            setPermissionLevel(.claude(.requireApproval))
-        }
-    }
-
     func providerPreferenceChanged(
         providerID: AgentProviderBindingID,
         sessions: [AgentTabSession],
         currentTabID: UUID?,
         codexCoordinator: CodexAgentModeCoordinator,
         scheduleSave: @escaping (UUID) -> Void,
-        updateActiveBindings: @escaping (AgentTabSession) -> Void,
-        refreshGuidance: @escaping () -> Void
+        updateActiveBindings: @escaping (AgentTabSession) -> Void
     ) {
         var shouldRefreshActiveBindings = false
-        var shouldRefreshGuidance = false
 
         for session in sessions where session.selectedAgent.providerBindingID == providerID {
             scheduleSave(session.tabID)
             if session.tabID == currentTabID {
                 shouldRefreshActiveBindings = true
-                shouldRefreshGuidance = true
             }
 
             switch providerID {
@@ -241,8 +174,6 @@ final class AgentModeProviderBindingService {
 
         if shouldRefreshActiveBindings, let active = sessions.first(where: { $0.tabID == currentTabID }) {
             updateActiveBindings(active)
-        } else if shouldRefreshGuidance {
-            refreshGuidance()
         }
     }
 

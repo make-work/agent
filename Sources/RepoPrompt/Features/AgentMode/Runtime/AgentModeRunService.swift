@@ -980,6 +980,10 @@ final class AgentModeRunService {
                     )
                     return
                 case .superseded:
+                    // If the run ended meanwhile, nothing else returns the messages queued behind this one.
+                    if ownsFlush(), !isCurrentClaudeSteeringAttempt(session: session, runID: runID, runAttemptID: runAttemptID) {
+                        restoreAttemptDrafts()
+                    }
                     recoverDetachedInput()
                     return
                 }

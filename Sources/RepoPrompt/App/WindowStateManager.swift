@@ -171,6 +171,7 @@ class WindowStatesManager: ObservableObject {
         restoreCoordinator = WindowRestoreCoordinator(configuration: restoreConfiguration)
         modelRouterRuntime.usageBalancer = providerQuotaRuntime.usageAdvisor
         self.launchMigration = launchMigration
+        // Until the load starts, nothing else keeps a save from replacing the saved windows.
         if launchMigration.isProtectedChooser { suppressSessionWritesForRun = true }
 
         let initialPolicy = (launchMigration.isProtectedChooser ? .workspaceChooser : startupRestorePolicyOverride)
@@ -862,12 +863,9 @@ class WindowStatesManager: ObservableObject {
         let policy = startupRestorePolicy
         let firstInspectionAcknowledge = launchMigration.firstInspectionAcknowledge
         if firstInspectionAcknowledge != nil { launchMigration = .normal }
-        if launchMigration.isProtectedChooser {
-            restoreCoordinator.beginLoading(awaitNativeRestoration: false)
-            restoreCoordinator.finishLoading(entries: [], policy: policy, snapshotInventoryUnknown: true)
-            updateWindowRestoreConsumers()
-            return
-        }
+        let holdsSavedWindows = launchMigration.isProtectedChooser
+        // The restore gate defers saves from here until the saved windows are held.
+        if holdsSavedWindows { suppressSessionWritesForRun = false }
 
         #if DEBUG
             let loadStartMS = WorkspaceRestorePerfLog.timestampMSIfEnabled()
@@ -887,7 +885,9 @@ class WindowStatesManager: ObservableObject {
         }
         Task { [weak self] in
             guard let self else { return }
-            let loadResult = await windowSessionWriter.loadResult(quarantineUnreadable: firstInspectionAcknowledge == nil)
+            let loadResult = await windowSessionWriter.loadResult(
+                quarantineUnreadable: firstInspectionAcknowledge == nil && !holdsSavedWindows
+            )
             await MainActor.run {
                 guard !self.isTerminating else {
                     loadSpan.end()
@@ -915,7 +915,22 @@ class WindowStatesManager: ObservableObject {
                 if policy.restoresSavedWindows {
                     self.preseedInstanceNumberState(from: snapshot)
                 }
-                self.restoreCoordinator.finishLoading(entries: entries, policy: policy, snapshotInventoryUnknown: loadResult.isInventoryUnknown)
+                if holdsSavedWindows {
+                    // Before finishLoading: settling flushes deferred saves, which must not repeat a window opened since.
+                    self.restoreCoordinator.holdEntries(entries)
+                    var shown = self.windowWorkspaceNumberHistory.mapValues { Set($0.keys) }
+                    for (windowID, assigned) in self.assignedInstanceByWindowID {
+                        shown[windowID, default: []].insert(assigned.workspaceID)
+                    }
+                    for workspaceID in shown.values.joined() {
+                        self.restoreCoordinator.releaseHeldEntry(workspaceID: workspaceID)
+                    }
+                }
+                self.restoreCoordinator.finishLoading(
+                    entries: entries,
+                    policy: policy,
+                    snapshotInventoryUnknown: holdsSavedWindows || loadResult.isInventoryUnknown
+                )
                 loadSpan.end(extraFields: [
                     "status": loadStatusCode,
                     "entries": entries.count,
@@ -1787,6 +1802,10 @@ class WindowStatesManager: ObservableObject {
         }
 
         let wsID = ws.id
+        // Release before reserving numbers, and only on this window's first visit to the workspace.
+        if windowWorkspaceNumberHistory[windowID]?[wsID] == nil {
+            restoreCoordinator.releaseHeldEntry(workspaceID: wsID)
+        }
         let occupiedNumbers = Set(assignedInstanceByWindowID.values.lazy.filter { $0.workspaceID == wsID }.map(\.number))
         var reservedNumbers = Set(
             effectiveUnclaimedRestoreEntries.lazy.filter { $0.workspaceID == wsID }.compactMap(\.workspaceInstanceNumber)
