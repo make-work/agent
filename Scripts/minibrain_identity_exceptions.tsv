@@ -59,7 +59,6 @@ display	Sources/RepoPrompt/Features/Settings/ViewModels/APISettingsViewModel+CLI
 display	Sources/RepoPrompt/Infrastructure/MCP/RepoPromptMCPServerConfigurationAppAdapters.swift	1	case let .emptyCommand(serverName):	RepoPrompt CLI
 display	Sources/RepoPrompt/Infrastructure/MCP/RepoPromptMCPServerConfigurationAppAdapters.swift	1	case let .unresolvedCommand(serverName, command):	RepoPrompt CLI
 display	Sources/RepoPromptMCPCore/Exec/ExecMCPService.swift	2	fputs(	RepoPrompt.app
-display	Sources/RepoPromptMCPCore/Interactive/InteractiveMCPService.swift	2	fputs(	RepoPrompt.app
 display	Sources/RepoPromptShared/Workflows/WorkflowPromptVariant.swift	1	case .cli:	RepoPrompt CLI
 distribution	.github/workflows/makework-qa.yml	1	MAKEWORK_PRODUCT=	minibrain-agent
 distribution	.github/workflows/makework-qa.yml	1	cat	minibrain-agent.rb
@@ -273,16 +272,6 @@ trust	Sources/RepoPromptSecureStorage/SecureStorageAccountCatalog.swift	1	case .
 trust	Sources/RepoPromptSecureStorage/SecureStorageAccountCatalog.swift	1	case .remotePairedDevice:	com.repoprompt.ce.remote.device
 trust	Sources/RepoPromptSecureStorage/SecureStorageIdentityMigration.swift	1	static let account =	RepoPromptIdentityMigrationStateV2
 trust	Sources/RepoPromptSecureStorage/SecureStorageIdentityMigration.swift	1	static let bridgeManifestAccount =	RepoPromptIdentityMigrationBridgeManifestV2
-update-feed	Sources/RepoPrompt/App/Sparkle/TipHistoryCatalog.swift	1	Data(	repoprompt-tip-history-v1
-update-feed	Sources/RepoPrompt/App/Sparkle/TipHistoryCatalog.swift	1	guard envelope.format ==	repoprompt-tip-history
-update-feed	Sources/RepoPrompt/Features/Settings/SoftwareUpdates/TipHistoryArchive.swift	1	static let appName =	RepoPrompt CE.app
-update-feed	Sources/RepoPrompt/Features/Settings/SoftwareUpdates/TipHistoryDownloadNotice.swift	1	Text(	RepoPrompt CE.app
-update-feed	Sources/RepoPrompt/Features/Settings/SoftwareUpdates/TipHistoryReleaseDiscovery.swift	1	item.enclosureName ==	RepoPrompt-
-update-feed	Sources/RepoPrompt/Features/Settings/SoftwareUpdates/TipHistoryReleaseDiscovery.swift	1	let prefix =	RepoPrompt-
-update-feed	Sources/RepoPrompt/Features/Settings/SoftwareUpdates/TipHistoryReleaseDiscovery.swift	1	rollout.appArtifactManifest.name ==	RepoPrompt-
-update-feed	Sources/RepoPrompt/Features/Settings/SoftwareUpdates/TipHistoryReleaseDiscovery.swift	1	static let repositoryPath =	repoprompt/repoprompt-ce-tip-updates
-update-feed	Sources/RepoPrompt/Features/Settings/SoftwareUpdates/TipHistoryReleaseDiscovery.swift	1	static let sourceRepositoryPath =	repoprompt/repoprompt-ce
-update-feed	Sources/RepoPrompt/Features/Settings/SoftwareUpdates/TipHistoryStaging.swift	1	let bundle = Bundle.main.bundleIdentifier ??	com.repoprompt.ce.unidentified
 wire	Sources/RepoPrompt/Infrastructure/AI/Prompts/AgentModePrompts.swift	1	.union(	RepoPrompt__*
 wire	Sources/RepoPrompt/Infrastructure/AI/Prompts/AgentModePrompts.swift	1	:	RepoPrompt__*
 wire	Sources/RepoPrompt/Infrastructure/AI/Prompts/AgentModePrompts.swift	1	codeMapsDisabled ?	RepoPrompt__*

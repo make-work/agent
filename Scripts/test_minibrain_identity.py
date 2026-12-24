@@ -45,7 +45,6 @@ ROLES = {
     "quota": "Synthesized quota bucket identifier or collector flag passed to this product's own helper.",
     "diagnostics": "Debug-only harness, benchmark or fixture.",
     "display": "Text or an export file name shown to people, never used to find a resource.",
-    "update-feed": "Upstream CE release repository and artifact names.",
     "tooling": "Builds, installs, launches or checks the CE development app or the upstream CE release.",
     "distribution": "The scripts' product table and the Make Work distribution owner, or a literal a parity test ties to them.",
 }

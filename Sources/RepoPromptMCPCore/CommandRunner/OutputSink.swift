@@ -90,6 +90,7 @@ struct RunnerSettings {
     var verbose: Bool = false
     var timing: Bool = false
     var failFast: Bool = false // Stop on first failure even for ';'
+    var printsFailedResultsToStdout: Bool = false // Keep `--call` failure payloads parseable
 
     enum ExitCodeMode {
         case anyFailure // If any segment fails => non-zero
