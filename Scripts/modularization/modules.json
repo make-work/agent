@@ -1037,11 +1037,6 @@
         "Sources/RepoPrompt/Infrastructure/Persistence/CodeMapArtifacts/CodeMapV6CacheDeletionScheduler.swift",
         "Sources/RepoPrompt/Infrastructure/Persistence/CodeMapArtifacts/GitBlobCodeMapLocatorModels.swift",
         "Sources/RepoPrompt/Infrastructure/Persistence/CodeMapArtifacts/GitBlobCodeMapLocatorStore.swift",
-        "Sources/RepoPrompt/Infrastructure/Persistence/DurableArtifacts/DurableArtifactGarbageCollector.swift",
-        "Sources/RepoPrompt/Infrastructure/Persistence/DurableArtifacts/DurableArtifactInstallationIdentity.swift",
-        "Sources/RepoPrompt/Infrastructure/Persistence/DurableArtifacts/DurableArtifactLease.swift",
-        "Sources/RepoPrompt/Infrastructure/Persistence/DurableArtifacts/DurableArtifactSecureIO.swift",
-        "Sources/RepoPrompt/Infrastructure/Persistence/DurableArtifacts/DurableArtifactStore.swift",
         "Sources/RepoPrompt/Features/CodeMap/Models/CodeMapSelectionGraphContribution.swift"
       ]
     },

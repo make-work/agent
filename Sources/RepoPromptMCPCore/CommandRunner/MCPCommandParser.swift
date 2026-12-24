@@ -2,7 +2,7 @@
 //  MCPCommandParser.swift
 //  repoprompt-mcp
 //
-//  Extracted command grammar from InteractiveREPL.
+//  Command grammar for exec mode.
 //  Handles parsing of shell-like commands into structured operations.
 //
 

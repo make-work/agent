@@ -3,14 +3,14 @@
 //  repoprompt-mcp
 //
 //  Reusable command execution engine.
-//  Handles parsing and executing commands without REPL UI.
+//  Handles parsing and executing commands.
 //
 
 import Foundation
 import MCP
 import RepoPromptShared
 
-/// Reusable command execution engine that works with both REPL and exec mode.
+/// Command execution engine for exec mode and one-shot flags.
 actor MCPCommandRunner {
     private let session: InteractiveMCPClientSession
     private var parseContext: CommandParseContext
@@ -190,19 +190,17 @@ actor MCPCommandRunner {
             await output("Refreshed: \(tools.count) tools available", isError: false)
 
         case .exit:
-            // Exit is handled by the caller (REPL or ExecService)
+            // Exit is handled by the caller
             throw ExitCommandException()
 
         case .history:
-            // History is REPL-only, no-op in exec mode
-            await output("History command only available in interactive mode.", isError: false)
+            await output("Command history is not available.", isError: false)
 
         case .showSettings:
             await printSettings()
 
         case .setSetting:
-            // Settings changes are REPL-only in this abstraction
-            await output("Settings command only available in interactive mode.", isError: false)
+            await output("Settings are fixed for each invocation; use command-line flags.", isError: false)
 
         case .clearScreen:
             await output("\u{001B}[2J\u{001B}[H", isError: false)
@@ -469,7 +467,7 @@ actor MCPCommandRunner {
         for content in result.content {
             switch content {
             case let .text(text, _, _):
-                await output(text, isError: result.isError == true)
+                await output(text, isError: result.isError == true && !settings.printsFailedResultsToStdout)
             case let .image(data, mimeType, _, _):
                 await output("[Image: \(mimeType), \(data.count) bytes]", isError: false)
             case let .audio(data, mimeType, _, _):
@@ -899,7 +897,7 @@ struct ToolsSchemaEnvelope: Codable {
     let tools: [ToolSnapshot.ToolEntry]
 }
 
-// MARK: - Tool Snapshot (shared with REPL)
+// MARK: - Tool Snapshot
 
 struct ToolSnapshot: Codable {
     let generatedAt: Date

@@ -27,6 +27,9 @@ package struct ExecOptions {
     /// Commands to execute (from repeated --exec flags).
     var commands: [String] = []
 
+    /// One-shot flag (`--call`, `--list-tools`, ...) to run instead of `commands`.
+    var oneShot: InteractiveCommand?
+
     /// JSON arguments to append to the last command (--json flag).
     var jsonArgs: String?
 

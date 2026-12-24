@@ -53,8 +53,6 @@ import RepoPromptFoundation
                 payload["session_in_progress"] = NSNull()
             }
 
-            payload["tip_history"] = ["store_present": false]
-
             return debugDiagnosticsResult(payload)
         }
 

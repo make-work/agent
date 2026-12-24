@@ -2,7 +2,7 @@
 //  REPLInputParser.swift
 //  repoprompt-mcp
 //
-//  Lightweight parsing helpers for the interactive REPL.
+//  Splits a command line into chained segments and an output redirect.
 //
 
 import Foundation

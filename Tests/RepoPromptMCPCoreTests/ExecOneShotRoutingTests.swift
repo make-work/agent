@@ -3,17 +3,17 @@ import MCP
 import XCTest
 
 #if DEBUG
-    final class InteractiveREPLSingleShotRoutingTests: XCTestCase {
+    final class ExecOneShotRoutingTests: XCTestCase {
         func testContextIDRoutesSingleShotTargetCallToSelectedContext() async throws {
             let fixture = try await makeFixture()
             addTeardownBlock { await fixture.cleanup() }
 
             let contextID = "C72119FC-64CD-42E4-B14A-0E6A28DD4DC1"
-            var options = InteractiveOptions()
+            var options = ExecOptions()
             options.contextID = contextID
-            options.callTool = "workspace_context"
+            options.oneShot = .call(toolName: "workspace_context", jsonPayload: nil)
 
-            try await InteractiveREPL(session: fixture.session, options: options).run()
+            try await run(options, fixture)
 
             let calls = await fixture.recorder.recordedCalls()
             XCTAssertEqual(calls.map(\.name), ["bind_context", "workspace_context"])
@@ -26,11 +26,11 @@ import XCTest
             let fixture = try await makeFixture()
             addTeardownBlock { await fixture.cleanup() }
 
-            var options = InteractiveOptions()
+            var options = ExecOptions()
             options.tabID = "Review Tab"
-            options.callTool = "workspace_context"
+            options.oneShot = .call(toolName: "workspace_context", jsonPayload: nil)
 
-            try await InteractiveREPL(session: fixture.session, options: options).run()
+            try await run(options, fixture)
 
             let calls = await fixture.recorder.recordedCalls()
             XCTAssertEqual(calls.map(\.name), ["bind_context", "bind_context", "workspace_context"])
@@ -46,12 +46,12 @@ import XCTest
             addTeardownBlock { await fixture.cleanup() }
 
             let contextID = "8FC92199-2D4B-4324-9790-98155550F0BF"
-            var options = InteractiveOptions()
+            var options = ExecOptions()
             options.contextID = contextID
             options.tabID = "Review Tab"
-            options.callTool = "workspace_context"
+            options.oneShot = .call(toolName: "workspace_context", jsonPayload: nil)
 
-            try await InteractiveREPL(session: fixture.session, options: options).run()
+            try await run(options, fixture)
 
             let calls = await fixture.recorder.recordedCalls()
             XCTAssertEqual(calls.map(\.name), ["bind_context", "workspace_context"])
@@ -65,11 +65,11 @@ import XCTest
             let fixture = try await makeFixture()
             addTeardownBlock { await fixture.cleanup() }
 
-            var options = InteractiveOptions()
-            options.initialWindowID = 7
-            options.callTool = "workspace_context"
+            var options = ExecOptions()
+            options.windowID = 7
+            options.oneShot = .call(toolName: "workspace_context", jsonPayload: nil)
 
-            try await InteractiveREPL(session: fixture.session, options: options).run()
+            try await run(options, fixture)
 
             let calls = await fixture.recorder.recordedCalls()
             XCTAssertEqual(calls.count, 1)
@@ -81,19 +81,42 @@ import XCTest
         func testAuthorityRefusalDoesNotSelectOrExportTheRequestedContext() async throws {
             let fixture = try await makeFixture(refuseBinding: true)
             addTeardownBlock { await fixture.cleanup() }
+            var options = ExecOptions()
+            options.contextID = fixture.namedTabContextID
+            options.windowID = 7
+            options.oneShot = .call(toolName: "workspace_context", jsonPayload: nil)
             do {
-                try await fixture.session.establishStartupRouting(contextID: fixture.namedTabContextID, tabID: nil, windowID: 7)
+                try await run(options, fixture)
                 XCTFail("A retained binding is not a successful bind")
             } catch let InteractiveSessionError.handshakeFailed(reason) {
                 XCTAssertEqual(reason, "Workspace file authority unavailable")
             }
             let selected = await fixture.session.selectedContextID
             XCTAssertNil(selected)
+            let calls = await fixture.recorder.recordedCalls()
+            XCTAssertEqual(calls.map(\.name), ["bind_context"], "A refused bind must not run the call elsewhere")
         }
 
-        private func makeFixture(refuseBinding: Bool = false) async throws -> InteractiveREPLSingleShotRoutingFixture {
+        func testFailedToolResultFailsTheInvocationAfterOneCall() async throws {
+            let fixture = try await makeFixture(failTool: true)
+            addTeardownBlock { await fixture.cleanup() }
+            var options = ExecOptions()
+            options.oneShot = .call(toolName: "workspace_context", jsonPayload: nil)
+            do {
+                try await run(options, fixture)
+                XCTFail("A failed tool result must fail the invocation")
+            } catch ExecError.commandFailed {}
+            let calls = await fixture.recorder.recordedCalls()
+            XCTAssertEqual(calls.map(\.name), ["workspace_context"])
+        }
+
+        private func run(_ options: ExecOptions, _ fixture: ExecOneShotRoutingFixture) async throws {
+            try await ExecMCPService(options: options).test_runConnectedSession(fixture.session) { _ in }
+        }
+
+        private func makeFixture(refuseBinding: Bool = false, failTool: Bool = false) async throws -> ExecOneShotRoutingFixture {
             let transports = await InMemoryTransport.createConnectedPair()
-            let recorder = InteractiveREPLToolCallRecorder()
+            let recorder = ExecOneShotToolCallRecorder()
             let namedTabContextID = "EC558D4B-0292-4935-AD42-CEFC6121A31A"
             let server = Server(
                 name: "CLI single-shot routing test server",
@@ -129,7 +152,7 @@ import XCTest
                 }
                 return .init(
                     content: [.text(text: text, annotations: nil, _meta: nil)],
-                    isError: false
+                    isError: failTool && params.name != "bind_context"
                 )
             }
             try await server.start(transport: transports.server)
@@ -146,7 +169,7 @@ import XCTest
                 connectedClientForTesting: client,
                 requestSendBarrier: requestSendBarrier
             )
-            return InteractiveREPLSingleShotRoutingFixture(
+            return ExecOneShotRoutingFixture(
                 client: client,
                 server: server,
                 session: session,
@@ -156,28 +179,28 @@ import XCTest
         }
     }
 
-    private struct InteractiveREPLRecordedToolCall {
+    private struct ExecOneShotRecordedToolCall {
         let name: String
         let arguments: [String: Value]?
     }
 
-    private actor InteractiveREPLToolCallRecorder {
-        private var calls: [InteractiveREPLRecordedToolCall] = []
+    private actor ExecOneShotToolCallRecorder {
+        private var calls: [ExecOneShotRecordedToolCall] = []
 
         func record(_ params: CallTool.Parameters) {
             calls.append(.init(name: params.name, arguments: params.arguments))
         }
 
-        func recordedCalls() -> [InteractiveREPLRecordedToolCall] {
+        func recordedCalls() -> [ExecOneShotRecordedToolCall] {
             calls
         }
     }
 
-    private struct InteractiveREPLSingleShotRoutingFixture {
+    private struct ExecOneShotRoutingFixture {
         let client: Client
         let server: Server
         let session: InteractiveMCPClientSession
-        let recorder: InteractiveREPLToolCallRecorder
+        let recorder: ExecOneShotToolCallRecorder
         let namedTabContextID: String
 
         func cleanup() async {
