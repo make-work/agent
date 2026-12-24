@@ -72,6 +72,7 @@ extension WindowState {
             let oldWindow = nsWindow
             detachTitlebarAccessoryControllers(from: oldWindow)
             nsWindow = nil
+            agentModeViewModel.ui.screenUpdates.attach(to: nil)
             removeFocusObservers()
             removePresentationVisibilityObservers()
             pendingWindowTitleUpdateTask?.cancel()
@@ -102,6 +103,7 @@ extension WindowState {
         }
         operatorPresence.clear()
         nsWindow = window
+        agentModeViewModel.ui.screenUpdates.attach(to: window)
         refreshOperatorPresence()
         if AppLaunchConfiguration.current.isUITestSession {
             DispatchQueue.main.async {

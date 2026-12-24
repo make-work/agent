@@ -123,6 +123,9 @@ struct AgentStatusPillsSnapshot: Equatable {
 @MainActor
 final class AgentStatusPillsUIStore: ObservableObject {
     var perfRecorder: any AgentModePerfRecording = NoopAgentModePerfRecorder()
+    var screenUpdates = AgentWindowScreenUpdates()
+    /// Declared here so that `@Published` doesn't redraw by itself; its own publishers stay immediate.
+    nonisolated(unsafe) let objectWillChange = ObservableObjectPublisher()
     @Published private(set) var snapshot: AgentStatusPillsSnapshot
     @Published private(set) var revision: UInt64 = 0
 
@@ -137,6 +140,7 @@ final class AgentStatusPillsUIStore: ObservableObject {
             #endif
             return
         }
+        screenUpdates.redraw(objectWillChange)
         snapshot = nextSnapshot
         revision &+= 1
         #if DEBUG

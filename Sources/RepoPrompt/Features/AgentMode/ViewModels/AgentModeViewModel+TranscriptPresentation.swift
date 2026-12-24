@@ -743,7 +743,8 @@ extension AgentModeViewModel {
             observeSidebarRunStateTransition(for: session)
         }
         if urgent {
-            flushPendingUIRefresh(cancelScheduled: true)
+            uiRefreshTask?.cancel()
+            refreshUIAtNextDisplay()
             return
         }
         scheduleUIRefreshFlushIfNeeded()
@@ -809,8 +810,21 @@ extension AgentModeViewModel {
                 return
             }
             guard !Task.isCancelled else { return }
-            self?.flushPendingUIRefresh()
+            self?.refreshUIAtNextDisplay()
         }
+    }
+
+    /// A caller that reads the refreshed values in the same turn calls `flushPendingUIRefresh()` instead.
+    private func refreshUIAtNextDisplay() {
+        uiRefreshTask = nil
+        if ui.screenUpdates.isWindowHidden {
+            // An assistant request names an exact revision, which may be gone when the window is shown.
+            for tabID in pendingAssistantPresentationByTabID.keys {
+                pendingUIRefreshScopesByTabID[tabID] = [.full]
+            }
+            pendingAssistantPresentationByTabID.removeAll()
+        }
+        ui.screenUpdates.requestRefresh { [weak self] in self?.flushPendingUIRefresh(cancelScheduled: true) }
     }
 
     func flushPendingUIRefresh(cancelScheduled: Bool = false) {

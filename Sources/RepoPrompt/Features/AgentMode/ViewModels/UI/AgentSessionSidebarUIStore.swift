@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 import RepoPromptDomainRuntime
 import RepoPromptInstrumentation
@@ -91,12 +92,17 @@ struct AgentSessionSidebarSnapshot: Equatable {
 @MainActor
 final class AgentSessionSidebarUIStore: ObservableObject {
     var perfRecorder: any AgentModePerfRecording = NoopAgentModePerfRecorder()
+    var screenUpdates = AgentWindowScreenUpdates()
+    /// Declared here so that `@Published` doesn't redraw by itself; its own publishers stay immediate.
+    nonisolated(unsafe) let objectWillChange = ObservableObjectPublisher()
     @Published private(set) var snapshot = AgentSessionSidebarSnapshot(
         searchText: "",
         visibleSessionCount: AgentModeViewModel.sessionSidebarPageSize,
         archivedVisibleSessionCount: AgentModeViewModel.sessionSidebarArchivedPageSize
     )
-    @Published private(set) var selectionState = AgentSidebarSelectionState()
+    @Published private(set) var selectionState = AgentSidebarSelectionState() {
+        willSet { objectWillChange.send() }
+    }
 
     func update(searchText: String, visibleSessionCount: Int, archivedVisibleSessionCount: Int) {
         var next = snapshot
@@ -387,7 +393,8 @@ final class AgentSessionSidebarUIStore: ObservableObject {
             next,
             eventName: "sessionSidebar.attention.mark",
             force: false,
-            affectsRowContent: false
+            affectsRowContent: false,
+            redrawsAtNextDisplay: true
         )
     }
 
@@ -402,7 +409,8 @@ final class AgentSessionSidebarUIStore: ObservableObject {
             next,
             eventName: "sessionSidebar.attention.clear",
             force: false,
-            affectsRowContent: false
+            affectsRowContent: false,
+            redrawsAtNextDisplay: true
         )
     }
 
@@ -425,7 +433,8 @@ final class AgentSessionSidebarUIStore: ObservableObject {
             next,
             eventName: "sessionSidebar.attention.clearBatch",
             force: false,
-            affectsRowContent: false
+            affectsRowContent: false,
+            redrawsAtNextDisplay: true
         )
     }
 
@@ -437,7 +446,8 @@ final class AgentSessionSidebarUIStore: ObservableObject {
             snapshot,
             eventName: "sessionSidebar.refresh",
             force: true,
-            affectsRowContent: true
+            affectsRowContent: true,
+            redrawsAtNextDisplay: true
         )
     }
 
@@ -483,12 +493,16 @@ final class AgentSessionSidebarUIStore: ObservableObject {
     /// over-invalidation the accidental path for presentation-only state such as
     /// thread collapse and attention badges; requiring the argument forces each
     /// new call site to decide deliberately.
+    ///
+    /// `redrawsAtNextDisplay` is for changes that agents cause. The user's own changes redraw at
+    /// once, because `withAnimation` only applies to a redraw signalled inside it.
     @discardableResult
     private func publish(
         _ proposedSnapshot: AgentSessionSidebarSnapshot,
         eventName: String,
         force: Bool,
-        affectsRowContent: Bool
+        affectsRowContent: Bool,
+        redrawsAtNextDisplay: Bool = false
     ) -> Bool {
         var next = proposedSnapshot
         guard force || next != snapshot else {
@@ -499,6 +513,11 @@ final class AgentSessionSidebarUIStore: ObservableObject {
         }
         next.revision &+= 1
         if affectsRowContent { next.rowContentRevision &+= 1 }
+        if redrawsAtNextDisplay {
+            screenUpdates.redraw(objectWillChange)
+        } else {
+            objectWillChange.send()
+        }
         snapshot = next
         #if DEBUG
             perfRecorder.recordStoreUpdate(
