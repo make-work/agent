@@ -453,13 +453,15 @@ final class AgentComposerDraftRestorationTests: XCTestCase {
 
     /// A refused message left in the history would look sent, so newer input never keeps it there.
     func testRefusedTurnReturnsAboveNewerInput() {
-        let skill = AgentWorkflowDefinition(customID: UUID(), displayName: "Review", template: "$ARGUMENTS")
+        let review = AgentWorkflowDefinition(customID: UUID(), displayName: "Review", template: "$ARGUMENTS")
+        let slashSkill = AgentWorkflowDefinition(customID: UUID(), displayName: "/review")
         let unsentImage = AgentFileAttachment(source: .url("https://example.invalid/unsent.png"))
         let unsentFile = AgentTaggedFileAttachment(relativePath: "unsent.txt", displayName: "unsent.txt")
         let newerImage = AgentFileAttachment(source: .url("https://example.invalid/newer.png"))
         let newerFile = AgentTaggedFileAttachment(relativePath: "newer.txt", displayName: "newer.txt")
         for (text, workflow, returned) in [
-            ("unsent", nil, "unsent\n"), ("", nil, ""), ("unsent", skill, "Workflow “Review”\nunsent\n")
+            ("unsent", nil, "unsent\n"), ("", nil, ""), ("unsent", review, "Workflow “Review”\nunsent\n"),
+            ("/review unsent", slashSkill, "/review unsent\n")
         ] as [(String, AgentWorkflowDefinition?, String)] {
             for hasNewerInput in [true, false] {
                 let label = "\(returned) newer input: \(hasNewerInput)"
