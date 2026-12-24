@@ -401,7 +401,6 @@ final class ClaudeIntegratedAgentModeRunner {
                 var startupRefused = false
                 var didSendToProvider = false
                 var compactBoundaryVerified = false
-                var routeRefusalMessage: String?
                 var nativeFailureMetadata: (errorText: String?, shouldShutdownSession: Bool)?
                 var claudeSizeFailure: ClaudeTurnSizeFailure?
                 var overflowInput: ClaudeAgentModeCoordinator.OverflowInputEvidence?
@@ -474,11 +473,8 @@ final class ClaudeIntegratedAgentModeRunner {
                     case .sent:
                         didSendToProvider = true
                         if recordsHandoff { self.hooks.providerInput.recordPendingHandoffSendOutcome(session, true) }
-                    case let .failed(message):
+                    case .failed:
                         nativeFailureMetadata = (errorText: nil, shouldShutdownSession: false)
-                        if ClaudeCoordinatorPolicy.isRouteVerificationFailure(message) {
-                            routeRefusalMessage = message
-                        }
                         throw NativeTerminalFailure()
                     case .superseded:
                         return .superseded
@@ -558,11 +554,11 @@ final class ClaudeIntegratedAgentModeRunner {
                     if !didSendToProvider {
                         if recordsHandoff { self.hooks.providerInput.recordPendingHandoffSendOutcome(session, false) }
                     }
-                    // Route refusals happen before any provider write, so the user's message was never
-                    // sent. Mirror Codex: withdraw the unsent row and hand it back for a resend. Its files
+                    // Without a provider write the user's message was never sent, whatever the reason.
+                    // Mirror Codex: withdraw the unsent row and hand it back for a resend. Its files
                     // stay with the row until then.
-                    let refusedUserItemID = queuedDelivery == nil && outcome.kind == .failed && !didSendToProvider
-                        && routeRefusalMessage != nil ? rollbackUserItemID : nil
+                    let refusedUserItemID = queuedDelivery == nil && outcome.kind == .failed && !attempted
+                        ? rollbackUserItemID : nil
                     let revision = await self.finalize(
                         session: session,
                         runID: runID,
@@ -591,7 +587,7 @@ final class ClaudeIntegratedAgentModeRunner {
                         self.hooks.queuedWorkRecovery.restoreRouteRefusedUnsentTurn(
                             session,
                             refusedUserItemID,
-                            "\(session.selectedAgent.displayName) did not send because the RepoPrompt MCP route could not be verified. Your message was restored.",
+                            "\(session.selectedAgent.displayName) did not send. Your message was restored.",
                             .init(peer: openingPeer, returnedRows: Set(returned.compactMap(\.optimisticUserItemID)))
                         )
                     }

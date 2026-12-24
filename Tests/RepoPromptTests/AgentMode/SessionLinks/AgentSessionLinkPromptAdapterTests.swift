@@ -5461,6 +5461,29 @@ final class AgentSessionLinkNativeAndHeadlessPromptAdapterTests: XCTestCase {
         #endif
     }
 
+    /// Nothing is written when the process never starts, so the message must not stay looking sent.
+    func testFirstMessageReturnsWhenTheProcessCannotStart() async throws {
+        #if DEBUG
+            let (fixture, controller) = try await makeUnroutedClaudeFixture(waitSeconds: 0.1)
+            await controller.setRejectStart(true)
+            let viewModel = fixture.viewModel
+            let session = fixture.session
+            XCTAssertEqual(viewModel.submitUserTurn(text: "first", tabID: fixture.tabID), .submitted)
+            viewModel.storeDraftText(for: fixture.tabID, "newer draft")
+            await session.agentTask?.value
+
+            let starts = await controller.startOrResumeExistingSessionIDs
+            let sent = await controller.sentCount
+            XCTAssertFalse(starts.isEmpty, "the start itself must be what failed")
+            XCTAssertEqual(sent, 0)
+            XCTAssertEqual(viewModel.draftRuntime.text(for: fixture.tabID), "first\nnewer draft")
+            XCTAssertFalse(session.items.contains { $0.kind == .user && $0.text == "first" })
+            XCTAssertTrue(session.items.contains { $0.kind == .error && $0.text.contains("Claude native start failed") })
+        #else
+            throw XCTSkip("Route authority seams require DEBUG helpers.")
+        #endif
+    }
+
     /// The first message and what waits behind it come back as one group, in the order sent.
     func testRefusedFirstMessageReturnsOnTopOfTheMessagesBehindIt() async throws {
         #if DEBUG
@@ -6294,6 +6317,7 @@ actor MonitorFakeNativeController: NativeAgentRuntimeControlling, MCPRunRoutingC
     private(set) var shutdownCount = 0
     private(set) var startOrResumeExistingSessionIDs: [String?] = []
     private var rejectResume = false
+    private var rejectStart = false
     private var turnInFlight = false
     private var failSendAfterRecord = false
     private var sendSuspension: (@Sendable () async -> Void)?
@@ -6324,6 +6348,10 @@ actor MonitorFakeNativeController: NativeAgentRuntimeControlling, MCPRunRoutingC
 
     func setRejectResume(_ value: Bool) {
         rejectResume = value
+    }
+
+    func setRejectStart(_ value: Bool) {
+        rejectStart = value
     }
 
     func setFailSendAfterRecord(_ value: Bool) {
@@ -6378,7 +6406,7 @@ actor MonitorFakeNativeController: NativeAgentRuntimeControlling, MCPRunRoutingC
         configuration.replaceProcess()
         hasActiveSession = true
         startOrResumeExistingSessionIDs.append(existingSessionID)
-        if rejectResume, existingSessionID != nil {
+        if rejectStart || (rejectResume && existingSessionID != nil) {
             throw NativeAgentRuntimeControllerError.processNotRunning
         }
         try await routeInstallation?.value

@@ -286,8 +286,6 @@ final class ClaudeCoordinatorRuntimeTests: XCTestCase {
             "claude-sonnet-4-6"
         )
 
-        XCTAssertTrue(ClaudeCoordinatorPolicy.isRouteVerificationFailure("failed [route:unavailable]"))
-        XCTAssertFalse(ClaudeCoordinatorPolicy.isRouteVerificationFailure("ordinary failure"))
         XCTAssertEqual(
             ClaudeCoordinatorPolicy.mcpInitializationFailureMessage(sessionID: nil),
             "RepoPrompt MCP failed to initialize for Claude (session unknown)."
