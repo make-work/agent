@@ -638,6 +638,41 @@ final class AgentSessionPinDuringInitTests: XCTestCase {
         XCTAssertTrue(harness.provider.promptedMessages.first?.userMessage.contains("First message while pinning") == true)
     }
 
+    func testPromptEditAfterTheAttemptBeginsSaysWhyTheRunEnded() async throws {
+        let harness = try await makeHarness(boundCanonicalCarrier: true)
+        let command = try harness.host.scope.admit(session: harness.session)
+        let resources = try await harness.host.captureStartupResources(for: command)
+        let gate = PinRaceGate()
+        resources.test_beforeValidation = {
+            if harness.session.activeRunOwnership != nil { await gate.pauseOnce() }
+        }
+        let environment = try harness.host.makeStartupEnvironment(resources: resources)
+        let runTask = Task {
+            _ = await harness.host.scope.startup.start(
+                session: harness.session,
+                initialMessage: "Never sent",
+                startOutcome: AgentRunStartOutcomeRecorder(),
+                claudeCoordinator: harness.host.claudeCoordinator,
+                links: harness.links,
+                environment: environment
+            )
+        }
+        await gate.waitUntilEntered()
+        try await mutateCanonicalWorkspace(in: harness) { workspace in
+            let index = try XCTUnwrap(workspace.composeTabs.firstIndex(where: { $0.id == harness.tabID }))
+            workspace.composeTabs[index].promptText = "Changed prompt during launch"
+        }
+        await gate.open()
+        await runTask.value
+        await harness.session.agentTask?.value
+
+        XCTAssertTrue(harness.provider.promptedMessages.isEmpty)
+        XCTAssertEqual(harness.session.runState, .cancelled)
+        XCTAssertEqual(
+            harness.session.items.filter { $0.kind == .error }.map(\.text), [AgentRunStartEndReason.workspaceChanged.message]
+        )
+    }
+
     func testProviderLaunchSharesOnlyTheExactStartupValidation() async throws {
         let harness = try await makeHarness(boundCanonicalCarrier: true)
         let command = try harness.host.scope.admit(session: harness.session)

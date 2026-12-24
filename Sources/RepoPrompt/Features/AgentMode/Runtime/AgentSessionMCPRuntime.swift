@@ -740,7 +740,9 @@ final class AgentSessionMCPRuntime {
                     ?? AgentTranscriptIO.latestErrorText(from: session.transcript, latestTurnOnly: false)
                     ?? "Run failed without additional error details."
             case .cancelled:
-                return "Run cancelled."
+                // Only our own start-ended text explains a cancelled run; other errors are unrelated.
+                return AgentTranscriptIO.latestErrorText(from: session.transcript, latestTurnOnly: true)
+                    .flatMap(AgentRunStartEndReason.init(message:))?.message ?? "Run cancelled."
             default:
                 return nil
             }

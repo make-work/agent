@@ -530,13 +530,20 @@ final class ClaudeIntegratedAgentModeRunner {
                         for: session
                     ) {
                         if recordsHandoff { self.hooks.providerInput.recordPendingHandoffSendOutcome(session, false) }
+                        let endedText: String? = if attempted {
+                            nil
+                        } else {
+                            await providerLaunchInput?.recordEndedStart(
+                                for: session, runID: runID, allowsStartup: allowsStartup?() != false
+                            )
+                        }
                         let revision = await self.finalize(
                             session: session,
                             runID: runID,
                             ownership: ownership,
                             attachmentReservationID: attachmentReservationID,
                             terminalState: .cancelled,
-                            errorText: nil,
+                            errorText: endedText,
                             notifyTurnComplete: false
                         )
                         if revision == nil {
@@ -1062,13 +1069,16 @@ final class ClaudeIntegratedAgentModeRunner {
             || allowsStartup?() == false
         else { return true }
         listener.close(subscription, returningTail: true)
+        let endedText = await providerLaunchInput?.recordEndedStart(
+            for: session, runID: runID, allowsStartup: allowsStartup?() != false
+        )
         if Self.ownsStartupAttempt(session, receipt: receipt, ownership: ownership, runID: runID) {
             if recordsHandoff { hooks.providerInput.recordPendingHandoffSendOutcome(session, false) }
             if Self.ownsStartupAttempt(session, receipt: receipt, ownership: ownership, runID: runID) {
                 await finalize(
                     session: session, runID: runID, ownership: ownership,
                     attachmentReservationID: attachmentReservationID, terminalState: .cancelled,
-                    errorText: nil, notifyTurnComplete: false
+                    errorText: endedText, notifyTurnComplete: false
                 )
             }
         }

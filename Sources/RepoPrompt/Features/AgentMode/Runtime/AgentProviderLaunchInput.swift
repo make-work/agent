@@ -1,6 +1,37 @@
 import Foundation
 import RepoPromptAgentRuntime
 
+/// Why a run ended before its first turn when nobody pressed Stop.
+enum AgentRunStartEndReason: String, CaseIterable {
+    case taskCancelled = "task-cancelled"
+    case chatOwnerChanged = "chat-owner-changed"
+    case sendWithdrawn = "send-withdrawn"
+    case hostResourcesChanged = "host-resources-changed"
+    case workspaceChanged = "workspace-changed"
+    case inputChanged = "input-changed"
+    /// Every shared check still passes, so one of the provider's own checks refused.
+    case providerSetupChanged = "provider-setup-changed"
+
+    /// Shown in the chat and in the overseer's run result.
+    var message: String {
+        let cause = switch self {
+        case .taskCancelled: "the app cancelled it"
+        case .chatOwnerChanged: "the chat was reloaded or moved"
+        case .sendWithdrawn: "the request to send it was withdrawn"
+        case .hostResourcesChanged: "the chat's project or connection changed"
+        case .workspaceChanged: "the workspace changed while the agent was starting"
+        case .inputChanged: "the files or context for the message changed"
+        case .providerSetupChanged: "the agent's setup changed while it was starting"
+        }
+        return "This run ended before it began because \(cause). Your message wasn't sent. Please send it again."
+    }
+
+    init?(message: String) {
+        guard let reason = Self.allCases.first(where: { $0.message == message }) else { return nil }
+        self = reason
+    }
+}
+
 /// Immutable paths captured for one admitted request. This does not elect a writer, refresh
 /// a workspace, or authorize a send; native owners retain their own Stop/attempt/controller fences.
 @MainActor
@@ -18,6 +49,9 @@ struct AgentProviderLaunchInput {
     private(set) var dispatchObservation: AgentRunDispatchObservation?
     private(set) var dispatchFence: DispatchFence?
     private var inputSources: [AgentSessionProviderInputRuntime.WorkspaceSource]
+    private let capturedAt = ContinuousClock.now
+    /// An Auto-wake carries no message from the user, so ending one early stays quiet in the chat.
+    private let isAutoWake: Bool
 
     init(
         origin: AgentSessionRuntimeStore.Command,
@@ -41,6 +75,7 @@ struct AgentProviderLaunchInput {
         self.resourcesAreCurrent = resourcesAreCurrent
         self.validateResources = validateResources
         self.inputSources = inputSources
+        isAutoWake = origin.writer.session.oversight.pendingAutoWake != nil
     }
 
     func isCurrent(for session: AgentTabSession) -> Bool {
@@ -57,6 +92,30 @@ struct AgentProviderLaunchInput {
             guard await source.validate(), isCurrent(for: session) else { return false }
         }
         return isCurrent(for: session)
+    }
+
+    /// Explains an unsent start that is about to be recorded as cancelled. It only reports; the
+    /// refusal has already happened. Nil means the user pressed Stop.
+    func endReason(for session: AgentTabSession, allowsStartup: Bool) async -> AgentRunStartEndReason? {
+        guard origin.writer.session === session, origin.isCurrent else { return .chatOwnerChanged }
+        guard stopFence.permitsStart(of: session) else { return nil }
+        if Task.isCancelled { return .taskCancelled }
+        guard allowsStartup, dispatchFence?.isCurrent() != false else { return .sendWithdrawn }
+        guard resourcesAreCurrent() else { return .hostResourcesChanged }
+        if let validateResources, await !validateResources() { return .workspaceChanged }
+        for source in inputSources {
+            guard await source.validate(), source.isCurrent() else { return .inputChanged }
+        }
+        return .providerSetupChanged
+    }
+
+    /// Logs why an unsent start ended and returns the words to show, if any.
+    func recordEndedStart(for session: AgentTabSession, runID: UUID?, allowsStartup: Bool = true) async -> String? {
+        guard let reason = await endReason(for: session, allowsStartup: allowsStartup) else { return nil }
+        AgentSessionLinkCatalogDiagnostics.runStartEnded(
+            reason, sessionID: origin.identity.sessionID, runID: runID, elapsed: ContinuousClock.now - capturedAt
+        )
+        return isAutoWake || dispatchFence?.isOperatorAnnouncement == true ? nil : reason.message
     }
 
     func retainingInputSources(_ sources: [AgentSessionProviderInputRuntime.WorkspaceSource]) -> Self {

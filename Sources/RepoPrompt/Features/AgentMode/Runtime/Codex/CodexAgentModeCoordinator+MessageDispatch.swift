@@ -1309,11 +1309,20 @@ extension CodexAgentModeCoordinator {
                 session.codexPendingTurnKind = nil
                 clearSubmittedAuthTurn()
                 if terminalizeRejectedSend {
+                    let endedText: String? = if attemptedPhysicalSend {
+                        nil
+                    } else {
+                        await providerLaunchInput?.recordEndedStart(
+                            for: session, runID: sendRunID, allowsStartup: callerResourcesAreCurrent()
+                        )
+                    }
                     await finalizeCodexRun(
                         session,
                         turnStatus: .interrupted,
                         reason: "send-cancelled",
-                        notifyOnCompleted: false
+                        errorMessage: endedText,
+                        notifyOnCompleted: false,
+                        expectedOwnership: ownership
                     )
                 } else {
                     attachmentRuntime?.finalizeAttachmentsForTurn(
