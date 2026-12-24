@@ -416,12 +416,8 @@ extension AgentModeViewModel {
                 .receive(on: DispatchQueue.main)
                 .sink { [weak self] _ in
                     guard let self, let session = activeSession else { return }
-                    let controlsChanged = updatePermissionBindingState(from: session, syncUI: false)
-                    let guidanceChanged = refreshAutoEditPermissionGuidanceForActiveSession(syncUI: false)
-                    if controlsChanged {
+                    if updatePermissionBindingState(from: session, syncUI: false) {
                         syncComposerUIState(tabID: session.tabID)
-                    }
-                    if controlsChanged || guidanceChanged {
                         ui.statusPills.update(makeStatusPillsSnapshot())
                     }
                 }

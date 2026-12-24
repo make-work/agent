@@ -432,7 +432,7 @@ package actor AgentSessionDataService {
                 providerSessionID: header.providerSessionID,
                 providerCleanupHandle: header.providerCleanupHandle,
                 subscriptionAccountBinding: header.subscriptionAccountBinding,
-                autoEditEnabled: header.autoEditEnabled,
+                autoEditEnabled: AgentSessionAutoEditPreference.loaded(header.autoEditEnabled, isSettled: header.autoEditSettled),
                 autoWakeOnOversightUpdates: header.autoWakeOnOversightUpdates ?? false,
                 agentSessionLinkAutoWakeTargetSessionIDs: header.agentSessionLinkAutoWakeTargetSessionIDs ?? [],
                 routineWakeIntervalEnabled: header.routineWakeIntervalEnabled ?? false,
