@@ -229,10 +229,109 @@ private struct AgentSidebarTabButton: View {
 
 // MARK: - Collapse
 
+/// Owns the sidebar's titlebar items. Evaluating this content again can make SwiftUI remake the AppKit
+/// toolbar items, so equality keeps sidebar updates out and each button follows its own state.
+struct AgentSidebarTitlebarToolbar: View, Equatable {
+    let agentModeVM: AgentModeViewModel
+    let sidebarUI: AgentSessionSidebarUIStore
+    let promptManager: PromptViewModel
+    /// Not compared: it only reaches objects that live as long as the sidebar.
+    let onNewSession: () -> Void
+
+    static func == (lhs: AgentSidebarTitlebarToolbar, rhs: AgentSidebarTitlebarToolbar) -> Bool {
+        lhs.agentModeVM === rhs.agentModeVM
+            && lhs.sidebarUI === rhs.sidebarUI
+            && lhs.promptManager === rhs.promptManager
+    }
+
+    var body: some View {
+        #if DEBUG
+            let _ = AgentSidebarRowRenderProbe.onTitlebarToolbarBody?()
+        #endif
+        Color.clear.toolbar { titlebarActions }
+    }
+
+    @ToolbarContentBuilder
+    private var titlebarActions: some ToolbarContent {
+        if #available(macOS 26.0, *) {
+            titlebarActionsGroup.sharedBackgroundVisibility(.hidden)
+        } else {
+            titlebarActionsGroup
+        }
+    }
+
+    @ToolbarContentBuilder
+    private var titlebarActionsGroup: some ToolbarContent {
+        ToolbarItemGroup(placement: .primaryAction) {
+            AgentSidebarCollapseAllControl(agentModeVM: agentModeVM, sidebarUI: sidebarUI, promptManager: promptManager)
+            AgentModeTitlebarNewSessionButton(action: onNewSession)
+        }
+    }
+}
+
+/// Follows the sidebar state the collapse button shows; the button redraws only when that changes.
+struct AgentSidebarCollapseAllControl: View {
+    let agentModeVM: AgentModeViewModel
+    @ObservedObject var sidebarUI: AgentSessionSidebarUIStore
+    @ObservedObject var promptManager: PromptViewModel
+    /// The live links last seen on the Overseers tab, the only tab that groups by them.
+    @State private var liveRelations: Set<AgentSidebarOverseerRelation> = []
+
+    var body: some View {
+        // Neither store publishes a link change, so reading this lets one update the button.
+        let _ = liveRelations
+        let searchText = sidebarUI.snapshot.searchText
+        AgentSidebarCollapseAllButton(
+            state: collapseAllState(diagnosticSource: "collapseAllButton.body"),
+            tab: sidebarUI.snapshot.sidebarTab,
+            isSearching: !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+            action: toggleAllThreads
+        )
+        .equatable()
+        .onChange(of: sidebarUI.snapshot.sidebarTab, initial: true) { refreshLiveRelations() }
+        .onReceive(
+            NotificationCenter.default.publisher(for: .agentSessionLinkOverseerProjectionDidChange, object: agentModeVM)
+                .receive(on: DispatchQueue.main)
+        ) { _ in
+            refreshLiveRelations()
+        }
+    }
+
+    private func refreshLiveRelations() {
+        guard sidebarUI.snapshot.sidebarTab == .overseers else { return }
+        let relations = agentModeVM.sidebarLiveOverseerRelations()
+        if relations != liveRelations { liveRelations = relations }
+    }
+
+    private func collapseAllState(diagnosticSource: String) -> AgentModeViewModel.SidebarCollapseAllState {
+        agentModeVM.sidebarCollapseAllState(
+            for: promptManager.currentComposeTabs,
+            currentTabID: promptManager.activeComposeTabID,
+            searchText: sidebarUI.snapshot.searchText,
+            diagnosticSource: diagnosticSource
+        )
+    }
+
+    private func toggleAllThreads() {
+        let tabs = promptManager.currentComposeTabs
+        let currentTabID = promptManager.activeComposeTabID
+        withAnimation(.easeInOut(duration: 0.15)) {
+            switch collapseAllState(diagnosticSource: "collapseAllButton.action") {
+            case .canCollapse:
+                agentModeVM.collapseAllSidebarThreads(for: tabs, currentTabID: currentTabID)
+            case .canExpand:
+                agentModeVM.expandAllSidebarThreads(for: tabs, currentTabID: currentTabID)
+            case .unavailable:
+                break
+            }
+        }
+    }
+}
+
 /// Collapse or expand every group in the selected tab. Lives in the titlebar because it controls the
 /// list, not search. When nothing can fold it dims rather than disappears, so the titlebar cluster
 /// never reflows and the reason is one hover away.
-struct AgentSidebarCollapseAllButton: View {
+struct AgentSidebarCollapseAllButton: View, Equatable {
     let state: AgentModeViewModel.SidebarCollapseAllState
     let tab: AgentSidebarTab
     let isSearching: Bool
@@ -240,6 +339,11 @@ struct AgentSidebarCollapseAllButton: View {
 
     @State private var isHovered = false
     @State private var clickTick = 0
+
+    /// `action` is not compared: it reads the current state when clicked.
+    static func == (lhs: AgentSidebarCollapseAllButton, rhs: AgentSidebarCollapseAllButton) -> Bool {
+        lhs.state == rhs.state && lhs.tab == rhs.tab && lhs.isSearching == rhs.isSearching
+    }
 
     private var isAvailable: Bool {
         state != .unavailable
@@ -257,6 +361,9 @@ struct AgentSidebarCollapseAllButton: View {
     }
 
     var body: some View {
+        #if DEBUG
+            let _ = AgentSidebarRowRenderProbe.onCollapseAllButtonBody?(tab, state)
+        #endif
         Button {
             clickTick &+= 1
             action()
