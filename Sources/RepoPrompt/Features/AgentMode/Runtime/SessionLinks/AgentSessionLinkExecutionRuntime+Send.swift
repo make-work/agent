@@ -525,6 +525,7 @@ extension AgentSessionLinkExecutionRuntime {
         guard let sessionID = session.activeAgentSessionID,
               providerSwitchHistoryToolAllowed(session, destination: destination)
         else { return false }
+        scope?.observation.catchUpDerivedTranscriptIfNeeded(for: session, reason: .liveMutation)
         let server = (destination ?? session.selectedAgent) == .grokBuild
             ? RepoPromptMCPServerConfiguration.grokBuildRuntimeServerName : MCPIntegrationHelper.repoPromptMCPServerName
         return descriptor.readableMarkers.allSatisfy { marker in

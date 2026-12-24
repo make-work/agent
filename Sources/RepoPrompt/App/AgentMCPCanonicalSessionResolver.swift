@@ -374,6 +374,7 @@ extension AgentRunMCPToolService {
         )
         let snapshot = AgentModeViewModel.mcpResidentStatusSnapshot(
             session,
+            observation: writer.scope.observation,
             sessionID: sessionID,
             title: AgentMCPCanonicalSessionResolver.displayName(for: writer)
         )
@@ -488,6 +489,7 @@ extension AgentRunMCPToolService {
             }
             let snapshot = AgentModeViewModel.mcpResidentStatusSnapshot(
                 session,
+                observation: writer.scope.observation,
                 sessionID: sessionID,
                 title: AgentMCPCanonicalSessionResolver.displayName(for: writer)
             )

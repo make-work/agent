@@ -523,6 +523,7 @@ extension AgentRunHostAdmission {
         let writer = target.command.writer
         return AgentModeViewModel.mcpResidentStatusSnapshot(
             writer.session,
+            observation: writer.scope.observation,
             sessionID: target.sessionID,
             title: writer.scope.persistence.composition?.displayName(writer.session.tabID) ?? "Agent Session"
         )

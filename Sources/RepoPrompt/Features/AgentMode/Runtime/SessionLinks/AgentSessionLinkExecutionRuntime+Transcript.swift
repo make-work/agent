@@ -102,6 +102,7 @@ extension AgentSessionLinkExecutionRuntime {
         switch transcriptWriter(for: candidate) {
         case let .success(writer):
             identity = writer.identity
+            writer.scope.observation.catchUpDerivedTranscriptIfNeeded(for: writer.session, reason: .liveMutation)
             transcript = writer.session.transcript
             sourceItemsRevision = UInt64(max(0, writer.session.sourceItemsRevision))
         case let .failure(reason):

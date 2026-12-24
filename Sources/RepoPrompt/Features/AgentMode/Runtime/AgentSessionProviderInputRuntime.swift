@@ -515,6 +515,7 @@ final class AgentSessionProviderInputRuntime {
             // therefore not true of this one, so the supplement is re-owed before the claim for this
             // turn is composed downstream.
             links.agentSessionLinkReoweSupplementForRebuiltProviderContext(for: session)
+            links.scope?.observation.catchUpDerivedTranscriptIfNeeded(for: session, reason: .liveMutation)
             let conversationHistory = buildConversationHistory(for: session)
             fullMessage = conversationHistory.isEmpty
                 ? initialMessageForRun

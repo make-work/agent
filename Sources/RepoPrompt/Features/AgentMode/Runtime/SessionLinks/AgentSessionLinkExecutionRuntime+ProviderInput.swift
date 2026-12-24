@@ -116,6 +116,7 @@ extension AgentSessionLinkExecutionRuntime {
             guard command != nil, environment.workspaceID == workspaceID else { return .refused }
         }
         if owner.handoff.canReuseRecovery(for: session) { return .unchanged }
+        owner.observation.catchUpDerivedTranscriptIfNeeded(for: session, reason: .liveMutation)
         let cutoff = session.items.last(where: { $0.kind != .thinking })?.id
         let transcript: AgentTranscript = if !session.transcript.turns.isEmpty { session.transcript }
         else {

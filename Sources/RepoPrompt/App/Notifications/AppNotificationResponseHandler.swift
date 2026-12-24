@@ -205,8 +205,13 @@ final class LiveAgentNotificationActionDispatcher: AgentNotificationActionDispat
                 && window.agentModeViewModel.sessions[route.tabID] != nil
         }
         let window = candidates.first { $0.windowID == route.windowID } ?? candidates.first
+        // A reply is refused when a newer turn exists, so compare against the current transcript.
         if let window {
-            return AgentNotificationActionResolver.resolve(request, target: window.agentModeViewModel, preferences: preferences)
+            let model = window.agentModeViewModel
+            if let session = model.sessions[route.tabID] {
+                model.runtimeSessionStore.observation.catchUpDerivedTranscriptIfNeeded(for: session, reason: .liveMutation)
+            }
+            return AgentNotificationActionResolver.resolve(request, target: model, preferences: preferences)
         }
         guard let sessionID = route.sessionID,
               case let .found(resolved) = RemoteDetachedCanonicalHostResolver.resolveWriter(
@@ -218,6 +223,7 @@ final class LiveAgentNotificationActionDispatcher: AgentNotificationActionDispat
                   )
               })
         else { return .windowUnavailable }
+        resolved.writer.scope.observation.catchUpDerivedTranscriptIfNeeded(for: resolved.session, reason: .liveMutation)
         let outcome = AgentNotificationActionResolver.resolve(request, target: target, preferences: preferences)
         if outcome == .applied { resolved.writer.scope.mcp.handleObservedMCPStateChange(for: resolved.session) }
         return outcome

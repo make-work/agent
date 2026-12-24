@@ -510,6 +510,26 @@ final class AgentSessionObservationRuntimeTests: XCTestCase {
         }
     }
 
+    func testStatusPollRebuildsTheTranscriptOnlyOnceTheChatIsNotActive() async throws {
+        let f = Fixture()
+        let pending = try XCTUnwrap(f.stageTranscript())
+        let generation = f.session.derivedTranscriptRefreshGeneration
+        func poll() -> AgentRunMCPSnapshot {
+            AgentModeViewModel.mcpResidentStatusSnapshot(
+                f.session, observation: f.scope.observation, sessionID: f.binding.sessionID, title: "Chat"
+            )
+        }
+        f.session.runState = .running
+        XCTAssertEqual(poll().transcriptItemCount, 2, "The count comes from the source items")
+        XCTAssertEqual(f.session.derivedTranscriptRefreshGeneration, generation, "The scheduled rebuild goes on")
+        XCTAssertTrue(f.session.transcript.turns.isEmpty)
+
+        f.session.runState = .completed
+        XCTAssertEqual(poll().status, .completed)
+        XCTAssertFalse(f.session.transcript.turns.isEmpty)
+        await pending.value
+    }
+
     func testTerminalCannotRefreshAReplacementIntroducedByOptionalPresentationCleanup() async throws {
         let f = Fixture()
         let pending = try XCTUnwrap(f.stageTranscript())

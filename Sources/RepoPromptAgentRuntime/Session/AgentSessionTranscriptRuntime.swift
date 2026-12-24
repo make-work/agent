@@ -30,18 +30,12 @@ package enum AgentSessionTranscriptRuntime {
     package static func apply(
         _ presentation: AgentBuiltTranscriptPresentation,
         sourceItems: [AgentChatItem]? = nil,
-        expectedSourceItemsRevision: Int? = nil,
         reconcilesQuietSourceRetirement: Bool = true,
         isLiveRefresh: Bool = false,
         preparedHydrationSyncState: AgentDerivedTranscriptSyncState? = nil,
         to session: AgentTabSession
     ) -> Bool {
-        let sourceItemsMatch: Bool = if let expectedSourceItemsRevision {
-            session.sourceItemsRevision == expectedSourceItemsRevision
-        } else {
-            sourceItems == nil || sourceItems == session.items
-        }
-        guard sourceItemsMatch else {
+        guard sourceItems == nil || sourceItems == session.items else {
             session.compactSummaryOnlyToolResultsAndAlignEphemeralPayloadMap()
             return false
         }
@@ -52,7 +46,7 @@ package enum AgentSessionTranscriptRuntime {
         session.fullTranscriptProjection = presentation.fullProjection
         session.workingTranscriptProjection = presentation.workingProjection
         session.turnProjectionCaches = presentation.turnProjectionCaches
-        // Only a synchronous live refresh may retain the installed archive. Explicit
+        // Only a live refresh of this exact transcript may retain the installed archive. Explicit
         // apply/hydration, replacement and reset remain writers, even at the same revision.
         if !isLiveRefresh || !presentation.reusesPreviousArchive {
             session.archivedTranscriptSnapshot = presentation.archivedSnapshot

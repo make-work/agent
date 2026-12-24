@@ -1152,6 +1152,7 @@ extension AgentManageMCPToolService {
             guard session.permitsBoundOperationAndSave else {
                 throw MCPError.invalidParams(session.restorationAdmissionFailureMessage ?? "The session transcript is unavailable.")
             }
+            writer.scope.observation.catchUpDerivedTranscriptIfNeeded(for: session, reason: .liveMutation)
             return HandoffSessionInfo(
                 sessionID: referenceUUID,
                 parentSessionID: session.parentSessionID,
