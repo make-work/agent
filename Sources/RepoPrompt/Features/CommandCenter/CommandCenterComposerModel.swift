@@ -216,7 +216,7 @@ final class CommandCenterComposerModel: ObservableObject {
             state.parameters = selection.modelParameterSelections
         }
         state.attachments = draft.attachments
-        state.autoEdit = draft.autoEdit ?? ApplyEditsApprovalStore.globalDefaultAutoEditEnabled()
+        state.autoEdit = draft.autoEdit
         state.workflow = draft.workflow
         return state
     }
@@ -312,7 +312,7 @@ final class CommandCenterComposerModel: ObservableObject {
                     selectedAgent: state.agent,
                     autoEditPermissionGuidance: nil,
                     runState: .idle,
-                    autoEditEnabled: state.autoEdit,
+                    autoEditEnabled: state.effectiveAutoEdit,
                     interviewFirst: false,
                     modelRouter: vm?.modelRouterPillProps(tabID: id) ?? .init(isOn: false, isAvailable: true, isRouting: false, disabledReason: nil, routedModelDisplayName: nil),
                     autoEffort: vm?.autoEffortPillProps(tabID: id) ?? .init(isOn: GlobalSettingsStore.shared.autoEffortEnabled(), isAvailable: true, isJudging: false, feedback: nil),

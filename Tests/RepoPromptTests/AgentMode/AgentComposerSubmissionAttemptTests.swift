@@ -2490,7 +2490,7 @@ final class AgentComposerProjectionEquivalenceTests: XCTestCase {
         XCTAssertFalse(props.areModelControlsDisabled)
         XCTAssertNotNil(props.providerControls)
         XCTAssertFalse(props.availableAgents.isEmpty)
-        XCTAssertEqual(props.autoEditEnabled, draft.autoEdit)
+        XCTAssertEqual(props.autoEditEnabled, draft.effectiveAutoEdit)
     }
 
     func testWorkspaceActivationAdoptingAndRefusedGateSubmitTargetWithoutThrowawaySessions() async {

@@ -92,6 +92,29 @@ final class MCPReadMutationPathContractTests: XCTestCase {
         XCTAssertEqual(written.objectValue?["edits_applied"], .int(1))
         XCTAssertEqual(written.objectValue?["mutation_state"], .string("applied"))
         XCTAssertEqual(try String(contentsOf: target, encoding: .utf8), "updated token\n")
+
+        await approvals.setAutoEditEnabled(false, for: scope, updateGlobalDefault: false)
+        let accepting = await approvals.subscribe(scope: scope)
+        let accept = Task {
+            for await snapshot in accepting.stream {
+                guard let review = snapshot.pendingReview else { continue }
+                return await approvals.resolveReview(scope: scope, reviewID: review.id, decision: .accept)
+            }
+            return false
+        }
+        let acceptedCommit = expectation(description: "the accepted write reached the commit fence")
+        let acceptedController = DomainMutationCommitController(willCommit: { acceptedCommit.fulfill() })
+        let accepted = try await MCPDomainMutationCommitContext.controllerTaskLocal.withValue(acceptedController) {
+            try await MCPApplyEditsToolProvider.executeHost(
+                args: ["path": .string(target.path), "rewrite": .string("accepted token\n")], context: context
+            )
+        }
+        await approvals.unsubscribe(scope: scope, id: accepting.id)
+        let didAccept = await accept.value
+        XCTAssertTrue(didAccept)
+        await fulfillment(of: [acceptedCommit], timeout: 2)
+        XCTAssertEqual(accepted.objectValue?["review_status"], .string("accepted"))
+        XCTAssertEqual(try String(contentsOf: target, encoding: .utf8), "accepted token\n")
     }
 
     func testApplyEditsMissingTargetPolicyFailsClosedAcrossProjectedNamespace() {

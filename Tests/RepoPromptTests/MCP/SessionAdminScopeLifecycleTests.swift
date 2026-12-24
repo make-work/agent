@@ -9918,6 +9918,7 @@ final class SessionAdminInventoryReadTests: XCTestCase {
             defer { ApplyEditsApprovalStore.setGlobalDefaultAutoEditEnabled(priorAutoEdit) }
             var humanDraft = AgentComposerDraftState(text: "production host turn", agent: .claudeCode, model: selection.modelRaw)
             humanDraft.autoEdit = true
+            ApplyEditsApprovalStore.setGlobalDefaultAutoEditEnabled(false)
             let attachment = fixture.directory.appendingPathComponent("deliberate.txt")
             try Data("Command Center attachment".utf8).write(to: attachment)
             let receipt = await CommandCenterSubmissionHost.coordinator().send(
@@ -9932,6 +9933,7 @@ final class SessionAdminInventoryReadTests: XCTestCase {
             let hostedID = try XCTUnwrap(receipt.sessionID)
             let hosted = try XCTUnwrap(CommandCenterSubmissionHost.owner(hostedID))
             XCTAssertTrue(hosted.session.autoEditEnabled)
+            XCTAssertTrue(ApplyEditsApprovalStore.globalDefaultAutoEditEnabled(), "An explicit draft choice becomes the default")
             XCTAssertFalse(hosted.session.isMCPOriginated)
             XCTAssertEqual(hosted.session.restorationReadiness, .authoritative(hosted.binding, .freshBindingDurablyCreated))
             let firstTurn = try XCTUnwrap(hosted.session.items.first { $0.kind == .user })
@@ -9940,6 +9942,23 @@ final class SessionAdminInventoryReadTests: XCTestCase {
             XCTAssertEqual(vm.currentTabID, tab)
             XCTAssertEqual(window.promptManager.activeComposeTabID, tab)
             _ = await vm.cancelAgentRun(target: vm.makeRunCancelTarget(tabID: hosted.session.tabID, session: hosted.session))
+
+            // The draft exists before the user opts out. Creating its session must not undo that.
+            let untouchedDraft = AgentComposerDraftState(text: "untouched host turn", agent: .claudeCode, model: selection.modelRaw)
+            ApplyEditsApprovalStore.setGlobalDefaultAutoEditEnabled(false)
+            let untouchedReceipt = await CommandCenterSubmissionHost.coordinator().send(
+                target: .draft(projectID: workspace.id, draftID: untouchedDraft.id),
+                text: untouchedDraft.text,
+                windowID: window.windowID,
+                selection: selection,
+                draftConfiguration: untouchedDraft
+            )
+            XCTAssertEqual(untouchedReceipt.outcome, .sent, untouchedReceipt.message ?? "untouched draft receipt")
+            let untouched = try XCTUnwrap(CommandCenterSubmissionHost.owner(XCTUnwrap(untouchedReceipt.sessionID)))
+            XCTAssertFalse(untouched.session.autoEditEnabled)
+            XCTAssertFalse(ApplyEditsApprovalStore.globalDefaultAutoEditEnabled(), "An untouched draft never writes the default")
+            try await AsyncTestWait.waitUntil("untouched draft native dispatch", timeout: 15) { await controller.sentCount == 3 }
+            _ = await vm.cancelAgentRun(target: vm.makeRunCancelTarget(tabID: untouched.session.tabID, session: untouched.session))
         }
     }
 

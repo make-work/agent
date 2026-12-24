@@ -1203,7 +1203,7 @@ final class CommandCenterSendCoordinatorTests: XCTestCase {
             }
         )
         environment.createConfigured = { _, _, _, _, _, draft in
-            submittedAutoEdit.append(draft.autoEdit)
+            submittedAutoEdit.append(draft.effectiveAutoEdit)
             return .incomplete(self.id)
         }
         let coordinator = CommandCenterSendCoordinator(environment: environment)
@@ -1219,6 +1219,45 @@ final class CommandCenterSendCoordinatorTests: XCTestCase {
         _ = await untouched.send("Use the latest global setting")
         _ = await touched.send("Use my explicit draft choice")
         XCTAssertEqual(submittedAutoEdit, [false, true])
+    }
+
+    func testOptOutWhileOpenAndSendWaitsReachesTheUntouchedDraft() async {
+        let defaults = UserDefaults.standard
+        let key = MCPFilesystemIdentity.current.authorityPreferenceKey("agentModeAutoEditEnabled")
+        let previous = defaults.object(forKey: key)
+        defer { defaults.set(previous, forKey: key) }
+        let settings = GlobalSettingsStore.shared
+        let previouslyEnabled = settings.experimentalCommandCenter()
+        settings.setExperimentalCommandCenter(true, commit: false)
+        defer { settings.setExperimentalCommandCenter(previouslyEnabled, commit: false) }
+
+        var hosts: [Int] = []
+        var created: [AgentComposerDraftState] = []
+        var environment = CommandCenterSendCoordinator.Environment(
+            isEnabled: { true }, resolve: { _ in nil }, destinations: { _ in hosts },
+            create: { _, _, _, _, _ in
+                XCTFail("Expected the submitted draft configuration")
+                return .incomplete(self.id)
+            }
+        )
+        environment.openDestination = { _ in
+            ApplyEditsApprovalStore.setGlobalDefaultAutoEditEnabled(false)
+            hosts = [1]
+            return 1
+        }
+        environment.createConfigured = { _, _, _, _, _, draft in
+            created.append(draft)
+            return .incomplete(self.id)
+        }
+
+        ApplyEditsApprovalStore.setGlobalDefaultAutoEditEnabled(true)
+        let model = CommandCenterComposerModel(coordinator: CommandCenterSendCoordinator(environment: environment))
+        model.newDraft(projectID: id.workspaceID, selection: selection)
+        _ = await model.send("Open the project, then send")
+
+        XCTAssertEqual(created.count, 1)
+        XCTAssertNil(created.first?.autoEdit, "An inherited value must not look like the user's choice")
+        XCTAssertEqual(created.first?.effectiveAutoEdit, false)
     }
 
     func testTypingDuringAllocationSurvivesSuccessBlockedAndIncompleteWithoutReallocation() async {
