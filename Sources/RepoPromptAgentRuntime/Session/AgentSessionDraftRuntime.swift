@@ -83,11 +83,30 @@ package final class AgentSessionDraftRuntime {
     package func takeLocalDrafts(
         _ queued: [(draft: String, peer: AgentPeerInputOrigin?)], for session: AgentTabSession
     ) -> [String] {
+        let editorIsOpen = scope.map { !$0.isRetiring && !$0.hasReleasedWriterClaims && $0.sessions[session.tabID] === session } == true
+        var local: [String] = []
+        var keptClosedWindowText = false
         // Each return lands above the window's current text, so go backwards to keep the order sent.
         for item in queued.reversed() {
-            if let peer = item.peer { returnToPeer(peer.input, for: session) }
+            if let peer = item.peer?.input {
+                guard editorIsOpen else {
+                    returnToPeer(peer, for: session)
+                    continue
+                }
+                // A closed window's text keeps its place among the messages returned here.
+                guard !peer.restore() else { continue }
+                keptClosedWindowText = true
+                local.append(peer.text)
+            } else {
+                local.append(item.draft)
+            }
         }
-        return queued.compactMap { $0.peer == nil ? $0.draft : nil }
+        if keptClosedWindowText {
+            // The caller's restore updates this saved editor.
+            Self.preserveQueuedEditor(session)
+            scope?.persistence.scheduleSave(for: session)
+        }
+        return local.reversed()
     }
 
     package func makeRunHooks() -> AgentQueuedWorkRecoveryHooks {
