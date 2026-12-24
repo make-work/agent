@@ -456,6 +456,32 @@ final class ClaudeNativeTurnCorrelationTests: XCTestCase {
         XCTAssertEqual(writes.count, 2)
     }
 
+    func testRefusedSwitchToFullAccessKeepsAcceptingInputAtTheLowerLevel() async throws {
+        let controller = await controller()
+        let writes = OwnerWrittenLines()
+        await controller.test_installConfigurationTransport(write: { writes.append($0) })
+        addTeardownBlock { await controller.shutdown() }
+        let application = try await controller.applyModelAndEffortWithProof(model: nil, effortLevel: nil)
+        guard case let .applied(proof) = application else { return XCTFail("Expected configuration proof") }
+        try await feed(cooperativeInitFrame, to: controller)
+        _ = try await controller.sendUserMessage("A", configuration: proof, delivery: .standard)
+
+        let full = try XCTUnwrap(controller.stagePermissionPolicy(.init(mode: "bypassPermissions", allowsSessionToolGrants: true)))
+        let applied = await controller.applyStagedPermissionPolicy(revision: full)
+        XCTAssertFalse(applied)
+        XCTAssertEqual(writes.count, 1, "The process is not asked for a level it cannot enter")
+        _ = try await controller.sendUserMessage("B", configuration: proof, delivery: .cooperativeNext)
+        XCTAssertEqual(writes.count, 2)
+
+        try await feed(permissionFrame(id: "not-allowed", tool: "Write"), to: controller)
+        let request = try await nextApproval(controller)
+        let approved = await controller.autoApproveAdmittedPermissionRequest(
+            id: request.requestID.displayValue, admission: { _ in .automatic }
+        )
+        XCTAssertFalse(approved, "Only the running level or a session grant can answer a request")
+        XCTAssertEqual(writes.count, 2)
+    }
+
     func testLivePermissionDowngradeRequiresItsNativeAcknowledgment() async throws {
         for accepted in [true, false] {
             let controller = ClaudeNativeProcessSessionController(
@@ -490,6 +516,10 @@ final class ClaudeNativeTurnCorrelationTests: XCTestCase {
                 id: receipt, admission: { _ in .automatic }
             )
             XCTAssertFalse(deniedBeforeAck)
+            do {
+                _ = try await controller.sendUserMessage("Before the lower level is confirmed")
+                XCTFail("Input must wait for the lower level")
+            } catch NativeAgentRuntimeControllerError.configurationNotCurrent {}
             XCTAssertEqual(writes.count, 1)
             let requestID = try XCTUnwrap(frame["request_id"] as? String)
             var ack: [String: Any] = ["request_id": requestID, "subtype": accepted ? "success" : "error"]

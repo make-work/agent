@@ -744,10 +744,29 @@ final class ClaudeAgentModeCoordinator {
     func claudeToolPermissionAdmission(
         for session: AgentTabSession, appliedMode: String
     ) -> NativeAgentRuntimePermissionAdmission {
+        // A process launched at a lower level cannot enter Full Access. The controller still limits
+        // it to tools the user allowed for the session.
         guard session.permissionProfile != .mcpSafeDefaults,
-              effectiveClaudePermissionResolution(for: session, selectedModelRaw: session.selectedModelRaw).effectiveMode == appliedMode
+              choosesFullAccess(effectiveClaudeRuntimePermission(for: session), for: session)
+              || effectiveClaudePermissionResolution(for: session, selectedModelRaw: session.selectedModelRaw).effectiveMode == appliedMode
         else { return .manual }
         return .automatic
+    }
+
+    /// Whether the user's own setting is Full Access, not a fallback for a model without Auto.
+    private func choosesFullAccess(_ runtime: ClaudeControllerLaunchPolicy, for session: AgentTabSession) -> Bool {
+        ClaudeAgentToolPreferences.PermissionLevel.from(
+            permissionMode: runtime.permissionMode ?? session.permissionProfile.claudePermissionMode
+        ) == .fullAccess
+    }
+
+    /// Waits until the running process has confirmed or refused every permission change.
+    func awaitPermissionUpdates(for session: AgentTabSession, while isCurrent: () -> Bool) async -> Bool {
+        while let update = permissionUpdatesByTabID[session.tabID] {
+            await update.task.value
+            guard isCurrent() else { return false }
+        }
+        return isCurrent()
     }
 
     func ensureClaudeNativeSession(
@@ -772,11 +791,9 @@ final class ClaudeAgentModeCoordinator {
         case .reconnect:
             guard !hasPendingResumeTransfer(for: session) else { return .superseded }
         }
-        while let update = permissionUpdatesByTabID[session.tabID] {
-            await update.task.value
-            guard intentIsCurrent(intent, for: session, providerLaunchInput: providerLaunchInput) else { return .superseded }
-        }
-        guard intentIsCurrent(intent, for: session, providerLaunchInput: providerLaunchInput) else { return .superseded }
+        guard await awaitPermissionUpdates(for: session, while: {
+            intentIsCurrent(intent, for: session, providerLaunchInput: providerLaunchInput)
+        }) else { return .superseded }
 
         if let controlCommand, session.providerSessionID != controlCommand.expectedProviderConversation { return .superseded }
         let runID = intent.runID
@@ -916,9 +933,12 @@ final class ClaudeAgentModeCoordinator {
         }
     }
 
+    /// `ignoringDeferredIncreases` is for input to a running turn. Access the process can gain only by
+    /// relaunching does not make it unfit: it stays stricter than the settings until the next turn.
     func hasEffectiveClaudeControllerLaunchSettingsMismatch(
         for session: AgentTabSession,
-        providerLaunchInput: AgentProviderLaunchInput? = nil
+        providerLaunchInput: AgentProviderLaunchInput? = nil,
+        ignoringDeferredIncreases: Bool = false
     ) -> Bool {
         guard session.claudeController != nil else { return false }
         let runtimeVariant = session.selectedAgent.claudeRuntimeVariant ?? .standard
@@ -938,15 +958,19 @@ final class ClaudeAgentModeCoordinator {
             selectedModelRaw: session.selectedModelRaw,
             runtimePermission: runtimePermission
         ).effectiveMode
+        let launch = lifecycleState.controllerLaunchSettingsByTabID[session.tabID]
+        let defersFullAccess = ignoringDeferredIncreases && choosesFullAccess(runtimePermission, for: session)
+        let defersBash = ignoringDeferredIncreases && runtimePermission.allowNativeBashTool != false
+        let defersOpenMCP = ignoringDeferredIncreases && runtimePermission.mcpStrictMode != true
         let expected = ClaudeControllerLaunchSettings(
             runtimeVariant: runtimeVariant,
             workspacePath: runtimeWorkspacePath,
-            permissionMode: effectivePermissionMode,
-            allowNativeBashTool: runtimePermission.allowNativeBashTool,
-            mcpStrictMode: runtimePermission.mcpStrictMode,
+            permissionMode: defersFullAccess ? launch?.permissionMode : effectivePermissionMode,
+            allowNativeBashTool: defersBash ? launch?.allowNativeBashTool : runtimePermission.allowNativeBashTool,
+            mcpStrictMode: defersOpenMCP ? launch?.mcpStrictMode : runtimePermission.mcpStrictMode,
             allowsSessionToolGrants: session.permissionProfile != .mcpSafeDefaults
         )
-        return lifecycleState.controllerLaunchSettingsByTabID[session.tabID] != expected
+        return launch != expected
     }
 
     func effectiveClaudeRuntimeVariantChanged(

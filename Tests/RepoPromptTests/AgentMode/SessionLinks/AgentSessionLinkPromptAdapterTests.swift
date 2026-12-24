@@ -1,5 +1,6 @@
 import Foundation
 import MCP
+import os
 import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
@@ -5861,6 +5862,21 @@ actor MonitorFakeNativeController: NativeAgentRuntimeControlling, MCPRunRoutingC
 
     func setInterruptedTurnID(_ id: UUID) {
         interruptedTurnID = id
+    }
+
+    private let permissionAnswer = OSAllocatedUnfairLock<(@Sendable () async -> Bool)?>(initialState: nil)
+
+    /// Whether this process takes a new permission level. Without an answer, nothing is staged.
+    nonisolated func setPermissionAnswer(_ answer: @escaping @Sendable () async -> Bool) {
+        permissionAnswer.withLock { $0 = answer }
+    }
+
+    nonisolated func stagePermissionPolicy(_: NativeAgentRuntimePermissionPolicy) -> UInt64? {
+        permissionAnswer.withLock { $0 == nil ? nil : 1 }
+    }
+
+    func applyStagedPermissionPolicy(revision _: UInt64) async -> Bool {
+        await permissionAnswer.withLock { $0 }?() ?? false
     }
 
     func setImmediateReplyDuringSend(_ enabled: Bool) {

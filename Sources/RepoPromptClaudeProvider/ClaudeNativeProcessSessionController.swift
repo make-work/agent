@@ -738,7 +738,9 @@ package final actor ClaudeNativeProcessSessionController: NativeAgentRuntimeCont
         if intent.policy.mode != appliedPermissionMode {
             // An existing process can enter bypass mode only if it was opted in at launch.
             // Leave a narrower live process intact. The next turn can launch with the new setting.
+            // Nothing is left to confirm, so this process keeps accepting input at its own level.
             if Self.isFullAccess(intent.policy.mode), !Self.isFullAccess(config.permissionMode) {
+                appliedPermissionRevision = intent.revision
                 return false
             }
             guard isInitialized, let request = Self.buildSetPermissionModeRequest(permissionMode: intent.policy.mode) else {

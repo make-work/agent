@@ -4476,6 +4476,128 @@ final class ClaudeNativeProviderTurnLifecycleTests: XCTestCase {
         ), providerBindingService: harness.host.providerBindingService)
     }
 
+    /// The coordinator keeps only a weak reference.
+    private var permissionPreferences: AgentModeProviderBindingService?
+
+    /// Gives the session its own copy of the Claude settings its process was launched with.
+    private func installPermissionPreferences(
+        for session: AgentTabSession, harness: AgentSessionLinkRunnerHarness
+    ) throws -> UserDefaults {
+        let suite = "ClaudeMidTurnPermissionTests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        addTeardownBlock { defaults.removePersistentDomain(forName: suite) }
+        let launch = try XCTUnwrap(launchSettings(of: session, harness: harness))
+        try ClaudeAgentToolPreferences.setPermissionMode(XCTUnwrap(launch.permissionMode), defaults: defaults)
+        try ClaudeAgentToolPreferences.setBashToolEnabled(XCTUnwrap(launch.allowNativeBashTool), defaults: defaults)
+        try ClaudeAgentToolPreferences.setMCPStrictModeEnabled(XCTUnwrap(launch.mcpStrictMode), defaults: defaults)
+        let preferences = AgentModeProviderBindingService(preferences: .init(defaults: defaults))
+        permissionPreferences = preferences
+        harness.host.claudeCoordinator.installHostCapabilities(.init(
+            isSessionCurrent: { $0 === session },
+            requestUIRefresh: { _, _ in },
+            scheduleSave: { _ in },
+            stageClaudeResumeRecoveryHandoff: { _ in true },
+            prependPendingHandoff: { text, _ in text },
+            qualifyAgentSessionLinkProviderInputRoute: { _, _ in .notRequired },
+            hasCurrentAgentSessionLinkProviderInputRoute: { _, _ in true },
+            decorateAgentSessionLinkPrompt: { text, _, _ in .init(text: text, claim: nil, mustAbortDispatch: false) },
+            acquireAgentSessionLinkPhysicalDispatch: { _, _ in true },
+            recordAgentSessionLinkPhysicalDispatchNotAttempted: { _, _ in },
+            recordAgentSessionLinkPhysicalDispatchFailure: { _, _ in },
+            acceptAgentSessionLinkPromptClaim: { _, _, _ in }
+        ), providerBindingService: preferences)
+        XCTAssertFalse(harness.host.claudeCoordinator.hasEffectiveClaudeControllerLaunchSettingsMismatch(for: session))
+        return defaults
+    }
+
+    private func launchSettings(
+        of session: AgentTabSession, harness: AgentSessionLinkRunnerHarness
+    ) -> ClaudeControllerLaunchSettings? {
+        harness.host.claudeCoordinator.lifecycleState.controllerLaunchSettingsByTabID[session.tabID]
+    }
+
+    /// The running process cannot take either change. Both used to refuse every message until the turn ended.
+    func testMidTurnMessageIsDeliveredWhileMoreAccessWaitsForTheNextLaunch() async throws {
+        for turnsShellOn in [false, true] {
+            let (h, session, controller, hostA) = try await startCooperativeSpyRun(
+                cooperative: true, replacement: MonitorFakeNativeController()
+            )
+            await controller.setTurnInFlight(true)
+            let coordinator = h.host.claudeCoordinator
+            let defaults = try installPermissionPreferences(for: session, harness: h)
+            let launched = try XCTUnwrap(launchSettings(of: session, harness: h))
+            if turnsShellOn {
+                XCTAssertEqual(launched.allowNativeBashTool, false)
+                ClaudeAgentToolPreferences.setBashToolEnabled(true, defaults: defaults)
+            } else {
+                XCTAssertEqual(launched.permissionMode, "default")
+                ClaudeAgentToolPreferences.setPermissionLevel(.fullAccess, defaults: defaults)
+                controller.setPermissionAnswer { false }
+            }
+            coordinator.handlePermissionPreferencesChanged(for: session)
+
+            XCTAssertTrue(queueProductionClaudeSteer("message B", in: session, harness: h))
+            await until("B is sent into the running turn") { session.claudeExpectedTurnIDs.count == 2 }
+            let deliveries = await controller.sentDeliveries
+            XCTAssertEqual(deliveries, [.standard, .cooperativeNext])
+            XCTAssertEqual(session.draftText, "")
+            XCTAssertFalse(session.items.contains { $0.kind == .error })
+            XCTAssertEqual(launchSettings(of: session, harness: h), launched, "The running process keeps its level")
+            XCTAssertEqual(coordinator.claudeToolPermissionAdmission(for: session, appliedMode: "default"), .automatic)
+            XCTAssertTrue(coordinator.hasEffectiveClaudeControllerLaunchSettingsMismatch(for: session))
+
+            let ids = session.claudeExpectedTurnIDs
+            XCTAssertTrue(ids.contains(hostA))
+            await controller.setTurnInFlight(false)
+            await controller.emit(.turnsCompleted(turnIDs: Array(ids), status: .completed))
+            await until("the turn ends") { session.runState == .completed && session.agentTask == nil }
+            let runID = UUID()
+            session.installRunID(runID)
+            let outcome = await coordinator.test_ensureClaudeNativeSession(session: session, intent: .reconnect(
+                runID: runID, providerSessionID: "monitor-native-session", currency: session.persistentBindingTransitionToken()
+            ))
+            XCTAssertEqual(outcome, .ready)
+            let relaunched = try XCTUnwrap(launchSettings(of: session, harness: h))
+            XCTAssertEqual(relaunched.permissionMode, turnsShellOn ? "default" : "bypassPermissions")
+            XCTAssertEqual(relaunched.allowNativeBashTool, turnsShellOn ? true : launched.allowNativeBashTool)
+            await coordinator.shutdownClaudeSession(session)
+        }
+    }
+
+    func testMidTurnMessageWaitsForALowerLevelToBeConfirmed() async throws {
+        let (h, session, controller, _) = try await startCooperativeSpyRun(cooperative: true)
+        await controller.setTurnInFlight(true)
+        let coordinator = h.host.claudeCoordinator
+        let defaults = try installPermissionPreferences(for: session, harness: h)
+        controller.setPermissionAnswer { true }
+        ClaudeAgentToolPreferences.setPermissionLevel(.autoApproveEdits, defaults: defaults)
+        coordinator.handlePermissionPreferencesChanged(for: session)
+        await until("the process takes the first level") { self.launchSettings(of: session, harness: h)?.permissionMode == "acceptEdits" }
+
+        let confirmation = Gate()
+        controller.setPermissionAnswer { await confirmation.wait()
+            return true
+        }
+        ClaudeAgentToolPreferences.setPermissionLevel(.requireApproval, defaults: defaults)
+        coordinator.handlePermissionPreferencesChanged(for: session)
+        XCTAssertTrue(queueProductionClaudeSteer("message B", in: session, harness: h))
+        await until("the process is asked for the lower level") { confirmation.isWaiting }
+        for _ in 0 ..< 20 {
+            await Task.yield()
+        }
+        let sentBefore = await controller.sentCount
+        XCTAssertEqual(sentBefore, 1, "Nothing is sent before the lower level is confirmed")
+        XCTAssertFalse(session.items.contains { $0.kind == .error })
+
+        confirmation.open()
+        await until("B is sent once the level is confirmed") { session.claudeExpectedTurnIDs.count == 2 }
+        let deliveries = await controller.sentDeliveries
+        XCTAssertEqual(deliveries, [.standard, .cooperativeNext])
+        XCTAssertEqual(launchSettings(of: session, harness: h)?.permissionMode, "default")
+        XCTAssertEqual(session.draftText, "")
+        await coordinator.shutdownClaudeSession(session)
+    }
+
     func testCooperativeSteerRecoversDequeuedDraftOnlyForTheOwnerAfterPredecessorCompletes() async throws {
         for ownsCleanup in [true, false] {
             let (h, session, controller, hostA) = try await startCooperativeSpyRun(cooperative: true)
