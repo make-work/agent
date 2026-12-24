@@ -4971,6 +4971,44 @@ final class ClaudeNativeProviderTurnLifecycleTests: XCTestCase {
         await h.host.claudeCoordinator.shutdownClaudeSession(session)
     }
 
+    func testAnsweredApprovalSendsWaitingMessageCooperatively() async throws {
+        let (h, session, controller, hostA) = try await startCooperativeSpyRun(cooperative: true)
+        await controller.setTurnInFlight(true)
+        let approval = AgentApprovalRequest(
+            requestID: .claudeControl("approval-before-steer"), method: "control/can_use_tool", kind: .commandExecution,
+            threadID: "monitor-native-session", turnID: "turn-1", itemID: "toolu_approval", command: "echo hi"
+        )
+        await controller.emit(.approvalRequest(approval))
+        await until("the approval is shown") { session.runState == .waitingForApproval && session.pendingApproval?.id == approval.id }
+
+        for text in ["message B", "message C"] {
+            XCTAssertEqual(
+                h.host.enqueueComposerMessage(tabID: session.tabID, rawDraftSnapshot: text, delivery: .steerWhenReady), .queued
+            )
+        }
+        XCTAssertEqual(session.userQueuedComposerMessages(canPromote: { _ in false }).map(\.sendsWhenReady), [true, true])
+        let sentBefore = await controller.sentCount
+        XCTAssertEqual(sentBefore, 1, "Nothing is sent over the approval")
+
+        let command = try XCTUnwrap(h.host.runtimeCommand(sessionID: XCTUnwrap(session.activeAgentSessionID)))
+        XCTAssertTrue(h.host.interactionRuntime.submitApprovalDecision(command: command, requestID: approval.id, decision: .accept))
+        await until("both messages are sent") { session.claudeExpectedTurnIDs.count == 3 }
+        XCTAssertTrue(session.claudeExpectedTurnIDs.contains(hostA))
+        XCTAssertTrue(session.pendingInstructions.isEmpty)
+        let deliveries = await controller.sentDeliveries
+        XCTAssertEqual(deliveries, [.standard, .cooperativeNext, .cooperativeNext])
+        let sent = await controller.sentMessages
+        XCTAssertEqual(sent.count, 3)
+        XCTAssertTrue(sent.dropFirst().first?.contains("message B") == true)
+        XCTAssertTrue(sent.last?.contains("message C") == true)
+        let calls = await controller.inputBoundaryCalls
+        XCTAssertFalse(calls.contains { $0.hasPrefix("interrupt:") })
+
+        await controller.emit(.turnsCompleted(turnIDs: Array(session.claudeExpectedTurnIDs), status: .completed))
+        await until("the run completes") { session.runState == .completed && session.agentTask == nil }
+        await h.host.claudeCoordinator.shutdownClaudeSession(session)
+    }
+
     func testCooperativeSteerPreservesActiveToolTrackingState() async throws {
         let (h, session, controller, hostA) = try await startCooperativeSpyRun(cooperative: true)
         await controller.setTurnInFlight(true)
