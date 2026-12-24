@@ -512,7 +512,7 @@ final class AgentSessionRunStartRuntime {
               !owner.hasReleasedWriterClaims else { return false }
         // Claude Code preserves draft text and wakes current MCP waiters as soon
         // as the local steering request is accepted, then sends after MCP tools idle.
-        let steering = AgentTabSession.ClaudeSteeringInstruction(
+        var steering = AgentTabSession.ClaudeSteeringInstruction(
             id: UUID(),
             targetRunID: session.runID,
             targetRunAttemptID: session.activeRunAttemptID,
@@ -528,6 +528,7 @@ final class AgentSessionRunStartRuntime {
             providerTaggedFileAttachments: providerTaggedFiles,
             runtimeInputAdmission: inputAdmission
         )
+        steering.approvalsWhenQueued = Set(session.pendingApprovals.map(\.requestID))
         session.pendingClaudeSteeringInstructions.append(steering)
         session.settleLocalComposerOrigin(localComposerCandidate, disposition: .retained)
         accepted?()

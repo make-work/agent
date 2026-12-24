@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
@@ -5068,38 +5069,79 @@ final class ClaudeNativeProviderTurnLifecycleTests: XCTestCase {
         await h.host.claudeCoordinator.shutdownClaudeSession(session)
     }
 
+    private func lateApproval(_ receipt: String) -> AgentApprovalRequest {
+        AgentApprovalRequest(
+            id: UUID(),
+            requestID: .claudeControl(receipt),
+            method: "control/can_use_tool",
+            kind: .commandExecution,
+            threadID: "monitor-native-session",
+            turnID: "turn-1",
+            itemID: receipt,
+            reason: "Run command",
+            command: "echo hi",
+            cwd: nil,
+            grantRoot: nil,
+            details: []
+        )
+    }
+
+    /// Starts a run and types "early steer" while its first message is still being written. The turn
+    /// is then in flight, and the steer stays queued until the caller starts its flush.
+    private func startRunWithAnEarlySteer() async throws -> (
+        AgentSessionLinkRunnerHarness, AgentTabSession, MonitorFakeNativeController, AgentModeRunService
+    ) {
+        let (h, session, controller, _) = try await spyFixture()
+        let opening = Gate()
+        await controller.setSendSuspension { await opening.wait() }
+        let row = AgentChatItem.user("host A", sequenceIndex: session.nextSequenceIndex)
+        session.appendItem(row)
+        let service = h.host.test_initializeRunService(expectedPIDPolicyArmer: { _ in true })
+        try await h.host.test_composeRunService(service).startRun(
+            tabID: session.tabID,
+            session: session,
+            origin: h.startCommand(for: session),
+            initialUserMessage: row.text,
+            initialMessageForRun: row.text,
+            attachments: [],
+            initialUserItemID: row.id
+        )
+        await until("the first message is being written") { opening.isWaiting }
+
+        // Keep the flush back until the approval is on screen.
+        session.isMCPInstructionDispatchInProgress = true
+        XCTAssertTrue(queueProductionClaudeSteer("early steer", in: session, harness: h))
+        XCTAssertEqual(session.pendingClaudeSteeringInstructions.first?.deliveryMode, .legacyInterrupt)
+        await controller.setSendSuspension {}
+        opening.open()
+        await until("host turn A is registered and claimed by the steer") {
+            session.claudeAcceptedHostTurnIDs.count == 1 && !session.claudeSupersedingProtectedTurnIDs.isEmpty
+        }
+        await controller.setTurnInFlight(true)
+        return (h, session, controller, service)
+    }
+
+    /// Returns once the steer has been taken from the queue and put back.
+    private func startFlushUntilTheSteerIsHeld(
+        session: AgentTabSession, service: AgentModeRunService
+    ) async throws -> AgentTabSession.ClaudeSteeringFlushTask {
+        var wasTaken = false
+        let changes = session.monitorObservationSignal.sink { _ in
+            if session.pendingClaudeSteeringInstructions.isEmpty { wasTaken = true }
+        }
+        defer { changes.cancel() }
+        let accepted = await service.submitQueuedClaudeSteeringIfSupported(session: session)
+        XCTAssertTrue(accepted)
+        let flush = try XCTUnwrap(session.claudeSteeringFlushTask)
+        await until("the steer is held") { wasTaken && session.pendingClaudeSteeringInstructions.count == 1 }
+        return flush
+    }
+
     /// Claude reports cooperative support only once its turn has begun. A steer queued before that
     /// must not keep the interrupting delivery, which would cancel an approval that appeared since.
     func testSteerQueuedDuringStartupKeepsAnApprovalWhenSupportIsKnownLate() async throws {
         for sessionHasSeenSupport in [true, false] {
-            let (h, session, controller, _) = try await spyFixture()
-            let opening = Gate()
-            await controller.setSendSuspension { await opening.wait() }
-            let row = AgentChatItem.user("host A", sequenceIndex: session.nextSequenceIndex)
-            session.appendItem(row)
-            let service = h.host.test_initializeRunService(expectedPIDPolicyArmer: { _ in true })
-            try await h.host.test_composeRunService(service).startRun(
-                tabID: session.tabID,
-                session: session,
-                origin: h.startCommand(for: session),
-                initialUserMessage: row.text,
-                initialMessageForRun: row.text,
-                attachments: [],
-                initialUserItemID: row.id
-            )
-            await until("the first message is being written") { opening.isWaiting }
-
-            // Keep the flush back until the approval is on screen.
-            session.isMCPInstructionDispatchInProgress = true
-            XCTAssertTrue(queueProductionClaudeSteer("early steer", in: session, harness: h))
-            XCTAssertEqual(session.pendingClaudeSteeringInstructions.first?.deliveryMode, .legacyInterrupt)
-            await controller.setSendSuspension {}
-            opening.open()
-            await until("host turn A is registered and claimed by the steer") {
-                session.claudeAcceptedHostTurnIDs.count == 1 && !session.claudeSupersedingProtectedTurnIDs.isEmpty
-            }
-
-            await controller.setTurnInFlight(true)
+            let (h, session, controller, service) = try await startRunWithAnEarlySteer()
             await controller.setSupportsCooperativeSteering(true)
             if sessionHasSeenSupport {
                 await controller.emit(.runtimeInit(.init(
@@ -5110,20 +5152,7 @@ final class ClaudeNativeProviderTurnLifecycleTests: XCTestCase {
                     supportsCooperativeSteering: true
                 )))
             }
-            let approval = AgentApprovalRequest(
-                id: UUID(),
-                requestID: .claudeControl("late-support-receipt"),
-                method: "control/can_use_tool",
-                kind: .commandExecution,
-                threadID: "monitor-native-session",
-                turnID: "turn-1",
-                itemID: "toolu_late_support",
-                reason: "Run command",
-                command: "echo hi",
-                cwd: nil,
-                grantRoot: nil,
-                details: []
-            )
+            let approval = lateApproval("late-support-receipt")
             await controller.emit(.approvalRequest(approval))
             await until("the approval is on screen") { session.pendingApproval?.id == approval.id }
             XCTAssertEqual(session.supportsClaudeCooperativeSteeringForCurrentController, sessionHasSeenSupport)
@@ -5153,6 +5182,89 @@ final class ClaudeNativeProviderTurnLifecycleTests: XCTestCase {
             await until("the run completes") { session.runState == .completed && session.agentTask == nil }
             await h.host.claudeCoordinator.shutdownClaudeSession(session)
         }
+    }
+
+    /// Without cooperative support a steer interrupts, but never past an approval its sender had not seen.
+    func testSteerWaitsForAnApprovalThatAppearedAfterItWasTyped() async throws {
+        for decision in [AgentApprovalDecision.accept, .decline, .cancel] {
+            let label = "\(decision)"
+            let (h, session, controller, service) = try await startRunWithAnEarlySteer()
+            let first = lateApproval("first-receipt")
+            let second = lateApproval("second-receipt")
+            await controller.emit(.approvalRequest(first))
+            await controller.emit(.approvalRequest(second))
+            await until("both approvals are pending") { session.pendingApprovals.count == 2 }
+
+            session.isMCPInstructionDispatchInProgress = false
+            let flush = try await startFlushUntilTheSteerIsHeld(session: session, service: service)
+
+            let command = try XCTUnwrap(h.host.runtimeCommand(sessionID: XCTUnwrap(session.activeAgentSessionID)))
+            // Answering the one that is not at the front must not release the steer early.
+            for (approval, remaining) in [(second, [first]), (first, [])] {
+                for _ in 0 ..< 50 {
+                    await Task.yield()
+                }
+                let calls = await controller.inputBoundaryCalls
+                XCTAssertFalse(calls.contains { $0.hasPrefix("interrupt:") }, label)
+                let sent = await controller.sentCount
+                XCTAssertEqual(sent, 1, "Only the first message has gone out; \(label)")
+                XCTAssertTrue(h.host.interactionRuntime.submitApprovalDecision(
+                    command: command, requestID: approval.id, decision: decision
+                ), label)
+                XCTAssertEqual(session.pendingApprovals, remaining, label)
+            }
+            await flush.task.value
+
+            let responses = await controller.permissionResponses
+            XCTAssertEqual(responses.map(\.id), ["second-receipt", "first-receipt"], "Only the user's answers; \(label)")
+            XCTAssertEqual(responses.map(\.decision), [decision, decision], label)
+            let deliveries = await controller.sentDeliveries
+            XCTAssertEqual(deliveries, [.standard, .standard], label)
+            let messages = await controller.sentMessages
+            XCTAssertEqual(messages.count { $0.contains("early steer") }, 1, label)
+            let calls = await controller.inputBoundaryCalls
+            XCTAssertEqual(calls.last { $0 != "send" }, "interrupt:interrupt", "It interrupts only after the answers; \(label)")
+            XCTAssertEqual(session.draftText, "", label)
+            XCTAssertFalse(session.items.contains { $0.kind == .error }, label)
+            await service.cancelRun(tabID: session.tabID, session: session, completion: .terminalTeardownCompleted)
+            await h.host.claudeCoordinator.shutdownClaudeSession(session)
+        }
+    }
+
+    func testStopReturnsASteerThatIsWaitingForAnApproval() async throws {
+        let (h, session, controller, service) = try await startRunWithAnEarlySteer()
+        await controller.emit(.approvalRequest(lateApproval("stopped-receipt")))
+        await until("the approval is on screen") { session.pendingApproval != nil }
+        session.isMCPInstructionDispatchInProgress = false
+        let flush = try await startFlushUntilTheSteerIsHeld(session: session, service: service)
+
+        await service.cancelRun(tabID: session.tabID, session: session, completion: .terminalTeardownCompleted)
+        await flush.task.value
+
+        let sent = await controller.sentCount
+        XCTAssertEqual(sent, 1)
+        XCTAssertEqual(session.draftText, "early steer")
+        await h.host.claudeCoordinator.shutdownClaudeSession(session)
+    }
+
+    /// An approval already on screen when the steer is typed is a deliberate interrupt.
+    func testSteerTypedAfterAnApprovalStillCancelsIt() async throws {
+        let (h, session, controller, _) = try await startCooperativeSpyRun(cooperative: false)
+        await controller.setTurnInFlight(true)
+        await controller.emit(.approvalRequest(lateApproval("seen-receipt")))
+        await until("the approval is on screen") { session.pendingApproval != nil }
+
+        XCTAssertTrue(queueProductionClaudeSteer("deliberate steer", in: session, harness: h))
+        await until("the steer is sent") { session.claudeAcceptedHostTurnIDs.count == 2 }
+
+        XCTAssertNil(session.pendingApproval)
+        let responses = await controller.permissionResponses
+        XCTAssertEqual(responses.map(\.id), ["seen-receipt"])
+        XCTAssertEqual(responses.map(\.decision), [.cancel])
+        let calls = await controller.inputBoundaryCalls
+        XCTAssertTrue(calls.contains("interrupt:interrupt"))
+        await controller.completeLastTurn(status: .completed)
+        await h.host.claudeCoordinator.shutdownClaudeSession(session)
     }
 
     func testCooperativeSteerPreservesActiveToolTrackingState() async throws {
