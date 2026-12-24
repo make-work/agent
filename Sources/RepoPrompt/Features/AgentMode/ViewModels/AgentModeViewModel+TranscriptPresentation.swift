@@ -554,12 +554,8 @@ extension AgentModeViewModel {
             if selectedWorkflow != session.selectedWorkflow {
                 selectedWorkflow = session.selectedWorkflow
             }
-            if autoEditPermissionGuidance != nil {
-                autoEditPermissionGuidance = nil
-            }
         }
 
-        refreshAutoEditPermissionGuidanceForActiveSession(syncUI: false)
         updateDynamicModelPolling()
         syncAllActiveUIState(tabID: session.tabID)
     }
@@ -589,7 +585,6 @@ extension AgentModeViewModel {
             autoEditEnabled = ApplyEditsApprovalStore.globalDefaultAutoEditEnabled()
             activePermissionChromeState = .userConfigured
             activeProviderControlsBinding = nil
-            autoEditPermissionGuidance = nil
             contextUsage = nil
             contextUsageSnapshot = nil
             pendingFileAttachments = []
@@ -1155,9 +1150,6 @@ extension AgentModeViewModel {
         }
         if shouldRefreshSidebarForRunState {
             syncSidebarUIState(refresh: true, reason: .runState)
-        }
-        if refreshAutoEditPermissionGuidanceForActiveSession(syncUI: false) {
-            invalidation.insert(.statusPills)
         }
         let runtimeSnapshot = ui.runtimeMetrics.runtimeVM.snapshot
         let analyticsSnapshot = session.transcriptAnalyticsSnapshot

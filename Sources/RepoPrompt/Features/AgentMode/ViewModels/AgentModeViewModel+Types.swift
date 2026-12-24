@@ -413,23 +413,6 @@ extension AgentModeViewModel {
         case retainedForRetry
     }
 
-    struct AutoEditPermissionGuidance: Equatable {
-        enum Provider: Equatable {
-            case codex
-            case claude
-        }
-
-        enum Action: Equatable {
-            case setCodexReadOnly
-            case setClaudeRequireApproval
-        }
-
-        let provider: Provider
-        let message: String
-        let actionTitle: String
-        let action: Action
-    }
-
     typealias NonCodexTurnTokenAccumulator = AgentNonCodexTurnTokenAccumulator
 
     /// Compatibility alias for app call sites while terminal settlement uses the

@@ -16,7 +16,6 @@ extension AgentModeViewModel {
             selectedWorkflow: current ? selectedWorkflow : (session?.selectedWorkflow),
             stagedSlashCommand: stagedSlashCommandProps(tabID: currentTabID),
             selectedAgent: current ? selectedAgent : (session?.selectedAgent ?? .claudeCode),
-            autoEditPermissionGuidance: current ? autoEditPermissionGuidance : nil,
             runState: current ? runState : (session?.runState ?? .idle),
             autoEditEnabled: current ? autoEditEnabled : (session?.autoEditEnabled ?? false),
             interviewFirst: current ? interviewFirst : false,

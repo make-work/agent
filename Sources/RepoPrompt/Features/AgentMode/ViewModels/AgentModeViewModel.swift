@@ -263,7 +263,6 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
     var autoEditEnabled: Bool = ApplyEditsApprovalStore.globalDefaultAutoEditEnabled()
     var activePermissionChromeState: ActivePermissionChromeState = .userConfigured
     var activeProviderControlsBinding: AgentProviderControlsBinding?
-    var autoEditPermissionGuidance: AutoEditPermissionGuidance?
 
     /// Context usage for the active tab
     var contextUsage: AgentContextUsage? {
@@ -363,7 +362,6 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                 persistenceRuntime.scheduleSave(for: session.tabID)
             }
             persistLastUsedModelIfNeeded(agent: selectedAgent, modelRaw: selectedModelRaw)
-            refreshAutoEditPermissionGuidanceForActiveSession()
             updateDynamicModelPolling()
             syncAllActiveUIState()
         }
