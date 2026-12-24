@@ -1372,7 +1372,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         self.catalogDiagnosticsSink = catalogDiagnosticsSink
         self.restorePerfRecorder = restorePerfRecorder
         self.perfRecorder = perfRecorder
-        self.skillCatalog = skillCatalog ?? AgentSkillCatalog()
+        self.skillCatalog = skillCatalog ?? AgentSkillCatalog(sharing: AppDomainRuntimeComposition.shared.skillCatalogEntries)
         let codexWorkspacePathProvider = { [weak workspaceManager] in
             workspaceManager?.activeWorkspace?.repoPaths.first
         }

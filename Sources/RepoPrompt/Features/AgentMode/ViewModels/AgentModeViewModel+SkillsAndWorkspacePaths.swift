@@ -279,7 +279,7 @@ extension AgentModeViewModel {
         }
     }
 
-    private func refreshSkillCatalog(force: Bool, agentKind: AgentProviderKind? = nil, shouldPublish: @MainActor () -> Bool = { true }) async {
+    func refreshSkillCatalog(force: Bool, agentKind: AgentProviderKind? = nil, shouldPublish: @MainActor () -> Bool = { true }) async {
         let paths = currentWorkspacePaths()
         let agent = agentKind ?? activeSession?.selectedAgent ?? selectedAgent
         if force {
@@ -294,7 +294,7 @@ extension AgentModeViewModel {
         let paths = currentWorkspacePaths()
         let agent = activeSession?.selectedAgent ?? selectedAgent
         Task {
-            await catalog.refresh(workspacePaths: paths, agentKind: agent)
+            await catalog.refreshIfNeeded(workspacePaths: paths, agentKind: agent)
         }
     }
 

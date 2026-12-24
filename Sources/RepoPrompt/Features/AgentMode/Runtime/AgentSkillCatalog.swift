@@ -77,6 +77,8 @@ extension AgentSkillDefinition.Source {
     }
 }
 
+/// One window's or chat's view of the skills for the folders and provider it last loaded.
+/// Catalogs that look up the same folders and provider share one `Entries` entry.
 @MainActor
 final class AgentSkillCatalog {
     #if DEBUG
@@ -136,36 +138,145 @@ final class AgentSkillCatalog {
     private static let promptTreeMaxDepth = 4
     private static let promptTreeMaxChildrenPerDirectory = 12
 
-    private let fileManager: FileManager
-    private let homeDirectoryURL: URL
-    private var orderedSkills: [AgentSkillDefinition] = []
-    private var skillsByName: [String: AgentSkillDefinition] = [:]
-    private var loadedWorkspacePaths: [String] = []
-    private var loadedAgentKind: AgentProviderKind?
-    private var hasLoaded = false
-    private var isDirty = false
+    private let entries: Entries
+    /// Holding the entry keeps it alive for as long as this catalog needs it.
+    private var current: Entry?
     private var refreshTask: Task<Void, Never>?
     private var refreshGeneration: UInt64 = 0
-    private var scheduledDiscovery: (generation: UInt64, task: Task<[AgentSkillDefinition], Never>)?
+    private var scheduledScan: Scan?
 
-    init(fileManager: FileManager = .default, homeDirectoryURL: URL? = nil) {
-        self.fileManager = fileManager
-        self.homeDirectoryURL = (homeDirectoryURL ?? fileManager.homeDirectoryForCurrentUser).standardizedFileURL
+    init(sharing entries: Entries) {
+        self.entries = entries
+    }
+
+    /// Creates a catalog that shares its entries with no other catalog.
+    convenience init(fileManager: FileManager = .default, homeDirectoryURL: URL? = nil) {
+        self.init(sharing: Entries(fileManager: fileManager, homeDirectoryURL: homeDirectoryURL))
+    }
+
+    // MARK: - Shared entries
+
+    /// Folder order decides which skill wins a shared name, so it is part of the key.
+    fileprivate struct EntryKey: Hashable {
+        let workspacePaths: [String]
+        let agentKind: AgentProviderKind
+    }
+
+    @MainActor
+    fileprivate final class Scan {
+        let number: UInt64
+        let task: Task<[AgentSkillDefinition], Never>
+        var waiters = 0
+
+        init(number: UInt64, task: Task<[AgentSkillDefinition], Never>) {
+            self.number = number
+            self.task = task
+        }
+    }
+
+    @MainActor
+    fileprivate final class Entry {
+        let key: EntryKey
+        private(set) var orderedSkills: [AgentSkillDefinition] = []
+        private(set) var skillsByName: [String: AgentSkillDefinition] = [:]
+        private var runningScan: Scan?
+        private var lastStartedScan: UInt64 = 0
+        private var publishedScan: UInt64 = 0
+        /// Scans numbered below this began before the latest file change.
+        private var oldestCurrentScan: UInt64 = 1
+
+        init(key: EntryKey) {
+            self.key = key
+        }
+
+        var isCurrent: Bool {
+            publishedScan >= oldestCurrentScan
+        }
+
+        func markDirty() {
+            oldestCurrentScan = lastStartedScan + 1
+        }
+
+        func scan(joiningRunning: Bool, start: () -> Task<[AgentSkillDefinition], Never>) -> Scan {
+            if joiningRunning, let runningScan, !runningScan.task.isCancelled, runningScan.number >= oldestCurrentScan {
+                return runningScan
+            }
+            lastStartedScan += 1
+            let scan = Scan(number: lastStartedScan, task: start())
+            runningScan = scan
+            return scan
+        }
+
+        /// Waits for `scan` and publishes it to every holder, unless a newer scan already has been.
+        func finish(_ scan: Scan) async {
+            scan.waiters += 1
+            // Caller cancellation alone must not truncate an otherwise publishable scan.
+            let discovered = await scan.task.value
+            scan.waiters -= 1
+            if runningScan === scan {
+                runningScan = nil
+            }
+            // A cancelled scan may have stopped partway.
+            guard !scan.task.isCancelled, scan.number > publishedScan else { return }
+            publishedScan = scan.number
+            orderedSkills = discovered
+            skillsByName = Dictionary(uniqueKeysWithValues: discovered.map { ($0.name.lowercased(), $0) })
+        }
+    }
+
+    /// The entries in use. References are weak, so an entry goes away with its last catalog.
+    @MainActor
+    final class Entries {
+        private struct WeakEntry {
+            weak var entry: Entry?
+        }
+
+        fileprivate let fileManager: FileManager
+        fileprivate let homeDirectoryURL: URL
+        private var entriesByKey: [EntryKey: WeakEntry] = [:]
+
+        init(fileManager: FileManager = .default, homeDirectoryURL: URL? = nil) {
+            self.fileManager = fileManager
+            self.homeDirectoryURL = (homeDirectoryURL ?? fileManager.homeDirectoryForCurrentUser).standardizedFileURL
+        }
+
+        fileprivate func entry(for key: EntryKey) -> Entry {
+            if let entry = entriesByKey[key]?.entry { return entry }
+            entriesByKey = entriesByKey.filter { $0.value.entry != nil }
+            let entry = Entry(key: key)
+            entriesByKey[key] = WeakEntry(entry: entry)
+            return entry
+        }
+
+        fileprivate func markDirty(folder: String) {
+            for (key, value) in entriesByKey where key.workspacePaths.contains(folder) {
+                value.entry?.markDirty()
+            }
+        }
+
+        #if DEBUG
+            var test_liveEntryCount: Int {
+                entriesByKey.values.count(where: { $0.entry != nil })
+            }
+        #endif
     }
 
     // MARK: - Public API
 
+    /// Rescan in the background. Folders this catalog has not loaded yet join a scan already running for them.
     func scheduleRefresh(workspacePaths: [String], agentKind: AgentProviderKind) {
+        let key = Self.entryKey(workspacePaths: workspacePaths, agentKind: agentKind)
         refreshTask?.cancel()
         refreshGeneration &+= 1
-        // Only a newer generation authorizes canceling a discovery worker.
-        let supersededDiscovery = scheduledDiscovery
-        scheduledDiscovery = nil
-        supersededDiscovery?.task.cancel()
+        // Only a newer generation authorizes canceling a scan, and only when nobody else waits for it.
+        if let scheduledScan, scheduledScan.waiters == 1 {
+            scheduledScan.task.cancel()
+        }
+        scheduledScan = nil
         let generation = refreshGeneration
         refreshTask = Task { @MainActor [weak self] in
             guard let self else { return }
-            await refresh(workspacePaths: workspacePaths, agentKind: agentKind, generation: generation)
+            await load(key, joiningRunningScan: current?.key != key, generation: generation)
             if refreshGeneration == generation {
                 refreshTask = nil
             }
@@ -174,33 +285,23 @@ final class AgentSkillCatalog {
 
     /// Perform a full skill rescan.
     ///
-    /// When `generation` is supplied (scheduled/async refreshes), results are only
-    /// applied if no newer refresh has been requested in the meantime. Publication also
-    /// requires `shouldPublish()` (default true); nil-generation refreshes are otherwise always applied.
+    /// When `generation` is supplied, this catalog only switches to the result if no newer
+    /// refresh has been requested in the meantime. Switching also requires `shouldPublish()`.
     func refresh(workspacePaths: [String], agentKind: AgentProviderKind, generation: UInt64? = nil, shouldPublish: @MainActor () -> Bool = { true }) async {
-        let canonicalPaths = workspacePaths.compactMap { Self.canonicalWorkspacePath($0) }
-        let discovered = await discoverSkills(workspacePaths: canonicalPaths, agentKind: agentKind, generation: generation)
-
-        #if DEBUG
-            await test_beforePublish?()
-        #endif
-        // Check both publication guards after the last suspension.
-        if let generation, generation != refreshGeneration {
-            return
-        }
-        guard shouldPublish() else { return }
-        orderedSkills = discovered
-        skillsByName = Dictionary(uniqueKeysWithValues: discovered.map { ($0.name.lowercased(), $0) })
-        loadedWorkspacePaths = canonicalPaths
-        loadedAgentKind = agentKind
-        hasLoaded = true
-        isDirty = false
+        let key = Self.entryKey(workspacePaths: workspacePaths, agentKind: agentKind)
+        await load(key, joiningRunningScan: false, generation: generation, shouldPublish: shouldPublish)
     }
 
-    /// Mark the catalog dirty so the next `refreshIfNeeded` call triggers a re-scan.
-    /// Use when external changes (e.g. file-system deltas) may have affected skill files.
-    func markDirty(reason: String? = nil) {
-        isDirty = true
+    /// Mark skills dirty so the next `refreshIfNeeded` call triggers a re-scan.
+    /// `folder` marks every shared entry that includes it; without one, only this catalog's entry.
+    func markDirty(folder: String? = nil, reason: String? = nil) {
+        if let folder {
+            if let path = Self.canonicalWorkspacePath(folder) {
+                entries.markDirty(folder: path)
+            }
+        } else {
+            current?.markDirty()
+        }
         #if DEBUG
             if let reason {
                 print("[AgentSkillCatalog] marked dirty: \(reason)")
@@ -208,20 +309,47 @@ final class AgentSkillCatalog {
         #endif
     }
 
+    /// Loads skills unless this catalog already holds a current entry for them. A finished scan
+    /// is not enough on a first lookup: global folders and projects without a window are not
+    /// watched, so another holder's result may be outdated.
     func refreshIfNeeded(workspacePaths: [String], agentKind: AgentProviderKind, shouldPublish: @MainActor () -> Bool = { true }) async {
-        let canonicalPaths = workspacePaths.compactMap { Self.canonicalWorkspacePath($0) }
-        if hasLoaded,
-           loadedWorkspacePaths == canonicalPaths,
-           loadedAgentKind == agentKind,
-           !isDirty
-        {
+        let key = Self.entryKey(workspacePaths: workspacePaths, agentKind: agentKind)
+        if let current, current.key == key, current.isCurrent {
             return
         }
-        await refresh(workspacePaths: canonicalPaths, agentKind: agentKind, shouldPublish: shouldPublish)
+        await load(key, joiningRunningScan: true, shouldPublish: shouldPublish)
+    }
+
+    private func load(
+        _ key: EntryKey,
+        joiningRunningScan: Bool,
+        generation: UInt64? = nil,
+        shouldPublish: @MainActor () -> Bool = { true }
+    ) async {
+        if let generation, generation != refreshGeneration { return }
+        let entry = entries.entry(for: key)
+        let scan = entry.scan(joiningRunning: joiningRunningScan) { startDiscovery(key) }
+        if generation != nil {
+            scheduledScan = scan
+        }
+        await entry.finish(scan)
+        if scheduledScan === scan {
+            scheduledScan = nil
+        }
+
+        #if DEBUG
+            await test_beforePublish?()
+        #endif
+        // Check both guards after the last suspension.
+        if let generation, generation != refreshGeneration {
+            return
+        }
+        guard shouldPublish() else { return }
+        current = entry
     }
 
     func resolve(name: String) -> AgentSkillDefinition? {
-        skillsByName[name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()]
+        current?.skillsByName[name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()]
     }
 
     func contains(name: String) -> Bool {
@@ -229,7 +357,7 @@ final class AgentSkillCatalog {
     }
 
     func suggestions(prefix: String, limit: Int) -> [AgentSkillDefinition] {
-        guard limit > 0 else { return [] }
+        guard limit > 0, let orderedSkills = current?.orderedSkills else { return [] }
         let trimmedPrefix = prefix.trimmingCharacters(in: .whitespacesAndNewlines)
         let normalizedPrefix = trimmedPrefix.lowercased()
 
@@ -272,13 +400,17 @@ final class AgentSkillCatalog {
             sourceLabel: definition.source.promptSourceLabel,
             directoryTree: Self.renderPromptDirectoryTree(
                 for: definition,
-                fileManager: fileManager,
-                homeDirectoryURL: homeDirectoryURL
+                fileManager: entries.fileManager,
+                homeDirectoryURL: entries.homeDirectoryURL
             )
         )
     }
 
     // MARK: - Discovery internals
+
+    private static func entryKey(workspacePaths: [String], agentKind: AgentProviderKind) -> EntryKey {
+        EntryKey(workspacePaths: workspacePaths.compactMap { canonicalWorkspacePath($0) }, agentKind: agentKind)
+    }
 
     private nonisolated static func canonicalWorkspacePath(_ path: String) -> String? {
         let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -286,14 +418,13 @@ final class AgentSkillCatalog {
         return URL(fileURLWithPath: trimmed).standardizedFileURL.path
     }
 
-    private func discoverSkills(workspacePaths: [String], agentKind: AgentProviderKind, generation: UInt64?) async -> [AgentSkillDefinition] {
-        if let generation, generation != refreshGeneration { return [] }
-        let roots = skillSearchRoots(workspacePaths: workspacePaths, agentKind: agentKind)
-        let fileManager = fileManager
+    private func startDiscovery(_ key: EntryKey) -> Task<[AgentSkillDefinition], Never> {
+        let roots = skillSearchRoots(workspacePaths: key.workspacePaths, agentKind: key.agentKind)
+        let fileManager = entries.fileManager
         #if DEBUG
             let beforeSecondRoot = test_beforeSecondRoot
         #endif
-        let worker = Task.detached(priority: .utility) {
+        return Task.detached(priority: .utility) {
             var winnersByName: [String: DiscoveredSkill] = [:]
             var seenRootKeys = Set<String>()
             var seenDefinitionFileKeys = Set<String>()
@@ -357,17 +488,6 @@ final class AgentSkillCatalog {
                 }
                 .map(\.definition)
         }
-        // Nil-generation and additional same-generation discoveries stay independent.
-        let didRegister = generation != nil && scheduledDiscovery == nil
-        if let generation, didRegister {
-            scheduledDiscovery = (generation, worker)
-        }
-        // Caller cancellation alone must not truncate an otherwise publishable scan.
-        let discovered = await worker.value
-        if let generation, didRegister, scheduledDiscovery?.generation == generation {
-            scheduledDiscovery = nil
-        }
-        return discovered
     }
 
     /// Returns agent-specific search roots in precedence order.
@@ -377,7 +497,7 @@ final class AgentSkillCatalog {
     /// take precedence over later ones, and workspace scope generally beats global.
     private func skillSearchRoots(workspacePaths: [String], agentKind: AgentProviderKind) -> [SkillRoot] {
         var roots: [SkillRoot] = []
-        let globalRoots = AgentSupportDirectoryCatalog.globalRootURLs(homeDirectoryURL: homeDirectoryURL)
+        let globalRoots = AgentSupportDirectoryCatalog.globalRootURLs(homeDirectoryURL: entries.homeDirectoryURL)
 
         func appendWorkspaceRoots(
             relativeRoot: String,
