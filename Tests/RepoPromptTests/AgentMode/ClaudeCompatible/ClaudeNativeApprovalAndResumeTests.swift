@@ -5331,6 +5331,50 @@ final class ClaudeNativeProviderTurnLifecycleTests: XCTestCase {
         }
     }
 
+    func testStartThatBecomesASteerKeepsAnApprovalThatAppearedDuringAdoption() async throws {
+        let (h, session, controller, _) = try await spyFixture(mcp: true)
+        let service = h.host.test_initializeRunService(expectedPIDPolicyArmer: { _ in true })
+        let gate = Gate()
+        h.host.mcpRuntime.test_afterEpochBegan = { await gate.wait() }
+        await controller.setTurnInFlight(true)
+        await controller.emit(.providerTurnStarted(turnID: UUID()))
+        await until("adoption is held") { gate.isWaiting }
+        let row = AgentChatItem.user("typed while idle", sequenceIndex: session.nextSequenceIndex)
+        session.appendItem(row)
+        let candidate = session.registerLocalComposerCandidate(itemID: row.id, at: session.items.count - 1)
+        let start = Task { @MainActor in
+            await h.host.startAgentRun(
+                tabID: session.tabID, initialMessage: row.text,
+                directStartOptions: .init(localComposerCandidate: candidate, initialUserItemID: row.id)
+            )
+        }
+        for _ in 0 ..< 20 {
+            await Task.yield()
+        }
+        let approval = lateApproval("adoption-receipt")
+        session.enqueuePendingApproval(approval)
+        // Keep the flush back until the test starts it.
+        session.isMCPInstructionDispatchInProgress = true
+        gate.open()
+        _ = await start.value
+        XCTAssertEqual(session.pendingClaudeSteeringInstructions.map(\.draftText), [row.text])
+        XCTAssertEqual(session.pendingApprovals, [approval], "it is on screen when the start becomes a steer")
+
+        session.isMCPInstructionDispatchInProgress = false
+        let flush = try await startFlushUntilTheSteerIsHeld(session: session, service: service)
+        XCTAssertEqual(session.pendingApprovals, [approval])
+        let responses = await controller.permissionResponses
+        XCTAssertTrue(responses.isEmpty)
+        let calls = await controller.inputBoundaryCalls
+        XCTAssertFalse(calls.contains { $0.hasPrefix("interrupt:") })
+
+        h.host.mcpRuntime.test_afterEpochBegan = nil
+        await service.cancelRun(tabID: session.tabID, session: session, completion: .terminalTeardownCompleted)
+        await flush.task.value
+        await h.host.claudeCoordinator.shutdownClaudeSession(session)
+        if let context = session.mcpControlContext { await AgentRunSessionStore.cleanup(registration: context.registration) }
+    }
+
     func testStopReturnsASteerThatIsWaitingForAnApproval() async throws {
         let (h, session, controller, service) = try await startRunWithAnEarlySteer()
         await controller.emit(.approvalRequest(lateApproval("stopped-receipt")))

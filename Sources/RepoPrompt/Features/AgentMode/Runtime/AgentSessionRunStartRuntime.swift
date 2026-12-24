@@ -211,6 +211,7 @@ final class AgentSessionRunStartRuntime {
                     localComposerCandidate: directStartOptions.localComposerCandidate,
                     skipsSlashExpansion: directStartOptions.skipsSlashExpansion,
                     providerTaggedFiles: taggedFileAttachments,
+                    waitedForAdoption: true,
                     accepted: {
                         owner.usage.enqueueUserTurnEstimate(message: initialMessage, attachments: attachments, for: session)
                     }
@@ -507,7 +508,7 @@ final class AgentSessionRunStartRuntime {
         attachments: [AgentFileAttachment], taggedFiles: [AgentTaggedFileAttachment],
         draftText: String, userItem: AgentChatItem, localComposerCandidate: UUID?,
         skipsSlashExpansion: Bool, providerTaggedFiles: [AgentTaggedFileAttachment]? = nil,
-        accepted: (() -> Void)? = nil,
+        waitedForAdoption: Bool = false, accepted: (() -> Void)? = nil,
         inputAdmission: AgentSessionProviderInputRuntime.Admission? = nil
     ) -> Bool {
         guard let owner = scope, owner.sessions[session.tabID] === session,
@@ -531,7 +532,8 @@ final class AgentSessionRunStartRuntime {
             runtimeInputAdmission: inputAdmission
         )
         steering.peerOrigin = session.peerOrigin(ofRow: userItem.id)
-        steering.approvalsWhenQueued = Set(session.pendingApprovals.map(\.requestID))
+        // A message typed before the turn was adopted cannot have been meant to cancel its approvals.
+        steering.approvalsWhenQueued = waitedForAdoption ? [] : Set(session.pendingApprovals.map(\.requestID))
         session.pendingClaudeSteeringInstructions.append(steering)
         session.settleLocalComposerOrigin(localComposerCandidate, disposition: .retained)
         accepted?()
