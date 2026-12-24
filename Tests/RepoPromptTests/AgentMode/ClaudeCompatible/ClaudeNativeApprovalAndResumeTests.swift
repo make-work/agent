@@ -4616,6 +4616,97 @@ final class ClaudeNativeProviderTurnLifecycleTests: XCTestCase {
         await coordinator.shutdownClaudeSession(session)
     }
 
+    /// Changes the level, holds the process's answer, and queues each message behind it.
+    private func holdPermissionChange(
+        answering applied: Bool, for messages: [String], in session: AgentTabSession,
+        controller: MonitorFakeNativeController, defaults: UserDefaults, harness: AgentSessionLinkRunnerHarness
+    ) async -> Gate {
+        let confirmation = Gate()
+        controller.setPermissionAnswer {
+            await confirmation.wait()
+            return applied
+        }
+        ClaudeAgentToolPreferences.setPermissionLevel(.autoApproveEdits, defaults: defaults)
+        harness.host.claudeCoordinator.handlePermissionPreferencesChanged(for: session)
+        for message in messages {
+            XCTAssertTrue(queueProductionClaudeSteer(message, in: session, harness: harness))
+        }
+        await until("the first message waits for the answer") {
+            confirmation.isWaiting && session.pendingClaudeSteeringInstructions.map(\.draftText) == Array(messages.dropFirst())
+        }
+        return confirmation
+    }
+
+    func testStopReturnsMessagesHeldForAPermissionChange() async throws {
+        let (h, session, controller, _) = try await startCooperativeSpyRun(cooperative: true)
+        await controller.setTurnInFlight(true)
+        let defaults = try installPermissionPreferences(for: session, harness: h)
+        let confirmation = await holdPermissionChange(
+            answering: false, for: ["message B", "message C"], in: session, controller: controller, defaults: defaults, harness: h
+        )
+
+        await h.host.cancelAgentRun(tabID: session.tabID, completion: .terminalTeardownCompleted)
+        XCTAssertEqual(session.runState, .cancelled)
+        confirmation.open()
+        await until("both messages are back in the composer") { session.draftText == "message B\nmessage C" }
+        XCTAssertTrue(session.pendingClaudeSteeringInstructions.isEmpty)
+        let sent = await controller.sentCount
+        XCTAssertEqual(sent, 1, "Neither message was sent")
+        await h.host.claudeCoordinator.shutdownClaudeSession(session)
+    }
+
+    func testProcessExitReturnsAMessageHeldForAPermissionChange() async throws {
+        let (h, session, controller, _) = try await startCooperativeSpyRun(cooperative: true)
+        await controller.setTurnInFlight(true)
+        let defaults = try installPermissionPreferences(for: session, harness: h)
+        let confirmation = await holdPermissionChange(
+            answering: false, for: ["message B"], in: session, controller: controller, defaults: defaults, harness: h
+        )
+
+        await controller.shutdown()
+        await until("the run ends with the process") { !session.runState.isActive && session.activeRunOwnership == nil }
+        confirmation.open()
+        await until("the message is back in the composer") { session.draftText == "message B" }
+        XCTAssertTrue(session.pendingClaudeSteeringInstructions.isEmpty)
+        let sent = await controller.sentCount
+        XCTAssertEqual(sent, 1, "The message was not sent")
+        await h.host.claudeCoordinator.shutdownClaudeSession(session)
+    }
+
+    func testMessagesWaitForASecondPermissionChangeAndAreSentOnce() async throws {
+        let (h, session, controller, _) = try await startCooperativeSpyRun(cooperative: true)
+        await controller.setTurnInFlight(true)
+        let defaults = try installPermissionPreferences(for: session, harness: h)
+        let first = await holdPermissionChange(
+            answering: true, for: ["message B", "message C"], in: session, controller: controller, defaults: defaults, harness: h
+        )
+
+        let second = Gate()
+        controller.setPermissionAnswer {
+            await second.wait()
+            return true
+        }
+        ClaudeAgentToolPreferences.setPermissionLevel(.requireApproval, defaults: defaults)
+        h.host.claudeCoordinator.handlePermissionPreferencesChanged(for: session)
+        await until("the process is asked for the second level") { second.isWaiting }
+        first.open()
+        for _ in 0 ..< 20 {
+            await Task.yield()
+        }
+        let sentBefore = await controller.sentCount
+        XCTAssertEqual(sentBefore, 1, "The first answer does not release messages held for the second")
+
+        second.open()
+        await until("both messages are sent") { session.claudeExpectedTurnIDs.count == 3 }
+        let sent = await controller.sentMessages
+        XCTAssertEqual(sent.count, 3)
+        XCTAssertEqual(sent.count(where: { $0.contains("message B") }), 1)
+        XCTAssertEqual(sent.count(where: { $0.contains("message C") }), 1)
+        XCTAssertEqual(session.draftText, "")
+        XCTAssertEqual(launchSettings(of: session, harness: h)?.permissionMode, "default")
+        await h.host.claudeCoordinator.shutdownClaudeSession(session)
+    }
+
     func testCooperativeSteerRecoversDequeuedDraftOnlyForTheOwnerAfterPredecessorCompletes() async throws {
         for ownsCleanup in [true, false] {
             let (h, session, controller, hostA) = try await startCooperativeSpyRun(cooperative: true)
