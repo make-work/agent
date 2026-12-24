@@ -480,8 +480,6 @@ package enum AgentSessionTranscriptBuilder {
                     jsonParseByteCount: toolProcessingMetrics.jsonParseByteCount,
                     toolExecutionCacheHitCount: toolProcessingMetrics.toolExecutionCacheHitCount,
                     toolExecutionCacheMissCount: toolProcessingMetrics.toolExecutionCacheMissCount,
-                    bashMetadataCacheHitCount: toolProcessingMetrics.bashMetadataCacheHitCount,
-                    bashMetadataCacheMissCount: toolProcessingMetrics.bashMetadataCacheMissCount,
                     regexCaptureCallCount: toolProcessingMetrics.regexCaptureCallCount
                 )
             )

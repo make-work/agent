@@ -107,8 +107,6 @@ package enum EditFlowPerf {
         var jsonParseByteCount: Int?
         var toolExecutionCacheHitCount: Int?
         var toolExecutionCacheMissCount: Int?
-        var bashMetadataCacheHitCount: Int?
-        var bashMetadataCacheMissCount: Int?
         var regexCaptureCallCount: Int?
         var inputBytes: Int?
         var contentItemCount: Int?
@@ -203,8 +201,6 @@ package enum EditFlowPerf {
             jsonParseByteCount: Int? = nil,
             toolExecutionCacheHitCount: Int? = nil,
             toolExecutionCacheMissCount: Int? = nil,
-            bashMetadataCacheHitCount: Int? = nil,
-            bashMetadataCacheMissCount: Int? = nil,
             regexCaptureCallCount: Int? = nil,
             inputBytes: Int? = nil,
             contentItemCount: Int? = nil,
@@ -298,8 +294,6 @@ package enum EditFlowPerf {
             self.jsonParseByteCount = Self.nonNegative(jsonParseByteCount)
             self.toolExecutionCacheHitCount = Self.nonNegative(toolExecutionCacheHitCount)
             self.toolExecutionCacheMissCount = Self.nonNegative(toolExecutionCacheMissCount)
-            self.bashMetadataCacheHitCount = Self.nonNegative(bashMetadataCacheHitCount)
-            self.bashMetadataCacheMissCount = Self.nonNegative(bashMetadataCacheMissCount)
             self.regexCaptureCallCount = Self.nonNegative(regexCaptureCallCount)
             self.inputBytes = Self.nonNegative(inputBytes)
             self.contentItemCount = Self.nonNegative(contentItemCount)
@@ -396,8 +390,6 @@ package enum EditFlowPerf {
             append("jsonParseByteCount", jsonParseByteCount, to: &parts)
             append("toolExecutionCacheHitCount", toolExecutionCacheHitCount, to: &parts)
             append("toolExecutionCacheMissCount", toolExecutionCacheMissCount, to: &parts)
-            append("bashMetadataCacheHitCount", bashMetadataCacheHitCount, to: &parts)
-            append("bashMetadataCacheMissCount", bashMetadataCacheMissCount, to: &parts)
             append("regexCaptureCallCount", regexCaptureCallCount, to: &parts)
             append("inputBytes", inputBytes, to: &parts)
             append("contentItemCount", contentItemCount, to: &parts)

@@ -1623,8 +1623,6 @@ package struct AgentToolResultProcessingMetrics: Equatable {
     package var jsonParseByteCount: Int
     package var toolExecutionCacheHitCount: Int
     package var toolExecutionCacheMissCount: Int
-    package var bashMetadataCacheHitCount: Int
-    package var bashMetadataCacheMissCount: Int
     package var regexCaptureCallCount: Int
 
     package init(
@@ -1636,8 +1634,6 @@ package struct AgentToolResultProcessingMetrics: Equatable {
         jsonParseByteCount: Int = 0,
         toolExecutionCacheHitCount: Int = 0,
         toolExecutionCacheMissCount: Int = 0,
-        bashMetadataCacheHitCount: Int = 0,
-        bashMetadataCacheMissCount: Int = 0,
         regexCaptureCallCount: Int = 0
     ) {
         self.jsonParseAttemptCount = jsonParseAttemptCount
@@ -1648,8 +1644,6 @@ package struct AgentToolResultProcessingMetrics: Equatable {
         self.jsonParseByteCount = jsonParseByteCount
         self.toolExecutionCacheHitCount = toolExecutionCacheHitCount
         self.toolExecutionCacheMissCount = toolExecutionCacheMissCount
-        self.bashMetadataCacheHitCount = bashMetadataCacheHitCount
-        self.bashMetadataCacheMissCount = bashMetadataCacheMissCount
         self.regexCaptureCallCount = regexCaptureCallCount
     }
 
@@ -1664,8 +1658,6 @@ package struct AgentToolResultProcessingMetrics: Equatable {
         jsonParseByteCount += other.jsonParseByteCount
         toolExecutionCacheHitCount += other.toolExecutionCacheHitCount
         toolExecutionCacheMissCount += other.toolExecutionCacheMissCount
-        bashMetadataCacheHitCount += other.bashMetadataCacheHitCount
-        bashMetadataCacheMissCount += other.bashMetadataCacheMissCount
         regexCaptureCallCount += other.regexCaptureCallCount
     }
 }
