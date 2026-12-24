@@ -254,6 +254,7 @@ package struct AgentSession: Codable, Identifiable {
     package var providerCleanupHandle: ProviderConversationCleanupHandle?
     package var subscriptionAccountBinding: AgentSessionSubscriptionBinding
     package var autoEditEnabled: Bool
+    package let autoEditSettled = AgentSessionAutoEditPreference.settledMark
     /// Whether this observer session may reserve one system-origin follow-up turn when sessions it
     /// oversees change status.
     ///
@@ -503,6 +504,7 @@ package struct AgentSession: Codable, Identifiable {
         case providerCleanupHandle
         case subscriptionAccountBinding
         case autoEditEnabled
+        case autoEditSettled
         case autoWakeOnOversightUpdates
         case agentSessionLinkAutoWakeTargetSessionIDs
         case routineWakeIntervalEnabled
@@ -573,7 +575,10 @@ package struct AgentSession: Codable, Identifiable {
         providerSessionID = try container.decodeIfPresent(String.self, forKey: .providerSessionID)
         providerCleanupHandle = try container.decodeIfPresent(ProviderConversationCleanupHandle.self, forKey: .providerCleanupHandle)
         subscriptionAccountBinding = try container.decode(AgentSessionSubscriptionBinding.self, forKey: .subscriptionAccountBinding)
-        autoEditEnabled = try container.decode(Bool.self, forKey: .autoEditEnabled)
+        autoEditEnabled = try AgentSessionAutoEditPreference.loaded(
+            container.decode(Bool.self, forKey: .autoEditEnabled),
+            isSettled: container.decodeIfPresent(Bool.self, forKey: .autoEditSettled)
+        )
         // Additive and `decodeIfPresent`: every session written before version 8 decodes as off.
         // Fresh live sessions now start on, but restore deliberately preserves this legacy value.
         let wakePreferences = try AgentSessionWakePreferences(from: decoder)

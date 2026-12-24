@@ -75,7 +75,6 @@ struct AgentStatusPillsSnapshot: Equatable {
     let selectedWorkflow: AgentWorkflowDefinition?
     let stagedSlashCommand: AgentStagedSlashCommandProps?
     let selectedAgent: AgentProviderKind
-    let autoEditPermissionGuidance: AgentModeViewModel.AutoEditPermissionGuidance?
     let runState: AgentSessionRunState
     let autoEditEnabled: Bool
     let interviewFirst: Bool
@@ -98,7 +97,6 @@ struct AgentStatusPillsSnapshot: Equatable {
         selectedWorkflow: nil,
         stagedSlashCommand: nil,
         selectedAgent: .claudeCode,
-        autoEditPermissionGuidance: nil,
         runState: .idle,
         autoEditEnabled: ApplyEditsApprovalStore.globalDefaultAutoEditEnabled(),
         interviewFirst: false,

@@ -24,8 +24,10 @@ enum DormantOversightObservation {
             let composeTabs: [ComposeTabState]
             let stashedTabs: [StashedTab]?
         }
+        let decoder = JSONDecoder()
+        decoder.userInfo[ComposeTabState.omitsSelection] = true
         guard !Task.isCancelled, row.health == .writable,
-              let carrier = try? JSONDecoder().decode(Carrier.self, from: row.document.documentBytes),
+              let carrier = try? decoder.decode(Carrier.self, from: row.document.documentBytes),
               carrier.id == row.document.workspaceID, carrier.composeTabs.count == row.contexts.count else { return nil }
         let stash = carrier.stashedTabs ?? []
         if !stash.isEmpty {

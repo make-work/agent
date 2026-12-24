@@ -3,6 +3,7 @@ import RepoPromptAIContracts
 @testable import RepoPromptApp
 import RepoPromptCodexProvider
 import RepoPromptSecureStorage
+import RepoPromptShared
 import XCTest
 
 final class AgentPermissionSecureStoreTests: XCTestCase {
@@ -244,6 +245,34 @@ final class AgentPermissionSecureStoreTests: XCTestCase {
         XCTAssertEqual(permissions.mcpStrictModeEnabled, true)
         XCTAssertTrue(secureStrings.savedPlainValues.isEmpty)
         XCTAssertEqual(store.diagnostic(for: .claude)?.kind, .decodeFailed)
+    }
+
+    func testClaudeBashDefaultFollowsProductOnlyWhenNothingIsSaved() throws {
+        let key = AgentPermissionSecureDomain.claude.storageKey
+        let savedOff = try encode(SecureClaudePermissionDocument(bashToolEnabled: false))
+        for (identity, enabledByDefault) in [
+            (.repoPromptCE(.release), false), (.minibrainAgent(.release), true)
+        ] as [(MCPFilesystemIdentity, Bool)] {
+            let empty = FakeSecurePlainStringStore()
+            let off = FakeSecurePlainStringStore()
+            off.plainValues[key] = savedOff
+            let malformed = FakeSecurePlainStringStore()
+            malformed.plainValues[key] = "{not-json"
+            let unreadable = FakeSecurePlainStringStore(plainGetError: KeychainService.KeychainError.interactionNotAllowed)
+            let unwritable = FakeSecurePlainStringStore(saveError: KeychainService.KeychainError.invalidData)
+
+            for (secureStrings, expected) in [
+                (empty, enabledByDefault), (off, false), (malformed, false), (unreadable, false), (unwritable, false)
+            ] {
+                // The second store reads whatever the first one saved.
+                for _ in 0 ..< 2 {
+                    let permissions = makeStore(secureStrings: secureStrings, identity: identity).claudePermissions()
+                    XCTAssertEqual(permissions.bashToolEnabled, expected)
+                    XCTAssertEqual(permissions.permissionLevel(), .requireApproval)
+                    XCTAssertEqual(permissions.mcpStrictModeEnabled, true)
+                }
+            }
+        }
     }
 
     func testUnsupportedFuturePlainSchemaFailsClosed() throws {
@@ -607,10 +636,12 @@ final class AgentPermissionSecureStoreTests: XCTestCase {
 
     private func makeStore(
         secureStrings: FakeSecurePlainStringStore,
+        identity: MCPFilesystemIdentity = .current,
         notificationCenter: NotificationCenter = NotificationCenter()
     ) -> AgentPermissionSecureStore {
         AgentPermissionSecureStore(
             secureStrings: secureStrings,
+            identity: identity,
             notificationCenter: notificationCenter,
             now: { Date(timeIntervalSince1970: 1234) }
         )

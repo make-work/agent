@@ -1038,7 +1038,7 @@ extension WorkspaceManagerViewModel {
         case unreadable
     }
 
-    private struct SavedFileIdentity: Equatable {
+    private struct SavedFileIdentity: Hashable {
         let device: dev_t
         let inode: ino_t
         let size: off_t
@@ -1057,6 +1057,78 @@ extension WorkspaceManagerViewModel {
             modifiedNanoseconds = info.st_mtimespec.tv_nsec
             changedSeconds = info.st_ctimespec.tv_sec
             changedNanoseconds = info.st_ctimespec.tv_nsec
+        }
+    }
+
+    /// The two fields the marker check uses. `WorkspaceModel` tolerates damage in every other field
+    /// and rejects only bytes without a JSON object at the top, so both decoders agree on every file.
+    private struct SavedMarkerDocument: Decodable {
+        let id: UUID?
+        let consolidatedIntoWorkspaceID: UUID?
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: WorkspaceModel.CodingKeys.self)
+            id = try? c.decode(UUID.self, forKey: .id)
+            consolidatedIntoWorkspaceID = try? c.decodeIfPresent(UUID.self, forKey: .consolidatedIntoWorkspaceID)
+        }
+    }
+
+    private struct SavedFileVersion: Hashable {
+        let path: String
+        let identity: SavedFileIdentity
+
+        init?(_ fileURL: URL) {
+            guard let identity = SavedFileIdentity(fileURL) else { return nil }
+            path = fileURL.path
+            self.identity = identity
+        }
+    }
+
+    private struct SavedMarker {
+        let version: SavedFileVersion
+        /// Nil when the bytes are not a workspace document.
+        let document: SavedMarkerDocument?
+    }
+
+    /// The last version read of each saved file, by path. Shared by every window. Moved and deleted
+    /// files leave entries behind, so a full table is cleared; each file in use is then read once more.
+    private nonisolated static let savedMarkers = OSAllocatedUnfairLock(initialState: [String: SavedMarker]())
+    nonisolated static let savedMarkerLimit = 256
+    private nonisolated static let savedMarkerReads = SavedMarkerReads()
+    #if DEBUG
+        nonisolated static let savedMarkerReadsForTesting = OSAllocatedUnfairLock(initialState: [String: Int]())
+        nonisolated static let beforeSavedMarkerReadForTesting =
+            OSAllocatedUnfairLock<(@Sendable (String) -> Void)?>(initialState: nil)
+        nonisolated static var savedMarkerCountForTesting: Int {
+            savedMarkers.withLock { $0.count }
+        }
+    #endif
+
+    /// Lets every window's bulk check share one read of each file version. A stalled read holds up
+    /// only the checks that need that file, because one slot remains for the others.
+    private actor SavedMarkerReads {
+        private var inProgress: [SavedFileVersion: Task<SavedMarkerDocument?, Never>] = [:]
+        private let queue: OperationQueue = {
+            let queue = OperationQueue()
+            queue.maxConcurrentOperationCount = 2
+            queue.qualityOfService = .userInitiated
+            return queue
+        }()
+
+        func document(for version: SavedFileVersion) async -> SavedMarkerDocument? {
+            if let known = WorkspaceManagerViewModel.rememberedMarker(for: version) { return known.document }
+            if let read = inProgress[version] { return await read.value }
+            let read = Task<SavedMarkerDocument?, Never> { [queue] in
+                await withCheckedContinuation { continuation in
+                    queue.addOperation {
+                        continuation.resume(returning: WorkspaceManagerViewModel.readSavedMarker(version))
+                    }
+                }
+            }
+            inProgress[version] = read
+            let document = await read.value
+            inProgress[version] = nil
+            return document
         }
     }
 
@@ -1120,21 +1192,64 @@ extension WorkspaceManagerViewModel {
 
     /// Reads the saved workspace document directly. The decode cache represents presentation
     /// state and may already contain the marker-cleared working document, so it cannot classify
-    /// whether the separate saved phase completed.
+    /// whether the separate saved phase completed. A file version already read is not read again.
     private nonisolated static func savedConsolidationMarkerStatus(
         for candidate: AuthorityIncompleteRestoreCandidate
     ) -> SavedConsolidationMarkerStatus {
-        guard FileManager.default.fileExists(atPath: candidate.savedFileURL.path) else {
-            return .unreadable
+        guard let version = SavedFileVersion(candidate.savedFileURL) else { return .unreadable }
+        if let known = rememberedMarker(for: version) {
+            return markerStatus(known.document, workspaceID: candidate.workspaceID)
         }
-        do {
-            let data = try Data(contentsOf: candidate.savedFileURL)
-            let saved = try JSONDecoder().decode(WorkspaceModel.self, from: data)
-            guard saved.id == candidate.workspaceID else { return .unreadable }
-            return saved.consolidatedIntoWorkspaceID == nil ? .unmarked : .marked
-        } catch {
-            return .unreadable
+        return markerStatus(readSavedMarker(version), workspaceID: candidate.workspaceID)
+    }
+
+    private nonisolated static func markerStatus(
+        _ saved: SavedMarkerDocument?, workspaceID: UUID
+    ) -> SavedConsolidationMarkerStatus {
+        guard saved?.id == workspaceID else { return .unreadable }
+        return saved?.consolidatedIntoWorkspaceID == nil ? .unmarked : .marked
+    }
+
+    private nonisolated static func rememberedMarker(for version: SavedFileVersion) -> SavedMarker? {
+        guard let known = savedMarkers.withLock({ $0[version.path] }), known.version == version else { return nil }
+        return known
+    }
+
+    /// The version was identified before this read, so a replacement during it is not reused.
+    private nonisolated static func readSavedMarker(_ version: SavedFileVersion) -> SavedMarkerDocument? {
+        #if DEBUG
+            savedMarkerReadsForTesting.withLock { $0[version.path, default: 0] += 1 }
+            let beforeRead = beforeSavedMarkerReadForTesting.withLock { $0 }
+            beforeRead?(version.path)
+        #endif
+        // A failed read may be temporary, so it is not remembered.
+        guard let data = try? Data(contentsOf: URL(fileURLWithPath: version.path)) else { return nil }
+        let document = try? JSONDecoder().decode(SavedMarkerDocument.self, from: data)
+        savedMarkers.withLock { markers in
+            if markers[version.path] == nil, markers.count >= savedMarkerLimit {
+                markers.removeAll(keepingCapacity: true)
+            }
+            markers[version.path] = SavedMarker(version: version, document: document)
         }
+        return document
+    }
+
+    /// A superseded check stops before its next file, and its caller discards the result.
+    private nonisolated static func authorityIncompleteRestoreIDs(
+        from candidates: [AuthorityIncompleteRestoreCandidate]
+    ) async -> Set<UUID> {
+        var incomplete: Set<UUID> = []
+        for candidate in candidates {
+            guard !Task.isCancelled else { break }
+            var status = SavedConsolidationMarkerStatus.unreadable
+            if let version = SavedFileVersion(candidate.savedFileURL) {
+                status = await markerStatus(
+                    savedMarkerReads.document(for: version), workspaceID: candidate.workspaceID
+                )
+            }
+            if status != .unmarked { incomplete.insert(candidate.workspaceID) }
+        }
+        return incomplete
     }
 
     /// Check the persisted marker without changing the presenting window's restore classification.
@@ -1145,21 +1260,6 @@ extension WorkspaceManagerViewModel {
             return false
         }
         return isUnmarked == true
-    }
-
-    private nonisolated static func authorityIncompleteRestoreIDs(
-        from candidates: [AuthorityIncompleteRestoreCandidate]
-    ) async -> Set<UUID> {
-        await Task.detached(priority: .utility) {
-            Set(candidates.compactMap { candidate in
-                switch Self.savedConsolidationMarkerStatus(for: candidate) {
-                case .marked, .unreadable:
-                    candidate.workspaceID
-                case .unmarked:
-                    nil
-                }
-            })
-        }.value
     }
 
     func cancelAuthorityRestoreClassification() {
