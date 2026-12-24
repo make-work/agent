@@ -1,3 +1,4 @@
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 @testable import RepoPromptApp
 import RepoPromptDesignSystem
@@ -223,6 +224,226 @@ final class AgentFileTagWorktreeResolutionTests: XCTestCase {
         let expanded = await input.expandSlashSkillInvocationIfNeeded("/large short", agentKind: .openCode, workspacePaths: [root.path])
         XCTAssertTrue(expanded.contains(content), "skill=true: the send must discover a just-installed skill")
         XCTAssertTrue(expanded.contains("<selected_skill_context name=\"large\""))
+    }
+
+    @MainActor
+    func testTwoWindowsWithTheSameFoldersCauseOneSkillScan() async throws {
+        let root = try makeTemporaryRoot(name: "SharedSkillScan")
+        try write("Review instructions", to: root.appendingPathComponent(".agents/skills/review/SKILL.md"))
+        let counter = SkillFolderScanCounter()
+        let entries = AgentSkillCatalog.Entries(fileManager: counter, homeDirectoryURL: root.appendingPathComponent("home"))
+        // Hold the first scan until both windows have asked for their skills.
+        let gate = AgentFileTagTestAsyncGate()
+        addTeardownBlock { await gate.open() }
+        let windows = (0 ..< 2).map { _ in
+            let catalog = AgentSkillCatalog(sharing: entries)
+            catalog.test_beforeSecondRoot = { await gate.wait() }
+            return makeSkillWindow(root: root, catalog: catalog)
+        }
+        addTeardownBlock { @MainActor in
+            for window in windows {
+                await window.test_retireAndCancelFixture()
+            }
+        }
+        let lookups = windows.map { window in
+            Task { @MainActor in await window.slashSkillSuggestions(for: "review").map(\.relativePath) }
+        }
+        try await AsyncTestWait.waitUntil("the shared scan is running") { await gate.didEnter() }
+        await gate.open()
+        for lookup in lookups {
+            let names = await lookup.value
+            XCTAssertEqual(names, ["review"])
+        }
+        XCTAssertEqual(counter.scans(of: root.appendingPathComponent(".agents/skills")), 1)
+    }
+
+    @MainActor
+    func testFileChangeScanDoesNotReturnWindowToItsPreviousProvider() async throws {
+        let root = try makeTemporaryRoot(name: "LateFileChangeScan")
+        try write("Claude instructions", to: root.appendingPathComponent(".claude/skills/claude-only/SKILL.md"))
+        try write("Review instructions", to: root.appendingPathComponent(".agents/skills/review/SKILL.md"))
+        let catalog = AgentSkillCatalog(homeDirectoryURL: root.appendingPathComponent("home"))
+        let window = makeSkillWindow(root: root, catalog: catalog)
+        addTeardownBlock { await window.test_retireAndCancelFixture() }
+        let session = AgentTabSession(tabID: UUID())
+        session.selectedAgent = .claudeCode
+        window.test_installLiveSession(session)
+        window.test_setCurrentTabIDOverride(session.tabID)
+        _ = await window.slashSkillSuggestions(for: "review")
+        XCTAssertNotNil(catalog.resolve(name: "claude-only"))
+
+        let gate = AgentFileTagTestAsyncGate()
+        catalog.test_beforeSecondRoot = { await gate.wait() }
+        catalog.markDirty(folder: root.path)
+        let late = Task { await window.refreshSkillCatalogAfterFileChange() }
+        addTeardownBlock {
+            await gate.open()
+            await late.value
+        }
+        await gate.waitUntilEntered()
+        catalog.test_beforeSecondRoot = nil
+        session.selectedAgent = .cursor
+        _ = await window.slashSkillSuggestions(for: "review")
+        XCTAssertNotNil(catalog.resolve(name: "review"))
+        XCTAssertNil(catalog.resolve(name: "claude-only"))
+
+        await gate.open()
+        await late.value
+        XCTAssertNil(catalog.resolve(name: "claude-only"), "The late scan must not bring back the previous provider's skills")
+        XCTAssertNotNil(catalog.resolve(name: "review"))
+    }
+
+    @MainActor
+    func testFolderChangeDuringScanCausesOneMoreScan() async throws {
+        let root = try makeTemporaryRoot(name: "ChangeDuringSkillScan")
+        let skill = root.appendingPathComponent(".agents/skills/review/SKILL.md")
+        try write("Old instructions", to: skill)
+        let counter = SkillFolderScanCounter()
+        let catalog = AgentSkillCatalog(fileManager: counter, homeDirectoryURL: root.appendingPathComponent("home"))
+        // The scan has already read the old skill when it stops before its second folder.
+        let gate = AgentFileTagTestAsyncGate()
+        catalog.test_beforeSecondRoot = { await gate.wait() }
+        let loading = Task { await catalog.refreshIfNeeded(workspacePaths: [root.path], agentKind: .openCode) }
+        addTeardownBlock {
+            await gate.open()
+            await loading.value
+        }
+        await gate.waitUntilEntered()
+        try write("New instructions", to: skill)
+        catalog.markDirty(folder: root.path)
+        await gate.open()
+        await loading.value
+        XCTAssertEqual(catalog.resolve(name: "review")?.template, "Old instructions")
+
+        for _ in 0 ..< 2 {
+            await catalog.refreshIfNeeded(workspacePaths: [root.path], agentKind: .openCode)
+            XCTAssertEqual(catalog.resolve(name: "review")?.template, "New instructions")
+        }
+        XCTAssertEqual(counter.scans(of: root.appendingPathComponent(".agents/skills")), 2)
+    }
+
+    @MainActor
+    func testWindowsWithDifferentFoldersFindTheirOwnSkillAndRescanOnlyChangedFolders() async throws {
+        let root = try makeTemporaryRoot(name: "SeparateSkillFolders")
+        let folders = ["first", "second"].map { root.appendingPathComponent($0) }
+        let counter = SkillFolderScanCounter()
+        let entries = AgentSkillCatalog.Entries(fileManager: counter, homeDirectoryURL: root.appendingPathComponent("home"))
+        let catalogs = folders.map { _ in AgentSkillCatalog(sharing: entries) }
+        for (folder, catalog) in zip(folders, catalogs) {
+            try write("Original \(folder.lastPathComponent)", to: folder.appendingPathComponent(".agents/skills/review/SKILL.md"))
+            await catalog.refreshIfNeeded(workspacePaths: [folder.path], agentKind: .openCode)
+        }
+        XCTAssertEqual(catalogs.map { $0.resolve(name: "review")?.template }, ["Original first", "Original second"])
+
+        for folder in folders {
+            try write("Edited \(folder.lastPathComponent)", to: folder.appendingPathComponent(".agents/skills/review/SKILL.md"))
+        }
+        // Either window may report the change; only the entry containing that folder is outdated.
+        catalogs[1].markDirty(folder: folders[0].path)
+        for (folder, catalog) in zip(folders, catalogs) {
+            await catalog.refreshIfNeeded(workspacePaths: [folder.path], agentKind: .openCode)
+        }
+        XCTAssertEqual(catalogs.map { $0.resolve(name: "review")?.template }, ["Edited first", "Original second"])
+        XCTAssertEqual(folders.map { counter.scans(of: $0.appendingPathComponent(".agents/skills")) }, [2, 1])
+    }
+
+    @MainActor
+    func testSharedSkillEntryIsReleasedWithItsLastCatalog() async throws {
+        let root = try makeTemporaryRoot(name: "ReleasedSkillEntry")
+        let entries = AgentSkillCatalog.Entries(homeDirectoryURL: root.appendingPathComponent("home"))
+        var first: AgentSkillCatalog? = AgentSkillCatalog(sharing: entries)
+        var second: AgentSkillCatalog? = AgentSkillCatalog(sharing: entries)
+        await first?.refresh(workspacePaths: [root.path], agentKind: .openCode)
+        await second?.refresh(workspacePaths: [root.path], agentKind: .openCode)
+        XCTAssertEqual(entries.test_liveEntryCount, 1)
+        first = nil
+        XCTAssertEqual(entries.test_liveEntryCount, 1, "The second catalog still uses the entry")
+        await second?.refresh(workspacePaths: [root.appendingPathComponent("other").path], agentKind: .openCode)
+        XCTAssertEqual(entries.test_liveEntryCount, 1, "Switching folders must release the previous entry")
+        second = nil
+        XCTAssertEqual(entries.test_liveEntryCount, 0)
+    }
+
+    @MainActor
+    func testNewChatFindsGlobalSkillChangedWhileAnotherChatHoldsTheEntry() async throws {
+        let root = try makeTemporaryRoot(name: "ChangedGlobalSkill")
+        let home = root.appendingPathComponent("home")
+        let project = root.appendingPathComponent("project")
+        let skill = home.appendingPathComponent(".agents/skills/deploy/SKILL.md")
+        let entries = AgentSkillCatalog.Entries(homeDirectoryURL: home)
+        let olderChat = AgentSessionProviderInputRuntime(skillCatalog: AgentSkillCatalog(sharing: entries))
+        let newChat = AgentSessionProviderInputRuntime(skillCatalog: AgentSkillCatalog(sharing: entries))
+
+        try write("Old deploy steps", to: skill)
+        let original = await olderChat.expandSlashSkillInvocationIfNeeded("/deploy", agentKind: .openCode, workspacePaths: [project.path])
+        XCTAssertTrue(original.contains("Old deploy steps"), original)
+
+        // Nothing watches global folders, so no change is reported.
+        try write("New deploy steps", to: skill)
+        let current = await newChat.expandSlashSkillInvocationIfNeeded("/deploy", agentKind: .openCode, workspacePaths: [project.path])
+        XCTAssertTrue(current.contains("New deploy steps"), current)
+        let shared = await olderChat.expandSlashSkillInvocationIfNeeded("/deploy", agentKind: .openCode, workspacePaths: [project.path])
+        XCTAssertTrue(shared.contains("New deploy steps"), "The newer scan must reach every holder: \(shared)")
+    }
+
+    @MainActor
+    func testOlderSkillScanFinishingLateDoesNotReplaceNewerResult() async throws {
+        let root = try makeTemporaryRoot(name: "LateSkillScan")
+        let skill = root.appendingPathComponent(".agents/skills/review/SKILL.md")
+        try write("Old instructions", to: skill)
+        let entries = AgentSkillCatalog.Entries(homeDirectoryURL: root.appendingPathComponent("home"))
+        let slow = AgentSkillCatalog(sharing: entries)
+        let fast = AgentSkillCatalog(sharing: entries)
+        // The slow scan has already read the old skill when it stops before its second folder.
+        let gate = AgentFileTagTestAsyncGate()
+        slow.test_beforeSecondRoot = { await gate.wait() }
+        let older = Task { await slow.refresh(workspacePaths: [root.path], agentKind: .openCode) }
+        addTeardownBlock {
+            await gate.open()
+            await older.value
+        }
+        await gate.waitUntilEntered()
+
+        try write("New instructions", to: skill)
+        await fast.refresh(workspacePaths: [root.path], agentKind: .openCode)
+        XCTAssertEqual(fast.resolve(name: "review")?.template, "New instructions")
+        await gate.open()
+        await older.value
+        XCTAssertEqual(fast.resolve(name: "review")?.template, "New instructions")
+        XCTAssertEqual(slow.resolve(name: "review")?.template, "New instructions")
+    }
+
+    @MainActor
+    func testNewerRefreshDoesNotCutShortAScanAnotherWindowJoined() async throws {
+        let root = try makeTemporaryRoot(name: "JoinedSkillScan")
+        try write("Review instructions", to: root.appendingPathComponent(".agents/skills/review/SKILL.md"))
+        try write("Ship instructions", to: root.appendingPathComponent(".agents/slash/ship.md"))
+        let counter = SkillFolderScanCounter()
+        let entries = AgentSkillCatalog.Entries(fileManager: counter, homeDirectoryURL: root.appendingPathComponent("home"))
+        let refreshing = AgentSkillCatalog(sharing: entries)
+        let joining = AgentSkillCatalog(sharing: entries)
+        let gate = AgentFileTagTestAsyncGate()
+        addTeardownBlock { await gate.open() }
+        refreshing.test_beforeSecondRoot = { await gate.wait() }
+        refreshing.scheduleRefresh(workspacePaths: [root.path], agentKind: .openCode)
+        await gate.waitUntilEntered()
+        // The lookup joins the scan before it first suspends, so seeing the flag means it has joined.
+        var hasJoined = false
+        let joined = Task { @MainActor in
+            hasJoined = true
+            await joining.refreshIfNeeded(workspacePaths: [root.path], agentKind: .openCode)
+        }
+        try await AsyncTestWait.waitUntil("the second window joined the scan") { hasJoined }
+        refreshing.scheduleRefresh(workspacePaths: [root.path], agentKind: .openCode)
+        await gate.open()
+        await joined.value
+        await refreshing.test_scheduledRefreshTask?.value
+        XCTAssertNotNil(joining.resolve(name: "ship"))
+        XCTAssertNotNil(refreshing.resolve(name: "ship"))
+        XCTAssertEqual(
+            counter.scans(of: root.appendingPathComponent(".agents/skills")), 1,
+            "Cutting the joined scan short would have started a replacement"
+        )
     }
 
     @MainActor
@@ -882,6 +1103,16 @@ final class AgentFileTagWorktreeResolutionTests: XCTestCase {
         try makeTestDirectory(name: name)
     }
 
+    @MainActor
+    private func makeSkillWindow(root: URL, catalog: AgentSkillCatalog) -> AgentModeViewModel {
+        AgentModeViewModel(
+            testWorkspacePath: root.path,
+            skillCatalog: catalog,
+            codexControllerFactory: { _, _, _, _, _, _ in preconditionFailure("Skill lookup must not start Codex") },
+            headlessProviderFactory: { _, _ in UnsupportedHeadlessAgentProvider(reason: "skill lookup test") }
+        )
+    }
+
     private func makeSameNamedRootFixture() throws -> (base: URL, firstRoot: URL, secondRoot: URL) {
         let base = try makeTemporaryRoot(name: "AgentFileTagSameNamedRoots")
         let firstRoot = base.appendingPathComponent("A/SharedRoot", isDirectory: true)
@@ -894,6 +1125,25 @@ final class AgentFileTagWorktreeResolutionTests: XCTestCase {
     private func write(_ content: String, to url: URL) throws {
         try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         try content.write(to: url, atomically: true, encoding: .utf8)
+    }
+}
+
+/// Counts how often each folder is listed.
+private final class SkillFolderScanCounter: FileManager, @unchecked Sendable {
+    private let lock = NSLock()
+    private var listings: [String: Int] = [:]
+
+    func scans(of folder: URL) -> Int {
+        lock.withLock { listings[folder.standardizedFileURL.path, default: 0] }
+    }
+
+    override func contentsOfDirectory(
+        at url: URL,
+        includingPropertiesForKeys keys: [URLResourceKey]?,
+        options mask: FileManager.DirectoryEnumerationOptions = []
+    ) throws -> [URL] {
+        lock.withLock { listings[url.standardizedFileURL.path, default: 0] += 1 }
+        return try super.contentsOfDirectory(at: url, includingPropertiesForKeys: keys, options: mask)
     }
 }
 

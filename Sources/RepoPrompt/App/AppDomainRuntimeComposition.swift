@@ -69,6 +69,9 @@ final class AppDomainRuntimeComposition: Sendable {
     /// Compare-only record of saved session placements. Nothing may route or link through it.
     @MainActor private(set) lazy var sessionLinkPlacementIndex = SessionLinkPlacementIndex()
 
+    /// Skill lists shared by every window and background chat. Entries live only while one uses them.
+    @MainActor private(set) lazy var skillCatalogEntries = AgentSkillCatalog.Entries()
+
     @MainActor
     func workspaceCatalogStore(for targetRuntime: MCPDomainRuntime? = nil) -> WorkspaceCatalogStore {
         let resolvedRuntime = targetRuntime ?? runtime

@@ -588,12 +588,12 @@ extension AgentModeViewModel {
             let stream = await workspaceFileContextStore.fileSystemDeltaEvents()
             for await event in stream {
                 guard let self, containsSkillPathDelta(event) else { continue }
-                skillCatalog.markDirty(reason: "fs_delta")
+                skillCatalog.markDirty(folder: event.rootPath, reason: "fs_delta")
                 skillCatalogRefreshDebounceTask?.cancel()
                 skillCatalogRefreshDebounceTask = Task { @MainActor [weak self] in
                     do {
                         try await Task.sleep(nanoseconds: 300_000_000)
-                        self?.scheduleSkillCatalogRefresh()
+                        await self?.refreshSkillCatalogAfterFileChange()
                     } catch {
                         // Cancellation is expected while coalescing bursts of file-system deltas.
                     }
