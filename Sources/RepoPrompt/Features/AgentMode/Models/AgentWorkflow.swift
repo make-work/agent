@@ -1,5 +1,6 @@
 import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
+import RepoPromptSettingsCore
 import RepoPromptShared
 import SwiftUI
 
@@ -90,6 +91,7 @@ extension AgentWorkflowAvailability {
             workflow?.builtInWorkflow,
             routeToolSupport: routeToolSupport, sessionPolicy: sessionPolicy,
             disabledToolNames: ToolAvailabilityStore.shared.effectiveDisabledTools,
+            features: GlobalSettingsStore.shared.optionalFeatures(),
             isMCPEnabled: ServerNetworkManager.shared.toolsGloballyEnabled
         )
     }

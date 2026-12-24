@@ -40,12 +40,13 @@ enum MCPPhysicalContextBuilderToolService {
     static func handler(_ dependencies: Dependencies) -> MCPContextBuilderToolProvider.Execute {
         { request, args, invocationContext in
             do {
-                let result = try await Self.executeContextBuilder(
-                    request: request, args: args,
-                    invocationContext: invocationContext,
-                    dependencies: dependencies
-                )
-                return result.toMCPValue()
+                return try await ContextBuilderExecutionService.whileSwitchedOn {
+                    try await Self.executeContextBuilder(
+                        request: request, args: args,
+                        invocationContext: invocationContext,
+                        dependencies: dependencies
+                    ).toMCPValue()
+                }
             } catch let error as ContextBuilderWorkspaceContextError {
                 throw MCPError.invalidParams(error.localizedDescription)
             } catch let reason as ContextBuilderReviewTargetUnavailableReason {

@@ -1994,6 +1994,23 @@ final class AutoWorkflowSubmissionTests: XCTestCase {
         XCTAssertEqual(AgentWorkflowAvailability.evaluate(custom.builtInWorkflow, routeToolSupport: .none, disabledToolNames: ["ask_oracle"], isMCPEnabled: false), .available)
     }
 
+    func testBuiltInWorkflowsNameTheSwitchedOffFeature() {
+        let refusal = "Context Builder is turned off. Turn it on in Settings → Experimental."
+        let features = OptionalFeatureSnapshot(stored: [.contextBuilder: false])
+        for workflow in AgentWorkflow.allCases {
+            XCTAssertEqual(AgentWorkflowAvailability.evaluate(
+                workflow, routeToolSupport: .unrestricted, disabledToolNames: features.suppressedToolNames,
+                features: features, isMCPEnabled: true
+            ), .unavailable(.featureOff(refusal)), workflow.rawValue)
+            // No built-in workflow uses the history tool.
+            XCTAssertEqual(AgentWorkflowAvailability.evaluate(
+                workflow, routeToolSupport: .unrestricted, disabledToolNames: ["history"],
+                features: OptionalFeatureSnapshot(stored: [.history: false]), isMCPEnabled: true
+            ), .available, workflow.rawValue)
+        }
+        XCTAssertEqual(AgentWorkflowAvailability.Reason.featureOff(refusal).message, refusal)
+    }
+
     func testWorkflowHousekeepingRespectsPreferenceAndIndividualCapabilities() {
         let support = MCPIndependentHostCapabilities.independentRouteToolSupport.workflowHousekeeping(enabled: true)
         let hosted = AgentWorkflow.orchestrate.definition.wrapUserText("Task", housekeeping: support)

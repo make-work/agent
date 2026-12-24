@@ -41,4 +41,18 @@ final class AppSettingsMCPServiceNonGitCodeMapsTests: XCTestCase {
         )
         XCTAssertTrue(reloaded.nonGitCodeMapsEnabled)
     }
+
+    func testAppSettingsToolDoesNotOfferFeatureSwitches() async throws {
+        let listed = try await AppSettingsMCPService().handleForTesting(["op": .string("list")])
+        let settings = try XCTUnwrap(listed.objectValue?["settings"]?.arrayValue)
+        XCTAssertFalse(settings.isEmpty)
+        XCTAssertFalse(settings.contains { $0.objectValue?["key"]?.stringValue?.hasPrefix("features.") == true })
+        do {
+            _ = try await AppSettingsMCPService().handleForTesting([
+                "op": .string("set"), "key": .string("features.context_builder"), "value": .bool(false)
+            ])
+            XCTFail("An agent must not be able to switch an app feature")
+        } catch {}
+        XCTAssertTrue(GlobalSettingsStore.shared.optionalFeatures().isOn(.contextBuilder))
+    }
 }

@@ -272,6 +272,9 @@ final class MCPHostRouteResources {
         .init(workspaceStore: { [domainRuntime] in domainRuntime.workspaceStore })
     }
 
+    /// Built on the first `history` call, then kept because its scanner caches.
+    private(set) lazy var historyProvider = MCPHistoryToolProvider(workspaceLocations: historyWorkspaceLocations)
+
     func retainContextCleanupOwner(_ owner: AnyObject) -> Bool {
         guard contextCleanupOwner == nil || contextCleanupOwner === owner else { return false }
         contextCleanupOwner = owner
