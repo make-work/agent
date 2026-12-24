@@ -137,11 +137,13 @@ final class AgentWindowSessionProjection: Identifiable {
         return destination.ui.sharedSession.resolveActions?(identity, tabID)
     }
 
-    private func currentInteractionContext() -> (
+    /// Typing passes false: it needs only the exact writer. Decisions also check routing across all windows.
+    private func currentInteractionContext(checksRouting: Bool = true) -> (
         command: AgentSessionRuntimeStore.Command,
         runtime: AgentSessionInteractionRuntime
     )? {
-        guard !Task.isCancelled, let writer = currentWriter, resolvedActions != nil,
+        guard !Task.isCancelled, let writer = currentWriter, destination?.isAgentModeActive == true,
+              !checksRouting || resolvedActions != nil,
               let runtime = writer.scope.installedInteractions,
               let command = try? writer.admitCommand().get()
         else { return nil }
@@ -181,7 +183,7 @@ final class AgentWindowSessionProjection: Identifiable {
         private let tabID: UUID
         private let sessionID: UUID
         private let turn: AgentSharedTurnTarget
-        private let text: String
+        let text: String
         private var consumed = false
         private var restored = false
 
@@ -207,14 +209,17 @@ final class AgentWindowSessionProjection: Identifiable {
             if reader?.draft.text == text { reader?.draft.text = "" }
         }
 
-        func restore() {
-            guard !restored else { return }
+        func restore() -> Bool {
+            guard !restored else { return true }
             restored = true
-            guard consumed, let store else { return }
+            // Text that was never accepted is still in the pane, or was kept when its window closed.
+            guard consumed else { return true }
+            guard let store, !store.isClosed else { return false }
             let draft = store.draft(workspaceID: workspaceID, tabID: tabID, sessionID: sessionID)
             if draft.text != text {
                 draft.text = AgentComposerDraftRestorationReducer.compose(restoredText: text, above: draft.text)
             }
+            return true
         }
     }
 
@@ -317,7 +322,7 @@ final class AgentWindowSessionProjection: Identifiable {
     }
 
     func updateAskUserDraft(interactionID: UUID, questionID: String, draft: AgentAskUserDraft) {
-        guard let context = currentInteractionContext() else { return }
+        guard let context = currentInteractionContext(checksRouting: false) else { return }
         if context.runtime.updateAskUserDraft(
             command: context.command,
             interactionID: interactionID,
@@ -329,7 +334,7 @@ final class AgentWindowSessionProjection: Identifiable {
     }
 
     func updateAskUserQuestionIndex(interactionID: UUID, index: Int) {
-        guard let context = currentInteractionContext() else { return }
+        guard let context = currentInteractionContext(checksRouting: false) else { return }
         if context.runtime.updateAskUserQuestionIndex(
             command: context.command,
             interactionID: interactionID,
@@ -353,7 +358,7 @@ final class AgentWindowSessionProjection: Identifiable {
     }
 
     func noteAskUserCardActivity(interactionID: UUID) {
-        guard let context = currentInteractionContext() else { return }
+        guard let context = currentInteractionContext(checksRouting: false) else { return }
         context.runtime.noteAskUserCardActivity(command: context.command, interactionID: interactionID)
     }
 
@@ -468,10 +473,33 @@ final class AgentWindowSessionStore: ObservableObject {
     }
 
     private var drafts: [DraftKey: AgentWindowSessionDraft] = [:]
+    /// Unsent text from closed windows, for the next window that opens the same chat.
+    private static var draftsFromClosedWindows: [DraftKey: String] = [:]
+    fileprivate private(set) var isClosed = false
+
+    func closeForWindow() {
+        detach()
+        isClosed = true
+        for (key, draft) in drafts {
+            Self.draftsFromClosedWindows[key] = AgentComposerDraftRestorationReducer.compose(
+                restoredText: draft.text, above: Self.draftsFromClosedWindows[key] ?? ""
+            )
+        }
+        drafts = [:]
+    }
+
+    private func existingDraft(_ key: DraftKey) -> AgentWindowSessionDraft? {
+        if let draft = drafts[key] { return draft }
+        guard !isClosed, let text = Self.draftsFromClosedWindows.removeValue(forKey: key) else { return nil }
+        let draft = AgentWindowSessionDraft()
+        draft.text = text
+        drafts[key] = draft
+        return draft
+    }
 
     func draft(workspaceID: UUID, tabID: UUID, sessionID: UUID) -> AgentWindowSessionDraft {
         let key = DraftKey(workspaceID: workspaceID, tabID: tabID, sessionID: sessionID)
-        if let existing = drafts[key] { return existing }
+        if let existing = existingDraft(key) { return existing }
         let draft = AgentWindowSessionDraft()
         drafts[key] = draft
         return draft
@@ -482,7 +510,7 @@ final class AgentWindowSessionStore: ObservableObject {
         let tabID = session.tabID
         guard owner.ui.sharedSession === self, current == nil,
               let id = session.activeAgentSessionID, let manager = owner.workspaceManager, let workspace = manager.activeWorkspace,
-              let draft = drafts[DraftKey(workspaceID: workspace.id, tabID: tabID, sessionID: id)], !draft.text.isEmpty,
+              let draft = existingDraft(DraftKey(workspaceID: workspace.id, tabID: tabID, sessionID: id)), !draft.text.isEmpty,
               owner.currentTabID == tabID, owner.isAgentModeActive, !owner.hasPreparedForWindowClose, !owner.hasDetachedClosingPresentation,
               !owner.isAwaitingWorkspaceAdoption, owner.sessions[tabID] === session,
               session.hasLoadedPersistedState, session.qualifiedRestorationReadiness.isAuthoritative,

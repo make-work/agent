@@ -122,10 +122,12 @@ extension AgentSessionComposerSubmitRuntime {
                     receipt.settle(.accepted)
                 case .followUp:
                     owner.usage.enqueueUserTurnEstimate(message: turn.message, attachments: row.attachments, for: session)
-                    session.pendingInstructions.append(.init(
+                    var followUp = AgentRunPendingInstruction(
                         providerText: turn.message, localDraftText: request.followUpDraftText,
                         stopFence: stop, skipsSlashExpansion: request.skipsSlashExpansion
-                    ))
+                    )
+                    followUp.peerOrigin = session.peerOrigin(ofRow: row.id)
+                    session.pendingInstructions.append(followUp)
                     session.settleLocalComposerOrigin(turn.options.localComposerCandidate, disposition: .retained)
                     receipt.settle(.accepted)
                 case .restartClaudeForImages:
@@ -320,7 +322,7 @@ extension AgentSessionComposerSubmitRuntime {
         let draft = claim.cancellation.didRestoreDraft || originalDraftIsStillPresent
             ? "" : (claim.cancellation.takeOwedDraftForRecovery() ?? turn.draftText)
         if let peer = claim.cancellation.peerInput {
-            peer.restore()
+            owner.drafts.returnToPeer(peer, for: session)
         } else {
             guard owner.drafts.restoreRejectedSubmission(
                 session: session, draftText: draft,
@@ -373,7 +375,7 @@ extension AgentSessionComposerSubmitRuntime {
         let session = command.writer.session
         let agent = session.selectedAgent
         let ticket = agent == .codexExec ? session.codexDispatchSerialGate.issueTicket() : nil
-        let fallback = ticket.map { ticket in
+        var fallback = ticket.map { ticket in
             AgentTabSession.CodexFallbackSubmissionContext(
                 queueID: UUID(), providerText: turn.message, attachments: turn.attachments,
                 taggedFileAttachments: turn.taggedFiles, draftText: turn.draftText,
@@ -381,10 +383,11 @@ extension AgentSessionComposerSubmitRuntime {
                 stopFence: stop, isLocalUserInput: true
             )
         }
+        fallback?.peerOrigin = session.peerOrigin(ofRow: turn.userItemID)
         // Active Codex input can release the composer after its immutable payload enters
         // the serial queue. An idle start still owns its pending-start claim until launch.
         claim.cancellation.admitProducer(transferringToActiveRunQueue: ticket != nil)
-        return command.writer.scope.retainMessageEffect(for: session) { [self, host] in
+        return command.writer.scope.retainMessageEffect(for: session) { [self, host, fallback] in
             defer { claim.cancellation.releaseProducer() }
             var runnerOwnsComposerOrigin = false
             defer {

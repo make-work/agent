@@ -8445,6 +8445,13 @@ import XCTest
                 XCTAssertTrue(original.session === session)
                 XCTAssertTrue(original.scope === host.scope)
                 vm.storeDraftText(for: tab.id, draft)
+                let paneTab = UUID(), paneSession = UUID()
+                func paneDraft(in window: WindowState) -> AgentWindowSessionDraft {
+                    window.agentModeViewModel.ui.sharedSession.draft(
+                        workspaceID: workspace.id, tabID: paneTab, sessionID: paneSession
+                    )
+                }
+                paneDraft(in: first).text = "Typed to a running agent"
 
                 await close(first, fixture: fixture)
                 XCTAssertTrue(first.detachedAgentExecutionAtClose?.host === host)
@@ -8462,6 +8469,7 @@ import XCTest
                 XCTAssertTrue(host.scope.presentation.hasPresenter(for: session))
                 XCTAssertEqual(try uniqueWriter(sessionID, in: workspace).identity, original.identity)
                 XCTAssertEqual(reopened.draftRuntime.text(for: tab.id), draft)
+                XCTAssertEqual(paneDraft(in: second).text, "Typed to a running agent")
             }
         }
 

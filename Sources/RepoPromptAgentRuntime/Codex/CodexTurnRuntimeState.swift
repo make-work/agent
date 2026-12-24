@@ -102,6 +102,7 @@ package final class CodexTurnRuntimeState {
         /// Explicit composer provenance; absent/internal contexts never inherit companion access.
         package var isLocalUserInput: Bool
         package var externalInputFence: AgentDispatchFence?
+        package var peerOrigin: AgentPeerInputOrigin?
 
         package init(
             queueID: UUID,
@@ -158,6 +159,7 @@ package final class CodexTurnRuntimeState {
         package var monitoringDispatchContext: AgentSessionLinkDispatchContext?
         package var stopFence: AgentRunStartStopFence?
         package var externalInputFence: AgentDispatchFence?
+        package var peerOrigin: AgentPeerInputOrigin?
 
         package init(
             id: UUID,
@@ -214,7 +216,7 @@ package final class CodexTurnRuntimeState {
             controllerGeneration: UUID,
             runID: UUID
         ) -> Self {
-            Self(
+            var copy = Self(
                 id: id,
                 providerText: providerText,
                 attachments: attachments,
@@ -239,6 +241,8 @@ package final class CodexTurnRuntimeState {
                 stopFence: stopFence,
                 externalInputFence: externalInputFence
             )
+            copy.peerOrigin = peerOrigin
+            return copy
         }
     }
 

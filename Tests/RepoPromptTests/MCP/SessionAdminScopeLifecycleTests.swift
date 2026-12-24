@@ -10054,6 +10054,15 @@ final class SessionAdminInventoryReadTests: XCTestCase {
                 }
                 return false
             }
+            // Every route lookup scans all windows, so typing must not cause one.
+            var routeLookups = 0
+            vm.ui.sharedSession.resolveActions = { identity, tabID in
+                routeLookups += 1
+                return resolver?(identity, tabID)
+            }
+            defer { vm.ui.sharedSession.resolveActions = resolver }
+            reopened.updateAskUserQuestionIndex(interactionID: askInteraction.id, index: 0)
+            reopened.noteAskUserCardActivity(interactionID: askInteraction.id)
             reopened.updateAskUserDraft(
                 interactionID: askInteraction.id,
                 questionID: "q1",
@@ -10068,7 +10077,10 @@ final class SessionAdminInventoryReadTests: XCTestCase {
             }
             XCTAssertEqual(answer.draftsByQuestionID["q1"]?.selectedOptionLabels, ["Test", "Review"])
             XCTAssertNil(reopened.latestAnswer(interactionID: UUID(), questionID: "q1"))
+            XCTAssertEqual(routeLookups, 0)
             reopened.resolveAskUserResponse(interactionID: askInteraction.id, skipAll: false)
+            XCTAssertGreaterThan(routeLookups, 0, "Submitting must still check the route")
+            vm.ui.sharedSession.resolveActions = resolver
             let askResponse = try await askTask.value
             XCTAssertFalse(askResponse.skipped)
             XCTAssertFalse(askResponse.timedOut)
@@ -10142,12 +10154,27 @@ final class SessionAdminInventoryReadTests: XCTestCase {
             XCTAssertTrue(messages.last?.contains("steer live subagent") == true)
             XCTAssertEqual(childSession.runID, activeRunID)
             XCTAssertNil(vm.sessions[childTabID])
+            // Stop returns accepted but undelivered steers to the window that typed them, in order.
+            childSession.draftText = "writer draft"
+            childSession.isMCPInstructionDispatchInProgress = true
+            for text in ["B", "C"] {
+                let queued = await reopened.send(text)
+                XCTAssertEqual(queued, .submitted)
+            }
+            XCTAssertEqual(childSession.pendingClaudeSteeringInstructions.map(\.draftText), ["B", "C"])
+            try await AsyncTestWait.waitUntil("reader follows the queued steers") {
+                reopened.transcript.snapshot?.turn == AgentSharedTurnTarget(childSession)
+            }
             let stopTarget = try XCTUnwrap(reopened.transcript.snapshot?.turn.cancellation)
             let stopped = await reopened.stop(stopTarget)
             XCTAssertTrue(stopped)
+            childSession.isMCPInstructionDispatchInProgress = false
             try await AsyncTestWait.waitUntil("subagent run settles after stop") {
                 !childSession.runState.isActive && childHost.scope.settlement(for: childSession).canJoinHostDrain
             }
+            XCTAssertEqual(reopened.draft.text, "B\nC\nOnly in this window")
+            XCTAssertEqual(childSession.draftText, "writer draft")
+            childSession.draftText = ""
 
             try await AsyncTestWait.waitUntil("reader sees settlement while preparation holds the writer") {
                 reopened.transcript.snapshot?.canHandOffToLocalTab == true

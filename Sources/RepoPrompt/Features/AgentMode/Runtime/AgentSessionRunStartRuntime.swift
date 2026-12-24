@@ -402,7 +402,7 @@ final class AgentSessionRunStartRuntime {
         }
         guard runInputIsCurrent() else { return nil }
         let preparedCodexFallbackContext = codexFallbackContext.map { context in
-            AgentTabSession.CodexFallbackSubmissionContext(
+            var prepared = AgentTabSession.CodexFallbackSubmissionContext(
                 queueID: context.queueID,
                 providerText: initialMessageForRun,
                 attachments: context.attachments,
@@ -415,6 +415,8 @@ final class AgentSessionRunStartRuntime {
                 isLocalUserInput: context.isLocalUserInput,
                 externalInputFence: context.externalInputFence ?? directStartOptions.externalInputFence
             )
+            prepared.peerOrigin = context.peerOrigin
+            return prepared
         }
 
         #if DEBUG
@@ -523,7 +525,7 @@ final class AgentSessionRunStartRuntime {
             } else {
                 .legacyInterrupt
             }
-        let steering = AgentTabSession.ClaudeSteeringInstruction(
+        var steering = AgentTabSession.ClaudeSteeringInstruction(
             id: UUID(),
             targetRunID: session.runID,
             targetRunAttemptID: session.activeRunAttemptID,
@@ -539,6 +541,7 @@ final class AgentSessionRunStartRuntime {
             providerTaggedFileAttachments: providerTaggedFiles,
             runtimeInputAdmission: inputAdmission
         )
+        steering.peerOrigin = session.peerOrigin(ofRow: userItem.id)
         session.pendingClaudeSteeringInstructions.append(steering)
         session.settleLocalComposerOrigin(localComposerCandidate, disposition: .retained)
         accepted?()

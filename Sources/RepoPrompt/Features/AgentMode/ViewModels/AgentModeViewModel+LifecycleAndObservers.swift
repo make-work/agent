@@ -1381,7 +1381,7 @@ extension AgentModeViewModel {
         else { return nil }
         host.scope.retainExecutableHost()
         host.lastPresentedAt = Date()
-        ui.sharedSession.detach()
+        ui.sharedSession.closeForWindow()
         windowCloseState.hasDetachedPresentation = true
         withdrawUnpublishedComposerSubmissionsForPresentationLoss()
         detachRunPresentation()
@@ -1430,6 +1430,7 @@ extension AgentModeViewModel {
         }
         guard !hasPreparedForWindowClose else { return }
         windowCloseState.hasPrepared = true
+        ui.sharedSession.closeForWindow()
         workspaceAdoption?.refuse()
         // Explicit retirement and the legacy owner fence producers before the first await.
         // Final originating IO remains permitted.

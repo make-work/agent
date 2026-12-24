@@ -713,7 +713,7 @@ extension AgentModeViewModel {
                     if inputFence.permitsStart(of: session) {
                         session.pendingInstructions.insert(queuedText, at: 0)
                         session.isDirty = true
-                    } else if let draft = queuedText.localDraftText {
+                    } else if let draft = draftRuntime.takeLocalDrafts(queuedText.restorableDrafts, for: session).first {
                         restoreComposerDraft(
                             tabID: session.tabID, text: draft,
                             message: "Restored local queued instruction after refused preparation",

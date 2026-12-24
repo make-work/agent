@@ -101,6 +101,7 @@ package struct AgentRunPendingInstruction: Equatable, ExpressibleByStringLiteral
     /// Retains the producer's original Stop generation across terminal follow-up handoffs.
     package let stopFence: AgentRunStartStopFence?
     package var skipsSlashExpansion: Bool
+    package var peerOrigin: AgentPeerInputOrigin?
 
     package init(
         providerText: String, localDraftText: String?, stopFence: AgentRunStartStopFence? = nil,
@@ -138,10 +139,12 @@ package struct AgentRunPendingInstruction: Equatable, ExpressibleByStringLiteral
     }
 
     package func retainingStopFence(_ fence: AgentRunStartStopFence) -> Self {
-        Self(
+        var copy = Self(
             providerText: providerText, localDraftText: localDraftText, stopFence: fence, skipsSlashExpansion: skipsSlashExpansion,
             queuedTurn: queuedTurn, acpManagedContext: acpManagedContext
         )
+        copy.peerOrigin = peerOrigin
+        return copy
     }
 
     package static func == (lhs: Self, rhs: Self) -> Bool {
@@ -166,9 +169,10 @@ package extension AgentRunPendingInstruction {
         acpManagedContext?.segments.filter { $0.managed == nil && $0.runtimeInputAdmission?.ownsCleanup() != false } ?? []
     }
 
-    var restorableDraftText: String? {
-        guard acpManagedContext != nil else { return localDraftText }
-        let drafts = localACPSegments.map(\.draftText).filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
-        return drafts.isEmpty ? nil : drafts.joined(separator: "\n")
+    /// Unsent text, each with the other window that typed it, if any.
+    var restorableDrafts: [(draft: String, peer: AgentPeerInputOrigin?)] {
+        guard acpManagedContext != nil else { return localDraftText.map { [(draft: $0, peer: peerOrigin)] } ?? [] }
+        return localACPSegments.filter { !$0.draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+            .map { (draft: $0.draftText, peer: $0.peerOrigin) }
     }
 }

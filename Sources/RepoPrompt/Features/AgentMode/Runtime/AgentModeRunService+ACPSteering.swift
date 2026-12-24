@@ -872,8 +872,7 @@ extension AgentModeRunService {
             hooks.bindingObservation.updateBindings(session)
             hooks.persistence.scheduleSave(session)
         }
-        let drafts = local
-            .map(\.draftText)
+        let drafts = hooks.queuedWorkRecovery.takeLocalDrafts(session, local.map { (draft: $0.draftText, peer: $0.peerOrigin) })
             .filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
         guard !drafts.isEmpty else { return }
         hooks.queuedWorkRecovery.restoreDraftText(

@@ -1065,8 +1065,7 @@ final class AgentModeRunService {
         // that never crossed that boundary and whose original writer still owns cleanup.
         let unsent = instructions.filter { $0.id != attemptedID && $0.runtimeInputAdmission?.ownsCleanup() != false }
         restoreQueuedFiles(session: session, attachments: unsent.flatMap(\.attachments), tags: unsent.flatMap(\.taggedFileAttachments))
-        let drafts = unsent
-            .map(\.draftText)
+        let drafts = hooks.queuedWorkRecovery.takeLocalDrafts(session, unsent.map { (draft: $0.draftText, peer: $0.peerOrigin) })
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
         guard !drafts.isEmpty else { return }
@@ -1084,7 +1083,7 @@ final class AgentModeRunService {
 
     private func restoreLocalFollowUpInputs(_ session: AgentTabSession) -> [String] {
         withdrawRolloverRows(session)
-        return AgentSessionDraftRuntime.restoreLocalFollowUpInputs(session)
+        return hooks.queuedWorkRecovery.takeLocalDrafts(session, AgentSessionDraftRuntime.restoreLocalFollowUpInputs(session))
     }
 
     private func restoreQueuedFiles(
@@ -1120,8 +1119,9 @@ final class AgentModeRunService {
             tags: claude.flatMap(\.taggedFileAttachments) + acp.flatMap(\.taggedFileAttachments)
         )
         let drafts = (
-            claude.map(\.draftText) + acp.map(\.draftText)
-                + restoreLocalFollowUpInputs(session)
+            hooks.queuedWorkRecovery.takeLocalDrafts(
+                session, claude.map { (draft: $0.draftText, peer: $0.peerOrigin) } + acp.map { (draft: $0.draftText, peer: $0.peerOrigin) }
+            ) + restoreLocalFollowUpInputs(session)
         )
         .filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
         if !drafts.isEmpty {
@@ -1183,7 +1183,7 @@ final class AgentModeRunService {
             ) {
                 session.isDirty = true
             }
-            let drafts = current.compactMap(\.instruction.restorableDraftText)
+            let drafts = hooks.queuedWorkRecovery.takeLocalDrafts(session, current.flatMap(\.instruction.restorableDrafts))
             if !drafts.isEmpty {
                 hooks.queuedWorkRecovery.restoreDraftText(
                     session, drafts.joined(separator: "\n"), "Restored local ACP follow-up after Stop", .prependAlways

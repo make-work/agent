@@ -964,6 +964,7 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
         package var providerTaggedFileAttachments: [AgentTaggedFileAttachment]?
         /// Managed input keeps the exact admitted writer/resource generation until its write.
         package var runtimeInputAdmission: AgentProviderInputAdmission?
+        package var peerOrigin: AgentPeerInputOrigin?
 
         package init(
             id: UUID,
@@ -1094,6 +1095,7 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
         package var providerTaggedFileAttachments: [AgentTaggedFileAttachment]?
         /// Managed input keeps the exact admitted writer/resource generation until its write.
         package var runtimeInputAdmission: AgentProviderInputAdmission?
+        package var peerOrigin: AgentPeerInputOrigin?
 
         package init(
             id: UUID,
