@@ -306,6 +306,15 @@ package final class AgentSessionPersistenceRuntime {
         guard sessions[session.tabID] === session, let sessionID = session.activeAgentSessionID,
               !session.subscriptionAccountBinding.blocksProviderOperations else { return }
         pendingNames[sessionID] = PendingName(session: session, name: name)
+        // A chat with unsaved changes may refuse to load, so until its file has loaded the name only waits.
+        guard session.hasLoadedPersistedState || session.restorationAdmissionFailureMessage == nil else { return }
+        savePendingName(for: session)
+    }
+
+    /// Saves a name that was waiting for the chat's file to load.
+    package func savePendingName(for session: TabSession) {
+        guard let sessionID = session.activeAgentSessionID, pendingNames[sessionID]?.session === session,
+              !session.subscriptionAccountBinding.blocksProviderOperations else { return }
         session.isDirty = true
         scheduleSave(for: session)
     }

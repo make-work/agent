@@ -171,7 +171,8 @@ package actor AgentSessionDataService {
         for workspace: some AgentSessionWorkspaceTarget,
         preparation: SavePreparation = .canonicalize,
         trustedCanonicalItemCount: Int? = nil,
-        durability: SaveDurability = .allowCoalescing
+        durability: SaveDurability = .allowCoalescing,
+        replacing source: Data? = nil
     ) async throws -> URL {
         guard !session.subscriptionAccountBinding.blocksProviderOperations else {
             throw StrictSaveError.accountBindingNotWritable
@@ -202,28 +203,40 @@ package actor AgentSessionDataService {
             encodedData: data,
             fileURL: fileURL,
             folder: agentSessionsFolder,
-            isLoadRepair: false,
+            isLoadRepair: source != nil,
             location: location,
+            repairSource: source,
             durability: durability
         )
         if durability == .requireOwnCommit { try Task.checkCancellation() }
         return fileURL
     }
 
-    /// Renames the file of a chat that is not open. `isClosed` is asked again after the load,
-    /// because a chat opened meanwhile may already have saved newer messages.
+    /// Renames the file of a chat that is not open. The write is refused if the file has changed
+    /// since it was read, because a chat opened meanwhile may have saved newer messages and closed.
     package func renameAgentSession(
         id: UUID,
         to newName: String,
         for workspace: some AgentSessionWorkspaceTarget,
-        isClosed: @Sendable () async -> Bool
+        isWanted: @Sendable () async -> Bool
     ) async throws {
         let validatedName = AgentSession.validatedName(newName)
         guard !validatedName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
-        guard var session = try await loadAgentSession(id: id, for: workspace) else { return }
-        guard session.name != validatedName, await isClosed() else { return }
-        session.name = validatedName
-        _ = try await saveAgentSession(session, for: workspace)
+        for _ in 0 ..< 3 {
+            guard let record = try savedConversationRecord(id: id, for: workspace) else { return }
+            guard record.session.name != validatedName, await isWanted() else { return }
+            if record.session.selfCompactPersistenceWarning {
+                try preserveMalformedSelfCompactRecord(record.data, from: record.fileURL)
+            }
+            var session = normalizedRuntimeSession(record.session, fileURL: record.fileURL)
+            session.name = validatedName
+            do {
+                _ = try await saveAgentSession(session, for: workspace, durability: .requireOwnCommit, replacing: record.data)
+                return
+            } catch StrictSaveError.superseded, WorkspaceSessionLocation.Failure.unavailable {
+                await diskWriter.waitUntilIdle(for: record.fileURL)
+            }
+        }
     }
 
     /// Filename refusal stays outside the load-failure wrapper; physical reads retain it.
@@ -244,7 +257,7 @@ package actor AgentSessionDataService {
         try savedConversationRecord(id: id, for: workspace)?.session
     }
 
-    private func savedConversationRecord(id: UUID, for workspace: some AgentSessionWorkspaceTarget) throws -> (session: AgentSession, fileURL: URL)? {
+    private func savedConversationRecord(id: UUID, for workspace: some AgentSessionWorkspaceTarget) throws -> (session: AgentSession, fileURL: URL, data: Data)? {
         let location = WorkspaceSessionLocation(workspace, root: workspaceRootURL())
         try location.validateAgent(id)
         return try savedConversationRecord(id: id, workspaceID: workspace.id, directory: location.directory)
@@ -279,7 +292,7 @@ package actor AgentSessionDataService {
         try savedConversationRecord(id: id, workspaceID: workspaceID, directory: directory)?.session
     }
 
-    private func savedConversationRecord(id: UUID, workspaceID: UUID, directory: URL) throws -> (session: AgentSession, fileURL: URL)? {
+    private func savedConversationRecord(id: UUID, workspaceID: UUID, directory: URL) throws -> (session: AgentSession, fileURL: URL, data: Data)? {
         try Task.checkCancellation()
         let folder = directory.appendingPathComponent("AgentSessions")
         let fileURL = folder.appendingPathComponent(agentSessionFilename(for: id)).standardizedFileURL
@@ -289,12 +302,13 @@ package actor AgentSessionDataService {
         guard canonicalAgentSessionFile(fileURL, in: folder)?.sessionID == id else {
             throw AgentSessionDataError.invalidFilename(fileURL.lastPathComponent)
         }
-        let session = try decoder.decode(AgentSession.self, from: validatedSessionData(from: fileURL))
+        let data = try validatedSessionData(from: fileURL)
+        let session = try decoder.decode(AgentSession.self, from: data)
         guard session.id == id, session.workspaceID == nil || session.workspaceID == workspaceID else {
             throw AgentSessionDataError.invalidFilename(fileURL.lastPathComponent)
         }
         try Task.checkCancellation()
-        return (session, fileURL)
+        return (session, fileURL, data)
     }
 
     /// Load an AgentSession from disk.

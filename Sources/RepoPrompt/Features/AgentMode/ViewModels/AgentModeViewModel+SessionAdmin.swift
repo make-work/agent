@@ -148,23 +148,29 @@ extension AgentModeViewModel {
         }
         let session = sessions[tabID]
         let workspace = workspaceManager?.activeWorkspace ?? lastKnownWorkspaceSnapshot
-        switch runtimeSessionStore.resolveWriter(sessionID: sessionID, expectedWorkspaceID: workspace?.id) {
+        let scope = runtimeSessionStore
+        switch scope.resolveWriter(sessionID: sessionID, expectedWorkspaceID: workspace?.id) {
         case let .unique(writer):
-            writer.scope.executableHost?.workspaceActivation?.renameSavedSession(sessionID, to: name)
-            let owner = writer.scope === runtimeSessionStore ? persistenceRuntime : writer.scope.persistence
-            owner.rename(writer.session, to: name)
+            renameLiveSession(sessionID, writer: writer, to: name)
         case .unavailable(.absent) where session == nil:
             guard let workspace else { return }
-            let scope = runtimeSessionStore
-            let isClosed: @MainActor @Sendable () -> Bool = {
-                if case .unavailable(.absent) = scope.resolveWriter(sessionID: sessionID) { return true }
-                return false
+            let workspaceID = workspace.id
+            // The window may show another workspace before this finishes, so look only in the chat's own.
+            let isLatestName: @MainActor @Sendable () -> Bool = { [self] in
+                let tab = workspaceManager?.composeTab(for: .init(workspaceID: workspaceID, tabID: tabID))
+                return tab == nil || tab?.name == name
+            }
+            let isWanted: @MainActor @Sendable () -> Bool = {
+                guard case .unavailable(.absent) = scope.resolveWriter(sessionID: sessionID) else { return false }
+                return isLatestName()
             }
             Task { [self] in
-                try? await dataService.renameAgentSession(id: sessionID, to: name, for: workspace, isClosed: isClosed)
-                // Opened meanwhile: its owner takes the name, unless a later rename already replaced it.
-                guard !isClosed(), workspaceManager?.composeTab(with: tabID)?.name == name else { return }
-                saveRenamedSession(sessionID, tabID: tabID, name: name, source: source)
+                try? await dataService.renameAgentSession(id: sessionID, to: name, for: workspace, isWanted: isWanted)
+                // Opened meanwhile: its owner takes the name.
+                guard isLatestName(),
+                      case let .unique(writer) = scope.resolveWriter(sessionID: sessionID, expectedWorkspaceID: workspaceID)
+                else { return }
+                renameLiveSession(sessionID, writer: writer, to: name)
             }
         case .unavailable, .conflicting:
             // The owner is changing, or two claim the chat. The tab has the name for the next save.
@@ -179,6 +185,12 @@ extension AgentModeViewModel {
             explicitThreadID: session.codexConversationID,
             source: source
         )
+    }
+
+    private func renameLiveSession(_ sessionID: UUID, writer: AgentSessionRuntimeStore.Writer, to name: String) {
+        writer.scope.executableHost?.workspaceActivation?.renameSavedSession(sessionID, to: name)
+        let owner = writer.scope === runtimeSessionStore ? persistenceRuntime : writer.scope.persistence
+        owner.rename(writer.session, to: name)
     }
 
     func cleanupACPStateForDeletedSession(_ session: TabSession) async {
