@@ -4636,6 +4636,7 @@ final class ClaudeNativeProviderTurnLifecycleTests: XCTestCase {
     ) -> Bool {
         let row = AgentChatItem.user(text, sequenceIndex: session.nextSequenceIndex)
         session.appendItem(row)
+        session.composerStartCancellation?.recordOptimisticInput(row.id, on: session)
         return harness.host.runtimeSessionStore.startup.queueClaudeSteering(
             session: session,
             service: harness.host.runService,
@@ -5329,6 +5330,33 @@ final class ClaudeNativeProviderTurnLifecycleTests: XCTestCase {
             await service.cancelRun(tabID: session.tabID, session: session, completion: .terminalTeardownCompleted)
             await h.host.claudeCoordinator.shutdownClaudeSession(session)
         }
+    }
+
+    /// A send can wait on its workspace before it is queued. Its sender saw only what was on screen at Send.
+    func testSteerCountsOnlyApprovalsOnScreenWhenItWasSent() async throws {
+        let (h, session, controller, service) = try await startRunWithAnEarlySteer()
+        await controller.emit(.approvalRequest(lateApproval("seen-receipt")))
+        await until("the first approval is on screen") { session.pendingApprovals.count == 1 }
+        let submissions = h.host.runtimeSessionStore.submissions
+        let command = try XCTUnwrap(h.host.runtimeCommand(sessionID: XCTUnwrap(session.activeAgentSessionID)))
+        let attempt = try AgentComposerSubmitAttempt(
+            id: UUID(), target: XCTUnwrap(submissions.programmaticTarget(command)),
+            inputRevision: 0, noticeRevision: 0, rawDraftSnapshot: "sent"
+        )
+        guard case let .claimed(claim) = submissions.claim(attempt, command: command) else {
+            return XCTFail("Expected claim")
+        }
+        await controller.emit(.approvalRequest(lateApproval("unseen-receipt")))
+        await until("the second approval is pending") { session.pendingApprovals.count == 2 }
+
+        XCTAssertTrue(queueProductionClaudeSteer("sent", in: session, harness: h))
+        XCTAssertEqual(
+            session.pendingClaudeSteeringInstructions.last?.approvalsWhenQueued, [.claudeControl("seen-receipt")]
+        )
+
+        _ = submissions.release(claim)
+        await service.cancelRun(tabID: session.tabID, session: session, completion: .terminalTeardownCompleted)
+        await h.host.claudeCoordinator.shutdownClaudeSession(session)
     }
 
     /// The run may not have read the approval yet. The steer must wait for it, not retry in a loop.

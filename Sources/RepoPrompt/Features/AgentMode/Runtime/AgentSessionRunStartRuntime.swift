@@ -533,7 +533,10 @@ final class AgentSessionRunStartRuntime {
         )
         steering.peerOrigin = session.peerOrigin(ofRow: userItem.id)
         // A message typed before the turn was adopted cannot have been meant to cancel its approvals.
-        steering.approvalsWhenQueued = waitedForAdoption ? [] : Set(session.pendingApprovals.map(\.requestID))
+        // Neither can one that was sent before an approval appeared.
+        steering.approvalsWhenQueued = waitedForAdoption
+            ? []
+            : session.approvalsAtSend(ofRow: userItem.id) ?? Set(session.pendingApprovals.map(\.requestID))
         session.pendingClaudeSteeringInstructions.append(steering)
         session.settleLocalComposerOrigin(localComposerCandidate, disposition: .retained)
         accepted?()

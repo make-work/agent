@@ -30,6 +30,12 @@ package extension AgentTabSession {
         guard let start = composerStartCancellation, start.optimisticUserItemID == id else { return nil }
         return start.peerInput.map { AgentPeerInputOrigin(input: $0) }
     }
+
+    /// The approvals on screen when the send that published this row was claimed. Valid as long as `peerOrigin`.
+    func approvalsAtSend(ofRow id: UUID) -> Set<AgentApprovalRequestID>? {
+        guard let start = composerStartCancellation, start.optimisticUserItemID == id else { return nil }
+        return start.approvalsAtSend
+    }
 }
 
 /// A transient claim retains the source of the draft. Execution uses the existing source writer
@@ -434,6 +440,7 @@ package final class AgentComposerStartCancellation: AgentComposerStartCancelling
     private var producerCount = 0
     package private(set) var isWithdrawn = false
     private let originatedOnActiveRun: Bool
+    fileprivate let approvalsAtSend: Set<AgentApprovalRequestID>
     private var transferredToActiveRunQueue = false
     package private(set) var didLaunch = false
     package private(set) var hasAdmittedProducer = false
@@ -463,6 +470,7 @@ package final class AgentComposerStartCancellation: AgentComposerStartCancelling
         executorEntered = !awaitsExecutor
         stopFence = AgentRunStartStopFence(session: source)
         originatedOnActiveRun = source.runState.isActive || source.activeRunOwnership != nil
+        approvalsAtSend = Set(source.pendingApprovals.map(\.requestID))
     }
 
     package var allowsActiveRunStopClassification: Bool {
