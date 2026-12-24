@@ -324,11 +324,15 @@ package final class AgentSessionDraftRuntime {
         else { return false }
         let item = session.items[index]
         guard item.kind == .user,
-              session.items[(index + 1)...].allSatisfy({ $0.kind == .error }),
-              !item.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-              item.workflow == nil, !item.hasNonLocalProvenance
+              session.items[(index + 1)...].allSatisfy({ $0.kind == .error || context.returnedRows.contains($0.id) }),
+              !item.hasNonLocalProvenance
         else { return false }
-        if context.peer == nil {
+        // Joining other messages names the workflow in the text, as a returned queue does.
+        let text = AgentQueuedDraft(text: item.text, tags: [], workflow: item.workflow).reviewText(selecting: nil)
+        if !context.joinsReturnedMessages {
+            guard item.workflow == nil, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return false }
+        }
+        if context.peer == nil, !context.joinsReturnedMessages {
             guard session.draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
                   session.pendingFileAttachments.isEmpty, session.pendingTaggedFileAttachments.isEmpty,
                   !session.hasDraftIntake
@@ -342,7 +346,9 @@ package final class AgentSessionDraftRuntime {
         ) {
             scope.presentation.bindingChanged(session)
         }
-        for text in takeLocalDrafts([(draft: item.text, peer: context.peer)], for: session) {
+        for text in takeLocalDrafts([(draft: text, peer: context.peer)], for: session)
+            where !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        {
             restore(tabID: session.tabID, text: text, message: message, strategy: .prependAlways)
         }
         scope.presentation.requestUIRefresh(for: session, urgent: true)

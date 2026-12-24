@@ -151,6 +151,11 @@ final class AgentModeRunService {
         )
         claudeRunner.onOpeningInputSettled = { [weak self] session, attemptID in
             guard let self, let first = session.pendingClaudeSteeringInstructions.first else { return }
+            // A turn that ended without sending returns them now, ahead of its own first message.
+            guard session.runState.isActive, session.activeRunAttemptID == attemptID else {
+                if !session.isMCPInstructionDispatchInProgress { returnClaudeSteers(waitingOn: attemptID, session: session) }
+                return
+            }
             // Claim the turn before the runner can read its result; the flush itself starts later.
             protectCurrentClaudeTurnForAcceptedSteeringIfNeeded(session: session, steeringID: first.id)
             // An MCP dispatch in progress starts the flush for its own instruction.
@@ -158,11 +163,8 @@ final class AgentModeRunService {
             Task { @MainActor [weak self, weak session] in
                 guard let self, let session else { return }
                 guard await !submitQueuedClaudeSteeringIfSupported(session: session) else { return }
-                // The turn ended without sending, so nothing else returns what was queued behind it.
-                restoreQueuedClaudeSteeringDrafts(
-                    tabID: session.tabID, session: session, strategy: .prependAlways,
-                    matching: { $0.targetRunAttemptID == attemptID }
-                )
+                // The turn ended meanwhile, so nothing else returns what was queued behind it.
+                returnClaudeSteers(waitingOn: attemptID, session: session)
             }
         }
         acpRunner.onACPSteeringAttemptReady = { [weak self] session in
@@ -1044,6 +1046,13 @@ final class AgentModeRunService {
             && session.selectedAgent.usesClaudeNativeRuntime
             && session.runID == runID
             && session.activeRunAttemptID == runAttemptID
+    }
+
+    private func returnClaudeSteers(waitingOn attemptID: UUID, session: AgentTabSession) {
+        restoreQueuedClaudeSteeringDrafts(
+            tabID: session.tabID, session: session, strategy: .prependAlways,
+            matching: { $0.targetRunAttemptID == attemptID }
+        )
     }
 
     /// Withdraw before publishing recovery so reentrant Stop cannot restore the same instruction twice.

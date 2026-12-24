@@ -5461,6 +5461,51 @@ final class AgentSessionLinkNativeAndHeadlessPromptAdapterTests: XCTestCase {
         #endif
     }
 
+    /// The first message and what waits behind it come back as one group, in the order sent.
+    func testRefusedFirstMessageReturnsOnTopOfTheMessagesBehindIt() async throws {
+        #if DEBUG
+            for waitsAsSteer in [true, false] {
+                let (fixture, controller) = try await makeUnroutedClaudeFixture(waitSeconds: 1)
+                let viewModel = fixture.viewModel
+                let session = fixture.session
+                var routeChecks = 0
+                viewModel.test_agentSessionLinkAuthoritativeRunCatalogRouteToken = { @MainActor _, _, _ in
+                    routeChecks += 1
+                    return nil
+                }
+                XCTAssertEqual(viewModel.submitUserTurn(text: "first", tabID: fixture.tabID), .submitted)
+                try await AsyncTestWait.waitUntil("the first message to wait for its route", timeout: 10) { routeChecks >= 3 }
+                let row = try XCTUnwrap(session.items.last { $0.kind == .user && $0.text == "first" })
+
+                let file = AgentFileAttachment(source: .url("https://example.invalid/second.png"))
+                if waitsAsSteer {
+                    XCTAssertEqual(viewModel.submitUserTurn(text: "second", tabID: fixture.tabID), .submitted)
+                    XCTAssertEqual(session.pendingClaudeSteeringInstructions.count, 1)
+                } else {
+                    let turn = AgentQueuedComposerTurn(
+                        displayText: "second", attachments: [file], tags: [], workflow: nil, workflowGeneration: 0
+                    )
+                    session.pendingInstructions.append(.init(
+                        providerText: "second", localDraftText: "second",
+                        stopFence: AgentRunStartStopFence(session: session), queuedTurn: turn
+                    ))
+                }
+                viewModel.storeDraftText(for: fixture.tabID, "newer draft")
+                await session.agentTask?.value
+
+                let label = waitsAsSteer ? "waiting steer" : "queue with a file"
+                let sent = await controller.sentCount
+                XCTAssertEqual(sent, 0, label)
+                XCTAssertEqual(viewModel.draftRuntime.text(for: fixture.tabID), "first\nsecond\nnewer draft", label)
+                XCTAssertEqual(session.pendingFileAttachments, waitsAsSteer ? [] : [file], label)
+                XCTAssertFalse(session.items.contains { $0.id == row.id }, label)
+                XCTAssertTrue(session.pendingClaudeSteeringInstructions.isEmpty && session.pendingInstructions.isEmpty, label)
+            }
+        #else
+            throw XCTSkip("Route authority seams require DEBUG helpers.")
+        #endif
+    }
+
     private func assertClaudeNativeLostRouteRecovery(
         readiness: [Bool],
         finalRoutePresence: [Bool]

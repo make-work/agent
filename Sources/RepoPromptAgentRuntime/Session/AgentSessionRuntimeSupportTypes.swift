@@ -549,19 +549,25 @@ package struct AgentRunPresentationHooks {
     }
 }
 
-/// Recovery of queued, undelivered user work when a run settles before
-/// delivery (restoring queued steering text back into the host composer).
-///
-/// Where a run's refused first message came from.
+/// Where a run's refused first message came from, and what was waiting behind it.
 package struct AgentRefusedOpeningContext {
     /// The other window that typed it, if any.
     package var peer: AgentPeerInputOrigin?
+    /// Rows of the messages behind it that have already been returned.
+    package var returnedRows: Set<UUID>
+    /// The composer already holds a message from behind it, so this one goes back on top of that.
+    package var joinsReturnedMessages: Bool
 
-    package init(peer: AgentPeerInputOrigin? = nil) {
+    package init(peer: AgentPeerInputOrigin? = nil, returnedRows: Set<UUID> = [], joinsReturnedMessages: Bool = false) {
         self.peer = peer
+        self.returnedRows = returnedRows
+        self.joinsReturnedMessages = joinsReturnedMessages
     }
 }
 
+/// Recovery of queued, undelivered user work when a run settles before
+/// delivery (restoring queued steering text back into the host composer).
+///
 /// Authority: queued-work recovery projection.
 package struct AgentQueuedWorkRecoveryHooks {
     package let restoreDraftText: (_ session: AgentTabSession, _ text: String, _ message: String, _ strategy: AgentDraftRestorationStrategy) -> Void
