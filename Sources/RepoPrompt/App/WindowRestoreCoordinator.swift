@@ -675,9 +675,13 @@ final class WindowRestoreCoordinator {
         }
     }
 
-    /// A live window now records this workspace, so it replaces one held entry.
+    /// A live window now records this workspace, so it replaces one held entry: the lowest-numbered,
+    /// so the first window opened is not numbered around it.
     func releaseHeldEntry(workspaceID: UUID) {
-        guard let index = heldEntries.firstIndex(where: { $0.workspaceID == workspaceID }) else { return }
+        let matching = heldEntries.indices.filter { heldEntries[$0].workspaceID == workspaceID }
+        guard let index = matching.min(by: {
+            (heldEntries[$0].workspaceInstanceNumber ?? .max) < (heldEntries[$1].workspaceInstanceNumber ?? .max)
+        }) else { return }
         heldEntries.remove(at: index)
     }
 

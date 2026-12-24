@@ -3219,6 +3219,25 @@ final class WindowRestoreCoordinatorTests: XCTestCase {
         }
     }
 
+    /// Joins windows into one native tab group.
+    private func groupAsTabs(_ windows: [WindowState]) {
+        _ = NSApplication.shared
+        let tabs = windows.map { window in
+            let tab = makeMiniaturizedWindow()
+            window.attachWindow(tab)
+            return tab
+        }
+        for tab in tabs.dropFirst() {
+            tabs[0].addTabbedWindow(tab, ordered: .above)
+        }
+    }
+
+    /// The workspaces of each saved tab group, whatever the groups are numbered.
+    private func tabGroups(in rows: [WindowSessionEntry]) -> Set<Set<UUID?>> {
+        let groups = Dictionary(grouping: rows.filter { $0.tabGroup != nil }, by: \.tabGroup)
+        return Set(groups.values.map { Set($0.map(\.workspaceID)) })
+    }
+
     private func close(_ window: WindowState, in manager: WindowStatesManager) async {
         manager.markWindowAsExplicitlyClosing(windowID: window.windowID)
         window.attachWindow(nil)
@@ -3288,7 +3307,7 @@ final class WindowRestoreCoordinatorTests: XCTestCase {
     func testProtectedLaunchReleasesOneSavedWindowPerWindowShowingItsWorkspace() async throws {
         let shared = WorkspaceModel(name: "Shared", repoPaths: [])
         let other = WorkspaceModel(name: "Other", repoPaths: [])
-        let url = try save([1, 2].map { makeEntry(id: shared.id, name: shared.name, instanceNumber: $0) })
+        let url = try save([2, 1].map { makeEntry(id: shared.id, name: shared.name, instanceNumber: $0) })
         let manager = try await protectedLaunch(savedAt: url)
         XCTAssertEqual(manager.restoreCoordinator.heldEntries.count, 2)
 
@@ -3296,8 +3315,9 @@ final class WindowRestoreCoordinatorTests: XCTestCase {
         XCTAssertEqual(manager.restoreCoordinator.heldEntries.map(\.workspaceInstanceNumber), [2])
         XCTAssertEqual(manager.currentInstanceNumber(forWindowID: first.windowID), 1)
 
-        await show(other, in: first)
-        await show(shared, in: first)
+        for workspace in [shared, other, shared] {
+            await show(workspace, in: first)
+        }
         XCTAssertEqual(manager.restoreCoordinator.heldEntries.map(\.workspaceInstanceNumber), [2])
         XCTAssertEqual(manager.currentInstanceNumber(forWindowID: first.windowID), 1)
 
@@ -3324,38 +3344,30 @@ final class WindowRestoreCoordinatorTests: XCTestCase {
         for window in windows.prefix(3) {
             await close(window, in: manager)
         }
-        _ = NSApplication.shared
-        let tabs = windows[3 ... 4].map { window in
-            let tab = makeMiniaturizedWindow()
-            window.attachWindow(tab)
-            return tab
-        }
-        tabs[0].addTabbedWindow(tabs[1], ordered: .above)
+        groupAsTabs(Array(windows[3 ... 4]))
 
         let rows = try await quit(manager, savedAt: url)
         XCTAssertEqual(rows.count, 52)
-        XCTAssertEqual(Set(rows.map(\.workspaceID)), Set(workspaces.dropFirst(3).map(\.id)))
-        let groups = Dictionary(grouping: rows.filter { $0.tabGroup != nil }, by: \.tabGroup).values
-        XCTAssertEqual(
-            Set(groups.map { Set($0.map(\.workspaceID)) }),
-            Set([3, 51, 53].map { Set([workspaces[$0].id, workspaces[$0 + 1].id]) })
-        )
+        XCTAssertEqual(Set(rows.map(\.workspaceID)), Set(workspaces.dropFirst(3).map { Optional($0.id) }))
+        XCTAssertEqual(tabGroups(in: rows), Set([3, 51, 53].map { Set([workspaces[$0].id, workspaces[$0 + 1].id]) as Set<UUID?> }))
     }
 
-    func testProtectedLaunchReplacesSavedWindowOpenedDuringTheLoadBeforeSavingAgain() async throws {
+    func testProtectedLaunchReplacesSavedWindowsShownDuringTheLoadBeforeSavingAgain() async throws {
+        let left = WorkspaceModel(name: "Left", repoPaths: [])
         let opened = WorkspaceModel(name: "Opened", repoPaths: [])
         let unopened = makeEntry(name: "Unopened")
-        let url = try save([makeEntry(id: opened.id, name: opened.name), unopened])
+        let url = try save([makeEntry(id: left.id, name: left.name), makeEntry(id: opened.id, name: opened.name), unopened])
         let originalBytes = try Data(contentsOf: url)
         let manager = WindowStatesManager.makeForTesting(
             windowSessionFileURL: url, launchMigration: .protectedChooser, restoreConfiguration: fastConfig()
         )
-        let window = await openWindow(on: opened, in: manager)
+        let window = await openWindow(on: left, in: manager)
+        await show(opened, in: window)
         manager.loadWindowRestoreSessionIfNeeded()
         XCTAssertTrue(manager.isLoadingWindowRestoreSnapshot)
         manager.persistWindowSession(reason: "duringLoad")
 
-        // Only the deferred save writes here. It must already see the released entry.
+        // Only the deferred save writes here. It must already see the released entries.
         try await waitUntil("deferred save is written") { (try? Data(contentsOf: url)) != originalBytes }
         let rows = try savedWindows(at: url)
         XCTAssertEqual(rows.map(\.workspaceID), [opened.id, unopened.workspaceID])
@@ -3364,22 +3376,26 @@ final class WindowRestoreCoordinatorTests: XCTestCase {
         XCTAssertEqual(final.map(\.workspaceID), [opened.id, unopened.workspaceID])
     }
 
-    func testConsecutiveProtectedLaunchesKeepOpenedAndUnopenedWindows() async throws {
-        let first = WorkspaceModel(name: "First", repoPaths: [])
-        let second = WorkspaceModel(name: "Second", repoPaths: [])
-        let tabs = ["Left", "Right"].map { makeEntry(name: $0, tabGroup: 0) }
-        let url = try save([makeEntry(id: first.id, name: first.name)] + tabs)
+    func testConsecutiveProtectedLaunchesKeepOpenedAndUnopenedWindowsInSeparateTabGroups() async throws {
+        let launches = [["A", "B"], ["C", "D"]].map { $0.map { WorkspaceModel(name: $0, repoPaths: []) } }
+        let unopened = ["Left", "Right"].map { makeEntry(name: $0, tabGroup: 0) }
+        let url = try save(launches[0].map { makeEntry(id: $0.id, name: $0.name) } + unopened)
 
-        for workspace in [first, second] {
+        for workspaces in launches {
             let manager = try await protectedLaunch(savedAt: url)
-            _ = await openWindow(on: workspace, in: manager)
+            var windows: [WindowState] = []
+            for workspace in workspaces {
+                await windows.append(openWindow(on: workspace, in: manager))
+            }
+            groupAsTabs(windows)
             _ = try await quit(manager, savedAt: url)
         }
 
+        // The second launch reads one group numbered by a live capture and one numbered while held.
         let rows = try savedWindows(at: url)
-        XCTAssertEqual(rows.map(\.workspaceID), [second.id, first.id] + tabs.map(\.workspaceID))
-        XCTAssertNotNil(rows[2].tabGroup)
-        XCTAssertEqual(rows[2].tabGroup, rows[3].tabGroup)
+        XCTAssertEqual(rows.count, 6)
+        let expected = launches.map { Set($0.map { Optional($0.id) }) } + [Set(unopened.map(\.workspaceID))]
+        XCTAssertEqual(tabGroups(in: rows), Set(expected))
     }
 
     func testProtectedLaunchNeverChangesAFileItCannotReadOrHasNotRead() async throws {

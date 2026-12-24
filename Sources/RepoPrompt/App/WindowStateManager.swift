@@ -916,10 +916,14 @@ class WindowStatesManager: ObservableObject {
                     self.preseedInstanceNumberState(from: snapshot)
                 }
                 if holdsSavedWindows {
-                    // Settling flushes deferred saves, so windows opened during the load must replace their entries first.
+                    // Before finishLoading: settling flushes deferred saves, which must not repeat a window opened since.
                     self.restoreCoordinator.holdEntries(entries)
-                    for assigned in self.assignedInstanceByWindowID.values {
-                        self.restoreCoordinator.releaseHeldEntry(workspaceID: assigned.workspaceID)
+                    var shown = self.windowWorkspaceNumberHistory.mapValues { Set($0.keys) }
+                    for (windowID, assigned) in self.assignedInstanceByWindowID {
+                        shown[windowID, default: []].insert(assigned.workspaceID)
+                    }
+                    for workspaceID in shown.values.joined() {
+                        self.restoreCoordinator.releaseHeldEntry(workspaceID: workspaceID)
                     }
                 }
                 self.restoreCoordinator.finishLoading(
