@@ -3905,6 +3905,75 @@ final class OperatorPresenceAdmissionTests: XCTestCase {
             XCTAssertEqual(restored, allowed)
         }
 
+        func testIndependentHostFollowsTheWindowsOpenOnItsProject() async throws {
+            let fixture = try await makeFixture(inBackgroundTab: true)
+            let first = try await openWindow(fixture)
+            let native = PresenceWindow(contentRect: .zero, styleMask: [], backing: .buffered, defer: false)
+            native.minimized = true
+            first.nsWindow = native
+            defer { withExtendedLifetime(native) {} }
+            try await loadIndependentSession(fixture)
+            let session = try fixture.liveSession()
+            let host = try fixture.liveHost()
+            XCTAssertFalse(first.agentModeViewModel.runtimeHost === host)
+            let waiting = try await waitForInstruction(fixture)
+
+            // Neither a background tab nor a minimized window hides the project's setting.
+            let target = try await resolveReady(fixture)
+            XCTAssertEqual(target.windowID, host.routeID)
+
+            first.mcpServer.updateWindowToolsEnabled(false)
+            try await assertResolveRefused(fixture, .windowToolsDisabled)
+            try await assertSubmitRefused(fixture, target, .windowToolsDisabled)
+            first.mcpServer.updateWindowToolsEnabled(true)
+
+            let second = try await openWindow(fixture, toolsEnabled: false)
+            try await assertResolveRefused(fixture, .windowToolsDisabled)
+            try await assertSubmitRefused(fixture, target, .windowToolsDisabled)
+            await close(second)
+
+            let text = "hello from outside"
+            let reply = await fixture.service.handle(.submit(id: UUID(), target: target, text: text))
+            guard case .receipt(_, .sent, true, false, true, _?, target, nil) = reply else {
+                return XCTFail("Expected delivery to the independent host, got \(reply)")
+            }
+            let instruction = try await waiting.value
+            XCTAssertTrue(instruction.text?.contains(text) == true)
+            XCTAssertEqual(session.items.count(where: { $0.text == text }), 1)
+        }
+
+        func testIndependentHostStaysClosedWithoutAWindowOnItsProject() async throws {
+            let fixture = try await makeFixture(inBackgroundTab: true)
+            try await loadIndependentSession(fixture)
+            let waiting = try await waitForInstruction(fixture)
+            defer { withExtendedLifetime(waiting) {} }
+            try await assertResolveRefused(fixture, .windowToolsDisabled)
+
+            let tab = ComposeTabState(name: "Elsewhere")
+            var elsewhere = WorkspaceModel(
+                name: "Elsewhere", repoPaths: [],
+                customStoragePath: fixture.directory.appendingPathComponent("elsewhere", isDirectory: true)
+            )
+            elsewhere.composeTabs = [tab]
+            elsewhere.activeComposeTabID = tab.id
+            try await create(elsewhere, in: fixture)
+            _ = try await openWindow(fixture, on: elsewhere)
+            try await assertResolveRefused(fixture, .windowToolsDisabled)
+        }
+
+        /// The project's other windows never answer for sessions a closed window ran itself.
+        func testAnotherWindowNeverTurnsToolsOnForAClosedWindow() async throws {
+            let fixture = try await makeFixture()
+            let first = try await openWindow(fixture, toolsEnabled: false)
+            try installWaitingSession(fixture, in: first)
+            let waiting = try await waitForInstruction(fixture)
+            defer { withExtendedLifetime(waiting) {} }
+            let second = try await openWindow(fixture)
+            XCTAssertFalse(second.agentModeViewModel.runtimeHost === fixture.host)
+            await close(first)
+            try await assertResolveRefused(fixture, .windowToolsDisabled)
+        }
+
         // MARK: - Refusals
 
         func testUnloadedSessionIsRefusedWithoutLoadingIt() async throws {
@@ -4251,7 +4320,8 @@ final class OperatorPresenceAdmissionTests: XCTestCase {
         }
 
         private func makeFixture(
-            directory provided: URL? = nil, provider: AgentSessionLinkCapturingACPProvider? = nil
+            directory provided: URL? = nil, provider: AgentSessionLinkCapturingACPProvider? = nil,
+            inBackgroundTab: Bool = false
         ) async throws -> Fixture {
             let directory = try provided ?? makeDirectory()
             let root = directory.appendingPathComponent("repo", isDirectory: true)
@@ -4268,8 +4338,8 @@ final class OperatorPresenceAdmissionTests: XCTestCase {
                 name: "Windowless", repoPaths: [root.path],
                 customStoragePath: directory.appendingPathComponent("workspace-storage", isDirectory: true)
             )
-            workspace.composeTabs = [tab]
-            workspace.activeComposeTabID = tab.id
+            workspace.composeTabs = inBackgroundTab ? [ComposeTabState(name: "Front"), tab] : [tab]
+            workspace.activeComposeTabID = workspace.composeTabs[0].id
             let transport = MCPService(
                 controller: ServerController(), hostBootstrapOperation: {},
                 controllerStartOperation: {}, controllerFullShutdownOperation: {}
@@ -4310,8 +4380,10 @@ final class OperatorPresenceAdmissionTests: XCTestCase {
         }
 
         private func openWindow(
-            _ fixture: Fixture, toolsEnabled: Bool = true, claudeController: MonitorFakeNativeController? = nil
+            _ fixture: Fixture, on other: WorkspaceModel? = nil, toolsEnabled: Bool = true,
+            claudeController: MonitorFakeNativeController? = nil
         ) async throws -> WindowState {
+            let workspace = other ?? fixture.workspace
             let claudeFactory: ClaudeAgentModeCoordinator.ClaudeControllerFactory? = if let claudeController {
                 { _, _, _, _ in claudeController }
             } else {
@@ -4337,13 +4409,13 @@ final class OperatorPresenceAdmissionTests: XCTestCase {
             }
             let manager = window.workspaceManager
             try await AsyncTestWait.waitUntil("project the canonical workspace") {
-                manager.workspace(withID: fixture.workspace.id) != nil
+                manager.workspace(withID: workspace.id) != nil
             }
             let switched = await manager.requestWorkspaceSwitch(
-                to: fixture.workspace, reason: "windowless-direct-send-test", silent: true
+                to: workspace, reason: "windowless-direct-send-test", silent: true
             )
             XCTAssertTrue(switched.didSwitch, "Production workspace switch did not complete: \(switched)")
-            let adopted = await window.agentModeViewModel.awaitWorkspaceRuntimeAdoption(expectedWorkspaceID: fixture.workspace.id)
+            let adopted = await window.agentModeViewModel.awaitWorkspaceRuntimeAdoption(expectedWorkspaceID: workspace.id)
             XCTAssertTrue(adopted)
             let host = window.agentModeViewModel.runtimeHost
             fixture.hosts[ObjectIdentifier(host)] = host
@@ -4376,6 +4448,44 @@ final class OperatorPresenceAdmissionTests: XCTestCase {
             _ = session.beginRunAttempt(source: "windowless-direct-send-fixture")
             session.runState = .running
             model.test_installLiveSession(session)
+            fixture.host = host
+            fixture.session = session
+        }
+
+        /// Loads the saved session on a host of its own, as oversight does when no window runs it.
+        private func loadIndependentSession(_ fixture: Fixture) async throws {
+            _ = try await AgentSessionDataService.shared.saveAgentSession(
+                .init(
+                    id: fixture.sessionID, workspaceID: fixture.workspace.id, composeTabID: fixture.tabID, name: "Agent",
+                    items: [AgentChatItemPersist(from: .user("Earlier prompt", sequenceIndex: 0))]
+                ),
+                for: fixture.workspace
+            )
+            let windows = WindowStatesManager.shared
+            windows.beginPreparedOversightPreparation(fixture.sessionID)
+            addTeardownBlock { @MainActor in windows.endPreparedOversightPreparation(fixture.sessionID) }
+            let lookup = try await AppSavedAgentSessionExecution.resolve(
+                fixture.sessionID, domain: fixture.runtime, isStillAuthorized: { true }
+            )
+            let keys = KeyManager()
+            let loaded = try await AppSavedAgentSessionExecution.compose(
+                target: lookup.target, catalog: lookup.catalog, domain: fixture.runtime,
+                installRoute: { try await $0.registerHostCatalog(service: fixture.transport) },
+                providerEnvironment: .init(
+                    resources: fixture.providers,
+                    settings: APISettingsViewModel(
+                        aiQueriesService: AIQueriesService(keyManager: keys), keyManager: keys, loadStoredDataOnInit: false
+                    )
+                ),
+                rootProbeCheckpoint: nil, isStillAuthorized: { true }
+            )
+            let host = try XCTUnwrap(loaded.writer.scope.executableHost)
+            fixture.hosts[ObjectIdentifier(host)] = host
+            XCTAssertEqual(host.workspaceActivation?.retainedCarrierSessionID, fixture.sessionID)
+            let session = loaded.writer.session
+            session.installRunID(UUID())
+            _ = session.beginRunAttempt(source: "independent-direct-send-fixture")
+            session.runState = .running
             fixture.host = host
             fixture.session = session
         }

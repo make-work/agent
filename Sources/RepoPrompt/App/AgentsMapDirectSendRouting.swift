@@ -232,10 +232,18 @@ enum AgentsMapDirectSendRouting {
         WindowStatesManager.shared.allWindows.filter { !$0.isClosing && $0.agentModeViewModel.runtimeHost === host }
     }
 
-    /// A window that picks the host up during a send answers with its live setting. Without one,
-    /// the setting its last window left behind stands.
+    /// A window that picks the host up during a send answers with its live setting. A host that runs
+    /// one saved session or child never had a window, so the windows open on its project answer for
+    /// it. Without either, the setting its last window left behind stands.
     private static func toolsEnabled(on host: AgentSessionRuntimeHost) -> Bool {
-        let owners = windows(on: host)
+        var owners = windows(on: host)
+        if owners.isEmpty, let activation = host.workspaceActivation, activation.retainedCarrierSessionID != nil,
+           let workspaceID = activation.key.owner.workspaceID
+        {
+            owners = WindowStatesManager.shared.allWindows.filter {
+                !$0.isClosing && $0.workspaceManager.activeWorkspaceID == workspaceID
+            }
+        }
         guard !owners.isEmpty else { return host.workspaceActivation?.detachedWindowToolsEnabled == true }
         return owners.allSatisfy(\.mcpServer.windowToolsEnabled)
     }
