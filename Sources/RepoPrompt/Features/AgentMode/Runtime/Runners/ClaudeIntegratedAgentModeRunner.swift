@@ -542,11 +542,16 @@ final class ClaudeIntegratedAgentModeRunner {
                     if !didSendToProvider {
                         if recordsHandoff { self.hooks.providerInput.recordPendingHandoffSendOutcome(session, false) }
                     }
+                    // Route refusals happen before any provider write, so the user's message was never
+                    // sent. Mirror Codex: withdraw the unsent row and hand it back for a resend.
+                    let refusedUserItemID = queuedDelivery == nil && outcome.kind == .failed && !didSendToProvider
+                        && routeRefusalMessage != nil ? rollbackUserItemID : nil
                     let revision = await self.finalize(
                         session: session,
                         runID: runID,
                         ownership: ownership,
                         attachmentReservationID: attachmentReservationID,
+                        attachmentDisposition: refusedUserItemID == nil ? .deleteFiles : .restoreToPending,
                         terminalState: terminalState,
                         errorText: outcome.kind == .failed ? nativeFailureMetadata?.errorText : nil,
                         notifyTurnComplete: outcome.kind == .completed && providerControlCommand?.claudeWakeCompaction == nil,
@@ -560,15 +565,10 @@ final class ClaudeIntegratedAgentModeRunner {
                     if compactBoundaryVerified, outcome.kind == .completed, revision != nil {
                         startOutcome?.claudeWakeCompactionVerified = true
                     }
-                    // Route refusals happen before any provider write, so the user's message was never
-                    // sent. Mirror Codex: withdraw the unsent row and hand the text back for a resend.
-                    if queuedDelivery == nil, outcome.kind == .failed, !didSendToProvider,
-                       routeRefusalMessage != nil,
-                       let rollbackUserItemID
-                    {
+                    if let refusedUserItemID {
                         self.hooks.queuedWorkRecovery.restoreRouteRefusedUnsentTurn(
                             session,
-                            rollbackUserItemID,
+                            refusedUserItemID,
                             "\(session.selectedAgent.displayName) did not send because the RepoPrompt MCP route could not be verified. Your message was restored."
                         )
                     }
@@ -1083,6 +1083,7 @@ final class ClaudeIntegratedAgentModeRunner {
         runID: UUID,
         ownership: AgentRunOwnership,
         attachmentReservationID: UUID?,
+        attachmentDisposition: DomainAgentRunAttachmentTurnDisposition = .deleteFiles,
         terminalState: AgentSessionRunState,
         errorText: String?,
         notifyTurnComplete: Bool,
@@ -1137,7 +1138,7 @@ final class ClaudeIntegratedAgentModeRunner {
             } ?? errorText,
             failureReason: sizeFailure?.failureReason,
             attachmentReservationID: attachmentReservationID,
-            attachmentDisposition: .deleteFiles,
+            attachmentDisposition: attachmentDisposition,
             finalizeNonCodexUsage: true,
             supportsFollowUp: true,
             notifyTurnComplete: notifyTurnComplete,

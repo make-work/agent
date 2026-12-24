@@ -560,7 +560,7 @@ package struct AgentQueuedWorkRecoveryHooks {
     }
 
     /// Withdraws a run's initial user row whose send was refused by route verification before
-    /// any provider dispatch, restoring its text to an empty composer (see
+    /// any provider dispatch, restoring its text and files to an empty composer (see
     /// `AgentSessionDraftRuntime.restoreRouteRefusedUnsentTurn`). Recovery does not require a composer.
     package var restoreRouteRefusedUnsentTurn: @MainActor (
         _ session: AgentTabSession,

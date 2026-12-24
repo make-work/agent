@@ -4458,7 +4458,12 @@ final class AgentSessionLinkNativeAndHeadlessPromptAdapterTests: XCTestCase {
                         currency: session.persistentBindingTransitionToken()
                     ))
                     XCTAssertEqual(ready, .ready)
-                    let row = AgentChatItem.user("unsent turn", sequenceIndex: session.nextSequenceIndex)
+                    let row = AgentChatItem.user(
+                        "unsent turn",
+                        attachments: [AgentFileAttachment(source: .url("https://example.invalid/unsent.png"), title: "unsent")],
+                        taggedFileAttachments: [AgentTaggedFileAttachment(relativePath: "unsent.txt", displayName: "unsent.txt")],
+                        sequenceIndex: session.nextSequenceIndex
+                    )
                     session.appendItem(row)
 
                     let route = MCPHostRouteResources(identity: MCPRouteIdentityAllocator.allocateHost(), coordinator: nil)
@@ -4525,6 +4530,8 @@ final class AgentSessionLinkNativeAndHeadlessPromptAdapterTests: XCTestCase {
                         XCTAssertTrue(sent.isEmpty)
                         XCTAssertTrue(userRows.isEmpty, "a message that never went out is not shown as sent")
                         XCTAssertEqual(session.draftText, row.text)
+                        XCTAssertEqual(session.pendingFileAttachments, row.attachments)
+                        XCTAssertEqual(session.pendingTaggedFileAttachments, row.taggedFileAttachments)
                         XCTAssertEqual(session.runState, .failed)
                         XCTAssertTrue(session.items.contains { $0.kind == .error && $0.text.contains("[route:unavailable]") })
                     }
