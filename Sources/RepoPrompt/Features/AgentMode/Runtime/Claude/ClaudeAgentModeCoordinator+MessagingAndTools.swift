@@ -73,6 +73,7 @@ extension ClaudeAgentModeCoordinator {
         intent: ClaudeNativeSessionIntent,
         allowsCatalogRouteControllerRecovery: Bool,
         cooperativeSteering: CooperativeSteeringContext? = nil,
+        steeringBecameCooperative: (@MainActor () -> Void)? = nil,
         autoEffortSelection: AutoEffortTurnSelection? = nil,
         providerControlCommand: AgentProviderControlCommand? = nil,
         selfCompactDispatchID: AgentSelfCompactionDispatchID? = nil,
@@ -184,13 +185,18 @@ extension ClaudeAgentModeCoordinator {
                     session: session,
                     intent: intent,
                     controller: controller,
-                    handler: handler
+                    handler: handler,
+                    yieldsToCooperativeSteering: steeringBecameCooperative != nil
                 )
             }
             guard turnIsClear else {
                 guard intentIsCurrent(intent, for: session),
                       sessionOwnsClaudeController(controller, for: session)
                 else {
+                    return .superseded
+                }
+                if let steeringBecameCooperative, session.supportsClaudeCooperativeSteeringForCurrentController {
+                    steeringBecameCooperative()
                     return .superseded
                 }
                 return recordSendFailure(
@@ -1054,7 +1060,8 @@ extension ClaudeAgentModeCoordinator {
         session: AgentTabSession,
         intent: ClaudeNativeSessionIntent,
         controller: any NativeAgentRuntimeControlling,
-        handler: ClaudeAgentToolTrackingHandler
+        handler: ClaudeAgentToolTrackingHandler,
+        yieldsToCooperativeSteering: Bool
     ) async -> Bool {
         let listener = controllerListeners[session.tabID]
         let installation = listener?.installationWitness
@@ -1084,6 +1091,15 @@ extension ClaudeAgentModeCoordinator {
             case .cancelled, .timedOut:
                 return false
             }
+        }
+
+        // Claude reports support only once its turn has begun, so ask it again before cancelling
+        // anything: its report may still be waiting in the event stream.
+        if yieldsToCooperativeSteering, await controller.supportsCooperativeSteering {
+            if ownsInterrupt() {
+                session.claudeCooperativeSteeringControllerID = ObjectIdentifier(controller as AnyObject)
+            }
+            return false
         }
 
         guard await Self.cancelApprovalsForInterrupt(

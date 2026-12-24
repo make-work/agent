@@ -514,22 +514,11 @@ final class AgentSessionRunStartRuntime {
               !owner.hasReleasedWriterClaims else { return false }
         // Claude Code preserves draft text and wakes current MCP waiters as soon
         // as the local steering request is accepted, then sends after MCP tools idle.
-        let deliveryMode: AgentTabSession.ClaudeSteeringDeliveryMode =
-            if session.selectedAgent.usesClaudeNativeRuntime,
-            session.runState == .running || session.runState == .waitingForApproval,
-            session.runID != nil,
-            session.activeRunAttemptID != nil,
-            let controller = session.claudeController,
-            session.supportsClaudeCooperativeSteeringForCurrentController {
-                .cooperativeNext(controllerID: ObjectIdentifier(controller as AnyObject))
-            } else {
-                .legacyInterrupt
-            }
         var steering = AgentTabSession.ClaudeSteeringInstruction(
             id: UUID(),
             targetRunID: session.runID,
             targetRunAttemptID: session.activeRunAttemptID,
-            deliveryMode: deliveryMode,
+            deliveryMode: session.currentClaudeSteeringDeliveryMode,
             providerText: wrappedText,
             attachments: attachments,
             taggedFileAttachments: taggedFiles,
