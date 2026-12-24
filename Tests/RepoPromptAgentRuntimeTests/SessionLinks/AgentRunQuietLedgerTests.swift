@@ -180,6 +180,21 @@ final class AgentRunQuietLedgerTests: XCTestCase {
     }
 
     @MainActor
+    func testSealSummaryNamesTheRefusingMessageTypeButNotItsText() throws {
+        var fixture = AgentQuietCheckInFixture()
+        fixture.begin(provider: .claudeCode)
+        var unknown = AIStreamResult(type: "event", text: "private words")
+        unknown.providerMessageKind = "system/future_metadata"
+        fixture.ledger.noteAcceptedStream(unknown, owner: fixture.owner)
+        fixture.stream(["later"], type: "status")
+        XCTAssertEqual(fixture.sealToken()?.isQuiet, false)
+        let summary = try XCTUnwrap(fixture.ledger.sealSummary(owner: fixture.owner, normal: false, successor: false, stampAttempted: false))
+        XCTAssertTrue(summary.contains("reason=event"), summary)
+        XCTAssertTrue(summary.hasSuffix(" kind=system/future_metadata"), summary)
+        XCTAssertFalse(summary.contains("private"), summary)
+    }
+
+    @MainActor
     func testAntigravityAlsoNeedsOneOwnedInputAndAnIdleEndTurn() {
         let cases: [(String, AgentRunQuietLedger.Veto?)] = [
             ("valid", nil), ("no-input", nil), ("no-stop", nil), ("bad-stop", .nativeSequence), ("second-stop", .nativeSequence),

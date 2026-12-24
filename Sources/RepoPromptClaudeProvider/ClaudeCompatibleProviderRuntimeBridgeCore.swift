@@ -106,7 +106,7 @@ package enum ClaudeCompatibleProviderRuntimeBridge {
     }
 
     package static func streamResult(from providerResult: ClaudeCompatiblePluginStreamResult) -> RepoPromptDomainRuntime.AIStreamResult {
-        RepoPromptDomainRuntime.AIStreamResult(
+        var result = RepoPromptDomainRuntime.AIStreamResult(
             type: providerResult.type,
             text: providerResult.text,
             reasoning: providerResult.reasoning,
@@ -127,6 +127,8 @@ package enum ClaudeCompatibleProviderRuntimeBridge {
             contextUsedTokens: providerResult.contextUsedTokens,
             contentMessageID: providerResult.contentMessageID
         )
+        result.providerMessageKind = providerResult.messageKind
+        return result
     }
 
     package static func providerStreamResult(from streamResult: RepoPromptDomainRuntime.AIStreamResult) -> ClaudeCompatiblePluginStreamResult {

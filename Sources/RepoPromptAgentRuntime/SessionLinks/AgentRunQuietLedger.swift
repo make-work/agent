@@ -54,6 +54,8 @@ package struct AgentRunQuietLedger {
         var routineWakeID: UUID?
         var markerProducerFinished = false
         var firstVeto: Veto?
+        /// Which provider message caused `firstVeto`, by type name only.
+        var firstVetoKind: String?
         var hasOccurrence: Bool {
             firstVeto != nil
         }
@@ -145,7 +147,7 @@ package struct AgentRunQuietLedger {
             case "tool_call", "tool_result": .tool
             default: .stream
             }
-            noteOccurrence(owner: owner, reason: veto)
+            noteOccurrence(owner: owner, reason: veto, kind: result.providerMessageKind ?? result.type)
         }
     }
 
@@ -288,9 +290,10 @@ package struct AgentRunQuietLedger {
         }
     }
 
-    package mutating func noteOccurrence(owner: AgentRunOwnership, reason: Veto = .other) {
+    package mutating func noteOccurrence(owner: AgentRunOwnership, reason: Veto = .other, kind: String? = nil) {
         guard isOpen(owner: owner), attempt?.firstVeto == nil else { return }
         attempt?.firstVeto = reason
+        attempt?.firstVetoKind = kind
     }
 
     package func routineWakeID(owner: AgentRunOwnership) -> UUID? {
@@ -305,6 +308,10 @@ package struct AgentRunQuietLedger {
         attempt?.owner == owner ? attempt?.firstVeto : nil
     }
 
+    package func firstVetoKind(owner: AgentRunOwnership) -> String? {
+        attempt?.owner == owner ? attempt?.firstVetoKind : nil
+    }
+
     /// Diagnostics only, independent of transcript content and IDs.
     package func sealSummary(owner: AgentRunOwnership, normal: Bool, successor: Bool, stampAttempted: Bool) -> String? {
         guard let current = attempt, current.owner == owner, let seal = current.seal, current.routineWakeID != nil else { return nil }
@@ -316,6 +323,7 @@ package struct AgentRunQuietLedger {
         else { stampAttempted ? "stamp" : "range" }
         return "provider=\(current.provider.rawValue) reason=\(reason) normal=\(normal) successor=\(successor)"
             + " token=\(current.matchedTokenBytes) idleEnd=\(current.idleStartEndTurn) stamped=\(seal.isQuiet)"
+            + (current.firstVetoKind.map { " kind=\($0)" } ?? "")
     }
 
     package mutating func invalidateRange(owner: AgentRunOwnership) {

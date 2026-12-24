@@ -1309,6 +1309,8 @@ extension ContextBuilderAgentViewModel {
         switch result.type {
         case "content", "final_content":
             return nil // Assistant output is aggregated by TabSession.
+        case AIStreamResult.transportActivityType:
+            return nil // Liveness only; it has nothing to report.
         case "event":
             let eventMessage = result.text ?? ""
             guard shouldDisplayCompactStatusMessage(eventMessage) else { return nil }
