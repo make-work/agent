@@ -521,9 +521,9 @@ extension AgentRunHostAdmission {
 
     private func residentStatusSnapshot(_ target: ReadTarget) -> AgentRunMCPSnapshot {
         let writer = target.command.writer
-        writer.scope.observation.catchUpDerivedTranscriptIfNeeded(for: writer.session, reason: .liveMutation)
         return AgentModeViewModel.mcpResidentStatusSnapshot(
             writer.session,
+            observation: writer.scope.observation,
             sessionID: target.sessionID,
             title: writer.scope.persistence.composition?.displayName(writer.session.tabID) ?? "Agent Session"
         )

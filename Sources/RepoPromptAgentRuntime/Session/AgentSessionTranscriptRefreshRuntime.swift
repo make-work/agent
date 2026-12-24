@@ -564,6 +564,7 @@ package enum AgentSessionTranscriptRefreshRuntime {
 
     /// Whether a background result still belongs on the session. `newerOutput` holds what changed
     /// since the copy; added or updated output is fine, because the next rebuild covers it.
+    /// The caller checks projection protection, which scrolling changes.
     static func canApplyRebuild(
         from input: RebuildInput,
         newerOutput: AgentPendingSourceItemsMutationSummary?,
@@ -579,8 +580,7 @@ package enum AgentSessionTranscriptRefreshRuntime {
               session.runState == copied.runState,
               session.hasPendingQuestionUI == copied.hidePendingQuestionToolCall,
               session.isCompressedHistoryRevealed == input.isCompressedHistoryRevealed,
-              session.quietDisplayCandidate == input.quietDisplayCandidate,
-              transcriptProjectionProtection(for: session) == copied.projectionProtection
+              session.quietDisplayCandidate == input.quietDisplayCandidate
         else { return false }
         guard let newerOutput else { return true }
         // Turn caches do not record quiet certificates, so an old result could keep hiding a row

@@ -262,6 +262,43 @@
             assertMatchesTwin(f)
         }
 
+        func testScrollingDuringEveryRebuildStaysInTheBackground() async {
+            let f = makeFixture()
+            let turns = (0 ..< 3).flatMap { [AgentChatItem.user("Question \($0)"), .assistant("Answer \($0)")] }
+            let output = AgentChatItem.assistant("More")
+            for chat in [f.session, f.twin] {
+                startRun(chat)
+                append(turns, to: chat)
+            }
+            await settle(f.session)
+            func scroll(_ chat: AgentTabSession, toTurn index: Int) {
+                chat.transcriptViewportState = .init(isDetachedFromLiveBottom: true, detachedAuthority: .init(
+                    targetID: nil, anchor: .request(turnID: f.session.transcript.turns[index].id),
+                    sequenceIndex: nil, blockID: nil, viewportMinY: nil
+                ))
+            }
+            let buildsBefore = f.gate.backgroundBuilds
+
+            var started = f.gate.holdNextBuild()
+            f.session.appendItem(output)
+            for turn in 0 ..< 3 {
+                await fulfillment(of: [started], timeout: 10)
+                scroll(f.session, toTurn: turn)
+                started = f.gate.holdNextBuild()
+                f.gate.release()
+            }
+            await fulfillment(of: [started], timeout: 10)
+            f.gate.release()
+            await settle(f.session)
+            XCTAssertEqual(f.gate.mainThreadBuilds, 0, "Scrolling must not bring the rebuild back to the main thread")
+            XCTAssertEqual(f.gate.backgroundBuilds, buildsBefore + 4)
+
+            f.twin.appendItem(output)
+            scroll(f.twin, toTurn: 2)
+            rebuildDirectly(f.twin)
+            assertMatchesTwin(f)
+        }
+
         /// The copied change covers two turns, but the newer output only the last one. The first
         /// turn's tool result must still be trimmed.
         func testNewerOutputAfterAUserMessageOnlyPostponesTrimming() async {
