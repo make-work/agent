@@ -378,11 +378,19 @@ final class SessionAdminWindowsStructureHost: SessionAdminStructureHost {
             return .blocked(failure.rawValue)
         case let .refused(_, detail, _):
             return .invalid(detail)
-        case let .switchRefused(code, detail):
+        case let .switchRefused(code, detail, _):
             return .blocked("\(code): \(detail)")
         case let .invalid(message):
             return .invalid(message)
         }
+    }
+
+    func setModelEffect(sessionID: UUID, modelID: String) -> SessionAdminModelEffect {
+        // Cold or conflicting sessions throw or resolve to nil; describing one must not load it.
+        guard let session = (try? SessionAdminWindows.command(for: sessionID))?.writer.session,
+              session.hasLoadedPersistedState else { return .unknown }
+        guard AgentSessionLinkExecutionRuntime.otherAgent(in: modelID, than: session) != nil else { return .sameAgent }
+        return .switchesAgent(from: session.selectedAgent.displayName)
     }
 
     func setEffort(

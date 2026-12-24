@@ -2482,7 +2482,7 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                     if applies {
                         guard case .accepted = outcome else { return XCTFail("\(status): \(outcome)") }
                     } else {
-                        guard case let .switchRefused(code, detail) = outcome else { return XCTFail("\(status): \(outcome)") }
+                        guard case let .switchRefused(code, detail, _) = outcome else { return XCTFail("\(status): \(outcome)") }
                         XCTAssertEqual(code, "provider_switch_blocked", "The session already reads as sendable, so waiting would loop")
                         XCTAssertFalse(detail.contains("worktree"), detail)
                     }
@@ -2499,7 +2499,7 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                     // One user message and no reply: a fresh provider would also get the prompt text.
                     session.setItemsSilently([], reason: .testOverride)
                     session.transcript = .empty
-                    let reserve = DomainAgentSessionLinkTextBudget.messageMaxBytes + AgentSessionLinkMessageEnvelope.framingMaxByteCount
+                    let reserve = AgentSessionLinkMessageEnvelope.renderedMaxBytes
                     let instructions = fixture.viewModel.linkExecutionRuntime.providerSwitchInstructionStrings(session, destination: .antigravity)
                     let allowance = AgentProviderHandover.antigravityCarrierAllowance(
                         composedInput: String(repeating: "x", count: reserve), instructions: instructions
@@ -2508,7 +2508,7 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                     if hasPrompt { fixture.window.promptManager.promptText = String(repeating: "p", count: 30000) }
                     let outcome = try await automaticSwitch(fixture, to: .antigravity, model: "test-native")
                     if hasPrompt {
-                        guard case .switchRefused("provider_handover_does_not_fit", _) = outcome else { return XCTFail("\(outcome)") }
+                        guard case .switchRefused("provider_handover_does_not_fit", _, _) = outcome else { return XCTFail("\(outcome)") }
                     } else {
                         guard case .accepted = outcome else { return XCTFail("\(outcome)") }
                     }
@@ -2545,8 +2545,120 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                 guard case let .accepted(receipt) = try await automaticSwitch(fixture, to: .openCode) else { return XCTFail("switch") }
                 XCTAssertEqual(receipt.providerSwitch, .init(handover: nil, isSaved: true))
                 XCTAssertEqual(session.pendingHandoff, .init())
+                // The first switch leaves a notice row, which is not history either.
+                guard case let .accepted(second) = try await automaticSwitch(fixture, to: .codexExec) else { return XCTFail("second switch") }
+                XCTAssertEqual(second.providerSwitch, .init(handover: nil, isSaved: true))
+                XCTAssertEqual(session.pendingHandoff, .init())
+                XCTAssertEqual(session.items.count(where: { $0.recoveryDiagnostic?.reason == "providerSwitch" }), 2)
                 let admission = await fixture.viewModel.linkExecutionRuntime.providerSwitchSendAdmission(session: session, input: "begin")
                 guard case .success = admission else { return XCTFail("An empty switch must not block the next send: \(admission)") }
+            }
+        }
+
+        /// A person's reviewed summary was sized for the model it was staged for. The switch rebuilds
+        /// from the transcript, which still holds everything, and credits the original author.
+        func testAutomaticSwitchRebuildsAReviewedSummaryFromTheTranscript() async throws {
+            try await withFixture { fixture in
+                let session = fixture.sourceSession
+                fixture.viewModel.test_setAgentSessionSaver { _, _, _ in fixture.rootURL.appendingPathComponent("summary.json") }
+                session.permissionProfile = .mcpSafeDefaults
+                session.setItemsSilently([], reason: .testOverride)
+                session.transcript = .empty
+                session.appendItem(.user("original request", sequenceIndex: session.nextSequenceIndex))
+                session.appendItem(.assistant("original reply", sequenceIndex: session.nextSequenceIndex))
+                let cutoff = session.items.last?.id
+                let author = try AgentProviderHandover.Source(provider: "Original Agent", model: "original-model")
+                let summary = try AgentProviderHandover.summary(
+                    "reviewed summary", of: AgentProviderHandover.project(.empty), source: author, historyReference: nil
+                )
+                session.pendingHandoff = .init(
+                    payload: AgentProviderHandover.render(summary), createdAt: Date(), sourceItemID: cutoff, providerSwitchDelivery: .ready
+                )
+                guard case let .accepted(receipt) = try await automaticSwitch(fixture, to: .openCode) else { return XCTFail("switch") }
+                XCTAssertEqual(receipt.providerSwitch, .init(handover: "history", isSaved: true))
+                let payload = try XCTUnwrap(session.pendingHandoff.payload)
+                let descriptor = try XCTUnwrap(ProviderSwitchCarrierDescriptor(payload))
+                XCTAssertEqual(descriptor.sourceProvider, "Original Agent")
+                XCTAssertEqual(descriptor.sourceModel, "original-model")
+                XCTAssertTrue(payload.contains("original reply"))
+                XCTAssertFalse(payload.contains("reviewed summary"))
+                XCTAssertEqual(session.pendingHandoff.sourceItemID, cutoff)
+            }
+        }
+
+        /// A failed native resume leaves a staged transcript that the handover can replace. A fork's
+        /// staged context looks similar but is not in this transcript, so it must survive.
+        func testAutomaticSwitchReplacesResumeRecoveryButNotForkContext() async throws {
+            for isRecovery in [true, false] {
+                try await withFixture { fixture in
+                    let vm = fixture.viewModel, session = fixture.sourceSession
+                    vm.test_setAgentSessionSaver { _, _, _ in fixture.rootURL.appendingPathComponent("recovery.json") }
+                    session.permissionProfile = .mcpSafeDefaults
+                    if isRecovery {
+                        let preparation = try XCTUnwrap(vm.handoffRuntime.prepareRecovery(
+                            for: session, sourceTabName: "Source", transcriptXML: "<transcript>recovered</transcript>"
+                        ))
+                        XCTAssertNotNil(vm.handoffRuntime.stageRecovery(preparation, initialThreadContextBlock: nil))
+                    } else {
+                        session.pendingHandoff = .init(payload: "<forked_session>context</forked_session>", createdAt: Date())
+                    }
+                    let staged = session.pendingHandoff
+                    let outcome = try await automaticSwitch(fixture, to: .openCode)
+                    if isRecovery {
+                        guard case let .accepted(receipt) = outcome else { return XCTFail("\(outcome)") }
+                        XCTAssertEqual(receipt.providerSwitch?.handover, "history")
+                        XCTAssertEqual(session.pendingHandoff.providerSwitchDelivery, .ready)
+                        XCTAssertEqual(session.pendingHandoff.payload?.contains("restarted after a native resume failed"), false)
+                    } else {
+                        guard case .switchRefused("provider_switch_blocked", _, _) = outcome else { return XCTFail("\(outcome)") }
+                        XCTAssertEqual(session.pendingHandoff, staged)
+                    }
+                }
+            }
+        }
+
+        /// The reviewed switch shares this rollback, and it does not stop for MCP control changes.
+        func testSwitchRollbackKeepsAPermissionProfileThatChangedDuringTheSwitch() async throws {
+            for change in ["none", "ended", "replaced"] {
+                try await withFixture { fixture in
+                    let vm = fixture.viewModel, session = fixture.sourceSession
+                    var saves = 0
+                    vm.test_setAgentSessionSaver { _, _, _ in
+                        saves += 1
+                        return fixture.rootURL.appendingPathComponent("rollback.json")
+                    }
+                    session.selectedAgent = .claudeCode
+                    session.permissionProfile = .providerOverride(.claude(.requireApproval))
+                    let context = try await vm.mcpActivateControlContext(
+                        forTabID: session.tabID, sessionID: XCTUnwrap(session.activeAgentSessionID), originatingConnectionID: nil
+                    )
+                    let captured = session.permissionProfile
+                    vm.test_providerSwitchBeforeSave = { session in
+                        if change != "none" {
+                            XCTAssertNotNil(vm.mcpRuntime.detachControlContext(
+                                session: session, expectedContext: context, approvalStore: vm.applyEditsApprovalStore,
+                                cleanupRegistration: false, requireInactive: false, publishChanges: true
+                            ))
+                        }
+                        if change == "replaced" {
+                            session.mcpControlContext = context
+                            session.permissionProfile = .providerOverride(.openCode(.fullAccess))
+                        }
+                        session.isInstallingHandoffWorktreeBindings = true
+                    }
+                    defer { session.isInstallingHandoffWorktreeBindings = false }
+                    await vm.openProviderSwitchPreview(agent: .openCode, model: "unknown-window", tabID: session.tabID)
+                    let applied = try await vm.applyProviderSwitch(XCTUnwrap(vm.providerSwitchPreview?.id))
+                    XCTAssertFalse(applied, change)
+                    XCTAssertEqual(saves, 0, "The save must fail before writing")
+                    XCTAssertEqual(session.selectedAgent, .claudeCode, change)
+                    let policy = vm.providerBindingService.permissionProfileForMCPActivation(isSubagent: true, provider: .claude)
+                    XCTAssertEqual(session.permissionProfile, change == "none" ? captured : change == "ended" ? .userConfigured : policy, change)
+                    session.isInstallingHandoffWorktreeBindings = false
+                    if session.mcpControlContext != nil {
+                        await vm.mcpDeactivateControlContext(sessionID: context.sessionID, cleanupSessionStore: true)
+                    }
+                }
             }
         }
 

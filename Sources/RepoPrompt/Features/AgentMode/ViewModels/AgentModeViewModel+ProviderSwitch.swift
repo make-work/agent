@@ -1057,10 +1057,10 @@ extension AgentModeViewModel {
                 presentFailure: presentFailure, beforeSave: beforeSave
             )
             switch result {
-            case .applied:
+            case .saved(isCurrent: true):
                 if providerSwitchPreview?.matches(session) == true, providerSwitchPreview?.binding == preview.binding { providerSwitchPreview = nil }
                 return true
-            case .refused, .failed:
+            case .refused, .rolledBack, .saved, .unconfirmed:
                 return false
             }
         }

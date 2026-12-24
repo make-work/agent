@@ -45,6 +45,13 @@ enum SessionAdminLifecycleOutcome: Equatable {
     case invalid(String)
 }
 
+/// What `setModel` would do to a session, as far as can be told without loading it.
+enum SessionAdminModelEffect: Equatable {
+    case sameAgent
+    case switchesAgent(from: String)
+    case unknown
+}
+
 /// Keeps a prepared runtime alive through the final authorization region and durable receipt.
 /// It is a lifetime hold only, never permission to mutate the session.
 @MainActor
@@ -93,6 +100,8 @@ protocol SessionAdminStructureHost: AnyObject {
         modelID: String,
         isStillAuthorized: @escaping @MainActor () -> Bool
     ) async -> SessionAdminLifecycleOutcome
+    /// Read-only, for previews and approval cards.
+    func setModelEffect(sessionID: UUID, modelID: String) -> SessionAdminModelEffect
     func setEffort(
         sessionID: UUID,
         effort: String,
@@ -106,6 +115,10 @@ protocol SessionAdminStructureHost: AnyObject {
 }
 
 extension SessionAdminStructureHost {
+    func setModelEffect(sessionID _: UUID, modelID _: String) -> SessionAdminModelEffect {
+        .unknown
+    }
+
     func prepareOrganizationalPlacement(
         sessionID _: UUID, isStillAuthorized: @escaping @MainActor () -> Bool
     ) async throws -> SessionAdminPlacementPreparation {

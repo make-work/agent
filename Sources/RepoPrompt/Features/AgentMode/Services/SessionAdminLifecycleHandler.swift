@@ -1,5 +1,6 @@
 import Foundation
 import MCP
+import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 
 /// `set_model`, `set_effort` (scope `control`) and `fork` (scope `spawn`).
@@ -34,6 +35,24 @@ final class SessionAdminLifecycleHandler: AgentSessionAdministrationOperationHan
     init(context: SessionAdminHandlerContext, host: any SessionAdminStructureHost) {
         self.context = context
         self.host = host
+    }
+
+    func confirmationItems(
+        for request: AgentSessionAdministrationRequest, scope _: DomainDelegationScopeRecord
+    ) -> [BatchConfirmationItem] {
+        request.targetSessionIDs.map { sessionID in
+            var effect = request.operation.rawValue
+            if request.operation == .adminSetModel, let modelID = request.arguments["model_id"]?.stringValue {
+                // Caller text on the user's approval card: one short line.
+                let model = modelID.split(whereSeparator: \.isNewline).joined(separator: " ").prefix(120)
+                effect = switch host.setModelEffect(sessionID: sessionID, modelID: modelID) {
+                case .sameAgent: "Set model to \(model); same thread"
+                case let .switchesAgent(from): "Switch from \(from) to \(model); new thread + handover"
+                case .unknown: "Set model to \(model); session not loaded, so if this changes agent: new thread + handover"
+                }
+            }
+            return BatchConfirmationItem(sessionID: sessionID, title: sessionID.uuidString, effect: effect)
+        }
     }
 
     func preflight(_ batch: AgentSessionAdministrationAuthorizedBatch) throws -> Value? {

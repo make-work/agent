@@ -444,8 +444,11 @@ final class AgentSessionLinkToolServiceTests: XCTestCase {
                 "session_id": id, "affected": .array([id]), "retryable": .bool(false)
             ]
             expected["next_call"] = next
-            let actual = try await reply(.switchRefused(code: code, detail: "why"))
-            XCTAssertEqual(actual, expected)
+            for retryable in [false, true] {
+                expected["retryable"] = .bool(retryable)
+                let actual = try await reply(.switchRefused(code: code, detail: "why", retryable: retryable))
+                XCTAssertEqual(actual, expected)
+            }
         }
     }
 

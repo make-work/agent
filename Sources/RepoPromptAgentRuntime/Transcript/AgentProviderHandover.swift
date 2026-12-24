@@ -83,11 +83,17 @@ package enum AgentProviderHandover {
         package var turnIndices: [Int] {
             turns.map(\.index)
         }
+
+        /// False when only switch notices remain: a new thread learns nothing from those.
+        package var hasHistory: Bool {
+            turns.contains { !$0.isSwitchNotice }
+        }
     }
 
     fileprivate struct Turn {
         let index: Int
         let settled: Bool
+        let isSwitchNotice: Bool
         let elements: [String]
         let hasTools: Bool
         let hasImages: Bool
@@ -352,7 +358,13 @@ package enum AgentProviderHandover {
         }.map(\.element.1)
         let images = !(turn.request?.attachments.isEmpty ?? true) || activities.contains { !$0.attachments.isEmpty }
         if images { elements.append(imageMarker) }
-        return Turn(index: index, settled: isSettled(turn), elements: elements, hasTools: hasTools, hasImages: images)
+        let isSwitchNotice = turn.request == nil && representedTexts.isEmpty
+            && activities.allSatisfy { $0.recoveryDiagnostic?.reason == "providerSwitch" }
+            && (summary?.normalizedRecoveryDiagnostics ?? []).allSatisfy { $0.reason == "providerSwitch" }
+        return Turn(
+            index: index, settled: isSettled(turn), isSwitchNotice: isSwitchNotice,
+            elements: elements, hasTools: hasTools, hasImages: images
+        )
     }
 
     private static func userMessage(_ text: String, origin: AgentUserInputOrigin?, attribution: AgentCrossSessionAttribution?, external: AgentExternalInputMetadata?) throws -> String {

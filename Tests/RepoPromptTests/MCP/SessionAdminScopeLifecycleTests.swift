@@ -10143,6 +10143,100 @@ final class SessionAdminInventoryReadTests: XCTestCase {
 
     /// No window shows this session: the switch must run on its own prepared host.
     func testSetModelSwitchesProviderOfASavedSessionThatIsNotOpen() async throws {
+        try await withSavedSwitchWorkspace { fixture in
+            let window = fixture.window, vm = window.agentModeViewModel
+            let visibleID = try XCTUnwrap(fixture.visible.activeAgentSessionID)
+            let targetID = try XCTUnwrap(fixture.saved.activeAgentSessionID)
+            let windowCount = WindowState.windowCounter
+            let modelID = fixture.modelID
+
+            let host = SessionAdminWindowsStructureHost()
+            try await assertSetModelPreviewsAndCards(
+                host, open: visibleID, saved: targetID, workspace: fixture.workspace.id, modelID: modelID
+            )
+            XCTAssertEqual(vm.sessions[fixture.visible.id]?.selectedAgent, .claudeCode)
+            XCTAssertNil(vm.sessions[fixture.saved.id])
+            let lost = await host.setModel(sessionID: targetID, modelID: modelID, isStillAuthorized: { false })
+            if case .applied = lost { XCTFail("A lost scope must refuse") }
+            var ownedHostChecks = 0
+            let outcome = await host.setModel(sessionID: targetID, modelID: modelID, isStillAuthorized: {
+                if let command = try? SessionAdminWindows.command(for: targetID), let executable = command.writer.scope.executableHost {
+                    ownedHostChecks += 1
+                    XCTAssertEqual(executable.route.identity.kind, .independent)
+                    XCTAssertTrue(executable.workspaceActivation?.owns(scope: command.writer.scope, route: executable.route) == true)
+                }
+                return true
+            })
+            guard case let .applied(changed, fields) = outcome else { throw SessionAdminHostError.invalid("\(outcome)") }
+            XCTAssertTrue(changed)
+            XCTAssertGreaterThan(ownedHostChecks, 0)
+            XCTAssertEqual(fields["handover"], "history")
+            XCTAssertEqual(fields["persistence"], "saved")
+            XCTAssertEqual(WindowState.windowCounter, windowCount)
+            XCTAssertEqual(window.promptManager.activeComposeTabID, fixture.visible.id)
+            XCTAssertNil(vm.sessions[fixture.saved.id])
+            let saved = try await AgentSessionDataService.shared.loadAgentSession(id: targetID, for: fixture.workspace)
+            XCTAssertEqual(saved?.agentKind, AgentProviderKind.codexExec.rawValue)
+        }
+    }
+
+    /// Losing the workspace leaves the writer valid, so only the commit notices. Before staging,
+    /// nothing was saved and the reply must not mention a failed save. During the save, the switch
+    /// is on disk and the reply must say so.
+    func testSetModelReportsWhatWasSavedWhenTheHostLosesItsWorkspace() async throws {
+        for isDuringSave in [false, true] {
+            try await withSavedSwitchWorkspace { fixture in
+                let vm = fixture.window.agentModeViewModel
+                let session = try XCTUnwrap(vm.sessions[fixture.visible.id])
+                let activation = try XCTUnwrap(vm.runtimeHost.workspaceActivation)
+                var saves = 0, fences = 0
+                vm.test_setAgentSessionSaver { _, _, _ in
+                    saves += 1
+                    if isDuringSave { await activation.release() }
+                    return URL(fileURLWithPath: "/dev/null")
+                }
+                let agent = session.selectedAgent, rows = session.items.map(\.id)
+                let link = vm.linkExecutionRuntime
+                let endpoint = try XCTUnwrap(link.agentSessionLinkObserverEndpoint(tabID: fixture.visible.id))
+                let outcome = try await link.agentSessionLinkPerformSetModel(
+                    to: XCTUnwrap(link.agentSessionLinkRuntimeCandidate(for: endpoint, displayName: "Visible")),
+                    modelID: fixture.modelID,
+                    liveness: { .init(observerEndpointIsLive: true, targetEndpointIsLive: true, targetWindowIsClosing: false) },
+                    availability: { .init(codexAvailable: true) },
+                    reauthorize: {
+                        fences += 1
+                        if fences == 2, !isDuringSave { await activation.release() }
+                        return .committed
+                    }
+                )
+                XCTAssertEqual(fences, 2)
+                if isDuringSave {
+                    guard case let .accepted(receipt) = outcome else { return XCTFail("\(outcome)") }
+                    XCTAssertEqual(receipt.providerSwitch, .init(handover: "history", isSaved: true))
+                    XCTAssertEqual(session.selectedAgent, .codexExec)
+                } else {
+                    guard case .blocked(.endpointInvalidated) = outcome else { return XCTFail("\(outcome)") }
+                    XCTAssertEqual(session.selectedAgent, agent)
+                    XCTAssertEqual(session.items.map(\.id), rows)
+                }
+                XCTAssertEqual(saves, isDuringSave ? 1 : 0)
+                XCTAssertNil(vm.providerSwitchMutation)
+                XCTAssertNil(session.activeComposerSubmitAttempt)
+            }
+        }
+    }
+
+    private struct SavedSwitchWorkspace {
+        let window: WindowState
+        let workspace: WorkspaceModel
+        /// Loaded in the window; `saved` exists only on disk.
+        let visible: ComposeTabState
+        let saved: ComposeTabState
+        /// Another provider's model.
+        let modelID: String
+    }
+
+    private func withSavedSwitchWorkspace(_ body: (SavedSwitchWorkspace) async throws -> Void) async throws {
         try await MCPSharedServerTestLease.shared.withLease { _ in
             let catalog = AgentModelCatalogRuntime.shared
             let visibleID = UUID(), targetID = UUID()
@@ -10189,38 +10283,75 @@ final class SessionAdminInventoryReadTests: XCTestCase {
                     XCTAssertTrue(opened.didSwitch)
                     _ = await vm.ensureSessionReady(tabID: visibleTab.id, expectedWorkspaceID: canonical.id)
                     WindowStatesManager.shared.attachAgentSessionLinkBridge()
-                    let windowCount = WindowState.windowCounter
                     let option = try XCTUnwrap(AgentModelCatalog.options(for: .codexExec, availability: .init()).first)
                     let modelID = AgentModelSelectionID(agentRaw: AgentProviderKind.codexExec.rawValue, modelRaw: option.rawValue).rawValue
-
-                    let host = SessionAdminWindowsStructureHost()
-                    let lost = await host.setModel(sessionID: targetID, modelID: modelID, isStillAuthorized: { false })
-                    if case .applied = lost { XCTFail("A lost scope must refuse") }
-                    var ownedHostChecks = 0
-                    let outcome = await host.setModel(sessionID: targetID, modelID: modelID, isStillAuthorized: {
-                        if let command = try? SessionAdminWindows.command(for: targetID), let executable = command.writer.scope.executableHost {
-                            ownedHostChecks += 1
-                            XCTAssertEqual(executable.route.identity.kind, .independent)
-                            XCTAssertTrue(executable.workspaceActivation?.owns(scope: command.writer.scope, route: executable.route) == true)
-                        }
-                        return true
-                    })
-                    guard case let .applied(changed, fields) = outcome else { throw SessionAdminHostError.invalid("\(outcome)") }
-                    XCTAssertTrue(changed)
-                    XCTAssertGreaterThan(ownedHostChecks, 0)
-                    XCTAssertEqual(fields["handover"], "history")
-                    XCTAssertEqual(fields["persistence"], "saved")
-                    XCTAssertEqual(WindowState.windowCounter, windowCount)
-                    XCTAssertEqual(window.promptManager.activeComposeTabID, visibleTab.id)
-                    XCTAssertNil(vm.sessions[savedTab.id])
-                    let saved = try await AgentSessionDataService.shared.loadAgentSession(id: targetID, for: canonical)
-                    XCTAssertEqual(saved?.agentKind, AgentProviderKind.codexExec.rawValue)
+                    try await body(.init(window: window, workspace: canonical, visible: visibleTab, saved: savedTab, modelID: modelID))
                 } catch {
                     await cleanup()
                     throw error
                 }
                 await cleanup()
             }
+        }
+    }
+
+    /// Runs the production front door, handler and host over real sessions; only scope membership
+    /// is supplied. Neither a preview nor an approval card may change or load a session.
+    private func assertSetModelPreviewsAndCards(
+        _ host: SessionAdminWindowsStructureHost, open: UUID, saved: UUID, workspace: UUID, modelID: String
+    ) async throws {
+        typealias Organizing = SessionAdminOrganizingOperationTests
+        let overseer = UUID(), callerTab = UUID()
+        let provenance = SessionAdminStructureTests.Provenance()
+        let inventoryProvenance = SessionAdminScopeLifecycleTests.FakeProvenance()
+        let organizer = Organizing.FakeOrganizer()
+        for (id, parent) in [(overseer, nil), (open, overseer), (saved, overseer)] as [(UUID, UUID?)] {
+            provenance.add(id, parent: parent, workspace: workspace)
+            inventoryProvenance.add(id, parent: parent, workspace: workspace)
+            organizer.add(id, workspace: workspace, name: "Member")
+        }
+        let runtime = DelegationScopeRuntime(persistenceMode: .ephemeral, notifyCatalogChanged: { _ in })
+        let projector = SpawnProvenanceDelegationMembershipProjector(source: provenance)
+        let links = Organizing.FakeLinks()
+        let frontDoor = AgentSessionAdministrationFrontDoor(
+            core: AgentSessionAdministrationCore(scopes: runtime, projector: projector), scopes: runtime, projector: projector,
+            inventory: Organizing.FakeInventory(organizer: organizer, provenance: inventoryProvenance, links: links, now: Date()),
+            liveBoundSession: { $0 == callerTab ? overseer : nil }
+        )
+        frontDoor.registerStructureHandlers(
+            scopes: runtime, worktreeOwnership: WorktreeOwnershipStore(), projector: projector,
+            structureHost: host, worktreeHost: SessionAdminStructureTests.WorktreeHost()
+        )
+        let request = try runtime.requestScope(
+            requesterSessionID: overseer, requesterTabID: nil, kind: .tree(rootSessionID: overseer),
+            capabilities: DomainDelegationScopeCapability.manageTreePreset, guardrails: .init(bulkConfirmationThreshold: 1),
+            reason: nil, idempotencyKey: nil
+        ).get()
+        _ = try runtime.approve(requestID: request.id).get()
+        func perform(_ modelID: String, preview: Bool) async throws -> AgentSessionAdministrationOutcome {
+            try await frontDoor.perform(.init(
+                operation: .adminSetModel, caller: .agentSession(overseer), callerTabID: callerTab, targetSessionIDs: [open, saved],
+                idempotencyKey: preview ? nil : "card", preview: preview, arguments: ["model_id": .string(modelID)]
+            ))
+        }
+        for (id, openEffect) in [
+            (modelID, "Switch from \(AgentProviderKind.claudeCode.displayName) to \(modelID); new thread + handover"),
+            ("claudeCode:opus", "Set model to claudeCode:opus; same thread")
+        ] {
+            let expected = [
+                open: openEffect,
+                saved: "Set model to \(id); session not loaded, so if this changes agent: new thread + handover"
+            ]
+            guard case let .completed(reply) = try await perform(id, preview: true) else { return XCTFail("\(id): preview must complete") }
+            XCTAssertEqual(reply.objectValue?["requires_confirmation"], .bool(true))
+            let rows = reply.objectValue?["items"]?.arrayValue?.compactMap(\.objectValue) ?? []
+            XCTAssertEqual(rows.count, 2)
+            for (session, effect) in expected {
+                XCTAssertEqual(rows.first { $0["session_id"] == .string(session.uuidString) }?["effect"], .string(effect))
+            }
+            guard id == modelID else { continue }
+            guard case let .pendingConfirmation(card, _) = try await perform(id, preview: false) else { return XCTFail("Two targets over one need a card") }
+            XCTAssertEqual(Dictionary(uniqueKeysWithValues: card.items.map { ($0.sessionID, $0.effect) }), expected)
         }
     }
 

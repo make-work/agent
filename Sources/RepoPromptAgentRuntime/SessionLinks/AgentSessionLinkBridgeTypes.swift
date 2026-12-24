@@ -46,7 +46,7 @@ package enum AgentSessionLinkModelOutcome: Equatable {
     case invalid(String)
     case refused(code: String, detail: String, alternatives: [String])
     /// A request for another agent's model that left the session on its current thread.
-    case switchRefused(code: String, detail: String)
+    case switchRefused(code: String, detail: String, retryable: Bool = false)
 }
 
 /// Counts only the parent's authority-active outbound inventory captured at the source snapshot.

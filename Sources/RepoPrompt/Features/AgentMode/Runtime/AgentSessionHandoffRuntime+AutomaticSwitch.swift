@@ -17,6 +17,12 @@ extension AgentSessionHandoffRuntime {
         let owner = command.writer.scope
         guard owner === scope, let links = owner.linkExecution else { return .blocked(.endpointHost) }
         if let refusal = recheck() ?? switchRefusal(session, to: selection.agent, ownsClaim: false) { return refusal }
+        if providerSwitchMutation != nil {
+            return notIdle(
+                session, ownsClaim: false, retryable: true,
+                detail: "Nothing changed. Another session is switching provider. Retry once it finishes."
+            )
+        }
         guard let target = owner.submissions.programmaticTarget(command),
               case let .claimed(claim) = owner.submissions.claim(
                   .init(id: UUID(), target: target, inputRevision: 0, noticeRevision: 0, rawDraftSnapshot: session.draftText),
@@ -24,11 +30,12 @@ extension AgentSessionHandoffRuntime {
               ) else { return .blocked(.targetNotIdle) }
         guard let mutation = beginProviderSwitchMutation(command: command, previewID: claim.attempt.id) else {
             owner.submissions.release(claim)
-            return .blocked(.targetNotIdle)
+            return .blocked(.endpointInvalidated)
         }
-        func finish() {
+        func finish(_ outcome: AgentSessionLinkModelOutcome) -> AgentSessionLinkModelOutcome {
             endProviderSwitchMutation(mutation.id)
             owner.submissions.release(claim)
+            return outcome
         }
 
         let source = SwitchSource(session)
@@ -36,92 +43,84 @@ extension AgentSessionHandoffRuntime {
             recheck() ?? switchRefusal(session, to: selection.agent, ownsClaim: true)
                 ?? (source == SwitchSource(session) && owner.submissions.isCurrent(claim) ? nil : .blocked(.targetNotIdle))
         }
+        /// Checked after each suspension before detach, so a cancelled or superseded switch is not
+        /// reported as whatever error its interrupted step returned.
+        func interruption() -> AgentSessionLinkModelOutcome? {
+            Task.isCancelled ? .blocked(.endpointInvalidated) : refusal()
+        }
         let sourceName = "\(session.selectedAgent.displayName) / \(links.commands.modelDisplayName(session))"
+        let prepared = await automaticHandover(to: selection, command: command, links: links)
+        if let interruption = interruption() { return finish(interruption) }
         let handover: AutomaticHandover
-        switch await automaticHandover(to: selection, command: command, links: links) {
+        switch prepared {
         case let .success(value): handover = value
-        case let .failure(failure):
-            finish()
-            return .switchRefused(code: failure.code, detail: failure.detail)
+        case let .failure(failure): return finish(.switchRefused(code: failure.code, detail: failure.detail))
         }
         let isIdle = await Self.awaitProviderSwitchDeadline {
             do { try await AgentSessionWorktreeRuntime.requireIdleProvider(session) } catch { return false }
             return true
         } ?? false
+        if let interruption = interruption() { return finish(interruption) }
         // The session already reads as sendable here, so waiting for that would return at once.
         guard isIdle else {
-            finish()
-            return .switchRefused(
+            return finish(.switchRefused(
                 code: Self.switchBlockedCode,
                 detail: "The current provider has not confirmed it is idle. Nothing changed. Read the session before trying again."
-            )
+            ))
         }
         let authorization = await reauthorize()
-        guard authorization == .committed, !Task.isCancelled else {
-            finish()
-            return .blocked(authorization == .committed ? .endpointInvalidated : authorization.refusal)
-        }
-        if let refusal = refusal() {
-            finish()
-            return refusal
-        }
+        guard authorization == .committed else { return finish(.blocked(authorization.refusal)) }
+        if let interruption = interruption() { return finish(interruption) }
         let rollback = ProviderSwitchRollback(session)
         guard let retire = detachProviderForSwitch(claim: claim, mutationID: mutation.id, retirementOverride: nil) else {
-            finish()
-            return .blocked(.endpointInvalidated)
+            return finish(.blocked(.endpointInvalidated))
         }
         // The old provider is gone now. Cancelling the caller must not abandon the rest.
         return await owner.retainMessageEffect(for: session) { [self] in
+            defer { owner.mcp.handleObservedMCPStateChange(for: session) }
             _ = await Self.awaitProviderSwitchDeadline { await retire()
                 return true
             }
             // Retirement can take long enough for the grant to be revoked. A refusal here keeps the
             // saved thread IDs, so the next turn resumes the original thread.
             let authorization = await reauthorize()
-            var outcome = authorization == .committed ? refusal() : .blocked(authorization.refusal)
-            if outcome == nil {
-                let destinationName = AgentModelCatalog.displayName(
-                    for: selection.storedModelRaw, agentKind: selection.agent,
-                    availability: links.commands.modelAvailability() ?? .none, includeEffortSuffix: false
-                )
-                var failure: String?
-                let result = await commitProviderSwitch(
-                    .replace(.init(
-                        agent: selection.agent, model: selection.storedModelRaw, payload: handover.payload,
-                        cutoff: handover.cutoff, parameters: nil, reasoningEffortRaw: selection.reasoningEffortRaw
-                    )),
-                    claim: claim, mutationID: mutation.id, rollback: rollback,
-                    message: "Provider changed from \(sourceName) to \(selection.agent.displayName) / \(destinationName); handover: \(handover.label).",
-                    // Already reported to the caller; the transcript needs no second error row.
-                    presentFailure: { failure = $0
-                        return true
-                    }, beforeSave: nil
-                )
-                outcome = switchOutcome(result, selection: selection, session: session, handover: handover, failure: failure)
-            }
-            finish()
-            owner.mcp.handleObservedMCPStateChange(for: session)
-            return outcome ?? .blocked(.endpointInvalidated)
+            guard authorization == .committed else { return finish(.blocked(authorization.refusal)) }
+            if let refusal = refusal() { return finish(refusal) }
+            let destinationName = AgentModelCatalog.displayName(
+                for: selection.storedModelRaw, agentKind: selection.agent,
+                availability: links.commands.modelAvailability() ?? .none, includeEffortSuffix: false
+            )
+            let result = await commitProviderSwitch(
+                .replace(.init(
+                    agent: selection.agent, model: selection.storedModelRaw, payload: handover.payload,
+                    cutoff: handover.cutoff, parameters: nil, reasoningEffortRaw: selection.reasoningEffortRaw
+                )),
+                claim: claim, mutationID: mutation.id, rollback: rollback,
+                message: "Provider changed from \(sourceName) to \(selection.agent.displayName) / \(destinationName); handover: \(handover.label).",
+                // The result reports it to the caller; the transcript needs no second error row.
+                presentFailure: { _ in true }, beforeSave: nil
+            )
+            return finish(Self.switchOutcome(result, selection: selection, handover: handover))
         }.value
     }
 
-    /// A failed commit leaves the session on whichever side is true: rolled back, or on the
-    /// destination because the write may have landed.
-    private func switchOutcome(
-        _ result: ProviderSwitchCommitResult, selection: AgentModelCatalogRuntime.Selection,
-        session: AgentTabSession, handover: AutomaticHandover, failure: String?
+    private static func switchOutcome(
+        _ result: ProviderSwitchCommitResult, selection: AgentModelCatalogRuntime.Selection, handover: AutomaticHandover
     ) -> AgentSessionLinkModelOutcome {
-        var isSaved = false
-        if case .applied = result { isSaved = true }
-        guard isSaved || session.selectedAgent == selection.agent else {
+        let isSaved: Bool
+        switch result {
+        case .refused: return .blocked(.endpointInvalidated)
+        case let .rolledBack(message):
             return .switchRefused(
                 code: AgentSessionLinkSendFailure.persistenceFailed.rawValue,
-                detail: "The switch could not be saved, so the original provider and thread were restored. " + (failure ?? "")
+                detail: "The switch could not be saved, so the original provider and thread were restored. \(message)"
             )
+        case .saved: isSaved = true
+        case .unconfirmed: isSaved = false
         }
         return .accepted(.init(
-            modelID: selection.id.rawValue, modelRaw: session.selectedModelRaw,
-            reasoningEffortRaw: session.selectedReasoningEffortRaw, changed: true,
+            modelID: selection.id.rawValue, modelRaw: selection.storedModelRaw,
+            reasoningEffortRaw: selection.reasoningEffortRaw, changed: true,
             providerSwitch: .init(handover: handover.mode?.rawValue, isSaved: isSaved)
         ))
     }
@@ -136,32 +135,56 @@ extension AgentSessionHandoffRuntime {
         switch providerSwitchTransitionAdmission(session, ownsComposerClaim: ownsClaim) {
         case .clear: break
         case let .forceable(cause):
-            // Some of these (a parked compaction note, a resume transfer) leave the session sendable,
-            // so telling the caller to wait for that would return at once and loop.
-            let readiness = AgentSessionLinkDeliveryReadiness.evaluate(
-                snapshot: AgentSessionLinkExecutionRuntime.agentSessionLinkDeliveryReadinessSnapshot(
-                    session: session, endpointMatchesGrant: true, isClosing: false, ignoresComposerSubmissionInFlight: ownsClaim
-                )
-            )
-            guard readiness == .ready else { return .blocked(.targetNotIdle) }
-            return .switchRefused(
-                code: Self.switchBlockedCode,
+            return notIdle(
+                session, ownsClaim: ownsClaim,
                 detail: "Nothing changed. Blocked by: \(cause.message(provider: session.selectedAgent.displayName))"
             )
         case let .hard(message): return .switchRefused(code: Self.switchBlockedCode, detail: "Nothing changed. Blocked by: \(message)")
         }
         guard let host = scope?.executableHost else { return .blocked(.endpointHost) }
-        let levels = host.providerBindingService.preferences
-        let current = levels.effectivePermissionLevel(for: session.selectedAgent, profile: session.permissionProfile)
-        let next = levels.effectivePermissionLevel(for: agent, profile: host.permissionProfile(for: session, switchingTo: agent))
-        // Only these two boundaries mean the same thing for every provider: Full Access, and Codex's
-        // read-only sandbox, which no other provider offers.
-        guard next.isWarning && !current.isWarning || current == .codex(.readOnly) else { return nil }
-        return .switchRefused(
-            code: Self.switchBlockedCode,
-            detail: "\(agent.displayName) is set to \(next.displayName), which would widen this session's "
-                + "\(current.displayName) access. Only the user can switch it in RepoPrompt."
+        return accessRefusal(session, to: agent, host: host)
+    }
+
+    private func accessRefusal(
+        _ session: AgentTabSession, to agent: AgentProviderKind, host: AgentSessionRuntimeHost
+    ) -> AgentSessionLinkModelOutcome? {
+        let bindings = host.providerBindingService
+        func subagentProfile(_ agent: AgentProviderKind) -> AgentProviderPermissionProfile {
+            bindings.permissionProfileForMCPActivation(isSubagent: true, provider: agent.providerBindingID)
+        }
+        var policies = [(session.permissionProfile, host.permissionProfile(for: session, switchingTo: agent))]
+        if !AgentModeViewModel.isMCPResidentAppOwned(session) {
+            // MCP control can end, or resume on a later steer, and swap which policy applies. Neither
+            // moment asks again, so the switch must be safe under both.
+            policies += [(.userConfigured, .userConfigured), (subagentProfile(session.selectedAgent), subagentProfile(agent))]
+        }
+        for (source, destination) in policies {
+            let current = bindings.preferences.effectivePermissionLevel(for: session.selectedAgent, profile: source)
+            let next = bindings.preferences.effectivePermissionLevel(for: agent, profile: destination)
+            // Only these two boundaries mean the same thing for every provider: Full Access, and
+            // Codex's read-only sandbox, which no other provider offers.
+            guard next.isWarning && !current.isWarning || current == .codex(.readOnly) else { continue }
+            return .switchRefused(
+                code: Self.switchBlockedCode,
+                detail: "\(agent.displayName) is set to \(next.displayName)\(destination == .userConfigured ? "" : " for sub-agents"), "
+                    + "which would widen this session's \(current.displayName) access. Only the user can switch it in RepoPrompt."
+            )
+        }
+        return nil
+    }
+
+    /// `target_not_idle` advises waiting until the session is sendable. When it already is, that
+    /// returns at once and the caller loops, so report the block itself instead.
+    private func notIdle(
+        _ session: AgentTabSession, ownsClaim: Bool, retryable: Bool = false, detail: String
+    ) -> AgentSessionLinkModelOutcome {
+        let readiness = AgentSessionLinkDeliveryReadiness.evaluate(
+            snapshot: AgentSessionLinkExecutionRuntime.agentSessionLinkDeliveryReadinessSnapshot(
+                session: session, endpointMatchesGrant: true, isClosing: false, ignoresComposerSubmissionInFlight: ownsClaim
+            )
         )
+        guard readiness == .ready else { return .blocked(.targetNotIdle) }
+        return .switchRefused(code: Self.switchBlockedCode, detail: detail, retryable: retryable)
     }
 
     /// Everything whose change while suspended would make the prepared handover or rollback stale.
@@ -174,6 +197,9 @@ extension AgentSessionHandoffRuntime {
         let itemsRevision: Int
         let handoff: AgentPendingHandoffState
         let cancellationGeneration: UUID
+        let permissionProfile: AgentProviderPermissionProfile
+        let controlGeneration: UInt64
+        let controlActivationID: UUID?
 
         @MainActor
         init(_ session: AgentTabSession) {
@@ -185,6 +211,9 @@ extension AgentSessionHandoffRuntime {
             itemsRevision = session.sourceItemsRevision
             handoff = session.pendingHandoff
             cancellationGeneration = session.stopState.cancellationGeneration
+            permissionProfile = session.permissionProfile
+            controlGeneration = session.mcpControlActivationGeneration
+            controlActivationID = session.mcpControlContext?.activationID
         }
     }
 
@@ -211,7 +240,7 @@ extension AgentSessionHandoffRuntime {
     }
 
     /// Full history when it fits, else the newest complete turns. The next message is unknown, so
-    /// reserve the largest one a link can carry, inside whatever context a first message adds.
+    /// reserve the largest one a link can deliver once escaped, inside whatever context a first message adds.
     private func automaticHandover(
         to selection: AgentModelCatalogRuntime.Selection, command: AgentSessionRuntimeStore.Command,
         links: AgentSessionLinkExecutionRuntime
@@ -227,7 +256,7 @@ extension AgentSessionHandoffRuntime {
         do {
             let reserve = String(
                 repeating: "x", // Whitespace alone would be trimmed away.
-                count: DomainAgentSessionLinkTextBudget.messageMaxBytes + AgentSessionLinkMessageEnvelope.framingMaxByteCount
+                count: AgentSessionLinkMessageEnvelope.renderedMaxBytes
             )
             let composed = try await links.commands.input.buildInitialThreadMessageIfNeeded(
                 session: session, initialMessage: reserve, assumeFreshProvider: true,
@@ -245,7 +274,7 @@ extension AgentSessionHandoffRuntime {
                 state: session.runState, originalSlot: session.pendingHandoff, stale: false,
                 source: source, reference: reference, budget: budget
             )
-            guard !carriers.projection.turnIndices.isEmpty else {
+            guard carriers.projection.hasHistory else {
                 return .success(.init(mode: nil, payload: nil, cutoff: nil))
             }
             guard let carrier = budget.fits(carriers.full) ? carriers.full : carriers.recent else {

@@ -183,7 +183,7 @@ extension AgentSessionLinkExecutionRuntime {
         )
     }
 
-    private static func otherAgent(in modelID: String, than session: TabSession) -> AgentProviderKind? {
+    static func otherAgent(in modelID: String, than session: TabSession) -> AgentProviderKind? {
         guard let id = AgentModelSelectionID.parse(modelID), id.rawValue == modelID,
               let agent = AgentProviderKind(rawValue: id.agentRaw), agent != session.selectedAgent else { return nil }
         return agent

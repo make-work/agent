@@ -282,13 +282,13 @@ struct AgentSessionLinkMCPToolService {
                 reply["hint"] = .string(Self.providerSwitchHint(providerSwitch))
             }
             return .object(reply)
-        case let .switchRefused(code, detail):
+        case let .switchRefused(code, detail, retryable):
             var reply: [String: Value] = [
                 "result": .string("not_applied"), "code": .string(code), "subreason": .string(code),
                 "detail": .string(detail), "session_id": .string(sessionID.uuidString),
-                "affected": .array([.string(sessionID.uuidString)]), "retryable": .bool(false)
+                "affected": .array([.string(sessionID.uuidString)]), "retryable": .bool(retryable)
             ]
-            // Another model can fix only a handover that is too large; the rest need a person.
+            // Another model can fix only a handover that is too large.
             if code == AgentSessionLinkSendFailure.providerHandoverDoesNotFit.rawValue {
                 reply["next_call"] = .object([
                     "tool": .string("agent_manage"),

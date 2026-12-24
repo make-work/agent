@@ -273,7 +273,7 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
     }
 
     private func switchCode(_ outcome: AgentSessionLinkModelOutcome) -> String? {
-        if case let .switchRefused(code, _) = outcome { return code }
+        if case let .switchRefused(code, _, _) = outcome { return code }
         return nil
     }
 
@@ -378,7 +378,7 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
             block(fixture.session)
             let before = SwitchState(fixture)
             let result = await setModel(fixture, modelID: modelID)
-            guard case let .switchRefused(actual, detail) = result else { return XCTFail("\(code): \(result)") }
+            guard case let .switchRefused(actual, detail, _) = result else { return XCTFail("\(code): \(result)") }
             XCTAssertEqual(actual, code)
             XCTAssertTrue(reason.isEmpty || detail.contains(reason), detail)
             XCTAssertEqual(SwitchState(fixture), before, code)
@@ -397,20 +397,14 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
             let fixture = try makeFixture()
             defer { fixture.session.saveDebounceTask?.cancel() }
             seedSwitchSource(fixture, agent: .codexExec)
-            let service = fixture.viewModel.providerBindingService
-            let policy = service.subagentPermissionPolicy()
-            let claude = service.providerSubagentPermissionLevel(for: .claude)
-            let codex = service.providerSubagentPermissionLevel(for: .codex)
-            defer {
-                service.setProviderSubagentPermissionLevel(claude, for: .claude)
-                service.setProviderSubagentPermissionLevel(codex, for: .codex)
-                service.setSubagentPermissionPolicy(policy)
-            }
-            service.setSubagentPermissionPolicy(.custom)
-            service.setProviderSubagentPermissionLevel(.claude(claudeLevel), for: .claude)
-            service.setProviderSubagentPermissionLevel(.codex(codexLevel), for: .codex)
+            let restore = pinPermissions(
+                fixture, direct: [.claude(.requireApproval), .codex(.autoReview)], subagent: [.claude(claudeLevel), .codex(codexLevel)]
+            )
+            defer { restore() }
             // The current profile never mentions Claude: only recomputing it reveals Full Access.
             fixture.session.permissionProfile = .providerOverride(.codex(codexLevel))
+            // Set only here: a nil value could not show that the switch dropped it.
+            fixture.session.pendingCodexComputerUseActivation = .init(id: UUID(), createdAt: Date())
             try installControlContext(fixture)
             let modelID = try advertisedClaudeModel()
             defer { AgentModelCatalogRuntime.shared.invalidate(.claudeCode) }
@@ -423,8 +417,188 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
             } else {
                 XCTAssertEqual(switchCode(result), "provider_switch_blocked", "\(label): \(result)")
                 XCTAssertEqual(SwitchState(fixture), before, label)
+                XCTAssertNotNil(fixture.session.pendingCodexComputerUseActivation, label)
             }
         }
+    }
+
+    /// Sets the user's own levels and the custom sub-agent levels, so developer defaults cannot
+    /// decide a result. The returned closure puts the previous values back.
+    private func pinPermissions(
+        _ fixture: Fixture, direct: [AgentProviderPermissionLevelID], subagent: [AgentProviderPermissionLevelID]
+    ) -> () -> Void {
+        let service = fixture.viewModel.providerBindingService
+        let policy = service.subagentPermissionPolicy()
+        let agents: [AgentProviderBindingID: AgentProviderKind] = [
+            .claude: .claudeCode, .codex: .codexExec, .antigravity: .antigravity
+        ]
+        let oldDirect = direct.compactMap { level in
+            agents[level.providerID].map { service.preferences.effectivePermissionLevel(for: $0, profile: .userConfigured) }
+        }
+        let oldSubagent = subagent.map { service.providerSubagentPermissionLevel(for: $0.providerID) }
+        XCTAssertEqual(oldDirect.count, direct.count, "Every pinned provider must be restorable")
+        service.setSubagentPermissionPolicy(.custom)
+        direct.forEach { service.setPermissionLevel($0) }
+        subagent.forEach { service.setProviderSubagentPermissionLevel($0, for: $0.providerID) }
+        return {
+            oldDirect.forEach { service.setPermissionLevel($0) }
+            oldSubagent.forEach { service.setProviderSubagentPermissionLevel($0, for: $0.providerID) }
+            service.setSubagentPermissionPolicy(policy)
+        }
+    }
+
+    /// Control is not persisted, but the origin that lets `agent_run.steer` reinstall it is. The
+    /// restored session must therefore be held to the sub-agent levels it is not using right now.
+    func testSetModelProviderSwitchHoldsARestoredChildToBothPolicies() async throws {
+        let restricted: [AgentProviderPermissionLevelID] = [.claude(.requireApproval), .codex(.autoReview)]
+        let cases: [(String, [AgentProviderPermissionLevelID], [AgentProviderPermissionLevelID], Bool, Bool)] = [
+            ("sub-agent levels widen", restricted, [.claude(.fullAccess), .codex(.readOnly)], true, false),
+            ("own levels widen", [.claude(.fullAccess), .codex(.autoReview)], restricted, true, false),
+            ("neither widens", restricted, restricted, true, true),
+            ("the user's own session never becomes a sub-agent", restricted, [.claude(.fullAccess), .codex(.readOnly)], false, true)
+        ]
+        for (label, direct, subagent, isChild, allowed) in cases {
+            for origin in isChild ? ["parent", "mcp", "controlled"] : ["user"] {
+                let fixture = try makeFixture()
+                defer { fixture.session.saveDebounceTask?.cancel() }
+                seedSwitchSource(fixture, agent: .codexExec)
+                fixture.session.permissionProfile = .userConfigured
+                if origin == "parent" { fixture.session.parentSessionID = UUID() }
+                if origin == "mcp" { fixture.session.isMCPOriginated = true }
+                let restore = pinPermissions(fixture, direct: direct, subagent: subagent)
+                defer { restore() }
+                if origin == "controlled" {
+                    fixture.session.permissionProfile = fixture.viewModel.providerBindingService
+                        .permissionProfileForMCPActivation(isSubagent: true, provider: .codex)
+                    try installControlContext(fixture)
+                }
+                let candidate = try XCTUnwrap(
+                    fixture.viewModel.linkExecutionRuntime.agentSessionLinkModelCandidate(for: fixture.candidate.domainEndpoint)
+                )
+                let before = SwitchState(fixture)
+                let result = try await fixture.viewModel.linkExecutionRuntime.agentSessionLinkPerformSetModel(
+                    to: candidate, modelID: advertisedClaudeModel(), liveness: { Self.liveLiveness },
+                    availability: { .init() }, reauthorize: { .committed }
+                )
+                if allowed {
+                    guard case .accepted = result else { return XCTFail("\(label), \(origin): \(result)") }
+                } else {
+                    guard case let .switchRefused(code, detail, _) = result else { return XCTFail("\(label), \(origin): \(result)") }
+                    XCTAssertEqual(code, "provider_switch_blocked")
+                    XCTAssertEqual(detail.contains("for sub-agents"), label == "sub-agent levels widen", detail)
+                    XCTAssertEqual(SwitchState(fixture), before, "\(label), \(origin)")
+                }
+            }
+        }
+    }
+
+    func testSetModelProviderSwitchComparesAccessForEveryProviderPair() async throws {
+        let cases: [(AgentProviderPermissionLevelID, AgentProviderPermissionLevelID, Bool)] = [
+            (.claude(.requireApproval), .codex(.fullAccess), false), (.claude(.fullAccess), .codex(.fullAccess), true),
+            (.claude(.fullAccess), .codex(.readOnly), true), (.claude(.requireApproval), .antigravity(.yolo), false),
+            (.claude(.requireApproval), .antigravity(.autoEdit), true), (.codex(.readOnly), .antigravity(.default), false),
+            (.codex(.fullAccess), .antigravity(.yolo), true), (.antigravity(.autoEdit), .codex(.fullAccess), false),
+            (.antigravity(.yolo), .claude(.fullAccess), true)
+        ]
+        let agents: [AgentProviderBindingID: AgentProviderKind] = [
+            .claude: .claudeCode, .codex: .codexExec, .antigravity: .antigravity
+        ]
+        for (source, destination, allowed) in cases {
+            let label = "\(source) to \(destination)"
+            let fixture = try makeFixture()
+            defer { fixture.session.saveDebounceTask?.cancel() }
+            let from = try XCTUnwrap(agents[source.providerID]), to = try XCTUnwrap(agents[destination.providerID])
+            seedSwitchSource(fixture, agent: from)
+            fixture.session.permissionProfile = .userConfigured
+            let restore = pinPermissions(fixture, direct: [source, destination], subagent: [])
+            defer { restore() }
+            let modelID = try to == .claudeCode ? advertisedClaudeModel() : advertiseModel("test-native", agent: to)
+            defer { AgentModelCatalogRuntime.shared.invalidate(to) }
+            let result = await fixture.viewModel.linkExecutionRuntime.agentSessionLinkPerformSetModel(
+                to: fixture.candidate, modelID: modelID, liveness: { Self.liveLiveness },
+                availability: { Self.everyAgent }, reauthorize: { .committed }
+            )
+            if allowed {
+                guard case .accepted = result else { return XCTFail("\(label): \(result)") }
+            } else {
+                XCTAssertEqual(switchCode(result), "provider_switch_blocked", "\(label): \(result)")
+            }
+            XCTAssertEqual(fixture.session.selectedAgent, allowed ? to : from, label)
+        }
+    }
+
+    /// Ending control resets the profile without replacing the writer, so nothing else notices.
+    func testSetModelProviderSwitchStopsWhenMCPControlEndsDuringRetirement() async throws {
+        let fixture = try makeFixture()
+        seedSwitchSource(fixture)
+        let restore = pinPermissions(
+            fixture, direct: [.claude(.requireApproval), .codex(.autoReview)], subagent: [.claude(.requireApproval), .codex(.autoReview)]
+        )
+        defer { restore() }
+        fixture.session.permissionProfile = .providerOverride(.claude(.requireApproval))
+        try installControlContext(fixture)
+        let modelID = advertiseModel(agent: .codexExec)
+        defer { AgentModelCatalogRuntime.shared.invalidate(.codexExec) }
+        var fences = 0
+        let result = await setModel(fixture, modelID: modelID, fence: {
+            fences += 1
+            if fences == 2 { self.endControl(fixture.viewModel, fixture.session) }
+            return .committed
+        })
+        guard case .blocked(.targetNotIdle) = result else { return XCTFail("\(result)") }
+        XCTAssertNil(fixture.session.mcpControlContext)
+        XCTAssertEqual(fixture.session.permissionProfile, .userConfigured, "The ended override must not come back")
+        XCTAssertEqual(fixture.session.selectedAgent, .claudeCode)
+        XCTAssertEqual(fixture.session.providerSessionID, "source-thread")
+        XCTAssertFalse(fixture.events.contains(.save))
+    }
+
+    private func endControl(_ viewModel: AgentModeViewModel, _ session: AgentModeViewModel.TabSession) {
+        guard let context = session.mcpControlContext else { return XCTFail("Fixture must be under MCP control") }
+        XCTAssertNotNil(viewModel.mcpRuntime.detachControlContext(
+            session: session, expectedContext: context, approvalStore: viewModel.applyEditsApprovalStore,
+            cleanupRegistration: false, requireInactive: false, publishChanges: true
+        ))
+    }
+
+    func testSetModelProviderSwitchTellsAnIdleSiblingWhyItMustWait() async throws {
+        let fixture = try makeFixture()
+        defer { fixture.session.saveDebounceTask?.cancel() }
+        seedSwitchSource(fixture)
+        let vm = fixture.viewModel
+        let siblingTab = UUID(), siblingID = UUID()
+        fixture.manager.workspaces[0].composeTabs.append(ComposeTabState(id: siblingTab))
+        fixture.manager.activeWorkspace = fixture.manager.workspaces[0]
+        let sibling = vm.session(for: siblingTab)
+        defer { sibling.saveDebounceTask?.cancel() }
+        sibling.selectedAgent = .claudeCode
+        sibling.permissionProfile = .mcpSafeDefaults
+        sibling.hasLoadedPersistedState = true
+        _ = try XCTUnwrap(vm.test_installPersistentSessionBinding(sessionID: siblingID, on: sibling, updateWorkspaceMetadata: true))
+        sibling.recordRestorationAuthoritative(.persistedPayloadApplied)
+        let candidate = try XCTUnwrap(vm.agentSessionLinkCandidate(
+            tabID: siblingTab, sessionID: siblingID, tabName: "Sibling", isWindowClosing: false
+        ))
+        let modelID = advertiseModel(agent: .codexExec)
+        defer { AgentModelCatalogRuntime.shared.invalidate(.codexExec) }
+        func switchSibling() async -> AgentSessionLinkModelOutcome {
+            await vm.linkExecutionRuntime.agentSessionLinkPerformSetModel(
+                to: candidate, modelID: modelID, liveness: { Self.liveLiveness }, availability: { .init() }, reauthorize: { .committed }
+            )
+        }
+        var contended: AgentSessionLinkModelOutcome?
+        guard case .accepted = await setModel(fixture, modelID: modelID, fence: {
+            if contended == nil { contended = await switchSibling() }
+            return .committed
+        }) else { return XCTFail("The first switch must finish") }
+        guard case let .switchRefused(code, detail, retryable)? = contended else {
+            return XCTFail("Waiting for an already sendable sibling would loop: \(String(describing: contended))")
+        }
+        XCTAssertEqual(code, "provider_switch_blocked")
+        XCTAssertTrue(detail.contains("Another session is switching provider"), detail)
+        XCTAssertTrue(retryable)
+        XCTAssertEqual(sibling.selectedAgent, .claudeCode)
+        guard case .accepted = await switchSibling() else { return XCTFail("The sibling can switch once the first settles") }
     }
 
     private func installControlContext(_ fixture: Fixture) throws {
@@ -467,10 +641,16 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
                 fixture.session.saveDebounceTask?.cancel()
             }
             seedSwitchSource(fixture)
+            let restore = pinPermissions(
+                fixture, direct: [.claude(.requireApproval), .codex(.autoReview)], subagent: [.claude(.requireApproval), .codex(.autoReview)]
+            )
+            defer { restore() }
             try installControlContext(fixture)
             let modelID = advertiseModel(agent: .codexExec)
             defer { AgentModelCatalogRuntime.shared.invalidate(.codexExec) }
             fixture.session.permissionProfile = .providerOverride(.claude(.requireApproval))
+            let computerUse = CodexComputerUseActivation(id: UUID(), createdAt: Date())
+            fixture.session.pendingCodexComputerUseActivation = computerUse
             let before = SwitchState(fixture)
             var fences = 0
             let result = await setModel(fixture, modelID: modelID, fence: {
@@ -481,11 +661,13 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
             if beforeWrite {
                 XCTAssertEqual(switchCode(result), "persistence_failed", "\(result)")
                 XCTAssertEqual(SwitchState(fixture), before, "Includes the permission profile and no error row")
+                XCTAssertEqual(fixture.session.pendingCodexComputerUseActivation, computerUse)
             } else {
                 guard case let .accepted(receipt) = result else { return XCTFail("\(result)") }
                 XCTAssertEqual(receipt.providerSwitch, .init(handover: "history", isSaved: false))
                 XCTAssertEqual(fixture.session.selectedAgent, .codexExec)
                 XCTAssertNil(fixture.session.providerSessionID)
+                XCTAssertNil(fixture.session.pendingCodexComputerUseActivation)
                 XCTAssertFalse(fixture.session.items.contains { $0.kind == .error })
             }
             XCTAssertNil(fixture.session.activeComposerSubmitAttempt)
@@ -517,7 +699,10 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
 
     /// The largest history the switch accepts must still leave room for the largest linked message.
     func testSetModelProviderSwitchReservesRoomForTheLargestMessage() async throws {
-        let message = String(repeating: "x", count: DomainAgentSessionLinkTextBudget.messageMaxBytes)
+        // Escaping makes this three times its written size, right at the delivery limit.
+        let room = AgentSessionLinkMessageEnvelope.renderedMaxBytes - AgentSessionLinkMessageEnvelope.framingMaxByteCount
+        let message = String(repeating: "'", count: room / "&apos;".utf8.count)
+        XCTAssertLessThanOrEqual(message.utf8.count, DomainAgentSessionLinkTextBudget.messageMaxBytes)
         for destination in [AgentProviderKind.codexExec, .antigravity] {
             let raw = destination == .codexExec ? AgentModel.gpt61SolMedium.rawValue : "test-native"
             defer { AgentModelCatalogRuntime.shared.invalidate(destination) }
@@ -547,6 +732,111 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
             }
             fixture.session.saveDebounceTask?.cancel()
         }
+    }
+
+    /// The write returned, but its owner no longer vouches for it. It can be neither confirmed nor
+    /// rolled back.
+    func testSetModelProviderSwitchReportsAnUnconfirmedSaveWhenTheSessionMovesOn() async throws {
+        for change in ["renamed", "rebound"] {
+            let fixture = try makeFixture()
+            defer { fixture.session.saveDebounceTask?.cancel() }
+            seedSwitchSource(fixture)
+            let modelID = advertiseModel(agent: .codexExec)
+            defer { AgentModelCatalogRuntime.shared.invalidate(.codexExec) }
+            fixture.driftHook.duringDeliveryFlush = {
+                if change == "renamed" { return fixture.viewModel.renameSession(tabID: fixture.tabID, to: "Renamed") }
+                fixture.session.testInstallPersistentSessionBinding(sessionID: UUID())
+                // A successor may already have picked another agent; the receipt describes this switch.
+                fixture.session.selectedAgent = .claudeCode
+            }
+            guard case let .accepted(receipt) = await setModel(fixture, modelID: modelID) else {
+                return XCTFail("\(change): the write may have landed, so this must not claim a rollback")
+            }
+            XCTAssertEqual(receipt.modelID, modelID, change)
+            XCTAssertEqual(receipt.modelRaw, "test-native:high", change)
+            XCTAssertEqual(receipt.providerSwitch, .init(handover: "history", isSaved: false), change)
+        }
+    }
+
+    func testSetModelProviderSwitchCancelledBeforeDetachStopsAtTheNextStep() async throws {
+        for step in ["preparing", "probing"] {
+            let fixture = try makeFixture()
+            seedSwitchSource(fixture, agent: .codexExec)
+            var caller: Task<AgentSessionLinkModelOutcome, Never>?
+            var probes = 0, checks = 0
+            fixture.session.codexController = LifecycleNoopCodexController(recorder: fixture.codexEvents, onSnapshot: {
+                await MainActor.run {
+                    probes += 1
+                    caller?.cancel()
+                }
+            })
+            let modelID = try advertisedClaudeModel()
+            let before = SwitchState(fixture)
+            caller = Task { @MainActor in
+                await setModel(fixture, modelID: modelID, liveness: {
+                    checks += 1
+                    // The second check opens the switch; what it cancels first is the preparation.
+                    if step == "preparing", checks == 2 { caller?.cancel() }
+                    return Self.liveLiveness
+                }, fence: {
+                    XCTFail("\(step): a cancelled switch must not spend authority")
+                    return .committed
+                })
+            }
+            let result = await caller?.value
+            guard case .blocked(.endpointInvalidated)? = result else { return XCTFail("\(step): \(String(describing: result))") }
+            XCTAssertEqual(probes, step == "preparing" ? 0 : 1, step)
+            XCTAssertEqual(SwitchState(fixture), before, step)
+            XCTAssertNotNil(fixture.session.codexController, step)
+        }
+    }
+
+    func testSetModelProviderSwitchReportsLostAuthorityAheadOfAFailedPreparation() async throws {
+        let fixture = try makeFixture()
+        seedSwitchSource(fixture, turns: [("only", String(repeating: "word ", count: 400_000))])
+        let modelID = advertiseModel(agent: .codexExec)
+        defer { AgentModelCatalogRuntime.shared.invalidate(.codexExec) }
+        var checks = 0
+        let result = await setModel(fixture, modelID: modelID, liveness: {
+            checks += 1
+            return .init(observerEndpointIsLive: checks <= 2, targetEndpointIsLive: true, targetWindowIsClosing: false)
+        })
+        guard case .blocked(.endpointInvalidated) = result else {
+            return XCTFail("The caller no longer has standing to learn whether the history fits: \(result)")
+        }
+    }
+
+    /// The session's owner must be able to see and wait for a retirement whose caller has gone.
+    func testSetModelProviderSwitchIsAPendingEffectWhileItRetires() async throws {
+        let fixture = try makeFixture()
+        defer { fixture.session.saveDebounceTask?.cancel() }
+        seedSwitchSource(fixture)
+        let modelID = advertiseModel(agent: .codexExec)
+        defer { AgentModelCatalogRuntime.shared.invalidate(.codexExec) }
+        let entered = AgentSessionLinkStopSignal<Void>(), release = AgentSessionLinkStopSignal<Void>()
+        defer { release.finish(()) }
+        fixture.session.provider = AgentSessionLinkCapturingHeadlessProvider(onDispose: {
+            await entered.finish(())
+            await release.value()
+        })
+        let scope = fixture.viewModel.runtimeHost.scope
+        let caller = Task { @MainActor in await setModel(fixture, modelID: modelID) }
+        await entered.value()
+        XCTAssertEqual(scope.handoff.providerSwitchMutation?.phase, .detached)
+        XCTAssertTrue(scope.messageDelivery.hasPending(for: ObjectIdentifier(fixture.session)))
+        caller.cancel()
+        let drained = Task { @MainActor in
+            await scope.messageDelivery.drain(for: ObjectIdentifier(fixture.session))
+            return fixture.session.selectedAgent
+        }
+        release.finish(())
+        let agentAfterDrain = await drained.value
+        XCTAssertEqual(agentAfterDrain, .codexExec, "Draining must outlast the commit")
+        guard case .accepted = await caller.value else { return XCTFail("Cancelling the caller must not abandon the switch") }
+        XCTAssertFalse(scope.messageDelivery.hasPending(for: ObjectIdentifier(fixture.session)))
+        XCTAssertNil(scope.handoff.providerSwitchMutation)
+        XCTAssertNil(fixture.session.activeComposerSubmitAttempt)
+        XCTAssertEqual(fixture.events.count(.save), 1)
     }
 
     func testSetModelProviderSwitchCompletesWhenCancelledAfterDetach() async throws {
