@@ -345,6 +345,43 @@ final class AgentTranscriptIncrementalPerformanceParityTests: XCTestCase {
         }
     }
 
+    #if DEBUG
+        func testBashMetadataWithOversizedCapturesIsNotRemembered() {
+            let long = String(repeating: "x", count: 1000)
+            for (status, processID, expectedParses) in [("completed", "7", 1), (long, "7", 2), ("completed", long, 2)] {
+                let raw = #"{"id":"\#(UUID())","status":"\#(status)","processId":"\#(processID)"}"#
+                let parses = BashToolResultParser.metadataParseCountForTesting
+                for _ in 0 ..< 2 {
+                    XCTAssertEqual(BashToolResultParser.parseMetadata(raw: raw).processID, processID)
+                }
+                XCTAssertEqual(BashToolResultParser.metadataParseCountForTesting - parses, expectedParses)
+            }
+        }
+
+        @MainActor
+        func testRefreshingLongTranscriptDoesNotParseFinishedBashResultsAgain() {
+            let session = AgentTabSession(tabID: UUID(), reconcileContextWindow: { _ in })
+            var items = [AgentChatItem.user("Run many commands", sequenceIndex: 0)]
+            for index in 1 ... 400 {
+                let result = BashToolResultParser.resultJSON(
+                    statusWord: "completed", command: "run", processID: "\(index)", output: "Résultat \(index)", exitCode: 0
+                )
+                items.append(.toolResult(name: "bash", invocationID: UUID(), resultJSON: result, sequenceIndex: index))
+            }
+            session.setItemsSilently(items, reason: .testOverride)
+            session.nextSequenceIndex = 401
+            session.runState = .running
+            // The first refresh may replace results with their summaries; the second parses those.
+            for _ in 0 ..< 2 {
+                AgentSessionTranscriptRefreshRuntime.refreshDerivedTranscriptState(for: session)
+            }
+            XCTAssertGreaterThan(Set(session.items.compactMap(\.toolResultJSON)).count, 256)
+            let parses = BashToolResultParser.metadataParseCountForTesting
+            AgentSessionTranscriptRefreshRuntime.refreshDerivedTranscriptState(for: session)
+            XCTAssertEqual(BashToolResultParser.metadataParseCountForTesting, parses)
+        }
+    #endif
+
     @MainActor
     func testAppendAssistantTextFastPathMatchesMutateItemSemantics() {
         let session = AgentTabSession(tabID: UUID(), reconcileContextWindow: { _ in })

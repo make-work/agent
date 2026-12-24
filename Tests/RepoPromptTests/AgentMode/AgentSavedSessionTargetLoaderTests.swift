@@ -2713,6 +2713,51 @@ final class AgentSavedSessionRuntimeLoadingTests: XCTestCase {
         }
     }
 
+    func testSaveTargetTreatsOnlyAJSONBooleanAsTemporary() throws {
+        for (flag, isTemporary) in [("true", true), ("false", false), ("1", false)] {
+            let document = try DomainWorkspaceDocument.decode(
+                documentBytes: Data(#"{"id":"\#(UUID())","name":"Project","ephemeralFlag":\#(flag)}"#.utf8),
+                fileURL: URL(fileURLWithPath: "/tmp/Project/workspace.json")
+            )
+            XCTAssertEqual(try WorkspaceModel.sessionWorkspace(from: document).isEphemeral, isTemporary, flag)
+            XCTAssertEqual(AgentSessionWorkspaceDescriptor(document: document)?.isEphemeral, isTemporary, flag)
+        }
+    }
+
+    #if DEBUG
+        func testSavedHostSavesWithoutDecodingTheProjectDocument() async throws {
+            let fixture = Fixture()
+            defer { fixture.cleanUp() }
+            fixture.placement.workspace.composeTabs += (1 ..< 350).map { index in
+                ComposeTabState(name: "Tab \(index)", selection: StoredSelection(selectedPaths: ["/repo/File\(index).swift"]))
+            }
+            try await CanonicalSavedWorkspaceFixture.run(fixture.placement.workspace) { workspace in
+                _ = try await AgentSessionDataService.shared.saveAgentSession(.init(
+                    id: fixture.sessionID, workspaceID: workspace.id, composeTabID: fixture.tab.id, name: "Saved target"
+                ), for: workspace)
+                let manager = WindowStatesManager.shared
+                manager.beginPreparedOversightPreparation(fixture.sessionID)
+                defer { manager.endPreparedOversightPreparation(fixture.sessionID) }
+                let writer = try await manager.prepareSavedOversightTarget(fixture.sessionID, isStillAuthorized: { true }).get()
+                let host = try XCTUnwrap(writer.scope.executableHost)
+
+                let recorder = WorkspaceProjectionDecodeDiagnostics.Recorder()
+                let context = WorkspaceProjectionDecodeDiagnostics.Context(
+                    recorder: recorder, contentOrdinal: 1, consumerOrdinal: 1, revision: 1, schemaVersion: 1, onMainActor: true
+                )
+                writer.session.isDirty = true
+                let saved = await WorkspaceProjectionDecodeDiagnostics.contextTaskLocal.withValue(context) {
+                    await writer.scope.persistence.flushSaveRequired(writer: writer)
+                }
+                let stillDirty = writer.session.isDirty
+                _ = await AgentSessionHostDrainRuntime.shutdown([host.beginFinalShutdown()])
+                try saved.get()
+                XCTAssertFalse(stillDirty)
+                XCTAssertEqual(recorder.snapshot().samples.count, 0, "A save needs only facts the authority already parsed")
+            }
+        }
+    #endif
+
     func testDurableDeletionReleasesFailedSavedHostDrainWithoutResumingVisit() async throws {
         let fixture = Fixture()
         defer { fixture.cleanUp() }

@@ -77,7 +77,7 @@ package enum AgentTranscriptToolNormalizer {
             : nil
         let status = status(for: item, resultObject: resultObject, context: context)
         let bashMetadata = normalizedToolName == "bash"
-            ? BashToolResultParser.parseMetadata(raw: item.toolResultJSON, context: context)
+            ? BashToolResultParser.parseMetadata(raw: item.toolResultJSON)
             : nil
         let summaryOnly = bashMetadata?.isSummaryOnly ?? isSummaryOnly(resultObject: resultObject)
         let processID = bashMetadata?.processID ?? AgentToolResultProcessingContext.stringValue(resultObject, keys: ["processId", "process_id"])
@@ -180,7 +180,7 @@ package enum AgentTranscriptToolNormalizer {
             }
         }
         if normalizedToolName == "bash" {
-            let metadata = BashToolResultParser.parseMetadata(raw: item.toolResultJSON, context: context)
+            let metadata = BashToolResultParser.parseMetadata(raw: item.toolResultJSON)
             let statusWord = AgentTranscriptToolStatusSemantics.normalizedBashStatusWord(
                 metadata: metadata,
                 rawObject: resultObject
@@ -220,7 +220,7 @@ package enum AgentTranscriptToolNormalizer {
     }
 
     package static func isSummaryOnly(raw: String?, context: AgentToolResultProcessingContext?) -> Bool {
-        BashToolResultParser.parseMetadata(raw: raw, context: context).isSummaryOnly || isSummaryOnly(resultObject: jsonObject(from: raw, context: context))
+        BashToolResultParser.parseMetadata(raw: raw).isSummaryOnly || isSummaryOnly(resultObject: jsonObject(from: raw, context: context))
     }
 
     private static func isSummaryOnly(resultObject: [String: Any]?) -> Bool {

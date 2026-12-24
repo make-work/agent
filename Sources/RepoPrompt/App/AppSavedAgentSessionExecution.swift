@@ -255,7 +255,7 @@ enum AppSavedAgentSessionExecution {
         )
         let canonicalStorage = AgentSessionPersistenceRuntime.CanonicalStorage(workspaceID: workspace.id) { id in
             guard let snapshot = await authority.canonicalWorkspaceSnapshot(id), snapshot.health != .removed else { return nil }
-            return try? WorkspaceModel.sessionWorkspace(from: snapshot.document)
+            return AgentSessionWorkspaceDescriptor(document: snapshot.document)
         }
         let storage = AgentSessionStorageInputs(
             workspaceID: workspace.id, workspaceWithID: { $0 == workspace.id ? workspace : nil },
@@ -318,7 +318,8 @@ enum AppSavedAgentSessionExecution {
                 if let validateCatalog, await !validateCatalog(candidate) { return false }
                 guard candidate.workspace.id == workspace.id, candidate.entry.id == target.entry.id,
                       candidate.tab.id == target.tab.id, candidate.stashedTabID == target.stashedTabID,
-                      let current = await canonicalStorage.readWorkspace(workspace.id) as? WorkspaceModel
+                      let snapshot = await authority.canonicalWorkspaceSnapshot(workspace.id), snapshot.health != .removed,
+                      let current = try? WorkspaceModel.sessionWorkspace(from: snapshot.document)
                 else { return false }
                 return target.carrier(in: current) != nil
             }

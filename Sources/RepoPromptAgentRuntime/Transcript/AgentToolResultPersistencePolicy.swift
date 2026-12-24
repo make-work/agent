@@ -242,7 +242,7 @@ package enum AgentToolResultPersistencePolicy {
         let rawObject = needsRawObjectFallbacks ? jsonObject(from: rawResultJSON, context: context) : nil
         let shouldParseBashMetadata = normalizedToolName == "bash"
         let bashMetadata = shouldParseBashMetadata
-            ? BashToolResultParser.parseMetadata(raw: rawResultJSON, context: context)
+            ? BashToolResultParser.parseMetadata(raw: rawResultJSON)
             : nil
         let statusWord: String = {
             if ["ask_oracle", "oracle_chat_log"].contains(normalizedToolName ?? ""),
@@ -1373,7 +1373,7 @@ package enum AgentToolResultPersistencePolicy {
         context: AgentToolResultProcessingContext?
     ) -> String {
         if normalizedToolName == "bash" {
-            let metadata = BashToolResultParser.parseMetadata(raw: rawResultJSON, context: context)
+            let metadata = BashToolResultParser.parseMetadata(raw: rawResultJSON)
             if let statusWord = AgentTranscriptToolStatusSemantics.normalizedBashStatusWord(
                 metadata: metadata,
                 rawObject: rawObject

@@ -321,19 +321,27 @@ struct WorkspaceModel: Codable, Identifiable, Equatable {
     func registered(at document: URL) -> Self {
         var copy = self
         copy.registeredDocumentURL = document.standardizedFileURL
-        copy.registeredStorageRoot = nil
-        let root = document.deletingLastPathComponent().deletingLastPathComponent().standardizedFileURL
-        if customStoragePath == nil, root.path != AppProfileLocations.current.workspaceRoot.standardizedFileURL.path,
-           let selected = WorkspaceStoragePreference.customStoragePath(key: MCPFilesystemIdentity.current.customStoragePreferenceKey),
-           root.path == AppProfileLocations.current.customWorkspaceDirectory(selectedDirectory: URL(fileURLWithPath: selected)).standardizedFileURL.path
-        {
-            copy.registeredStorageRoot = root
-        }
+        copy.registeredStorageRoot = Self.registeredStorageRoot(document: document, customStoragePath: customStoragePath)
         return copy
     }
 
+    static func registeredStorageRoot(document: URL, customStoragePath: URL?) -> URL? {
+        let root = document.deletingLastPathComponent().deletingLastPathComponent().standardizedFileURL
+        guard customStoragePath == nil, root.path != AppProfileLocations.current.workspaceRoot.standardizedFileURL.path,
+              let selected = WorkspaceStoragePreference.customStoragePath(key: MCPFilesystemIdentity.current.customStoragePreferenceKey),
+              root.path == AppProfileLocations.current.customWorkspaceDirectory(selectedDirectory: URL(fileURLWithPath: selected)).standardizedFileURL.path
+        else { return nil }
+        return root
+    }
+
     static func sessionWorkspace(from document: DomainWorkspaceDocument) throws -> Self {
-        let workspace = try JSONDecoder().decode(Self.self, from: document.documentBytes)
+        #if DEBUG
+            let workspace = try WorkspaceProjectionDecodeDiagnostics.measure(inputBytes: document.documentBytes.count) {
+                try JSONDecoder().decode(Self.self, from: document.documentBytes)
+            }
+        #else
+            let workspace = try JSONDecoder().decode(Self.self, from: document.documentBytes)
+        #endif
         guard workspace.id == document.workspaceID else { throw CocoaError(.fileReadCorruptFile) }
         return workspace.registered(at: document.fileURL)
     }
