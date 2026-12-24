@@ -2,12 +2,7 @@
 import Foundation
 import PackageDescription
 
-// Telemetry (Sentry) is resolved deterministically but linked only when explicitly
-// requested. The official Developer ID release pipeline sets
-// REPOPROMPT_ENABLE_SENTRY=1; local builds use the same gate for intentional
-// Sentry testing.
 let environment = ProcessInfo.processInfo.environment
-let sentryEnabled = environment["REPOPROMPT_ENABLE_SENTRY"] == "1"
 let remoteNetworkingLocalPath = environment["REPOPROMPT_REMOTE_NETWORKING_PATH"]
 let remoteNetworkingPackage = remoteNetworkingLocalPath == nil ? "repoprompt-remote" : "RepoPromptRemoteNetworking"
 let remoteNetworking: Package.Dependency = if let remoteNetworkingLocalPath {
@@ -48,7 +43,6 @@ var packageDependencies: [Package.Dependency] = [
     .package(url: "https://github.com/repoprompt/SwiftOpenAI", revision: "1211782eb337e7968124448a20d9260df1952012"),
     .package(url: "https://github.com/loopwork-ai/JSONSchema.git", exact: "1.3.0"),
     .package(url: "https://github.com/loopwork-ai/ontology.git", exact: "0.6.0"),
-    .package(url: "https://github.com/getsentry/sentry-cocoa", exact: "9.17.1"),
     remoteNetworking
 ]
 
@@ -145,26 +139,9 @@ var repoPromptTestSwiftSettings: [SwiftSetting] = [
     .define("DEBUG", .when(configuration: .debug))
 ]
 
-var repoPromptSentryTestDependencies: [Target.Dependency] = [
-    "RepoPromptApp"
-]
-
-var repoPromptSentryTestSwiftSettings: [SwiftSetting] = [
-    .define("DEBUG", .when(configuration: .debug))
-]
-
 var repoPromptCodeMapTestSwiftSettings: [SwiftSetting] = [
     .define("DEBUG", .when(configuration: .debug))
 ]
-
-if sentryEnabled {
-    let sentryDependency = Target.Dependency.product(name: "Sentry", package: "sentry-cocoa")
-    repoPromptAppDependencies.append(sentryDependency)
-    repoPromptAppSwiftSettings.append(.define("REPOPROMPT_SENTRY_ENABLED"))
-    repoPromptSettingsCoreSwiftSettings.append(.define("REPOPROMPT_SENTRY_ENABLED"))
-    repoPromptSentryTestDependencies.append(sentryDependency)
-    repoPromptSentryTestSwiftSettings.append(.define("REPOPROMPT_SENTRY_ENABLED"))
-}
 
 let swift6LanguageMode: [SwiftSetting] = [
     .swiftLanguageMode(.v6)
@@ -746,12 +723,6 @@ let package = Package(
             dependencies: ["RepoPromptCodeMapCore"],
             path: "Tests/RepoPromptCodeMapPublicAPITests",
             swiftSettings: swift6LanguageMode
-        ),
-        .testTarget(
-            name: "RepoPromptSentryTests",
-            dependencies: repoPromptSentryTestDependencies,
-            path: "Tests/RepoPromptSentryTests",
-            swiftSettings: repoPromptSentryTestSwiftSettings
         ),
         .testTarget(
             name: "RepoPromptTests",

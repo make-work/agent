@@ -183,7 +183,6 @@ final class RemoteGatewayController: NSObject, ObservableObject {
             lastError = nil
         } catch {
             lastError = error.localizedDescription
-            SentryTelemetryBootstrap.recordRemotePairingFailure(.issueAdvertisement)
         }
     }
 
@@ -252,9 +251,6 @@ final class RemoteGatewayController: NSObject, ObservableObject {
             startEventPolling()
         } catch {
             guard irohGeneration == generation else { return }
-            if !(error is CancellationError) {
-                SentryTelemetryBootstrap.recordRemotePairingFailure(.startGateway)
-            }
             stop()
             lastError = error.localizedDescription
             throw error

@@ -58,13 +58,7 @@ extension GrokBuildACPLaunchResolver {
                 CLILaunchProfiles.providerSpecificPathsSupplementedWithNativeDefaults($0)
             },
             environmentFilter: ProviderEnvironmentFiltering.cliFilter(for: .grokBuild),
-            failureRecorder: { source, candidateCount in
-                AgentCLILaunchDiagnostics.recordPathResolutionFailure(
-                    providerKind: .grokBuild,
-                    shellEnvironmentSource: source,
-                    candidateCount: candidateCount
-                )
-            }
+            failureRecorder: { _, _ in }
         )
     }
 }
