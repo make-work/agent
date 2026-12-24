@@ -1,0 +1,420 @@
+#if DEBUG
+    import Foundation
+    @testable import RepoPromptAgentRuntime
+    import RepoPromptAIContracts
+    import RepoPromptInstrumentation
+    import XCTest
+
+    /// Scheduled rebuilds run off the main thread. Every case compares the chat with a twin that
+    /// received the same items and was rebuilt directly.
+    @MainActor
+    final class AgentTranscriptBackgroundRebuildTests: XCTestCase {
+        func testRebuildFinishesWhileMainThreadIsBlocked() async {
+            let f = makeFixture()
+            let started = f.gate.holdNextBuild()
+            let request = AgentChatItem.user("Question")
+            f.session.appendItem(request)
+            await fulfillment(of: [started], timeout: 10)
+
+            XCTAssertTrue(f.session.transcript.turns.isEmpty, "Nothing is applied while the build runs")
+            XCTAssertTrue(f.gate.releaseAndBlockUntilBuildFinishes())
+            XCTAssertEqual(f.gate.mainThreadBuilds, 0)
+
+            await settle(f.session)
+            XCTAssertEqual(f.session.transcript.turns.compactMap(\.request?.id), [request.id])
+        }
+
+        func testOutputArrivingDuringRebuildGetsOneMoreRebuild() async {
+            let f = makeFixture()
+            let opening = [AgentChatItem.user("Question"), .assistant("Looking", isStreaming: true)]
+            for chat in [f.session, f.twin] {
+                startRun(chat)
+                append(opening, to: chat)
+            }
+            await settle(f.session)
+            rebuildDirectly(f.twin)
+            let buildsBefore = f.gate.backgroundBuilds
+
+            let tool = toolItems(0)
+            let firstStarted = f.gate.holdNextBuild()
+            append(tool, to: f.session)
+            await fulfillment(of: [firstStarted], timeout: 10)
+            let newer = [AgentChatItem.assistant("Found it"), .assistant("Done")]
+            XCTAssertTrue(f.session.appendAssistantText(" closer", at: 1))
+            append(newer, to: f.session)
+            let secondStarted = f.gate.holdNextBuild()
+            f.gate.release()
+            await fulfillment(of: [secondStarted], timeout: 10)
+
+            append(tool, to: f.twin)
+            rebuildDirectly(f.twin)
+            XCTAssertEqual(f.session.transcript, f.twin.transcript, "The first result is shown although newer output arrived")
+            XCTAssertNotEqual(
+                f.session.derivedTranscriptSyncState?.sourceItemsRevision, f.session.sourceItemsRevision,
+                "The transcript is current only up to the copy"
+            )
+
+            f.gate.release()
+            await settle(f.session)
+            XCTAssertTrue(f.twin.appendAssistantText(" closer", at: 1))
+            append(newer, to: f.twin)
+            rebuildDirectly(f.twin)
+            assertMatchesTwin(f)
+            XCTAssertEqual(f.gate.backgroundBuilds, buildsBefore + 2, "Three changes lead to one more rebuild")
+            XCTAssertEqual(f.gate.mainThreadBuilds, 0)
+        }
+
+        func testOtherChangesDuringRebuildDropItsResult() async {
+            let nextRequest = AgentChatItem.user("Another question")
+            let changes: [(name: String, apply: (AgentTabSession) -> Void)] = [
+                ("user message", { $0.appendItem(nextRequest) }),
+                ("removal", { $0.removeItem(at: 1) }),
+                ("stop", { $0.runState = .cancelled }),
+                ("binding", {
+                    $0.installPersistentSessionBinding(.init(tabID: $0.tabID, sessionID: UUID(), workspaceID: UUID()))
+                })
+            ]
+            for change in changes {
+                let f = makeFixture()
+                let opening = [AgentChatItem.user("Question"), .assistant("First answer")]
+                let output = AgentChatItem.assistant("Second answer")
+                for chat in [f.session, f.twin] {
+                    startRun(chat)
+                    append(opening, to: chat)
+                }
+                await settle(f.session)
+                rebuildDirectly(f.twin)
+
+                let shown = f.session.transcript
+                await assertRebuildIsDropped(f, shown: shown, change.name) {
+                    $0.appendItem(output)
+                } during: {
+                    change.apply($0)
+                }
+                assertMatchesTwin(f, change.name)
+            }
+        }
+
+        /// A saved quiet check-in row becomes ordinary text while its hidden state is being rebuilt.
+        func testRowLosingItsQuietCertificateDuringRebuildDropsItsResult() async throws {
+            let f = makeFixture()
+            var quiet = AgentChatItem.assistant("Quiet reply", sequenceIndex: 1, isStreaming: true)
+            quiet.quietCheckInWakeID = UUID()
+            let saved = [AgentChatItem.user("Question", sequenceIndex: 0), quiet]
+            for chat in [f.session, f.twin] {
+                chat.setItemsSilently(saved, reason: .persistedSessionHydration)
+                chat.nextSequenceIndex = 2
+                AgentSessionTranscriptRefreshRuntime.refreshDerivedTranscriptState(for: chat, reason: .coldLoad)
+            }
+            XCTAssertNotNil(try XCTUnwrap(f.session.items.last).quietCheckInWakeID, "precondition: the saved row is certified")
+
+            let output = AgentChatItem.assistant("Visible reply")
+            await assertRebuildIsDropped(f, shown: f.session.transcript, "quiet certificate") {
+                $0.appendItem(output)
+            } during: {
+                XCTAssertTrue($0.appendAssistantText(" now visible", at: 1))
+            }
+            XCTAssertNil(f.session.items[1].quietCheckInWakeID)
+            assertMatchesTwin(f)
+        }
+
+        func testScreenUpdateDuringRebuildKeepsTheAppliedTranscript() async {
+            let f = makeFixture()
+            f.session.hasLoadedPersistedState = true
+            f.session.appendItem(.user("Question"))
+            await settle(f.session)
+            let shown = f.session.transcript
+
+            let started = f.gate.holdNextBuild()
+            f.session.appendItem(.assistant("Answer"))
+            await fulfillment(of: [started], timeout: 10)
+            XCTAssertFalse(f.scope.observation.catchUpDerivedTranscriptIfNeeded(for: f.session, reason: .liveMutation))
+            XCTAssertEqual(f.gate.mainThreadBuilds, 0, "A screen update must not build")
+            XCTAssertEqual(f.session.transcript, shown)
+
+            XCTAssertTrue(f.scope.observation.catchUpDerivedTranscriptIfNeeded(
+                for: f.session, reason: .liveMutation, validateProjectionIntegrity: true
+            ), "Opening the chat still builds at once")
+            XCTAssertEqual(f.gate.mainThreadBuilds, 1)
+            XCTAssertNotEqual(f.session.transcript, shown)
+            f.gate.release()
+            await settle(f.session)
+        }
+
+        func testTurnEndingDuringRebuildSavesEverythingAndIgnoresTheLateResult() async throws {
+            let f = makeFixture()
+            f.session.installPersistentSessionBinding(.init(tabID: f.session.tabID, sessionID: UUID(), workspaceID: UUID()))
+            f.session.hasLoadedPersistedState = true
+            f.session.recordRestorationAuthoritative(.persistedPayloadApplied)
+            let items = [AgentChatItem.user("Question"), .assistant("Answer"), .assistant("Last words")]
+            for chat in [f.session, f.twin] {
+                startRun(chat)
+            }
+
+            let started = f.gate.holdNextBuild()
+            append(Array(items.prefix(2)), to: f.session)
+            await fulfillment(of: [started], timeout: 10)
+            let rebuild = try XCTUnwrap(f.session.derivedTranscriptRefreshTask)
+            f.session.appendItem(items[2])
+            f.session.runState = .completed
+            f.scope.observation.prepareTerminalPublication(for: f.session)
+            XCTAssertNil(f.session.derivedTranscriptRefreshTask)
+            let save = AgentSessionTranscriptRefreshRuntime.prepareSave(
+                for: f.session, isActiveOwnedForSave: false,
+                perfRecorder: NoopAgentModePerfRecorder(), diagnosticPresentationID: "none"
+            )
+
+            append(items, to: f.twin)
+            f.twin.runState = .completed
+            rebuildDirectly(f.twin)
+            XCTAssertEqual(save.snapshot.transcript, f.twin.transcript)
+
+            f.gate.release()
+            await rebuild.value
+            assertMatchesTwin(f)
+            XCTAssertNil(f.session.derivedTranscriptRefreshTask, "The late result must not start another rebuild")
+        }
+
+        /// The late result compacts old turns, but newer output prevents trimming their items. Applying
+        /// it would repeat those turns after the next user message.
+        func testNewerOutputWhileOldTurnsAreCompactedRebuildsDirectly() async throws {
+            let f = makeFixture()
+            let history = finishedTurns(60)
+            let longestUncompacted = (1 ... 60).last { count in
+                let transcript = AgentTranscriptIO.importLegacyItems(Array(history.prefix(count * 4)), terminalState: .completed)
+                return !Self.hasCompactedTurn(AgentTranscriptCompactor.compact(transcript))
+            }
+            let uncompactedTurns = try XCTUnwrap(longestUncompacted)
+            XCTAssertLessThan(uncompactedTurns, 60, "precondition: a long history is compacted")
+            // One turn less leaves room for the next request, but not for much output.
+            let seed = Array(history.prefix((uncompactedTurns - 1) * 4))
+            let request = AgentChatItem.user("Next request")
+            let output = (0 ..< 20).map { [AgentChatItem.assistant("Progress \($0)")] + toolItems($0) }
+
+            let scout = f.scope.makeSession(tabID: UUID())
+            for chat in [f.session, f.twin, scout] {
+                append(seed, to: chat)
+                rebuildDirectly(chat)
+                startRun(chat)
+                chat.appendItem(request)
+                rebuildDirectly(chat)
+                XCTAssertFalse(Self.hasCompactedTurn(chat.transcript), "precondition: nothing is compacted yet")
+            }
+            let firstCompacting = output.indices.dropLast().first { step in
+                append(output[step], to: scout)
+                rebuildDirectly(scout)
+                return Self.hasCompactedTurn(scout.transcript)
+            }
+            let compactingStep = try XCTUnwrap(firstCompacting, "precondition: live output compacts an old turn")
+
+            for step in 0 ..< compactingStep {
+                append(output[step], to: f.session)
+                await settle(f.session)
+                append(output[step], to: f.twin)
+                rebuildDirectly(f.twin)
+            }
+            let directBuildsBefore = f.gate.mainThreadBuilds
+            let started = f.gate.holdNextBuild()
+            append(output[compactingStep], to: f.session)
+            await fulfillment(of: [started], timeout: 10)
+            append(output[compactingStep + 1], to: f.session)
+            f.gate.release()
+            await settle(f.session)
+            append(output[compactingStep] + output[compactingStep + 1], to: f.twin)
+            rebuildDirectly(f.twin)
+            XCTAssertEqual(f.gate.mainThreadBuilds, directBuildsBefore + 1, "This one rebuild runs directly")
+            XCTAssertTrue(Self.hasCompactedTurn(f.session.transcript))
+            assertMatchesTwin(f)
+
+            let followUp = AgentChatItem.user("Follow-up")
+            f.session.appendItem(followUp)
+            await settle(f.session)
+            f.twin.appendItem(followUp)
+            rebuildDirectly(f.twin)
+            assertMatchesTwin(f)
+            XCTAssertEqual(
+                f.session.transcript.turns.compactMap(\.request?.id),
+                (seed.filter { $0.kind == .user } + [request, followUp]).map(\.id),
+                "No turn is repeated or out of order"
+            )
+        }
+
+        // MARK: - Fixture
+
+        private struct Fixture {
+            let store: AgentSessionRuntimeStore
+            let scope: AgentSessionRuntimeStore.Scope
+            let session: AgentTabSession
+            let twin: AgentTabSession
+            let gate: BuildGate
+        }
+
+        private func makeFixture() -> Fixture {
+            let store = AgentSessionRuntimeStore(deletionStatus: { _ in .live }, reconcileContextWindow: { _ in })
+            let scope = store.makeScope()
+            let session = scope.makeSession(tabID: UUID())
+            let twin = scope.makeSession(tabID: UUID())
+            scope.replaceSessions([session.tabID: session, twin.tabID: twin])
+            let gate = BuildGate(tabID: session.tabID)
+            AgentTranscriptDebugInstrumentation.configure(.init(
+                refreshAttemptHandler: { gate.buildStarted(tabID: $0.tabID) },
+                projectionIdentityHandler: { _ in gate.buildFinished() }
+            ))
+            addTeardownBlock {
+                AgentTranscriptDebugInstrumentation.reset()
+                gate.release()
+            }
+            return Fixture(store: store, scope: scope, session: session, twin: twin, gate: gate)
+        }
+
+        /// Holds one background build after it has read its inputs. It never holds the main thread.
+        private final class BuildGate: @unchecked Sendable {
+            private let tabID: UUID
+            private let lock = NSLock()
+            private let released = DispatchSemaphore(value: 0)
+            private let finished = DispatchSemaphore(value: 0)
+            private var pendingHold: XCTestExpectation?
+            private var mainThreadCount = 0
+            private var backgroundCount = 0
+
+            init(tabID: UUID) {
+                self.tabID = tabID
+            }
+
+            var mainThreadBuilds: Int {
+                lock.withLock { mainThreadCount }
+            }
+
+            var backgroundBuilds: Int {
+                lock.withLock { backgroundCount }
+            }
+
+            /// The expectation is fulfilled when the next build of the chat has started.
+            func holdNextBuild() -> XCTestExpectation {
+                let started = XCTestExpectation(description: "Build started")
+                lock.withLock { pendingHold = started }
+                return started
+            }
+
+            func release() {
+                released.signal()
+            }
+
+            func releaseAndBlockUntilBuildFinishes() -> Bool {
+                released.signal()
+                return finished.wait(timeout: .now() + 10) == .success
+            }
+
+            func buildStarted(tabID: UUID) {
+                guard tabID == self.tabID else { return }
+                let isMainThread = Thread.isMainThread
+                let hold: XCTestExpectation? = lock.withLock {
+                    if isMainThread { mainThreadCount += 1 } else { backgroundCount += 1 }
+                    defer { pendingHold = nil }
+                    return pendingHold
+                }
+                guard let hold else { return }
+                hold.fulfill()
+                if !isMainThread { _ = released.wait(timeout: .now() + 30) }
+            }
+
+            func buildFinished() {
+                finished.signal()
+            }
+        }
+
+        /// Runs `before` and holds its rebuild, applies `during`, then checks that the result is not
+        /// installed before the next rebuild. The twin receives the same changes directly.
+        private func assertRebuildIsDropped(
+            _ f: Fixture,
+            shown: AgentTranscript,
+            _ label: String,
+            before: (AgentTabSession) -> Void,
+            during: (AgentTabSession) -> Void
+        ) async {
+            let directBuildsBefore = f.gate.mainThreadBuilds
+            let started = f.gate.holdNextBuild()
+            before(f.session)
+            await fulfillment(of: [started], timeout: 10)
+            during(f.session)
+            let restarted = f.gate.holdNextBuild()
+            f.gate.release()
+            await fulfillment(of: [restarted], timeout: 10)
+            XCTAssertEqual(f.session.transcript, shown, "\(label): the late result must be dropped")
+            f.gate.release()
+            await settle(f.session)
+            XCTAssertEqual(f.gate.mainThreadBuilds, directBuildsBefore, "\(label): the next rebuild also runs in the background")
+
+            before(f.twin)
+            during(f.twin)
+            rebuildDirectly(f.twin)
+        }
+
+        private func assertMatchesTwin(_ f: Fixture, _ label: String = "", line: UInt = #line) {
+            XCTAssertEqual(f.session.transcript, f.twin.transcript, label, line: line)
+            XCTAssertEqual(f.session.items, f.twin.items, label, line: line)
+            XCTAssertEqual(
+                f.session.workingTranscriptProjection.workingRows, f.twin.workingTranscriptProjection.workingRows,
+                label, line: line
+            )
+            XCTAssertNil(f.session.pendingSourceItemsMutationSummary, label, line: line)
+            XCTAssertTrue(AgentSessionTranscriptRefreshRuntime.canReuseDerivedTranscriptForSave(
+                for: f.session,
+                projectionProtection: AgentSessionTranscriptRefreshRuntime.transcriptProjectionProtection(for: f.session)
+            ), label, line: line)
+        }
+
+        /// Waits for the scheduled refresh and for every refresh that it starts.
+        private func settle(_ session: AgentTabSession) async {
+            while let refresh = session.derivedTranscriptRefreshTask {
+                await refresh.value
+            }
+        }
+
+        private func rebuildDirectly(_ session: AgentTabSession) {
+            AgentSessionTranscriptRefreshRuntime.refreshDerivedTranscriptState(for: session, reason: .liveMutation)
+        }
+
+        private func startRun(_ session: AgentTabSession) {
+            session.beginRunAttempt(source: "test-background-rebuild")
+            session.runState = .running
+        }
+
+        private func append(_ items: [AgentChatItem], to session: AgentTabSession) {
+            for item in items {
+                session.appendItem(item)
+            }
+        }
+
+        private func toolItems(_ index: Int) -> [AgentChatItem] {
+            let invocationID = UUID()
+            let arguments = #"{"path":"Sources/File\#(index).swift"}"#
+            return [
+                .toolCall(name: "read_file", invocationID: invocationID, argsJSON: arguments),
+                .toolResult(
+                    name: "read_file", invocationID: invocationID, argsJSON: arguments,
+                    resultJSON: #"{"content":"let x = \#(index)","total_lines":1,"first_line":1,"last_line":1,"display_path":"Sources/File\#(index).swift"}"#,
+                    isError: false
+                )
+            ]
+        }
+
+        /// Four items per turn: request, tool call, tool result and answer.
+        private func finishedTurns(_ count: Int) -> [AgentChatItem] {
+            var items: [AgentChatItem] = []
+            for turn in 0 ..< count {
+                items.append(.user("Prompt \(turn)"))
+                items.append(contentsOf: toolItems(turn))
+                items.append(.assistant("Completed turn \(turn)."))
+            }
+            for index in items.indices {
+                items[index].sequenceIndex = index
+            }
+            return items
+        }
+
+        private static func hasCompactedTurn(_ transcript: AgentTranscript) -> Bool {
+            transcript.turns.contains { $0.retentionTier != .full }
+        }
+    }
+#endif
