@@ -591,11 +591,14 @@ final class AppDeepLinkRouter {
         func navigateExact(_ window: WindowState, tabID: UUID) async {
             if window.agentModeViewModel.preparedSessionRuntimes?.hasPreparedRuntime(sessionID) == true {
                 // The chat runs outside this window. A route that names its tab can show it or take it over.
-                guard showing(window), hasOpenCarrier(tabID: tabID), let workspace = window.workspaceManager.activeWorkspace,
-                      await window.routeToAgentSession(
-                          .init(workspaceID: id, tabID: tabID, sessionID: sessionID, interactionID: route.interactionID),
-                          validatedWorkspace: workspace, canReadRunningTranscript: true
-                      ) == .routed, showing(window) else { return }
+                guard showing(window), hasOpenCarrier(tabID: tabID),
+                      let workspace = window.workspaceManager.activeWorkspace else { return }
+                let result = await window.routeToAgentSession(
+                    .init(workspaceID: id, tabID: tabID, sessionID: sessionID, interactionID: route.interactionID),
+                    validatedWorkspace: workspace, canReadRunningTranscript: true
+                )
+                // A settled chat can start moving into its selected tab before the route reports success.
+                guard showing(window), result == .routed || window.promptManager.activeComposeTabID == tabID else { return }
                 raise(window)
                 return
             }
