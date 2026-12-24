@@ -103,6 +103,7 @@ extension APISettingsViewModel {
     }
 
     func validateOllamaURL() async throws -> Bool {
+        turnOn(.otherHTTP, connecting: .ollama)
         let baseURL = ollamaURL.hasSuffix("/v1") ? ollamaURL : (ollamaURL.hasSuffix("/") ? ollamaURL + "v1" : ollamaURL + "/v1")
 
         let provider = CustomOpenAIProvider(
@@ -212,6 +213,7 @@ extension APISettingsViewModel {
             ])
         }
 
+        turnOn(.openRouter, connecting: .openRouter)
         do {
             try await keyManager.saveAPIKey(trimmedKey, for: .openRouter)
             await fetchOpenRouterModels()
@@ -273,6 +275,7 @@ extension APISettingsViewModel {
     /// NEW:
     func validateDeepSeekKey() async throws -> Bool {
         let trimmed = deepSeekApiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        turnOn(.otherHTTP, connecting: .deepseek)
         let ok = try await aiQueriesService.testDeepSeekAPI(with: trimmed)
         if ok {
             try await keyManager.saveAPIKey(trimmed, for: .deepseek)
@@ -286,6 +289,7 @@ extension APISettingsViewModel {
     /// NEW: Fireworks
     func validateFireworksKey() async throws -> Bool {
         let trimmed = fireworksApiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        turnOn(.otherHTTP, connecting: .fireworks)
         let ok = try await aiQueriesService.testFireworksAPI(with: trimmed)
         if ok {
             try await keyManager.saveAPIKey(trimmed, for: .fireworks)
@@ -298,6 +302,7 @@ extension APISettingsViewModel {
 
     func validateGrokKey() async throws -> Bool {
         let trimmed = grokApiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        turnOn(.otherHTTP, connecting: .grok)
         let ok = try await aiQueriesService.testGrokAPI(with: trimmed)
         if ok {
             try await keyManager.saveAPIKey(trimmed, for: .grok)
@@ -310,6 +315,7 @@ extension APISettingsViewModel {
 
     func validateGroqKey() async throws -> Bool {
         let trimmed = groqApiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        turnOn(.otherHTTP, connecting: .groq)
         let ok = try await aiQueriesService.testGroqAPI(with: trimmed)
         if ok {
             try await keyManager.saveAPIKey(trimmed, for: .groq)
@@ -322,6 +328,7 @@ extension APISettingsViewModel {
 
     func validateZAIKey() async throws -> Bool {
         let trimmed = zaiApiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        turnOn(.otherHTTP, connecting: .zAI)
         let ok = try await aiQueriesService.testZAIAPI(with: trimmed)
         if ok {
             try await keyManager.saveAPIKey(trimmed, for: .zAI)
@@ -335,13 +342,13 @@ extension APISettingsViewModel {
         } else {
             isZaiKeyValid = false
             availableZAIModels = []
-            refreshClaudeCodeGLMAvailability()
         }
         return ok
     }
 
     func validateZAICodingPlanKey() async throws -> Bool {
         let trimmed = zaiApiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        turnOn(.otherHTTP, connecting: .zAI)
         let ok: Bool
         do {
             ok = try await aiQueriesService.testZAICodingPlanAPI(with: trimmed)
@@ -364,10 +371,10 @@ extension APISettingsViewModel {
         return ok
     }
 
+    /// The stored key is unchanged, so GLM keeps its state.
     func markZAIValidationUnavailable() async {
         isZaiKeyValid = false
         availableZAIModels = []
-        refreshClaudeCodeGLMAvailability()
         await updateAvailableModels()
     }
 
@@ -437,6 +444,8 @@ extension APISettingsViewModel {
         try ProviderEndpointConsent.validate(baseURL, credentialBearing: !apiKey.isEmpty, consentEndpoint: consentEndpoint)
         let userModel = customProviderUserModel.trimmingCharacters(in: .whitespacesAndNewlines)
         let maxTokensValue = Int(customProviderMaxTokensString)
+
+        turnOn(.customEndpoint, connecting: .customProvider)
 
         // 1️⃣ Validate endpoint: either test custom model OR fetch model list
         var fetchedModels: [String] = []
@@ -590,6 +599,7 @@ extension APISettingsViewModel {
 
         let consentEndpoint = azureHTTPConsentEndpoint
         try ProviderEndpointConsent.validate(normalizedURL, apiKey: trimmedKey, consentEndpoint: consentEndpoint)
+        turnOn(.azure, connecting: .azure)
         let discoveryVersions = AzureOpenAIProvider.discoveryAPIVersions
         let models = try await AzureOpenAIProvider.discoverDeployments(
             baseURL: normalizedURL,
@@ -698,7 +708,8 @@ extension APISettingsViewModel {
     @MainActor
     func updateAzureModels() async {
         let trimmedKey = azureApiKey.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard isAzureKeyValid,
+        guard isOn(.azure),
+              isAzureKeyValid,
               !trimmedKey.isEmpty,
               let normalizedURL = normalizeAzureBaseURL(from: azureBaseURL)
         else {
@@ -740,7 +751,7 @@ extension APISettingsViewModel {
     }
 
     func fetchCustomModels() async {
-        guard !customProviderURL.isEmpty else { return }
+        guard isOn(.customEndpoint), !customProviderURL.isEmpty else { return }
 
         do {
             let provider = CustomOpenAIProvider(
@@ -810,7 +821,7 @@ extension APISettingsViewModel {
     }
 
     func fetchOpenRouterModels() async {
-        guard !openRouterApiKey.isEmpty else {
+        guard isOn(.openRouter), !openRouterApiKey.isEmpty else {
             return
         }
 
@@ -837,9 +848,10 @@ extension APISettingsViewModel {
             }
         } catch {
             await MainActor.run {
+                self.isFetchingOpenRouterModels = false
+                guard !Task.isCancelled else { return }
                 self.lastErrorMessage = "Failed to fetch OpenRouter models: \(error.localizedDescription)"
                 self.fetchedOpenRouterModels = []
-                self.isFetchingOpenRouterModels = false
             }
         }
     }

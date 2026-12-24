@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 import MCP
 import os
@@ -27,16 +28,13 @@ final class ProviderFeatureSwitchTests: XCTestCase {
     }
 
     override func tearDown() async throws {
-        for feature in OptionalFeature.allCases where feature.isProvider {
-            turn(feature, on: true)
-        }
+        GlobalSettingsStore.shared.setFeatures(everyProvider(true))
         try await super.tearDown()
     }
 
-    /// Switches a provider for the code under test, which reads the shared store. Evidence is held in
-    /// memory only, so nothing is saved.
+    /// Switches a provider for code that reads the shared store, which is isolated in a test process.
     private func turn(_ feature: OptionalFeature, on: Bool) {
-        GlobalSettingsStore.shared.recordEvidence([feature: on])
+        GlobalSettingsStore.shared.setFeatures([feature: on])
         XCTAssertEqual(GlobalSettingsStore.sharedOptionalFeatures().isOn(feature), on)
     }
 
@@ -308,7 +306,242 @@ final class ProviderFeatureSwitchTests: XCTestCase {
         }
     }
 
+    // MARK: - Stored keys
+
+    func testStoredKeysAreReadOnlyForProvidersThatAreOn() async throws {
+        let alwaysOn: [SecureStorageAccount] = [.anthropicAPI, .openAIAPI, .geminiAPI]
+        let off = try makeSettings()
+        await off.model.loadAllKeys()
+        XCTAssertEqual(off.reads(), alwaysOn)
+
+        let cases: [(feature: OptionalFeature, accounts: [SecureStorageAccount])] = [
+            (.openRouter, [.openRouterAPI]),
+            (.azure, [.azureAPI]),
+            (.customEndpoint, [.customProviderAPI]),
+            (.otherHTTP, Self.otherHTTPAccounts)
+        ]
+        for (feature, accounts) in cases {
+            let on = try makeSettings(on: [feature])
+            await on.model.loadAllKeys()
+            let reads = on.reads().filter { !alwaysOn.contains($0) }
+            XCTAssertEqual(reads.count, accounts.count, "\(feature)")
+            XCTAssertEqual(Set(reads), Set(accounts), "\(feature)")
+        }
+    }
+
+    func testLockedKeychainSavesNothingAndBehavesAsOn() async throws {
+        let features: Set<OptionalFeature> = [.openRouter, .azure, .otherHTTP]
+        let settings = try makeSettings(undecided: features)
+        for account in [.openRouterAPI, .azureAPI] + Self.otherHTTPAccounts {
+            settings.storage.getErrors[account] = .interactionNotAllowed
+        }
+        await settings.model.loadAllKeys()
+        for feature in features {
+            XCTAssertNil(settings.store.storedFeatureChoice(feature), "\(feature)")
+            XCTAssertTrue(settings.store.optionalFeatures().isOn(feature), "\(feature)")
+        }
+    }
+
+    func testOtherHTTPIsSavedOffOnlyWhenEveryKeyIsAbsent() async throws {
+        let oneUnreadable = try makeSettings(undecided: [.otherHTTP])
+        oneUnreadable.storage.getErrors[.groqAPI] = .interactionNotAllowed
+        await oneUnreadable.model.loadAllKeys()
+        XCTAssertNil(oneUnreadable.store.storedFeatureChoice(.otherHTTP))
+        XCTAssertTrue(oneUnreadable.store.optionalFeatures().isOn(.otherHTTP))
+
+        let allAbsent = try makeSettings(undecided: [.openRouter, .azure, .otherHTTP])
+        await allAbsent.model.loadAllKeys()
+        for feature in [OptionalFeature.openRouter, .azure, .otherHTTP] {
+            XCTAssertEqual(allAbsent.store.storedFeatureChoice(feature), false, "\(feature)")
+        }
+
+        let oneFound = try makeSettings(undecided: [.otherHTTP], values: [.ollamaURL: "http://ollama.test"])
+        await oneFound.model.loadAllKeys()
+        XCTAssertEqual(oneFound.store.storedFeatureChoice(.otherHTTP), true)
+        XCTAssertEqual(oneFound.model.ollamaURL, "http://ollama.test")
+        XCTAssertEqual(oneFound.reads().filter { $0 == .ollamaURL }.count, 1)
+    }
+
+    /// Applied directly, because loading a found OpenRouter key would fetch its models.
+    func testStoredKeyKeepsItsProviderOn() throws {
+        let settings = try makeSettings(undecided: [.openRouter])
+        settings.model.applyStoredCredentials([.openRouter: .found("key")])
+        XCTAssertEqual(settings.store.storedFeatureChoice(.openRouter), true)
+        XCTAssertEqual(settings.model.openRouterApiKey, "key")
+    }
+
+    func testGLMKeepsWorkingWhileOtherHTTPIsOff() async throws {
+        let settings = try makeSettings(on: [.compatibleBackends], values: [.zAIAPI: "zai-key"])
+        ClaudeCodeGLMIntegration.setConfigured(false)
+        await settings.model.loadAllKeys()
+        XCTAssertEqual(settings.reads().filter(Self.otherHTTPAccounts.contains), [.zAIAPI])
+        XCTAssertTrue(ClaudeCodeGLMIntegration.isConfigured())
+        XCTAssertEqual(settings.model.zaiApiKey, "")
+        XCTAssertFalse(settings.model.isZaiKeyValid)
+
+        // Neither a key nobody may read nor one that cannot be read means "not configured".
+        let bothOff = try makeSettings(values: [.zAIAPI: "zai-key"])
+        await bothOff.model.loadAllKeys()
+        XCTAssertFalse(bothOff.reads().contains(.zAIAPI))
+        XCTAssertTrue(ClaudeCodeGLMIntegration.isConfigured())
+
+        let unreadable = try makeSettings(on: [.compatibleBackends])
+        unreadable.storage.getErrors[.zAIAPI] = .interactionNotAllowed
+        await unreadable.model.loadAllKeys()
+        XCTAssertTrue(ClaudeCodeGLMIntegration.isConfigured())
+    }
+
+    // MARK: - Switching while the app runs
+
+    func testSwitchingOffAndOnKeepsTheKeyAndTheSavedModel() async throws {
+        let settings = try makeSettings(on: [.otherHTTP], values: [.ollamaURL: "http://ollama.test"])
+        let savedModel = GlobalSettingsStore.shared.preferredComposeModelRaw()
+        defer { GlobalSettingsStore.shared.setPreferredComposeModelRaw(savedModel) }
+        GlobalSettingsStore.shared.setPreferredComposeModelRaw(AIModel.deepseekChat.rawValue)
+        await settings.model.loadAllKeys()
+        XCTAssertEqual(settings.model.ollamaURL, "http://ollama.test")
+
+        await expect(settings.model.$isOllamaURLValid, toBecome: false) {
+            settings.store.setFeatures([.otherHTTP: false])
+        }
+        XCTAssertNotEqual(settings.model.ollamaURL, "http://ollama.test")
+        XCTAssertEqual(settings.storage.value(for: .ollamaURL), "http://ollama.test")
+        XCTAssertTrue(settings.storage.calls.allSatisfy { $0.operation == .get })
+        XCTAssertEqual(GlobalSettingsStore.shared.preferredComposeModelRaw(), AIModel.deepseekChat.rawValue)
+
+        await expect(settings.model.$isOllamaURLValid, toBecome: true) {
+            settings.store.setFeatures([.otherHTTP: true])
+        }
+        XCTAssertEqual(settings.model.ollamaURL, "http://ollama.test")
+    }
+
+    func testSwitchingOffKeepsConnectedFlags() throws {
+        let flags = ["OpenCodeCLIConnected", "CursorCLIConnected", "GrokBuildCLIConnected"]
+        preserveDefaults(flags)
+        for flag in flags {
+            UserDefaults.standard.set(true, forKey: flag)
+        }
+        // Stored keys are never loaded here, so no subscription starts while the providers are on.
+        let settings = try makeSettings(on: [.openCode, .cursor, .grokBuild])
+        let whileOn = settings.model.agentModeAvailabilityContext
+        XCTAssertTrue(whileOn.openCodeAvailable && whileOn.cursorAvailable && whileOn.grokBuildAvailable)
+
+        settings.store.setFeatures([.openCode: false, .cursor: false, .grokBuild: false])
+        settings.model.applyProviderSwitches()
+        let whileOff = settings.model.agentModeAvailabilityContext
+        XCTAssertFalse(whileOff.openCodeAvailable || whileOff.cursorAvailable || whileOff.grokBuildAvailable)
+        XCTAssertTrue(settings.model.directConnectedCLIProviders.isDisjoint(with: [.openCode, .cursor, .grokBuild]))
+        XCTAssertTrue(settings.model.isOpenCodeConnected && settings.model.isCursorConnected && settings.model.isGrokBuildConnected)
+        for flag in flags {
+            XCTAssertTrue(UserDefaults.standard.bool(forKey: flag), flag)
+        }
+    }
+
+    func testSavingAKeyTurnsItsProviderOnAndKeepsWhatWasTyped() async throws {
+        // The Z.AI key is loaded last, so the whole load has finished once it is published.
+        let settings = try makeSettings(values: [.zAIAPI: "zai-key"])
+        settings.model.groqApiKey = "typed"
+        await expect(settings.model.$isZaiKeyValid, toBecome: true) {
+            settings.model.turnOn(.otherHTTP, connecting: .groq)
+        }
+        XCTAssertEqual(settings.store.storedFeatureChoice(.otherHTTP), true)
+        XCTAssertEqual(settings.model.groqApiKey, "typed")
+        XCTAssertFalse(settings.reads().contains(.groqAPI))
+    }
+
+    func testDevinIsLookedForUnlessItWasSwitchedOff() throws {
+        let diskChecks = Counter()
+        let installed: @MainActor () -> Bool = {
+            diskChecks.add()
+            return true
+        }
+        let off = try makeSettings(devinInstalled: installed)
+        XCTAssertEqual(diskChecks.value, 0)
+        XCTAssertFalse(off.store.optionalFeatures().isOn(.devin))
+
+        let undecided = try makeSettings(undecided: [.devin], devinInstalled: installed)
+        XCTAssertEqual(diskChecks.value, 1)
+        XCTAssertTrue(undecided.store.optionalFeatures().isOn(.devin))
+        XCTAssertNil(undecided.store.storedFeatureChoice(.devin))
+    }
+
     // MARK: - Fixtures
+
+    private static let otherHTTPAccounts: [SecureStorageAccount] = [
+        .ollamaURL, .deepSeekAPI, .fireworksAPI, .grokAPI, .groqAPI, .zAIAPI
+    ]
+
+    private struct Settings {
+        let model: APISettingsViewModel
+        let store: GlobalSettingsStore
+        let storage: TestSecureStorageBackend
+
+        func reads() -> [SecureStorageAccount] {
+            storage.calls.filter { $0.operation == .get }.map(\.account)
+        }
+    }
+
+    /// Every provider is switched off unless it is listed. An undecided provider has no saved choice.
+    private func makeSettings(
+        on: Set<OptionalFeature> = [],
+        undecided: Set<OptionalFeature> = [],
+        values: [SecureStorageAccount: String] = [:],
+        devinInstalled: @escaping @MainActor () -> Bool = { false }
+    ) throws -> Settings {
+        // Loading the Z.AI key updates GLM's flag. A saved custom endpoint would be contacted.
+        preserveDefaults([
+            ClaudeCodeGLMIntegration.configuredDefaultsKey,
+            ClaudeCodeCompatibleBackendStore.shared.configuredDefaultsKey(for: .glmZAI),
+            "CustomProviderConfig"
+        ])
+        UserDefaults.standard.removeObject(forKey: "CustomProviderConfig")
+
+        let (store, cleanup) = try makeStore()
+        store.setFeatures(everyProvider(false).filter { !undecided.contains($0.key) }.merging(on.map { ($0, true) }) { $1 })
+        let storage = TestSecureStorageBackend(values: values)
+        let keys = KeyManager(secureService: SecureKeysService(secureStorage: storage))
+        let model = APISettingsViewModel(
+            aiQueriesService: AIQueriesService(keyManager: keys),
+            keyManager: keys,
+            loadStoredDataOnInit: false,
+            antigravityRuntimeInstalledProvider: { false },
+            antigravityCLIInstalledProvider: { false },
+            devinRuntimeInstalledProvider: devinInstalled,
+            featureSettings: store
+        )
+        addTeardownBlock { @MainActor in
+            model.prepareForWindowClose()
+            cleanup()
+        }
+        return Settings(model: model, store: store, storage: storage)
+    }
+
+    private func everyProvider(_ isOn: Bool) -> [OptionalFeature: Bool] {
+        Dictionary(uniqueKeysWithValues: OptionalFeature.allCases.filter(\.isProvider).map { ($0, isOn) })
+    }
+
+    private func preserveDefaults(_ keys: [String]) {
+        let saved = keys.map { ($0, UserDefaults.standard.object(forKey: $0)) }
+        addTeardownBlock {
+            for (key, value) in saved {
+                UserDefaults.standard.set(value, forKey: key)
+            }
+        }
+    }
+
+    /// Makes a change and waits for the view model to publish its result.
+    private func expect<Value: Equatable>(
+        _ publisher: Published<Value>.Publisher,
+        toBecome value: Value,
+        after change: () -> Void
+    ) async {
+        let reached = expectation(description: "\(value)")
+        reached.assertForOverFulfill = false
+        let subscription = publisher.dropFirst().sink { if $0 == value { reached.fulfill() } }
+        change()
+        await fulfillment(of: [reached], timeout: 5)
+        subscription.cancel()
+    }
 
     private func makeStore() throws -> (GlobalSettingsStore, () -> Void) {
         let root = FileManager.default.temporaryDirectory
