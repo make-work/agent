@@ -5347,6 +5347,25 @@ final class ClaudeNativeProviderTurnLifecycleTests: XCTestCase {
         await h.host.claudeCoordinator.shutdownClaudeSession(session)
     }
 
+    func testShutdownSavesASteerThatIsWaitingForAnApproval() async throws {
+        let (h, session, controller, service) = try await startRunWithAnEarlySteer()
+        await controller.emit(.approvalRequest(lateApproval("shutdown-receipt")))
+        await until("the approval is on screen") { session.pendingApproval != nil }
+        session.isMCPInstructionDispatchInProgress = false
+        let flush = try await startFlushUntilTheSteerIsHeld(session: session, service: service)
+
+        await service.cancelRun(
+            tabID: session.tabID, session: session, intent: .runtimeShutdown, completion: .terminalTeardownCompleted
+        )
+        await flush.task.value
+
+        XCTAssertEqual(session.composerState.recoveredQueue, [.init(text: "early steer", tags: [], workflow: nil)])
+        XCTAssertEqual(session.draftText, "", "it is saved in one place only")
+        let sent = await controller.sentCount
+        XCTAssertEqual(sent, 1, "Only the first message has gone out")
+        await h.host.claudeCoordinator.shutdownClaudeSession(session)
+    }
+
     /// An approval already on screen when the steer is typed is a deliberate interrupt.
     func testSteerTypedAfterAnApprovalStillCancelsIt() async throws {
         let (h, session, controller, _) = try await startCooperativeSpyRun(cooperative: false)
