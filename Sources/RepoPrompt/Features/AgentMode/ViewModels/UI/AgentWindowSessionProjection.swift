@@ -82,6 +82,7 @@ final class AgentWindowSessionProjection: Identifiable {
             carrierChanges: isRetained ? manager.$workspaces.dropFirst().map { _ in () }.eraseToAnyPublisher() : nil,
             selectionIsCurrent: selectionIsCurrent
         )
+        transcript.screenUpdates = destination.ui.screenUpdates
         transcript.onSnapshotUpdated = { [weak self] snapshot in
             self?.handleSnapshotUpdated(snapshot)
         }

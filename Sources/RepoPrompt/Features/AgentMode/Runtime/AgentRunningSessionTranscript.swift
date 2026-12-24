@@ -38,9 +38,22 @@ final class AgentRunningSessionTranscript: ObservableObject, Identifiable {
     let id = UUID()
     let writerIdentity: AgentSessionRuntimeStore.WriterIdentity
     let title: String
-    @Published private(set) var isLoading = false
-    @Published private(set) var isDetached = false
-    @Published private(set) var snapshot: Snapshot?
+    /// The window that shows this transcript. Until it is set, every change redraws at once.
+    var screenUpdates = AgentWindowScreenUpdates()
+    /// Declared here so that `@Published` doesn't redraw by itself; its own publishers stay immediate.
+    nonisolated(unsafe) let objectWillChange = ObservableObjectPublisher()
+    @Published private(set) var isLoading = false {
+        willSet { screenUpdates.redraw(objectWillChange) }
+    }
+
+    @Published private(set) var isDetached = false {
+        willSet { screenUpdates.redraw(objectWillChange) }
+    }
+
+    @Published private(set) var snapshot: Snapshot? {
+        willSet { screenUpdates.redraw(objectWillChange) }
+    }
+
     var onSnapshotUpdated: (@MainActor (Snapshot) -> Void)?
     var onWriterReleased: (@MainActor () -> Void)?
     private var observation: AnyCancellable?
@@ -126,6 +139,7 @@ final class AgentRunningSessionTranscript: ObservableObject, Identifiable {
     func publishAnswers(_ pending: AgentAskUserPendingState?) {
         guard let pending, case let .askUser(displayed)? = snapshot?.pendingInteraction,
               displayed.interaction.id == pending.interaction.id, displayed != pending else { return }
+        objectWillChange.send()
         snapshot?.pendingInteraction = .askUser(pending)
     }
 

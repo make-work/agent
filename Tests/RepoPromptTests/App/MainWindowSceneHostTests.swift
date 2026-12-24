@@ -737,11 +737,15 @@ final class MainWindowSceneHostTests: XCTestCase {
                 let counters = AgentModePerfDiagnostics.debugStateSnapshot(lineLimit: 1)["counters"] as? [String: Int]
                 return counters?["ui.body.agentSessionsSidebar"] ?? 0
             }
+            // This window is never on a display, so its redraws would wait for ever. Count it as
+            // visible, which also stands in for one display refresh.
+            let screenUpdates = state.agentModeViewModel.ui.screenUpdates
             func settle() async {
                 for _ in 0 ..< 5 {
                     let rendered = expectation(description: "Run loop turn rendered")
                     RunLoop.main.perform {
                         MainActor.assumeIsolated {
+                            screenUpdates.setVisible(true)
                             view.layoutSubtreeIfNeeded()
                             rendered.fulfill()
                         }
@@ -754,6 +758,7 @@ final class MainWindowSceneHostTests: XCTestCase {
                 let before = sidebarBodies()
                 apply()
                 try await AsyncTestWait.waitUntil("\(change) reaches the sidebar") {
+                    screenUpdates.setVisible(true)
                     view.layoutSubtreeIfNeeded()
                     return sidebarBodies() > before
                 }

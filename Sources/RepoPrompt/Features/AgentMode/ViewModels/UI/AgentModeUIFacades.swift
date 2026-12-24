@@ -20,6 +20,7 @@ final class AgentModeUIFacades {
         sessionSidebar.screenUpdates = screenUpdates
         transcript.screenUpdates = screenUpdates
         runInteraction.screenUpdates = screenUpdates
+        runtimeMetrics.runtimeVM.screenUpdates = screenUpdates
         composer.perfRecorder = perfRecorder
         statusPills.perfRecorder = perfRecorder
         runtimeMetrics.perfRecorder = perfRecorder

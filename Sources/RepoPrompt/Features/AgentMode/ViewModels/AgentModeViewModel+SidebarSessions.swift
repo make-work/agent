@@ -468,6 +468,8 @@ extension AgentModeViewModel {
         workspaceID: UUID?,
         includeComposeTabsWithoutAgentSessions: Bool
     ) -> [SidebarSession] {
+        // The revision below only covers changes that have been compared.
+        ui.screenUpdates.finish(.sidebarRows)
         let restorePresentation = sidebarRestorePresentationKey
         let unsentForegroundDraftTabIDs = sidebarUnsentForegroundDraftTabIDs(for: workspaceID, tabs: tabs)
         let cacheKey = SidebarSessionRowsCacheKey(

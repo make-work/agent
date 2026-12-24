@@ -4,18 +4,27 @@ import Combine
 /// Makes many changes between two display refreshes cost one window one redraw.
 ///
 /// Stores keep their newest value at once. Only the signal that makes SwiftUI redraw waits here,
-/// together with the window's pending session refresh. In a hidden window both wait until it is
-/// shown. Without a window nothing waits.
+/// together with the work that prepares what the views show. In a hidden window both wait until it
+/// is shown. Without a window nothing waits.
 @MainActor
 final class AgentWindowScreenUpdates: NSObject {
+    /// In the order they run, because refreshing the chat can change sidebar rows.
+    enum Refresh: CaseIterable {
+        case chat, sidebarRows
+    }
+
     private var waitingSignals: [ObjectIdentifier: ObservableObjectPublisher] = [:]
-    private var waitingRefresh: (() -> Void)?
+    private var waitingRefreshes: [Refresh: () -> Void] = [:]
     private weak var window: NSWindow?
     private var displayLink: CADisplayLink?
     private var isVisible = true
 
+    var hasWindow: Bool {
+        displayLink != nil
+    }
+
     var isWindowHidden: Bool {
-        displayLink != nil && !isVisible
+        hasWindow && !isVisible
     }
 
     /// The display link keeps this object alive until the window is detached.
@@ -41,7 +50,7 @@ final class AgentWindowScreenUpdates: NSObject {
     }
 
     func redraw(_ signal: ObservableObjectPublisher) {
-        guard displayLink != nil else {
+        guard hasWindow else {
             signal.send()
             return
         }
@@ -49,21 +58,26 @@ final class AgentWindowScreenUpdates: NSObject {
         resumeIfNeeded()
     }
 
-    /// Replaces a refresh that is already waiting, so callers keep their own record of what is due.
-    func requestRefresh(_ refresh: @escaping () -> Void) {
-        guard displayLink != nil else {
+    /// Replaces a waiting refresh of the same kind, so callers keep their own record of what is due.
+    func request(_ kind: Refresh, _ refresh: @escaping () -> Void) {
+        guard hasWindow else {
             refresh()
             return
         }
-        waitingRefresh = refresh
+        waitingRefreshes[kind] = refresh
         resumeIfNeeded()
     }
 
-    /// Refreshes first, so the stores it changes are redrawn in the same pass.
+    /// Runs a waiting refresh now, for code that reads its result.
+    func finish(_ kind: Refresh) {
+        waitingRefreshes.removeValue(forKey: kind)?()
+    }
+
+    /// Refreshes first, so the stores they change are redrawn in the same pass.
     func run() {
-        let refresh = waitingRefresh
-        waitingRefresh = nil
-        refresh?()
+        for kind in Refresh.allCases {
+            finish(kind)
+        }
         let signals = waitingSignals.values
         waitingSignals = [:]
         for signal in signals {
@@ -74,7 +88,7 @@ final class AgentWindowScreenUpdates: NSObject {
     }
 
     private func resumeIfNeeded() {
-        guard isVisible, waitingRefresh != nil || !waitingSignals.isEmpty else { return }
+        guard isVisible, !waitingRefreshes.isEmpty || !waitingSignals.isEmpty else { return }
         displayLink?.isPaused = false
     }
 

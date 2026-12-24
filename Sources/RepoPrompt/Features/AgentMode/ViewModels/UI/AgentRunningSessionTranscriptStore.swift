@@ -25,6 +25,7 @@ extension AgentModeViewModel {
                   title: tab.activeAgentSessionID == sessionID ? tab.name : nil
               )
         else { return false }
+        transcript.screenUpdates = ui.screenUpdates
         ui.runningSessionTranscript.transcript = transcript
         if sidebarForeignWriters[tabID]?.identity == transcript.writerIdentity {
             acknowledgeSidebarRunAttention(tabID: tabID)
