@@ -708,7 +708,10 @@ final class AgentSessionLinkCapturingACPProvider: ACPAgentProvider, @unchecked S
         lock.unlock()
         let padding = String(repeating: "x", count: Int(environment["ACP_TEST_PROMPT_PADDING"] ?? "") ?? 0)
         guard environment["ACP_TEST_ANTIGRAVITY_PROMPT"] == "1" else {
-            return [["type": "text", "text": padding + message.userMessage]]
+            guard environment["ACP_TEST_IMAGE_INPUT"] == "1" else {
+                return [["type": "text", "text": padding + message.userMessage]]
+            }
+            return try ACPPromptContentBuilder.blocks(text: padding + message.userMessage, attachments: request.attachments)
         }
         let antigravity = AntigravityACPAgentProvider(
             executablePath: commandPath, harnessPath: nil, installedRuntime: { nil },

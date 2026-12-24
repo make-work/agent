@@ -23,7 +23,7 @@ package enum AgentSessionLinkManagedSteerOutcome: Equatable {
     /// The provider path accepted it in the given state.
     case delivered(DomainAgentSessionLinkDeliveryState)
     /// RepoPrompt withdrew the row before any provider accepted it. Nothing was delivered.
-    case notAccepted(message: String)
+    case notAccepted(message: String, failure: AgentSessionLinkSendFailure = .steerNotAccepted)
     /// RepoPrompt could not learn whether a provider accepted it. The row may still be in flight.
     case unconfirmed(message: String)
 }

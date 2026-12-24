@@ -856,6 +856,7 @@ extension AgentSessionLinkExecutionRuntime {
             [AgentACPSteeringAttemptLedger.ReplayableUserIntent(
                 sourceID: userItem.id,
                 providerText: providerMessage,
+                attachments: attachments,
                 managed: .init(
                     sink: AgentSessionLinkManagedSteerSink(),
                     attributedItemID: userItem.id,

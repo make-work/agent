@@ -243,7 +243,7 @@ struct AgentComposerView: View, Equatable {
     }
 
     var canAttachFiles: Bool {
-        currentTabID.map(canMutateAttachments) == true && AgentModeViewModel.providerSupportsImageAttachments(props.selectedAgent)
+        currentTabID.map(canMutateAttachments) == true && props.selectedAgent.acceptsFileAttachments
     }
 
     var renderedSubmitTarget: AgentComposerSubmitTarget? {

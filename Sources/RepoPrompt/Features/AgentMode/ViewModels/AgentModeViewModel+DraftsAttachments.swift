@@ -338,17 +338,12 @@ extension AgentModeViewModel {
 
     // MARK: - Attach Guard
 
-    /// Grok Build advertises no ACP image capability; its provider rejects attachments.
-    static func providerSupportsImageAttachments(_ agent: AgentProviderKind) -> Bool {
-        agent != .grokBuild
-    }
-
     /// The rule shared by the attach button, paste, and drop for `tabID`'s session.
     func imageAttachmentBlockReason(tabID: UUID?) -> AgentImageAttachmentBlockReason? {
         let agent = tabID.flatMap { sessions[$0]?.selectedAgent } ?? selectedAgent
         return AgentImageAttachmentGuard.blockReason(
             hasTab: tabID != nil,
-            providerSupportsImages: Self.providerSupportsImageAttachments(agent),
+            providerSupportsImages: agent.acceptsFileAttachments,
             providerName: agent.displayName
         )
     }

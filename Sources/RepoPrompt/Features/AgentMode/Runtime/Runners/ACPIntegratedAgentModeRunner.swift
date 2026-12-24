@@ -764,6 +764,16 @@ final class ACPIntegratedAgentModeRunner {
             onContentRefusal("This agent does not accept images. Your message is back in the composer.")
             return false
         }
+        let steersWithoutCancel = controller.steersWithoutCancellingPrompt
+        if !steersWithoutCancel, !attachments.isEmpty {
+            // Read the files as the send will, so an unreadable one never costs the user the running turn.
+            do {
+                try await Task.detached { _ = try ACPPromptContentBuilder.blocks(text: "", attachments: attachments) }.value
+            } catch {
+                onContentRefusal(error.localizedDescription)
+                return false
+            }
+        }
         guard inputResourcesAreCurrent(), session.runState == .running,
               session.runID == runID,
               session.activeRunAttemptID == runAttemptID,
@@ -778,7 +788,6 @@ final class ACPIntegratedAgentModeRunner {
         // locks provider selection while a run is active, and reapplying Cursor/OpenCode
         // dynamic model aliases (notably Cursor `auto`) can fail before session/cancel.
 
-        let steersWithoutCancel = controller.steersWithoutCancellingPrompt
         var replacementToken: ACPAgentSessionController.SteeringReplacementToken?
         let abandonReplacementIfNeeded = { [controller] in
             if let token = replacementToken {
@@ -790,7 +799,10 @@ final class ACPIntegratedAgentModeRunner {
             setRunningStatus("Interrupting…", source: .transport, session: session, urgent: true)
             log("active steering interrupt begin attempt=\(runAttemptID)", runID: runID)
             do {
-                let disposition = try await controller.interruptActivePromptForSteering(replacementBatchID: batchID)
+                let disposition = try await controller.interruptActivePromptForSteering(
+                    replacementBatchID: batchID,
+                    newestMessageSentAt: ledger?.inFlight?.entries.map(\.createdAt).max()
+                )
                 switch disposition {
                 case let .interrupted(token):
                     replacementToken = token
@@ -800,6 +812,13 @@ final class ACPIntegratedAgentModeRunner {
                     // Predecessor settled naturally; route this batch to warm typed follow-up
                     // instead of writing into a finished attempt.
                     log("active steering skipped; predecessor already completed attempt=\(runAttemptID)", runID: runID)
+                    return false
+                case .heldForApproval:
+                    // The whole batch goes out with the next turn, in order.
+                    if session.runState == .running {
+                        setRunningStatus("Thinking…", source: .transport, session: session, urgent: true)
+                    }
+                    log("active steering held for a tool approval attempt=\(runAttemptID)", runID: runID)
                     return false
                 case .readyWithoutPredecessor:
                     log("active steering continuing without active predecessor attempt=\(runAttemptID)", runID: runID)
