@@ -1038,7 +1038,7 @@ extension WorkspaceManagerViewModel {
         case unreadable
     }
 
-    private struct SavedFileIdentity: Equatable {
+    private struct SavedFileIdentity: Hashable {
         let device: dev_t
         let inode: ino_t
         let size: off_t
@@ -1073,32 +1073,62 @@ extension WorkspaceManagerViewModel {
         }
     }
 
-    private struct SavedMarkerVersion {
-        let file: SavedFileIdentity
+    private struct SavedFileVersion: Hashable {
+        let path: String
+        let identity: SavedFileIdentity
+
+        init?(_ fileURL: URL) {
+            guard let identity = SavedFileIdentity(fileURL) else { return nil }
+            path = fileURL.path
+            self.identity = identity
+        }
+    }
+
+    private struct SavedMarker {
+        let version: SavedFileVersion
         /// Nil when the bytes are not a workspace document.
         let document: SavedMarkerDocument?
     }
 
-    /// The last version read of each saved file, by path. Shared by every window.
-    private nonisolated static let savedMarkers = OSAllocatedUnfairLock(initialState: [String: SavedMarkerVersion]())
+    /// The last version read of each saved file, by path. Shared by every window. Moved and deleted
+    /// files are never looked up again, so a full table drops an entry; dropping one costs a read.
+    private nonisolated static let savedMarkers = OSAllocatedUnfairLock(initialState: [String: SavedMarker]())
+    nonisolated static let savedMarkerLimit = 256
     #if DEBUG
         nonisolated static let savedMarkerReadsForTesting = OSAllocatedUnfairLock(initialState: [String: Int]())
+        nonisolated static let beforeSavedMarkerReadForTesting =
+            OSAllocatedUnfairLock<(@Sendable (String) -> Void)?>(initialState: nil)
+        nonisolated static var savedMarkerCountForTesting: Int {
+            savedMarkers.withLock { $0.count }
+        }
     #endif
 
-    /// Runs every window's bulk check one at a time, so the first reads a changed file and the rest
-    /// reuse it. A superseded check stops before its next file; its caller discards the result.
-    private actor AuthorityIncompleteRestoreReader {
-        static let shared = AuthorityIncompleteRestoreReader()
+    /// Lets every window's bulk check share one read of each file version. A stalled read holds up
+    /// only the checks that need that file, because one slot remains for the others.
+    private actor SavedMarkerReads {
+        static let shared = SavedMarkerReads()
+        private var inProgress: [SavedFileVersion: Task<SavedMarkerDocument?, Never>] = [:]
+        private let queue: OperationQueue = {
+            let queue = OperationQueue()
+            queue.maxConcurrentOperationCount = 2
+            queue.qualityOfService = .userInitiated
+            return queue
+        }()
 
-        func incompleteIDs(from candidates: [AuthorityIncompleteRestoreCandidate]) -> Set<UUID> {
-            var incomplete: Set<UUID> = []
-            for candidate in candidates {
-                guard !Task.isCancelled else { break }
-                if WorkspaceManagerViewModel.savedConsolidationMarkerStatus(for: candidate) != .unmarked {
-                    incomplete.insert(candidate.workspaceID)
+        func document(for version: SavedFileVersion) async -> SavedMarkerDocument? {
+            if let known = WorkspaceManagerViewModel.rememberedMarker(for: version) { return known.document }
+            if let read = inProgress[version] { return await read.value }
+            let read = Task<SavedMarkerDocument?, Never> { [queue] in
+                await withCheckedContinuation { continuation in
+                    queue.addOperation {
+                        continuation.resume(returning: WorkspaceManagerViewModel.readSavedMarker(version))
+                    }
                 }
             }
-            return incomplete
+            inProgress[version] = read
+            let document = await read.value
+            inProgress[version] = nil
+            return document
         }
     }
 
@@ -1166,24 +1196,60 @@ extension WorkspaceManagerViewModel {
     private nonisolated static func savedConsolidationMarkerStatus(
         for candidate: AuthorityIncompleteRestoreCandidate
     ) -> SavedConsolidationMarkerStatus {
-        let path = candidate.savedFileURL.path
-        // Identify the file before reading it, so a replacement during the read is not reused.
-        guard let file = SavedFileIdentity(candidate.savedFileURL) else { return .unreadable }
-        let saved: SavedMarkerDocument?
-        if let known = savedMarkers.withLock({ $0[path] }), known.file == file {
-            saved = known.document
-        } else {
-            #if DEBUG
-                savedMarkerReadsForTesting.withLock { $0[path, default: 0] += 1 }
-            #endif
-            // A failed read may be temporary, so it is not remembered.
-            guard let data = try? Data(contentsOf: candidate.savedFileURL) else { return .unreadable }
-            let decoded = try? JSONDecoder().decode(SavedMarkerDocument.self, from: data)
-            savedMarkers.withLock { $0[path] = SavedMarkerVersion(file: file, document: decoded) }
-            saved = decoded
+        guard let version = SavedFileVersion(candidate.savedFileURL) else { return .unreadable }
+        if let known = rememberedMarker(for: version) {
+            return markerStatus(known.document, workspaceID: candidate.workspaceID)
         }
-        guard saved?.id == candidate.workspaceID else { return .unreadable }
+        return markerStatus(readSavedMarker(version), workspaceID: candidate.workspaceID)
+    }
+
+    private nonisolated static func markerStatus(
+        _ saved: SavedMarkerDocument?, workspaceID: UUID
+    ) -> SavedConsolidationMarkerStatus {
+        guard saved?.id == workspaceID else { return .unreadable }
         return saved?.consolidatedIntoWorkspaceID == nil ? .unmarked : .marked
+    }
+
+    private nonisolated static func rememberedMarker(for version: SavedFileVersion) -> SavedMarker? {
+        guard let known = savedMarkers.withLock({ $0[version.path] }), known.version == version else { return nil }
+        return known
+    }
+
+    /// The version was identified before this read, so a replacement during it is not reused.
+    private nonisolated static func readSavedMarker(_ version: SavedFileVersion) -> SavedMarkerDocument? {
+        #if DEBUG
+            savedMarkerReadsForTesting.withLock { $0[version.path, default: 0] += 1 }
+            let beforeRead = beforeSavedMarkerReadForTesting.withLock { $0 }
+            beforeRead?(version.path)
+        #endif
+        // A failed read may be temporary, so it is not remembered.
+        guard let data = try? Data(contentsOf: URL(fileURLWithPath: version.path)) else { return nil }
+        let document = try? JSONDecoder().decode(SavedMarkerDocument.self, from: data)
+        savedMarkers.withLock { markers in
+            if markers[version.path] == nil, markers.count >= savedMarkerLimit {
+                markers.remove(at: markers.startIndex)
+            }
+            markers[version.path] = SavedMarker(version: version, document: document)
+        }
+        return document
+    }
+
+    /// A superseded check stops before its next file, and its caller discards the result.
+    private nonisolated static func authorityIncompleteRestoreIDs(
+        from candidates: [AuthorityIncompleteRestoreCandidate]
+    ) async -> Set<UUID> {
+        var incomplete: Set<UUID> = []
+        for candidate in candidates {
+            guard !Task.isCancelled else { break }
+            var status = SavedConsolidationMarkerStatus.unreadable
+            if let version = SavedFileVersion(candidate.savedFileURL) {
+                status = await markerStatus(
+                    SavedMarkerReads.shared.document(for: version), workspaceID: candidate.workspaceID
+                )
+            }
+            if status != .unmarked { incomplete.insert(candidate.workspaceID) }
+        }
+        return incomplete
     }
 
     /// Check the persisted marker without changing the presenting window's restore classification.
@@ -1269,7 +1335,7 @@ extension WorkspaceManagerViewModel {
                 await beforeAuthorityRestoreSavedReadForTesting?(nil)
             #endif
             guard ownsAuthorityRestoreClassification(attemptID, publicationSequence: publicationSequence) else { return .superseded }
-            let incompleteIDs = await AuthorityIncompleteRestoreReader.shared.incompleteIDs(from: candidates)
+            let incompleteIDs = await Self.authorityIncompleteRestoreIDs(from: candidates)
             guard ownsAuthorityRestoreClassification(attemptID, publicationSequence: publicationSequence) else { return .superseded }
             // Consult live guards, never a pre-await capture. The attempt owns both membership and results.
             authorityIncompleteConsolidatedRestoreIDs = incompleteIDs.union(

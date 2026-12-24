@@ -5504,6 +5504,85 @@ import XCTest
             }
         }
 
+        func testAStalledSavedReadDoesNotHoldUpOtherFiles() async throws {
+            try await Fixture.run { f in
+                let waiting = f.makeManager()
+                let independent = f.makeManager()
+                let (dirty, stalled) = try await prepareRestoreClassificationRace(f, manager: waiting, initiallyPending: false)
+                waiting.activeWorkspace = waiting.workspace(withID: Fixture.defaultID)
+                let stalledPath = try XCTUnwrap(dirty.workspaces.first { $0.document.workspaceID == stalled.id }).document.fileURL.path
+                var marked = try XCTUnwrap(f.decoded(dirty).first { $0.id == Fixture.requestedID })
+                marked.consolidatedIntoWorkspaceID = stalled.id
+                // New versions of both files, so neither result is remembered.
+                try f.writeDocument(marked)
+                try f.writeDocument(stalled)
+
+                let entered = XCTestExpectation(description: "the stalled read started")
+                let release = DispatchSemaphore(value: 0)
+                WorkspaceManagerViewModel.beforeSavedMarkerReadForTesting.withLock {
+                    $0 = { path in
+                        guard path == stalledPath else { return }
+                        entered.fulfill()
+                        release.wait()
+                    }
+                }
+                defer {
+                    WorkspaceManagerViewModel.beforeSavedMarkerReadForTesting.withLock { $0 = nil }
+                    release.signal()
+                }
+                let everything = f.catalog(dirty, sequence: dirty.publicationSequence + 1, catalogRevision: dirty.catalogRevision)
+                XCTAssertNotNil(try waiting.applyDomainWorkspaceCatalog(
+                    everything, projection: .full(f.decoded(everything)), preferredActiveWorkspaceID: nil,
+                    rootMapPolicy: .snapshotMetadata
+                ).receipt)
+                await self.fulfillment(of: [entered], timeout: 5)
+
+                let others = f.catalog(
+                    dirty, sequence: dirty.publicationSequence + 1, catalogRevision: dirty.catalogRevision,
+                    dropping: [stalled.id], unavailable: [stalled.id]
+                )
+                XCTAssertNotNil(try independent.applyDomainWorkspaceCatalog(
+                    others, projection: .full(f.decoded(others)), preferredActiveWorkspaceID: nil,
+                    rootMapPolicy: .snapshotMetadata
+                ).receipt)
+                let finished = XCTestExpectation(description: "the check of another file finished")
+                let check = Task { @MainActor in
+                    await independent.awaitAuthorityIncompleteRestoreClassificationForTesting()
+                    finished.fulfill()
+                }
+                await self.fulfillment(of: [finished], timeout: 5)
+                XCTAssertTrue(independent.pendingConsolidatedRestoreIDs.contains(marked.id))
+                XCTAssertFalse(waiting.pendingConsolidatedRestoreIDs.contains(marked.id), "its check still needs the stalled file")
+
+                release.signal()
+                await check.value
+                await waiting.awaitAuthorityIncompleteRestoreClassificationForTesting()
+                XCTAssertTrue(waiting.pendingConsolidatedRestoreIDs.contains(marked.id))
+                XCTAssertFalse(waiting.pendingConsolidatedRestoreIDs.contains(stalled.id))
+            }
+        }
+
+        func testRememberedSavedMarkersStayBoundedAcrossCreateMoveAndRemove() async throws {
+            let folder = FileManager.default.temporaryDirectory.appendingPathComponent("saved-markers-\(UUID())")
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: folder) }
+            let limit = WorkspaceManagerViewModel.savedMarkerLimit
+            let workspace = WorkspaceModel(name: "Moving", repoPaths: [])
+            let bytes = try JSONEncoder().encode(workspace)
+            // Every round uses two new paths, so this passes twice the limit.
+            for round in 0 ..< limit {
+                let created = folder.appendingPathComponent("\(round)-created.json")
+                let moved = folder.appendingPathComponent("\(round)-moved.json")
+                try bytes.write(to: created)
+                _ = await WorkspaceManagerViewModel.savedWorkspaceIsUnmarked(id: workspace.id, fileURL: created)
+                try FileManager.default.moveItem(at: created, to: moved)
+                _ = await WorkspaceManagerViewModel.savedWorkspaceIsUnmarked(id: workspace.id, fileURL: moved)
+                try FileManager.default.removeItem(at: moved)
+                XCTAssertLessThanOrEqual(WorkspaceManagerViewModel.savedMarkerCountForTesting, limit)
+            }
+            XCTAssertEqual(WorkspaceManagerViewModel.savedMarkerCountForTesting, limit, "the table filled, so the bound was reached")
+        }
+
         func testSupersededSavedReadStillBlocksUnsafeWorkspace() async throws {
             enum Unsafe: CaseIterable { case marked, unreadable, retiredDuringRead, deletedDuringRead }
             for unsafe in Unsafe.allCases {
