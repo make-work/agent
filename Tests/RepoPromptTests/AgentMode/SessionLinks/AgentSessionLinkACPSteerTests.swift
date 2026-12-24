@@ -2824,7 +2824,128 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
         XCTAssertFalse(readRPCMethods(from: fixture.rpcLogURL).contains("session/cancel"))
     }
 
-    func testCancelFirstProviderKeepsFilesOutOfLiveSteering() async throws {
+    func testCancelFirstFileSteerReplaysInterruptedFiles() async throws {
+        let fixture = try await makeRealFixture(providerID: .openCode, extraEnv: ["ACP_TEST_IMAGE_INPUT": "1"])
+        let vm = fixture.viewModel
+        let session = fixture.session
+        let tabID = session.tabID
+        let root = fixture.directory.appendingPathComponent("retained", isDirectory: true)
+        vm.sessionAttachmentsRootOverride = { root }
+        let first = try managedFile(fixture, .image)
+        session.pendingFileAttachments = [first.file]
+        vm.submitUserTurn(text: "Start working", tabID: tabID)
+        _ = try await fixture.scheduler.waitForPrompt(1)
+
+        let second = try managedFile(fixture, .image)
+        session.pendingFileAttachments = [second.file]
+        XCTAssertEqual(vm.submitUserTurn(text: "Use this too", tabID: tabID), .submitted)
+        let prompt = try await fixture.scheduler.waitForPrompt(2)
+        XCTAssertTrue(prompt.text.contains("Start working"))
+        XCTAssertTrue(prompt.text.contains("Use this too"))
+        XCTAssertEqual(try imagePayloads(fixture, prompt: 2), [first.data, second.data])
+        XCTAssertTrue(session.pendingFileAttachments.isEmpty)
+
+        fixture.scheduler.complete(2, stopReason: "end_turn")
+        try await AsyncTestWait.waitUntil("the turn completes", timeout: 4.0) { session.runState == .completed }
+        try await assertRetained([first.file, second.file], in: root, fixture: fixture)
+        XCTAssertEqual(readRPCMethods(from: fixture.rpcLogURL).count(where: { $0 == "session/cancel" }), 1)
+        XCTAssertFalse(fixture.scheduler.hasPrompt(3))
+    }
+
+    func testCancelFirstReplaysFileOnlyPrompt() async throws {
+        let fixture = try await makeRealFixture(providerID: .openCode, extraEnv: ["ACP_TEST_IMAGE_INPUT": "1"])
+        let vm = fixture.viewModel
+        let session = fixture.session
+        let tabID = session.tabID
+        func sendFile() throws -> Data {
+            let image = try managedFile(fixture, .image)
+            session.pendingFileAttachments = [image.file]
+            XCTAssertEqual(vm.submitUserTurn(text: "", tabID: tabID), .submitted)
+            return image.data
+        }
+        let first = try sendFile()
+        _ = try await fixture.scheduler.waitForPrompt(1)
+
+        // The first prompt has files and no text, and so does the message that interrupts it.
+        let second = try sendFile()
+        let replay = try await fixture.scheduler.waitForPrompt(2)
+        XCTAssertEqual(try imagePayloads(fixture, prompt: 2), [first, second])
+        XCTAssertEqual(replay.text.components(separatedBy: "(attached files)").count - 1, 2)
+
+        // A message sent behind that one starts the next turn, which is then interrupted in its place.
+        let third = try sendFile()
+        fixture.scheduler.complete(2, stopReason: "end_turn")
+        _ = try await fixture.scheduler.waitForPrompt(3)
+        XCTAssertEqual(try imagePayloads(fixture, prompt: 3), [third])
+        XCTAssertEqual(vm.submitUserTurn(text: "What is this?", tabID: tabID), .submitted)
+        let last = try await fixture.scheduler.waitForPrompt(4)
+        XCTAssertEqual(try imagePayloads(fixture, prompt: 4), [third])
+        XCTAssertTrue(last.text.contains("(attached files)"))
+        XCTAssertTrue(last.text.contains("What is this?"))
+        fixture.scheduler.complete(4, stopReason: "end_turn")
+        try await AsyncTestWait.waitUntil("the last turn completes", timeout: 4.0) { session.runState == .completed }
+    }
+
+    func testUnreadableImageDoesNotInterruptTurn() async throws {
+        for missingFileWasInterrupted in [false, true] {
+            let fixture = try await makeRealFixture(providerID: .openCode, extraEnv: ["ACP_TEST_IMAGE_INPUT": "1"])
+            let vm = fixture.viewModel
+            let session = fixture.session
+            let tabID = session.tabID
+            let image = try managedFile(fixture, .image).file
+            session.pendingFileAttachments = missingFileWasInterrupted ? [image] : []
+            vm.submitUserTurn(text: "Start working", tabID: tabID)
+            _ = try await fixture.scheduler.waitForPrompt(1)
+
+            try FileManager.default.removeItem(atPath: path(of: image))
+            session.pendingFileAttachments = missingFileWasInterrupted ? [] : [image]
+            XCTAssertEqual(vm.submitUserTurn(text: "Look at this", tabID: tabID), .submitted)
+            try await AsyncTestWait.waitUntil("the refused message returns", timeout: 4.0) {
+                session.items.contains { $0.kind == .error }
+            }
+            XCTAssertEqual(session.items.count(where: { $0.kind == .error }), 1)
+            XCTAssertEqual(session.draftText, "Look at this")
+            XCTAssertEqual(session.pendingFileAttachments, missingFileWasInterrupted ? [] : [image])
+            XCTAssertFalse(session.items.contains { $0.kind == .user && $0.text == "Look at this" })
+            XCTAssertEqual(session.runState, .running)
+
+            fixture.scheduler.complete(1, stopReason: "end_turn")
+            try await AsyncTestWait.waitUntil("the original turn completes", timeout: 4.0) { session.runState == .completed }
+            XCTAssertFalse(fixture.scheduler.hasPrompt(2))
+            XCTAssertFalse(readRPCMethods(from: fixture.rpcLogURL).contains("session/cancel"))
+        }
+    }
+
+    func testManagedSteerRefusedForMissingImageIsNeitherLostNorRepeated() async throws {
+        let fixture = try await makeRealFixture(providerID: .openCode, extraEnv: ["ACP_TEST_IMAGE_INPUT": "1"])
+        let vm = fixture.viewModel
+        let session = fixture.session
+        let image = try managedFile(fixture, .image).file
+        session.pendingFileAttachments = [image]
+        vm.submitUserTurn(text: "Start working", tabID: session.tabID)
+        _ = try await fixture.scheduler.waitForPrompt(1)
+        try FileManager.default.removeItem(atPath: path(of: image))
+
+        let outcome = await managedSteer(fixture, "Managed direction")
+        XCTAssertEqual(outcome, .blocked(.steerNotAccepted))
+        XCTAssertEqual(session.runState, .running)
+        XCTAssertFalse(session.items.contains { $0.text == "Managed direction" })
+        XCTAssertTrue(session.draftText.isEmpty)
+
+        fixture.scheduler.complete(1, stopReason: "end_turn")
+        try await AsyncTestWait.waitUntil("the original turn completes", timeout: 4.0) { session.runState == .completed }
+        XCTAssertFalse(fixture.scheduler.hasPrompt(2))
+        XCTAssertFalse(readRPCMethods(from: fixture.rpcLogURL).contains("session/cancel"))
+    }
+
+    private func managedSteer(_ fixture: RealFixture, _ text: String) async -> AgentSessionLinkSendTransactionOutcome {
+        await fixture.viewModel.linkExecutionRuntime.agentSessionLinkPerformSteer(
+            to: fixture.candidate, request: request(text),
+            liveness: { Self.liveness }, commitAuthorization: { .committed }
+        )
+    }
+
+    func testStopDuringImageCheckRestoresOnce() async throws {
         let fixture = try await makeRealFixture(providerID: .openCode, extraEnv: ["ACP_TEST_IMAGE_INPUT": "1"])
         let vm = fixture.viewModel
         let session = fixture.session
@@ -2832,24 +2953,53 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
         vm.submitUserTurn(text: "Start working", tabID: tabID)
         _ = try await fixture.scheduler.waitForPrompt(1)
 
-        let image = try managedFile(fixture, .image).file
+        // Reading a pipe holds the check open; the missing file behind it then makes the check fail.
+        let held = try managedFile(fixture, .image).file
+        let missing = try managedFile(fixture, .image).file
+        for file in [held, missing] {
+            try FileManager.default.removeItem(atPath: path(of: file))
+        }
+        let heldPath = try path(of: held)
+        XCTAssertEqual(mkfifo(heldPath, 0o600), 0)
+        session.pendingFileAttachments = [held, missing]
+        XCTAssertEqual(vm.submitUserTurn(text: "Look at this", tabID: tabID), .submitted)
+        var writer: Int32 = -1
+        defer { if writer >= 0 { close(writer) } }
+        try await AsyncTestWait.waitUntil("the check is reading the first file", timeout: 4.0) {
+            // Opening a pipe for writing without blocking succeeds only once something is reading it.
+            writer = open(heldPath, O_WRONLY | O_NONBLOCK)
+            return writer >= 0
+        }
+
+        let flush = try XCTUnwrap(session.acpSteeringFlushTask, "Stop clears the task, so hold it first")
+        let stop = Task { await vm.cancelAgentRun(tabID: tabID, completion: .terminalTeardownCompleted) }
+        try await AsyncTestWait.waitUntil("Stop returns the message", timeout: 4.0) { !session.pendingFileAttachments.isEmpty }
+        close(writer)
+        writer = -1
+        await stop.value
+        await flush.value
+        XCTAssertEqual(session.draftText, "Look at this")
+        XCTAssertEqual(session.pendingFileAttachments, [held, missing])
+        XCTAssertFalse(session.items.contains { $0.kind == .error && $0.text.contains("Unable to read attachment") })
+        XCTAssertFalse(fixture.scheduler.hasPrompt(2))
+    }
+
+    func testGrokBuildNeverSteersFiles() async throws {
+        let fixture = try await makeFixture()
+        let vm = fixture.viewModel
+        let session = fixture.session
+        session.selectedAgent = .grokBuild
+        let links = vm.linkExecutionRuntime
+        XCTAssertEqual(links.inputRouting(for: session, hasImages: false).composer, .steer(.acpPrompt))
+
+        let image = AgentFileAttachment(source: .localFile(path: "/tmp/never-read.png"))
         session.pendingFileAttachments = [image]
         XCTAssertEqual(
-            vm.submitUserTurn(text: "Look at this", tabID: tabID),
+            vm.submitUserTurn(text: "Look at this", tabID: session.tabID),
             .blocked(message: AgentSessionAttachmentRuntime.activeSendRefusalMessage)
         )
         XCTAssertEqual(session.pendingFileAttachments, [image])
-        XCTAssertEqual(
-            vm.enqueueComposerMessage(tabID: tabID, rawDraftSnapshot: "Look at this", onlyForFollowUp: true), .queued
-        )
-        XCTAssertEqual(session.pendingInstructions.first?.queuedTurn?.attachments, [image])
         XCTAssertTrue(session.pendingACPSteeringInstructions.isEmpty)
-        XCTAssertFalse(fixture.scheduler.hasPrompt(2))
-
-        fixture.scheduler.complete(1, stopReason: "end_turn")
-        let prompt = try await fixture.scheduler.waitForPrompt(2)
-        XCTAssertTrue(prompt.text.contains("Look at this"))
-        XCTAssertFalse(readRPCMethods(from: fixture.rpcLogURL).contains("session/cancel"))
     }
 
     func testShutdownKeepsUnsentLocalSteerFilesForRecovery() async throws {
@@ -2881,6 +3031,208 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
     }
 
     #if DEBUG
+        /// The message was sent before the approval, so it waits for the turn that owns the approved tool.
+        func testSteerSentBeforeAnApprovalNeverCancelsTheApprovedTool() async throws {
+            for hasFile in [false, true] {
+                let fixture = try await makeRealFixture(providerID: .openCode, extraEnv: ["ACP_TEST_IMAGE_INPUT": "1"])
+                let vm = fixture.viewModel
+                let session = fixture.session
+                let tabID = session.tabID
+                vm.submitUserTurn(text: "Start working", tabID: tabID)
+                _ = try await fixture.scheduler.waitForPrompt(1)
+
+                let idleEntered = expectation(description: "the steer is held before its interrupt")
+                var releaseIdle: CheckedContinuation<Void, Never>?
+                vm.test_beforeACPToolIdleWait = {
+                    idleEntered.fulfill()
+                    await withCheckedContinuation { releaseIdle = $0 }
+                }
+                defer { vm.test_beforeACPToolIdleWait = nil }
+                let image = try managedFile(fixture, .image)
+                session.pendingFileAttachments = hasFile ? [image.file] : []
+                XCTAssertEqual(vm.submitUserTurn(text: "One more thing", tabID: tabID), .submitted)
+                await fulfillment(of: [idleEntered], timeout: 3.0)
+                try await approveTool(fixture, prompt: 1)
+
+                let flush = session.acpSteeringFlushTask
+                releaseIdle?.resume()
+                await flush?.value
+                XCTAssertFalse(readRPCMethods(from: fixture.rpcLogURL).contains("session/cancel"))
+                XCTAssertEqual(session.runState, .running)
+                XCTAssertFalse(fixture.scheduler.hasPrompt(2))
+
+                fixture.scheduler.complete(1, stopReason: "end_turn")
+                let prompt = try await fixture.scheduler.waitForPrompt(2)
+                XCTAssertTrue(prompt.text.contains("One more thing"))
+                XCTAssertEqual(try imagePayloads(fixture, prompt: 2), hasFile ? [image.data] : [])
+                fixture.scheduler.complete(2, stopReason: "end_turn")
+                try await AsyncTestWait.waitUntil("the message's turn completes", timeout: 4.0) { session.runState == .completed }
+                XCTAssertFalse(readRPCMethods(from: fixture.rpcLogURL).contains("session/cancel"))
+            }
+        }
+
+        /// The approval lands after the runner's last check, while the controller is about to send the cancel.
+        func testApprovalDuringTheInterruptKeepsTheTool() async throws {
+            for answersBeforeCancel in [true, false] {
+                let fixture = try await makeRealFixture(providerID: .openCode)
+                let session = fixture.session
+                let tabID = session.tabID
+                fixture.viewModel.submitUserTurn(text: "Start working", tabID: tabID)
+                _ = try await fixture.scheduler.waitForPrompt(1)
+                await fixture.controller.test_holdNextSteeringInterrupt()
+                fixture.viewModel.submitUserTurn(text: "One more thing", tabID: tabID)
+                await fixture.controller.test_waitForSteeringInterruptEntry()
+                let flush = try XCTUnwrap(session.acpSteeringFlushTask)
+
+                try await showApproval(fixture, prompt: 1)
+                if answersBeforeCancel { try await acceptApproval(fixture) }
+                await fixture.controller.test_releaseSteeringInterrupt()
+                await flush.value
+                if !answersBeforeCancel { try await acceptApproval(fixture) }
+                XCTAssertFalse(readRPCMethods(from: fixture.rpcLogURL).contains("session/cancel"))
+                XCTAssertFalse(fixture.scheduler.hasPrompt(2))
+
+                fixture.scheduler.complete(1, stopReason: "end_turn")
+                let prompt = try await fixture.scheduler.waitForPrompt(2)
+                XCTAssertTrue(prompt.text.contains("One more thing"))
+                fixture.scheduler.complete(2, stopReason: "end_turn")
+                try await AsyncTestWait.waitUntil("the message's turn completes", timeout: 4.0) { session.runState == .completed }
+                XCTAssertFalse(readRPCMethods(from: fixture.rpcLogURL).contains("session/cancel"))
+            }
+        }
+
+        func testManagedSteerSentBeforeAnApprovalReportsQueued() async throws {
+            let fixture = try await makeRealFixture(providerID: .openCode)
+            let vm = fixture.viewModel
+            vm.submitUserTurn(text: "Start working", tabID: fixture.session.tabID)
+            _ = try await fixture.scheduler.waitForPrompt(1)
+            let idleEntered = expectation(description: "the steer is held before its interrupt")
+            var releaseIdle: CheckedContinuation<Void, Never>?
+            vm.test_beforeACPToolIdleWait = {
+                idleEntered.fulfill()
+                await withCheckedContinuation { releaseIdle = $0 }
+            }
+            defer { vm.test_beforeACPToolIdleWait = nil }
+            let steer = Task { await managedSteer(fixture, "Managed direction") }
+            await fulfillment(of: [idleEntered], timeout: 3.0)
+            try await approveTool(fixture, prompt: 1)
+            releaseIdle?.resume()
+
+            guard case let .delivered(delivery) = await steer.value else { return XCTFail("The steer must be queued") }
+            XCTAssertEqual(delivery.deliveryState, .queuedFollowUp)
+            XCTAssertFalse(readRPCMethods(from: fixture.rpcLogURL).contains("session/cancel"))
+            fixture.scheduler.complete(1, stopReason: "end_turn")
+            let prompt = try await fixture.scheduler.waitForPrompt(2)
+            XCTAssertTrue(prompt.text.contains("Managed direction"))
+            fixture.scheduler.complete(2, stopReason: "end_turn")
+        }
+
+        func testSteerSentAfterAnApprovalStillInterrupts() async throws {
+            let fixture = try await makeRealFixture(providerID: .openCode)
+            let vm = fixture.viewModel
+            let tabID = fixture.session.tabID
+            vm.submitUserTurn(text: "Start working", tabID: tabID)
+            _ = try await fixture.scheduler.waitForPrompt(1)
+            try await approveTool(fixture, prompt: 1)
+
+            vm.submitUserTurn(text: "Stop that", tabID: tabID)
+            try await fixture.scheduler.waitForCancel(1)
+            let prompt = try await fixture.scheduler.waitForPrompt(2)
+            XCTAssertTrue(prompt.text.contains("Stop that"))
+            fixture.scheduler.complete(2, stopReason: "end_turn")
+        }
+
+        func testApprovalLeftUnansweredByAnEarlierTurnDoesNotHoldSteers() async throws {
+            let fixture = try await makeRealFixture(providerID: .openCode)
+            let vm = fixture.viewModel
+            let session = fixture.session
+            let tabID = session.tabID
+            vm.submitUserTurn(text: "Start working", tabID: tabID)
+            _ = try await fixture.scheduler.waitForPrompt(1)
+            try await showApproval(fixture, prompt: 1)
+            let controller = try XCTUnwrap(session.acpController)
+            fixture.scheduler.complete(1, stopReason: "end_turn")
+            try await AsyncTestWait.waitUntil("the first turn completes", timeout: 4.0) { session.runState == .completed }
+
+            vm.submitUserTurn(text: "Next task", tabID: tabID)
+            _ = try await fixture.scheduler.waitForPrompt(2)
+            XCTAssertTrue(session.acpController === controller)
+            vm.submitUserTurn(text: "Change course", tabID: tabID)
+            try await fixture.scheduler.waitForCancel(1)
+            let prompt = try await fixture.scheduler.waitForPrompt(3)
+            XCTAssertTrue(prompt.text.contains("Change course"))
+            fixture.scheduler.complete(3, stopReason: "end_turn")
+        }
+
+        /// Return after an approval interrupts, and takes the older waiting message with it. A later approval holds both.
+        func testSteersAroundAnApprovalGoTogetherInOrder() async throws {
+            for anotherApprovalFollows in [false, true] {
+                let fixture = try await makeRealFixture(providerID: .openCode)
+                let vm = fixture.viewModel
+                let session = fixture.session
+                let tabID = session.tabID
+                vm.submitUserTurn(text: "Start working", tabID: tabID)
+                _ = try await fixture.scheduler.waitForPrompt(1)
+                let idleEntered = expectation(description: "the steers are held before their interrupt")
+                var releaseIdle: CheckedContinuation<Void, Never>?
+                vm.test_beforeACPToolIdleWait = {
+                    idleEntered.fulfill()
+                    await withCheckedContinuation { releaseIdle = $0 }
+                }
+                defer { vm.test_beforeACPToolIdleWait = nil }
+                vm.submitUserTurn(text: "Sent before", tabID: tabID)
+                await fulfillment(of: [idleEntered], timeout: 3.0)
+                try await approveTool(fixture, prompt: 1)
+                vm.submitUserTurn(text: "Sent after", tabID: tabID)
+                if anotherApprovalFollows { try await approveTool(fixture, prompt: 1, requestID: 9002) }
+
+                let flush = try XCTUnwrap(session.acpSteeringFlushTask)
+                releaseIdle?.resume()
+                if anotherApprovalFollows {
+                    await flush.value
+                    XCTAssertFalse(fixture.scheduler.hasPrompt(2))
+                    fixture.scheduler.complete(1, stopReason: "end_turn")
+                }
+                let prompt = try await fixture.scheduler.waitForPrompt(2)
+                XCTAssertEqual(prompt.text.components(separatedBy: "Sent before").count, 2)
+                XCTAssertEqual(prompt.text.components(separatedBy: "Sent after").count, 2)
+                let older = try XCTUnwrap(prompt.text.range(of: "Sent before"))
+                let newer = try XCTUnwrap(prompt.text.range(of: "Sent after"))
+                XCTAssertLessThan(older.lowerBound, newer.lowerBound)
+
+                fixture.scheduler.complete(2, stopReason: "end_turn")
+                try await AsyncTestWait.waitUntil("the messages' turn completes", timeout: 4.0) { session.runState == .completed }
+                XCTAssertFalse(fixture.scheduler.hasPrompt(3))
+                XCTAssertEqual(
+                    readRPCMethods(from: fixture.rpcLogURL).count(where: { $0 == "session/cancel" }),
+                    anotherApprovalFollows ? 0 : 1
+                )
+            }
+        }
+
+        private func approveTool(_ fixture: RealFixture, prompt ordinal: Int, requestID: Int = 9001) async throws {
+            try await showApproval(fixture, prompt: ordinal, requestID: requestID)
+            try await acceptApproval(fixture, requestID: requestID)
+        }
+
+        private func showApproval(_ fixture: RealFixture, prompt ordinal: Int, requestID: Int = 9001) async throws {
+            let session = fixture.session
+            fixture.scheduler.requestPermission(ordinal, requestID: requestID, title: "Run build check")
+            try await AsyncTestWait.waitUntil("the approval is shown", timeout: 4.0) {
+                session.pendingApproval != nil && session.runState == .waitingForApproval
+            }
+        }
+
+        private func acceptApproval(_ fixture: RealFixture, requestID: Int = 9001) async throws {
+            let session = fixture.session
+            let approvalID = try XCTUnwrap(session.pendingApproval).id
+            XCTAssertTrue(fixture.viewModel.notificationSubmitApproval(
+                tabID: session.tabID, requestID: approvalID, decision: .accept
+            ))
+            try await fixture.scheduler.waitForPermissionResponse(requestID)
+            XCTAssertEqual(session.runState, .running)
+        }
+
         func testAntigravityStopBeforeFileSteerWriteRestoresComposer() async throws {
             let fixture = try await makeRealFixture(providerID: .antigravity, extraEnv: ["ACP_TEST_IMAGE_INPUT": "1"])
             let vm = fixture.viewModel

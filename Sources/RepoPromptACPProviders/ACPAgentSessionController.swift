@@ -95,6 +95,8 @@ package actor ACPAgentSessionController {
         case interrupted(SteeringReplacementToken)
         case predecessorCompleted
         case readyWithoutPredecessor
+        /// Cancelling would stop a tool the user approved, or is being asked about. Nothing was sent.
+        case heldForApproval
     }
 
     struct HeldSteeringReplacement {
@@ -274,6 +276,7 @@ package actor ACPAgentSessionController {
         let rpcID: JSONRPCID
         let options: [PermissionOption]
         let request: AgentApprovalRequest
+        let promptTurnID: UUID?
     }
 
     struct RequestResponse {
@@ -500,6 +503,8 @@ package actor ACPAgentSessionController {
     // Wire identity is typed; approval identity is a fresh incarnation owned by this controller.
     var pendingPermissionRequests: [String: PendingPermissionRequest] = [:]
     var permissionStorageKeyByApprovalID: [String: String] = [:]
+    /// Covers requests shown to the user, not ones Full Access answers on arrival.
+    var lastPermissionAnsweredAt: Date?
     var recentDevinToolCalls: [String: [String: Any]] = [:]
     var recentDevinToolCallIDs: [String] = []
     var activePromptTurnID: UUID?

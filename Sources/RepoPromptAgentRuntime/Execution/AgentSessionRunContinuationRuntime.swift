@@ -190,6 +190,7 @@ package final class AgentSessionRunContinuationRuntime {
                         .init(
                             sourceID: $0.optimisticUserItemID ?? $0.id,
                             providerText: $0.providerText,
+                            attachments: $0.attachments,
                             managed: $0.managed,
                             runtimeInputAdmission: $0.runtimeInputAdmission
                         )
