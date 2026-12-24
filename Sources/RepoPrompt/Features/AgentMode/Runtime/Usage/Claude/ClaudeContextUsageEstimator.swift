@@ -208,6 +208,7 @@ final class ClaudeContextUsageEstimator: ContextUsageEstimating {
         // Persist the fence immediately: /compact can end without any billable turn usage.
         session.providerTokenUsageByTurn.append(AgentTokenUsagePersist(
             runID: session.runID,
+            // May name the previous turn if this one ends before its first rebuild; not worth a main-thread build.
             turnID: session.transcript.turns.last?.id,
             promptTokens: 0,
             completionTokens: 0,
@@ -279,6 +280,7 @@ final class ClaudeContextUsageEstimator: ContextUsageEstimating {
         let persistedContextUsed = resolvedContextUsed > 0 ? resolvedContextUsed : (accumulatorContextUsed > 0 ? accumulatorContextUsed : 0)
         let usage = AgentTokenUsagePersist(
             runID: session.runID,
+            // May name the previous turn if this one ends before its first rebuild; not worth a main-thread build.
             turnID: session.transcript.turns.last?.id,
             promptTokens: prompt,
             completionTokens: completion,
