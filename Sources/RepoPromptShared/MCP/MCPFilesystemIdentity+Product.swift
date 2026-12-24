@@ -125,6 +125,14 @@ public extension MCPFilesystemIdentity {
         }
     }
 
+    /// Whether Claude's Bash tool is available until the user chooses otherwise. Approvals still apply.
+    var enablesClaudeBashToolByDefault: Bool {
+        switch product {
+        case .repoPromptCE: false
+        case .minibrainAgent: true
+        }
+    }
+
     /// State, relative to Application Support, that this profile may never open or contain.
     var protectedStateRelativePaths: [String] {
         switch product {

@@ -113,6 +113,7 @@ final class ProductFilesystemIdentityTests: XCTestCase {
         for identity in [release, debug] {
             XCTAssertFalse(identity.grantsOverseerFullAccessByDefault)
             XCTAssertFalse(identity.allowsSelfWakeConfigurationByDefault)
+            XCTAssertFalse(identity.enablesClaudeBashToolByDefault)
         }
         XCTAssertEqual(debug.protectedStateRelativePaths, ["RepoPrompt CE", "com.pvncher.repoprompt"])
         XCTAssertEqual(
@@ -190,6 +191,7 @@ final class ProductFilesystemIdentityTests: XCTestCase {
             XCTAssertTrue(identity.isolatesState)
             XCTAssertTrue(identity.grantsOverseerFullAccessByDefault)
             XCTAssertTrue(identity.allowsSelfWakeConfigurationByDefault)
+            XCTAssertTrue(identity.enablesClaudeBashToolByDefault)
             XCTAssertEqual(identity.authorityPreferenceKey("agentModeAutoEditEnabled"), "b15.agentModeAutoEditEnabled")
             // Minibrain answers no links, commands or configuration another product created.
             XCTAssertEqual(identity.legacyURLSchemes, [])
