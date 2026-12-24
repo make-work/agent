@@ -333,8 +333,9 @@ package actor DirectHeadlessMCPService {
                 )
         })
         await server.withMethodHandler(ListTools.self) { _ in
+            let switchedOff = await prepared.settingsStore.optionalFeatures().suppressedToolNames
             let tools = MCPDomainCanonicalToolDefinitions.definitions.compactMap { definition -> MCP.Tool? in
-                guard visibleNames.contains(definition.name) else { return nil }
+                guard visibleNames.contains(definition.name), !switchedOff.contains(definition.name) else { return nil }
                 let projected = definition.annotations.projected(
                     for: classification.annotationProfile
                 )
@@ -363,6 +364,12 @@ package actor DirectHeadlessMCPService {
         await server.withMethodHandler(CallTool.self) { params in
             guard visibleNames.contains(params.name) else {
                 return Self.errorResult("Tool is unavailable for this client policy: \(params.name)")
+            }
+            let features = await prepared.settingsStore.optionalFeatures()
+            if let (feature, key) = DomainAppSettingsCatalog.featureKeys.first(where: { feature, _ in
+                !features.isOn(feature) && feature.toolNames.contains(params.name)
+            }) {
+                return Self.errorResult("\(feature.name) is turned off. Set \(key) to true to turn it on.")
             }
             do {
                 let arguments = try Self.validatedCallArguments(

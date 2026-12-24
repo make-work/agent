@@ -86,7 +86,7 @@ package struct DomainSettingDescriptor: Codable, Equatable, Sendable {
 /// Protocol-neutral catalog shared by app and standalone settings adapters.
 package enum DomainAppSettingsCatalog {
     package static let groups = [
-        "ui", "prompt_packaging", "models", "context_builder", "mcp", "code_maps", "file_system", "agent_mode",
+        "ui", "prompt_packaging", "models", "context_builder", "mcp", "code_maps", "file_system", "agent_mode", "features",
     ]
 
     package static let descriptors: [DomainSettingDescriptor] = [
@@ -120,6 +120,15 @@ package enum DomainAppSettingsCatalog {
         bool("file_system.enable_hierarchical_ignores", "file_system", true, "Whether nested ignore files are honored."),
         bool("file_system.skip_symlinks", "file_system", false, "Whether symbolic links are skipped."),
         bool("file_system.show_empty_folders", "file_system", true, "Whether empty folders are shown."),
+        bool("features.context_builder", "features", OptionalFeature.contextBuilder.isOnByDefault, "Whether the context_builder tool is available."),
+        bool("features.history", "features", OptionalFeature.history.isOnByDefault, "Whether the history tool is available."),
+    ]
+
+    /// Direct headless has no Settings window, so these keys are its feature switches.
+    /// The app's settings tool keeps its own key list and does not offer them.
+    package static let featureKeys: [OptionalFeature: String] = [
+        .contextBuilder: "features.context_builder",
+        .history: "features.history",
     ]
 
     private static let byKey = Dictionary(uniqueKeysWithValues: descriptors.map { ($0.key, $0) })
@@ -330,6 +339,15 @@ package actor DomainDirectSettingsStore {
 
     package func effectiveValues(for descriptors: [DomainSettingDescriptor]) -> [String: DomainSettingValue] {
         Dictionary(uniqueKeysWithValues: descriptors.map { ($0.key, values[$0.key] ?? $0.defaultValue) })
+    }
+
+    /// This profile's feature switches. They control tool availability only.
+    package func optionalFeatures() async -> OptionalFeatureSnapshot {
+        await bootstrap()
+        return OptionalFeatureSnapshot(stored: DomainAppSettingsCatalog.featureKeys.compactMapValues { key in
+            guard case let .bool(isOn) = values[key] else { return nil }
+            return isOn
+        })
     }
 
     package func set(key: String, value: DomainSettingValue) async throws -> UInt64 {
