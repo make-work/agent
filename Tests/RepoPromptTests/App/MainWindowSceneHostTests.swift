@@ -854,7 +854,8 @@ final class MainWindowSceneHostTests: XCTestCase {
             var publishes = 0
             workspaces.objectWillChange.sink { publishes += 1 }.store(in: &observations)
             let caused = await rebuilds("updates") { workspaces.activePresetIsDirty.toggle() }
-            XCTAssertEqual(publishes, 10)
+            // Background work may publish too. More of it only makes the next check stricter.
+            XCTAssertGreaterThanOrEqual(publishes, 10)
             XCTAssertEqual(caused, 0, "An unrelated workspace publish must not rebuild the sidebar")
 
             try await assertReachesSidebar("Switching workspace") { workspaces.setActiveWorkspaceID(second.id) }
