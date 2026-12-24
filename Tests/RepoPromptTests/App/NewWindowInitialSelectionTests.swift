@@ -8679,7 +8679,7 @@ import XCTest
                 let draftID = try XCTUnwrap(agent.currentTabID)
                 XCTAssertNotEqual(draftID, tab.id)
                 agent.storeDraftText(for: draftID, "Never sent")
-                await AgentSessionDraftRuntime.saveAllUnsentText()
+                await AgentUnsentTextStore.shared.flushAll()
                 await window.workspaceManager.debugDrainScheduledSaves()
 
                 let document = try XCTUnwrap(window.workspaceManager.workspace(withID: workspace.id)?.registeredDocumentURL)

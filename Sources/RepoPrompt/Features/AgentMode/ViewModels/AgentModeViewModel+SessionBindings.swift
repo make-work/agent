@@ -270,10 +270,7 @@ extension AgentModeViewModel {
                 agentKind: newSession.selectedAgent
             ).rawValue
         }
-        if let draft = tabDraftText.removeValue(forKey: tabID) {
-            newSession.draftText = draft
-        }
-        draftRuntime.moveWaitingInput(to: newSession)
+        draftRuntime.movePendingDraft(to: newSession)
         return newSession
     }
 

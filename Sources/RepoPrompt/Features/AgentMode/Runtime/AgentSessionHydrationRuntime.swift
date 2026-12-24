@@ -113,6 +113,7 @@ enum AgentSessionHydrationRuntime {
         let session = attempt.writer.session
         session.recordRestorationTerminal(reason)
         session.hasLoadedPersistedState = true
+        attempt.writer.scope.drafts.takeUnsentText(for: session)
         return true
     }
 
@@ -130,6 +131,7 @@ enum AgentSessionHydrationRuntime {
             guard session.qualifiedRestorationReadiness.isAuthoritative else { return false }
             session.hasLoadedPersistedState = true
             let scope = attempt.writer.scope
+            scope.drafts.takeUnsentText(for: session)
             scope.installedInteractions?.adoptReadyApprovalPayload(for: session)
             if attempt.ownsBinding, session.oversight.periodicIdleWakeEnabled,
                let runtime = scope.linkExecution,

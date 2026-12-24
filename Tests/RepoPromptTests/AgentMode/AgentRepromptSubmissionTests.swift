@@ -207,9 +207,10 @@ final class AgentRepromptSubmissionTests: XCTestCase {
         XCTAssertTrue(session.pendingInstructions.isEmpty)
     }
 
-    /// Whatever the two files hold is what a force-quit at that moment brings back.
-    func testReturnedTextOnlyMessageIsAlwaysSavedExactlyOnce() async throws {
-        for stops in [false, true] {
+    /// Counts the text the two files hold after each step. A force-quit then brings back just that.
+    func testReturnedMessagesAreSavedExactlyOnce() async throws {
+        enum Return: CaseIterable { case edit, stop, stopSteering }
+        for way in Return.allCases {
             let fixture = try await makeBusyFixture()
             defer { fixture.cleanUp() }
             let folder = FileManager.default.temporaryDirectory.appendingPathComponent("ReturnedText-\(UUID())")
@@ -217,47 +218,57 @@ final class AgentRepromptSubmissionTests: XCTestCase {
             defer { try? FileManager.default.removeItem(at: folder) }
             let session = fixture.session, vm = fixture.viewModel, tabID = session.tabID
             let drafts = vm.draftRuntime
-            let location = WorkspaceSessionLocation(
-                AgentSessionWorkspaceDescriptor(id: UUID(), name: "Returned", customStoragePath: folder), root: folder
-            )
+            let workspaceID = UUID()
             drafts.unsentTextStore = AgentUnsentTextStore()
-            await drafts.openUnsentText(
-                at: location, keeping: nil, isShown: { true }, workflow: { _ in nil }, restore: { _, _ in }
-            )?.value
-            func savedTexts() async throws -> [String] {
-                drafts.saveChangedInput()
-                await drafts.unsentTextStore.flushAll()
+            await drafts.openUnsentText(in: workspaceID, workflow: { _ in nil }, locate: {
+                WorkspaceSessionLocation(
+                    AgentSessionWorkspaceDescriptor(id: workspaceID, name: "Returned", customStoragePath: folder), root: folder
+                )
+            })?.value
+            func savedLines() async throws -> [String] {
                 var chat = AgentSession(name: "Chat")
                 AgentSessionPayloadBuilder.refreshCreationConfiguration(from: session, name: chat.name, payload: &chat)
                 chat = try JSONDecoder().decode(AgentSession.self, from: JSONEncoder().encode(chat))
+                drafts.chatSaved(chat, for: session)
+                await drafts.unsentTextStore.flushAll()
                 let file = folder.appendingPathComponent(AgentUnsentTextStore.filename)
                 let entries = FileManager.default.fileExists(atPath: file.path)
                     ? try JSONDecoder().decode([String: AgentQueuedDraft].self, from: Data(contentsOf: file)) : [:]
-                return (chat.pendingComposerQueueRecovery ?? []).map(\.text) + entries.values.map(\.text)
+                let texts = (chat.pendingComposerQueueRecovery ?? []).map(\.text) + entries.values.map(\.text)
+                return texts.flatMap { $0.split(separator: "\n").map(String.init) }
             }
 
-            XCTAssertEqual(enqueue("waiting", .afterTurn, in: fixture), .queued)
-            var texts = try await savedTexts()
-            XCTAssertEqual(texts, ["waiting"])
-
-            if stops {
-                vm.runService.withdrawQueuedWorkForManagedStop(tabID: tabID, session: session)
+            if way == .stopSteering {
+                session.pendingClaudeSteeringInstructions = [.init(
+                    id: UUID(), targetRunID: session.runID, targetRunAttemptID: session.activeRunAttemptID,
+                    providerText: "waiting", attachments: [], taggedFileAttachments: [], draftText: "waiting",
+                    optimisticUserItemID: nil, createdAt: Date()
+                )]
             } else {
+                XCTAssertEqual(enqueue("waiting", .afterTurn, in: fixture), .queued)
+            }
+            vm.storeDraftText(for: tabID, "beside")
+            var lines = try await savedLines()
+            XCTAssertEqual(lines, way == .stopSteering ? ["beside"] : ["waiting", "beside"], "\(way)")
+
+            if way == .edit {
                 let id = try XCTUnwrap(session.pendingInstructions.first?.queuedTurn?.id)
                 XCTAssertTrue(vm.cancelQueuedComposerMessage(tabID: tabID, id: id))
+            } else {
+                vm.runService.withdrawQueuedWorkForManagedStop(tabID: tabID, session: session)
             }
-            XCTAssertEqual(session.draftText, "waiting")
-            texts = try await savedTexts()
-            XCTAssertEqual(texts, ["waiting"], "stops: \(stops)")
+            XCTAssertEqual(session.draftText, "waiting\nbeside", "\(way)")
+            lines = try await savedLines()
+            XCTAssertEqual(lines, ["waiting", "beside"], "\(way)")
 
             let shown = drafts.loadSnapshot(tabID: tabID)
             vm.storeDraftText(for: tabID, shown.text + " and more", acknowledgingThrough: shown.restorationSequence)
-            texts = try await savedTexts()
-            XCTAssertEqual(texts, ["waiting and more"], "stops: \(stops)")
+            lines = try await savedLines()
+            XCTAssertEqual(lines, ["waiting", "beside and more"], "\(way)")
 
             vm.storeDraftText(for: tabID, "")
-            texts = try await savedTexts()
-            XCTAssertEqual(texts, [], "stops: \(stops)")
+            lines = try await savedLines()
+            XCTAssertEqual(lines, [], "\(way)")
         }
     }
 

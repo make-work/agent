@@ -648,6 +648,7 @@ package final class AgentSessionPersistenceRuntime {
                 return .deferred("The session binding changed after persistence committed.")
             }
             writer.scope.store.publishIndexCommit(receipt, writer: writer, count: canonicalItemCount)
+            writer.scope.drafts.chatSaved(receipt.payload, for: session)
             detachedFinalSaveFailures.removeValue(forKey: tabID)
             observingPhase?(.durablySaved(durableBindingToken))
             return .durablySaved(durableBindingToken)

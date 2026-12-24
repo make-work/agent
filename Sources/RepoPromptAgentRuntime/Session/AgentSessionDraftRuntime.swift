@@ -9,139 +9,147 @@ package final class AgentSessionDraftRuntime {
     package var pendingTabDrafts: [UUID: String] = [:]
     package var ledger = AgentComposerDraftRestorationLedger()
 
-    // MARK: - Unsent text on disk
+    // MARK: - Unsent text
 
     package var unsentTextStore = AgentUnsentTextStore.shared
-    package var typingPause = Duration.milliseconds(500)
     private static let opened = NSHashTable<AgentSessionDraftRuntime>.weakObjects()
-    private var location: WorkspaceSessionLocation?
-    private var isShown: () -> Bool = { false }
+    private var workspaceID: UUID?
     private var workflow: (String) -> AgentWorkflowDefinition? = { _ in nil }
-    /// Tabs with an entry in the file.
-    private var savedTabs: Set<UUID> = []
-    /// Files, tags and workflow of tabs that have no session to hold them yet.
-    private var waitingInput: [UUID: AgentUnsentTextStore.Entry] = [:]
-    /// Tabs to read once typing pauses. The session can be archived or replaced before that.
-    private var changedTabs: [UUID: AgentTabSession?] = [:]
-    private var pause: Task<Void, Never>?
 
     package init(scope: AgentSessionRuntimeStore.Scope) {
         self.scope = scope
     }
 
-    /// Brings back the unsent text of the workspace that was just opened, and saves it from now on.
-    /// `location` is `nil` where nothing may be saved, `tabs` when the list of tabs is incomplete.
+    /// Keeps this workspace's unsent text from now on, and shows what was saved in the tabs already open.
     @discardableResult
     package func openUnsentText(
-        at location: WorkspaceSessionLocation?, keeping tabs: Set<UUID>?, isShown: @escaping () -> Bool,
-        workflow: @escaping (String) -> AgentWorkflowDefinition?, restore: @escaping (UUID, String) -> Void
+        in workspaceID: UUID?, workflow: @escaping (String) -> AgentWorkflowDefinition?,
+        locate: @escaping AgentUnsentTextStore.Locate
     ) -> Task<Void, Never>? {
-        saveChangedInput()
-        self.location = location
-        self.isShown = isShown
+        self.workspaceID = workspaceID
         self.workflow = workflow
-        savedTabs.removeAll()
-        guard let location else { return nil }
+        guard let workspaceID else { return nil }
         Self.opened.add(self)
+        unsentTextStore.open(workspaceID, locate: locate)
         for session in scope?.sessions.values.filter(\.composerState.hasDraft) ?? [] {
             composerInputChanged(session)
         }
-        for tabID in pendingTabDrafts.keys {
-            inputChanged(tabID, session: nil)
+        let typed = pendingTabDrafts
+        pendingTabDrafts.removeAll()
+        for (tabID, text) in typed {
+            setPendingDraft(text, tabID: tabID)
         }
-        let store = unsentTextStore
-        return Task { [weak self] in
-            let entries = await store.load(at: location, keeping: tabs)
-            guard let self, isShown() else { return }
-            for (tabID, entry) in entries {
-                restoreUnsentText(entry, tabID: tabID, using: restore)
+        return Task { [weak self, unsentTextStore] in
+            await unsentTextStore.synchronize(workspaceID)
+            guard let self, self.workspaceID == workspaceID, let scope else { return }
+            // The composer shows only the newest restoration, so the tab on screen goes last.
+            for isOnScreen in [false, true] {
+                for session in scope.sessions.values where scope.presentation.isActivelyPresenting(session) == isOnScreen {
+                    takeUnsentText(for: session)
+                }
             }
         }
     }
 
-    /// Runs on every keystroke, so it only marks the tab and restarts the pause.
+    /// Runs on every keystroke.
     package func composerInputChanged(_ session: AgentTabSession) {
         // Teardown rearranges the queue. That is neither typing nor sending.
-        guard let scope, !scope.isRetiring, scope.sessions[session.tabID] === session else { return }
-        if session.composerState.hasDraft, AgentSessionPayloadBuilder.queuedDrafts(session) == nil {
-            inputChanged(session.tabID, session: session)
-        } else if changedTabs.removeValue(forKey: session.tabID) != nil || savedTabs.contains(session.tabID) {
-            // Sent, cleared, or saved by the chat's own file, which is then the tab's only owner.
-            record(nil, tabID: session.tabID)
+        guard let workspaceID, let scope, !scope.isRetiring, scope.sessions[session.tabID] === session else { return }
+        if !session.showsUnsentText {
+            // Saved text this composer does not show yet must not be replaced by what it does show.
+            guard unsentTextStore.entry(for: session.tabID, in: workspaceID) == nil else { return }
+            session.showsUnsentText = true
         }
+        let draft = session.composerState.unsentDraft
+        guard draft.map({ chatKeeps($0, of: session) }) != true else { return }
+        unsentTextStore.record(draft, for: session.tabID, in: workspaceID)
     }
 
-    package func saveChangedInput() {
-        pause?.cancel()
-        for (tabID, changed) in changedTabs {
-            if let session = scope?.sessions[tabID] ?? changed {
-                record(session.composerState.unsentDraft, tabID: tabID)
-            } else {
-                let waiting = waitingInput[tabID]?.draft
-                let draft = AgentQueuedDraft(
-                    text: pendingTabDrafts[tabID] ?? "", attachments: waiting?.attachments ?? [],
-                    tags: waiting?.tags ?? [], workflow: waiting?.workflowID.flatMap(workflow)
+    /// Shows a tab's saved text once its chat has loaded, unless another window already shows it.
+    package func takeUnsentText(for session: AgentTabSession) {
+        guard let workspaceID, let scope, scope.sessions[session.tabID] === session,
+              session.persistentSessionBindingIdentity == nil || session.hasLoadedPersistedState,
+              let entry = unsentTextStore.entry(for: session.tabID, in: workspaceID),
+              session.showsUnsentText || !Self.opened.allObjects.contains(where: {
+                  $0 !== self && $0.workspaceID == workspaceID && $0.shows(session.tabID)
+              }) else { return }
+        if !session.showsUnsentText {
+            let draft = entry.draft
+            let selected = draft.workflowID.flatMap(workflow)
+            // A force-quit can leave the same text in the chat's own file.
+            if !draft.text.isEmpty, !"\n\(session.draftText)\n".contains("\n\(draft.text)\n") {
+                restore(
+                    tabID: session.tabID, text: draft.reviewText(selecting: (session.selectedWorkflow ?? selected)?.id),
+                    message: "Restored unsent text", strategy: .prependAlways, isReturned: false
                 )
-                record(draft.hasInput ? draft : nil, tabID: tabID)
             }
+            _ = Self.restoreAttachments(session: session, attachments: draft.attachments, taggedFiles: draft.tags)
+            if session.selectedWorkflow == nil { session.selectedWorkflow = selected }
+            if entry.missingFiles > 0 {
+                session.attachmentNotice = (UUID(), "Could not restore \(entry.missingFiles) attached file(s). Reattach them before sending.")
+            }
+            session.showsUnsentText = true
+            scope.presentation.bindingChanged(session)
         }
-        changedTabs.removeAll()
-    }
-
-    /// Before the app quits.
-    package static func saveAllUnsentText() async {
-        opened.allObjects.forEach { $0.saveChangedInput() }
-        await AgentUnsentTextStore.shared.flushAll()
-    }
-
-    /// Hands a newly opened tab what belongs to its restored text. This is not a change to the chat,
-    /// so it neither marks the chat dirty nor saves it.
-    package func moveWaitingInput(to session: AgentTabSession) {
-        guard let entry = waitingInput.removeValue(forKey: session.tabID) else { return }
-        _ = Self.restoreAttachments(session: session, attachments: entry.draft.attachments, taggedFiles: entry.draft.tags)
-        if session.selectedWorkflow == nil { session.selectedWorkflow = entry.draft.workflowID.flatMap(workflow) }
-        if entry.missingFiles > 0 {
-            session.attachmentNotice = (UUID(), "Could not restore \(entry.missingFiles) attached file(s). Reattach them before sending.")
+        if session.composerState.recoveredQueue.isEmpty {
+            composerInputChanged(session)
+        } else {
+            Self.preserveQueuedEditor(session)
+            scope.persistence.scheduleSave(for: session)
         }
     }
 
-    private func inputChanged(_ tabID: UUID, session: AgentTabSession?) {
-        guard location != nil else { return }
-        changedTabs.updateValue(session, forKey: tabID)
-        pause?.cancel()
-        pause = Task {
-            guard await (try? Task.sleep(for: typingPause)) != nil else { return }
-            saveChangedInput()
-        }
+    /// Only a finished save lets the chat's own file replace the entry. Until then a force-quit
+    /// would lose what was typed next to a returned message.
+    package func chatSaved(_ chat: AgentSession, for session: AgentTabSession) {
+        guard let workspaceID, session.showsUnsentText, let draft = session.composerState.unsentDraft,
+              chatKeeps(draft, of: session), chat.pendingComposerQueueRecovery?.contains(draft) == true,
+              unsentTextStore.entry(for: session.tabID, in: workspaceID) != nil else { return }
+        unsentTextStore.record(nil, for: session.tabID, in: workspaceID)
     }
 
-    private func record(_ draft: AgentQueuedDraft?, tabID: UUID) {
-        guard let location else { return }
-        if draft == nil { savedTabs.remove(tabID) } else { savedTabs.insert(tabID) }
-        unsentTextStore.record(draft, tabID: tabID, at: location)
+    /// For a deleted tab.
+    package func discardDraft(tabID: UUID) {
+        pendingTabDrafts.removeValue(forKey: tabID)
+        ledger.remove(tabID: tabID)
+        if let workspaceID { unsentTextStore.record(nil, for: tabID, in: workspaceID) }
     }
 
-    private func hasInput(_ tabID: UUID) -> Bool {
-        scope?.sessions[tabID]?.composerState.hasDraft ?? (pendingTabDrafts[tabID] != nil)
+    /// Moves text typed before the tab had a session.
+    package func movePendingDraft(to session: AgentTabSession) {
+        guard let text = pendingTabDrafts.removeValue(forKey: session.tabID) else { return }
+        session.draftText = text
+        session.showsUnsentText = savedDraft(session.tabID) == Self.plain(text)
     }
 
-    private func restoreUnsentText(
-        _ entry: AgentUnsentTextStore.Entry, tabID: UUID, using restore: (UUID, String) -> Void
-    ) {
-        // A copy of text on screen in another window would outlive sending it there.
-        guard !Self.opened.allObjects.contains(where: { $0 !== self && $0.isShown() && $0.hasInput(tabID) }) else { return }
-        savedTabs.insert(tabID)
-        let session = scope?.sessions[tabID]
-        guard !hasInput(tabID), session.flatMap({ AgentSessionPayloadBuilder.queuedDrafts($0) }) == nil else {
-            // Newer input, or the chat's own file, replaces the entry.
-            if let session { composerInputChanged(session) }
-            return
-        }
-        waitingInput[tabID] = entry
-        if let session { moveWaitingInput(to: session) }
-        let text = entry.draft.reviewText(selecting: entry.draft.workflowID.flatMap(workflow)?.id)
-        if text.contains(where: { !$0.isWhitespace }) { restore(tabID, text) }
-        if let session { scope?.presentation.bindingChanged(session) }
+    private func setPendingDraft(_ text: String?, tabID: UUID) {
+        let previous = pendingTabDrafts[tabID]
+        pendingTabDrafts[tabID] = text
+        // Leaves saved text alone that this tab has not shown.
+        guard let workspaceID, savedDraft(tabID) == previous.map(Self.plain) else { return }
+        unsentTextStore.record(text.map(Self.plain), for: tabID, in: workspaceID)
+    }
+
+    private func savedDraft(_ tabID: UUID) -> AgentQueuedDraft? {
+        workspaceID.flatMap { unsentTextStore.entry(for: tabID, in: $0)?.draft }
+    }
+
+    private static func plain(_ text: String) -> AgentQueuedDraft {
+        .init(text: text, tags: [], workflow: nil)
+    }
+
+    private func shows(_ tabID: UUID) -> Bool {
+        guard let scope, let session = scope.sessions[tabID] else { return false }
+        return session.composerState.hasDraft && scope.presentation.hasPresenter(for: session)
+    }
+
+    /// Input returned to a chat that can save belongs to the chat's own file.
+    private func chatKeeps(_ draft: AgentQueuedDraft, of session: AgentTabSession) -> Bool {
+        savesReturnedInput(session) && session.composerState.recoveredQueue.contains(draft)
+    }
+
+    private func savesReturnedInput(_ session: AgentTabSession) -> Bool {
+        session.hasLoadedPersistedState && session.qualifiedRestorationReadiness.isAuthoritative
     }
 
     // MARK: - Recovery
@@ -158,7 +166,7 @@ package final class AgentSessionDraftRuntime {
         return true
     }
 
-    /// Keeps input returned from the queue in the chat's own file, with anything typed next to it.
+    /// Save the merged editor only when it contains input returned from the queue.
     package static func preserveQueuedEditor(_ session: AgentTabSession) {
         session.composerState.recoveredQueue = [
             .init(
@@ -376,12 +384,8 @@ package final class AgentSessionDraftRuntime {
                 }
             }
             scope.presentation.draftChanged(session, previousText: previous)
-        } else if text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            pendingTabDrafts.removeValue(forKey: tabID)
-            inputChanged(tabID, session: nil)
         } else {
-            pendingTabDrafts[tabID] = text
-            inputChanged(tabID, session: nil)
+            setPendingDraft(text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : text, tabID: tabID)
         }
     }
 
@@ -391,7 +395,8 @@ package final class AgentSessionDraftRuntime {
         text: String,
         message: String,
         strategy: AgentDraftRestorationStrategy,
-        operation: AgentComposerDraftRestorationOperation? = nil
+        operation: AgentComposerDraftRestorationOperation? = nil,
+        isReturned: Bool = true
     ) -> AgentComposerDraftRestorationEvent {
         let receivingSession = scope?.sessions[tabID]
         let restoredText: String
@@ -417,6 +422,13 @@ package final class AgentSessionDraftRuntime {
                 composedDraftText: operation.composedDraftText,
                 fragments: operation.rejectedDraftText.isEmpty ? [] : ledger.append(tabID: tabID, text: operation.rejectedDraftText)
             )
+        }
+        if isReturned, baseOperation != nil, let scope, let receivingSession, !scope.isRetiring, savesReturnedInput(receivingSession),
+           !restoredText.isEmpty || receivingSession.composerState.hasDraft
+        {
+            // Before the text changes, or the entry would briefly hold the returned message as well.
+            Self.preserveQueuedEditor(receivingSession)
+            scope.persistence.scheduleSave(for: receivingSession)
         }
         write(tabID: tabID, text: restoredText)
         let event = AgentComposerDraftRestorationEvent(

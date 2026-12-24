@@ -1459,8 +1459,7 @@ extension AgentModeViewModel {
                tabCleanupIsStillOwned
             {
                 removeSessionIndex(forTabID: tabID)
-                tabDraftText.removeValue(forKey: tabID)
-                draftRestorationLedger.remove(tabID: tabID)
+                draftRuntime.discardDraft(tabID: tabID)
                 sessionIndexStore.removeSortDate(forTabID: tabID)
             }
             #if DEBUG

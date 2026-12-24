@@ -93,27 +93,17 @@ extension AgentModeViewModel {
         }
     }
 
-    /// Brings back this workspace's unsent text and saves it from now on.
+    /// Keeps this workspace's unsent text and shows what was saved.
     func openUnsentText(for owner: SessionIndexOwner) {
         guard sessionIndexStore.isOwnerCurrent(owner) else { return }
-        let workspace = workspaceManager?.workspace(withID: owner.workspaceID)
-        let isSaved = workspace?.isEphemeral == false && !AppLaunchConfiguration.current.suppressesAgentSessionPersistence
+        _ = persistenceRuntime
         draftRuntime.openUnsentText(
-            at: isSaved ? workspace.map { WorkspaceSessionLocation($0, root: AgentSessionDataService.defaultWorkspaceRootURL()) } : nil,
-            keeping: workspace.flatMap { workspace in
-                workspace.composeTabsDecodeWasLossy
-                    ? nil : Set(workspace.composeTabs.map(\.id) + workspace.stashedTabs.map(\.tab.id))
-            },
-            isShown: { [weak self] in
-                guard let self else { return false }
-                return sessionIndexStore.isOwnerCurrent(owner) && !hasDetachedClosingPresentation && !hasPreparedForWindowClose
-            },
+            in: owner.workspaceID,
             workflow: { [workflowStore] id in workflowStore.allWorkflows.first { $0.id == id } },
-            restore: { [weak self] tabID, text in
-                guard let self else { return }
-                // The composer shows only the newest restoration, so other tabs just store their text.
-                guard tabID == currentTabID else { return draftRuntime.write(tabID: tabID, text: text) }
-                restoreComposerDraft(tabID: tabID, text: text, message: "Restored unsent text", strategy: .prependAlways)
+            locate: { @MainActor [weak scope = runtimeSessionStore] in
+                guard let composition = scope?.persistence.composition, !composition.isSuppressed(), let id = owner.workspaceID,
+                      let workspace = await composition.readWorkspace(withID: id), !workspace.isEphemeral else { return nil }
+                return WorkspaceSessionLocation(workspace, root: AgentSessionDataService.defaultWorkspaceRootURL())
             }
         )
     }

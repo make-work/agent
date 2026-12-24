@@ -537,8 +537,7 @@ extension AgentModeViewModel {
         } else {
             removeSessionIndex(forTabID: tabID)
         }
-        tabDraftText.removeValue(forKey: tabID)
-        draftRestorationLedger.remove(tabID: tabID)
+        draftRuntime.discardDraft(tabID: tabID)
         removeRuntimeSession(tabID: tabID)
         tabsWithActiveAgentRun.remove(tabID)
         mcpControlledTabIDs.remove(tabID)

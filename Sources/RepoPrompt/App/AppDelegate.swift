@@ -361,7 +361,7 @@ class AppDelegate: NSObject, ObservableObject, NSApplicationDelegate {
 
     private func prepareForTermination() async {
         async let profileSaveSettlement: Void = GlobalSettingsStore.shared.settleDeferredProfileSavesForTermination()
-        await AgentSessionDraftRuntime.saveAllUnsentText()
+        async let unsentTextSettlement: Void = AgentUnsentTextStore.shared.flushAll()
         await WindowStatesManager.shared.persistFrozenWindowSession()
 
         // 2b) Bounded settlement of durable oversight transactions the user already started.
@@ -388,6 +388,7 @@ class AppDelegate: NSObject, ObservableObject, NSApplicationDelegate {
         guard !Task.isCancelled else { return }
         await NotificationService.shared.prepareForTermination()
         await profileSaveSettlement
+        await unsentTextSettlement
     }
 
     func applicationWillTerminate(_ notification: Notification) {
