@@ -200,18 +200,6 @@ final class AutoRecommendationEngineScopedSettingsTests: XCTestCase {
         XCTAssertFalse(identity.matches(sourceWorkspaceID: workspaceID, inheritanceMode: .useGlobalSettings))
     }
 
-    func testRecommendationActionRevisionGuardRejectsSameIdentityAfterDurableChange() {
-        var guardState = RecommendationActionRevisionGuard()
-        guardState.markComputed()
-        XCTAssertTrue(guardState.isCurrent)
-
-        guardState.invalidate()
-        XCTAssertFalse(guardState.isCurrent)
-
-        guardState.markComputed()
-        XCTAssertTrue(guardState.isCurrent)
-    }
-
     func testRecommendationSatisfactionUsesTargetEditingScope() throws {
         let fixture = try makeFixture()
         let workspaceID = UUID()
@@ -681,6 +669,32 @@ final class AutoRecommendationEngineScopedSettingsTests: XCTestCase {
             fileStore: GlobalSettingsFileStore(fileURL: fixture.fileURL)
         )
         try await assertClearedSelection(in: reloaded, phase: "after reload")
+    }
+
+    /// Nothing seeds a saved choice at launch, so headless discovery must follow the connected provider.
+    func testHeadlessDiscoveryUsesRecommendationWithoutSavedDefault() throws {
+        let fixture = try makeFixture()
+        defer { fixture.apiSettings.prepareForWindowClose() }
+        fixture.apiSettings.isCursorConnected = false
+        fixture.apiSettings.isGrokBuildConnected = false
+
+        for provider in [AgentProviderKind.claudeCode, .codexExec] {
+            fixture.apiSettings.isClaudeCodeConnected = provider == .claudeCode
+            fixture.apiSettings.isCodexConnected = provider == .codexExec
+            fixture.apiSettings.test_completeContextBuilderProviderValidation(verifiedProviders: [provider])
+
+            let selection = ContextBuilderExecutionService.discoverySelection(
+                availability: fixture.apiSettings.contextBuilderRestorationAvailabilityContext,
+                workspaceID: nil,
+                settingsManager: fixture.store
+            )
+
+            XCTAssertEqual(selection?.agent, provider)
+            XCTAssertNil(
+                fixture.store.effectiveAgentModelsProfile(workspaceID: nil).contextBuilderAgentRaw,
+                "Discovery must not save the recommended choice"
+            )
+        }
     }
 
     func testContextBuilderResolverKeepsSavedProviderDefaultBeforeRecommendationFiltering() throws {

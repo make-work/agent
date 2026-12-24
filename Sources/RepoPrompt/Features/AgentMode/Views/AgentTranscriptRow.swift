@@ -27,15 +27,11 @@ struct MessageFooterStrip: View {
     let text: String
     let timestamp: Date
     let isTrailing: Bool
-    var handoffConfig: AgentHandoffConfig?
-    let hasHandoffButton: Bool
     /// When non-nil, shows this message's frozen/live runtime marker beside the timestamp.
     var runtimeFooter: AgentMessageRuntimeFooter?
     @Environment(\.agentWindowIsFocused) private var agentWindowIsFocused
     @State private var isHoveringCopy = false
     @State private var showCopied = false
-    @State private var isHoveringHandoff = false
-    @State private var showHandoffPopover = false
     @ObservedObject private var fontScale = FontScaleManager.shared
     private var fontPreset: FontScalePreset {
         fontScale.preset
@@ -48,11 +44,9 @@ struct MessageFooterStrip: View {
             if isTrailing {
                 elapsedStatusView
                 timestampText
-                handoffButton
                 copyButton
             } else {
                 copyButton
-                handoffButton
                 timestampText
                 elapsedStatusView
             }
@@ -132,34 +126,6 @@ struct MessageFooterStrip: View {
         .hoverTooltip("Copy message")
     }
 
-    @ViewBuilder
-    private var handoffButton: some View {
-        if let config = handoffConfig {
-            Button {
-                showHandoffPopover = true
-            } label: {
-                Image(systemName: "arrow.branch")
-                    .font(.system(size: 10, weight: .medium))
-                    .foregroundColor(
-                        isHoveringHandoff ? BubbleColors.highContrastCopyIconHover : BubbleColors.copyIconNormal
-                    )
-                    .frame(width: 16, height: 16)
-            }
-            .buttonStyle(PlainButtonStyle())
-            .onHover { hovering in
-                withAnimation(.easeInOut(duration: 0.15)) {
-                    isHoveringHandoff = hovering
-                }
-            }
-            .hoverTooltip("Handoff to new chat")
-            .popover(isPresented: $showHandoffPopover, arrowEdge: .bottom) {
-                AgentHandoffPopover(config: config) {
-                    showHandoffPopover = false
-                }
-            }
-        }
-    }
-
     private func copyToClipboard() {
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(text, forType: .string)
@@ -230,7 +196,6 @@ struct AgentTranscriptRowInputs: Equatable {
     let rawToolResultPayload: String?
     let rawToolResultPayloadRenderRevision: Int
     let cancelRunID: UUID?
-    let runInteraction: AgentRunInteractionUISnapshot
     let runtimeFooter: AgentMessageRuntimeFooter?
     let autoExpandEnabled: Bool
     let liveBashExecution: AgentModeViewModel.BashLiveExecutionState?
@@ -240,7 +205,6 @@ struct AgentTranscriptRowInputs: Equatable {
 
 @MainActor
 struct AgentTranscriptRow: View, @MainActor Equatable {
-    @Environment(\.handoffOmittedImageCount) private var omittedHandoffImageCount
     let inputs: AgentTranscriptRowInputs
     let agentModeVM: AgentModeViewModel
     let promptManager: PromptViewModel
@@ -346,7 +310,6 @@ struct AgentTranscriptRow: View, @MainActor Equatable {
                 showRunScopedToolCancel: inputs.cancelRunID != nil, cancelActiveToolsAction: cancelAction
             ),
             promptManager: promptManager,
-            handoffConfig: !isToolRow && inputs.runInteraction.canForkCurrentSession ? handoffConfig : nil,
             rawToolResultPayload: inputs.rawToolResultPayload,
             rawToolResultPayloadRenderRevision: inputs.rawToolResultPayloadRenderRevision,
             showRunScopedToolCancel: inputs.cancelRunID != nil,
@@ -416,29 +379,6 @@ struct AgentTranscriptRow: View, @MainActor Equatable {
     private func copyContent(_ text: String) {
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(text, forType: .string)
-    }
-
-    var handoffConfig: AgentHandoffConfig {
-        let itemID = inputs.item.id
-        return AgentHandoffConfig(
-            itemID: itemID,
-            defaultDestinationAgent: inputs.runInteraction.selectedAgent,
-            defaultModelRaw: inputs.runInteraction.selectedModelRaw,
-            defaultReasoningEffortRaw: inputs.runInteraction.selectedReasoningEffortRaw,
-            availableAgentsProvider: { [weak agentModeVM] in agentModeVM?.availableAgents ?? [] },
-            modelOptionsProvider: { [weak agentModeVM] agent in agentModeVM?.modelOptions(for: agent) ?? [] },
-            windowID: inputs.windowID,
-            buildPayloadForClipboard: { [weak agentModeVM] in await agentModeVM?.buildHandoffPayload(upToItemID: itemID) ?? "" },
-            performHandoff: { [weak agentModeVM] selection in
-                guard let vm = agentModeVM else { return }
-                try await vm.prepareHandoffToNewTab(
-                    upToItemID: itemID, destinationAgent: selection.agent,
-                    destinationModelRaw: selection.modelRaw, destinationReasoningEffortRaw: selection.reasoningEffortRaw,
-                    missingImagePolicy: .omitMissingImagesForHumanHandoff,
-                    onImagesOmitted: { omittedHandoffImageCount.wrappedValue = $0 }
-                )
-            }
-        )
     }
 }
 
@@ -563,13 +503,11 @@ struct AgentCrossSessionAttributionBadge: View {
 struct AgentAssistantChunkRowInputs: Equatable {
     let itemID: UUID
     let tabID: UUID?
-    let windowID: Int
     let chunk: AgentTranscriptRenderEntries.AssistantChunk
     let isStreamingTail: Bool
     let footerCopyText: String
     let footerTimestamp: Date?
     let footerRuntimeFooter: AgentMessageRuntimeFooter?
-    let footerRunInteraction: AgentRunInteractionUISnapshot?
 }
 
 /// Top-level `LazyVStack` leaf for one append-stable chunk of a long assistant message.
@@ -577,7 +515,6 @@ struct AgentAssistantChunkRowInputs: Equatable {
 /// `Equatable`-unchanged across every subsequent delta while offscreen chunks remain culled.
 @MainActor
 struct AgentAssistantChunkRow: View, @MainActor Equatable {
-    @Environment(\.handoffOmittedImageCount) private var omittedHandoffImageCount
     let inputs: AgentAssistantChunkRowInputs
     let agentModeVM: AgentModeViewModel
     let promptManager: PromptViewModel
@@ -605,13 +542,10 @@ struct AgentAssistantChunkRow: View, @MainActor Equatable {
                 .frame(maxWidth: .infinity, alignment: .leading)
 
                 if inputs.chunk.isLastChunk, let footerTimestamp = inputs.footerTimestamp {
-                    let config = footerHandoffConfig
                     MessageFooterStrip(
                         text: inputs.footerCopyText,
                         timestamp: footerTimestamp,
                         isTrailing: false,
-                        handoffConfig: config,
-                        hasHandoffButton: config != nil,
                         runtimeFooter: inputs.footerRuntimeFooter
                     )
                 }
@@ -641,33 +575,5 @@ struct AgentAssistantChunkRow: View, @MainActor Equatable {
             }
             .disabled(inputs.chunk.slice.text.isEmpty && inputs.footerCopyText.isEmpty)
         }
-    }
-
-    private var footerHandoffConfig: AgentHandoffConfig? {
-        guard let runInteraction = inputs.footerRunInteraction,
-              runInteraction.canForkCurrentSession
-        else {
-            return nil
-        }
-        let itemID = inputs.itemID
-        return AgentHandoffConfig(
-            itemID: itemID,
-            defaultDestinationAgent: runInteraction.selectedAgent,
-            defaultModelRaw: runInteraction.selectedModelRaw,
-            defaultReasoningEffortRaw: runInteraction.selectedReasoningEffortRaw,
-            availableAgentsProvider: { [weak agentModeVM] in agentModeVM?.availableAgents ?? [] },
-            modelOptionsProvider: { [weak agentModeVM] agent in agentModeVM?.modelOptions(for: agent) ?? [] },
-            windowID: inputs.windowID,
-            buildPayloadForClipboard: { [weak agentModeVM] in await agentModeVM?.buildHandoffPayload(upToItemID: itemID) ?? "" },
-            performHandoff: { [weak agentModeVM] selection in
-                guard let vm = agentModeVM else { return }
-                try await vm.prepareHandoffToNewTab(
-                    upToItemID: itemID, destinationAgent: selection.agent,
-                    destinationModelRaw: selection.modelRaw, destinationReasoningEffortRaw: selection.reasoningEffortRaw,
-                    missingImagePolicy: .omitMissingImagesForHumanHandoff,
-                    onImagesOmitted: { omittedHandoffImageCount.wrappedValue = $0 }
-                )
-            }
-        )
     }
 }

@@ -539,7 +539,6 @@ final class MCPServerViewModel: ObservableObject {
     }
 
     enum DashboardConsumer: Hashable {
-        case toolbarPopover
         case statusView
     }
 

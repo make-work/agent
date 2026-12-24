@@ -1105,9 +1105,6 @@ extension AgentModeViewModel {
             if previousRunInteractionSnapshot.latestUserSequenceIndex != nextLatestUserSequenceIndex {
                 invalidation.insert(.runInteraction)
             }
-            if previousRunInteractionSnapshot.canForkCurrentSession != canForkCurrentSession {
-                invalidation.insert(.runInteraction)
-            }
             if autoEditEnabled != session.autoEditEnabled {
                 autoEditEnabled = session.autoEditEnabled
                 invalidation.formUnion([.composer, .statusPills])

@@ -9,7 +9,6 @@ import SwiftUI
 /// Models popover link, Permissions popover link, sidebar popover nav row
 ///
 /// Related:
-/// - Models popover:      /RepoPrompt/Views/AgentMode/AgentModelsPopoverView.swift
 /// - Permissions popover: /RepoPrompt/Views/AgentMode/AgentPermissionsPopoverView.swift
 struct AgentSidebarPopoverLinkRow: View {
     let icon: String

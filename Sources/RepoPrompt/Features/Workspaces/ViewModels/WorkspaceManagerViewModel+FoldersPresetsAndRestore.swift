@@ -724,13 +724,6 @@ extension WorkspaceManagerViewModel {
         }
         recordRepoPathBaseline(for: canonical)
 
-        if provenance == .created {
-            NotificationCenter.default.post(
-                name: .workspaceDidCreate,
-                object: nil,
-                userInfo: ["workspaceID": canonical.id]
-            )
-        }
         return PersistentFolderOpenResolutionDetails(
             workspace: projected,
             provenance: provenance,

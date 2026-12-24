@@ -4,7 +4,7 @@ import RepoPromptSettingsCore
 
 // MARK: - Recommendation Kind
 
-/// Identifies distinct recommendation categories for the auto-recommendation wizard.
+/// Identifies distinct recommendation categories for Agent Models settings.
 enum RecommendationKind: String, Codable, CaseIterable {
     case chatModel
     case contextBuilderAgent
@@ -14,7 +14,7 @@ enum RecommendationKind: String, Codable, CaseIterable {
 
 // MARK: - Recommendation Providers
 
-/// Providers the recommendation wizard can consider when choosing models and agents.
+/// Providers the recommendation engine can consider when choosing models and agents.
 enum RecommendationProviderKind: String, CaseIterable, Identifiable {
     case claudeCode
     case codex
@@ -151,11 +151,6 @@ struct ChatModelRecommendation {
     /// Optional hint to show user how to upgrade to a better setup.
     let upgradeHint: String?
 
-    /// Returns all available options.
-    var availableOptions: [ChatBackendOption] {
-        [openAIOption, codexOption, claudeCodeOption, antigravityOption].compactMap(\.self)
-    }
-
     /// Returns the option for a specific backend kind.
     func option(for kind: ChatBackendKind) -> ChatBackendOption? {
         switch kind {
@@ -273,15 +268,6 @@ struct RecommendationSet {
     var hasUnsatisfied: Bool {
         actionableUnsatisfiedCount > 0
     }
-
-    /// Returns true if any recommendation is muted but differs from recommended.
-    var hasMutedDifferences: Bool {
-        if let chat = chatModel, chat.isMuted, !chat.alreadySatisfied { return true }
-        if let cb = contextBuilder, cb.isMuted, !cb.alreadySatisfied { return true }
-        if let mcp = mcpPresetExposure, mcp.isMuted, !mcp.alreadySatisfied { return true }
-        if let agentDefaults = mcpAgentDefaults, agentDefaults.isMuted, !agentDefaults.alreadySatisfied { return true }
-        return false
-    }
 }
 
 /// Posts one canonical recommendation-apply notification per unique durable scope.
@@ -319,7 +305,6 @@ enum BestPracticeProfiles {
     /// Bump when the table changes (used for gating mutes/badge).
     /// Format: YYYYMM
     static let versionCode: Int = 202_609
-    static let tableTitle = "Best Models by Use Case (GPT-6)"
 
     struct UseCase {
         let id: String
@@ -337,22 +322,6 @@ enum BestPracticeProfiles {
     }
 
     // MARK: Use Cases
-
-    static let bestAgent = UseCase(
-        id: "bestAgent",
-        title: "Best Agent",
-        modelLabel: "GPT-6 Luna Low",
-        accessLabel: "Codex CLI",
-        modelString: "gpt-6-luna-low",
-        agentKind: .codexExec,
-        agentModel: .gpt6LunaLow,
-        strengths: [
-            "Fast, economical default for explore and repeated discovery",
-            "1.05M-token context for large codebase mapping",
-            "Lower usage burn than GPT-6.1 Sol",
-            "Uses Codex CLI's live advertised model catalog"
-        ]
-    )
 
     static let bestPlanning = UseCase(
         id: "bestPlanning",
@@ -386,29 +355,6 @@ enum BestPracticeProfiles {
         ]
     )
 
-    static let bestContextBuilder = UseCase(
-        id: "bestContextBuilder",
-        title: "Best Context Builder",
-        modelLabel: "GPT-6 Luna Low",
-        accessLabel: "Codex CLI",
-        modelString: "gpt-6-luna-low",
-        agentKind: .codexExec,
-        agentModel: .gpt6LunaLow,
-        strengths: [
-            "Strong codebase understanding with a 1.05M-token context window",
-            "Efficient file exploration and selection",
-            "Lower usage burn than GPT-6.1 Sol",
-            "Practical default for repeated discovery runs"
-        ]
-    )
-
-    static let all: [UseCase] = [
-        bestAgent,
-        bestPlanning,
-        bestInAppPlanningReview,
-        bestContextBuilder
-    ]
-
     // MARK: Model Strength Summary
 
     static let claudeCodeOpusRecommendationLabel = "Claude Opus via Claude Code's stable Opus alias (Opus 5.5 on the Anthropic API)"
@@ -430,13 +376,6 @@ enum BestPracticeProfiles {
     """
 
     // MARK: Explanatory Text
-
-    static let codexVsOpenAIExplanation = """
-    GPT-6.1 Sol and GPT-6 Luna are available through Codex CLI's live model catalog and the OpenAI Responses API. Agent-role defaults use Codex CLI; direct API configurations should use OpenAI model IDs.
-
-    Use GPT‑6 Luna Low via Codex CLI for Context Builder discovery and explore, \
-    GPT‑6.1 Sol Medium for Engineer/default implementation, and GPT‑6.1 Sol High for Oracle, review, and pair-agent work. Use effort-neutral GPT‑6.1 Sol for ChatGPT Pro export/planning.
-    """
 
     static let contextBuilderRationale = "Codex with GPT-6 Luna Low provides the best Context Builder/discovery default – a large context window with practical usage burn."
 

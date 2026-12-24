@@ -323,7 +323,6 @@ final class WorktreeMergeReviewStateTests: XCTestCase {
             activeAgentSessionID: sessionID,
             activeRunAttemptID: nil,
             latestUserSequenceIndex: nil,
-            canForkCurrentSession: false,
             selectedAgent: .codexExec,
             selectedModelRaw: AgentModel.defaultModel.rawValue,
             selectedReasoningEffortRaw: nil

@@ -1063,13 +1063,11 @@ extension AgentModeChatDetailView {
                         inputs: .init(
                             itemID: item.id,
                             tabID: ownerTabID,
-                            windowID: windowID,
                             chunk: assistantChunk,
                             isStreamingTail: isLast && item.isStreaming,
                             footerCopyText: isLast ? item.text : "",
                             footerTimestamp: isLast ? item.timestamp : nil,
-                            footerRuntimeFooter: isLast ? transcript.runtimeFooterByItemID[item.id] : nil,
-                            footerRunInteraction: isLast ? runInteractionSnapshot : nil
+                            footerRuntimeFooter: isLast ? transcript.runtimeFooterByItemID[item.id] : nil
                         ),
                         agentModeVM: agentModeVM,
                         promptManager: promptManager
@@ -1212,7 +1210,6 @@ extension AgentModeChatDetailView {
                 rawToolResultPayload: agentModeVM.rawToolResultPayloadForRendering(tabID: ownerTabID, itemID: item.id),
                 rawToolResultPayloadRenderRevision: transcript.presentation.rawToolResultPayloadRenderRevisionByItemID[item.id] ?? 0,
                 cancelRunID: showCancel ? runInteraction.activeRunID : nil,
-                runInteraction: runInteraction,
                 runtimeFooter: transcript.runtimeFooterByItemID[item.id],
                 autoExpandEnabled: autoExpandEnabled,
                 liveBashExecution: transcript.activeBashLiveExecutionByItemID[item.id],

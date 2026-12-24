@@ -259,7 +259,7 @@ struct SettingsView: View {
             // sidebar – they now resolve to the unified Workflow Presets surface.
             // The enum cases remain so existing deep-links / search tags still land
             // in a sensible place (see `contentView`).
-            [.chatSettings, .workflowPresets, .promptOrder]
+            [.workflowPresets, .promptOrder]
         }
     }
 
@@ -341,15 +341,10 @@ struct SettingsView: View {
         case .notifications:
             NotificationSettingsView()
                 .transition(.opacity.animation(.easeInOut(duration: 0.15)))
-        case .chatSettings:
-            ChatSettingsView(promptViewModel: promptViewModel, windowID: windowState.windowID, closeAction: closeAction)
-                .transition(.opacity.animation(.easeInOut(duration: 0.15)))
         case .apiGeneral:
             APISettingsView(
                 viewModel: apiSettingsViewModel,
-                windowID: windowState.windowID,
-                onAPIKeyUpdated: onAPIKeyUpdated,
-                closeAction: closeAction
+                onAPIKeyUpdated: onAPIKeyUpdated
             )
             .transition(.opacity.animation(.easeInOut(duration: 0.15)))
         case .openRouter:
@@ -370,7 +365,6 @@ struct SettingsView: View {
                 windowID: windowState.windowID,
                 providerPermissionsViewModel: { makeAgentProviderPermissionsSettingsViewModel() },
                 onAPIKeyUpdated: onAPIKeyUpdated,
-                closeAction: closeAction,
                 onNavigate: { tab in selectedTab = tab }
             )
             .transition(.opacity.animation(.easeInOut(duration: 0.15)))
@@ -608,7 +602,6 @@ enum SettingsTab: String, CaseIterable {
     case telemetry
     case remote
     case notifications
-    case chatSettings
     case apiGeneral
     case openRouter
     case customProvider
@@ -642,7 +635,6 @@ enum SettingsTab: String, CaseIterable {
         case .telemetry: "Telemetry"
         case .remote: "Remote"
         case .notifications: "Notifications"
-        case .chatSettings: "Chat Settings"
         case .apiGeneral: "API Providers"
         case .openRouter: "OpenRouter"
         case .customProvider: "Custom API"
@@ -678,7 +670,6 @@ enum SettingsTab: String, CaseIterable {
         case .telemetry: "lock.shield"
         case .remote: "antenna.radiowaves.left.and.right"
         case .notifications: "bell.badge"
-        case .chatSettings: "message"
         case .apiGeneral: "key"
         case .openRouter: "network"
         case .customProvider: "server.rack"
@@ -731,7 +722,7 @@ enum SettingsTab: String, CaseIterable {
             .general
 
         // Copy & Chat workflows
-        case .chatSettings, .workflowPresets, .copyPresets, .chatPresets, .promptOrder:
+        case .workflowPresets, .copyPresets, .chatPresets, .promptOrder:
             .copyChat
         }
     }
@@ -833,7 +824,7 @@ enum SettingsTab: String, CaseIterable {
         case .experimental:
             [
                 "toolbar buttons", "interview", "re-prompt", "reprompt", "model router", "auto effort", "code maps", "computer use",
-                "command center", "@-mention", "mention menu"
+                "@-mention", "mention menu"
             ]
         case .telemetry:
             ["telemetry", "privacy", "crash", "diagnostics", "sentry"]
@@ -868,22 +859,6 @@ enum SettingsTab: String, CaseIterable {
                 "question",
                 "turn complete",
                 "sound"
-            ]
-        case .chatSettings:
-            [
-                "chat",
-                "messages",
-                "conversation",
-                "chat interface",
-                "chat window",
-                "formatting",
-                "markdown",
-                "code blocks",
-                "copy button",
-                "export chat",
-                "clear chat",
-                "chat history",
-                "built-in chat"
             ]
         case .apiGeneral:
             [

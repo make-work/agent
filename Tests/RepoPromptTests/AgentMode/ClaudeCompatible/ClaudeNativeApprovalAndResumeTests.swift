@@ -66,15 +66,6 @@ final class ClaudeNativeApprovalAndResumeTests: XCTestCase {
         XCTAssertEqual(stale.next(record: reading, elapsed: 1, now: date.addingTimeInterval(3)), .wait, "startup retained JSON is not a refreshed reading")
     }
 
-    func testOnlyFirstPartyAgentsHaveAUsageTarget() {
-        XCTAssertEqual(ProviderQuotaSettingsTarget(agent: .codexExec), .codex)
-        XCTAssertEqual(ProviderQuotaSettingsTarget(agent: .claudeCode), .claude)
-        XCTAssertEqual(ProviderQuotaSettingsTarget(agent: .antigravity), .antigravity)
-        for agent in AgentProviderKind.allCases where ![.codexExec, .claudeCode, .antigravity].contains(agent) {
-            XCTAssertNil(ProviderQuotaSettingsTarget(agent: agent), agent.rawValue)
-        }
-    }
-
     func testCLIUsageRequiresConsentBeforeCollection() async {
         let profile = ClaudeUsageCredentialProfile(directory: URL(fileURLWithPath: "/fixture/profile"), isDefault: false)
         let source = ClaudeCLIUsageSource(profileProvider: { profile }, collect: { _, _ in
@@ -203,17 +194,6 @@ final class ClaudeNativeApprovalAndResumeTests: XCTestCase {
         await restarted.clearCache()
         let cleared = await restarted.cachedSnapshot()
         XCTAssertNil(cleared)
-    }
-
-    func testCLIUsageDisclosureExplainsMethodAndUncertaintyWithoutCredentialAccess() {
-        let copy = ProviderUsageSectionConfiguration.claudeConsent.message
-        XCTAssertTrue(copy.contains("/usage"))
-        XCTAssertTrue(copy.contains("does not read login tokens"))
-        XCTAssertTrue(copy.contains("One-time setup opens Claude Code in Terminal"))
-        XCTAssertTrue(copy.contains("Check usage after setup"))
-        XCTAssertTrue(ProviderUsageSectionConfiguration.claudeConsent.confirmTitle.contains("open setup"))
-        XCTAssertTrue(copy.contains("has not explicitly approved automated usage monitoring"))
-        XCTAssertFalse(copy.lowercased().contains("ban"))
     }
 
     private final class UsageProfileFixture: @unchecked Sendable {
@@ -1396,7 +1376,7 @@ final class ClaudeNativeApprovalAndResumeTests: XCTestCase {
 
 @MainActor
 final class ClaudeUsageSetupTests: XCTestCase {
-    func testProductionConnectAndSetupActionAcceptPendingConsentButCollectionDoesNot() async throws {
+    func testProductionConnectAndSetupAcceptPendingConsentButCollectionDoesNot() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let suite = "ClaudeUsageSetupTests.\(UUID())"
@@ -1416,20 +1396,14 @@ final class ClaudeUsageSetupTests: XCTestCase {
                 return value
             }
         )
-        let action = ClaudeUsageSetupAction()
-        // These are the production Connect confirmation and Open Terminal action, not a
-        // hand-built ready grant. Before this fix the latter failed with needsConsent.
+        // This is the production connect path, not a hand-built ready grant.
         runtime.connectClaudeUsage(startReading: false)
         let grant = try XCTUnwrap(settings.claudeCLIUsageGrant())
         XCTAssertFalse(grant.isReady)
-        var launched: URL?
-        await action.open(prepare: { try await runtime.prepareClaudeUsageSetup() }, launch: { launched = $0 })
-        XCTAssertNil(action.error)
-        let script = try XCTUnwrap(launched)
-        XCTAssertEqual(action.script, script)
+        let script = try await runtime.prepareClaudeUsageSetup()
         XCTAssertTrue(FileManager.default.isExecutableFile(atPath: script.path))
         XCTAssertTrue(try String(contentsOf: script, encoding: .utf8).contains("'--tools' ''"))
-        XCTAssertEqual(settings.claudeCLIUsageGrant(), grant, "Opening setup cannot mark consent ready")
+        XCTAssertEqual(settings.claudeCLIUsageGrant(), grant, "Preparing setup cannot mark consent ready")
         let connectedSource = try XCTUnwrap(source)
         do {
             _ = try await connectedSource.read(.init(userInitiated: true))
@@ -1441,29 +1415,10 @@ final class ClaudeUsageSetupTests: XCTestCase {
         let reading = try await connectedSource.read(.init(userInitiated: true))
         XCTAssertFalse(reading.buckets.isEmpty)
         runtime.disconnectClaudeUsage()
-        await action.open(prepare: { try await runtime.prepareClaudeUsageSetup() }, launch: { _ in XCTFail("Revoked consent opened Terminal") })
-        XCTAssertNotNil(action.error)
-        XCTAssertNil(action.manualCommand, "Do not retain a runnable command after revocation")
-    }
-
-    func testTerminalFailureRetainsCopyableQuotedManualCommandAndSuccessClearsError() async throws {
-        let action = ClaudeUsageSetupAction()
-        let script = URL(fileURLWithPath: "/fixture/helper's folder/Set up Claude usage.command")
-        await action.open(prepare: { script }, launch: { _ in throw NSError(domain: "Terminal", code: 42, userInfo: [NSLocalizedDescriptionKey: "Automation denied"]) })
-        XCTAssertTrue(try XCTUnwrap(action.error).contains("Automation denied"))
-        XCTAssertEqual(action.manualCommand, "/bin/zsh '/fixture/helper'\\''s folder/Set up Claude usage.command'")
-        await action.open(prepare: { script }, launch: { XCTAssertEqual($0, script) })
-        XCTAssertNil(action.error)
-        XCTAssertFalse(action.isOpening)
-    }
-
-    func testPreparationFailureNeverLaunchesOrOffersStaleCommand() async {
-        let action = ClaudeUsageSetupAction()
-        action.script = URL(fileURLWithPath: "/stale/setup.command")
-        await action.open(prepare: { throw ProviderQuotaReadError.needsConsent }, launch: { _ in XCTFail("No authorized setup script") })
-        XCTAssertNil(action.manualCommand)
-        XCTAssertEqual(action.error, ProviderQuotaReadError.needsConsent.message)
-        XCTAssertFalse(action.isOpening)
+        do {
+            _ = try await runtime.prepareClaudeUsageSetup()
+            XCTFail("Revoked consent prepared setup")
+        } catch { XCTAssertEqual(error as? ProviderQuotaReadError, .needsConsent) }
     }
 
     func testMissingCLIProvidesPreparationFailureWithoutLaunching() async {
@@ -1481,10 +1436,10 @@ final class ClaudeUsageSetupTests: XCTestCase {
         let profile = ClaudeUsageCredentialProfile.current()
         let consent = OneUseSetupConsent(profileID: profile.id)
         let source = ClaudeCLIUsageSource(root: root, consentProvider: { nil }, setupConsentProvider: { await consent.next() }, setupCommandProvider: { "/usr/bin/false" })
-        let action = ClaudeUsageSetupAction()
-        await action.open(prepare: { try await source.prepareSetup() }, launch: { _ in XCTFail("Revoked consent launched setup") })
-        XCTAssertEqual(action.error, ProviderQuotaReadError.needsConsent.message)
-        XCTAssertNil(action.manualCommand)
+        do {
+            _ = try await source.prepareSetup()
+            XCTFail("Revoked consent prepared setup")
+        } catch { XCTAssertEqual(error as? ProviderQuotaReadError, .needsConsent) }
     }
 
     private actor OneUseSetupConsent {

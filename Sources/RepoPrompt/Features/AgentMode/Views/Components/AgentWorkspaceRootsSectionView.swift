@@ -11,15 +11,10 @@ import SwiftUI
 ///   - Folder list with add/remove
 ///   - Models + Permissions + Settings buttons at the bottom
 ///
-/// SEARCH-HELPER: Agent Mode sidebar bottom bar, Models popover button,
+/// SEARCH-HELPER: Agent Mode sidebar bottom bar, Models button,
 /// Permissions popover button, Agent Mode settings gear, sidebar roots bottom bar
 struct AgentWorkspaceRootsSectionView: View {
     @ObservedObject var rootsStore: AgentWorkspaceRootsSidebarStore
-    let promptManager: PromptViewModel
-    /// Plain `let` — the roots section forwards the reference into the Models
-    /// popover, which reads availability lazily when its menu is opened. The
-    /// bottom bar itself does not depend on API settings state.
-    let apiSettingsVM: APISettingsViewModel
     let onManageWorkspaces: () -> Void
     /// Worktree indicators for the active Agent session, keyed by logical
     /// workspace-root path (raw and standardized forms). Empty when the active
@@ -35,7 +30,6 @@ struct AgentWorkspaceRootsSectionView: View {
     @State private var addFolderError: String?
     @State private var hoveredRootID: UUID?
     @FocusState private var focusedRootAction: RootActionFocus?
-    @State private var showModelsPopover = false
     @State private var showPermissionsPopover = false
     @State private var showCodemapPopover = false
     @State private var showCodeMapButtons = OptionalToolbarButton.codeMaps.isVisible(in: GlobalSettingsStore.shared.shownOptionalToolbarButtons)
@@ -978,15 +972,20 @@ struct AgentWorkspaceRootsSectionView: View {
     // MARK: - Bottom Bar (Models + Permissions + Settings)
 
     /// Bottom bar for the workspace roots card. Three controls:
-    ///   - Models popover: Oracle / Plan model, Context Builder agent, sub-agent
-    ///     role defaults (explore / engineer / pair / design)
+    ///   - Models: opens Agent Models settings
     ///   - Permissions popover: sub-agent sandbox policy + deep links to the
     ///     full Agent Permissions page
     ///   - Gear: opens the Agent Mode settings Overview for everything else
     private var bottomBar: some View {
         HStack(spacing: bottomBarSpacing) {
             // Models button (Oracle + Context Builder + Role Defaults)
-            Button(action: { showModelsPopover.toggle() }) {
+            Button(action: {
+                NotificationCenter.default.post(
+                    name: .showAgentModelsSettingsTab,
+                    object: nil,
+                    userInfo: ["windowID": rootsStore.windowID]
+                )
+            }) {
                 HStack(spacing: fontPreset.scaledClamped(4, max: 6)) {
                     Image(systemName: "brain")
                         .font(fontPreset.swiftUIFont(sizeAtNormal: 10))
@@ -996,13 +995,6 @@ struct AgentWorkspaceRootsSectionView: View {
             }
             .buttonStyle(CustomButtonStyle(verticalPadding: 0, horizontalPadding: 8, height: 24))
             .hoverTooltip("Oracle, Context Builder, and sub-agent role models", .top)
-            .popover(isPresented: $showModelsPopover, arrowEdge: .trailing) {
-                AgentModelsPopoverView(
-                    promptViewModel: promptManager,
-                    apiSettingsVM: apiSettingsVM,
-                    windowID: rootsStore.windowID
-                )
-            }
 
             // Permissions button (sub-agent sandbox policy + deep links)
             Button(action: { showPermissionsPopover.toggle() }) {

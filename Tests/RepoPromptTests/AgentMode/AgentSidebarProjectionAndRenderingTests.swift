@@ -1767,7 +1767,7 @@ final class AgentSidebarRowInvalidationTests: XCTestCase {
                 workspaceManager: state.workspaceManager, windowID: state.windowID
             ),
             agentModeVM: state.agentModeViewModel, sidebarUI: state.agentModeViewModel.ui.sessionSidebar,
-            promptManager: state.promptManager, apiSettingsVM: state.apiSettingsViewModel,
+            promptManager: state.promptManager,
             currentTabID: tabID, onManageWorkspaces: {}, onNewSession: {}
         )
     }

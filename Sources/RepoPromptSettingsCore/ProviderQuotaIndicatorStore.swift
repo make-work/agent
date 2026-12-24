@@ -139,8 +139,7 @@ package struct ProviderQuotaIndicatorState: Equatable {
 /// Hide reasons — the pill renders nothing only when:
 ///  (a) the user turned usage display off, or the usage source is disabled / not set up
 ///      (the UI store applies `.disabled`, which clears the indicator), or
-///  (b) the selected agent has no usage target (`ProviderQuotaSettingsTarget(agent:)` is nil,
-///      decided by the status row before this store is consulted), or
+///  (b) the selected agent has no usage target, or
 ///  (c) no value has ever been observed (nothing to keep yet).
 /// Once shown, staleness, passed resets, in-flight refreshes, failed reads, and account
 /// changes only change `state`'s freshness/flags; they never make it nil.

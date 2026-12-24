@@ -27,7 +27,6 @@ struct AgentRunInteractionUISnapshot: Equatable {
     var activeAgentSessionID: UUID?
     var activeRunAttemptID: UUID?
     var latestUserSequenceIndex: Int?
-    var canForkCurrentSession: Bool
     var selectedAgent: AgentProviderKind
     var selectedModelRaw: String
     var selectedReasoningEffortRaw: String?
@@ -102,7 +101,6 @@ struct AgentRunInteractionUISnapshot: Equatable {
         activeAgentSessionID: nil,
         activeRunAttemptID: nil,
         latestUserSequenceIndex: nil,
-        canForkCurrentSession: false,
         selectedAgent: .codexExec,
         selectedModelRaw: AgentModel.defaultModel.rawValue,
         selectedReasoningEffortRaw: nil

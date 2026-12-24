@@ -880,8 +880,7 @@ print_matches \
     Sources/RepoPromptAgentRuntime
 
 # 7. Removed IDE-era Prompt selected-files panel and Prompt-owned preset bottom bar
-# artifacts must not return. The live compact selected-files surface is
-# SelectedFilesGrid/FilePreviewPopover, and Settings owns its chat preset picker.
+# artifacts must not return.
 removed_prompt_cleanup_paths=(
   "Sources/RepoPrompt/Features/Prompt/Views/Components/PresetBottomBar.swift"
   "Sources/RepoPrompt/Features/Prompt/Views/Components/SelectedFileView.swift"

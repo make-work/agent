@@ -119,7 +119,7 @@ struct AgentModelsSettingsView: View {
                 Text("Agent Models")
                     .font(.title2).bold()
             }
-            Text("Pick the models and CLI agents used by Oracle, Context Builder, and MCP-launched agent roles. Recommendations come from the same engine as the setup wizard.")
+            Text("Pick the models and CLI agents used by Oracle, Context Builder, and MCP-launched agent roles. Recommendations follow the providers you have connected.")
                 .font(.subheadline)
                 .foregroundColor(.secondary)
                 .fixedSize(horizontal: false, vertical: true)

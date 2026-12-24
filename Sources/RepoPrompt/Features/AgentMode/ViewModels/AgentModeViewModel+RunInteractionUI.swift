@@ -24,7 +24,6 @@ extension AgentModeViewModel {
             activeAgentSessionID: session?.activeAgentSessionID,
             activeRunAttemptID: session?.activeRunAttemptID,
             latestUserSequenceIndex: session?.items.last(where: { $0.kind == .user })?.sequenceIndex,
-            canForkCurrentSession: canForkCurrentSession,
             selectedAgent: selectedAgent,
             selectedModelRaw: selectedModelRaw,
             selectedReasoningEffortRaw: selectedReasoningEffortRaw

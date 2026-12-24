@@ -324,21 +324,13 @@ struct DomainWorkspaceAuthorityClient {
             metadataPathPolicy: runtime.configuration.metadataPathPolicy
         )
         let root = runtime.configuration.workspaceStorageDirectory
-        let resolution = try await client.openMatchingOrCreateFolderWorkspace(
+        return try await client.openMatchingOrCreateFolderWorkspace(
             folderURL: folderURL.standardizedFileURL,
             fileURL: {
                 ($0.customStoragePath ?? root.appendingPathComponent($0.id.uuidString, isDirectory: true))
                     .appendingPathComponent("workspace.json")
             }
         )
-        if resolution.provenance == .created {
-            NotificationCenter.default.post(
-                name: .workspaceDidCreate,
-                object: nil,
-                userInfo: ["workspaceID": resolution.workspace.id]
-            )
-        }
-        return resolution
     }
 
     enum AgentFolderResolution: Equatable {
@@ -478,7 +470,6 @@ struct DomainWorkspaceAuthorityClient {
         guard outcome.isSuccessfulDomainMutation, outcome.workspace?.document.workspaceID == workspace.id else {
             return canDispatch() ? .unavailable : .ineligible
         }
-        NotificationCenter.default.post(name: .workspaceDidCreate, object: nil, userInfo: ["workspaceID": workspace.id])
         return .resolved(workspace.id)
     }
 

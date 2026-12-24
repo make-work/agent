@@ -392,10 +392,6 @@ class PromptViewModel: ObservableObject {
         )
     }
 
-    func contextBuilderModelOptions(for agentKind: AgentProviderKind) -> [AgentModelOption] {
-        AgentModelCatalog.options(for: agentKind, availability: agentAvailabilityContext, surface: .contextBuilder)
-    }
-
     var agentAvailabilityContext: AgentModelCatalog.AvailabilityContext {
         apiSettingsViewModel?.agentModeAvailabilityContext ?? .none
     }
@@ -1127,7 +1123,6 @@ class PromptViewModel: ObservableObject {
     @Published var isApplyingPresetOverrides = false
     var isApplyingChatPreset = false
 
-    var chatPromptEntriesCache: (key: ChatPromptEntriesCacheKey, entries: [PromptFileEntry])?
     var chatSelectionVersion: UInt64 = 0
     var chatSlicesVersion: UInt64 = 0
     var chatAutoCodemapVersion: UInt64 = 0
@@ -1435,7 +1430,6 @@ class PromptViewModel: ObservableObject {
     }
 
     func invalidateChatPromptEntriesCache() {
-        chatPromptEntriesCache = nil
         chatContextTokenBaselineCache = nil
     }
 
