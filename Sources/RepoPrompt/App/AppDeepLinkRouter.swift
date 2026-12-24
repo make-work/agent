@@ -563,9 +563,7 @@ final class AppDeepLinkRouter {
             }
             return count == 1 || (allowsReplicas && count > 1)
         }
-        func focus(_ window: WindowState, tabID: UUID) {
-            guard showing(window), window.promptManager.activeComposeTabID == tabID,
-                  window.agentModeViewModel.sessions[tabID]?.activeAgentSessionID == sessionID else { return }
+        func raise(_ window: WindowState) {
             if MCPBackgroundModeCoordinator.shared.backgroundedWindowID == window.windowID {
                 trace.mark(.backgroundRestore)
                 MCPBackgroundModeCoordinator.shared.restore()
@@ -579,6 +577,11 @@ final class AppDeepLinkRouter {
             }
             trace.beforeWaiting(.revealBeforeWaiting)
             outcome = .revealReturned
+        }
+        func focus(_ window: WindowState, tabID: UUID) {
+            guard showing(window), window.promptManager.activeComposeTabID == tabID,
+                  window.agentModeViewModel.sessions[tabID]?.activeAgentSessionID == sessionID else { return }
+            raise(window)
             if route.interactionID != nil, showing(window), window.promptManager.activeComposeTabID == tabID,
                window.agentModeViewModel.sessions[tabID]?.activeAgentSessionID == sessionID
             {
@@ -586,6 +589,16 @@ final class AppDeepLinkRouter {
             }
         }
         func navigateExact(_ window: WindowState, tabID: UUID) async {
+            if window.agentModeViewModel.preparedSessionRuntimes?.hasPreparedRuntime(sessionID) == true {
+                // The chat runs outside this window. A route that names its tab can show it or take it over.
+                guard showing(window), hasOpenCarrier(tabID: tabID), let workspace = window.workspaceManager.activeWorkspace,
+                      await window.routeToAgentSession(
+                          .init(workspaceID: id, tabID: tabID, sessionID: sessionID, interactionID: route.interactionID),
+                          validatedWorkspace: workspace, canReadRunningTranscript: true
+                      ) == .routed, showing(window) else { return }
+                raise(window)
+                return
+            }
             guard let original = window.workspaceManager.activeWorkspace,
                   await window.navigateAgentDeepLinkTab(
                       tabID, sessionID: sessionID, workspaceID: id, workspaceLink: true, trace: trace,
