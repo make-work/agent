@@ -457,6 +457,7 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
             ("neither widens", restricted, restricted, true, true),
             ("the user's own session never becomes a sub-agent", restricted, [.claude(.fullAccess), .codex(.readOnly)], false, true)
         ]
+        defer { AgentModelCatalogRuntime.shared.invalidate(.claudeCode) }
         for (label, direct, subagent, isChild, allowed) in cases {
             for origin in isChild ? ["parent", "mcp", "controlled"] : ["user"] {
                 let fixture = try makeFixture()
@@ -771,6 +772,7 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
                 }
             })
             let modelID = try advertisedClaudeModel()
+            defer { AgentModelCatalogRuntime.shared.invalidate(.claudeCode) }
             let before = SwitchState(fixture)
             caller = Task { @MainActor in
                 await setModel(fixture, modelID: modelID, liveness: {

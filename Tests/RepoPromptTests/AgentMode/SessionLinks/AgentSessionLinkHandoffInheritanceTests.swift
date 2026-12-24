@@ -2627,12 +2627,22 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                         saves += 1
                         return fixture.rootURL.appendingPathComponent("rollback.json")
                     }
+                    let service = vm.providerBindingService
+                    let oldPolicy = service.subagentPermissionPolicy()
+                    let oldLevel = service.providerSubagentPermissionLevel(for: .claude)
+                    defer {
+                        service.setProviderSubagentPermissionLevel(oldLevel, for: .claude)
+                        service.setSubagentPermissionPolicy(oldPolicy)
+                    }
+                    service.setSubagentPermissionPolicy(.custom)
+                    service.setProviderSubagentPermissionLevel(.claude(.requireApproval), for: .claude)
                     session.selectedAgent = .claudeCode
-                    session.permissionProfile = .providerOverride(.claude(.requireApproval))
                     let context = try await vm.mcpActivateControlContext(
                         forTabID: session.tabID, sessionID: XCTUnwrap(session.activeAgentSessionID), originatingConnectionID: nil
                     )
-                    let captured = session.permissionProfile
+                    // Differs from both current policies, so each outcome below has its own value.
+                    let captured = AgentProviderPermissionProfile.providerOverride(.claude(.autoApproveEdits))
+                    session.permissionProfile = captured
                     vm.test_providerSwitchBeforeSave = { session in
                         if change != "none" {
                             XCTAssertNotNil(vm.mcpRuntime.detachControlContext(
@@ -2652,7 +2662,7 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                     XCTAssertFalse(applied, change)
                     XCTAssertEqual(saves, 0, "The save must fail before writing")
                     XCTAssertEqual(session.selectedAgent, .claudeCode, change)
-                    let policy = vm.providerBindingService.permissionProfileForMCPActivation(isSubagent: true, provider: .claude)
+                    let policy = AgentProviderPermissionProfile.providerOverride(.claude(.requireApproval))
                     XCTAssertEqual(session.permissionProfile, change == "none" ? captured : change == "ended" ? .userConfigured : policy, change)
                     session.isInstallingHandoffWorktreeBindings = false
                     if session.mcpControlContext != nil {

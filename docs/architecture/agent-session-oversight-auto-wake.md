@@ -628,6 +628,8 @@ nothing, never stops a run or answers a prompt, and needs no window. Role labels
 - **Previews and approval cards:** `session_admin` names the requested model and, per session, whether it
   keeps its thread or switches provider. It never loads a session to find out, so an unloaded one is
   described conditionally.
+  An approval card also records each loaded session's agent. If that agent has changed by the time the
+  approval is applied, the target is refused with `approval_outdated` and needs a new card.
 
 States that block a switch while the session still reads as sendable return `provider_switch_blocked`
 rather than `target_not_idle`, because waiting for `sendable` would return at once. Only another session's

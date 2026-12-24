@@ -837,7 +837,7 @@ final class SessionAdminScopeLifecycleTests: XCTestCase {
         let modelHost = SessionAdminWindowsStructureHost(preparation: { _, _ in modelPrepared += 1
             return .missing
         })
-        let model = await modelHost.setModel(sessionID: source, modelID: "explore", isStillAuthorized: { true })
+        let model = await modelHost.setModel(sessionID: source, modelID: "explore", approvedAgent: nil, isStillAuthorized: { true })
         XCTAssertEqual(modelPrepared, 1, "set_model prepares an unloaded target instead of refusing it as not live")
         guard case let .invalid(detail) = model else { return XCTFail("expected the preparation refusal, got \(model)") }
         XCTAssertTrue(detail.contains("not found"), detail)
@@ -2592,6 +2592,7 @@ final class SessionAdminStructureTests: XCTestCase {
         func setModel(
             sessionID: UUID,
             modelID: String,
+            approvedAgent _: AgentProviderKind?,
             isStillAuthorized: @escaping @MainActor () -> Bool
         ) async -> SessionAdminLifecycleOutcome {
             modelCalls.append((sessionID, modelID))
@@ -7911,7 +7912,7 @@ final class DelegationCommitFenceTests: XCTestCase {
             return .applied(changed: true, fields: [:])
         }
 
-        func setModel(sessionID: UUID, modelID _: String, isStillAuthorized: @escaping @MainActor () -> Bool) async -> SessionAdminLifecycleOutcome {
+        func setModel(sessionID: UUID, modelID _: String, approvedAgent _: AgentProviderKind?, isStillAuthorized: @escaping @MainActor () -> Bool) async -> SessionAdminLifecycleOutcome {
             await commit(sessionID, authorized: isStillAuthorized)
         }
 
@@ -10156,10 +10157,10 @@ final class SessionAdminInventoryReadTests: XCTestCase {
             )
             XCTAssertEqual(vm.sessions[fixture.visible.id]?.selectedAgent, .claudeCode)
             XCTAssertNil(vm.sessions[fixture.saved.id])
-            let lost = await host.setModel(sessionID: targetID, modelID: modelID, isStillAuthorized: { false })
+            let lost = await host.setModel(sessionID: targetID, modelID: modelID, approvedAgent: nil, isStillAuthorized: { false })
             if case .applied = lost { XCTFail("A lost scope must refuse") }
             var ownedHostChecks = 0
-            let outcome = await host.setModel(sessionID: targetID, modelID: modelID, isStillAuthorized: {
+            let outcome = await host.setModel(sessionID: targetID, modelID: modelID, approvedAgent: nil, isStillAuthorized: {
                 if let command = try? SessionAdminWindows.command(for: targetID), let executable = command.writer.scope.executableHost {
                     ownedHostChecks += 1
                     XCTAssertEqual(executable.route.identity.kind, .independent)
@@ -10254,6 +10255,7 @@ final class SessionAdminInventoryReadTests: XCTestCase {
                     aiQueriesService: AIQueriesService(keyManager: keys), keyManager: keys, loadStoredDataOnInit: false
                 )
                 settings.isCodexConnected = true
+                settings.isClaudeCodeConnected = true
                 WindowStatesManager.shared.test_savedHostProviderEnvironments[targetID] = .init(resources: .live(), settings: settings)
                 let cleanup: @MainActor () async -> Void = {
                     WindowStatesManager.shared.test_savedHostProviderEnvironments.removeValue(forKey: targetID)
@@ -10295,63 +10297,142 @@ final class SessionAdminInventoryReadTests: XCTestCase {
         }
     }
 
-    /// Runs the production front door, handler and host over real sessions; only scope membership
-    /// is supplied. Neither a preview nor an approval card may change or load a session.
+    /// Neither a preview nor an approval card may change or load a session.
     private func assertSetModelPreviewsAndCards(
         _ host: SessionAdminWindowsStructureHost, open: UUID, saved: UUID, workspace: UUID, modelID: String
     ) async throws {
-        typealias Organizing = SessionAdminOrganizingOperationTests
-        let overseer = UUID(), callerTab = UUID()
-        let provenance = SessionAdminStructureTests.Provenance()
-        let inventoryProvenance = SessionAdminScopeLifecycleTests.FakeProvenance()
-        let organizer = Organizing.FakeOrganizer()
-        for (id, parent) in [(overseer, nil), (open, overseer), (saved, overseer)] as [(UUID, UUID?)] {
-            provenance.add(id, parent: parent, workspace: workspace)
-            inventoryProvenance.add(id, parent: parent, workspace: workspace)
-            organizer.add(id, workspace: workspace, name: "Member")
-        }
-        let runtime = DelegationScopeRuntime(persistenceMode: .ephemeral, notifyCatalogChanged: { _ in })
-        let projector = SpawnProvenanceDelegationMembershipProjector(source: provenance)
-        let links = Organizing.FakeLinks()
-        let frontDoor = AgentSessionAdministrationFrontDoor(
-            core: AgentSessionAdministrationCore(scopes: runtime, projector: projector), scopes: runtime, projector: projector,
-            inventory: Organizing.FakeInventory(organizer: organizer, provenance: inventoryProvenance, links: links, now: Date()),
-            liveBoundSession: { $0 == callerTab ? overseer : nil }
-        )
-        frontDoor.registerStructureHandlers(
-            scopes: runtime, worktreeOwnership: WorktreeOwnershipStore(), projector: projector,
-            structureHost: host, worktreeHost: SessionAdminStructureTests.WorktreeHost()
-        )
-        let request = try runtime.requestScope(
-            requesterSessionID: overseer, requesterTabID: nil, kind: .tree(rootSessionID: overseer),
-            capabilities: DomainDelegationScopeCapability.manageTreePreset, guardrails: .init(bulkConfirmationThreshold: 1),
-            reason: nil, idempotencyKey: nil
-        ).get()
-        _ = try runtime.approve(requestID: request.id).get()
-        func perform(_ modelID: String, preview: Bool) async throws -> AgentSessionAdministrationOutcome {
-            try await frontDoor.perform(.init(
-                operation: .adminSetModel, caller: .agentSession(overseer), callerTabID: callerTab, targetSessionIDs: [open, saved],
-                idempotencyKey: preview ? nil : "card", preview: preview, arguments: ["model_id": .string(modelID)]
-            ))
-        }
-        for (id, openEffect) in [
-            (modelID, "Switch from \(AgentProviderKind.claudeCode.displayName) to \(modelID); new thread + handover"),
-            ("claudeCode:opus", "Set model to claudeCode:opus; same thread")
+        let caller = try SetModelCaller(host: host, targets: [open, saved], workspace: workspace)
+        let claude = AgentProviderKind.claudeCode.displayName, long = "codexExec:" + String(repeating: "m", count: 200)
+        for (id, shown, openEffect) in [
+            (modelID, modelID, "Switch from \(claude) to \(modelID); new thread + handover"),
+            // Applying trims the ID, so describing it must too.
+            (" \(modelID)\n", modelID, "Switch from \(claude) to \(modelID); new thread + handover"),
+            (long, "\(long.prefix(120))…", "Switch from \(claude) to \(long.prefix(120))…; new thread + handover"),
+            ("claudeCode:opus", "claudeCode:opus", "Set model to claudeCode:opus; same thread")
         ] {
             let expected = [
                 open: openEffect,
-                saved: "Set model to \(id); session not loaded, so if this changes agent: new thread + handover"
+                saved: "Set model to \(shown); session not loaded, so if this changes agent: new thread + handover"
             ]
-            guard case let .completed(reply) = try await perform(id, preview: true) else { return XCTFail("\(id): preview must complete") }
+            guard case let .completed(reply) = try await caller.setModel(id, preview: true) else { return XCTFail("\(id): preview must complete") }
             XCTAssertEqual(reply.objectValue?["requires_confirmation"], .bool(true))
             let rows = reply.objectValue?["items"]?.arrayValue?.compactMap(\.objectValue) ?? []
             XCTAssertEqual(rows.count, 2)
             for (session, effect) in expected {
                 XCTAssertEqual(rows.first { $0["session_id"] == .string(session.uuidString) }?["effect"], .string(effect))
             }
-            guard id == modelID else { continue }
-            guard case let .pendingConfirmation(card, _) = try await perform(id, preview: false) else { return XCTFail("Two targets over one need a card") }
+            guard case let .pendingConfirmation(card, _) = try await caller.setModel(id, preview: false) else {
+                return XCTFail("Two targets over one need a card")
+            }
             XCTAssertEqual(Dictionary(uniqueKeysWithValues: card.items.map { ($0.sessionID, $0.effect) }), expected)
+        }
+    }
+
+    /// The user approved "same thread" for the open session and an explicit "if" for the unloaded one.
+    func testSetModelApprovalDoesNotSwitchASessionWhoseProviderChangedMeanwhile() async throws {
+        try await withSavedSwitchWorkspace { fixture in
+            let vm = fixture.window.agentModeViewModel
+            let openID = try XCTUnwrap(fixture.visible.activeAgentSessionID)
+            let savedID = try XCTUnwrap(fixture.saved.activeAgentSessionID)
+            let session = try XCTUnwrap(vm.sessions[fixture.visible.id])
+            let caller = try SetModelCaller(
+                host: SessionAdminWindowsStructureHost(), targets: [openID, savedID], workspace: fixture.workspace.id
+            )
+            let codex = fixture.modelID
+            let claude = try AgentModelSelectionID(
+                agentRaw: AgentProviderKind.claudeCode.rawValue,
+                modelRaw: XCTUnwrap(AgentModelCatalog.options(for: .claudeCode, availability: .init()).last).rawValue
+            ).rawValue
+            defer { AgentModelCatalogRuntime.shared.invalidate(.claudeCode) }
+
+            guard case let .pendingConfirmation(card, _) = try await caller.setModel(" \(claude) ", preview: false) else {
+                return XCTFail("Two targets over one need a card")
+            }
+            XCTAssertEqual(card.items.map(\.sourceAgent), [.claudeCode, nil])
+            session.selectedAgent = .codexExec
+            session.selectedModelRaw = try XCTUnwrap(AgentModelSelectionID.parse(codex)).modelRaw
+            session.codexConversationID = "changed-meanwhile"
+            let rows = session.items.map(\.id)
+
+            let results = try await caller.approve(card)
+            let refused = try XCTUnwrap(results[openID])
+            XCTAssertEqual(refused["result"], .string("not_applied"))
+            XCTAssertEqual(refused["code"], .string("approval_outdated"))
+            XCTAssertNil(refused["next_call"], "The detail already names the next step")
+            XCTAssertEqual(session.selectedAgent, .codexExec)
+            XCTAssertEqual(session.codexConversationID, "changed-meanwhile")
+            XCTAssertEqual(session.items.map(\.id), rows)
+            XCTAssertEqual(results[savedID]?["result"], .string("applied"), "\(String(describing: results[savedID]))")
+
+            // The refusal is not a dead end: a new card describes the session as it is now.
+            guard case let .pendingConfirmation(renewed, _) = try await caller.setModel(claude, preview: false) else {
+                return XCTFail("A new key must raise a new card")
+            }
+            XCTAssertEqual(renewed.items.first?.sourceAgent, .codexExec)
+            XCTAssertEqual(
+                renewed.items.first?.effect,
+                "Switch from \(AgentProviderKind.codexExec.displayName) to \(claude); new thread + handover"
+            )
+        }
+    }
+
+    /// An overseer calling the production front door, handler and host over real sessions; only scope
+    /// membership is supplied. Every change over one target needs a card.
+    private struct SetModelCaller {
+        let frontDoor: AgentSessionAdministrationFrontDoor
+        let targets: [UUID]
+        let overseer = UUID()
+        let callerTab = UUID()
+
+        @MainActor
+        init(host: SessionAdminWindowsStructureHost, targets: [UUID], workspace: UUID) throws {
+            self.targets = targets
+            typealias Organizing = SessionAdminOrganizingOperationTests
+            let overseer = overseer, callerTab = callerTab
+            let provenance = SessionAdminStructureTests.Provenance()
+            let inventoryProvenance = SessionAdminScopeLifecycleTests.FakeProvenance()
+            let organizer = Organizing.FakeOrganizer()
+            for (id, parent) in [(overseer, nil)] + targets.map({ ($0, overseer) }) as [(UUID, UUID?)] {
+                provenance.add(id, parent: parent, workspace: workspace)
+                inventoryProvenance.add(id, parent: parent, workspace: workspace)
+                organizer.add(id, workspace: workspace, name: "Member")
+            }
+            let runtime = DelegationScopeRuntime(persistenceMode: .ephemeral, notifyCatalogChanged: { _ in })
+            let projector = SpawnProvenanceDelegationMembershipProjector(source: provenance)
+            let links = Organizing.FakeLinks()
+            frontDoor = AgentSessionAdministrationFrontDoor(
+                core: AgentSessionAdministrationCore(scopes: runtime, projector: projector), scopes: runtime, projector: projector,
+                inventory: Organizing.FakeInventory(organizer: organizer, provenance: inventoryProvenance, links: links, now: Date()),
+                liveBoundSession: { $0 == callerTab ? overseer : nil }
+            )
+            frontDoor.registerStructureHandlers(
+                scopes: runtime, worktreeOwnership: WorktreeOwnershipStore(), projector: projector,
+                structureHost: host, worktreeHost: SessionAdminStructureTests.WorktreeHost()
+            )
+            let request = try runtime.requestScope(
+                requesterSessionID: overseer, requesterTabID: nil, kind: .tree(rootSessionID: overseer),
+                capabilities: DomainDelegationScopeCapability.manageTreePreset, guardrails: .init(bulkConfirmationThreshold: 1),
+                reason: nil, idempotencyKey: nil
+            ).get()
+            _ = try runtime.approve(requestID: request.id).get()
+        }
+
+        @MainActor
+        func setModel(_ modelID: String, preview: Bool) async throws -> AgentSessionAdministrationOutcome {
+            try await frontDoor.perform(.init(
+                operation: .adminSetModel, caller: .agentSession(overseer), callerTabID: callerTab, targetSessionIDs: targets,
+                idempotencyKey: preview ? nil : UUID().uuidString, preview: preview, arguments: ["model_id": .string(modelID)]
+            ))
+        }
+
+        /// The user approves every item. Returns each target's row from the applied result.
+        @MainActor
+        func approve(_ card: PendingBatchConfirmation) async throws -> [UUID: [String: Value]] {
+            await frontDoor.approveAndApply(confirmationID: card.id, presentedTabID: callerTab, presentedSessionID: overseer)
+            let items = try XCTUnwrap(frontDoor.appliedResult(forConfirmation: card.id)?.objectValue?["items"]?.arrayValue)
+            return Dictionary(uniqueKeysWithValues: items.compactMap(\.objectValue).compactMap { row in
+                row["session_id"]?.stringValue.flatMap(UUID.init(uuidString:)).map { ($0, row) }
+            })
         }
     }
 

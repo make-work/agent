@@ -1,6 +1,7 @@
 import Foundation
 import MCP
 import RepoPromptAgentRuntime
+import RepoPromptAIContracts
 import RepoPromptDomainRuntime
 
 // App effects behind the structural `session_admin` handlers (link/unlink/reparent/adopt,
@@ -43,13 +44,22 @@ enum SessionAdminLifecycleOutcome: Equatable {
     case blocked(String)
     /// The requested value is not valid for the target.
     case invalid(String)
+    /// The target no longer matches what the user approved.
+    case approvalOutdated(String)
 }
 
 /// What `setModel` would do to a session, as far as can be told without loading it.
 enum SessionAdminModelEffect: Equatable {
-    case sameAgent
-    case switchesAgent(from: String)
+    case sameAgent(AgentProviderKind)
+    case switchesAgent(from: AgentProviderKind)
     case unknown
+
+    var sourceAgent: AgentProviderKind? {
+        switch self {
+        case let .sameAgent(agent), let .switchesAgent(agent): agent
+        case .unknown: nil
+        }
+    }
 }
 
 /// Keeps a prepared runtime alive through the final authorization region and durable receipt.
@@ -98,6 +108,7 @@ protocol SessionAdminStructureHost: AnyObject {
     func setModel(
         sessionID: UUID,
         modelID: String,
+        approvedAgent: AgentProviderKind?,
         isStillAuthorized: @escaping @MainActor () -> Bool
     ) async -> SessionAdminLifecycleOutcome
     /// Read-only, for previews and approval cards.

@@ -1,5 +1,6 @@
 import Combine
 import Foundation
+import RepoPromptAIContracts
 import RepoPromptDomainRuntime
 
 /// One row on a batch confirmation card.
@@ -10,12 +11,18 @@ package struct BatchConfirmationItem: Identifiable, Hashable {
     package let effect: String
     /// Exact release effects shown to the user, not a selector to resolve again at apply time.
     package let worktreeIDs: Set<String>?
+    /// The agent a model change was described for. Nil when the session was not loaded, so the user
+    /// approved the change whichever agent it turns out to use.
+    package let sourceAgent: AgentProviderKind?
 
-    package init(sessionID: UUID, title: String, effect: String, worktreeIDs: Set<String>? = nil) {
+    package init(
+        sessionID: UUID, title: String, effect: String, worktreeIDs: Set<String>? = nil, sourceAgent: AgentProviderKind? = nil
+    ) {
         self.sessionID = sessionID
         self.title = title
         self.effect = effect
         self.worktreeIDs = worktreeIDs
+        self.sourceAgent = sourceAgent
     }
 
     package var id: UUID {
