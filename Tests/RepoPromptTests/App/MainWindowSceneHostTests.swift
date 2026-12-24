@@ -760,12 +760,14 @@ final class MainWindowSceneHostTests: XCTestCase {
             let second = WorkspaceModel(name: "Same", repoPaths: [], composeTabs: [tab], activeComposeTabID: tab.id)
             await seedAgentDetailWorkspace(first, in: state)
             workspaces.workspaces.append(second)
-            let view = NSHostingView(rootView: AgentModeView(
-                windowState: state, agentModeVM: state.agentModeViewModel, promptManager: state.promptManager
+            let view = NSHostingView(
+                rootView: AgentModeView(
+                    windowState: state, agentModeVM: state.agentModeViewModel, promptManager: state.promptManager
+                )
+                .environmentObject(state)
+                .environment(\.agentModePerfRecorder, AppAgentModePerfRecorder())
+                .agentDetailPresentation(in: scene.host)
             )
-            .environmentObject(state)
-            .environment(\.agentModePerfRecorder, AppAgentModePerfRecorder())
-            .agentDetailPresentation(in: scene.host))
             scene.window.contentView = view
             defer { scene.window.contentView = nil }
 
@@ -795,22 +797,60 @@ final class MainWindowSceneHostTests: XCTestCase {
                 }
             }
 
+            // Everything the view and its sidebar observe, except the two stores the view creates itself.
+            var triggers: [String] = []
+            var observations: Set<AnyCancellable> = []
+            func watch(_ name: String, _ object: some ObservableObject) {
+                object.objectWillChange.sink { _ in
+                    let callers = Thread.callStackSymbols.filter { $0.contains("RepoPromptApp") }.prefix(6)
+                    triggers.append(([name] + callers).joined(separator: "\n    "))
+                }
+                .store(in: &observations)
+            }
+            watch("WindowState", state)
+            watch("PromptViewModel", state.promptManager)
+            watch("AgentWindowSessionStore", state.agentModeViewModel.ui.sharedSession)
+            watch("AgentSessionSidebarUIStore", state.agentModeViewModel.ui.sessionSidebar)
+            watch("MainWindowSceneHost", scene.host)
+            watch("FontScaleManager", FontScaleManager.shared)
+            watch("WorkspaceManagerViewModel", workspaces)
+
+            /// Runs one period and returns its rebuilds, logging what was published before each.
+            func rebuilds(_ period: String, _ update: () -> Void) async -> Int {
+                let start = sidebarBodies()
+                for round in 1 ... 10 {
+                    let before = sidebarBodies()
+                    triggers = []
+                    update()
+                    await settle()
+                    let count = sidebarBodies() - before
+                    guard count > 0 else { continue }
+                    let causes = triggers.isEmpty ? "nothing watched" : triggers.joined(separator: "\n  ")
+                    print("[SidebarRebuild] \(period), round \(round): \(count) after\n  \(causes)")
+                }
+                return sidebarBodies() - start
+            }
+
             try await AsyncTestWait.waitUntil("Sidebar mounted") {
                 view.layoutSubtreeIfNeeded()
                 return sidebarBodies() > 0 && state.agentModeViewModel.isAgentModeActive
             }
-            await settle()
+
+            // Work left over from opening the window also rebuilds the sidebar. Start only after a
+            // period without updates has had no rebuild, so the same period with them must have none.
+            var control = 0
+            var quiet = false
+            while !quiet, control < 20 {
+                control += 1
+                quiet = await rebuilds("control \(control)") {} == 0
+            }
+            XCTAssertTrue(quiet, "The sidebar keeps rebuilding without any update")
 
             var publishes = 0
-            let observation = workspaces.objectWillChange.sink { publishes += 1 }
-            defer { observation.cancel() }
-            let before = sidebarBodies()
-            for _ in 0 ..< 4 {
-                workspaces.activePresetIsDirty.toggle()
-                await settle()
-            }
-            XCTAssertEqual(publishes, 4)
-            XCTAssertEqual(sidebarBodies(), before, "An unrelated workspace publish must not rebuild the sidebar")
+            workspaces.objectWillChange.sink { publishes += 1 }.store(in: &observations)
+            let caused = await rebuilds("updates") { workspaces.activePresetIsDirty.toggle() }
+            XCTAssertEqual(publishes, 10)
+            XCTAssertEqual(caused, 0, "An unrelated workspace publish must not rebuild the sidebar")
 
             try await assertReachesSidebar("Switching workspace") { workspaces.setActiveWorkspaceID(second.id) }
             try await assertReachesSidebar("Closing the workspace") { workspaces.setActiveWorkspaceID(nil) }
