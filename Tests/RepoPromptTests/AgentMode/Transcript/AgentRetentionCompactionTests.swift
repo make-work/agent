@@ -638,7 +638,7 @@ import RepoPromptAgentRuntime
 
         /// Each turn: user request, assistant opener, `toolCallsPerTurn` tool call/result pairs with
         /// ~1.5 KB JSON results, and a markdown assistant conclusion.
-        private static func makeFixture(turnCount: Int) -> Fixture {
+        static func makeFixture(turnCount: Int) -> Fixture {
             var items: [AgentChatItem] = []
             items.reserveCapacity(turnCount * itemsPerTurn)
             var sequenceIndex = 0
@@ -987,7 +987,7 @@ import RepoPromptAgentRuntime
             }
         }
 
-        private static func findComposerTextView(in root: NSView?) -> MentionTextView? {
+        static func findComposerTextView(in root: NSView?) -> MentionTextView? {
             guard let root else { return nil }
             if let textView = root as? MentionTextView, textView.isEditable {
                 return textView
@@ -1228,7 +1228,7 @@ import RepoPromptAgentRuntime
             return user + sys
         }
 
-        private static func currentProcessFootprintBytes() -> UInt64 {
+        static func currentProcessFootprintBytes() -> UInt64 {
             var info = task_vm_info_data_t()
             var count = mach_msg_type_number_t(MemoryLayout<task_vm_info_data_t>.size / MemoryLayout<natural_t>.size)
             let kr = withUnsafeMutablePointer(to: &info) { ptr in

@@ -935,6 +935,8 @@ actor ServerNetworkManager: MCPServerConnectionHost {
         var debugOutboundSessionLinkEndpointsForTesting: Set<DomainAgentSessionLinkEndpointIdentity>?
         var debugBeforeSessionLinkCatalogRevalidationForTesting: (@Sendable () async -> Void)?
         var debugBetweenRunCatalogOfferInputSamplesForTesting: (@Sendable () async -> Void)?
+        /// Created by the first `agent_perf_metrics` call that asks for it.
+        var debugMainRunLoopBusyRecorder: MainRunLoopBusyRecorder?
     #endif
 
     /// Invalidates queued internal-management admission only for this connection.

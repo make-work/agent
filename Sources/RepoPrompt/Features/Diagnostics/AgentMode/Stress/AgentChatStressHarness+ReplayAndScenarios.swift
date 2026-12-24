@@ -175,8 +175,7 @@ import RepoPromptAgentRuntime
         }
 
         func appendPersistedCodexReplayChurn(on tabID: UUID, isWarmup: Bool) async {
-            let batchNumber = scenarioCursor + 1
-            scenarioCursor += 1
+            let batchNumber = takeScenarioCursor(for: tabID) + 1
             let turnID = "persisted-replay-turn-\(batchNumber)"
             let userPrompt = persistedReplayTurnPrompt(batchNumber: batchNumber)
             let editStep = richApplyEditsStep(
@@ -629,8 +628,7 @@ import RepoPromptAgentRuntime
             emitsLargeWindowMarkers: Bool,
             usesMegaCadence: Bool
         ) async {
-            let batchNumber = scenarioCursor + 1
-            scenarioCursor += 1
+            let batchNumber = takeScenarioCursor(for: tabID) + 1
             note("Appending batch: \(batchLabel)-\(batchNumber)")
             agentModeViewModel.testSetStressRunState(
                 tabID: tabID,

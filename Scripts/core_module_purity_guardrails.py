@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Guardrails for non-UI core SwiftPM modules.
 
-Enforces two invariants across every non-UI app-free core module (plus RepoPromptShared)
-declared in Scripts/modularization/modules.json:
+Enforces three invariants. The first two cover every non-UI app-free core module (plus
+RepoPromptShared) declared in Scripts/modularization/modules.json:
 1. Hard zero ban on `import AppKit` and `import SwiftUI`.
 2. Per-module ceiling ratchets (defaulting to 0 for any unlisted module or rule) for
    Apple-UI/platform/global-state/blocking leaks:
@@ -14,11 +14,19 @@ declared in Scripts/modularization/modules.json:
    - `Bundle.main`
    - `DispatchSemaphore`
    - `@MainActor`
+3. Per-file main-actor ceilings for those modules plus the app target, except its `Views/`
+   folders and `Infrastructure/UI/`. An unlisted file has a ceiling of 0, so a moved or
+   renamed file fails until its entry in the baseline is edited by hand and reviewed.
+   `update` only lowers or removes entries; `--allow-regression` does not apply to them.
+
+The per-file rules are a text scan. They cannot see inherited isolation, or code added inside a
+type that is already marked.
 
 Usage:
   core_module_purity_guardrails.py report [--root DIR] [--details]
   core_module_purity_guardrails.py check  [--root DIR] [--baseline FILE]
   core_module_purity_guardrails.py update [--root DIR] [--baseline FILE] [--allow-regression]
+                                      [--seed-file-ceilings]
 """
 
 from __future__ import annotations
@@ -28,7 +36,7 @@ import json
 import re
 import sys
 from pathlib import Path
-from typing import Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Dict, Iterator, List, Mapping, Optional, Sequence, Tuple
 
 from modularization_metrics import swift_files
 from swift_imports import SwiftImportScanError, UI_MODULES, mask_non_code, scan_imports, strip_bom
@@ -56,6 +64,19 @@ PATTERN_RULES: Mapping[str, re.Pattern[str]] = {
 }
 
 ALL_RULES: Tuple[str, ...] = tuple(IMPORT_RULES.keys()) + tuple(PATTERN_RULES.keys())
+
+APP_SOURCE_ROOT = Path("Sources/RepoPrompt")
+APP_UI_ROOT = APP_SOURCE_ROOT / "Infrastructure/UI"
+
+FILE_RULES: Mapping[str, re.Pattern[str]] = {
+    "main_actor": PATTERN_RULES["main_actor"],
+    "main_actor_run": re.compile(r"\bMainActor`?\s*\.\s*`?run\b"),
+    "main_actor_assume_isolated": re.compile(r"\bMainActor`?\s*\.\s*`?assumeIsolated\b"),
+    # Also counts the implicit form, as in `receive(on: .main)` and `queue: .main`.
+    "main_queue": re.compile(
+        r"\b(?:DispatchQueue|RunLoop|OperationQueue)`?\s*\.\s*`?main\b|\b(?:on|queue|to)\s*:\s*\.\s*main\b"
+    ),
+}
 
 
 def audited_modules(root: Path, modules_file: Path = DEFAULT_MODULES) -> Dict[str, Path]:
@@ -131,44 +152,94 @@ def collect(
     return ui_violations, dict(sorted(counts.items())), dict(sorted(details.items()))
 
 
-def load_baseline(path: Path) -> Dict[str, Dict[str, int]]:
-    document = json.loads(path.read_text(encoding="utf-8"))
-    raw_ceilings = document["ceilings"]
+def file_ceiling_sources(root: Path, modules_file: Path = DEFAULT_MODULES) -> Iterator[Path]:
+    for module_dir in audited_modules(root, modules_file).values():
+        yield from swift_files(module_dir)
+    app_files = swift_files(root / APP_SOURCE_ROOT)
+    if not app_files:
+        raise SwiftImportScanError(f"no Swift sources found in {root / APP_SOURCE_ROOT}")
+    for path in app_files:
+        relative = path.relative_to(root)
+        if "Views" not in relative.parent.parts and APP_UI_ROOT not in relative.parents:
+            yield path
+
+
+def collect_file_counts(root: Path, modules_file: Path = DEFAULT_MODULES) -> Dict[str, Dict[str, int]]:
+    counts: Dict[str, Dict[str, int]] = {}
+    for path in file_ceiling_sources(root, modules_file):
+        rel = path.relative_to(root).as_posix()
+        try:
+            masked = mask_non_code(strip_bom(path.read_text(encoding="utf-8")), preserve_interpolations=True)
+        except SwiftImportScanError as error:
+            raise SwiftImportScanError(f"{rel}: {error}") from error
+        hits = {rule: len(pattern.findall(masked)) for rule, pattern in FILE_RULES.items()}
+        if any(hits.values()):
+            counts[rel] = {rule: count for rule, count in hits.items() if count}
+    return dict(sorted(counts.items()))
+
+
+def parse_ceilings(raw_ceilings: object, known_rules: Sequence[str], key: str) -> Dict[str, Dict[str, int]]:
     if not isinstance(raw_ceilings, dict):
-        raise ValueError("core purity baseline 'ceilings' must be an object")
+        raise ValueError(f"core purity baseline '{key}' must be an object")
     ceilings: Dict[str, Dict[str, int]] = {}
-    for module_name, rules in raw_ceilings.items():
+    for name, rules in raw_ceilings.items():
         if not isinstance(rules, dict):
-            raise ValueError(f"core purity baseline ceilings for {module_name} must be an object")
+            raise ValueError(f"core purity baseline {key} for {name} must be an object")
         parsed: Dict[str, int] = {}
         for rule, value in rules.items():
-            if rule not in ALL_RULES:
-                raise ValueError(f"unknown core purity rule '{rule}' for module '{module_name}'")
+            if rule not in known_rules:
+                raise ValueError(f"unknown core purity rule '{rule}' for '{name}' in '{key}'")
             if isinstance(value, bool) or not isinstance(value, int) or value < 0:
-                raise ValueError(f"invalid ceiling for {module_name}.{rule}: {value!r}")
+                raise ValueError(f"invalid ceiling for {name}.{rule}: {value!r}")
             if value > 0:
                 parsed[rule] = value
         if parsed:
-            ceilings[module_name] = dict(sorted(parsed.items()))
+            ceilings[name] = dict(sorted(parsed.items()))
     return dict(sorted(ceilings.items()))
 
 
-def write_baseline(path: Path, ceilings: Mapping[str, Mapping[str, int]]) -> None:
+def load_baseline(path: Path) -> Dict[str, Dict[str, int]]:
+    document = json.loads(path.read_text(encoding="utf-8"))
+    return parse_ceilings(document["ceilings"], ALL_RULES, "ceilings")
+
+
+def load_file_ceilings(path: Path) -> Optional[Dict[str, Dict[str, int]]]:
+    """Return the per-file map, or None when the baseline or its map is missing."""
+    if not path.is_file():
+        return None
+    document = json.loads(path.read_text(encoding="utf-8"))
+    if "file_ceilings" not in document:
+        return None
+    return parse_ceilings(document["file_ceilings"], tuple(FILE_RULES), "file_ceilings")
+
+
+def write_baseline(
+    path: Path,
+    ceilings: Mapping[str, Mapping[str, int]],
+    file_ceilings: Mapping[str, Mapping[str, int]],
+) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    normalized = {
-        module_name: {rule: int(count) for rule, count in sorted(rules.items()) if int(count) > 0}
-        for module_name, rules in sorted(ceilings.items())
-    }
-    normalized = {m: r for m, r in normalized.items() if r}
+
+    def normalize(raw: Mapping[str, Mapping[str, int]]) -> Dict[str, Dict[str, int]]:
+        normalized = {
+            name: {rule: int(count) for rule, count in sorted(rules.items()) if int(count) > 0}
+            for name, rules in sorted(raw.items())
+        }
+        return {name: rules for name, rules in normalized.items() if rules}
+
     document = {
         "description": (
             "Per-module purity ceilings for non-UI core SwiftPM targets. "
             "Unlisted modules and rules have an implicit ceiling of 0. "
             "AppKit/SwiftUI imports are unconditionally banned. "
+            "file_ceilings holds per-file main-actor ceilings; an unlisted file is 0, and raising "
+            "or adding an entry is a reviewed hand edit. "
             "Tighten after cleanup with `python3 Scripts/core_module_purity_guardrails.py update`."
         ),
         "rules": list(ALL_RULES),
-        "ceilings": normalized,
+        "ceilings": normalize(ceilings),
+        "file_rules": list(FILE_RULES),
+        "file_ceilings": normalize(file_ceilings),
     }
     path.write_text(json.dumps(document, indent=2) + "\n", encoding="utf-8")
 
@@ -176,32 +247,34 @@ def write_baseline(path: Path, ceilings: Mapping[str, Mapping[str, int]]) -> Non
 def regressions(
     current: Mapping[str, Mapping[str, int]],
     baseline: Mapping[str, Mapping[str, int]],
+    rules: Sequence[str] = ALL_RULES,
 ) -> List[str]:
     problems: List[str] = []
-    for module_name in sorted(set(current) | set(baseline)):
-        cur_rules = current.get(module_name, {})
-        base_rules = baseline.get(module_name, {})
-        for rule in ALL_RULES:
+    for name in sorted(set(current) | set(baseline)):
+        cur_rules = current.get(name, {})
+        base_rules = baseline.get(name, {})
+        for rule in rules:
             actual = cur_rules.get(rule, 0)
             allowed = base_rules.get(rule, 0)
             if actual > allowed:
-                problems.append(f"{module_name}.{rule}: {actual} > ceiling {allowed}")
+                problems.append(f"{name}.{rule}: {actual} > ceiling {allowed}")
     return problems
 
 
 def improvements(
     current: Mapping[str, Mapping[str, int]],
     baseline: Mapping[str, Mapping[str, int]],
+    rules: Sequence[str] = ALL_RULES,
 ) -> List[str]:
     better: List[str] = []
-    for module_name in sorted(set(current) | set(baseline)):
-        cur_rules = current.get(module_name, {})
-        base_rules = baseline.get(module_name, {})
-        for rule in ALL_RULES:
+    for name in sorted(set(current) | set(baseline)):
+        cur_rules = current.get(name, {})
+        base_rules = baseline.get(name, {})
+        for rule in rules:
             actual = cur_rules.get(rule, 0)
             allowed = base_rules.get(rule, 0)
             if actual < allowed:
-                better.append(f"{module_name}.{rule}: {allowed} -> {actual}")
+                better.append(f"{name}.{rule}: {allowed} -> {actual}")
     return better
 
 
@@ -212,7 +285,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--baseline", type=Path, default=None)
     parser.add_argument("--modules", type=Path, default=DEFAULT_MODULES)
     parser.add_argument("--details", action="store_true", help="report: include file:line hits")
-    parser.add_argument("--allow-regression", action="store_true", help="update: accept higher ceilings")
+    parser.add_argument("--allow-regression", action="store_true", help="update: accept higher module ceilings")
+    parser.add_argument(
+        "--seed-file-ceilings", action="store_true", help="update: create a missing per-file map, once"
+    )
     args = parser.parse_args(argv)
 
     root = args.root.resolve()
@@ -220,6 +296,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     try:
         ui_violations, current, details = collect(root, args.modules)
+        file_counts = collect_file_counts(root, args.modules)
     except (OSError, ValueError, KeyError) as error:
         print(f"core module purity scan failed closed: {error}", file=sys.stderr)
         return 2
@@ -231,6 +308,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         }
         if args.details:
             output["details"] = details
+            output["file_ceilings"] = file_counts
         print(json.dumps(output, indent=2))
         return 0
 
@@ -240,32 +318,53 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             print(f"  - {violation}", file=sys.stderr)
         return 1
 
+    file_baseline = load_file_ceilings(baseline_path)
+
     if args.command == "check":
         if not baseline_path.is_file():
             print(f"core module purity: missing baseline {baseline_path}", file=sys.stderr)
             return 1
+        if file_baseline is None:
+            print(f"core module purity: {baseline_path} has no per-file ceilings; restore them", file=sys.stderr)
+            return 1
         baseline = load_baseline(baseline_path)
-        problems = regressions(current, baseline)
+        problems = regressions(current, baseline) + regressions(file_counts, file_baseline, tuple(FILE_RULES))
         if problems:
             print("core module purity ceilings regressed:", file=sys.stderr)
             for problem in problems:
                 print(f"  - {problem}", file=sys.stderr)
             return 1
-        better = improvements(current, baseline)
+        better = improvements(current, baseline) + improvements(file_counts, file_baseline, tuple(FILE_RULES))
         suffix = f" (improved; run update: {'; '.join(better)})" if better else ""
         print(f"core module purity guardrails: ok{suffix}")
         return 0
 
+    if args.seed_file_ceilings and file_baseline is not None:
+        print("refusing to reseed per-file ceilings: they already exist", file=sys.stderr)
+        return 1
+    if not args.seed_file_ceilings and file_baseline is None:
+        print(
+            f"{baseline_path} has no per-file ceilings; restore them, or create them once with --seed-file-ceilings",
+            file=sys.stderr,
+        )
+        return 1
+
+    problems = []
     if baseline_path.is_file() and not args.allow_regression:
-        baseline = load_baseline(baseline_path)
-        problems = regressions(current, baseline)
+        problems = regressions(current, load_baseline(baseline_path))
         if problems:
             print("refusing to raise core purity ceilings (use --allow-regression with justification):", file=sys.stderr)
-            for problem in problems:
-                print(f"  - {problem}", file=sys.stderr)
-            return 1
+    if file_baseline is not None:
+        file_problems = regressions(file_counts, file_baseline, tuple(FILE_RULES))
+        if file_problems:
+            print("refusing to raise per-file ceilings (a reviewed move is a hand edit):", file=sys.stderr)
+        problems += file_problems
+    if problems:
+        for problem in problems:
+            print(f"  - {problem}", file=sys.stderr)
+        return 1
 
-    write_baseline(baseline_path, current)
+    write_baseline(baseline_path, current, file_counts)
     print(f"wrote {baseline_path}")
     return 0
 

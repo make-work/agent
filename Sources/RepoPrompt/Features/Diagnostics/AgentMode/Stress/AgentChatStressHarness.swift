@@ -299,7 +299,7 @@
     /// DEBUG-only Agent chat stress harness. Off unless the app is launched with
     /// `-RP_AGENT_CHAT_STRESS`; see `AgentChatStressLaunchConfiguration` for the environment
     /// variables, including `RP_AGENT_STRESS_RESTORED_TURNS` for large (e.g. 1000-turn) synthetic
-    /// persisted sessions. Telemetry includes reading-position stability
+    /// persisted sessions. It wipes and writes only tabs it created itself. Telemetry includes reading-position stability
     /// (`positionShiftWhileReadingCount`, `snapBackWhileReadingCount`) and streaming frame-interval
     /// percentiles sampled from a display link.
     @MainActor
@@ -426,10 +426,11 @@
         @Published private(set) var grouping: AgentChatStressGroupingSnapshot = .empty
         @Published private(set) var recentEvents: [String] = []
 
-        var targetTabID: UUID?
+        /// Tabs this harness created. The first one is shown; the rest stream in the background.
+        var targetTabIDs: [UUID] = []
         var persistedReplaySessionID: UUID?
         var scenarioTask: Task<Void, Never>?
-        var scenarioCursor = 0
+        var scenarioCursors: [UUID: Int] = [:]
         var autoStarted = false
         var hasLoggedComposeTabWait = false
         var hasLoggedWorkspaceWait = false
@@ -496,10 +497,15 @@
 
         func start(currentTabID: UUID?) {
             scenarioTask?.cancel()
-            scenarioCursor = 0
+            scenarioCursors = [:]
             persistedReplaySessionID = nil
             hasLoggedComposeTabWait = false
             hasLoggedWorkspaceWait = false
+            if let refusal = multiSessionRefusal {
+                status = .failed(refusal)
+                note(refusal)
+                return
+            }
             status = .bootstrapping
             note("Starting stress harness")
             scenarioTask = Task { [weak self] in
@@ -512,19 +518,34 @@
                     await bootstrapPersistedAgentSessionFixtureScenario(preferredTabID: currentTabID)
                     return
                 }
-                let tabID = await resolveTargetTabID(preferred: currentTabID)
+                let didCreateTabs = await createMissingTargetTabs()
                 guard !Task.isCancelled else { return }
-                guard let tabID else {
+                guard didCreateTabs, let presentedTabID = targetTabIDs.first else {
                     status = .failed("No compose tab available")
-                    note("Unable to acquire a compose tab")
+                    note("Unable to create \(configuration.sessionCount) compose tabs")
                     return
                 }
-                targetTabID = tabID
-                await agentModeViewModel.testResetStressTranscript(tabID: tabID)
-                await agentModeViewModel.testPrepareStressSession(tabID: tabID)
-                await seedWarmup(on: tabID)
-                beginLoop(on: tabID)
+                await promptManager.switchComposeTab(presentedTabID, focusIntent: .preservesLiveText)
+                for tabID in targetTabIDs {
+                    await agentModeViewModel.testResetStressTranscript(tabID: tabID)
+                    await agentModeViewModel.testPrepareStressSession(tabID: tabID)
+                    await seedWarmup(on: tabID)
+                    guard !Task.isCancelled else { return }
+                }
+                beginLoop(on: targetTabIDs)
             }
+        }
+
+        /// Reason this configuration may not stream into several sessions, or nil when it may start.
+        var multiSessionRefusal: String? {
+            guard configuration.sessionCount > 1 else { return nil }
+            guard !configuration.scenario.requiresPersistedSessionRestore else {
+                return "Persisted scenarios support one session"
+            }
+            guard let name = configuration.workspaceName, workspaceManager.activeWorkspace?.name == name else {
+                return "Several sessions need RP_AGENT_STRESS_WORKSPACE_NAME to name the active workspace"
+            }
+            return nil
         }
 
         func pause() {
@@ -544,19 +565,18 @@
                 status = .paused
                 return
             }
-            guard let tabID = currentTabID ?? targetTabID else {
+            guard !targetTabIDs.isEmpty else {
                 start(currentTabID: currentTabID)
                 return
             }
-            targetTabID = tabID
             note("Resuming stress harness")
-            beginLoop(on: tabID)
+            beginLoop(on: targetTabIDs)
         }
 
         func reset(currentTabID: UUID?) {
             scenarioTask?.cancel()
             scenarioTask = nil
-            scenarioCursor = 0
+            scenarioCursors = [:]
             persistedReplaySessionID = nil
             hasLoggedComposeTabWait = false
             hasLoggedWorkspaceWait = false
@@ -569,8 +589,7 @@
             note("Reset stress harness")
             Task { [weak self] in
                 guard let self else { return }
-                if let tabID = await resolveTargetTabID(preferred: currentTabID ?? targetTabID) {
-                    targetTabID = tabID
+                for tabID in targetTabIDs {
                     await agentModeViewModel.testResetStressTranscript(tabID: tabID)
                 }
                 if configuration.autoStart {
@@ -600,16 +619,24 @@
             NotificationCenter.default.post(name: Self.forceDetachRequestedNotification, object: self)
         }
 
-        func resolveTargetTabID(preferred: UUID?) async -> UUID? {
-            if let preferred {
-                _ = await promptManager.ensureActiveComposeTab(preferred)
-                return preferred
+        /// Reuses tabs from an earlier start of this harness and creates the rest.
+        func createMissingTargetTabs() async -> Bool {
+            let openTabIDs = Set(promptManager.currentComposeTabs.map(\.id))
+            targetTabIDs.removeAll { !openTabIDs.contains($0) }
+            while targetTabIDs.count < configuration.sessionCount {
+                guard let tab = await promptManager.createBackgroundComposeTab(
+                    strategy: .blank,
+                    name: "Stress Harness \(targetTabIDs.count + 1)"
+                ) else { return false }
+                targetTabIDs.append(tab.id)
             }
-            if let current = promptManager.activeComposeTabID {
-                return current
-            }
-            let tab = await promptManager.ensureActiveComposeTab(nil, creationStrategy: .blank, name: "Stress Harness")
-            return tab?.id
+            return true
+        }
+
+        /// Returns this tab's next batch index and advances it.
+        func takeScenarioCursor(for tabID: UUID) -> Int {
+            defer { scenarioCursors[tabID, default: 0] += 1 }
+            return scenarioCursors[tabID, default: 0]
         }
 
         func seedWarmup(on tabID: UUID) async {
@@ -619,12 +646,16 @@
             }
         }
 
-        func beginLoop(on tabID: UUID) {
+        func beginLoop(on tabIDs: [UUID]) {
             scenarioTask?.cancel()
             status = .running
-            note("Loop active on tab \(String(tabID.uuidString.prefix(8)))")
+            note("Loop active on tabs \(tabIDs.map { String($0.uuidString.prefix(8)) }.joined(separator: ", "))")
             scenarioTask = Task { [weak self] in
-                await self?.runScenarioLoop(on: tabID)
+                await withTaskGroup(of: Void.self) { group in
+                    for tabID in tabIDs {
+                        group.addTask { await self?.runScenarioLoop(on: tabID) }
+                    }
+                }
             }
         }
 
@@ -655,8 +686,7 @@
                 await appendAssistantMarkdownMegaChurn(on: tabID, isWarmup: isWarmup)
                 return
             }
-            let batch = scenarioBatches[scenarioCursor % scenarioBatches.count]
-            scenarioCursor += 1
+            let batch = scenarioBatches[takeScenarioCursor(for: tabID) % scenarioBatches.count]
             note("Appending batch: \(batch.title)")
             if configuration.scenario == .richToolChurn {
                 agentModeViewModel.testSetStressRunState(
@@ -841,7 +871,7 @@
                     return
                 }
                 let playbackTabID = playbackTab.id
-                targetTabID = playbackTabID
+                targetTabIDs = [playbackTabID]
                 note("persistedCodexReplayPlaybackTabCreated tab=\(String(playbackTabID.uuidString.prefix(8)))")
 
                 let session = makePersistedCodexReplaySession(for: playbackTabID)
@@ -872,7 +902,7 @@
                 note(
                     "persistedCodexReplayRestoreReady session=\(String(stagedSession.id.uuidString.prefix(8))) tab=\(String(playbackTabID.uuidString.prefix(8)))"
                 )
-                beginLoop(on: playbackTabID)
+                beginLoop(on: [playbackTabID])
             } catch {
                 status = .failed("Persisted replay setup failed")
                 note("Persisted replay setup failed: \(error.localizedDescription)")
@@ -920,7 +950,7 @@
                     return
                 }
                 let playbackTabID = playbackTab.id
-                targetTabID = playbackTabID
+                targetTabIDs = [playbackTabID]
                 note(
                     "persistedAgentSessionFixtureLoading fixture=\(fixtureName) tab=\(String(playbackTabID.uuidString.prefix(8)))"
                 )

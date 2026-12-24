@@ -3,18 +3,22 @@ import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 @testable import RepoPromptApp
 import RepoPromptDomainRuntime
+import RepoPromptFoundation
 import RepoPromptMCPServer
 import RepoPromptRemoteProtocol
 import RepoPromptSecureStorage
 import RepoPromptSettingsCore
 import RepoPromptShared
+import RepoPromptTestSupport
 @testable import RepoPromptWorkspaceContext
+import SwiftUI
 import XCTest
 
 #if DEBUG
     @MainActor
     final class ConcurrentSameWorkspaceAgentRunAdmissionTests: XCTestCase {
         private var cleanupOperation: (@MainActor () async -> Void)?
+        private var mainThreadLoadSaves = 0
 
         override func setUp() async throws {
             try await super.setUp()
@@ -1107,10 +1111,20 @@ import XCTest
             ])
             let observations = await recorder.observations()
             let observation = try XCTUnwrap(observations.first)
+            let replicaWorkspace = try await openReplica(of: observation.tabID, in: replica, fixture: fixture)
+            return (liveWindow, observation.tabID, observation.sessionID, replicaWorkspace)
+        }
+
+        /// Shows a tab that another window is writing, without giving `replica` its own session.
+        private func openReplica(
+            of tabID: UUID,
+            in replica: WindowState,
+            fixture: DurableAgentAdmissionFixture
+        ) async throws -> WorkspaceModel {
             let canonicalSnapshot = await fixture.runtime.workspaceStore.canonicalWorkspaceSnapshot(fixture.workspaceID)
             let canonical = try XCTUnwrap(canonicalSnapshot)
             var replicaWorkspace = try JSONDecoder().decode(WorkspaceModel.self, from: canonical.document.documentBytes)
-            replicaWorkspace.activeComposeTabID = observation.tabID
+            replicaWorkspace.activeComposeTabID = tabID
             let replicaIndex = try XCTUnwrap(replica.workspaceManager.workspaces.firstIndex { $0.id == fixture.workspaceID })
             replica.workspaceManager.workspaces[replicaIndex] = replicaWorkspace
 
@@ -1118,8 +1132,8 @@ import XCTest
             await replicaAgentMode.handleWorkspaceSwitch(replicaWorkspace)
             XCTAssertNil(replicaAgentMode.refusedWorkspaceActivationOwner)
             XCTAssertFalse(replicaAgentMode.isAwaitingWorkspaceAdoption)
-            XCTAssertNil(replicaAgentMode.sessions[observation.tabID])
-            return (liveWindow, observation.tabID, observation.sessionID, replicaWorkspace)
+            XCTAssertNil(replicaAgentMode.sessions[tabID])
+            return replicaWorkspace
         }
 
         func testSharedSessionRoutesToExactOwnerDespiteEarlierReplicaOrStaleHint() async throws {
@@ -1438,6 +1452,452 @@ import XCTest
             XCTAssertEqual(vm.draftRuntime.text(for: shared.tab), "Continue this draft after handoff")
             XCTAssertEqual(vm.makeComposerSubmitTarget(tabID: shared.tab, session: original)?.route, .existingAgentSession)
             try assertSingleEndpoint()
+        }
+
+        func testThirtySessionsStayActiveWhileAPeerWindowObservesOneAndThenDrain() async throws {
+            let sessionCount = 30
+            let fixture = try await DurableAgentAdmissionFixture.make()
+            trackCleanup { await fixture.cleanup() }
+            let writer = try await fixture.makePeerWindow()
+            let coordinatorBaseline = WorkspaceAgentAdmissionCoordinator.shared.snapshot()
+            let recorder = AdmissionProviderRecorder(expectedCount: sessionCount)
+            let service = makeAgentRunStartService(window: writer, recorder: recorder)
+            var returnedCount = 0
+            let tasks = (0 ..< sessionCount).map { index in
+                Task { @MainActor in
+                    defer { returnedCount += 1 }
+                    return try await service.execute(args: [
+                        "op": .string("start"),
+                        "message": .string("concurrent session \(index)"),
+                        "detach": .bool(true),
+                        "timeout": .int(0)
+                    ])
+                }
+            }
+
+            do {
+                // The limit only stops a hung test; a start that fails returns early and ends the wait.
+                try await waitUntil("thirty held providers", timeout: .seconds(120)) {
+                    let heldCount = await recorder.count()
+                    return heldCount == sessionCount || returnedCount > 0
+                }
+                let observations = await recorder.observations()
+                XCTAssertEqual(returnedCount, 0, "Every start must still be waiting on its provider")
+                XCTAssertEqual(Set(observations.map(\.sessionID)).count, sessionCount)
+                XCTAssertEqual(Set(observations.map(\.tabID)).count, sessionCount)
+                XCTAssertEqual(Set(observations.compactMap(\.lifecycleIdentity)).count, sessionCount)
+                for observation in observations {
+                    let live = try writer.agentModeViewModel.authoritativeLiveSession(for: observation.sessionID)
+                    XCTAssertEqual(live?.tabID, observation.tabID)
+                }
+
+                let observed = try XCTUnwrap(observations.first)
+                let original = try XCTUnwrap(writer.agentModeViewModel.sessions[observed.tabID])
+                let observer = fixture.window
+                let workspace = try await openReplica(of: observed.tabID, in: observer, fixture: fixture)
+                observer.promptManager.loadComposeTabsFromWorkspace(workspace, syncPromptText: true)
+                observer.agentModeViewModel.setAgentModeActive(true)
+                let projection = try XCTUnwrap(observer.agentModeViewModel.ui.sharedSession.current)
+                XCTAssertEqual(projection.tabID, observed.tabID)
+                XCTAssertTrue(projection.isCurrent())
+                XCTAssertNil(observer.agentModeViewModel.sessions[observed.tabID])
+                guard case let .unique(owner) = AgentSessionRuntimeStore.shared.resolveWriter(
+                    sessionID: observed.sessionID, expectedWorkspaceID: fixture.workspaceID
+                ) else { throw AdmissionTestError.fixtureSetup("Expected one live writer") }
+                XCTAssertTrue(owner.session === original)
+                XCTAssertEqual(returnedCount, 0, "Observing a session must not end any run")
+
+                await recorder.releaseAll()
+                var returnedSessionIDs: Set<UUID> = []
+                for task in tasks {
+                    let value = try await task.value
+                    let object = try XCTUnwrap(value.objectValue)
+                    try returnedSessionIDs.insert(XCTUnwrap(object["session_id"]?.stringValue.flatMap(UUID.init(uuidString:))))
+                }
+                XCTAssertEqual(returnedSessionIDs, Set(observations.map(\.sessionID)))
+                let attemptCounts = await recorder.attemptCounts()
+                XCTAssertEqual(attemptCounts.count, sessionCount)
+                XCTAssertTrue(attemptCounts.values.allSatisfy { $0 == 1 })
+                XCTAssertEqual(WorkspaceAgentAdmissionCoordinator.shared.snapshot(), coordinatorBaseline)
+
+                await fixture.closeWindowAndRuntime()
+                for observation in observations {
+                    if case .unique = AgentSessionRuntimeStore.shared.resolveWriter(
+                        sessionID: observation.sessionID, expectedWorkspaceID: fixture.workspaceID
+                    ) { XCTFail("Session \(observation.sessionID) outlived its windows") }
+                }
+            } catch {
+                await recorder.releaseAll()
+                tasks.forEach { $0.cancel() }
+                for task in tasks {
+                    _ = await task.result
+                }
+                throw error
+            }
+        }
+
+        func testStressHarnessWritesOnlyToItsOwnTabsAndNeedsANamedWorkspaceForSeveral() async throws {
+            let fixture = try await DurableAgentAdmissionFixture.make()
+            trackCleanup { await fixture.cleanup() }
+            let window = fixture.window
+            let vm = window.agentModeViewModel
+            let workspace = try XCTUnwrap(window.workspaceManager.activeWorkspace)
+            let userTabID = try XCTUnwrap(workspace.activeComposeTabID)
+            await vm.testPrepareStressSession(tabID: userTabID)
+            vm.testAppendMockTranscriptMessage(tabID: userTabID, role: .user, text: "written by the user")
+            let userItems = try XCTUnwrap(vm.sessions[userTabID]).items.map(\.id)
+            XCTAssertFalse(userItems.isEmpty)
+            func makeHarness(workspaceName: String?) -> AgentChatStressHarness {
+                var environment = [
+                    "RP_AGENT_STRESS_SESSION_COUNT": "3",
+                    "RP_AGENT_STRESS_WARMUP_TURNS": "1",
+                    "RP_AGENT_STRESS_AUTO_START": "0"
+                ]
+                environment["RP_AGENT_STRESS_WORKSPACE_NAME"] = workspaceName
+                return AgentChatStressHarness(
+                    configuration: .init(environment: environment),
+                    agentModeViewModel: vm,
+                    promptManager: window.promptManager,
+                    workspaceManager: window.workspaceManager,
+                    windowID: window.windowID
+                )
+            }
+
+            for name in [nil, "some other workspace"] {
+                let refused = makeHarness(workspaceName: name)
+                refused.start(currentTabID: userTabID)
+                guard case .failed = refused.status else { return XCTFail("Expected a refusal, got \(refused.status)") }
+                XCTAssertTrue(refused.targetTabIDs.isEmpty)
+            }
+
+            let harness = makeHarness(workspaceName: workspace.name)
+            harness.start(currentTabID: userTabID)
+            // One warmup batch each, so a second batch proves every tab has its own running loop.
+            try await waitUntil("three independent streams", timeout: .seconds(60)) {
+                harness.scenarioCursors.count == 3 && harness.scenarioCursors.values.allSatisfy { $0 >= 2 }
+            }
+            harness.pause()
+            XCTAssertEqual(Set(harness.targetTabIDs).count, 3)
+            XCTAssertFalse(harness.targetTabIDs.contains(userTabID))
+            for tabID in harness.targetTabIDs {
+                XCTAssertFalse(try XCTUnwrap(vm.sessions[tabID]).items.isEmpty)
+            }
+
+            harness.reset(currentTabID: userTabID)
+            try await waitUntil("harness tabs to be wiped") {
+                harness.targetTabIDs.allSatisfy { vm.sessions[$0]?.items.isEmpty == true }
+            }
+            XCTAssertEqual(vm.sessions[userTabID]?.items.map(\.id), userItems)
+        }
+
+        private enum MainThreadLoadMode: String, CaseIterable {
+            case normal
+            /// The same streamed work, with no window content to update or draw.
+            case withoutDrawing
+            /// The same windows on screen, with nothing streaming.
+            case withoutEvents
+        }
+
+        private struct LoadWindow {
+            let state: WindowState
+            let tabID: UUID
+            let tools: AgentChatStressHarness
+            let answers: AgentChatStressHarness
+        }
+
+        /// Opt-in measurement, not a pass/fail gate. It shows three windows on screen for several minutes.
+        /// `RPCE_RUN_SCALE_TESTS=1 ./conductor test --scratch main-thread-load --swiftc-flag=-O --filter ConcurrentSameWorkspaceAgentRunAdmissionTests/testMeasuresMainThreadLoadWithAndWithoutDrawing`
+        ///
+        /// 50 windows, 38 streaming, 4,000 saved chats and 10 Git worktrees. Prints a `MAIN_THREAD_RUN`
+        /// line per run, then medians and ranges, then the path of a `sample` report of one more normal run,
+        /// which separates transcript refresh, saving and drawing. Chat links and provider event decoding
+        /// are not included.
+        func testMeasuresMainThreadLoadWithAndWithoutDrawing() async throws {
+            try XCTSkipUnless(ProcessInfo.processInfo.environment["RPCE_RUN_SCALE_TESTS"] == "1", "Opt-in measurement")
+            let app = NSApplication.shared
+            let previousPolicy = app.activationPolicy()
+            app.setActivationPolicy(.accessory) // Shows windows without taking focus.
+            defer { app.setActivationPolicy(previousPolicy) }
+            // In the build folder, because Git worktrees do not belong in a temporary folder.
+            let git = try ReviewGitRepositoryFixture(
+                name: "MainThreadLoad",
+                parentDirectory: URL(fileURLWithPath: FileManager.default.currentDirectoryPath).appendingPathComponent(".build")
+            )
+            defer { git.cleanup() }
+            let fixture = try await DurableAgentAdmissionFixture.make()
+            trackCleanup { await fixture.cleanup() }
+            let setupLimit = limitMainThreadLoadStep(seconds: 600)
+            let windows = try await openLoadWindows(fixture: fixture, git: git)
+            setupLimit.cancel()
+            print("MAIN_THREAD_READY pid=\(getpid())")
+
+            let modes = MainThreadLoadMode.allCases
+            var runs: [MainThreadLoadMode: [[String: Double]]] = [:]
+            _ = try await measureMainThreadLoad(.normal, windows: windows) // Discarded: pays first-use costs.
+            for round in 0 ..< 5 {
+                // Rotated, so drift in machine load or memory does not always reach the same mode.
+                for offset in modes.indices {
+                    let mode = modes[(round + offset) % modes.count]
+                    let run = try await measureMainThreadLoad(mode, windows: windows)
+                    runs[mode, default: []].append(run)
+                    let values = run.sorted { $0.key < $1.key }.map { String(format: "%@=%.1f", $0.key, $0.value) }
+                    print("MAIN_THREAD_RUN mode=\(mode.rawValue) round=\(round + 1) \(values.joined(separator: " "))")
+                    fflush(stdout)
+                }
+            }
+            for mode in modes {
+                let measured = try XCTUnwrap(runs[mode])
+                for metric in try XCTUnwrap(measured.first).keys.sorted() {
+                    let values = measured.compactMap { $0[metric] }.sorted()
+                    let range = String(format: "median=%.1f min=%.1f max=%.1f", values[values.count / 2], values[0], values[values.count - 1])
+                    print("MAIN_THREAD_SUMMARY mode=\(mode.rawValue) \(metric) \(range)")
+                }
+            }
+            // Not counted above, because sampling slows the process.
+            let report = git.sandbox.deletingLastPathComponent().appendingPathComponent("main-thread-load-sample.txt")
+            _ = try await measureMainThreadLoad(.normal, windows: windows, sampleReport: report)
+            print("MAIN_THREAD_SAMPLE \(report.path)")
+        }
+
+        /// Runs off the main thread, so it also ends a step that has blocked the main thread.
+        private func limitMainThreadLoadStep(seconds: Int) -> DispatchWorkItem {
+            let limit = DispatchWorkItem { @Sendable in fatalError("A main-thread measurement step exceeded \(seconds) seconds") }
+            DispatchQueue.global().asyncAfter(deadline: .now() + .seconds(seconds), execute: limit)
+            return limit
+        }
+
+        /// 40 windows share one workspace of 350 tabs and about 3.4 MB, each showing its own chat, because every
+        /// save reads that whole file. The other 10 each show a Git worktree workspace with 365 saved chats.
+        private func openLoadWindows(
+            fixture: DurableAgentAdmissionFixture,
+            git: ReviewGitRepositoryFixture
+        ) async throws -> [LoadWindow] {
+            let repository = try git.makeRepository(named: "repository", files: ["README.md": "fixture\n"])
+            let savedItems = AgentTranscriptProjectionTimingDiagnostics.makeDeterministicFixture(turnCount: 3)
+            let savedTranscript = AgentTranscriptIO.buildTranscript(
+                from: savedItems.items, terminalState: .completed, nextSequenceIndex: savedItems.nextSequenceIndex, compact: true
+            )
+            let authority = DomainWorkspaceAuthorityClient(store: fixture.runtime.workspaceStore, windowID: fixture.window.windowID)
+            var placements: [(workspaceID: UUID, tabID: UUID)] = []
+            for index in 0 ... 10 {
+                let isShared = index == 0
+                var root = repository
+                if !isShared {
+                    root = git.sandbox.appendingPathComponent("worktree-\(index)")
+                    try git.runGit(["worktree", "add", "--detach", root.path, "HEAD"], at: repository)
+                }
+                let saved = (0 ..< (isShared ? 350 : 365)).map {
+                    AgentSession(id: UUID(), name: "Saved chat \($0)", transcript: savedTranscript)
+                }
+                let tabs = saved.enumerated().map { offset, session in
+                    let isOpen = offset < (isShared ? 40 : 1)
+                    // A fixed folder keeps the file size the same wherever the test runs. These tabs stay closed.
+                    let folder = "/Users/developer/projects/example/Sources/Feature\(offset % 20)"
+                    let paths = isShared && !isOpen ? (0 ..< 46).map { "\(folder)/Component\($0).swift" } : []
+                    let ranges = [1, 101, 201].map { LineRange(start: $0, end: $0 + 40) }
+                    return ComposeTabState(
+                        name: session.name,
+                        activeAgentSessionID: session.id,
+                        selection: StoredSelection(selectedPaths: paths, slices: Dictionary(uniqueKeysWithValues: paths.map { ($0, ranges) }))
+                    )
+                }
+                let open = Array(tabs.prefix(isShared ? 40 : 1))
+                let workspace = WorkspaceModel(
+                    name: "Load \(index)",
+                    repoPaths: [root.path],
+                    composeTabs: open,
+                    activeComposeTabID: open[0].id,
+                    stashedTabs: tabs.dropFirst(open.count).map { StashedTab(tab: $0) }
+                )
+                let url = fixture.window.workspaceManager.workspaceFileURL(for: workspace)
+                guard try await authority.create(workspace, fileURL: url).disposition == .applied else {
+                    throw AdmissionTestError.fixtureSetup("load workspace \(index) was not created")
+                }
+                await WorkspaceDiskWriterComposition.processWriter.flush(url: url)
+                if isShared {
+                    let snapshot = await fixture.runtime.workspaceStore.canonicalWorkspaceSnapshot(workspace.id)
+                    let bytes = try XCTUnwrap(snapshot).document.documentBytes.count
+                    print("MAIN_THREAD_WORKSPACE bytes=\(bytes) tabs=\(tabs.count)")
+                    XCTAssertTrue((3_000_000 ... 3_800_000).contains(bytes), "The shared workspace is \(bytes) bytes")
+                }
+                for (tab, chat) in zip(tabs, saved) {
+                    var session = chat
+                    session.workspaceID = workspace.id
+                    session.composeTabID = tab.id
+                    _ = try await AgentSessionDataService.shared.saveAgentSession(
+                        session, for: workspace, preparation: .alreadyCanonicalTranscript
+                    )
+                }
+                placements += open.map { (workspaceID: workspace.id, tabID: $0.id) }
+            }
+
+            var windows: [LoadWindow] = []
+            for (workspaceID, tabID) in placements {
+                // Discovery stays off, so no provider is started.
+                let state = try await fixture.makePeerWindow(showing: workspaceID, discoversProviderModels: false)
+                await state.promptManager.switchComposeTab(tabID)
+                XCTAssertEqual(state.promptManager.activeComposeTabID, tabID)
+                let persistence = state.agentModeViewModel.persistenceRuntime
+                XCTAssertNotNil(persistence.composition?.canonicalStorage, "Saves must read the workspace as the app does")
+                let save = persistence.saver
+                persistence.saver = { [weak self] session, workspace, itemCount in
+                    let url = try await save(session, workspace, itemCount)
+                    self?.mainThreadLoadSaves += 1
+                    return url
+                }
+                func makeHarness(_ scenario: AgentChatStressLaunchConfiguration.Scenario) -> AgentChatStressHarness {
+                    AgentChatStressHarness(
+                        configuration: .init(environment: [
+                            "RP_AGENT_STRESS_SCENARIO": scenario.rawValue,
+                            "RP_AGENT_STRESS_REFRESH_POLICY": "deferred" // The app's own refresh coalescing.
+                        ]),
+                        agentModeViewModel: state.agentModeViewModel,
+                        promptManager: state.promptManager,
+                        workspaceManager: state.workspaceManager,
+                        windowID: state.windowID
+                    )
+                }
+                windows.append(LoadWindow(
+                    state: state, tabID: tabID, tools: makeHarness(.mixedToolLoop), answers: makeHarness(.assistantMarkdownChurn)
+                ))
+            }
+            return windows
+        }
+
+        /// Hosts the app's window content and toolbar. Three windows stay on screen; the rest are hidden after their first layout.
+        private func showLoadWindows(_ windows: [LoadWindow]) -> [(window: NSWindow, host: MainWindowSceneHost)] {
+            windows.enumerated().map { index, load in
+                let host = MainWindowSceneHost(state: load.state)
+                let size = NSSize(width: 1460, height: 830)
+                let window = NSWindow(
+                    contentRect: NSRect(origin: NSPoint(x: 60 + index * 60, y: 60 + index * 60), size: size),
+                    styleMask: [.titled, .closable, .miniaturizable, .resizable],
+                    backing: .buffered,
+                    defer: false
+                )
+                window.isReleasedWhenClosed = false
+                window.isRestorable = false
+                window.tabbingMode = .disallowed
+                host.attachWindow(window)
+                window.contentView = NSHostingView(rootView: WindowActivationBenchmarkTests.Root(host: host, state: load.state))
+                window.setContentSize(size)
+                let staysOnScreen = index < 3
+                window.alphaValue = staysOnScreen ? 1 : 0
+                window.level = .floating // Keeps other apps from covering it, which would pause its drawing.
+                window.orderFrontRegardless()
+                window.contentView?.layoutSubtreeIfNeeded()
+                if !staysOnScreen { window.orderOut(nil) }
+                return (window, host)
+            }
+        }
+
+        /// The first `savingChats` chats each pause once, at staggered turns, for longer than the app's one-second save delay.
+        /// Change `savingChats` if saving takes a clearly different share of the main thread than in recordings of the app.
+        private func replayLoad(_ windows: some Sequence<LoadWindow>, isWarmup: Bool, savingChats: Int = 19) async {
+            await withTaskGroup(of: Void.self) { group in
+                for (index, load) in windows.enumerated() {
+                    group.addTask { @MainActor in
+                        for turn in 0 ..< 10 {
+                            await load.tools.appendNextBatch(on: load.tabID, isWarmup: isWarmup)
+                            await load.answers.appendNextBatch(on: load.tabID, isWarmup: isWarmup)
+                            if !isWarmup, index < savingChats, turn == index % 10 {
+                                load.state.agentModeViewModel.persistenceRuntime.scheduleSave(for: load.tabID)
+                                try? await Task.sleep(for: .milliseconds(1500))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        /// Every streaming chat starts with 100 earlier turns and 400 tool results, then gets the same ten turns,
+        /// each with one tool batch and one streamed answer.
+        private func measureMainThreadLoad(
+            _ mode: MainThreadLoadMode,
+            windows: [LoadWindow],
+            sampleReport: URL? = nil
+        ) async throws -> [String: Double] {
+            let limit = limitMainThreadLoadStep(seconds: 300)
+            defer { limit.cancel() }
+            let shown = mode == .withoutDrawing ? [] : showLoadWindows(windows)
+            defer {
+                for (window, host) in shown {
+                    host.attachWindow(nil)
+                    window.contentView = nil
+                    window.toolbar = nil
+                    window.orderOut(nil)
+                }
+            }
+            let streaming = windows.prefix(38)
+            for load in windows {
+                // Without content no view turns chat mode on, and removed content turns it off.
+                load.state.agentModeViewModel.setAgentModeActive(true)
+            }
+            for load in streaming {
+                load.tools.scenarioCursors = [:]
+                load.answers.scenarioCursors = [:]
+                let viewModel = load.state.agentModeViewModel
+                await viewModel.testResetStressTranscript(tabID: load.tabID)
+                let session = try XCTUnwrap(viewModel.sessions[load.tabID], "The window does not own its chat")
+                let history = AgentTranscriptProjectionTimingDiagnostics.makeFixture(turnCount: 100)
+                session.setItemsSilently(history.items, reason: .stressHarnessReset)
+                session.nextSequenceIndex = history.nextSequenceIndex
+                await viewModel.testPrepareStressSession(tabID: load.tabID)
+            }
+            await replayLoad(streaming, isWarmup: true)
+            try await Task.sleep(for: .seconds(2)) // Leaves setup work out of the recording.
+            for (index, entry) in shown.enumerated() {
+                // Without these checks an onboarding screen or a covered window could pass for real drawing.
+                XCTAssertNotNil(AgentM10DResponsivenessDiagnosticsTests.findComposerTextView(in: entry.window.contentView), "Window \(index) shows no composer")
+                XCTAssertFalse(entry.window.toolbar?.items.isEmpty ?? true, "Window \(index) has no toolbar items")
+                XCTAssertEqual(entry.window.occlusionState.contains(.visible), index < 3, "Window \(index) visibility")
+            }
+
+            var load = 0.0
+            getloadavg(&load, 1)
+            let sampler = Process()
+            if let sampleReport {
+                sampler.executableURL = URL(fileURLWithPath: "/usr/bin/sample")
+                sampler.arguments = [String(getpid()), "8", "10", "-file", sampleReport.path]
+                try sampler.run()
+            }
+            mainThreadLoadSaves = 0
+            let recorder = MainRunLoopBusyRecorder()
+            let mainStart = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)
+            let processStart = clock_gettime_nsec_np(CLOCK_PROCESS_CPUTIME_ID)
+            recorder.start()
+            if mode == .withoutEvents {
+                try await Task.sleep(for: .seconds(10))
+            } else {
+                await replayLoad(streaming, isWarmup: false)
+            }
+            try await Task.sleep(for: .seconds(2)) // Includes refreshes and saves the last turn left pending.
+            recorder.stop()
+            let mainEnd = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)
+            let processEnd = clock_gettime_nsec_np(CLOCK_PROCESS_CPUTIME_ID)
+
+            let expectedTurns = mode == .withoutEvents ? 10 : 20
+            XCTAssertTrue(streaming.allSatisfy { $0.answers.scenarioCursors[$0.tabID] == expectedTurns })
+            let saves = mainThreadLoadSaves
+            if mode != .withoutEvents { XCTAssertGreaterThanOrEqual(saves, 19, "Each saving chat must save") }
+            if sampleReport != nil {
+                try await waitUntil("the sample report", timeout: .seconds(120)) { !sampler.isRunning }
+                XCTAssertEqual(sampler.terminationStatus, 0)
+            }
+            let recorded = recorder.snapshot()
+            var run: [String: Double] = [
+                "main_cpu_ms": Double(mainEnd - mainStart) / 1_000_000,
+                "process_cpu_ms": Double(processEnd - processStart) / 1_000_000,
+                "footprint_mb": Double(AgentM10DResponsivenessDiagnosticsTests.currentProcessFootprintBytes()) / 1_048_576,
+                "saves": Double(saves),
+                "load_1m": load,
+                "thermal_state": Double(ProcessInfo.processInfo.thermalState.rawValue),
+                "low_power": ProcessInfo.processInfo.isLowPowerModeEnabled ? 1 : 0
+            ]
+            for key in ["observed_ms", "busy_ms", "longest_ms", "stalls_16_7ms", "stalls_50ms", "stalls_100ms"] {
+                run[key] = try XCTUnwrap(recorded[key] as? NSNumber).doubleValue
+            }
+            return run
         }
 
         func testTwoWindowsReadRootsForSharedAgentTabAndRejectStaleWorkspace() async throws {
@@ -3307,10 +3767,15 @@ import XCTest
             )
         }
 
-        func makePeerWindow() async throws -> WindowState {
+        /// Shows the fixture's own workspace unless another one is named.
+        func makePeerWindow(
+            showing requestedWorkspaceID: UUID? = nil,
+            discoversProviderModels: Bool = true
+        ) async throws -> WindowState {
+            let workspaceID = requestedWorkspaceID ?? workspaceID
             let previousAutoStart = GlobalSettingsStore.shared.mcpAutoStart()
             GlobalSettingsStore.shared.setMCPAutoStart(false, commit: false)
-            let peer = WindowState(domainRuntime: runtime)
+            let peer = WindowState(domainRuntime: runtime, automaticProviderModelDiscoveryEnabled: discoversProviderModels)
             peer.workspaceManager.setWorkspaceSaveConflictHandlerForTesting { fields in
                 print("WORKSPACE_SAVE_CONFLICT \(fields.sorted { $0.key < $1.key })")
             }
