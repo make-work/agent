@@ -401,16 +401,19 @@ final class AgentComposerDraftRestorationTests: XCTestCase {
     }
 
     func testRefusedSlashSkillMessageReturnsToItsSenderOnce() {
+        let skill = AgentWorkflowDefinition(customID: UUID(), displayName: "Review", template: "$ARGUMENTS")
         for isOpen in [true, false] {
             let scope = AgentSessionRuntimeStore().makeScope()
             let session = AgentTabSession(tabID: UUID())
             let window = StubPeerComposerInput("/review this change", isOpen: isOpen)
-            let row = AgentChatItem.user(window.text, workflow: .init(builtIn: .review))
+            let row = AgentChatItem.user(window.text, workflow: skill)
             session.items = [row, AgentChatItem(kind: .error, text: "route refused")]
             scope.replaceSessions([session.tabID: session])
             let hooks = scope.drafts.makeRunHooks()
-            for _ in 0 ..< 2 {
-                hooks.restoreRouteRefusedUnsentTurn(session, row.id, "Restored", .init(peer: .init(input: window)))
+            withExtendedLifetime(scope) {
+                for _ in 0 ..< 2 {
+                    hooks.restoreRouteRefusedUnsentTurn(session, row.id, "Restored", .init(peer: .init(input: window)))
+                }
             }
             XCTAssertEqual(window.returned, 1)
             XCTAssertEqual(session.items.map(\.kind), [.error], "the unsent row leaves the history")
