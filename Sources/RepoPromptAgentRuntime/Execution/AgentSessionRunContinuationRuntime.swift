@@ -507,6 +507,7 @@ package final class AgentSessionRunContinuationRuntime {
             allowsStartup: { !Task.isCancelled && postStartIsCurrent() },
             allowsPostStartDispatch: postStartIsCurrent
         )
+        outcome.refusedInputOwner = .callerUntilStarted
         var settleFiles: ((Bool) -> Void)?
         if !turn.attachments.isEmpty {
             outcome.onQueuedFileReservation = { id in
@@ -534,10 +535,12 @@ package final class AgentSessionRunContinuationRuntime {
             owner.persistence.scheduleSave(for: session)
         }
         if session.selectedAgent.acpProviderID != nil {
+            outcome.refusedInputOwner = .caller
             outcome.acpInitialDelivery = .init { sent in
                 settleRow(sent: sent, producerInstalled: true)
             }
         } else if session.selectedAgent.usesClaudeNativeRuntime {
+            outcome.refusedInputOwner = .caller
             outcome.queuedClaudeDelivery = { sent in
                 settleRow(sent: sent, producerInstalled: true)
             }

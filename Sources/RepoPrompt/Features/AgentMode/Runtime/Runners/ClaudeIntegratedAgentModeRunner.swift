@@ -205,7 +205,7 @@ final class ClaudeIntegratedAgentModeRunner {
         }
         guard stopFence?.permitsStart(of: session) ?? true else { return }
         // The send that typed this message releases its claim once the run is under way.
-        let openingPeer = initialUserItemID.flatMap { session.peerOrigin(ofRow: $0) }
+        let openingInput = AgentRunOpeningInput(rowID: initialUserItemID, session: session, startOutcome: startOutcome)
         guard !session.pendingHandoff.awaitsLocalClaudeOverflowInput || localComposerCandidate != nil else {
             startOutcome?.recordStartFailure(message: "The fresh Claude conversation is waiting for local composer input.")
             return
@@ -301,9 +301,7 @@ final class ClaudeIntegratedAgentModeRunner {
             && providerLaunchInput?.dispatchFence?.isOperatorAnnouncement != true
         // Only the producer can identify its newly appended row. An Auto-wake can follow an
         // unanswered historical user row, so even a trailing-row check cannot establish ownership.
-        let rollbackUserItemID = recordsHandoff
-            ? initialUserItemID
-            : nil
+        let opening = recordsHandoff ? openingInput : nil
         let queuedDelivery = startOutcome?.installQueuedClaudeDelivery()
         let allowsStartup = startOutcome?.allowsPostStartDispatch
         session.claudeOpeningInputAttemptID = runAttemptID
@@ -375,7 +373,9 @@ final class ClaudeIntegratedAgentModeRunner {
                         runID: runID,
                         ownership: ownership,
                         receipt: receipt,
-                        attachmentReservationID: attachmentReservationID
+                        attachmentReservationID: attachmentReservationID,
+                        opening: opening,
+                        returnWaiting: settleOpeningInput
                     )
                     return
                 }
@@ -557,14 +557,13 @@ final class ClaudeIntegratedAgentModeRunner {
                     // Without a provider write the user's message was never sent, whatever the reason.
                     // Mirror Codex: withdraw the unsent row and hand it back for a resend. Its files
                     // stay with the row until then.
-                    let refusedUserItemID = queuedDelivery == nil && outcome.kind == .failed && !attempted
-                        ? rollbackUserItemID : nil
+                    let refused = outcome.kind == .failed && !attempted ? opening : nil
                     let revision = await self.finalize(
                         session: session,
                         runID: runID,
                         ownership: ownership,
                         attachmentReservationID: attachmentReservationID,
-                        attachmentDisposition: refusedUserItemID == nil ? .deleteFiles : .keepFiles,
+                        attachmentDisposition: refused == nil ? .deleteFiles : .keepFiles,
                         terminalState: terminalState,
                         errorText: outcome.kind == .failed ? nativeFailureMetadata?.errorText : nil,
                         notifyTurnComplete: outcome.kind == .completed && providerControlCommand?.claudeWakeCompaction == nil,
@@ -578,7 +577,7 @@ final class ClaudeIntegratedAgentModeRunner {
                     if compactBoundaryVerified, outcome.kind == .completed, revision != nil {
                         startOutcome?.claudeWakeCompactionVerified = true
                     }
-                    if let refusedUserItemID {
+                    if let refused {
                         // Every return goes on top of the last, so what waited behind this message goes back first.
                         let waiting = session.pendingClaudeSteeringInstructions
                         settleOpeningInput()
@@ -586,9 +585,9 @@ final class ClaudeIntegratedAgentModeRunner {
                         let returned = waiting.filter { !stillWaiting.contains($0.id) }
                         self.hooks.queuedWorkRecovery.restoreRouteRefusedUnsentTurn(
                             session,
-                            refusedUserItemID,
+                            refused.rowID,
                             "\(session.selectedAgent.displayName) did not send. Your message was restored.",
-                            .init(peer: openingPeer, returnedRows: Set(returned.compactMap(\.optimisticUserItemID)))
+                            .init(peer: refused.peer, returnedRows: Set(returned.compactMap(\.optimisticUserItemID)))
                         )
                     }
                 }
@@ -1084,7 +1083,9 @@ final class ClaudeIntegratedAgentModeRunner {
         runID: UUID,
         ownership: AgentRunOwnership,
         receipt: AgentSessionRuntimeStore.WriterReceipt,
-        attachmentReservationID: UUID?
+        attachmentReservationID: UUID?,
+        opening: AgentRunOpeningInput?,
+        returnWaiting: @MainActor () -> Void
     ) async {
         let outcome = await lease.acquireFailureOutcome
         guard Self.ownsStartupAttempt(session, receipt: receipt, ownership: ownership, runID: runID) else { return }
@@ -1094,7 +1095,7 @@ final class ClaudeIntegratedAgentModeRunner {
             session: session, outcome: outcome, runID: runID, ownership: ownership,
             attachmentReservationID: attachmentReservationID,
             source: "claudeNative.acquireFailure", supportsFollowUp: true,
-            barrier: terminalCommitBarrier
+            barrier: terminalCommitBarrier, opening: opening, returnWaiting: returnWaiting
         )
     }
 

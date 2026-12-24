@@ -99,6 +99,7 @@ final class ACPIntegratedAgentModeRunner {
         localComposerCandidate: UUID? = nil,
         initialUserItemID: UUID? = nil
     ) async -> AgentRunResourceRequest? {
+        let opening = AgentRunOpeningInput(rowID: initialUserItemID, session: session, startOutcome: startOutcome)
         var candidateTransferred = false
         defer {
             // Without a task or resource handoff nobody can finish this observation. Don't
@@ -318,10 +319,12 @@ final class ACPIntegratedAgentModeRunner {
         let abandon: (String?) async -> Void = { [self] errorText in
             if origin.writer.ownsPersistentClaim, session.currentRestorationBindingToken == binding {
                 session.settleLocalComposerOrigin(localComposerCandidate, disposition: .retained)
-                await settleBeforeProviderSend(
+                let returned = await settleBeforeProviderSend(
                     session: session, runID: runID, runAttemptID: runAttemptID,
-                    attachmentReservationID: attachmentReservationID, errorText: errorText
+                    attachmentReservationID: attachmentReservationID, errorText: errorText,
+                    opening: errorText != nil && startOutcome?.refusedInputOwner ?? .run == .run ? opening : nil
                 )
+                if returned { startOutcome?.returnedInput = true }
             }
             startOutcome?.recordStartFailure(message: nil)
             await lease.cancelAndCleanup()
@@ -449,6 +452,7 @@ final class ACPIntegratedAgentModeRunner {
                                         attachmentReservationID: attachmentReservationID,
                                         localComposerCandidate: localComposerCandidate,
                                         initialUserItemID: initialUserItemID,
+                                        opening: opening,
                                         startOutcome: startOutcome
                                     )
                                 }
@@ -1036,16 +1040,17 @@ final class ACPIntegratedAgentModeRunner {
         runID: UUID,
         runAttemptID: UUID,
         attachmentReservationID: UUID?,
-        errorText: String? = nil
-    ) async {
+        errorText: String?,
+        opening: AgentRunOpeningInput?
+    ) async -> Bool {
         guard isStartupStillCurrent(session: session, runID: runID, runAttemptID: runAttemptID),
               let ownership = session.activeRunOwnership,
               ownership.attemptID == runAttemptID
-        else { return }
+        else { return false }
         hooks.providerInput.recordPendingHandoffSendOutcome(session, false)
         let terminalState: AgentSessionRunState = errorText == nil ? .cancelled : .failed
         onACPSteeringTerminalCut?(session, ownership, nil, terminalState)
-        await terminalCommitBarrier.commit(.init(
+        return await hooks.core.commitUnsent(.init(
             binding: hooks.bindTerminalSession(session),
             ownership: ownership,
             expectedRunID: runID,
@@ -1062,7 +1067,7 @@ final class ACPIntegratedAgentModeRunner {
                 AgentModeProcessRunIdentity.clearProcessRunID(for: session)
                 return nil
             }
-        ))
+        ), session: session, barrier: terminalCommitBarrier, opening: opening)
     }
 
     /// No provider work was admitted. Keep the warm controller and process identity: cancelling
@@ -1165,6 +1170,7 @@ final class ACPIntegratedAgentModeRunner {
         attachmentReservationID: UUID?,
         localComposerCandidate: UUID? = nil,
         initialUserItemID: UUID?,
+        opening: AgentRunOpeningInput?,
         startOutcome: AgentRunStartOutcomeRecorder? = nil
     ) async {
         let isPeriodic = session.oversight.pendingAutoWake?.isPeriodic == true
@@ -1184,7 +1190,8 @@ final class ACPIntegratedAgentModeRunner {
                 controller: controller,
                 lease: lease,
                 receipt: receipt, providerLaunchInput: providerLaunchInput,
-                attachmentReservationID: attachmentReservationID
+                attachmentReservationID: attachmentReservationID,
+                opening: opening
             )
             return
         }

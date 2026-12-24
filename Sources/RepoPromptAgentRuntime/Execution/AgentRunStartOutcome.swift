@@ -325,6 +325,29 @@ package final class AgentRunDispatchObservation {
     }
 }
 
+/// Who gives a run's first message back when nothing was written to the provider.
+package enum AgentRefusedInputOwner {
+    case run
+    /// The caller, if the run is refused before it starts. The run itself after that.
+    case callerUntilStarted
+    case caller
+}
+
+/// A run's first message, until something is written to the provider.
+@MainActor
+package struct AgentRunOpeningInput {
+    package let rowID: UUID
+    package let peer: AgentPeerInputOrigin?
+
+    /// Create it while the send that typed the message still holds its claim.
+    package init?(rowID: UUID?, session: AgentTabSession, startOutcome: AgentRunStartOutcomeRecorder?) {
+        guard let rowID, startOutcome?.refusedInputOwner != .caller,
+              session.items.last(where: { $0.id == rowID })?.hasNonLocalProvenance == false else { return nil }
+        self.rowID = rowID
+        peer = session.peerOrigin(ofRow: rowID)
+    }
+}
+
 /// Provider-neutral record of whether a run reached its provider pipeline.
 ///
 /// Defaults to `.startFailed` on purpose: a path that returns without recording is a path nobody
@@ -369,6 +392,10 @@ package final class AgentRunStartOutcomeRecorder {
     package var onQueuedFileReservation: ((UUID) -> Void)?
     package var acpInitialDelivery: AgentACPSteeringAttemptLedger.InitialDelivery?
     package var dispatchObservation: AgentRunDispatchObservation?
+
+    package var refusedInputOwner = AgentRefusedInputOwner.run
+    /// The refused start already gave the message back, so the caller must not do it again.
+    package var returnedInput = false
 
     package private(set) var hasRecordedOutcome = false
     package private(set) var outcome: Outcome = .startFailed(message: nil) {

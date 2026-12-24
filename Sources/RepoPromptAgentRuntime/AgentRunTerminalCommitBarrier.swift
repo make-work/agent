@@ -82,7 +82,7 @@ package final class AgentRunTerminalCommitBarrier {
         let errorText: String?
         let failureReason: DomainAgentRunSnapshot.FailureReason?
         let attachmentReservationID: UUID?
-        let attachmentDisposition: DomainAgentRunAttachmentTurnDisposition
+        var attachmentDisposition: DomainAgentRunAttachmentTurnDisposition
         let finalizeNonCodexUsage: Bool
         let supportsFollowUp: Bool
         let providerSuccessor: ProviderSuccessor?

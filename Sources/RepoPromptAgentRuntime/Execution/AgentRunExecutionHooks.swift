@@ -365,9 +365,11 @@ package struct AgentRunCoreHooks {
         source: String,
         supportsFollowUp: Bool,
         barrier: AgentRunTerminalCommitBarrier,
+        opening: AgentRunOpeningInput? = nil,
+        returnWaiting: @MainActor () -> Void = {},
         prepareProviderState: @escaping () -> (@MainActor () async -> Void)? = { nil }
     ) async {
-        await barrier.commit(.init(
+        await commitUnsent(.init(
             binding: bindTerminalSession(session),
             ownership: ownership,
             expectedRunID: runID,
@@ -380,7 +382,36 @@ package struct AgentRunCoreHooks {
             supportsFollowUp: supportsFollowUp,
             notifyTurnComplete: false,
             prepareProviderState: prepareProviderState
-        ))
+        ), session: session, barrier: barrier, opening: opening, returnWaiting: returnWaiting)
+    }
+
+    /// Ends a run that wrote nothing. Its first message then goes back instead of staying in the
+    /// history as if it was sent. A run that Stop is ending keeps its row.
+    /// - Returns: whether the message went back.
+    @MainActor
+    @discardableResult
+    package func commitUnsent(
+        _ request: AgentRunTerminalCommitBarrier.Request,
+        session: AgentTabSession,
+        barrier: AgentRunTerminalCommitBarrier,
+        opening: AgentRunOpeningInput?,
+        returnWaiting: @MainActor () -> Void = {}
+    ) async -> Bool {
+        let opening = Task.isCancelled || session.activeRunOwnership != request.ownership ? nil : opening
+        var request = request
+        // Its files stay with the row until it goes back.
+        if opening != nil, request.attachmentReservationID != nil { request.attachmentDisposition = .keepFiles }
+        guard await barrier.commit(request) != nil, let opening else { return false }
+        // Every return goes on top of the last, so what waited behind this message goes back first.
+        returnWaiting()
+        guard let index = session.items.firstIndex(where: { $0.id == opening.rowID }) else { return false }
+        let waitedBehind = session.items[(index + 1)...].filter { $0.kind == .user }.map(\.id)
+        queuedWorkRecovery.restoreRouteRefusedUnsentTurn(
+            session, opening.rowID,
+            "\(session.selectedAgent.displayName) did not start. Your message was restored.",
+            .init(peer: opening.peer, returnedRows: Set(waitedBehind))
+        )
+        return !session.items.contains { $0.id == opening.rowID }
     }
 
     /// Binds the terminal settlement surface to the exact originating object.

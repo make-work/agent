@@ -26,8 +26,10 @@ final class HeadlessAgentModeRunner {
         makeLease: (_ runID: UUID) -> MCPBootstrapLease,
         startOutcome: AgentRunStartOutcomeRecorder? = nil,
         stopFence: AgentRunStartStopFence? = nil,
-        localComposerCandidate: UUID? = nil
+        localComposerCandidate: UUID? = nil,
+        initialUserItemID: UUID? = nil
     ) async -> AgentRunResourceRequest? {
+        let opening = AgentRunOpeningInput(rowID: initialUserItemID, session: session, startOutcome: startOutcome)
         var candidateTransferred = false
         defer {
             if !candidateTransferred { session.settleLocalComposerOrigin(localComposerCandidate, disposition: .retained) }
@@ -129,7 +131,7 @@ final class HeadlessAgentModeRunner {
                         initialMessageForRun: initialMessageForRun, attachments: attachments,
                         attachmentReservationID: attachmentReservationID, lease: lease,
                         providerLaunchInput: providerLaunchInput, startupIsCurrent: stillCurrent,
-                        localComposerCandidate: localComposerCandidate
+                        localComposerCandidate: localComposerCandidate, opening: opening
                     )
                     startOutcome?.recordAccepted()
                     return nil
@@ -149,7 +151,8 @@ final class HeadlessAgentModeRunner {
         lease: MCPBootstrapLease,
         providerLaunchInput: AgentProviderLaunchInput?,
         startupIsCurrent: @escaping @MainActor () -> Bool,
-        localComposerCandidate: UUID?
+        localComposerCandidate: UUID?,
+        opening: AgentRunOpeningInput?
     ) {
         let runAttemptID = ownership.attemptID
         session.provider = provider
@@ -194,7 +197,8 @@ final class HeadlessAgentModeRunner {
                         runID: runID,
                         ownership: ownership,
                         attachmentReservationID: attachmentReservationID,
-                        providerLaunchInput: providerLaunchInput
+                        providerLaunchInput: providerLaunchInput,
+                        opening: opening
                     )
                     return
                 }
@@ -231,7 +235,8 @@ final class HeadlessAgentModeRunner {
         runID: UUID,
         ownership: AgentRunOwnership,
         attachmentReservationID: UUID?,
-        providerLaunchInput: AgentProviderLaunchInput?
+        providerLaunchInput: AgentProviderLaunchInput?,
+        opening: AgentRunOpeningInput?
     ) async {
         let outcome = await lease.acquireFailureOutcome
         guard providerLaunchInput?.origin.writer.ownsPersistentClaim != false else { return }
@@ -240,7 +245,7 @@ final class HeadlessAgentModeRunner {
             session: session, outcome: outcome, runID: runID, ownership: ownership,
             attachmentReservationID: attachmentReservationID,
             source: "headless.acquireFailure", supportsFollowUp: false,
-            barrier: terminalCommitBarrier,
+            barrier: terminalCommitBarrier, opening: opening,
             prepareProviderState: {
                 session.provider = nil
                 session.clearRunID(ifCurrent: runID)

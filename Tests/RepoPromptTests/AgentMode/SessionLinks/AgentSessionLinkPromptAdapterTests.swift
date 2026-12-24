@@ -3780,8 +3780,10 @@ final class AgentSessionLinkNativeAndHeadlessPromptAdapterTests: XCTestCase {
         agent: AgentProviderKind,
         claudeController: MonitorFakeNativeController? = nil,
         codexController: MonitorFakeCodexController? = nil,
+        acpProvider: AgentSessionLinkCapturingACPProvider? = nil,
         withMCPServer: Bool = false,
-        connectionPolicyInstaller: AgentModeViewModel.ConnectionPolicyInstaller? = nil
+        connectionPolicyInstaller: AgentModeViewModel.ConnectionPolicyInstaller? = nil,
+        mcpServerEnabler: @escaping AgentModeViewModel.MCPServerEnabler = { true }
     ) async throws -> Fixture {
         let tabID = UUID()
         // A real run resolves its workspace before it reaches a provider, so the runner-level suites
@@ -3864,8 +3866,12 @@ final class AgentSessionLinkNativeAndHeadlessPromptAdapterTests: XCTestCase {
             claudeControllerFactory: { _, _, _, _ in
                 claudeController ?? MonitorFakeNativeController()
             },
+            acpProviderFactory: { agent, modelString in
+                if let acpProvider { return acpProvider }
+                return try await ACPAgentProviderFactory.makeProvider(for: agent, modelString: modelString)
+            },
             connectionPolicyInstaller: connectionPolicyInstaller ?? { _, _, _, _, _, _, _, _, _, _, _, _, _ in },
-            mcpServerEnabler: { true },
+            mcpServerEnabler: mcpServerEnabler,
             testMCPServer: mcpServer,
             testPromptManager: prompt,
             testWorkspaceManager: manager
@@ -5482,6 +5488,68 @@ final class AgentSessionLinkNativeAndHeadlessPromptAdapterTests: XCTestCase {
         #else
             throw XCTSkip("Route authority seams require DEBUG helpers.")
         #endif
+    }
+
+    /// The slot is refused before any provider launches, so the message must not stay looking sent.
+    func testFirstMessageReturnsWhenTheConnectionSlotIsRefused() async throws {
+        for agent in [AgentProviderKind.claudeCode, .openCode] {
+            var slotRequests = 0
+            try await assertUnsentFirstMessageReturns(agent: agent, endsAs: .cancelled, mcpServerEnabler: { @MainActor in
+                slotRequests += 1
+                return false
+            })
+            XCTAssertGreaterThan(slotRequests, 0, "\(agent): the slot itself must be what was refused")
+        }
+    }
+
+    /// A missing worktree fails the run before it asks for a connection slot.
+    func testFirstMessageReturnsWhenSetupFails() async throws {
+        for agent in [AgentProviderKind.claudeCode, .openCode] {
+            var slotRequests = 0
+            try await assertUnsentFirstMessageReturns(agent: agent, endsAs: .failed, mcpServerEnabler: { @MainActor in
+                slotRequests += 1
+                return true
+            }, prepare: { session in
+                session.worktreeBindings = [AgentSessionWorktreeBinding(
+                    id: UUID().uuidString, repositoryID: "repo", repoKey: "repo",
+                    logicalRootPath: FileManager.default.currentDirectoryPath, worktreeID: "missing",
+                    worktreeRootPath: "/var/empty/repoprompt-missing-worktree-\(UUID().uuidString)", source: "test"
+                )]
+            })
+            XCTAssertEqual(slotRequests, 0, "\(agent)")
+        }
+    }
+
+    private func assertUnsentFirstMessageReturns(
+        agent: AgentProviderKind,
+        endsAs terminalState: AgentSessionRunState,
+        mcpServerEnabler: @escaping AgentModeViewModel.MCPServerEnabler,
+        prepare: (AgentModeViewModel.TabSession) -> Void = { _ in }
+    ) async throws {
+        let controller = MonitorFakeNativeController()
+        let provider = AgentSessionLinkCapturingACPProvider(providerID: .openCode, commandPath: "/usr/bin/false")
+        let fixture = try await makeFixture(
+            agent: agent, claudeController: controller, acpProvider: provider, mcpServerEnabler: mcpServerEnabler
+        )
+        let viewModel = fixture.viewModel
+        let session = fixture.session
+        prepare(session)
+        let file = AgentFileAttachment(source: .url("https://example.invalid/first.png"))
+        session.pendingFileAttachments = [file]
+        XCTAssertEqual(viewModel.submitUserTurn(text: "first", tabID: fixture.tabID), .submitted, "\(agent)")
+        XCTAssertTrue(session.items.contains { $0.kind == .user && $0.text == "first" }, "\(agent)")
+        viewModel.storeDraftText(for: fixture.tabID, "newer draft")
+
+        try await AsyncTestWait.waitUntil("\(agent) to return the message", timeout: 10) {
+            session.runState == terminalState && !session.items.contains { $0.kind == .user }
+        }
+        await session.agentTask?.value
+        let sent = await controller.sentCount
+        XCTAssertEqual(sent, 0, "\(agent)")
+        XCTAssertTrue(provider.promptedMessages.isEmpty, "\(agent)")
+        XCTAssertEqual(viewModel.draftRuntime.text(for: fixture.tabID), "first\nnewer draft", "\(agent)")
+        XCTAssertEqual(session.pendingFileAttachments, [file], "\(agent)")
+        XCTAssertEqual(session.items.contains { $0.kind == .error }, terminalState == .failed, "\(agent)")
     }
 
     /// The first message and what waits behind it come back as one group, in the order sent.
