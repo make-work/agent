@@ -930,8 +930,8 @@ extension AgentComposerView {
         }
         setLocalInputText(rawDraftSnapshot)
         actions.storeDraft(submitTarget.tabID, rawDraftSnapshot, acknowledgedDraftRestorationSequenceByTab[submitTarget.tabID] ?? 0)
-        if manual, submitTarget.route == .existingAgentSession, hasPendingAttachments || !props.queuedMessages.isEmpty,
-           queueComposerSnapshot(submitTarget, text: rawDraftSnapshot, onlyForFollowUp: true) { return }
+        if manual, submitTarget.route == .existingAgentSession,
+           queueComposerSnapshot(submitTarget, text: rawDraftSnapshot, delivery: .steerWhenReady) { return }
         if actions.prepareReprompt(submitTarget, rawDraftSnapshot) {
             return
         }

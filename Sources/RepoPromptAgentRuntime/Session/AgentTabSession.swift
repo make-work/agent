@@ -752,6 +752,7 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
         invalidatePeriodicIdleSpanIfLocallyBlocked()
         monitorObservationSignal.send(())
         if !directFollowUps.isEmpty { scheduleDirectFollowUps() }
+        scheduleReadyMessageCheck()
     }
 
     package func invalidatePeriodicIdleSpanIfLocallyBlocked() {
@@ -931,6 +932,37 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
                 await submit()
             }
         }
+    }
+
+    /// Asks the presenter to send waiting composer messages. It decides whether the moment is safe.
+    package var onSteerWhenReady: ((AgentTabSession) -> Void)?
+    private var readyMessageCheckScheduled = false
+
+    private var hasMessageToSteer: Bool {
+        !pendingInstructions.isEmpty && runState.isActive
+            && pendingInstructions.contains { $0.queuedTurn?.delivery == .steerWhenReady }
+    }
+
+    /// One check per burst of changes, after the change that caused it has settled.
+    private func scheduleReadyMessageCheck() {
+        guard !readyMessageCheckScheduled, hasMessageToSteer else { return }
+        readyMessageCheckScheduled = true
+        Task { [weak self] in
+            guard let self else { return }
+            readyMessageCheckScheduled = false
+            if hasMessageToSteer { onSteerWhenReady?(self) }
+        }
+    }
+
+    /// A message may depend on the refused one before it, so the rest wait for the turn to end.
+    @discardableResult
+    package func holdWaitingMessages() -> Bool {
+        var held = false
+        for index in pendingInstructions.indices where pendingInstructions[index].queuedTurn?.delivery == .steerWhenReady {
+            pendingInstructions[index].queuedTurn?.delivery = .afterTurn
+            held = true
+        }
+        return held
     }
 
     package let codexSteerAckTracker = CodexSteerAckTracker()
@@ -1799,6 +1831,19 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
         return claudeCooperativeSteeringControllerID == ObjectIdentifier(controller as AnyObject)
     }
 
+    /// The other providers cancel their live prompt, including a tool the user just approved.
+    package var steersWithoutInterrupting: Bool {
+        selectedAgent.usesClaudeNativeRuntime
+            ? supportsClaudeCooperativeSteeringForCurrentController
+            : acpController?.steersWithoutCancellingPrompt == true
+    }
+
+    /// An attempt takes one steer at a time, and a rolled-over steer goes before newer input.
+    package var acpSteerSlotIsTaken: Bool {
+        acpSteeringAttemptLedger?.inFlight != nil || acpSteeringAttemptLedger?.phase == .awaitingTerminal
+            || pendingInstructions.contains { $0.acpManagedContext != nil }
+    }
+
     package var claudeController: (any NativeAgentRuntimeControlling)? {
         didSet {
             if oldValue.map({ ObjectIdentifier($0 as AnyObject) }) != claudeController.map({ ObjectIdentifier($0 as AnyObject) }) {
@@ -1810,7 +1855,10 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
 
     package var acpController: ACPAgentSessionController? {
         didSet {
-            if oldValue !== acpController, let owner = activeRunOwnership { quietLedger.invalidateACPInput(owner: owner) }
+            guard oldValue !== acpController else { return }
+            if let owner = activeRunOwnership { quietLedger.invalidateACPInput(owner: owner) }
+            // Input typed during startup waits for a controller. The hop lets its ledger install first.
+            if acpController != nil { scheduleReadyMessageCheck() }
         }
     }
 

@@ -471,7 +471,9 @@ package final class AgentSessionRunContinuationRuntime {
         }
         defer { session.composerState.dispatchingFiles[turn.id] = nil }
         if !turn.attachments.isEmpty {
-            guard session.selectedAgent.usesClaudeNativeRuntime || session.selectedAgent.acpProviderID != nil else {
+            guard session.selectedAgent.usesClaudeNativeRuntime || session.selectedAgent.acpProviderID != nil
+                || session.selectedAgent == .codexExec
+            else {
                 recover("This provider cannot start the queued file turn.")
                 return
             }

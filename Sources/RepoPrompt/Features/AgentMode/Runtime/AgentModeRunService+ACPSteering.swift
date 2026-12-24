@@ -873,6 +873,7 @@ extension AgentModeRunService {
             return
         }
         let local = instructions.filter { $0.managed == nil && $0.runtimeInputAdmission?.ownsCleanup() != false }
+        let held = !local.isEmpty && session.holdWaitingMessages()
         var removed = false
         if removeUnsentRows {
             let unsent = Set(local.compactMap(\.optimisticUserItemID))
@@ -885,7 +886,7 @@ extension AgentModeRunService {
         }
         if AgentSessionDraftRuntime.restoreAttachments(
             session: session, attachments: local.flatMap(\.attachments), taggedFiles: local.flatMap(\.taggedFileAttachments)
-        ) || removed {
+        ) || removed || held {
             session.isDirty = true
             hooks.bindingObservation.updateBindings(session)
             hooks.persistence.scheduleSave(session)

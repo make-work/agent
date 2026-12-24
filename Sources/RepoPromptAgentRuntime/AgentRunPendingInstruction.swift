@@ -60,7 +60,12 @@ package struct AgentQueuedDraft: Codable, Equatable {
 
 /// Only explicit local queue entries are editable. Ordinary follow-ups already own a transcript row.
 package struct AgentQueuedComposerTurn: Equatable {
+    package enum Delivery {
+        case steerWhenReady, afterTurn
+    }
+
     package let id: UUID
+    package var delivery: Delivery
     package let displayText: String
     package let attachments: [AgentFileAttachment]
     package let tags: [AgentTaggedFileAttachment]
@@ -73,8 +78,12 @@ package struct AgentQueuedComposerTurn: Equatable {
         return AgentQueuedDraft(text: draft, tags: tags, workflow: workflow).reviewText(selecting: canRestore ? workflow?.id : nil)
     }
 
-    package init(displayText: String, attachments: [AgentFileAttachment] = [], tags: [AgentTaggedFileAttachment], workflow: AgentWorkflowDefinition?, workflowGeneration: UInt64) {
+    package init(
+        displayText: String, attachments: [AgentFileAttachment] = [], tags: [AgentTaggedFileAttachment],
+        workflow: AgentWorkflowDefinition?, workflowGeneration: UInt64, delivery: Delivery = .afterTurn
+    ) {
         id = UUID()
+        self.delivery = delivery
         self.displayText = displayText
         self.attachments = attachments
         self.tags = tags
@@ -95,7 +104,7 @@ package struct AgentRunPendingInstruction: Equatable, ExpressibleByStringLiteral
     }
 
     package let acpManagedContext: ACPManagedFollowUpContext?
-    package let queuedTurn: AgentQueuedComposerTurn?
+    package var queuedTurn: AgentQueuedComposerTurn?
     package let providerText: String
     package let localDraftText: String?
     /// Retains the producer's original Stop generation across terminal follow-up handoffs.

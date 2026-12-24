@@ -1062,6 +1062,7 @@ final class AgentModeRunService {
         // A failed write can still have reached Claude. Restore files only for instructions
         // that never crossed that boundary and whose original writer still owns cleanup.
         let unsent = instructions.filter { $0.id != attemptedID && $0.runtimeInputAdmission?.ownsCleanup() != false }
+        if !unsent.isEmpty, session.holdWaitingMessages() { hooks.presentation.requestUIRefresh(session, true) }
         restoreQueuedFiles(session: session, attachments: unsent.flatMap(\.attachments), tags: unsent.flatMap(\.taggedFileAttachments))
         let drafts = unsent
             .map(\.draftText)

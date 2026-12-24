@@ -139,10 +139,8 @@ enum AgentComposerProjection {
             draftReplacementSequence: session.flatMap { vm?.draftRuntime.ledger.tabs[$0.tabID]?.replacementSequence } ?? 0,
             canQueueWhileRunning: session.map { vm?.canQueueComposerMessage(for: $0) == true } ?? false,
             hasSelectedWorkflow: (current ? vm?.selectedWorkflow : session?.selectedWorkflow) != nil,
-            queuedMessages: session.map {
-                $0.userQueuedComposerMessages(
-                    canPromoteUnreserved: vm?.canPromoteQueuedComposerMessage(for: $0) == true
-                )
+            queuedMessages: session.map { session in
+                session.userQueuedComposerMessages { vm?.canPromoteQueuedComposerMessage($0, for: session) == true }
             } ?? []
         )
     }

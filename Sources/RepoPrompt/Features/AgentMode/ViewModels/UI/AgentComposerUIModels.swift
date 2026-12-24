@@ -237,6 +237,7 @@ struct AgentQueuedComposerMessageProps: Equatable, Identifiable {
     let workflowName: String?
     let isReserved: Bool
     let canPromoteNow: Bool
+    let sendsWhenReady: Bool
 }
 
 struct AgentComposerProps: Equatable {
