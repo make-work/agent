@@ -2410,6 +2410,13 @@ final class WindowRestoreCoordinatorTests: XCTestCase {
         }
     }
 
+    private func makeMiniaturizedWindow() -> NSWindow {
+        MiniaturizedWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 640, height: 420),
+            styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false
+        )
+    }
+
     func testEagerNativeTabsSurviveImmediateQuitUnlessDetachedAfterGrouping() async throws {
         for detach in [false, true] {
             let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -2429,10 +2436,7 @@ final class WindowRestoreCoordinatorTests: XCTestCase {
                 let host = WindowContentView.makeSceneHost(
                     sceneSample: .init(initial: entry.sceneID, stateInitial: entry.sceneID), windowStatesManager: owner
                 )
-                let window = MiniaturizedWindow(
-                    contentRect: NSRect(x: 0, y: 0, width: 640, height: 420),
-                    styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false
-                )
+                let window = makeMiniaturizedWindow()
                 host.attachWindow(window)
                 host.receiveScene(.constant(entry.sceneID), attached: true)
                 return window
@@ -3084,14 +3088,15 @@ final class WindowRestoreCoordinatorTests: XCTestCase {
         }
     }
 
-    func testFailureProtectedChooserBypassesDiskReadKeepsOversightDormantAndRecoversOnExplicitSelection() async throws {
+    func testProtectedChooserHoldsSavedWindowsKeepsOversightDormantAndRecoversOnExplicitSelection() async throws {
         let tempDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("FailureProtectedChooser-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: tempDir) }
 
         let sessionURL = tempDir.appendingPathComponent("windowSessions.json")
-        let originalBytes = try JSONEncoder().encode(WindowSessionSnapshot(version: 6, windows: [makeEntry(name: "Protected", lastFocused: true)]))
+        let saved = [makeEntry(name: "Protected", lastFocused: true), makeEntry(name: "Other")]
+        let originalBytes = try JSONEncoder().encode(WindowSessionSnapshot(version: 6, windows: saved))
         try originalBytes.write(to: sessionURL, options: .atomic)
 
         let readCalls = OSAllocatedUnfairLock(initialState: 0)
@@ -3099,29 +3104,33 @@ final class WindowRestoreCoordinatorTests: XCTestCase {
             windowSessionFileURL: sessionURL,
             windowSessionReadBytes: { url in
                 readCalls.withLock { $0 += 1 }
-                XCTFail("Failure protected chooser must bypass disk reader")
                 return try Data(contentsOf: url)
             },
             startupRestorePolicy: .allSavedWindows,
             launchMigration: .protectedChooser,
-            restoreConfiguration: fastConfig()
+            restoreConfiguration: fastConfig(),
+            openMainWindow: { _ in XCTFail("A protected launch must not open saved windows") }
         )
         XCTAssertEqual(manager.startupRestorePolicy, .workspaceChooser)
         XCTAssertFalse(manager.autoRestoreWorkspacesEnabled)
         XCTAssertFalse(manager.usesNativeWindowRestoration)
-        XCTAssertTrue(manager.isSessionWritesSuppressedForTesting)
+
+        // Nothing holds the saved windows yet, so a save this early must not replace them.
+        await manager.persistWindowSessionImmediately(reason: "beforeLoad")
+        XCTAssertEqual(try Data(contentsOf: sessionURL), originalBytes)
 
         manager.loadWindowRestoreSessionIfNeeded()
-        XCTAssertEqual(readCalls.withLock { $0 }, 0)
-        XCTAssertEqual(manager.restoreCoordinatorPhaseForTesting, .settled(.disabled))
+        try await waitUntil("protected chooser settles") {
+            manager.restoreCoordinatorPhaseForTesting == .settled(.disabled)
+        }
+        XCTAssertEqual(readCalls.withLock { $0 }, 1)
         XCTAssertTrue(manager.restoreCoordinatorSlotsForTesting.isEmpty)
         XCTAssertEqual(manager.agentSessionOversightRestoreTopologyState, .dormantAutoRestoreDisabled)
+        XCTAssertFalse(manager.isSessionWritesSuppressedForTesting)
 
-        manager.persistWindowSession(reason: "scheduled")
-        await manager.persistWindowSessionImmediately(reason: "immediate")
-        manager.signalTermination(oracleInvocations: OracleBackgroundInvocationRegistry())
-        await manager.persistFrozenWindowSession()
-        XCTAssertEqual(try Data(contentsOf: sessionURL), originalBytes)
+        let kept = try await quit(manager, savedAt: sessionURL)
+        XCTAssertEqual(kept, saved)
+        XCTAssertNotEqual(try Data(contentsOf: sessionURL), originalBytes, "Quit must write the session")
 
         // Torn pair remains disabled on relaunch under declined; explicit coherent selection takes effect.
         XCTAssertFalse(RepoPromptApplication.hasCoherentMakeWorkLocalRestorePair([
@@ -3173,6 +3182,239 @@ final class WindowRestoreCoordinatorTests: XCTestCase {
         )
         XCTAssertTrue(terminated)
         XCTAssertNil(quitDisposition)
+    }
+
+    // MARK: - The launch after an import
+
+    /// Shows the chooser over the saved windows at `url`, as the first launch after an import does.
+    private func protectedLaunch(savedAt url: URL) async throws -> WindowStatesManager {
+        let manager = WindowStatesManager.makeForTesting(
+            windowSessionFileURL: url,
+            launchMigration: .protectedChooser,
+            restoreConfiguration: fastConfig(),
+            openMainWindow: { _ in XCTFail("A protected launch must not open saved windows") }
+        )
+        manager.loadWindowRestoreSessionIfNeeded()
+        try await waitUntil("protected launch settles") {
+            manager.restoreCoordinatorPhaseForTesting == .settled(.disabled)
+        }
+        return manager
+    }
+
+    private func openWindow(on workspace: WorkspaceModel, in manager: WindowStatesManager) async -> WindowState {
+        let window = WindowState(openIntentOverride: .some(.empty), windowStatesManager: manager)
+        manager.registerWindowState(window)
+        await show(workspace, in: window)
+        return window
+    }
+
+    /// Publishes a workspace through the listener the manager installs at registration.
+    private func show(_ workspace: WorkspaceModel, in window: WindowState) async {
+        await window.joinDomainWorkspaceBridgeForTesting()
+        let workspaces = window.workspaceManager
+        workspaces.workspaces = [workspace]
+        workspaces.setActiveWorkspaceID(workspace.id)
+        for switched in workspaces.workspaceDidSwitchListeners where switched.label == "windowStateManager" {
+            switched.listener(workspace)
+        }
+    }
+
+    private func close(_ window: WindowState, in manager: WindowStatesManager) async {
+        manager.markWindowAsExplicitlyClosing(windowID: window.windowID)
+        window.attachWindow(nil)
+        manager.unregisterWindowState(window)
+        await window.tearDown()
+    }
+
+    /// Quits and returns the windows the next launch will find.
+    private func quit(_ manager: WindowStatesManager, savedAt url: URL) async throws -> [WindowSessionEntry] {
+        manager.signalTermination(oracleInvocations: OracleBackgroundInvocationRegistry())
+        await manager.persistFrozenWindowSession()
+        for window in manager.allWindows {
+            window.attachWindow(nil)
+            manager.unregisterWindowState(window)
+            await window.tearDown()
+        }
+        return try savedWindows(at: url)
+    }
+
+    private func savedWindows(at url: URL) throws -> [WindowSessionEntry] {
+        try JSONDecoder().decode(WindowSessionSnapshot.self, from: Data(contentsOf: url)).windows
+    }
+
+    private func save(_ windows: [WindowSessionEntry]) throws -> URL {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("ProtectedLaunch-\(UUID().uuidString).json")
+        addTeardownBlock { try? FileManager.default.removeItem(at: url) }
+        try JSONEncoder().encode(WindowSessionSnapshot(version: 6, windows: windows)).write(to: url)
+        return url
+    }
+
+    func testProtectedLaunchSavesWindowChangesAndKeepsUnopenedWindows() async throws {
+        let opened = WorkspaceModel(name: "Opened", repoPaths: [])
+        let closed = WorkspaceModel(name: "Closed", repoPaths: [])
+        let unopened = makeEntry(name: "Unopened", frame: "{{5,5},{1000,700}}")
+        let url = try save([
+            makeEntry(id: opened.id, name: opened.name), makeEntry(id: closed.id, name: closed.name), unopened
+        ])
+        let manager = try await protectedLaunch(savedAt: url)
+
+        let kept = await openWindow(on: opened, in: manager)
+        _ = NSApplication.shared
+        kept.attachWindow(makeMiniaturizedWindow())
+        kept.onFocusChanged?(true)
+        let discarded = await openWindow(on: closed, in: manager)
+        await close(discarded, in: manager)
+
+        let rows = try await quit(manager, savedAt: url)
+        XCTAssertEqual(rows.count, 2)
+        let live = try XCTUnwrap(rows.first)
+        XCTAssertEqual(live.workspaceID, opened.id)
+        XCTAssertEqual(live.sceneID, kept.sceneID)
+        XCTAssertEqual(live.workspaceInstanceNumber, 1)
+        XCTAssertEqual(live.isMiniaturized, true)
+        XCTAssertNotNil(live.lastFocusedAt)
+        XCTAssertEqual(rows.last, unopened)
+
+        // The next ordinary launch restores exactly those windows.
+        let relaunch = WindowStatesManager.makeForTesting(
+            windowSessionFileURL: url, restoreConfiguration: fastConfig(), openMainWindow: { _ in }
+        )
+        relaunch.loadWindowRestoreSessionIfNeeded()
+        try await waitUntil("relaunch reads the saved windows") { !relaunch.isLoadingWindowRestoreSnapshot }
+        XCTAssertEqual(relaunch.restoreCoordinatorSlotsForTesting.map(\.entry.workspaceID), [opened.id, unopened.workspaceID])
+        relaunch.restoreCoordinator.cancelForTermination()
+    }
+
+    func testProtectedLaunchReleasesOneSavedWindowPerWindowShowingItsWorkspace() async throws {
+        let shared = WorkspaceModel(name: "Shared", repoPaths: [])
+        let other = WorkspaceModel(name: "Other", repoPaths: [])
+        let url = try save([1, 2].map { makeEntry(id: shared.id, name: shared.name, instanceNumber: $0) })
+        let manager = try await protectedLaunch(savedAt: url)
+        XCTAssertEqual(manager.restoreCoordinator.heldEntries.count, 2)
+
+        let first = await openWindow(on: shared, in: manager)
+        XCTAssertEqual(manager.restoreCoordinator.heldEntries.map(\.workspaceInstanceNumber), [2])
+        XCTAssertEqual(manager.currentInstanceNumber(forWindowID: first.windowID), 1)
+
+        await show(other, in: first)
+        await show(shared, in: first)
+        XCTAssertEqual(manager.restoreCoordinator.heldEntries.map(\.workspaceInstanceNumber), [2])
+        XCTAssertEqual(manager.currentInstanceNumber(forWindowID: first.windowID), 1)
+
+        let second = await openWindow(on: shared, in: manager)
+        XCTAssertTrue(manager.restoreCoordinator.heldEntries.isEmpty)
+        XCTAssertEqual(manager.currentInstanceNumber(forWindowID: second.windowID), 2)
+
+        let rows = try await quit(manager, savedAt: url)
+        XCTAssertEqual(rows.map(\.sceneID), [first.sceneID, second.sceneID])
+    }
+
+    func testProtectedLaunchKeepsManyUnopenedWindowsInTheirOwnTabGroups() async throws {
+        let workspaces = (0 ..< 55).map { WorkspaceModel(name: "Window \($0)", repoPaths: []) }
+        let url = try save(workspaces.enumerated().map { index, workspace in
+            // The last four windows form two saved groups, numbered as every capture numbers them.
+            makeEntry(id: workspace.id, name: workspace.name, tabGroup: index < 51 ? nil : (index - 51) / 2)
+        })
+        let manager = try await protectedLaunch(savedAt: url)
+
+        var windows: [WindowState] = []
+        for workspace in workspaces.prefix(10) {
+            await windows.append(openWindow(on: workspace, in: manager))
+        }
+        for window in windows.prefix(3) {
+            await close(window, in: manager)
+        }
+        _ = NSApplication.shared
+        let tabs = windows[3 ... 4].map { window in
+            let tab = makeMiniaturizedWindow()
+            window.attachWindow(tab)
+            return tab
+        }
+        tabs[0].addTabbedWindow(tabs[1], ordered: .above)
+
+        let rows = try await quit(manager, savedAt: url)
+        XCTAssertEqual(rows.count, 52)
+        XCTAssertEqual(Set(rows.map(\.workspaceID)), Set(workspaces.dropFirst(3).map(\.id)))
+        let groups = Dictionary(grouping: rows.filter { $0.tabGroup != nil }, by: \.tabGroup).values
+        XCTAssertEqual(
+            Set(groups.map { Set($0.map(\.workspaceID)) }),
+            Set([3, 51, 53].map { Set([workspaces[$0].id, workspaces[$0 + 1].id]) })
+        )
+    }
+
+    func testProtectedLaunchReplacesSavedWindowOpenedDuringTheLoadBeforeSavingAgain() async throws {
+        let opened = WorkspaceModel(name: "Opened", repoPaths: [])
+        let unopened = makeEntry(name: "Unopened")
+        let url = try save([makeEntry(id: opened.id, name: opened.name), unopened])
+        let originalBytes = try Data(contentsOf: url)
+        let manager = WindowStatesManager.makeForTesting(
+            windowSessionFileURL: url, launchMigration: .protectedChooser, restoreConfiguration: fastConfig()
+        )
+        let window = await openWindow(on: opened, in: manager)
+        manager.loadWindowRestoreSessionIfNeeded()
+        XCTAssertTrue(manager.isLoadingWindowRestoreSnapshot)
+        manager.persistWindowSession(reason: "duringLoad")
+
+        // Only the deferred save writes here. It must already see the released entry.
+        try await waitUntil("deferred save is written") { (try? Data(contentsOf: url)) != originalBytes }
+        let rows = try savedWindows(at: url)
+        XCTAssertEqual(rows.map(\.workspaceID), [opened.id, unopened.workspaceID])
+        XCTAssertEqual(rows.first?.sceneID, window.sceneID)
+        let final = try await quit(manager, savedAt: url)
+        XCTAssertEqual(final.map(\.workspaceID), [opened.id, unopened.workspaceID])
+    }
+
+    func testConsecutiveProtectedLaunchesKeepOpenedAndUnopenedWindows() async throws {
+        let first = WorkspaceModel(name: "First", repoPaths: [])
+        let second = WorkspaceModel(name: "Second", repoPaths: [])
+        let tabs = ["Left", "Right"].map { makeEntry(name: $0, tabGroup: 0) }
+        let url = try save([makeEntry(id: first.id, name: first.name)] + tabs)
+
+        for workspace in [first, second] {
+            let manager = try await protectedLaunch(savedAt: url)
+            _ = await openWindow(on: workspace, in: manager)
+            _ = try await quit(manager, savedAt: url)
+        }
+
+        let rows = try savedWindows(at: url)
+        XCTAssertEqual(rows.map(\.workspaceID), [second.id, first.id] + tabs.map(\.workspaceID))
+        XCTAssertNotNil(rows[2].tabGroup)
+        XCTAssertEqual(rows[2].tabGroup, rows[3].tabGroup)
+    }
+
+    func testProtectedLaunchNeverChangesAFileItCannotReadOrHasNotRead() async throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ProtectedUnreadable-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let url = directory.appendingPathComponent("windowSessions.json")
+        let valid = try JSONEncoder().encode(WindowSessionSnapshot(version: 6, windows: [makeEntry(name: "Saved")]))
+
+        for payload in [Data("{ corrupt".utf8), Data(#"{"version": 7, "windows": [], "future": true}"#.utf8)] {
+            try payload.write(to: url)
+            let manager = try await protectedLaunch(savedAt: url)
+            XCTAssertTrue(manager.isSessionWritesSuppressedForTesting)
+            _ = await openWindow(on: WorkspaceModel(name: "New", repoPaths: []), in: manager)
+            await manager.persistWindowSessionImmediately(reason: "afterUnreadable")
+            manager.signalTermination(oracleInvocations: OracleBackgroundInvocationRegistry())
+            await manager.persistFrozenWindowSession()
+            for window in manager.allWindows {
+                manager.unregisterWindowState(window)
+                await window.tearDown()
+            }
+            XCTAssertEqual(try Data(contentsOf: url), payload)
+        }
+
+        for startsLoading in [false, true] {
+            try valid.write(to: url)
+            let manager = WindowStatesManager.makeForTesting(windowSessionFileURL: url, launchMigration: .protectedChooser)
+            if startsLoading { manager.loadWindowRestoreSessionIfNeeded() }
+            XCTAssertEqual(manager.isLoadingWindowRestoreSnapshot, startsLoading)
+            manager.signalTermination(oracleInvocations: OracleBackgroundInvocationRegistry())
+            await manager.persistFrozenWindowSession()
+            XCTAssertEqual(try Data(contentsOf: url), valid)
+        }
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: directory.path), [url.lastPathComponent])
     }
 
     func testFirstInspectionPreservesUnreadableAndReadFailureBytesAndAckFailureProtectsWrites() async throws {
@@ -3639,7 +3881,7 @@ final class WindowRestoreCoordinatorTests: XCTestCase {
             expectMissing: false
         )
 
-        // 5. Failure protected chooser (bypassed snapshot read).
+        // 5. Protected chooser, which reads the saved windows without opening them.
         let chooserManager = WindowStatesManager.makeForTesting(
             windowSessionFileURL: tempDir.appendingPathComponent("unused.json"),
             startupRestorePolicy: .allSavedWindows,
@@ -3647,6 +3889,9 @@ final class WindowRestoreCoordinatorTests: XCTestCase {
             restoreConfiguration: fastConfig()
         )
         chooserManager.loadWindowRestoreSessionIfNeeded()
+        try await waitUntil("protected chooser settles") {
+            chooserManager.restoreCoordinatorPhaseForTesting == .settled(.disabled)
+        }
         try await verifyOversightPreservation(
             label: "failureProtectedChooser",
             topology: chooserManager.agentSessionOversightRestoreTopologyState,
