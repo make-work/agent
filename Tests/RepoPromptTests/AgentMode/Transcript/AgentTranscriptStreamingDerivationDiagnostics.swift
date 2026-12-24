@@ -9,7 +9,6 @@ import RepoPromptAgentRuntime
     /// prompt-exports/optimize-streaming-transcript-runs.md.
     @MainActor
     final class AgentTranscriptStreamingDerivationDiagnostics: XCTestCase {
-        private enum FixtureError: Error, Equatable { case drainLimit }
         private var ownedFixtures: [Fixture] = []
 
         override func tearDown() async throws {
@@ -141,17 +140,13 @@ import RepoPromptAgentRuntime
             }
         }
 
-        private func drain(_ session: AgentModeViewModel.TabSession) async throws -> Int {
-            for yields in 0 ..< 10000 {
-                if session.derivedTranscriptRefreshTask == nil {
-                    XCTAssertNil(session.pendingDerivedTranscriptRefreshReason)
-                    XCTAssertNil(session.pendingSourceItemsMutationSummary)
-                    return yields
-                }
-                await Task.yield()
+        /// Waits for the scheduled refresh and for every refresh that it starts.
+        private func drain(_ session: AgentModeViewModel.TabSession) async {
+            while let refresh = session.derivedTranscriptRefreshTask {
+                await refresh.value
             }
-            XCTFail("Deterministic refresh drain exhausted")
-            throw FixtureError.drainLimit
+            XCTAssertNil(session.pendingDerivedTranscriptRefreshReason)
+            XCTAssertNil(session.pendingSourceItemsMutationSummary)
         }
 
         func testDescendantBadgeAndIndependentChildMutation() async throws {
@@ -176,7 +171,7 @@ import RepoPromptAgentRuntime
             let childBuilds = child.transcriptPerformanceSnapshot.projectionBuildCount
             let appended = Self.item(child.nextSequenceIndex, stream: 10, kind: .assistant)
             child.appendItem(appended)
-            _ = try await drain(child)
+            await drain(child)
             XCTAssertEqual(child.transcriptPerformanceSnapshot.projectionBuildCount, childBuilds + 1)
             let activity = try XCTUnwrap(child.transcript.turns.flatMap(\.allActivities).first { $0.id == appended.id })
             XCTAssertEqual(activity.text, appended.text)

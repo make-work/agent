@@ -118,6 +118,40 @@
             assertMatchesTwin(f)
         }
 
+        /// A running check-in stops being quiet while its rows are being rebuilt as hidden. No row
+        /// changes at that moment, so nothing else would drop the result.
+        func testCheckInThatStopsBeingQuietDuringRebuildDropsItsResult() async {
+            let f = makeFixture()
+            let opening = [AgentChatItem.user("Question"), .assistant("Answer")]
+            let wakeID = UUID()
+            for chat in [f.session, f.twin] {
+                append(opening, to: chat)
+                chat.runState = .completed
+                rebuildDirectly(chat)
+                let owner = chat.beginRunAttempt(source: "test-quiet-check-in")
+                chat.runState = .running
+                chat.quietLedger.recordPhysicalDispatch(
+                    owner: owner, wakeID: wakeID, routineQuietMode: .exactToken,
+                    alreadyAcquired: false, sourceRevision: chat.sourceItemsRevision
+                )
+            }
+
+            let output = AgentChatItem.assistant("Something needs attention")
+            await assertRebuildIsDropped(f, shown: f.session.transcript, "quiet candidate") {
+                $0.appendItem(output)
+            } during: { chat in
+                XCTAssertNotNil(chat.quietDisplayCandidate, "precondition: the rebuild hides the check-in")
+                guard let owner = chat.activeRunOwnership else { return XCTFail("Expected a running check-in") }
+                chat.quietLedger.noteOccurrence(owner: owner, reason: .stream)
+                XCTAssertNil(chat.quietDisplayCandidate)
+            }
+            assertMatchesTwin(f)
+            XCTAssertTrue(
+                f.session.workingTranscriptProjection.workingRows.contains { $0.id == output.id },
+                "The check-in's output is visible"
+            )
+        }
+
         func testScreenUpdateDuringRebuildKeepsTheAppliedTranscript() async {
             let f = makeFixture()
             f.session.hasLoadedPersistedState = true
