@@ -117,6 +117,22 @@ public extension MCPFilesystemIdentity {
         }
     }
 
+    /// Whether agents may change their own wake settings until the user chooses otherwise.
+    var allowsSelfWakeConfigurationByDefault: Bool {
+        switch product {
+        case .repoPromptCE: false
+        case .minibrainAgent: true
+        }
+    }
+
+    /// Whether Claude's Bash tool is available until the user chooses otherwise. Approvals still apply.
+    var enablesClaudeBashToolByDefault: Bool {
+        switch product {
+        case .repoPromptCE: false
+        case .minibrainAgent: true
+        }
+    }
+
     /// Whether a saved chat's Auto Edit may be off because an importer wrote that, not the user.
     var mayHaveImportedAutoEditOff: Bool {
         switch product {
