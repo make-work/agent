@@ -367,6 +367,7 @@ final class AgentSessionRuntimeHost {
             }
         )
         capabilities.sessionRuntime = scope
+        capabilities.reusedProcessLostRoute = { await links.reusedProviderProcessLostRoute(for: $0) }
         capabilities.legacyRunRoutingCleanup = { [route] runID in
             route.identity.kind == .independent ? nil : .legacyWindow(runID: runID)
         }

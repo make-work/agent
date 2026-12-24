@@ -359,12 +359,18 @@ final class AgentComposerDraftRestorationTests: XCTestCase {
     func testRuntimeRouteRefusalRestoresOnlyLosslessOriginatingUserTurnWithoutUI() {
         let scope = AgentSessionRuntimeStore().makeScope()
         let session = AgentTabSession(tabID: UUID())
-        let user = AgentChatItem(kind: .user, text: "unsent")
+        let user = AgentChatItem.user(
+            "unsent",
+            attachments: [AgentFileAttachment(source: .url("https://example.invalid/unsent.png"), title: "unsent")],
+            taggedFileAttachments: [AgentTaggedFileAttachment(relativePath: "unsent.txt", displayName: "unsent.txt")]
+        )
         session.items = [user, AgentChatItem(kind: .error, text: "route refused")]
         scope.replaceSessions([session.tabID: session])
         let hooks = scope.drafts.makeRunHooks()
         hooks.restoreRouteRefusedUnsentTurn(session, user.id, "Restored")
         XCTAssertEqual(session.draftText, "unsent")
+        XCTAssertEqual(session.pendingFileAttachments, user.attachments)
+        XCTAssertEqual(session.pendingTaggedFileAttachments, user.taggedFileAttachments)
         XCTAssertEqual(session.items.map(\.kind), [.error])
         XCTAssertTrue(session.isDirty)
         hooks.restoreRouteRefusedUnsentTurn(session, user.id, "Duplicate refusal")
@@ -377,6 +383,7 @@ final class AgentComposerDraftRestorationTests: XCTestCase {
         hooks.restoreRouteRefusedUnsentTurn(session, user.id, "Stale refusal")
         XCTAssertEqual(successor.items.count, 1)
         XCTAssertTrue(successor.draftText.isEmpty)
+        XCTAssertTrue(successor.pendingFileAttachments.isEmpty)
         successor.draftText = "new typing"
         hooks.restoreRouteRefusedUnsentTurn(successor, user.id, "Do not displace newer typing")
         XCTAssertEqual(successor.items.count, 1)

@@ -48,6 +48,8 @@ final class ClaudeAgentModeCoordinator {
             return .unchanged
         }
 
+        var reusedProcessLostRoute: @MainActor (AgentTabSession) async -> Bool = { _ in false }
+
         weak var sessionRuntime: AgentSessionRuntimeStore.Scope?
         let stageClaudeResumeRecoveryHandoff: @MainActor (_ session: AgentTabSession) async -> Bool
         let prependPendingHandoff: @MainActor (_ text: String, _ session: AgentTabSession) -> String

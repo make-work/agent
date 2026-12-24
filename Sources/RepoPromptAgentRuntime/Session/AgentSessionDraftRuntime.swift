@@ -305,13 +305,17 @@ package final class AgentSessionDraftRuntime {
         guard item.kind == .user,
               session.items[(index + 1)...].allSatisfy({ $0.kind == .error }),
               !item.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-              item.attachments.isEmpty, item.taggedFileAttachments.isEmpty,
               item.workflow == nil, !item.hasNonLocalProvenance,
               session.draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         else { return false }
         guard session.removeItem(at: index) != nil else { return false }
         session.pendingTurnRuntimeAnchors.removeAll { $0.userItemID == userItemID }
         session.isDirty = true
+        if Self.restoreAttachments(
+            session: session, attachments: item.attachments, taggedFiles: item.taggedFileAttachments
+        ) {
+            scope.presentation.bindingChanged(session)
+        }
         restore(tabID: session.tabID, text: item.text, message: message, strategy: .prependAlways)
         scope.presentation.requestUIRefresh(for: session, urgent: true)
         scope.persistence.scheduleSave(for: session)

@@ -65,11 +65,11 @@ extension AgentModeViewModel {
     }
 
     /// Withdraws a run's initial user turn that a route-verification refusal kept from ever reaching
-    /// the provider, and puts its text back into an empty composer, so a resend leaves no duplicate
+    /// the provider, and puts its text and files back into an empty composer, so a resend leaves no duplicate
     /// user row. The Claude-native counterpart of Codex's pre-dispatch rejection rollback.
     ///
-    /// Narrowed to what it can restore losslessly: a plain-text row (no images, tagged files,
-    /// workflow, or cross-session attribution) followed only by error rows, and an empty composer.
+    /// Narrowed to what it can restore losslessly: a row with text and no workflow or cross-session
+    /// attribution, followed only by error rows, and an empty composer.
     /// Anything else keeps the row in the transcript for retry, as before.
     @discardableResult
     func restoreRouteRefusedUnsentTurn(

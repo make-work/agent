@@ -4425,6 +4425,188 @@ final class AgentSessionLinkNativeAndHeadlessPromptAdapterTests: XCTestCase {
         MonitorSupplementAssertions.assertCarriesNoSupplement(next.text)
     }
 
+    /// A Claude process kept between turns can outlive its MCP connection, with or without links.
+    func testClaudeTurnReplacesAReusedProcessThatLostItsRoute() async throws {
+        try await assertReusedClaudeProcess(.lostRoute, isReplaced: true)
+        try await assertReusedClaudeProcess(.policyRefused, isReplaced: true)
+    }
+
+    func testClaudeTurnKeepsAReusedProcessWhenNoRouteWasLostOrItCannotBeReplaced() async throws {
+        for scenario in [ReusedProcessScenario.liveRoute, .serverStopped, .toolsOff, .noPolicy, .steering, .processRestarted] {
+            try await assertReusedClaudeProcess(scenario, isReplaced: false)
+        }
+    }
+
+    /// On an independent host, stopping the old process uses up its registration. If no new one can be
+    /// installed, the turn is refused and handed back; a new one that could not be armed still sends.
+    func testClaudeTurnIsHandedBackOnlyWhenAReplacementHasNoRegistrationLeft() async throws {
+        #if DEBUG
+            for registrationRemains in [false, true] {
+                try await MCPSharedServerTestLease.shared.withLease { _ in
+                    let controller = MonitorFakeNativeController(connectOwnedRoute: { _ in })
+                    await controller.setFinishEventsAfterSend(true)
+                    let fixture = try await makeFixture(agent: .claudeCode, claudeController: controller)
+                    fixture.inventory.publish(revision: 0, targetCount: 0)
+                    let session = fixture.session
+                    let coordinator = fixture.viewModel.test_claudeCoordinator
+                    let conversation = "monitor-native-session"
+                    session.installRunID(UUID())
+                    session.providerSessionID = conversation
+                    session.runState = .completed
+                    let ready = try await coordinator.test_ensureClaudeNativeSession(session: session, intent: .reconnect(
+                        runID: XCTUnwrap(session.runID), providerSessionID: conversation,
+                        currency: session.persistentBindingTransitionToken()
+                    ))
+                    XCTAssertEqual(ready, .ready)
+                    let row = AgentChatItem.user(
+                        "unsent turn",
+                        attachments: [AgentFileAttachment(source: .url("https://example.invalid/unsent.png"), title: "unsent")],
+                        taggedFileAttachments: [AgentTaggedFileAttachment(relativePath: "unsent.txt", displayName: "unsent.txt")],
+                        sequenceIndex: session.nextSequenceIndex
+                    )
+                    session.appendItem(row)
+
+                    let route = MCPHostRouteResources(identity: MCPRouteIdentityAllocator.allocateHost(), coordinator: nil)
+                    let installs = OSAllocatedUnfairLock(initialState: 0)
+                    let context: MCPHostRouteResources.ProviderContextResolver = { nil }
+                    let contextSource: MCPHostRouteResources.ProviderContextSource = { _, _ in
+                        let install = installs.withLock { count -> Int in
+                            count += 1
+                            return count
+                        }
+                        return install == 1 || registrationRemains ? context : nil
+                    }
+                    route.test_afterExpectedPIDPolicyArmed = { spec, receipt in
+                        guard installs.withLock({ $0 }) > 1, let generation = receipt.routingWaitGeneration else { return true }
+                        await MCPRoutingWaiter.notifyRouted(runID: spec.runID, generation: generation)
+                        return false
+                    }
+                    let server = ServerNetworkManager.shared.connectionLifecycleState
+                    server.isRunning = true
+                    server.toolsEnabled = true
+
+                    let base = try XCTUnwrap(AgentSessionLinkRunnerHarness(
+                        headlessProviderFactory: { _, _ in AgentSessionLinkCapturingHeadlessProvider() },
+                        sessionLinkHost: fixture.viewModel
+                    ).hooks)
+                    let hooks = AgentModeRunService.Hooks(
+                        usage: base.usage, attachments: fixture.viewModel.attachmentRuntime.makeRunHooks(),
+                        presentation: base.presentation, bindingObservation: base.bindingObservation,
+                        queuedWorkRecovery: fixture.viewModel.draftRuntime.makeRunHooks(),
+                        persistence: base.persistence, transcript: base.transcript, providerInput: base.providerInput,
+                        interactions: base.interactions, terminalSettlement: base.terminalSettlement, continuation: base.continuation
+                    )
+                    let runner = ClaudeIntegratedAgentModeRunner(
+                        claudeCoordinator: coordinator, hooks: hooks, terminalCommitBarrier: AgentRunTerminalCommitBarrier()
+                    )
+                    var lease: MCPBootstrapLease?
+                    try await runner.startRun(
+                        tabID: fixture.tabID, session: session,
+                        origin: XCTUnwrap(fixture.viewModel.runtimeCommand(sessionID: fixture.sessionID)),
+                        initialUserMessage: row.text, initialMessageForRun: row.text, attachments: row.attachments,
+                        makeLease: { runID in
+                            let created = MCPBootstrapLease(
+                                spec: .agentMode(
+                                    tabID: fixture.tabID, runID: runID, gateID: UUID(),
+                                    windowID: route.identity.routeID, agent: .claudeCode
+                                ),
+                                routingOwner: route, originatingContextSource: contextSource
+                            )
+                            lease = created
+                            return created
+                        },
+                        initialUserItemID: row.id
+                    )
+                    await session.agentTask?.value
+
+                    let sent = await controller.sentMessages
+                    let userRows = session.items.filter { $0.kind == .user }.map(\.id)
+                    XCTAssertEqual(installs.withLock { $0 }, 2, "the replacement asks for a new registration once")
+                    XCTAssertEqual(session.providerSessionID, conversation, "the conversation continues")
+                    if registrationRemains {
+                        XCTAssertEqual(sent.count, 1)
+                        XCTAssertEqual(userRows, [row.id])
+                    } else {
+                        XCTAssertTrue(sent.isEmpty)
+                        XCTAssertTrue(userRows.isEmpty, "a message that never went out is not shown as sent")
+                        XCTAssertEqual(session.draftText, row.text)
+                        XCTAssertEqual(session.pendingFileAttachments, row.attachments)
+                        XCTAssertEqual(session.pendingTaggedFileAttachments, row.taggedFileAttachments)
+                        XCTAssertEqual(session.runState, .failed)
+                        XCTAssertTrue(session.items.contains { $0.kind == .error && $0.text.contains("[route:unavailable]") })
+                    }
+                    await coordinator.shutdownClaudeSession(session)
+                    await lease?.finishOwnedProviderRouting()
+                    await route.close()
+                }
+            }
+        #else
+            throw XCTSkip("Route authority seams require DEBUG helpers.")
+        #endif
+    }
+
+    private enum ReusedProcessScenario {
+        case lostRoute, policyRefused, liveRoute, serverStopped, toolsOff, noPolicy, steering, processRestarted
+    }
+
+    private func assertReusedClaudeProcess(_ scenario: ReusedProcessScenario, isReplaced: Bool) async throws {
+        #if DEBUG
+            let controller = MonitorFakeNativeController()
+            let fixture = try await makeFixture(agent: .claudeCode, claudeController: controller)
+            fixture.inventory.publish(revision: 0, targetCount: 0)
+            fixture.session.installRunID(UUID())
+            let intent = try claudeRunIntent(for: fixture.session, source: "test.claude.reused-process")
+            let coordinator = fixture.viewModel.test_claudeCoordinator
+            let seed = await coordinator.test_sendClaudeNativeMessage(
+                session: fixture.session, text: "seed", attachments: [],
+                intent: intent, allowsCatalogRouteControllerRecovery: false
+            )
+            XCTAssertEqual(seed, .sent)
+            let shutdownsBefore = await controller.shutdownCount
+
+            // Only `liveRoute` has a route. The others ask the real server, which has none for this run.
+            if scenario == .liveRoute {
+                let endpoint = try XCTUnwrap(
+                    fixture.viewModel.linkExecutionRuntime.agentSessionLinkObserverEndpoint(tabID: fixture.tabID)
+                )
+                fixture.viewModel.test_agentSessionLinkAuthoritativeRunCatalogRouteToken = { runID, _, _ in
+                    AgentSessionLinkRunCatalogRouteToken(
+                        runID: runID, observerEndpoint: endpoint, connectionID: UUID(),
+                        routingAuthorityGeneration: 1, connectionLifecycleGeneration: 1
+                    )
+                }
+            }
+            if scenario == .processRestarted { await controller.exitProcess() }
+
+            var policyReinstalls = 0
+            let reinstall: @MainActor () async -> Bool = {
+                policyReinstalls += 1
+                return scenario != .policyRefused
+            }
+            try await MCPSharedServerTestLease.shared.withLease { _ in
+                let server = ServerNetworkManager.shared.connectionLifecycleState
+                server.isRunning = scenario != .serverStopped
+                server.toolsEnabled = scenario != .toolsOff
+                let outcome = await coordinator.test_sendClaudeNativeMessage(
+                    session: fixture.session, text: "next turn", attachments: [],
+                    intent: intent, allowsCatalogRouteControllerRecovery: scenario != .steering,
+                    reinstallRunRoutingPolicy: scenario == .noPolicy ? nil : reinstall
+                )
+                XCTAssertEqual(outcome, .sent, "\(scenario)")
+            }
+
+            let sent = await controller.sentMessages
+            let shutdowns = await controller.shutdownCount - shutdownsBefore
+            let lastResumeID = await controller.startOrResumeExistingSessionIDs.last
+            XCTAssertEqual(sent, ["seed", "next turn"], "\(scenario): the prompt is sent once")
+            XCTAssertEqual(shutdowns, isReplaced ? 1 : 0, "\(scenario)")
+            XCTAssertEqual(policyReinstalls, isReplaced ? 1 : 0, "\(scenario)")
+            XCTAssertEqual(lastResumeID, "monitor-native-session", "\(scenario): the conversation continues")
+        #else
+            throw XCTSkip("Route authority seams require DEBUG helpers.")
+        #endif
+    }
+
     func testClaudeConnectionRemovalDuringConfigurationRefusesAndPreservesMessage() async throws {
         try await assertClaudeClosedConnectionDuringConfiguration(pauseTermination: false)
     }
@@ -5941,8 +6123,11 @@ actor MonitorFakeNativeController: NativeAgentRuntimeControlling, MCPRunRoutingC
         sentMessages.count
     }
 
-    var hasActiveSession: Bool {
-        true
+    private(set) var hasActiveSession = true
+
+    /// The next `startOrResume` restarts the process in this same controller.
+    func exitProcess() {
+        hasActiveSession = false
     }
 
     var hasTurnInFlight: Bool {
@@ -5977,6 +6162,7 @@ actor MonitorFakeNativeController: NativeAgentRuntimeControlling, MCPRunRoutingC
         systemPromptOverride _: String?
     ) async throws -> NativeAgentRuntimeSessionRef {
         configuration.replaceProcess()
+        hasActiveSession = true
         startOrResumeExistingSessionIDs.append(existingSessionID)
         if rejectResume, existingSessionID != nil {
             throw NativeAgentRuntimeControllerError.processNotRunning
