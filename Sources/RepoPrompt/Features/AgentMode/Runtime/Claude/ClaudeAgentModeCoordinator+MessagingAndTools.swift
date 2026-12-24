@@ -248,6 +248,12 @@ extension ClaudeAgentModeCoordinator {
             return .sent
         }
 
+        func launchSettingsMismatch() -> Bool {
+            hasEffectiveClaudeControllerLaunchSettingsMismatch(
+                for: session, providerLaunchInput: providerLaunchInput, ignoringDeferredIncreases: isCooperativeSteering
+            )
+        }
+
         // A controller this send launched (fresh start, or a replacement after a recycle) has a
         // RepoPrompt MCP child that may not have connected and committed its route yet, so its route
         // qualification may wait, boundedly, for the server-owned route token. A reused controller
@@ -268,6 +274,9 @@ extension ClaudeAgentModeCoordinator {
                 else { return .superseded }
             }
             if let proactiveCompact, !proactiveCompact.isCurrent(for: session) { return .superseded }
+            if isCooperativeSteering {
+                guard await awaitPermissionUpdates(for: session, while: { intentIsCurrent(intent, for: session) }) else { return .superseded }
+            }
             switch usesExistingControllerOnly ? .ready : await ensureClaudeNativeSession(session: session, intent: intent, providerLaunchInput: providerLaunchInput, routingLease: routingLease, controlCommand: providerControlCommand?.isClaudeOverflowRecovery == true ? providerControlCommand : nil) {
             case .ready:
                 break
@@ -308,7 +317,7 @@ extension ClaudeAgentModeCoordinator {
                 return refusal
             }
 
-            if hasEffectiveClaudeControllerLaunchSettingsMismatch(for: session, providerLaunchInput: providerLaunchInput) {
+            if launchSettingsMismatch() {
                 if proactiveCompact != nil { return .superseded }
                 if isCooperativeSteering {
                     return recordSendFailure(ClaudeCoordinatorPolicy.inputNotSentMessage, session: session, intent: intent)
@@ -411,7 +420,7 @@ extension ClaudeAgentModeCoordinator {
 
             // Validate launch settings before ordinary-turn configuration application below.
             // Application can suspend, so the complete snapshot is fenced again before dispatch.
-            if hasEffectiveClaudeControllerLaunchSettingsMismatch(for: session, providerLaunchInput: providerLaunchInput) {
+            if launchSettingsMismatch() {
                 if proactiveCompact != nil { return .superseded }
                 if isCooperativeSteering {
                     return recordSendFailure(ClaudeCoordinatorPolicy.inputNotSentMessage, session: session, intent: intent)
@@ -568,7 +577,7 @@ extension ClaudeAgentModeCoordinator {
                         intent: intent
                     )
                 }
-                if hasEffectiveClaudeControllerLaunchSettingsMismatch(for: session, providerLaunchInput: providerLaunchInput) {
+                if launchSettingsMismatch() {
                     continue
                 }
                 if routeReadiness == .notRequired,
@@ -778,7 +787,7 @@ extension ClaudeAgentModeCoordinator {
                 let instructions = agentModeInstructionInjection(for: session)
                 guard let configurationProof,
                       configurationIsCurrent(),
-                      !hasEffectiveClaudeControllerLaunchSettingsMismatch(for: session, providerLaunchInput: providerLaunchInput),
+                      !launchSettingsMismatch(),
                       !requiresFinalRouteFence || hostCapabilities.hasCurrentAgentSessionLinkProviderInputRoute(session, routeReadiness)
                 else {
                     hostCapabilities.recordAgentSessionLinkPhysicalDispatchNotAttempted(session, promptDispatchID)

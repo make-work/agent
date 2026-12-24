@@ -62,6 +62,7 @@ final class AgentSelfMCPToolServiceTests: XCTestCase {
         let settings = GlobalSettingsStore(fileStore: GlobalSettingsFileStore(fileURL: folder.appendingPathComponent("settings.json")))
         let service = fixture.makeService()
         let patch: [String: Value] = ["keep_alive_enabled": .bool(true), "keep_alive_interval_seconds": .int(7200)]
+        settings.setAllowsSelfWakeConfiguration(false)
         let off = try await service.configureWake(args: patch, settings: settings)
         XCTAssertEqual(off.objectValue?["result"], .string("not_allowed"))
         settings.setAutomaticWakesPaused(true)

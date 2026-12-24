@@ -276,7 +276,7 @@ public enum RepoPromptApplication {
         return disposition
     }
 
-    /// Opens the workspace chooser instead of saved windows, and leaves the saved windows untouched.
+    /// Opens the workspace chooser instead of saved windows, and keeps the saved windows that are not opened.
     static func protectSavedWindowsForThisLaunch() {
         pendingWindowSessionLaunchMigration = .protectedChooser
     }

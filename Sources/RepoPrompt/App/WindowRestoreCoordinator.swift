@@ -545,10 +545,13 @@ final class WindowRestoreCoordinator {
         slots.count { $0.state == .failed }
     }
 
-    /// Entries currently waiting to be opened or preserved after failure, in snapshot order.
+    /// Saved entries of a launch that opens none of them, minus those the user has opened since.
+    private(set) var heldEntries: [WindowSessionEntry] = []
+
+    /// Entries currently waiting to be opened, held, or preserved after failure, in snapshot order.
     /// Used both to reserve saved `workspaceInstanceNumber`s and to preserve unopened entries on disk.
     var unclaimedEntries: [WindowSessionEntry] {
-        slots.compactMap { slot in
+        heldEntries + slots.compactMap { slot -> WindowSessionEntry? in
             switch slot.state {
             case .awaitingWindow, .opening:
                 return slot.entry
@@ -656,6 +659,30 @@ final class WindowRestoreCoordinator {
 
     func nativeRestorationFinished() {
         awaitingNativeRestoration = false
+    }
+
+    /// Keeps saved windows in every capture without opening them.
+    func holdEntries(_ loaded: [WindowSessionEntry]) {
+        // Live groups count up from 0 in every capture. Negative numbers cannot merge with them.
+        var groups: [Int: Int] = [:]
+        heldEntries = loaded.filter { !$0.isEphemeral && !$0.isSystemWorkspace }.map { saved in
+            guard let group = saved.tabGroup else { return saved }
+            let heldGroup = groups[group] ?? -(groups.count + 1)
+            groups[group] = heldGroup
+            var entry = saved
+            entry.tabGroup = heldGroup
+            return entry
+        }
+    }
+
+    /// A live window now records this workspace, so it replaces one held entry: the lowest-numbered,
+    /// so the first window opened is not numbered around it.
+    func releaseHeldEntry(workspaceID: UUID) {
+        let matching = heldEntries.indices.filter { heldEntries[$0].workspaceID == workspaceID }
+        guard let index = matching.min(by: {
+            (heldEntries[$0].workspaceInstanceNumber ?? .max) < (heldEntries[$1].workspaceInstanceNumber ?? .max)
+        }) else { return }
+        heldEntries.remove(at: index)
     }
 
     func finishLoading(
