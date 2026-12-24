@@ -861,6 +861,7 @@ extension CodexAgentModeCoordinator {
         }
         let queued = session.codexFallbackQueue
         session.codexFallbackQueue.removeAll()
+        var unsent: [(draft: String, peer: AgentPeerInputOrigin?)] = []
         for entry in queued {
             if case let .mcp(attemptID) = entry.origin {
                 session.codexSteerAckTracker.markStale(attemptID: attemptID, reason: reason)
@@ -876,12 +877,15 @@ extension CodexAgentModeCoordinator {
                     !pendingTaggedIDs.contains($0.id)
                 })
                 if case .manual = entry.origin,
-                   !entry.draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-                   draftRecovery?.takeLocalDrafts(session, [(draft: entry.draftText, peer: entry.peerOrigin)]).isEmpty == false
+                   !entry.draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 {
-                    draftRecovery?.restoreDraftText(session, entry.draftText, reason, .prependAlways)
+                    unsent.append((draft: entry.draftText, peer: entry.peerOrigin))
                 }
             }
+        }
+        // Restore together: each separate restore would land above the one before it.
+        if !unsent.isEmpty, let drafts = draftRecovery?.takeLocalDrafts(session, unsent), !drafts.isEmpty {
+            draftRecovery?.restoreDraftText(session, drafts.joined(separator: "\n"), reason, .prependAlways)
         }
         if let inFlight = session.codexFallbackDispatchInFlight {
             if case let .mcp(attemptID) = inFlight.origin {

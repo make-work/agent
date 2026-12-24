@@ -216,9 +216,7 @@ final class AgentWindowSessionProjection: Identifiable {
             guard consumed else { return true }
             guard let store, !store.isClosed else { return false }
             let draft = store.draft(workspaceID: workspaceID, tabID: tabID, sessionID: sessionID)
-            if draft.text != text {
-                draft.text = AgentComposerDraftRestorationReducer.compose(restoredText: text, above: draft.text)
-            }
+            draft.text = AgentComposerDraftRestorationReducer.compose(restoredText: text, above: draft.text)
             return true
         }
     }
