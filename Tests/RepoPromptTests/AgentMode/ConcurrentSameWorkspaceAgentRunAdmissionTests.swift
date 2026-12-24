@@ -2950,7 +2950,7 @@ import XCTest
               let bridge = window.domainWorkspacePresentationBridgeForTesting
         else { throw AdmissionTestError.fixtureSetup("durable admission catalog unavailable") }
         let checkpoint = await DomainWorkspaceProjectionObserver(bridge: bridge).waitForProjection(
-            afterGeneration: 0, through: catalog.publicationSequence, requireCatalogApplication: true
+            afterGeneration: 0, through: catalog.publicationSequence
         )
         guard checkpoint != nil,
               window.workspaceManager.qualifiedDomainWorkspaceDescendant(record) != nil

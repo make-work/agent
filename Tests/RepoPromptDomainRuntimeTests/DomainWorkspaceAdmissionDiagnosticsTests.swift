@@ -548,6 +548,7 @@ final class DomainWorkspaceAdmissionDiagnosticsTests: XCTestCase {
             fixture.command(.replaceWorkingDocument(fixture.document("external")))
         )
         XCTAssertEqual(external.disposition, .applied)
+        _ = try await authority.registerReadDocument(fixture.document("older-routing"))
 
         let subscription = await authority.readySubscription()
         let stale = try await authority.execute(.init(
@@ -563,6 +564,8 @@ final class DomainWorkspaceAdmissionDiagnosticsTests: XCTestCase {
         XCTAssertNil(published.first?.origin, "no window owns contents another process wrote")
         let current = await authority.canonicalWorkspaceSnapshot(fixture.workspaceID)
         XCTAssertEqual(current?.document.contentDigest, external.resultingDigest)
+        let routed = await authority.workspaceSnapshot(fixture.workspaceID)
+        XCTAssertEqual(routed?.document.contentDigest, external.resultingDigest, "routing must not keep the older contents")
     }
 
     func testConflictThatFindsTheWorkspaceDeletedPublishesTheDeletion() async throws {
@@ -613,6 +616,72 @@ final class DomainWorkspaceAdmissionDiagnosticsTests: XCTestCase {
         let after = await authority.canonicalWorkspaceSnapshot(fixture.workspaceID)
         XCTAssertEqual(after?.document, before?.document)
         XCTAssertEqual(after?.revisions, before?.revisions)
+    }
+
+    #if DEBUG
+        /// A save needs no catalog turn, so it can finish while another command's conflict read is running.
+        func testSaveFinishingDuringAConflictReadIsNotReplacedByWhatWasRead() async throws {
+            let fixture = try Fixture()
+            defer { fixture.remove() }
+            let authority = fixture.authority()
+            let dirty = try await fixture.makeDirty(authority)
+            // Another process adds an unrelated workspace, so the delete below loses its catalog check.
+            let unrelated = Fixture(sharing: fixture)
+            let added = try await fixture.authority().execute(
+                unrelated.command(.createWorkspace(unrelated.document("unrelated")))
+            )
+            XCTAssertEqual(added.disposition, .applied)
+
+            let subscription = await authority.readySubscription()
+            await authority.testSetAfterConflictRefreshRead { _ in
+                let saved = await authority.execute(
+                    fixture.command(.saveWorkspaceDocument(workspaceID: fixture.workspaceID))
+                )
+                XCTAssertEqual(saved.disposition, .applied)
+            }
+            let conflict = await authority.execute(
+                fixture.command(.deleteWorkspace(workspaceID: fixture.workspaceID))
+            )
+            await authority.testSetAfterConflictRefreshRead(nil)
+
+            let clean = DomainRevisionState(
+                workingRevision: dirty.workingRevision, savedRevision: dirty.workingRevision, dirtyRevision: nil
+            )
+            XCTAssertEqual(conflict.diagnostic, "durable_delete_conflict", "the refresh must have run")
+            XCTAssertEqual(conflict.after, clean, "the losing command must report the newer state")
+            XCTAssertEqual(conflict.workspace?.revisions, clean)
+            let current = await authority.canonicalWorkspaceSnapshot(fixture.workspaceID)
+            XCTAssertEqual(current?.revisions, clean)
+            let published = await Self.publishedEvents(subscription, by: authority)
+            XCTAssertEqual(published.map(\.kind), [.savedDocumentCommitted])
+        }
+    #endif
+
+    func testWorkspaceFoundUnavailableDuringAReloadIsAnnouncedOnce() async throws {
+        let fixture = try Fixture()
+        defer { fixture.remove() }
+        let authority = fixture.authority()
+        _ = try await fixture.makeDirty(authority)
+        let other = fixture.authority()
+        let missing = Fixture(sharing: fixture)
+        let document = try missing.document("missing")
+        let created = await other.execute(missing.command(.createWorkspace(document)))
+        XCTAssertEqual(created.disposition, .applied)
+        try FileManager.default.removeItem(at: document.fileURL.deletingLastPathComponent())
+
+        let subscription = await authority.readySubscription()
+        _ = await authority.reloadExternalChanges()
+        let unavailable = await authority.snapshot().unavailableWorkspaceIDs
+        XCTAssertEqual(unavailable, [missing.workspaceID])
+        // A second change makes the next reload read the whole catalog and find the same gap again.
+        let readable = Fixture(sharing: fixture)
+        let added = try await other.execute(readable.command(.createWorkspace(readable.document("readable"))))
+        XCTAssertEqual(added.disposition, .applied)
+        _ = await authority.reloadExternalChanges()
+
+        let published = await Self.publishedEvents(subscription, by: authority)
+        XCTAssertEqual(published.map(\.kind), [.degraded, .externalReloaded])
+        XCTAssertEqual(published.map(\.workspaceID), [missing.workspaceID, readable.workspaceID])
     }
 
     /// Reads exactly the events published since `subscription`, so a missing one fails instead of hanging.

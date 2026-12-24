@@ -820,20 +820,20 @@ extension WorkspaceManagerViewModel {
             )
         }
 
-        guard var projected = model else {
-            adoptRecordMetadata()
-            restartRestoreClassification()
-            return true
-        }
         let previousWorkspaces = workspaces
         catalogApplicationDepth += 1
         do {
             defer { catalogApplicationDepth -= 1 }
             let previousManifest = canonicalRootStateByWorkspaceID[workspaceID]?.manifest
-            var canonical = projected
+            var canonical = model ?? workspaces[index]
             canonical.repoPaths = record.document.metadata.repoPaths
-            projected.repoPaths = observeCanonicalRoots(canonical, revisions: record.revisions, publishesRoots: false)
+            let repoPaths = observeCanonicalRoots(canonical, revisions: record.revisions, publishesRoots: false)
             adoptRecordMetadata()
+            guard var projected = model else {
+                restartRestoreClassification()
+                return true
+            }
+            projected.repoPaths = repoPaths
 
             var projection = workspaces
             projection[index] = projected
@@ -845,7 +845,9 @@ extension WorkspaceManagerViewModel {
             }
             let lifecycleProjection = agentSessionProjectionReconciler?(projection, workspaces, repairBaselines)
             projection = lifecycleProjection?.workspaces ?? projection
-            preserveLocalUnpublishedComposeTabs(in: &projection)
+            if projection.first(where: { $0.id == activeWorkspaceID }) != activeWorkspace {
+                preserveLocalUnpublishedComposeTabs(in: &projection)
+            }
             applyVisibleComposeTabSelection(to: &projection)
             if projection[index] != workspaces[index] {
                 invalidateFullDocumentAdoption(workspaceID: workspaceID)

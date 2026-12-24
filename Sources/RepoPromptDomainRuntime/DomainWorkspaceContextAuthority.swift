@@ -493,6 +493,11 @@ actor DomainWorkspaceContextAuthority {
         }
 
         private var testAfterWorkspaceMutationGateAcquired: (@Sendable (UUID) async -> Void)?
+        private var testAfterConflictRefreshRead: (@Sendable (UUID) async -> Void)?
+
+        func testSetAfterConflictRefreshRead(_ hook: (@Sendable (UUID) async -> Void)?) {
+            testAfterConflictRefreshRead = hook
+        }
     #endif
 
     private enum DirtyExternalRebaseResult {
@@ -1626,8 +1631,18 @@ actor DomainWorkspaceContextAuthority {
             }
             for unavailable in durableCatalog.unavailableWorkspaces {
                 guard records[unavailable.workspaceID] == nil else { continue }
-                unavailableWorkspaces[unavailable.workspaceID] = unavailable
+                let isNew = unavailableWorkspaces.updateValue(unavailable, forKey: unavailable.workspaceID) == nil
                 recoveryPending = true
+                guard isNew else { continue }
+                changed = true
+                publish(
+                    kind: .degraded,
+                    workspaceID: unavailable.workspaceID,
+                    contextID: nil,
+                    operationID: nil,
+                    revisions: nil,
+                    diagnostic: unavailable.reason
+                )
             }
             for workspace in durableCatalog.workspaces
                 where records[workspace.document.workspaceID] == nil
@@ -3708,11 +3723,16 @@ actor DomainWorkspaceContextAuthority {
             workspaceID: workspaceID,
             fallbackFileURL: fileURL
         ) else { return }
-        // Another command may have published during the read, so compare with the live record.
+        #if DEBUG
+            await testAfterConflictRefreshRead?(workspaceID)
+        #endif
+        // Another command may have published during the read. Its record is newer than what was read,
+        // so it stays, and the unchanged catalog revision lets the next reload find the rest.
         let published = records[workspaceID]
+        let isOvertaken = published?.revisions != previous?.revisions
         let catalogHealthChanged = health != refreshed.health
         health = refreshed.health
-        catalogRevision = max(catalogRevision, refreshed.catalogRevision)
+        if !isOvertaken { catalogRevision = max(catalogRevision, refreshed.catalogRevision) }
         if catalogHealthChanged {
             publish(
                 kind: health.acceptsMutations ? .externalReloaded : .degraded,
@@ -3725,7 +3745,9 @@ actor DomainWorkspaceContextAuthority {
                     : "workspace_catalog_degraded"
             )
         }
+        guard !isOvertaken else { return }
         if refreshed.workspaceIsDeleted {
+            readRegistrations.removeValue(forKey: workspaceID)
             let removedRecord = removeCanonicalRecord(workspaceID) != nil
             let removedUnavailable = unavailableWorkspaces.removeValue(forKey: workspaceID) != nil
             deletedWorkspaceIDs.insert(workspaceID)
@@ -3783,6 +3805,7 @@ actor DomainWorkspaceContextAuthority {
             fileMetadata: workspace.fileMetadata
         )
         installRecordPreservingDiagnostics(installed)
+        readRegistrations.removeValue(forKey: workspaceID)
         unavailableWorkspaces.removeValue(forKey: workspaceID)
         recordReconstruction(workspaceID)
         publishRefreshedRecord(

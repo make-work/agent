@@ -1233,9 +1233,12 @@ final class DomainWorkspacePresentationBridge {
               let manager = workspaceManager,
               let record = await client.canonicalWorkspaceSnapshot(workspaceID)
         else { return false }
-        /// Rechecked after every suspension: a refresh or a newer event may have won meanwhile.
+        /// Rechecked after every suspension: a refresh or a newer event may have won meanwhile. A running
+        /// refresh needs complete catalogs to catch up with, and a rename needs the list sorted again,
+        /// even when this window's own row already shows the new name.
         func isAdmitted() -> Bool {
-            isCurrentRun(runID) && event.sequence == lastPublicationSequence &+ 1
+            isCurrentRun(runID) && event.sequence == lastPublicationSequence &+ 1 && catalogRefreshID == nil
+                && projectedModels[workspaceID]?.name == record.document.metadata.name
                 && manager.admitsDomainWorkspaceRow(record, event: event, baselineGeneration: baselineGeneration)
         }
         /// These exact bytes are already here, possibly with newer local edits that must stay.

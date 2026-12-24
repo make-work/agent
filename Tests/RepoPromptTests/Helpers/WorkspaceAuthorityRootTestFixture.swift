@@ -635,8 +635,9 @@ import XCTest
             self.bridge = bridge
         }
 
-        /// `requireCatalogApplication` skips self-echo baseline checkpoints. A one-row update of a save made
-        /// elsewhere satisfies it, though only a checkpoint with a `catalogReceipt` certifies a catalog.
+        /// `requireCatalogApplication` accepts only a checkpoint with a `catalogReceipt`. Self-echo baselines
+        /// and one-row updates never certify a catalog, so after a save made elsewhere, wait without it
+        /// and assert what the window shows.
         func waitForProjection(
             afterGeneration: UInt64,
             through publicationSequence: UInt64 = 0,
@@ -733,7 +734,7 @@ import XCTest
                 checkpoint.runID == runID
                     && checkpoint.generation > afterGeneration
                     && checkpoint.publicationSequence >= publicationSequence
-                    && (!requireCatalogApplication || checkpoint.application != .selfEchoBaseline)
+                    && (!requireCatalogApplication || checkpoint.catalogReceipt != nil)
             }
 
             func finish(with checkpoint: DomainWorkspacePresentationBridge.ProjectionCheckpoint?) {

@@ -2411,7 +2411,7 @@ import XCTest
                     let accepted = try XCTUnwrap(restoredSnapshot)
                     let catalog = await fixture.runtime.workspaceStore.snapshot()
                     let checkpoint = await fixture.observer.waitForProjection(
-                        afterGeneration: observation.generation, through: catalog.publicationSequence, requireCatalogApplication: true
+                        afterGeneration: observation.generation, through: catalog.publicationSequence
                     )
                     _ = try XCTUnwrap(checkpoint)
                     XCTAssertTrue(projectionEvidence.contains {
@@ -2506,7 +2506,7 @@ import XCTest
                     XCTAssertGreaterThan(peer.revisions.workingRevision, before.revisions.workingRevision)
                     let catalog = await fixture.runtime.workspaceStore.snapshot()
                     let checkpoint = await fixture.observer.waitForProjection(
-                        afterGeneration: 0, through: catalog.publicationSequence, requireCatalogApplication: true
+                        afterGeneration: 0, through: catalog.publicationSequence
                     )
                     _ = try XCTUnwrap(checkpoint)
                     XCTAssertTrue(try XCTUnwrap(manager.workspace(withID: initial.id)).composeTabs.contains { $0.id == fixture.restoredTab.id })
@@ -2623,7 +2623,7 @@ import XCTest
                     let catalog = await fixture.runtime.workspaceStore.snapshot()
                     peer = try XCTUnwrap(catalog.workspaces.first { $0.document.workspaceID == initial.id })
                     let checkpoint = await fixture.observer.waitForProjection(
-                        afterGeneration: 0, through: catalog.publicationSequence, requireCatalogApplication: true
+                        afterGeneration: 0, through: catalog.publicationSequence
                     )
                     _ = try XCTUnwrap(checkpoint)
                     XCTAssertEqual(manager.workspace(withID: initial.id)?.name, proposal.name)
@@ -2803,7 +2803,7 @@ import XCTest
                     _ = try await self.restoreArchivedTabRemotely(in: fixture)
                     let catalog = await fixture.runtime.workspaceStore.snapshot()
                     let checkpoint = await fixture.observer.waitForProjection(
-                        afterGeneration: generation, through: catalog.publicationSequence, requireCatalogApplication: true
+                        afterGeneration: generation, through: catalog.publicationSequence
                     )
                     _ = try XCTUnwrap(checkpoint)
                     let projected = try XCTUnwrap(manager.workspace(withID: initial.id))
@@ -2989,7 +2989,7 @@ import XCTest
                     _ = try await self.restoreArchivedTabRemotely(in: fixture)
                     let catalog = await fixture.runtime.workspaceStore.snapshot()
                     let adopted = await fixture.observer.waitForProjection(
-                        afterGeneration: generation, through: catalog.publicationSequence, requireCatalogApplication: true
+                        afterGeneration: generation, through: catalog.publicationSequence
                     )
                     _ = try XCTUnwrap(adopted)
                     XCTAssertNil(manager.workspace(withID: target.id)?.color)

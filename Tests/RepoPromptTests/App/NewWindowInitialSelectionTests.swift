@@ -5618,7 +5618,7 @@ import XCTest
                 @MainActor func catchUpPeers(through sequence: UInt64) async throws {
                     for observer in observers {
                         let checkpoint = await observer.waitForProjection(
-                            afterGeneration: 0, through: sequence, requireCatalogApplication: true, timeout: .seconds(15)
+                            afterGeneration: 0, through: sequence, timeout: .seconds(15)
                         )
                         _ = try XCTUnwrap(checkpoint, "peer did not converge through \(sequence)")
                     }
@@ -8376,7 +8376,8 @@ import XCTest
                 )
                 XCTAssertEqual(saved.disposition, .applied)
                 for window in [owner, mirror] {
-                    try await f.awaitCatalogProjection(window)
+                    try await f.awaitCaughtUpWithCatalogBaseline(window)
+                    XCTAssertEqual(window.workspaceManager.workspace(withID: unrelated.id)?.name, unrelated.name)
                 }
                 try await assertCarrier(archived: true)
 
@@ -8487,7 +8488,7 @@ import XCTest
                 guard saved.disposition == .applied else {
                     return XCTFail("Canonical rename failed: \(saved.disposition), \(String(describing: saved.errorCode))")
                 }
-                try await fixture.awaitCatalogProjection(window)
+                try await fixture.awaitCaughtUpWithCatalogBaseline(window)
                 try await awaitCanonicalOversightLabels(
                     endpoint, displayName: "Canonical lane name", location: "Canonical workspace name (main)"
                 )
@@ -8594,11 +8595,12 @@ import XCTest
                     expectedContentDigest: record.document.contentDigest
                 )
                 XCTAssertEqual(saved.disposition, .applied)
-                try await fixture.awaitCatalogProjection(window)
+                try await fixture.awaitCaughtUpWithCatalogBaseline(window)
 
                 // Switching back to aardvark whose active tab is unloaded must re-adopt originalHost
                 // (which still owns tab1) instead of creating a duplicate host for the same workspace.
                 let reloadedAardvark = try XCTUnwrap(workspaceManager.workspace(withID: Fixture.aardvarkID))
+                XCTAssertEqual(reloadedAardvark.activeComposeTabID, tab2.id)
                 let switchedBack = await workspaceManager.requestWorkspaceSwitch(to: reloadedAardvark, silent: true)
                 XCTAssertTrue(switchedBack.didSwitch)
                 let adoptedReturn = await vm.awaitWorkspaceRuntimeAdoption(expectedWorkspaceID: workspace.id)
@@ -8953,7 +8955,7 @@ import XCTest
                         expectedContentDigest: record.document.contentDigest
                     )
                     XCTAssertEqual(saved.disposition, .applied)
-                    try await f.awaitCatalogProjection(window)
+                    try await f.awaitCaughtUpWithCatalogBaseline(window)
                     let repaired = try XCTUnwrap(manager.workspace(withID: Fixture.aardvarkID))
                     XCTAssertEqual(repaired.composeTabs.first { $0.id == target.id }, target)
                     XCTAssertFalse(repaired.stashedTabs.contains { $0.tab.id == target.id })
@@ -9307,7 +9309,8 @@ import XCTest
             }
         }
 
-        func testOneSavedWorkspaceVisitsNoUnrelatedTabs() async throws {
+        /// Covers index upkeep only. The Agent session step still reads the tabs of every workspace.
+        func testIndexUpkeepForOneSavedWorkspaceVisitsNoUnrelatedTabs() async throws {
             var visited: [Int] = []
             for unrelatedCount in [0, 4000] {
                 try await Fixture.run { f in
@@ -9440,6 +9443,63 @@ import XCTest
                 XCTAssertEqual(catalog.workspaces.last?.document.workspaceID, Fixture.aardvarkID)
                 XCTAssertEqual(manager.workspaces.map(\.id), catalog.workspaces.map(\.document.workspaceID))
                 XCTAssertEqual(manager.workspace(withID: Fixture.requestedID)?.currentPromptText, "Edited in another window")
+            }
+        }
+
+        /// The window's own row can already show a new name before the save of that name arrives.
+        func testRenameThisWindowAlreadyShowsStillRestoresTheOrder() async throws {
+            try await Fixture.run { f in
+                let (window, manager, _, _) = await f.makeWindowWithHeldInitialProjection()
+                window.restartDomainWorkspaceProjectionForTesting()
+                try await f.awaitCatalogProjection(window)
+                let index = try XCTUnwrap(manager.workspaces.firstIndex { $0.id == Fixture.aardvarkID })
+                manager.workspaces[index].name = "Zz last"
+
+                try await f.savePeerEdit(of: Fixture.aardvarkID) { $0.name = "Zz last" }
+                try await f.awaitCaughtUpWithCatalogBaseline(window)
+                let catalog = await f.runtime.workspaceStore.snapshot()
+                XCTAssertEqual(catalog.workspaces.last?.document.workspaceID, Fixture.aardvarkID)
+                XCTAssertEqual(manager.workspaces.map(\.id), catalog.workspaces.map(\.document.workspaceID))
+            }
+        }
+
+        /// A refresh gives up after losing twice to newer events that did not bring a complete catalog.
+        func testSavesDuringACatalogRefreshApplyTheWholeCatalog() async throws {
+            try await Fixture.run { f in
+                let (window, manager, _, events) = await f.makeWindowWithHeldInitialProjection()
+                window.restartDomainWorkspaceProjectionForTesting()
+                try await f.awaitCatalogProjection(window)
+                let bridge = try XCTUnwrap(window.domainWorkspacePresentationBridgeForTesting)
+                let gate = f.makeGate()
+                let entered = Signal("refresh held before it applies its snapshot")
+                bridge.afterCatalogReloadForTesting = {
+                    entered.fire()
+                    await gate.wait()
+                }
+                bridge.requestCatalogRefresh(isRetry: false)
+                try await f.wait(entered)
+
+                let start = events.applications.count
+                try await f.savePeerEdit(of: Fixture.aardvarkID) { $0.currentPromptText = "During the refresh" }
+                try await f.awaitCaughtUpWithCatalogBaseline(window)
+                let during = events.applications.dropFirst(start)
+                XCTAssertFalse(during.isEmpty)
+                for application in during {
+                    guard case .catalog = application else { return XCTFail("Expected the whole catalog, got \(during)") }
+                }
+                XCTAssertEqual(manager.workspace(withID: Fixture.aardvarkID)?.currentPromptText, "During the refresh")
+
+                bridge.afterCatalogReloadForTesting = nil
+                gate.release()
+                await f.awaitCatalogRefresh(window)
+                XCTAssertNil(manager.workspaceChooserPresentation.failure)
+                let afterRefresh = events.applications.count
+                try await f.savePeerEdit(of: Fixture.aardvarkID) { $0.currentPromptText = "After the refresh" }
+                try await f.awaitCaughtUpWithCatalogBaseline(window)
+                XCTAssertEqual(
+                    Array(events.applications.dropFirst(afterRefresh)),
+                    [.row(replacedDocument: true), .row(replacedDocument: false)]
+                )
             }
         }
 
@@ -10570,9 +10630,8 @@ import XCTest
             throw Failure.timedOut("projection waiter registration")
         }
 
-        /// Requires an accepted application THROUGH the current authority sequence, never an older one
-        /// beneath a later self echo. A save made elsewhere may arrive as a one-row update, which has
-        /// no catalog receipt; receipt and completeness assertions must also unwrap that receipt.
+        /// Requires an accepted catalog THROUGH the current authority sequence. Receipt/completeness
+        /// assertions must use this, never a silently older receipt beneath a later self echo.
         @discardableResult
         func awaitCatalogProjection(
             _ window: WindowState
