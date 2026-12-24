@@ -140,8 +140,12 @@ extension WorkspaceManagerViewModel {
 
     /// W4 feeds only accepted canonical intent here, not optimistic model overlays.
     func acceptRootReconciliationTarget(workspaceID: UUID, repoPaths: [String]) {
+        acceptRootReconciliationTarget(workspaceID: workspaceID, manifest: rootManifest(repoPaths))
+    }
+
+    /// `manifest` must come from accepted paths, never from an optimistic edit.
+    func acceptRootReconciliationTarget(workspaceID: UUID, manifest: WorkspacePrimaryRootManifest) {
         guard !rootReconciliationClosing, workspace(withID: workspaceID) != nil else { return }
-        let manifest = WorkspacePrimaryRootManifest(normalizedPaths: repoPaths.map { fileManager.workspaceRootIdentity(for: $0) })
         guard rootTargets[workspaceID]?.manifest != manifest else { return }
         // One monotonic scalar avoids tombstone history and prevents a removed/recreated
         // target with the same workspace ID from reviving an earlier ticket.
@@ -757,7 +761,7 @@ extension WorkspaceManagerViewModel {
             if let index = workspaceIndex(for: workspace.id), workspaces[index].repoPaths != projectedPaths {
                 workspaces[index].repoPaths = projectedPaths
             }
-            acceptRootReconciliationTarget(workspaceID: workspace.id, repoPaths: workspace.repoPaths)
+            acceptRootReconciliationTarget(workspaceID: workspace.id, manifest: manifest)
             if previous?.manifest != manifest {
                 requestRootReconciliation(workspaceID: workspace.id)
             }

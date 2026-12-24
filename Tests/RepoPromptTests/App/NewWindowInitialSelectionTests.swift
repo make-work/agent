@@ -6603,6 +6603,29 @@ import XCTest
             }
         }
 
+        // MARK: Accepted roots
+
+        func testFullReconciliationNormalizesAcceptedRootsOnce() async throws {
+            var row = Fixture.model(id: UUID(), name: "Rooted")
+            row.repoPaths = ["/fixture/first", "/fixture/second"]
+            try await Fixture.run(seeds: [Fixture.model(id: Fixture.defaultID, name: "Default", isSystem: true), row]) { f in
+                let manager = f.makeManager()
+                let snapshot = await f.runtime.workspaceStore.snapshot()
+                let models = try f.decoded(snapshot)
+                manager.rootTargets.removeAll()
+                XCTAssertNotNil(manager.applyDomainWorkspaceCatalog(snapshot, projection: .full(models), preferredActiveWorkspaceID: nil, rootMapPolicy: .snapshotMetadata).receipt)
+                let canonical = try XCTUnwrap(manager.canonicalRootStateByWorkspaceID[row.id]).manifest
+                let target = try XCTUnwrap(manager.rootTargets[row.id]).manifest
+                XCTAssertEqual(target.orderedPaths, row.repoPaths)
+                XCTAssertEqual(target, canonical)
+                // Shared storage proves the target reuses the observed manifest; a second pass allocates its own.
+                XCTAssertEqual(
+                    target.orderedPaths.withUnsafeBufferPointer { $0.baseAddress },
+                    canonical.orderedPaths.withUnsafeBufferPointer { $0.baseAddress }
+                )
+            }
+        }
+
         // MARK: Stamp-only invalidation
 
         func testStampOnlyCompleteReconciliationKeepsManagerAuthorityAndSubjectDelivery() async throws {
