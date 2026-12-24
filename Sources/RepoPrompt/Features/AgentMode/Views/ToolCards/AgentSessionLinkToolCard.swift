@@ -364,6 +364,7 @@ extension EnvironmentValues {
 
 struct AgentSessionLinkToolCard: View {
     let item: AgentChatItem
+    var allowsSessionNavigation = true
     var showRunScopedToolCancel = false
     var cancelActiveToolsAction: (() -> Void)?
 
@@ -383,16 +384,15 @@ struct AgentSessionLinkToolCard: View {
             resultJSON: item.toolResultJSON,
             toolIsError: item.toolIsError
         )
-        let firstID = presentation?.firstSessionID
+        let firstID = allowsSessionNavigation ? presentation?.firstSessionID : nil
         // The observed snapshot invalidates this card; always display the settled name.
         let _ = nameSnapshot
-        let name = lookupName(firstID)
-        let segments = presentation?.subtitleSegments(displayName: name)
-        let subtitle = segments?.plainText
+        let segments = allowsSessionNavigation ? presentation?.subtitleSegments(displayName: lookupName(firstID)) : nil
+        let subtitle = segments?.plainText ?? presentation?.subtitle()
         let subtitleAccessory = segments?.link.map { AnyView(AgentSessionLinkJumpButton(link: $0)) }
         let title = toolDisplayName(for: normalizedToolCardName(item.toolName) ?? item.toolName)
 
-        Group {
+        let card = Group {
             if item.kind == .toolCall {
                 ToolCallCard(
                     item: item,
@@ -418,12 +418,17 @@ struct AgentSessionLinkToolCard: View {
                 UnknownToolResultCard(item: item, title: title)
             }
         }
-        .onChange(of: firstID, initial: true) { _, id in
-            refreshName(id)
-        }
-        .onReceive(NotificationCenter.default.publisher(for: .agentSessionLinkOverseerProjectionDidChange, object: viewModel)) { _ in
-            guard viewModel != nil else { return }
-            refreshName(firstID)
+        if allowsSessionNavigation {
+            card
+                .onChange(of: firstID, initial: true) { _, id in
+                    refreshName(id)
+                }
+                .onReceive(NotificationCenter.default.publisher(for: .agentSessionLinkOverseerProjectionDidChange, object: viewModel)) { _ in
+                    guard viewModel != nil else { return }
+                    refreshName(firstID)
+                }
+        } else {
+            card
         }
     }
 
