@@ -5569,18 +5569,44 @@ import XCTest
             let limit = WorkspaceManagerViewModel.savedMarkerLimit
             let workspace = WorkspaceModel(name: "Moving", repoPaths: [])
             let bytes = try JSONEncoder().encode(workspace)
+            var largest = 0
+            func check(_ file: URL) async {
+                _ = await WorkspaceManagerViewModel.savedWorkspaceIsUnmarked(id: workspace.id, fileURL: file)
+                let count = WorkspaceManagerViewModel.savedMarkerCountForTesting
+                XCTAssertLessThanOrEqual(count, limit)
+                largest = max(largest, count)
+            }
             // Every round uses two new paths, so this passes twice the limit.
             for round in 0 ..< limit {
                 let created = folder.appendingPathComponent("\(round)-created.json")
                 let moved = folder.appendingPathComponent("\(round)-moved.json")
                 try bytes.write(to: created)
-                _ = await WorkspaceManagerViewModel.savedWorkspaceIsUnmarked(id: workspace.id, fileURL: created)
+                await check(created)
                 try FileManager.default.moveItem(at: created, to: moved)
-                _ = await WorkspaceManagerViewModel.savedWorkspaceIsUnmarked(id: workspace.id, fileURL: moved)
+                await check(moved)
                 try FileManager.default.removeItem(at: moved)
-                XCTAssertLessThanOrEqual(WorkspaceManagerViewModel.savedMarkerCountForTesting, limit)
             }
-            XCTAssertEqual(WorkspaceManagerViewModel.savedMarkerCountForTesting, limit, "the table filled, so the bound was reached")
+            XCTAssertEqual(largest, limit, "the table filled, so the bound was reached")
+
+            // From a full table, files in use must settle instead of pushing each other out.
+            for extra in 0 ..< limit where WorkspaceManagerViewModel.savedMarkerCountForTesting < limit {
+                let file = folder.appendingPathComponent("\(extra)-extra.json")
+                try bytes.write(to: file)
+                await check(file)
+            }
+            let inUse = [folder.appendingPathComponent("first.json"), folder.appendingPathComponent("second.json")]
+            for file in inUse {
+                try bytes.write(to: file)
+            }
+            for _ in 0 ..< 5 {
+                for file in inUse {
+                    await check(file)
+                }
+            }
+            for file in inUse {
+                let reads = WorkspaceManagerViewModel.savedMarkerReadsForTesting.withLock { $0[file.path, default: 0] }
+                XCTAssertTrue((1 ... 2).contains(reads), "\(file.lastPathComponent) was read \(reads) times")
+            }
         }
 
         func testSupersededSavedReadStillBlocksUnsafeWorkspace() async throws {
