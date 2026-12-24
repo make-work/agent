@@ -4068,11 +4068,13 @@ actor DomainWorkspaceContextAuthority {
             if old[contextID] == digest, let existing = previousRevisions[contextID] {
                 revisions[contextID] = existing
             } else {
-                let previous = previousRevisions[contextID] ?? .initial
-                let nextWorking = previous.workingRevision &+ 1
+                // No chat's revision exceeds its workspace's, so starting there means a chat
+                // that was removed and added back never repeats a revision it already had.
+                let previous = previousRevisions[contextID]
+                let nextWorking = previous.map { $0.workingRevision &+ 1 } ?? workspaceRevision.workingRevision
                 revisions[contextID] = DomainRevisionState(
                     workingRevision: nextWorking,
-                    savedRevision: previous.savedRevision,
+                    savedRevision: previous?.savedRevision ?? 0,
                     dirtyRevision: nextWorking
                 )
             }

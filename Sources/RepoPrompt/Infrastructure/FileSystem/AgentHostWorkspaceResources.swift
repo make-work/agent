@@ -240,9 +240,8 @@ struct AgentHostWorkspaceResources {
             #endif
             try Task.checkCancellation()
             guard let after = await workspaceSnapshot(for: workspaceID, authority: authority),
-                  after.health != .removed,
-                  after.isInSameExecutionLineage(as: snapshot), admits(after),
-                  matchesSnapshot?(snapshot, after) ?? true
+                  after.health != .removed, admits(after),
+                  matchesSnapshot?(snapshot, after) ?? after.isInSameExecutionLineage(as: snapshot)
             else { throw Failure.contextChanged }
             guard after.document.metadata.canonicalLoadableRepoPathSet == paths else { throw Failure.rootsChanged }
             if let retention, await !files.isRootRetentionCurrent(retention) { throw Failure.rootsChanged }
@@ -320,12 +319,18 @@ struct AgentHostWorkspaceResources {
             return lookup
         }
 
-        func isCurrent(requiresExactSnapshot: Bool = false) async -> Bool {
+        /// `matchesSnapshot` can keep a canonical lease whose workspace changed outside the input it
+        /// captured. An overlay or exact lease never uses it.
+        func isCurrent(
+            requiresExactSnapshot: Bool = false,
+            matchesSnapshot: ((DomainWorkspaceSnapshot, DomainWorkspaceSnapshot) -> Bool)? = nil
+        ) async -> Bool {
             guard !isInvalidated, rootsAreCurrent,
                   let current = await resources.workspaceSnapshot(
                       for: snapshot.document.workspaceID, authority: snapshotAuthority
                   ),
-                  current.isInSameExecutionLineage(as: snapshot),
+                  current.isInSameExecutionLineage(as: snapshot)
+                  || (snapshotAuthority == .canonical && matchesSnapshot?(snapshot, current) == true),
                   !requiresExactSnapshot || current == snapshot
             else {
                 isInvalidated = true
@@ -363,9 +368,8 @@ struct AgentHostWorkspaceResources {
                   await retainedRootsAreCurrent()
             else { throw Failure.rootsChanged }
             guard let after = await resources.workspaceSnapshot(for: workspaceID, authority: effectiveAuthority),
-                  after.health != .removed,
-                  after.isInSameExecutionLineage(as: current), admits(after),
-                  matchesSnapshot?(current, after) ?? true
+                  after.health != .removed, admits(after),
+                  matchesSnapshot?(current, after) ?? after.isInSameExecutionLineage(as: current)
             else { throw Failure.contextChanged }
             guard after.document.metadata.canonicalLoadableRepoPathSet == declaredPaths else {
                 throw Failure.rootsChanged
@@ -412,5 +416,18 @@ extension DomainWorkspaceSnapshot {
             else { return false }
         }
         return true
+    }
+
+    /// `baseline` with nothing changed since except other chats. This chat's own revision counts
+    /// every edit to its record, so a change that was later undone still fails, as does a chat
+    /// that was removed and added back. Pass nil before any chat's content has been read.
+    func changesOnlyOtherChats(since baseline: DomainWorkspaceSnapshot, besides tabID: UUID?) -> Bool {
+        if isInSameExecutionLineage(as: baseline) { return true }
+        func ownRevision(in snapshot: DomainWorkspaceSnapshot) -> UInt64? {
+            snapshot.contexts.first { $0.metadata.identity.contextID == tabID }?.revisions.workingRevision
+        }
+        return health != .removed && health == baseline.health && hasSamePlacement(as: baseline)
+            && revisions.workingRevision >= baseline.revisions.workingRevision
+            && ownRevision(in: self) == ownRevision(in: baseline)
     }
 }

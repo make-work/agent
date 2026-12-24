@@ -430,6 +430,38 @@ final class DomainWorkspaceMetadataPatchAndCatalogTests: XCTestCase {
         XCTAssertEqual(diskTabs[1]["promptText"] as? String, "Added by Window 2")
     }
 
+    func testRemovedAndReaddedTabNeverRepeatsAnEarlierRevision() async throws {
+        let fixture = try CatalogFixture()
+        defer { fixture.remove() }
+        let authority = fixture.authority()
+        let workspaceID = UUID()
+        let tab: [String: Any] = ["id": UUID().uuidString, "name": "Tab", "promptText": "Same"]
+        let other: [String: Any] = ["id": UUID().uuidString, "name": "Other", "promptText": "First"]
+        var changedOther = other
+        changedOther["promptText"] = "Second"
+
+        /// Commits these tabs and returns the first tab's own revision.
+        func commit(_ tabs: [[String: Any]], creates: Bool = false) async throws -> UInt64? {
+            let document = try fixture.document(workspaceID: workspaceID, name: "Workspace", composeTabs: tabs)
+            let result = await authority.execute(.init(
+                operationID: UUID(), origin: .standalone,
+                command: creates ? .createWorkspace(document) : .replaceWorkingDocument(document)
+            ))
+            XCTAssertEqual(result.disposition, .applied)
+            let snapshot = await authority.canonicalWorkspaceSnapshot(workspaceID)
+            return snapshot?.contexts.first { $0.metadata.name == "Tab" }?.revisions.workingRevision
+        }
+
+        let created = try await commit([tab, other], creates: true)
+        let original = try XCTUnwrap(created)
+        let afterOtherEdit = try await commit([tab, changedOther])
+        XCTAssertEqual(afterOtherEdit, original, "Another tab's edit leaves this tab's revision alone")
+        let removed = try await commit([changedOther])
+        XCTAssertNil(removed)
+        let readded = try await commit([tab, changedOther])
+        try XCTAssertGreaterThan(XCTUnwrap(readded), original)
+    }
+
     func testMetadataPatchPreconditionsRejectStaleOrDisallowedTargets() async throws {
         let fixture = try CatalogFixture()
         defer { fixture.remove() }
