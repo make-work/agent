@@ -134,6 +134,7 @@ enum AgentSharedSessionRouter {
         let vm = window.agentModeViewModel
         if departureWorkspaceID == route.workspaceID {
             if let adoption = vm.workspaceAdoption, adoption.result == nil {
+                window.focusWindowIfPossible()
                 _ = await vm.awaitWorkspaceRuntimeAdoption(expectedWorkspaceID: route.workspaceID)
             }
             guard canNavigate(), window.workspaceManager.activeWorkspaceID == route.workspaceID else {

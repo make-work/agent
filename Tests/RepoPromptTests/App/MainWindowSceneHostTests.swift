@@ -530,6 +530,42 @@ final class MainWindowSceneHostTests: XCTestCase {
         XCTAssertEqual(state.promptManager.activeComposeTabID, tabID)
     }
 
+    func testChatLinkRaisesItsWindowWhileTheProjectIsStillSettingUp() async throws {
+        let tab = ComposeTabState(name: "Linked")
+        let model = WorkspaceModel(name: "Linked", repoPaths: [], composeTabs: [tab], activeComposeTabID: tab.id)
+        try await CanonicalSavedWorkspaceFixture.run(model) { workspace in
+            let (_, state, window) = try agentDetailScene(in: manager())
+            let vm = state.agentModeViewModel
+            let projects = state.workspaceManager
+            let (held, setup) = AsyncStream<Void>.makeStream()
+            vm.test_beforeWorkspaceSwitchAdoption = { _ in
+                for await _ in held {}
+            }
+            defer {
+                setup.finish()
+                vm.test_beforeWorkspaceSwitchAdoption = nil
+            }
+            await projects.awaitInitialized()
+            try await AsyncTestWait.waitUntil("Workspace projected") { projects.workspace(withID: workspace.id) != nil }
+            let switched = await projects.requestWorkspaceSwitch(to: workspace, silent: true)
+            XCTAssertTrue(switched.didSwitch)
+            let active = try XCTUnwrap(projects.activeWorkspace)
+            let adoption = try XCTUnwrap(vm.workspaceAdoption)
+            XCTAssertNil(adoption.result)
+            let fronts = window.fronts
+            let link = Task {
+                await AgentSharedSessionRouter.route(
+                    window: state, route: .init(workspaceID: active.id, tabID: tab.id),
+                    validatedWorkspace: active, canReadRunningTranscript: false
+                )
+            }
+            try await AsyncTestWait.waitUntil("the link raises its window") { window.fronts > fronts }
+            XCTAssertNil(adoption.result, "The window comes forward before the project is ready")
+            setup.finish()
+            _ = await link.value
+        }
+    }
+
     func testRealAgentSplitKeepsSidebarAndBuildsCurrentDraftSelectionAndQuestionOnlyOnce() async throws {
         let tab = ComposeTabState(name: "Current")
         let model = WorkspaceModel(name: "Current", repoPaths: [], composeTabs: [tab], activeComposeTabID: tab.id)
