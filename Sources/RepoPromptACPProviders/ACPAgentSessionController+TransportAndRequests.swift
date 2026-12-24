@@ -458,9 +458,10 @@ extension ACPAgentSessionController {
         ["toolCallId", "toolCall", "toolName", "rawInput", "rawOutput", "args", "isError", "status"].contains { update[$0] != nil }
     }
 
-    /// Telemetry is classified by kind, so a field added by a new CLI version stays neutral. Content
-    /// must be complete text, and `_meta` is the protocol's reserved extension point. An unknown
-    /// kind, a tool field or another session's update is never neutral.
+    /// Telemetry needs well-formed known fields. A field added by a new CLI version stays neutral
+    /// unless it carries text or an error, which normalization would drop. Content must be complete
+    /// text, and `_meta` is the protocol's reserved extension point. An unknown kind, a tool field or
+    /// another session's update is never neutral.
     private func isAntigravityNeutralRawUpdate(_ update: [String: Any], incomingSessionID: String?) -> Bool {
         let loadingSessionID: String? = if suppressSessionLoadReplayUpdates, case let .load(existingSessionID) = sessionConfiguration.mode {
             existingSessionID
@@ -478,16 +479,54 @@ extension ACPAgentSessionController {
         case "current_mode_update":
             return suppressSessionLoadReplayUpdates && update.keys.allSatisfy { ["sessionUpdate", "currentModeId", "_meta"].contains($0) }
                 && (update["currentModeId"] as? String)?.isEmpty == false
-        case "usage_update", "session_info_update", "available_commands_update":
-            return true
+        case "usage_update":
+            return hasOnlyNeutralExtensions(update, besides: ["used", "size", "cost"])
+                && ["used", "size", "cost"].contains { isPresent(update[$0]) }
+                && ["used", "size"].allSatisfy { !isPresent(update[$0]) || isTokenCount(update[$0]) }
+                && (!isPresent(update["cost"]) || isUsageCost(update["cost"]))
+        case "session_info_update":
+            return hasOnlyNeutralExtensions(update, besides: ["title", "updatedAt"])
+                && ["title", "updatedAt"].allSatisfy { !isPresent(update[$0]) || update[$0] is String }
+        case "available_commands_update":
+            return hasOnlyNeutralExtensions(update, besides: ["availableCommands"])
+                && update["availableCommands"] is [[String: Any]]
         case "config_option_update":
-            guard let options = update["configOptions"] as? [[String: Any]] else { return false }
+            guard hasOnlyNeutralExtensions(update, besides: ["configOptions"]), let options = update["configOptions"] as? [[String: Any]] else { return false }
             if case .malformed = parseModernModeSnapshot(fromConfigOptions: options) {
                 return false
             }
             return true
         default:
             return false
+        }
+    }
+
+    private func isPresent(_ value: Any?) -> Bool {
+        value != nil && !(value is NSNull)
+    }
+
+    private func isTokenCount(_ value: Any?) -> Bool {
+        guard let number = value as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID() else { return false }
+        return Int(exactly: number).map { $0 >= 0 } == true
+    }
+
+    private func isUsageCost(_ value: Any?) -> Bool {
+        guard let cost = value as? [String: Any], cost["currency"] is String,
+              let amount = cost["amount"] as? NSNumber, CFGetTypeID(amount) != CFBooleanGetTypeID() else { return false }
+        return amount.doubleValue >= 0 && hasOnlyNeutralExtensions(cost, besides: ["amount", "currency"])
+    }
+
+    private func hasOnlyNeutralExtensions(_ object: [String: Any], besides known: Set<String>) -> Bool {
+        func isNeutral(_ value: Any) -> Bool {
+            switch value {
+            case let text as String: text.isEmpty
+            case let fields as [String: Any]: hasOnlyNeutralExtensions(fields, besides: [])
+            case let values as [Any]: values.allSatisfy(isNeutral)
+            default: true
+            }
+        }
+        return object.allSatisfy { key, value in
+            known.contains(key) || key == "sessionUpdate" || key == "_meta" || (isNeutral(value) && (key != "error" || !isPresent(value)))
         }
     }
 

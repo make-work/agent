@@ -6552,6 +6552,71 @@ extension AgentSessionLinkCodexPromptAdapterTests {
 }
 
 extension AgentSessionLinkCodexPromptAdapterTests {
+    /// The first send on a Codex connection holds the hook gate until its turn starts. Only another
+    /// caller waiting on that gate is pending work.
+    func testPeriodicKeepAliveKeepsItsInvitationOnFirstAndReconnectedCodexStarts() async throws {
+        for anotherCallerWaits in [false, true] {
+            var configure: ((MonitorFakeCodexController) -> Void)?
+            let fixture = try makeFixture(configureReplacement: { configure?($0) })
+            let session = fixture.session
+            let runtime = fixture.viewModel.linkExecutionRuntime
+            await fixture.inventory.publishCodex(revision: 1, targetCount: 1)
+            fixture.viewModel.agentSessionLinkPeriodicObserverIsLive = { _ in true }
+            session.oversight.periodicIdleWakeEnabled = true
+            seedCodexMarkerLifetimeBaseline(fixture)
+            let endpoint = try XCTUnwrap(runtime.agentSessionLinkObserverEndpoint(tabID: fixture.tabID))
+            for start in 1 ... 2 {
+                let label = "start=\(start) waits=\(anotherCallerWaits)"
+                let preparation = TestReleaseFence(name: "Codex periodic turn preparation")
+                addTeardownBlock { preparation.release() }
+                if start == 1 {
+                    fixture.controller.setTurnPermissionPreparationGate(preparation)
+                } else {
+                    configure = { $0.setTurnPermissionPreparationGate(preparation) }
+                    await fixture.coordinator.shutdownCodexSession(session)
+                }
+                let attempt = AgentSessionLinkAutoWakeAttempt(
+                    wakeID: UUID(), observerEndpoint: endpoint, queueEpoch: nil, queueRevision: 0,
+                    wakeFingerprint: nil, admissionBasis: .periodic, attemptedFingerprint: nil,
+                    physicalOutcome: .notAttempted, phase: .scheduled, task: nil, stopFence: .init(session: session)
+                )
+                session.oversight.pendingAutoWake = attempt
+                let wake = Task { @MainActor in await runtime.agentSessionLinkRunPeriodicAttempt(attempt, session: session) }
+                guard await preparation.waitUntilEntered() else { return }
+                XCTAssertNotNil(session.codexHookGateDispatchOwnerToken, label)
+                XCTAssertTrue(session.hasOwnPendingQuietInteraction, "The terminal check still counts the hold: \(label)")
+                XCTAssertFalse(session.hasPendingQuietInteractionBeforeDispatch, label)
+                let origin = session.codexHookGateOrigin
+                session.codexHookGateOrigin = nil
+                XCTAssertTrue(session.hasPendingQuietInteractionBeforeDispatch, "A hold this attempt does not own is pending: \(label)")
+                session.codexHookGateOrigin = origin
+                var waiter: Task<Void, Error>?
+                if anotherCallerWaits {
+                    let controller = try XCTUnwrap(session.codexController)
+                    waiter = Task { @MainActor in
+                        try await fixture.coordinator.test_gateFirstTurnForProjectHooks(session: session, controller: controller)
+                    }
+                    try await AsyncTestWait.waitUntil("another caller joined the gate") {
+                        !session.codexHookGateCoalescedContinuations.isEmpty
+                    }
+                }
+                preparation.release()
+                await wake.value
+                try await waiter?.value
+                XCTAssertEqual(fixture.startedTurns.count, start, label)
+                let input = try XCTUnwrap(fixture.startedTurns.last)
+                XCTAssertTrue(input.contains(AgentSessionLinkExecutionRuntime.periodicWakeMessage), label)
+                XCTAssertEqual(input.contains(AgentSessionLinkPrompts.routineQuietWakeInstruction(for: .codexExec)), !anotherCallerWaits, label)
+                let owner = try XCTUnwrap(session.activeRunOwnership)
+                XCTAssertEqual(session.quietLedger.routineWakeID(owner: owner), anotherCallerWaits ? nil : attempt.wakeID, label)
+                XCTAssertEqual(session.quietLedger.hasOrdinaryOccurrence(owner: owner), anotherCallerWaits, label)
+                XCTAssertNil(session.codexHookGateDispatchOwnerToken, label)
+                XCTAssertTrue(session.endRunAttempt(ifCurrent: owner, source: "test.periodic.end"), label)
+                session.runState = .completed
+            }
+        }
+    }
+
     func testFailedNewOwnerNativeReplayCannotRetireSuspendedOriginalQuietMarkerProducer() async throws {
         let fixture = try makeFixture()
         await fixture.inventory.publishCodex(revision: 1, targetCount: 1)

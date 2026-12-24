@@ -168,6 +168,8 @@ final class ACPAgentSessionControllerHostTests: XCTestCase {
             let text: [String: Any] = ["type": "text", "text": "[rp:noop]", "_meta": meta]
             let neutral: [[String: Any]] = [
                 ["sessionUpdate": "usage_update", "used": 7, "size": 100, "_meta": meta, "future": true],
+                ["sessionUpdate": "usage_update", "used": 7, "size": 100, "cost": ["amount": 0.5, "currency": "USD"]],
+                ["sessionUpdate": "usage_update", "used": 7, "size": 100, "cost": NSNull(), "error": NSNull()],
                 ["sessionUpdate": "session_info_update", "title": "Title", "future": ["nested": 1]],
                 ["sessionUpdate": "available_commands_update", "availableCommands": [["name": "a"]], "future": 1],
                 ["sessionUpdate": "agent_thought_chunk", "content": text, "_meta": meta],
@@ -178,6 +180,17 @@ final class ACPAgentSessionControllerHostTests: XCTestCase {
             XCTAssertEqual(quiet.rows.filter { $0.type == "content" }.map(\.text), ["[rp:noop]"])
             let rejected: [[String: Any]] = [
                 ["sessionUpdate": "future_update"], ["sessionUpdate": 7], ["sessionUpdate": "plan", "entries": [String]()],
+                ["sessionUpdate": "usage_update", "used": 1, "content": ["type": "text", "text": "Work done"]],
+                ["sessionUpdate": "usage_update", "used": 1, "future": [["note": "Work done"]]],
+                ["sessionUpdate": "usage_update", "used": 1, "error": ["code": 500]],
+                ["sessionUpdate": "usage_update", "used": "1"], ["sessionUpdate": "usage_update", "used": 1, "size": true],
+                ["sessionUpdate": "usage_update", "used": 1, "cost": "free"], ["sessionUpdate": "usage_update"],
+                ["sessionUpdate": "usage_update", "used": 1, "cost": ["amount": 1, "currency": "USD", "message": "Work done"]],
+                ["sessionUpdate": "session_info_update", "title": 7],
+                ["sessionUpdate": "session_info_update", "title": "Title", "message": "Work done"],
+                ["sessionUpdate": "available_commands_update", "availableCommands": "none"],
+                ["sessionUpdate": "available_commands_update", "availableCommands": [[String: Any]](), "error": true],
+                ["sessionUpdate": "config_option_update", "configOptions": [[String: Any]](), "content": "Work done"],
                 ["sessionUpdate": "agent_message_chunk", "content": text, "future": 1],
                 ["sessionUpdate": "agent_message_chunk", "content": ["type": "image", "data": ""]]
             ]

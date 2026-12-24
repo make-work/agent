@@ -1198,7 +1198,7 @@ extension AgentSessionLinkExecutionRuntime {
               quietModeIsCurrent(for: session, provider: offer.provider)
         else { return false }
         if attempt.isPeriodic || (offer.provider == .antigravity && attempt.phase == .preparingDispatch) {
-            return !session.hasOwnPendingQuietInteraction
+            return !session.hasPendingQuietInteractionBeforeDispatch
                 && session.quietLedger.canStartRoutineWake(owner: offer.owner, sourceRevision: session.sourceItemsRevision)
         }
         return offer.provider != .antigravity || (

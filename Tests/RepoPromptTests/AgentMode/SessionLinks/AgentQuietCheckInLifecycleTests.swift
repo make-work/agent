@@ -247,10 +247,11 @@ final class AgentQuietCheckInLifecycleTests: XCTestCase {
 
     func testAntigravityBufferedTitleBeforePromptRequiresCompleteAttribution() async throws {
         let request = ACPRunRequest(agentKind: .antigravity, modelString: nil, workspacePath: nil, resumeSessionID: "restored", attachments: [], taskLabelKind: nil)
-        for variant in ["title", "future-field", "foreign", "missing", "tool"] {
+        for variant in ["title", "future-field", "malformed", "foreign", "missing", "tool"] {
             let controller = try ACPAgentSessionController(provider: antigravityReplayProvider(), runRequest: request)
             var update: [String: Any] = ["sessionUpdate": "session_info_update", "title": "Routine check-in"]
-            if variant == "future-field" { update["updatedAt"] = 42 }
+            if variant == "future-field" { update["future"] = 42 }
+            if variant == "malformed" { update["updatedAt"] = 42 }
             if variant == "tool" { update["toolCallId"] = "unexpected" }
             var params: [String: Any] = ["update": update]
             if variant != "missing" { params["sessionId"] = variant == "foreign" ? "other" : "restored" }

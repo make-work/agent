@@ -5287,6 +5287,72 @@ extension CodexResumeWedgeCommitTests {
         XCTAssertNil(f.session.quietLedger.candidateStartKey(owner: owner))
     }
 
+    /// Provider output that reuses the closing item is dropped, so it has to be reported instead.
+    func testOutputHiddenBehindTheClosingItemStaysOrdinary() async throws {
+        let scope: [String: CodexJSONValue] = ["threadId": .string(Self.oldThreadID), "turnId": .string("progress-turn")]
+        func item(_ method: String, _ fields: [String: CodexJSONValue]) -> (String, [String: CodexJSONValue]) {
+            (method, scope.merging(["item": .object(fields.merging(["id": .string("answer")]) { value, _ in value })]) { _, value in value })
+        }
+        func started(_ text: String) -> (String, [String: CodexJSONValue]) {
+            item("item/started", ["type": .string("agentMessage"), "text": .string(text)])
+        }
+        func mirror(_ parts: String...) -> (String, [String: CodexJSONValue]) {
+            item("rawResponseItem/completed", [
+                "type": .string("message"), "role": .string("assistant"),
+                "content": .array(parts.map { .object(["type": .string("output_text"), "text": .string($0)]) })
+            ])
+        }
+        let tool: [String: CodexJSONValue] = [
+            "type": .string("mcpToolCall"), "server": .string("other"), "tool": .string("search"), "arguments": .object([:])
+        ]
+        let token = AgentQuietCheckInMode.token
+        let completion = item("item/completed", ["type": .string("agentMessage"), "text": .string(token)])
+        let cases: [(String, [(String, [String: CodexJSONValue])], String?)] = [
+            ("started-blank", [started(""), completion], nil),
+            ("started-token", [started(token), completion], nil),
+            ("started-text", [started("Investigating"), completion], "item/started"),
+            ("mirror-identical", [completion, mirror(token)], nil),
+            ("mirror-split", [completion, mirror("[rp:", "noop]")], nil),
+            ("mirror-differs", [completion, mirror("Work done")], "rawResponseItem/completed"),
+            ("mirror-extends", [completion, mirror(token, "Work done")], "rawResponseItem/completed"),
+            (
+                "tool-started", [completion, item("item/started", tool.merging(["status": .string("inProgress")]) { _, value in value })],
+                "item/started"
+            ),
+            (
+                "tool-completed", [completion, item("item/completed", tool.merging([
+                    "status": .string("completed"), "result": .object(["content": .array([])])
+                ]) { _, value in value })],
+                "item/completed"
+            ),
+            (
+                "legacy-tool-started", [completion, ("codex/event/mcp_tool_call_begin", scope.merging(["msg": .object([
+                    "call_id": .string("answer"),
+                    "invocation": .object(["server": .string("other"), "tool": .string("search"), "arguments": .object([:])])
+                ])]) { _, value in value })],
+                "codex/event/mcp_tool_call_begin"
+            )
+        ]
+        for (label, events, hidden) in cases {
+            let (f, controller, owner) = try await makeQuietToolProgressFixture()
+            defer { f.session.saveDebounceTask?.cancel() }
+            for (method, params) in events {
+                await controller.test_handleNotification(method: method, params: params)
+            }
+            await controller.shutdown()
+            var warnings: [String] = []
+            var texts: [String] = []
+            for await event in controller.events {
+                if case let .livenessActivity(activity) = event, activity.kind == .warning { warnings.append(activity.method) }
+                if case let .assistantCompleted(message) = event { texts.append(message.text) }
+                await f.coordinator.test_handleCodexNativeEvent(event, session: f.session, sourceController: controller)
+            }
+            XCTAssertEqual(texts, [token], label)
+            XCTAssertEqual(warnings, hidden.map { [$0] } ?? [], label)
+            XCTAssertEqual(f.session.quietLedger.hasOrdinaryOccurrence(owner: owner), hidden != nil, label)
+        }
+    }
+
     func testMalformedLegacyAssistantWithKnownItemPreservesOrdinaryEvidenceBeforeDeduplication() async throws {
         let (f, controller, owner) = try await makeQuietToolProgressFixture()
         defer { f.session.saveDebounceTask?.cancel() }

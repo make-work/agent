@@ -1101,7 +1101,7 @@ Everything else leaves an ordinary, visible turn:
 - any tool request, including a refused, unknown or hidden tool. `ServerNetworkManager` reports each
   request for the run before admission, and the provider stream reports its own tool events;
 - any other text, a repeated token, an empty reply, or streamed text that a later message replaces.
-  Text the transcript drops still counts;
+  Text the transcript drops still counts, and so does a tool call that reuses a finished item's ID;
 - a question, approval, error, stop, attachment, human message or second provider input; and
 - an event the provider adapter does not recognise.
 
@@ -1114,11 +1114,13 @@ and assistant text spelling the token. A `QuietWake` log line names the first ve
 Antigravity has two further conditions: the turn starts with a known empty tool inventory, and it
 finishes with `end_turn`. The ACP controller tracks open tools across warm prompts and load replay, and
 uncertainty lasts until a fresh session. Usage, session-info and other known telemetry updates are
-neutral, with or without `_meta`; an update that carries a tool field or cannot be normalized vetoes.
+neutral, with or without `_meta`. A malformed known field, a tool field, or an added field that carries
+text or an error vetoes.
 
 The quiet decision is made when an idle lane batch is first reserved. The prompt owner rechecks the
 provider, attempt, local opt-out and rendered attention at handoff, plus pending interactions for
-Antigravity and periodic Keep-alive. The seal checks pending interactions for every provider. A recheck
+Antigravity and periodic Keep-alive. The hook gate a Codex send holds for its own attempt is not pending
+work. The seal checks pending interactions for every provider. A recheck
 or a rebuilt batch can withdraw the instruction but never add it, and the owed update is still delivered.
 The rule depends on no tool advertisement, so a reconnect or warm transport handoff does not affect it.
 The reserved receipt still governs delivery.

@@ -219,13 +219,22 @@ package extension AgentTabSession {
     }
 
     var hasOwnPendingQuietInteraction: Bool {
+        hasPendingQuietRequest || hasActiveCodexHookGateOperation
+    }
+
+    /// The check a send makes while it still holds its own hook gate.
+    var hasPendingQuietInteractionBeforeDispatch: Bool {
+        hasPendingQuietRequest || hasCodexHookGateWorkBesidesOwnDispatch
+    }
+
+    private var hasPendingQuietRequest: Bool {
         let snapshot = AgentSessionLinkDeliveryReadiness.snapshot(
             session: self, endpointMatchesGrant: true, isClosing: false
         )
         return snapshot.hasWaitingPrompt || snapshot.hasPendingAskUser || snapshot.hasPendingUserInputRequest
             || snapshot.hasPendingApproval || snapshot.hasPendingPermissionsRequest
             || snapshot.hasPendingMCPElicitationRequest || snapshot.hasPendingApplyEditsReview
-            || snapshot.hasPendingWorktreeMergeReview || hasActiveCodexHookGateOperation
+            || snapshot.hasPendingWorktreeMergeReview
     }
 
     func noteAcceptedStream(_ result: AIStreamResult, owner: AgentRunOwnership) {
