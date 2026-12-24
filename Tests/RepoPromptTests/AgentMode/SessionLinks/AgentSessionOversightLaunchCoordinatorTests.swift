@@ -2232,6 +2232,37 @@ final class AgentSessionOversightLaunchCoordinatorTests: XCTestCase {
         })
     }
 
+    /// Automatic restoration waits while a saved session is open twice, but the user can still link
+    /// the copy they chose, and later passes leave that link alone.
+    func testLinkingByHandWorksWhileTheSavedLinkWaitsOnADuplicate() async throws {
+        try seedSavedPair()
+        let fixture = makeFixture()
+        fixture.host.topology = .incompleteLeftoversAbandoned(count: 2)
+        let observer = makeReadyCandidate(windowID: 1, sessionID: observerSessionID)
+        let target = makeReadyCandidate(windowID: 2, sessionID: targetSessionID)
+        let duplicate = makeReadyCandidate(windowID: 3, sessionID: targetSessionID)
+        replaceTopology(fixture, with: [observer, duplicate, target])
+        await fixture.bridge.bootstrapIntentStore(fixture.store)
+        await fixture.bridge.test_settleLaunchReconciliation()
+        XCTAssertEqual(fixture.bridge.test_launchEntryState(for: pair), .waiting)
+        let restoredAutomatically = await isRestored(fixture)
+        XCTAssertFalse(restoredAutomatically)
+
+        let outcome = await fixture.bridge.addMonitorLink(
+            observerEndpoint: observer.domainEndpoint,
+            targetEndpoint: target.domainEndpoint
+        )
+
+        guard case let .added(linkID, _) = outcome else {
+            return XCTFail("Expected linking by hand to succeed, got \(outcome)")
+        }
+        fixture.bridge.noteTopologyMayHaveChanged()
+        await fixture.bridge.test_settleLaunchReconciliation()
+        let inputs = await fixture.authority.projectionInputs(forEndpoint: observer.domainEndpoint)
+        XCTAssertEqual(inputs.outbound.items.map(\.linkID), [linkID], "the duplicate audit must not revoke it")
+        XCTAssertEqual(inputs.outboundTargetEndpoints[linkID], target.domainEndpoint)
+    }
+
     func testDuplicateNoticeHandlesDormantAndTransientDiscoveryBarriers() async throws {
         let base = try XCTUnwrap(directory)
         defer { directory = base }

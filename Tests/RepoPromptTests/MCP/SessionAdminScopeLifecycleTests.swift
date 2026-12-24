@@ -2478,13 +2478,20 @@ final class SessionAdminStructureTests: XCTestCase {
             laneCreator: UUID? = nil,
             live: Bool = true,
             state: DomainDelegationScopeTargetState = .idle,
-            worktrees: Set<String> = []
+            worktrees: Set<String> = [],
+            canPrepareWriter: Bool = false
         ) {
             sessions[id] = DelegationSessionProvenance(
                 sessionID: id, workspaceID: workspace, parentSessionID: parent, createdByOverseerSessionID: laneCreator,
                 organizationalParentID: org, delegationScopeID: scope, isLive: live, worktreeCount: worktrees.count,
-                boundWorktreeIDs: worktrees, runState: state
+                boundWorktreeIDs: worktrees, runState: state, canPrepareRuntimeWriter: canPrepareWriter
             )
+        }
+
+        /// Shown in two windows with agreeing saved identity and no writer yet.
+        func addReplicatedPreparable(_ id: UUID, parent: UUID?, org: UUID? = nil) {
+            add(id, parent: parent, org: org, canPrepareWriter: true)
+            resolutionStates[id] = .replicated
         }
 
         func provenance(for sessionID: UUID) -> DelegationSessionProvenance? {
@@ -3008,6 +3015,56 @@ final class SessionAdminStructureTests: XCTestCase {
         XCTAssertEqual(fixture.structure.added, [Pair(observer: overseer, target: a)])
     }
 
+    /// Admission accepts a session shown in two windows when its writer can still be prepared. The
+    /// check inside the Add applies the same rule, so it neither reports a false revocation nor stops
+    /// the targets after it.
+    func testLinkAcceptsAReplicatedPreparableTargetAndContinuesTheBatch() async throws {
+        let fixture = Fixture()
+        let overseer = UUID(), replicated = UUID(), ordinary = UUID()
+        fixture.provenance.add(overseer, parent: nil)
+        fixture.provenance.addReplicatedPreparable(replicated, parent: overseer)
+        fixture.provenance.add(ordinary, parent: overseer)
+        try fixture.grant(overseer)
+
+        let reply = try await fixture.value(.adminLink, caller: overseer, targets: [replicated, ordinary])
+
+        XCTAssertEqual(items(reply)[replicated.uuidString]?["result"], .string("linked"))
+        XCTAssertEqual(items(reply)[ordinary.uuidString]?["result"], .string("linked"))
+        XCTAssertEqual(fixture.structure.added, [
+            Pair(observer: overseer, target: replicated), Pair(observer: overseer, target: ordinary)
+        ])
+    }
+
+    /// The wider owner rule never outlives authority: a real revocation or a target leaving the scope
+    /// during the Add still refuses it and every target after it.
+    func testLinkToAReplicatedPreparableTargetStillStopsWhenAuthorityEnds() async throws {
+        for revokeScope in [true, false] {
+            let fixture = Fixture()
+            let overseer = UUID(), replicated = UUID(), ordinary = UUID(), outside = UUID()
+            fixture.provenance.add(overseer, parent: nil)
+            fixture.provenance.addReplicatedPreparable(replicated, parent: overseer)
+            fixture.provenance.add(ordinary, parent: overseer)
+            fixture.provenance.add(outside, parent: nil)
+            let scope = try fixture.grant(overseer)
+            var addAttempts = 0
+            fixture.structure.onAddLink = {
+                addAttempts += 1
+                if revokeScope {
+                    fixture.runtime.revoke(scopeID: scope.id)
+                } else {
+                    fixture.provenance.addReplicatedPreparable(replicated, parent: overseer, org: outside)
+                }
+            }
+
+            let reply = try await fixture.value(.adminLink, caller: overseer, targets: [replicated, ordinary])
+
+            XCTAssertEqual(items(reply)[replicated.uuidString]?["code"], .string("scope_revoked"))
+            XCTAssertEqual(items(reply)[ordinary.uuidString]?["code"], .string("scope_revoked"))
+            XCTAssertEqual(addAttempts, 1, "the batch stops, revokeScope=\(revokeScope)")
+            XCTAssertTrue(fixture.structure.added.isEmpty)
+        }
+    }
+
     // MARK: - Re-parent and adopt (S9)
 
     func testReparentMovesOnlyOrganizationalPlacementWithinTheScope() async throws {
@@ -3418,6 +3475,32 @@ final class SessionAdminStructureTests: XCTestCase {
             XCTAssertTrue(fixture.structure.forkCalls.isEmpty)
             XCTAssertTrue(fixture.structure.placements.isEmpty)
             XCTAssertNil(fixture.provenance.sessions[fixture.structure.nextFork])
+        }
+    }
+
+    func testForkAcceptsAReplicatedPreparableSourceOnlyWhileTheScopeIsLive() async throws {
+        for revokeScope in [false, true] {
+            let fixture = Fixture()
+            let overseer = UUID(), source = UUID()
+            fixture.provenance.add(overseer, parent: nil)
+            fixture.provenance.addReplicatedPreparable(source, parent: overseer)
+            let scope = try fixture.grant(overseer)
+            if revokeScope {
+                fixture.structure.onForkPreparation = { fixture.runtime.revoke(scopeID: scope.id) }
+            }
+
+            let result = try await fixture.value(.adminFork, caller: overseer, targets: [source], key: "fork-replicated")
+
+            if revokeScope {
+                XCTAssertEqual(items(result)[source.uuidString]?["code"], .string("scope_revoked"))
+                XCTAssertTrue(fixture.structure.forkCalls.isEmpty)
+                XCTAssertTrue(fixture.structure.placements.isEmpty)
+            } else {
+                XCTAssertEqual(result["forked_session_id"], .string(fixture.structure.nextFork.uuidString))
+                XCTAssertEqual(result["joined_scope"], .bool(true))
+                XCTAssertEqual(fixture.structure.forkCalls, [source])
+                XCTAssertEqual(fixture.structure.placements.single?.scope, scope.id)
+            }
         }
     }
 

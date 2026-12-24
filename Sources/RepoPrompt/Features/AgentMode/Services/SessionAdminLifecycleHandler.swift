@@ -205,7 +205,7 @@ final class SessionAdminLifecycleHandler: AgentSessionAdministrationOperationHan
         var creationFailure: SessionAdminPartialForkError?
         do {
             forked = try await host.fork(sessionID: source, upToItemID: upToItemID) {
-                context.isStillAuthorized(lease, scope: batch.scope)
+                context.isStillAuthorized(lease, scope: batch.scope, operation: .adminFork)
             }
         } catch SessionAdminHostError.authorityEnded {
             return SessionAdminReply.batch(op: "fork", items: [.revoked(source)])
@@ -222,7 +222,7 @@ final class SessionAdminLifecycleHandler: AgentSessionAdministrationOperationHan
         recordForkReceipt(receipt, key: ledgerKey)
         // The fork exists either way; only joining the scope needs live authority. An incomplete
         // first save cannot become a normal joined-scope success merely because placement can run.
-        if creationFailure == nil, context.isStillAuthorized(lease, scope: batch.scope),
+        if creationFailure == nil, context.isStillAuthorized(lease, scope: batch.scope, operation: .adminFork),
            context.isPlacedMember(caller, ofChainFrom: batch.scope)
         {
             do {
