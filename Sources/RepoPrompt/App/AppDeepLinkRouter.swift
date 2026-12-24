@@ -598,7 +598,9 @@ final class AppDeepLinkRouter {
                     validatedWorkspace: workspace, canReadRunningTranscript: true
                 )
                 // A settled chat can start moving into its selected tab before the route reports success.
-                guard showing(window), result == .routed || window.promptManager.activeComposeTabID == tabID else { return }
+                let selected = window.promptManager.activeComposeTabID == tabID
+                    && window.workspaceManager.activeAgentSessionID(forTabID: tabID, inWorkspaceID: id) == sessionID
+                guard showing(window), result == .routed || selected else { return }
                 raise(window)
                 return
             }

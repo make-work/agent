@@ -1209,7 +1209,15 @@ import XCTest
             }
         }
 
-        private func verifyTablessSessionReachesIndependentHost(isStashed: Bool, isRunning: Bool, isMinimized: Bool) async throws {
+        func testLinkDoesNotRaiseTheWindowWhenItsTabStartsShowingAnotherChat() async throws {
+            try await verifyTablessSessionReachesIndependentHost(
+                isStashed: false, isRunning: true, isMinimized: false, replacesSession: true
+            )
+        }
+
+        private func verifyTablessSessionReachesIndependentHost(
+            isStashed: Bool, isRunning: Bool, isMinimized: Bool, replacesSession: Bool = false
+        ) async throws {
             let label = "stashed: \(isStashed), running: \(isRunning), minimized: \(isMinimized)"
             let sessionID = UUID()
             let selected = ComposeTabState(name: "Selected")
@@ -1271,8 +1279,28 @@ import XCTest
                     XCTAssertTrue(manager.hasPreparedRuntime(sessionID), label)
                     let router = AppDeepLinkRouter(windowStatesManager: registry, workspaceStore: f.runtime.workspaceStore)
                     let url = try XCTUnwrap(URL(string: "repoprompt-ce://agent/session?workspace_id=\(active.id)&session_id=\(sessionID)"))
+                    let index = try XCTUnwrap(window.workspaceManager.workspaces.firstIndex { $0.id == active.id })
+                    let resolver = vm.ui.sharedSession.resolveActions
+                    defer { vm.ui.sharedSession.resolveActions = resolver }
+                    var frontsWhenReplaced: Int?
+                    if replacesSession {
+                        // The route's last check runs once the tab is selected. Swap the tab's chat there.
+                        vm.ui.sharedSession.resolveActions = { _, tabID in
+                            if frontsWhenReplaced == nil, window.promptManager.activeComposeTabID == tabID {
+                                frontsWhenReplaced = native.fronts
+                                window.workspaceManager.workspaces[index].composeTabs[1].activeAgentSessionID = UUID()
+                            }
+                            return nil
+                        }
+                    }
                     await router.route(url: url)
 
+                    if replacesSession {
+                        window.workspaceManager.workspaces[index].composeTabs[1].activeAgentSessionID = sessionID
+                        XCTAssertEqual(window.promptManager.activeComposeTabID, tab.id)
+                        XCTAssertEqual(native.fronts, try XCTUnwrap(frontsWhenReplaced), "Another chat's tab must not raise the window")
+                        return
+                    }
                     XCTAssertGreaterThan(native.fronts, 0, label)
                     XCTAssertFalse(native.isMiniaturized, label)
                     if isRunning {
