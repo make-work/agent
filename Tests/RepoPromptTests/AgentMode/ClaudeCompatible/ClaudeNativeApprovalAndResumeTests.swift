@@ -4522,6 +4522,10 @@ final class ClaudeNativeProviderTurnLifecycleTests: XCTestCase {
 
     /// The running process cannot take either change. Both used to refuse every message until the turn ended.
     func testMidTurnMessageIsDeliveredWhileMoreAccessWaitsForTheNextLaunch() async throws {
+        // The process must launch with Bash off, which is not the default in every product.
+        let savedBash = ClaudeAgentToolPreferences.bashToolEnabled()
+        ClaudeAgentToolPreferences.setBashToolEnabled(false)
+        defer { ClaudeAgentToolPreferences.setBashToolEnabled(savedBash) }
         for turnsShellOn in [false, true] {
             let (h, session, controller, hostA) = try await startCooperativeSpyRun(
                 cooperative: true, replacement: MonitorFakeNativeController()
