@@ -990,24 +990,22 @@ import RepoPromptAgentRuntime
         }
 
         func testDirectCallerCancellationKeepsCompleteDiscovery() async throws {
-            for generation: UInt64? in [nil, 0] {
-                let fixture = try SkillScanFixture()
-                defer { fixture.remove() }
-                let catalog = fixture.catalog()
-                var caller: Task<Void, Never>?
-                catalog.test_beforeSecondRoot = { @MainActor in
-                    caller?.cancel()
-                }
-                caller = Task {
-                    await catalog.refresh(workspacePaths: [fixture.workspace.path], agentKind: .claudeCode, generation: generation)
-                }
-                let task = try XCTUnwrap(caller)
-                await task.value
-                catalog.test_beforeSecondRoot = nil
-                XCTAssertTrue(task.isCancelled)
-                XCTAssertEqual(catalog.suggestions(prefix: "", limit: 100), fixture.expected())
-                XCTAssertEqual(fixture.manager.counts.roots, 8)
+            let fixture = try SkillScanFixture()
+            defer { fixture.remove() }
+            let catalog = fixture.catalog()
+            var caller: Task<Void, Never>?
+            catalog.test_beforeSecondRoot = { @MainActor in
+                caller?.cancel()
             }
+            caller = Task {
+                await catalog.refresh(workspacePaths: [fixture.workspace.path], agentKind: .claudeCode)
+            }
+            let task = try XCTUnwrap(caller)
+            await task.value
+            catalog.test_beforeSecondRoot = nil
+            XCTAssertTrue(task.isCancelled)
+            XCTAssertEqual(catalog.suggestions(prefix: "", limit: 100), fixture.expected())
+            XCTAssertEqual(fixture.manager.counts.roots, 8)
         }
     }
 

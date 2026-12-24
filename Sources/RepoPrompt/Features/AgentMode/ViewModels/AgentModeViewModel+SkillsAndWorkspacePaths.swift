@@ -279,7 +279,7 @@ extension AgentModeViewModel {
         }
     }
 
-    func refreshSkillCatalog(force: Bool, agentKind: AgentProviderKind? = nil, shouldPublish: @MainActor () -> Bool = { true }) async {
+    private func refreshSkillCatalog(force: Bool, agentKind: AgentProviderKind? = nil, shouldPublish: @MainActor () -> Bool = { true }) async {
         let paths = currentWorkspacePaths()
         let agent = agentKind ?? activeSession?.selectedAgent ?? selectedAgent
         if force {
@@ -287,6 +287,16 @@ extension AgentModeViewModel {
             return
         }
         await skillCatalog.refreshIfNeeded(workspacePaths: paths, agentKind: agent, shouldPublish: shouldPublish)
+    }
+
+    /// Rescans unless another holder of the entry already has. The scan may finish after this window
+    /// has moved to another project or provider, and must not bring the previous skills back.
+    func refreshSkillCatalogAfterFileChange() async {
+        let paths = currentWorkspacePaths()
+        let agent = activeSession?.selectedAgent ?? selectedAgent
+        await skillCatalog.refreshIfNeeded(workspacePaths: paths, agentKind: agent, shouldPublish: {
+            currentWorkspacePaths() == paths && (activeSession?.selectedAgent ?? selectedAgent) == agent
+        })
     }
 
     func scheduleInitialSkillCatalogRefresh() {

@@ -591,8 +591,7 @@ extension AgentModeViewModel {
                 skillCatalogRefreshDebounceTask = Task { @MainActor [weak self] in
                     do {
                         try await Task.sleep(nanoseconds: 300_000_000)
-                        // Windows that share an entry share this scan too.
-                        await self?.refreshSkillCatalog(force: false)
+                        await self?.refreshSkillCatalogAfterFileChange()
                     } catch {
                         // Cancellation is expected while coalescing bursts of file-system deltas.
                     }

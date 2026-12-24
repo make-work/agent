@@ -238,12 +238,7 @@ final class AgentFileTagWorktreeResolutionTests: XCTestCase {
         let windows = (0 ..< 2).map { _ in
             let catalog = AgentSkillCatalog(sharing: entries)
             catalog.test_beforeSecondRoot = { await gate.wait() }
-            return AgentModeViewModel(
-                testWorkspacePath: root.path,
-                skillCatalog: catalog,
-                codexControllerFactory: { _, _, _, _, _, _ in preconditionFailure("Skill lookup must not start Codex") },
-                headlessProviderFactory: { _, _ in UnsupportedHeadlessAgentProvider(reason: "shared skill scan test") }
-            )
+            return makeSkillWindow(root: root, catalog: catalog)
         }
         addTeardownBlock { @MainActor in
             for window in windows {
@@ -260,6 +255,71 @@ final class AgentFileTagWorktreeResolutionTests: XCTestCase {
             XCTAssertEqual(names, ["review"])
         }
         XCTAssertEqual(counter.scans(of: root.appendingPathComponent(".agents/skills")), 1)
+    }
+
+    @MainActor
+    func testFileChangeScanDoesNotReturnWindowToItsPreviousProvider() async throws {
+        let root = try makeTemporaryRoot(name: "LateFileChangeScan")
+        try write("Claude instructions", to: root.appendingPathComponent(".claude/skills/claude-only/SKILL.md"))
+        try write("Review instructions", to: root.appendingPathComponent(".agents/skills/review/SKILL.md"))
+        let catalog = AgentSkillCatalog(homeDirectoryURL: root.appendingPathComponent("home"))
+        let window = makeSkillWindow(root: root, catalog: catalog)
+        addTeardownBlock { await window.test_retireAndCancelFixture() }
+        let session = AgentTabSession(tabID: UUID())
+        session.selectedAgent = .claudeCode
+        window.test_installLiveSession(session)
+        window.test_setCurrentTabIDOverride(session.tabID)
+        _ = await window.slashSkillSuggestions(for: "review")
+        XCTAssertNotNil(catalog.resolve(name: "claude-only"))
+
+        let gate = AgentFileTagTestAsyncGate()
+        catalog.test_beforeSecondRoot = { await gate.wait() }
+        catalog.markDirty(folder: root.path)
+        let late = Task { await window.refreshSkillCatalogAfterFileChange() }
+        addTeardownBlock {
+            await gate.open()
+            await late.value
+        }
+        await gate.waitUntilEntered()
+        catalog.test_beforeSecondRoot = nil
+        session.selectedAgent = .cursor
+        _ = await window.slashSkillSuggestions(for: "review")
+        XCTAssertNotNil(catalog.resolve(name: "review"))
+        XCTAssertNil(catalog.resolve(name: "claude-only"))
+
+        await gate.open()
+        await late.value
+        XCTAssertNil(catalog.resolve(name: "claude-only"), "The late scan must not bring back the previous provider's skills")
+        XCTAssertNotNil(catalog.resolve(name: "review"))
+    }
+
+    @MainActor
+    func testFolderChangeDuringScanCausesOneMoreScan() async throws {
+        let root = try makeTemporaryRoot(name: "ChangeDuringSkillScan")
+        let skill = root.appendingPathComponent(".agents/skills/review/SKILL.md")
+        try write("Old instructions", to: skill)
+        let counter = SkillFolderScanCounter()
+        let catalog = AgentSkillCatalog(fileManager: counter, homeDirectoryURL: root.appendingPathComponent("home"))
+        // The scan has already read the old skill when it stops before its second folder.
+        let gate = AgentFileTagTestAsyncGate()
+        catalog.test_beforeSecondRoot = { await gate.wait() }
+        let loading = Task { await catalog.refreshIfNeeded(workspacePaths: [root.path], agentKind: .openCode) }
+        addTeardownBlock {
+            await gate.open()
+            await loading.value
+        }
+        await gate.waitUntilEntered()
+        try write("New instructions", to: skill)
+        catalog.markDirty(folder: root.path)
+        await gate.open()
+        await loading.value
+        XCTAssertEqual(catalog.resolve(name: "review")?.template, "Old instructions")
+
+        for _ in 0 ..< 2 {
+            await catalog.refreshIfNeeded(workspacePaths: [root.path], agentKind: .openCode)
+            XCTAssertEqual(catalog.resolve(name: "review")?.template, "New instructions")
+        }
+        XCTAssertEqual(counter.scans(of: root.appendingPathComponent(".agents/skills")), 2)
     }
 
     @MainActor
@@ -356,9 +416,10 @@ final class AgentFileTagWorktreeResolutionTests: XCTestCase {
     @MainActor
     func testNewerRefreshDoesNotCutShortAScanAnotherWindowJoined() async throws {
         let root = try makeTemporaryRoot(name: "JoinedSkillScan")
-        // A cancelled scan stops before its second folder, which is where this command lives.
+        try write("Review instructions", to: root.appendingPathComponent(".agents/skills/review/SKILL.md"))
         try write("Ship instructions", to: root.appendingPathComponent(".agents/slash/ship.md"))
-        let entries = AgentSkillCatalog.Entries(homeDirectoryURL: root.appendingPathComponent("home"))
+        let counter = SkillFolderScanCounter()
+        let entries = AgentSkillCatalog.Entries(fileManager: counter, homeDirectoryURL: root.appendingPathComponent("home"))
         let refreshing = AgentSkillCatalog(sharing: entries)
         let joining = AgentSkillCatalog(sharing: entries)
         let gate = AgentFileTagTestAsyncGate()
@@ -366,14 +427,23 @@ final class AgentFileTagWorktreeResolutionTests: XCTestCase {
         refreshing.test_beforeSecondRoot = { await gate.wait() }
         refreshing.scheduleRefresh(workspacePaths: [root.path], agentKind: .openCode)
         await gate.waitUntilEntered()
-        let joined = Task { await joining.refreshIfNeeded(workspacePaths: [root.path], agentKind: .openCode) }
-        await Task.yield()
+        // The lookup joins the scan before it first suspends, so seeing the flag means it has joined.
+        var hasJoined = false
+        let joined = Task { @MainActor in
+            hasJoined = true
+            await joining.refreshIfNeeded(workspacePaths: [root.path], agentKind: .openCode)
+        }
+        try await AsyncTestWait.waitUntil("the second window joined the scan") { hasJoined }
         refreshing.scheduleRefresh(workspacePaths: [root.path], agentKind: .openCode)
         await gate.open()
         await joined.value
         await refreshing.test_scheduledRefreshTask?.value
         XCTAssertNotNil(joining.resolve(name: "ship"))
         XCTAssertNotNil(refreshing.resolve(name: "ship"))
+        XCTAssertEqual(
+            counter.scans(of: root.appendingPathComponent(".agents/skills")), 1,
+            "Cutting the joined scan short would have started a replacement"
+        )
     }
 
     @MainActor
@@ -1031,6 +1101,16 @@ final class AgentFileTagWorktreeResolutionTests: XCTestCase {
 
     private func makeTemporaryRoot(name: String) throws -> URL {
         try makeTestDirectory(name: name)
+    }
+
+    @MainActor
+    private func makeSkillWindow(root: URL, catalog: AgentSkillCatalog) -> AgentModeViewModel {
+        AgentModeViewModel(
+            testWorkspacePath: root.path,
+            skillCatalog: catalog,
+            codexControllerFactory: { _, _, _, _, _, _ in preconditionFailure("Skill lookup must not start Codex") },
+            headlessProviderFactory: { _, _ in UnsupportedHeadlessAgentProvider(reason: "skill lookup test") }
+        )
     }
 
     private func makeSameNamedRootFixture() throws -> (base: URL, firstRoot: URL, secondRoot: URL) {

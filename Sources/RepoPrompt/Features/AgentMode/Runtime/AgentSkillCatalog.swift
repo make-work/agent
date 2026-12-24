@@ -142,7 +142,6 @@ final class AgentSkillCatalog {
     /// Holding the entry keeps it alive for as long as this catalog needs it.
     private var current: Entry?
     private var refreshTask: Task<Void, Never>?
-    private var refreshGeneration: UInt64 = 0
     private var scheduledScan: Scan?
 
     init(sharing entries: Entries) {
@@ -267,29 +266,24 @@ final class AgentSkillCatalog {
     func scheduleRefresh(workspacePaths: [String], agentKind: AgentProviderKind) {
         let key = Self.entryKey(workspacePaths: workspacePaths, agentKind: agentKind)
         refreshTask?.cancel()
-        refreshGeneration &+= 1
-        // Only a newer generation authorizes canceling a scan, and only when nobody else waits for it.
+        // Stop the superseded scan early, unless another window or chat is waiting for it too.
         if let scheduledScan, scheduledScan.waiters == 1 {
             scheduledScan.task.cancel()
         }
         scheduledScan = nil
-        let generation = refreshGeneration
         refreshTask = Task { @MainActor [weak self] in
-            guard let self else { return }
-            await load(key, joiningRunningScan: current?.key != key, generation: generation)
-            if refreshGeneration == generation {
+            guard let self, !Task.isCancelled else { return }
+            await load(key, joiningRunningScan: current?.key != key, isScheduled: true) { !Task.isCancelled }
+            if !Task.isCancelled {
                 refreshTask = nil
             }
         }
     }
 
-    /// Perform a full skill rescan.
-    ///
-    /// When `generation` is supplied, this catalog only switches to the result if no newer
-    /// refresh has been requested in the meantime. Switching also requires `shouldPublish()`.
-    func refresh(workspacePaths: [String], agentKind: AgentProviderKind, generation: UInt64? = nil, shouldPublish: @MainActor () -> Bool = { true }) async {
+    /// Perform a full skill rescan. This catalog switches to the result only if `shouldPublish()` allows it.
+    func refresh(workspacePaths: [String], agentKind: AgentProviderKind, shouldPublish: @MainActor () -> Bool = { true }) async {
         let key = Self.entryKey(workspacePaths: workspacePaths, agentKind: agentKind)
-        await load(key, joiningRunningScan: false, generation: generation, shouldPublish: shouldPublish)
+        await load(key, joiningRunningScan: false, shouldPublish: shouldPublish)
     }
 
     /// Mark skills dirty so the next `refreshIfNeeded` call triggers a re-scan.
@@ -323,13 +317,12 @@ final class AgentSkillCatalog {
     private func load(
         _ key: EntryKey,
         joiningRunningScan: Bool,
-        generation: UInt64? = nil,
-        shouldPublish: @MainActor () -> Bool = { true }
+        isScheduled: Bool = false,
+        shouldPublish: @MainActor () -> Bool
     ) async {
-        if let generation, generation != refreshGeneration { return }
         let entry = entries.entry(for: key)
         let scan = entry.scan(joiningRunning: joiningRunningScan) { startDiscovery(key) }
-        if generation != nil {
+        if isScheduled {
             scheduledScan = scan
         }
         await entry.finish(scan)
@@ -340,10 +333,7 @@ final class AgentSkillCatalog {
         #if DEBUG
             await test_beforePublish?()
         #endif
-        // Check both guards after the last suspension.
-        if let generation, generation != refreshGeneration {
-            return
-        }
+        // Check after the last suspension.
         guard shouldPublish() else { return }
         current = entry
     }
