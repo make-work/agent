@@ -5,11 +5,19 @@ import RepoPromptInstrumentation
 @MainActor
 final class AgentComposerUIStore: ObservableObject {
     var perfRecorder: any AgentModePerfRecording = NoopAgentModePerfRecorder()
+    var screenUpdates = AgentWindowScreenUpdates()
+    /// Declared here so that `@Published` doesn't redraw by itself; its own publishers stay immediate.
+    nonisolated(unsafe) let objectWillChange = ObservableObjectPublisher()
     @Published private(set) var props: AgentComposerProps
     @Published private(set) var revision: UInt64 = 0
     /// Presentation only: admission continues to belong to activeComposerSubmitAttempt.
-    @Published var isConfiguring = false
-    @Published var pendingSubmissions: [UUID: AgentComposerPendingSubmission] = [:]
+    @Published var isConfiguring = false {
+        willSet { objectWillChange.send() }
+    }
+
+    @Published var pendingSubmissions: [UUID: AgentComposerPendingSubmission] = [:] {
+        willSet { objectWillChange.send() }
+    }
 
     init(props: AgentComposerProps = .empty) {
         self.props = props
@@ -27,6 +35,7 @@ final class AgentComposerUIStore: ObservableObject {
             #endif
             return
         }
+        screenUpdates.redraw(objectWillChange)
         props = nextProps
         revision &+= 1
         #if DEBUG

@@ -38,9 +38,22 @@ final class AgentRunningSessionTranscript: ObservableObject, Identifiable {
     let id = UUID()
     let writerIdentity: AgentSessionRuntimeStore.WriterIdentity
     let title: String
-    @Published private(set) var isLoading = false
-    @Published private(set) var isDetached = false
-    @Published private(set) var snapshot: Snapshot?
+    /// The window that shows this transcript. Without one, every change redraws at once.
+    private let screenUpdates: AgentWindowScreenUpdates
+    /// Declared here so that `@Published` doesn't redraw by itself; its own publishers stay immediate.
+    nonisolated(unsafe) let objectWillChange = ObservableObjectPublisher()
+    @Published private(set) var isLoading = false {
+        willSet { screenUpdates.redraw(objectWillChange) }
+    }
+
+    @Published private(set) var isDetached = false {
+        willSet { screenUpdates.redraw(objectWillChange) }
+    }
+
+    @Published private(set) var snapshot: Snapshot? {
+        willSet { screenUpdates.redraw(objectWillChange) }
+    }
+
     var onSnapshotUpdated: (@MainActor (Snapshot) -> Void)?
     var onWriterReleased: (@MainActor () -> Void)?
     private var observation: AnyCancellable?
@@ -48,11 +61,12 @@ final class AgentRunningSessionTranscript: ObservableObject, Identifiable {
     private var carrier: AnyCancellable?
 
     init(
-        writer: AgentSessionRuntimeStore.Writer, title: String,
+        writer: AgentSessionRuntimeStore.Writer, title: String, screenUpdates: AgentWindowScreenUpdates? = nil,
         carrierChanges: AnyPublisher<Void, Never>? = nil, selectionIsCurrent: (@MainActor () -> Bool)? = nil
     ) {
         writerIdentity = writer.identity
         self.title = title
+        self.screenUpdates = screenUpdates ?? AgentWindowScreenUpdates()
         isDetached = writer.hasDetachedCanonicalHost
         refresh(writer, requiresAuthority: selectionIsCurrent != nil)
         let identity = writer.identity
@@ -70,6 +84,7 @@ final class AgentRunningSessionTranscript: ObservableObject, Identifiable {
         observation = writer.scope.presentation.transcriptChanges(for: writer.session)
             .merge(with: membership)
             .throttle(for: .milliseconds(120), scheduler: DispatchQueue.main, latest: true)
+            .merge(with: self.screenUpdates.shown)
             .sink { [weak self, weak scope = writer.scope, weak session = writer.session] _ in
                 guard let self else { return }
                 // A host that is shutting down still owns the writer. Keep observing until it is
@@ -116,6 +131,9 @@ final class AgentRunningSessionTranscript: ObservableObject, Identifiable {
             return
         }
         if isLoading { isLoading = false }
+        // A hidden window builds the rows of a run once, when it is shown. The end of a run can't
+        // wait, because it can hand the chat over to this window.
+        if screenUpdates.isWindowHidden, snapshot != nil, session.runState.isActive { return }
         let updated = Self.makeSnapshot(writer)
         if snapshot != updated { snapshot = updated }
         // The preparation gate can open without changing any displayed values.
@@ -127,6 +145,7 @@ final class AgentRunningSessionTranscript: ObservableObject, Identifiable {
         guard let pending, case let .askUser(displayed)? = snapshot?.pendingInteraction,
               displayed.interaction.id == pending.interaction.id, displayed != pending else { return }
         snapshot?.pendingInteraction = .askUser(pending)
+        screenUpdates.redrawNow(objectWillChange)
     }
 
     private static func makeSnapshot(_ writer: AgentSessionRuntimeStore.Writer) -> Snapshot {
@@ -249,7 +268,7 @@ extension AgentSessionRuntimeStore.Scope {
     /// A window already presenting this writer can use its ordinary chat view, even mid-run.
     /// Read access to a different runtime requires the exact saved carrier, never just its tab title.
     func runningSessionTranscript(
-        workspaceID: UUID, tabID: UUID, sessionID: UUID, title: String?
+        workspaceID: UUID, tabID: UUID, sessionID: UUID, title: String?, screenUpdates: AgentWindowScreenUpdates? = nil
     ) -> AgentRunningSessionTranscript? {
         guard case let .unique(writer) = resolveWriter(workspaceID: workspaceID, sessionID: sessionID),
               writer.scope !== self, writer.session.tabID == tabID, writer.session.runState.isActive,
@@ -257,6 +276,6 @@ extension AgentSessionRuntimeStore.Scope {
               !AgentSessionDeletionRegistry.shared.blocksNewOversight(sessionID: sessionID)
         else { return nil }
         let displayName = title ?? writer.scope.persistence.composition?.displayName(tabID) ?? "Agent Session"
-        return AgentRunningSessionTranscript(writer: writer, title: displayName)
+        return AgentRunningSessionTranscript(writer: writer, title: displayName, screenUpdates: screenUpdates)
     }
 }

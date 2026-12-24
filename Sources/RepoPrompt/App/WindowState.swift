@@ -435,6 +435,8 @@ class WindowState: ObservableObject {
             AgentSessionLinkRuntimeBridge.shared.noteOversightWindowClosing(windowID: windowID)
         }
         isClosing = true
+        // Runs a waiting refresh while this window still has its sessions.
+        agentModeViewModel.ui.screenUpdates.attach(to: nil)
         operatorPresence.clear()
         windowStatesManager?.scheduleMCPApprovalHostUpdate()
         if !manager.isTerminating, preservingOversightIntent, !isRequestingWorkspaceDeletionClose,
@@ -1010,6 +1012,7 @@ class WindowState: ObservableObject {
 
     func setIsPresentationVisible(_ visible: Bool) {
         isPresentationVisible = visible
+        agentModeViewModel.ui.screenUpdates.setVisible(visible)
     }
 
     func setDisplayedWindowTitle(_ title: String) {

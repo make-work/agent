@@ -313,6 +313,8 @@ struct AgentSidebarCollapseAllControl: View {
     }
 
     private func toggleAllThreads() {
+        // A thread that just became foldable may still be waiting to be compared.
+        agentModeVM.ui.screenUpdates.finish(.sidebarRows)
         let tabs = promptManager.currentComposeTabs
         let currentTabID = promptManager.activeComposeTabID
         withAnimation(.easeInOut(duration: 0.15)) {

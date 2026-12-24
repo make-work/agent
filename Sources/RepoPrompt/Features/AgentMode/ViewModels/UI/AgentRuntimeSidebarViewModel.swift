@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
@@ -87,7 +88,12 @@ final class AgentRuntimeSidebarViewModel: ObservableObject {
         }
     }
 
-    @Published private(set) var snapshot: ContextSnapshot = .init()
+    var screenUpdates = AgentWindowScreenUpdates()
+    /// Declared here so that `@Published` doesn't redraw by itself; its own publishers stay immediate.
+    nonisolated(unsafe) let objectWillChange = ObservableObjectPublisher()
+    @Published private(set) var snapshot: ContextSnapshot = .init() {
+        willSet { screenUpdates.redraw(objectWillChange) }
+    }
 
     private struct SelectionToolMetrics: Equatable {
         let fileCount: Int

@@ -1,0 +1,110 @@
+import AppKit
+import Combine
+
+/// Makes many changes between two display refreshes cost one window one redraw.
+///
+/// Stores keep their newest value at once. Only the signal that makes SwiftUI redraw waits here,
+/// together with the work that prepares what the views show. In a hidden window both wait until it
+/// is shown. Without a window nothing waits.
+@MainActor
+final class AgentWindowScreenUpdates: NSObject {
+    /// In the order they run, because refreshing the chat can change sidebar rows.
+    enum Refresh: CaseIterable {
+        case chat, sidebarRows
+    }
+
+    /// Sent when the window is shown, before it redraws, so work skipped while it was hidden can catch up.
+    let shown = PassthroughSubject<Void, Never>()
+    private var waitingSignals: [ObjectIdentifier: ObservableObjectPublisher] = [:]
+    private var waitingRefreshes: [Refresh: () -> Void] = [:]
+    private weak var window: NSWindow?
+    private var displayLink: CADisplayLink?
+    private var isVisible = true
+
+    var hasWindow: Bool {
+        displayLink != nil
+    }
+
+    var isWindowHidden: Bool {
+        hasWindow && !isVisible
+    }
+
+    /// The display link keeps this object alive until the window is detached.
+    func attach(to window: NSWindow?) {
+        if let window, window === self.window { return }
+        displayLink?.invalidate()
+        displayLink = nil
+        self.window = window
+        guard let window else {
+            run()
+            return
+        }
+        let link = window.displayLink(target: self, selector: #selector(displayWillRefresh))
+        link.isPaused = true
+        link.add(to: .main, forMode: .common)
+        displayLink = link
+        resumeIfNeeded()
+    }
+
+    func setVisible(_ visible: Bool) {
+        isVisible = visible
+        guard visible else {
+            displayLink?.isPaused = true
+            return
+        }
+        shown.send()
+        run()
+    }
+
+    func redraw(_ signal: ObservableObjectPublisher) {
+        guard hasWindow else {
+            signal.send()
+            return
+        }
+        waitingSignals[ObjectIdentifier(signal)] = signal
+        resumeIfNeeded()
+    }
+
+    /// Sends a waiting redraw now, for a change that shows what the user is typing.
+    func redrawNow(_ signal: ObservableObjectPublisher) {
+        waitingSignals.removeValue(forKey: ObjectIdentifier(signal))?.send()
+    }
+
+    /// Replaces a waiting refresh of the same kind, so callers keep their own record of what is due.
+    func request(_ kind: Refresh, _ refresh: @escaping () -> Void) {
+        guard hasWindow else {
+            refresh()
+            return
+        }
+        waitingRefreshes[kind] = refresh
+        resumeIfNeeded()
+    }
+
+    /// Runs a waiting refresh now, for code that reads its result.
+    func finish(_ kind: Refresh) {
+        waitingRefreshes.removeValue(forKey: kind)?()
+    }
+
+    /// Refreshes first, so the stores they change are redrawn in the same pass.
+    func run() {
+        for kind in Refresh.allCases {
+            finish(kind)
+        }
+        let signals = waitingSignals.values
+        waitingSignals = [:]
+        for signal in signals {
+            signal.send()
+        }
+        displayLink?.isPaused = true
+        resumeIfNeeded()
+    }
+
+    private func resumeIfNeeded() {
+        guard isVisible, !waitingRefreshes.isEmpty || !waitingSignals.isEmpty else { return }
+        displayLink?.isPaused = false
+    }
+
+    @objc private func displayWillRefresh(_: CADisplayLink) {
+        run()
+    }
+}

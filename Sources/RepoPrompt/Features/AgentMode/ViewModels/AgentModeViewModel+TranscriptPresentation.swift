@@ -743,7 +743,8 @@ extension AgentModeViewModel {
             observeSidebarRunStateTransition(for: session)
         }
         if urgent {
-            flushPendingUIRefresh(cancelScheduled: true)
+            uiRefreshTask?.cancel()
+            refreshUIAtNextDisplay()
             return
         }
         scheduleUIRefreshFlushIfNeeded()
@@ -809,21 +810,50 @@ extension AgentModeViewModel {
                 return
             }
             guard !Task.isCancelled else { return }
-            self?.flushPendingUIRefresh()
+            self?.refreshUIAtNextDisplay()
         }
     }
 
-    func flushPendingUIRefresh(cancelScheduled: Bool = false) {
+    /// A caller that reads the refreshed values in the same turn calls `flushPendingUIRefresh()` instead.
+    private func refreshUIAtNextDisplay() {
+        uiRefreshTask = nil
+        if ui.screenUpdates.isWindowHidden {
+            // An assistant request names an exact revision, which may be gone when the window is shown.
+            for tabID in pendingAssistantPresentationByTabID.keys {
+                pendingUIRefreshScopesByTabID[tabID] = [.full]
+            }
+            pendingAssistantPresentationByTabID.removeAll()
+        }
+        if ui.screenUpdates.hasWindow, let currentTabID, let session = sessions[currentTabID],
+           pendingUIRefreshScopesByTabID[currentTabID] != nil
+        {
+            guard activeTranscriptIdentifies(session) else {
+                flushPendingUIRefresh()
+                return
+            }
+            updateBindingsFromSession(session, rebuildsTranscript: false)
+        }
+        ui.screenUpdates.request(.chat) { [weak self] in self?.flushPendingUIRefresh() }
+    }
+
+    /// Links, the window title and presence read which chat this is, so a change of chat can't wait.
+    private func activeTranscriptIdentifies(_ session: TabSession) -> Bool {
+        activeTranscriptPresentation.tabID == session.tabID
+            && activeTranscriptPresentation.hydratedPersistentBinding == session.authoritativeHydratedBinding
+            && activeTranscriptPresentation.hydratedBindingTransitionGeneration
+            == session.authoritativeHydratedBindingTransitionGeneration
+            && canBuildOrPublishActiveTranscriptBindings(for: session)
+    }
+
+    func flushPendingUIRefresh() {
         #if DEBUG
             let diagnosticsStartMS = perfRecorder.timestampMSIfEnabled()
         #endif
-        if cancelScheduled {
-            uiRefreshTask?.cancel()
-        }
+        uiRefreshTask?.cancel()
         uiRefreshTask = nil
         guard !pendingUIRefreshScopesByTabID.isEmpty || !pendingAssistantPresentationByTabID.isEmpty else {
             #if DEBUG
-                perfRecorder.event("ui.refresh.flushSkipped", fields: ["reason": "empty", "cancelScheduled": String(cancelScheduled)])
+                perfRecorder.event("ui.refresh.flushSkipped", fields: ["reason": "empty"])
             #endif
             return
         }
@@ -835,10 +865,7 @@ extension AgentModeViewModel {
             perfRecorder.increment("ui.refresh.flush")
             perfRecorder.event(
                 "ui.refresh.flushStart",
-                fields: [
-                    "tabCount": String(scopesByTabID.count),
-                    "cancelScheduled": String(cancelScheduled)
-                ]
+                fields: ["tabCount": String(scopesByTabID.count)]
             )
         #endif
         var didRequestFullRefresh = false
@@ -985,7 +1012,9 @@ extension AgentModeViewModel {
         #endif
     }
 
-    func updateBindingsFromSession(_ session: TabSession) {
+    /// Code outside the views also reads these copies, for example a new chat takes its model from
+    /// them. `rebuildsTranscript: false` updates them at once while the costly transcript waits.
+    func updateBindingsFromSession(_ session: TabSession, rebuildsTranscript: Bool = true) {
         providerSwitchPreviewDidChange(session)
         #if DEBUG
             test_updateBindingsCallCount += 1
@@ -1040,18 +1069,25 @@ extension AgentModeViewModel {
             isRestoringState = true
             defer { isRestoringState = false }
 
-            catchUpDerivedTranscriptForActiveBindingIfNeeded(for: session, reason: .liveMutation)
-            publishTranscriptPresentation(from: session)
-            if activeTranscriptPresentation != previousTranscriptPresentation {
-                invalidation.formUnion([.transcript, .runtimeMetrics, .runInteraction])
-            }
-            let nextLiveBashExecutionByItemID = session.bashLiveExecutionByTranscriptItemID
-            if activeBashLiveExecutionByItemID != nextLiveBashExecutionByItemID {
-                activeBashLiveExecutionByItemID = nextLiveBashExecutionByItemID
-                invalidation.insert(.transcript)
-            }
-            if previousTranscriptSnapshot.runtimeFooterByItemID != session.agentMessageRuntimeFootersByItemID {
-                invalidation.insert(.transcript)
+            if rebuildsTranscript {
+                catchUpDerivedTranscriptForActiveBindingIfNeeded(for: session, reason: .liveMutation)
+                publishTranscriptPresentation(from: session)
+                if activeTranscriptPresentation != previousTranscriptPresentation {
+                    invalidation.formUnion([.transcript, .runtimeMetrics, .runInteraction])
+                }
+                let nextLiveBashExecutionByItemID = session.bashLiveExecutionByTranscriptItemID
+                if activeBashLiveExecutionByItemID != nextLiveBashExecutionByItemID {
+                    activeBashLiveExecutionByItemID = nextLiveBashExecutionByItemID
+                    invalidation.insert(.transcript)
+                }
+                if previousTranscriptSnapshot.runtimeFooterByItemID != session.agentMessageRuntimeFootersByItemID {
+                    invalidation.insert(.transcript)
+                }
+                let previousFollowBindingState = activeTranscriptFollowBindingState
+                syncActiveTranscriptFollowBindings(from: session)
+                if activeTranscriptFollowBindingState != previousFollowBindingState {
+                    invalidation.insert(.transcript)
+                }
             }
             if runState != session.runState {
                 runState = session.runState
@@ -1114,11 +1150,6 @@ extension AgentModeViewModel {
             if contextUsageSnapshot != session.contextUsageSnapshot {
                 contextUsageSnapshot = session.contextUsageSnapshot
                 invalidation.insert(.runtimeMetrics)
-            }
-            let previousFollowBindingState = activeTranscriptFollowBindingState
-            syncActiveTranscriptFollowBindings(from: session)
-            if activeTranscriptFollowBindingState != previousFollowBindingState {
-                invalidation.insert(.transcript)
             }
             if pendingFileAttachments != session.pendingFileAttachments {
                 pendingFileAttachments = session.pendingFileAttachments
