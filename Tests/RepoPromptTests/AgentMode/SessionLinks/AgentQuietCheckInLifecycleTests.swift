@@ -1373,6 +1373,10 @@ extension AgentQuietCheckInLifecycleTests {
                 "background task", [#"{"type":"system","subtype":"task_started","task_id":"t","description":"private"}"#], token, false,
                 "Suppressed_provider_activity:system/task_started"
             ),
+            (
+                "telemetry with text", [#"{"type":"system","subtype":"commands_changed","commands":[],"message":"Restart to finish"}"#], token, false,
+                "system/commands_changed"
+            ),
             ("tool use", [
                 #"{"type":"assistant","message":{"id":"tool","content":[{"type":"tool_use","id":"toolu_1","name":"Read","input":{}}]}}"#,
                 #"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_1","content":"text"}]}}"#
@@ -1435,6 +1439,7 @@ extension AgentQuietCheckInLifecycleTests {
             let replies = session.items.filter { $0.sequenceIndex >= placement.sequenceIndex && $0.kind == .assistant }
             XCTAssertEqual(replies.map(\.text), [reply], label)
             XCTAssertEqual(replies.first?.quietCheckInWakeID, quiet ? f.wakeID : nil, label)
+            XCTAssertEqual(session.items.contains { $0.kind == .system && $0.text == "Restart to finish" }, label == "telemetry with text", label)
             vm.refreshDerivedTranscriptState(for: session, publishActivePresentation: false)
             let shown = AgentTranscriptProjectionBuilder.build(from: session.transcript, excludingQuiet: true)
             XCTAssertEqual(shown.workingRows.contains { $0.text.contains(token) }, !quiet, label)

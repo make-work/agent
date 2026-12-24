@@ -525,6 +525,16 @@ final class ClaudeSDKNDJSONTranslatorTests: XCTestCase {
         }
         var translator = ClaudeSDKNDJSONTranslator()
         XCTAssertTrue(translator.parseNDJSONLine(Data(#"{"type":"assistant","message":{"id":"m","content":[{"type":"redacted_thinking","data":"x"}]}}"#.utf8)).isEmpty)
+        for fields in [
+            #""subtype":"commands_changed","commands":[]"#,
+            #""subtype":"hook_started","hook_event":"SessionStart""#,
+            #""subtype":"hook_response","hook_event":"SessionStart","outcome":"success""#,
+            #""subtype":"thinking_tokens","estimated_tokens":9,"estimated_tokens_delta":9"#
+        ] {
+            let spoken = translator.parseNDJSONLine(Data(#"{"type":"system",\#(fields),"message":"Restart to finish"}"#.utf8))
+            XCTAssertEqual(spoken.map(\.type), ["system"], fields)
+            XCTAssertEqual(spoken.first?.text, "Restart to finish", fields)
+        }
     }
 
     func testRefusedOrTruncatedStopCannotBeErasedBySuccessMetadata() throws {

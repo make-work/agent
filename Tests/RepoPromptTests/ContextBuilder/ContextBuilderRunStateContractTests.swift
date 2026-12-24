@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 @testable import RepoPromptApp
 import RepoPromptShared
@@ -20,6 +21,12 @@ final class ContextBuilderRunStateContractTests: XCTestCase {
         XCTAssertFalse(record.claimFinalContextCommit())
         XCTAssertTrue(record.claimTerminal(.completed))
         XCTAssertFalse(record.claimTerminal(.cancelled))
+    }
+
+    func testTransportLivenessAddsNoLogEntryWhileUnknownActivityStillDoes() {
+        let builder = WindowState().contextBuilderAgentViewModel
+        XCTAssertNil(builder.mapStreamResultToLogEntry(.init(type: AIStreamResult.transportActivityType, text: nil)))
+        XCTAssertEqual(builder.mapStreamResultToLogEntry(.init(type: "future_activity", text: nil))?.entry.message, "Unknown event")
     }
 
     func testRouteSettlementCoordinatorRejectsEventsAfterSettlement() {

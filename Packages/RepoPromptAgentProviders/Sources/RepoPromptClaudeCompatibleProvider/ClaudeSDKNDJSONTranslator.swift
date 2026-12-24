@@ -97,9 +97,10 @@ public struct ClaudeSDKNDJSONTranslator {
     }
 
     /// Messages Claude Code sends by itself around an ordinary reply. Each is matched by exact type,
-    /// subtype and shape, so a new or malformed one stays unrepresented activity.
+    /// subtype and shape, so a new or malformed one stays unrepresented activity. One that carries
+    /// a `message` has something to say and keeps its ordinary translation.
     private func isRoutineTelemetry(_ json: [String: Any]) -> Bool {
-        guard !isSubagentMessage(json) else { return false }
+        guard !isSubagentMessage(json), json["message"] == nil else { return false }
         switch (json["type"] as? String, json["subtype"] as? String) {
         case ("command_lifecycle", nil):
             return ["queued", "started", "completed"].contains(json["state"] as? String)
