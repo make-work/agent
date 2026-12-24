@@ -945,7 +945,7 @@ extension ACPAgentSessionController {
     package func interruptActivePromptForSteering(
         timeoutSeconds: TimeInterval = 15,
         replacementBatchID: UUID?,
-        oldestMessageSentAt: Date? = nil
+        newestMessageSentAt: Date? = nil
     ) async throws -> SteeringInterruptDisposition {
         guard sessionID != nil else {
             throw ControllerError.invalidState(expected: "sessionOpen or promptRunning", actual: state)
@@ -970,9 +970,10 @@ extension ACPAgentSessionController {
             guard state == .promptRunning || state == .sessionOpen else {
                 throw ControllerError.invalidState(expected: "sessionOpen or promptRunning", actual: state)
             }
+            // Return after an approval is a deliberate interrupt, and takes older waiting messages with it.
             // Nothing may suspend between this check and the cancel below, or an approval could land unseen.
-            if state == .promptRunning, let oldestMessageSentAt,
-               !pendingPermissionRequests.isEmpty || lastPermissionAnsweredAt.map({ $0 >= oldestMessageSentAt }) == true
+            if state == .promptRunning, let newestMessageSentAt,
+               !pendingPermissionRequests.isEmpty || lastPermissionAnsweredAt.map({ $0 >= newestMessageSentAt }) == true
             {
                 log("ACP steering interrupt held for a tool approval turn=\(promptTurnID)")
                 return .heldForApproval

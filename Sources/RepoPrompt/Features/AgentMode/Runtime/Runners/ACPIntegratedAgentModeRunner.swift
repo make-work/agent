@@ -801,7 +801,7 @@ final class ACPIntegratedAgentModeRunner {
             do {
                 let disposition = try await controller.interruptActivePromptForSteering(
                     replacementBatchID: batchID,
-                    oldestMessageSentAt: ledger?.inFlight?.entries.map(\.createdAt).min()
+                    newestMessageSentAt: ledger?.inFlight?.entries.map(\.createdAt).max()
                 )
                 switch disposition {
                 case let .interrupted(token):

@@ -3031,7 +3031,7 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
     }
 
     #if DEBUG
-        /// The first message was sent before the approval, so both wait for the turn that owns the approved tool.
+        /// The message was sent before the approval, so it waits for the turn that owns the approved tool.
         func testSteerSentBeforeAnApprovalNeverCancelsTheApprovedTool() async throws {
             for hasFile in [false, true] {
                 let fixture = try await makeRealFixture(providerID: .openCode, extraEnv: ["ACP_TEST_IMAGE_INPUT": "1"])
@@ -3053,8 +3053,6 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
                 XCTAssertEqual(vm.submitUserTurn(text: "One more thing", tabID: tabID), .submitted)
                 await fulfillment(of: [idleEntered], timeout: 3.0)
                 try await approveTool(fixture, prompt: 1)
-                // A newer message in the same batch must not release the older one.
-                XCTAssertEqual(vm.submitUserTurn(text: "And one after", tabID: tabID), .submitted)
 
                 let flush = session.acpSteeringFlushTask
                 releaseIdle?.resume()
@@ -3065,9 +3063,7 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
 
                 fixture.scheduler.complete(1, stopReason: "end_turn")
                 let prompt = try await fixture.scheduler.waitForPrompt(2)
-                let older = try XCTUnwrap(prompt.text.range(of: "One more thing"))
-                let newer = try XCTUnwrap(prompt.text.range(of: "And one after"))
-                XCTAssertLessThan(older.lowerBound, newer.lowerBound)
+                XCTAssertTrue(prompt.text.contains("One more thing"))
                 XCTAssertEqual(try imagePayloads(fixture, prompt: 2), hasFile ? [image.data] : [])
                 fixture.scheduler.complete(2, stopReason: "end_turn")
                 try await AsyncTestWait.waitUntil("the message's turn completes", timeout: 4.0) { session.runState == .completed }
@@ -3146,26 +3142,72 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
             fixture.scheduler.complete(2, stopReason: "end_turn")
         }
 
-        private func approveTool(_ fixture: RealFixture, prompt ordinal: Int) async throws {
-            try await showApproval(fixture, prompt: ordinal)
-            try await acceptApproval(fixture)
+        /// Return after an approval interrupts, and takes the older waiting message with it. A later approval holds both.
+        func testSteersAroundAnApprovalGoTogetherInOrder() async throws {
+            for anotherApprovalFollows in [false, true] {
+                let fixture = try await makeRealFixture(providerID: .openCode)
+                let vm = fixture.viewModel
+                let session = fixture.session
+                let tabID = session.tabID
+                vm.submitUserTurn(text: "Start working", tabID: tabID)
+                _ = try await fixture.scheduler.waitForPrompt(1)
+                let idleEntered = expectation(description: "the steers are held before their interrupt")
+                var releaseIdle: CheckedContinuation<Void, Never>?
+                vm.test_beforeACPToolIdleWait = {
+                    idleEntered.fulfill()
+                    await withCheckedContinuation { releaseIdle = $0 }
+                }
+                defer { vm.test_beforeACPToolIdleWait = nil }
+                vm.submitUserTurn(text: "Sent before", tabID: tabID)
+                await fulfillment(of: [idleEntered], timeout: 3.0)
+                try await approveTool(fixture, prompt: 1)
+                vm.submitUserTurn(text: "Sent after", tabID: tabID)
+                if anotherApprovalFollows { try await approveTool(fixture, prompt: 1, requestID: 9002) }
+
+                let flush = try XCTUnwrap(session.acpSteeringFlushTask)
+                releaseIdle?.resume()
+                if anotherApprovalFollows {
+                    await flush.value
+                    XCTAssertFalse(fixture.scheduler.hasPrompt(2))
+                    fixture.scheduler.complete(1, stopReason: "end_turn")
+                }
+                let prompt = try await fixture.scheduler.waitForPrompt(2)
+                XCTAssertEqual(prompt.text.components(separatedBy: "Sent before").count, 2)
+                XCTAssertEqual(prompt.text.components(separatedBy: "Sent after").count, 2)
+                let older = try XCTUnwrap(prompt.text.range(of: "Sent before"))
+                let newer = try XCTUnwrap(prompt.text.range(of: "Sent after"))
+                XCTAssertLessThan(older.lowerBound, newer.lowerBound)
+
+                fixture.scheduler.complete(2, stopReason: "end_turn")
+                try await AsyncTestWait.waitUntil("the messages' turn completes", timeout: 4.0) { session.runState == .completed }
+                XCTAssertFalse(fixture.scheduler.hasPrompt(3))
+                XCTAssertEqual(
+                    readRPCMethods(from: fixture.rpcLogURL).count(where: { $0 == "session/cancel" }),
+                    anotherApprovalFollows ? 0 : 1
+                )
+            }
         }
 
-        private func showApproval(_ fixture: RealFixture, prompt ordinal: Int) async throws {
+        private func approveTool(_ fixture: RealFixture, prompt ordinal: Int, requestID: Int = 9001) async throws {
+            try await showApproval(fixture, prompt: ordinal, requestID: requestID)
+            try await acceptApproval(fixture, requestID: requestID)
+        }
+
+        private func showApproval(_ fixture: RealFixture, prompt ordinal: Int, requestID: Int = 9001) async throws {
             let session = fixture.session
-            fixture.scheduler.requestPermission(ordinal, requestID: 9001, title: "Run build check")
+            fixture.scheduler.requestPermission(ordinal, requestID: requestID, title: "Run build check")
             try await AsyncTestWait.waitUntil("the approval is shown", timeout: 4.0) {
                 session.pendingApproval != nil && session.runState == .waitingForApproval
             }
         }
 
-        private func acceptApproval(_ fixture: RealFixture) async throws {
+        private func acceptApproval(_ fixture: RealFixture, requestID: Int = 9001) async throws {
             let session = fixture.session
-            let requestID = try XCTUnwrap(session.pendingApproval).id
+            let approvalID = try XCTUnwrap(session.pendingApproval).id
             XCTAssertTrue(fixture.viewModel.notificationSubmitApproval(
-                tabID: session.tabID, requestID: requestID, decision: .accept
+                tabID: session.tabID, requestID: approvalID, decision: .accept
             ))
-            try await fixture.scheduler.waitForPermissionResponse(9001)
+            try await fixture.scheduler.waitForPermissionResponse(requestID)
             XCTAssertEqual(session.runState, .running)
         }
 
