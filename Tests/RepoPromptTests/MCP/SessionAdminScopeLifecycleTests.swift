@@ -9959,6 +9959,37 @@ final class SessionAdminInventoryReadTests: XCTestCase {
             XCTAssertFalse(ApplyEditsApprovalStore.globalDefaultAutoEditEnabled(), "An untouched draft never writes the default")
             try await AsyncTestWait.waitUntil("untouched draft native dispatch", timeout: 15) { await controller.sentCount == 3 }
             _ = await vm.cancelAgentRun(target: vm.makeRunCancelTarget(tabID: untouched.session.tabID, session: untouched.session))
+
+            // Revoke the queued write's lease while its owner stays current. The turn must not run
+            // with edits unreviewed when the user asked for review.
+            ApplyEditsApprovalStore.setGlobalDefaultAutoEditEnabled(true)
+            var reviewedDraft = AgentComposerDraftState(text: "must not dispatch", agent: .claudeCode, model: selection.modelRaw)
+            reviewedDraft.autoEdit = false
+            let interactions = vm.interactionRuntime
+            var revocations = 0
+            interactions.test_beforeAutoEditWrite = {
+                revocations += 1
+                await interactions.approvalStore.cleanupWindowScopes(windowID: interactions.routeID, reason: "Revoke the queued write")
+            }
+            defer { interactions.test_beforeAutoEditWrite = nil }
+            let refusedReceipt = await CommandCenterSubmissionHost.coordinator().send(
+                target: .draft(projectID: workspace.id, draftID: reviewedDraft.id),
+                text: reviewedDraft.text,
+                windowID: window.windowID,
+                selection: selection,
+                draftConfiguration: reviewedDraft
+            )
+            XCTAssertEqual(revocations, 1)
+            XCTAssertEqual(refusedReceipt.outcome, .creationIncomplete)
+            let refused = try XCTUnwrap(
+                CommandCenterSubmissionHost.owner(XCTUnwrap(refusedReceipt.sessionID)), "The session is kept and its owner is still current"
+            )
+            XCTAssertTrue(refused.session.items.isEmpty)
+            XCTAssertFalse(refused.session.runState.isActive)
+            XCTAssertTrue(refused.session.autoEditEnabled, "The refused choice was not applied")
+            XCTAssertTrue(ApplyEditsApprovalStore.globalDefaultAutoEditEnabled())
+            let sentAfterRefusal = await controller.sentCount
+            XCTAssertEqual(sentAfterRefusal, 3)
         }
     }
 

@@ -264,8 +264,9 @@ final class AgentSessionInteractionRuntime {
 
     /// Manual UI commands use the canonical writer; only genuine unbound drafts use
     /// membership admission. The no-tab global preference remains a presentation concern.
+    /// The task reports whether the store accepted the write; it can still be refused after it is queued.
     @discardableResult
-    func setAutoEditEnabled(_ enabled: Bool, for session: AgentTabSession) -> Task<Void, Never>? {
+    func setAutoEditEnabled(_ enabled: Bool, for session: AgentTabSession) -> Task<Bool, Never>? {
         guard !session.subscriptionAccountBinding.blocksProviderOperations,
               let scope, let membership = scope.membership(of: session), membership.permitsBindingPreparation else { return nil }
         let command: AgentSessionRuntimeStore.Command?
@@ -277,14 +278,19 @@ final class AgentSessionInteractionRuntime {
         guard let record = approvalSyncs[ObjectIdentifier(session)] else { return nil }
         let address = approvalScope(for: session)
         let store = approvalStore
-        return enqueueApprovalEffect(for: session) { [weak self, weak scope, weak session] in
+        var committed = false
+        let write = enqueueApprovalEffect(for: session) { [weak self, weak scope, weak session] in
             #if DEBUG
                 await self?.test_beforeAutoEditWrite?()
             #endif
             guard let scope, let session, scope.holds(record.identity, for: session),
                   !session.subscriptionAccountBinding.blocksProviderOperations,
                   command?.isCurrent != false, let lease = record.lease else { return }
-            _ = await store.setAutoEditEnabled(enabled, for: address, lease: lease, updateGlobalDefault: true)
+            committed = await store.setAutoEditEnabled(enabled, for: address, lease: lease, updateGlobalDefault: true)
+        }
+        return Task {
+            await write.value
+            return committed
         }
     }
 

@@ -2570,13 +2570,15 @@ final class AgentSessionInteractionRuntimeTests: XCTestCase {
         scope.replaceSessions([:])
         scope.replaceSessions([session.tabID: session])
         gate.release()
-        await write.value
+        let staleCommitted = await write.value
+        XCTAssertFalse(staleCommitted, "A refused write must not report success")
         let value = await store.autoEditEnabled(for: runtime.approvalScope(for: session))
         XCTAssertFalse(value)
         XCTAssertEqual(ApplyEditsApprovalStore.globalDefaultAutoEditEnabled(), defaultBefore)
         runtime.test_beforeAutoEditWrite = nil
         let currentWrite = try XCTUnwrap(runtime.setAutoEditEnabled(true, for: session))
-        await currentWrite.value
+        let currentCommitted = await currentWrite.value
+        XCTAssertTrue(currentCommitted)
         let currentValue = await store.autoEditEnabled(for: runtime.approvalScope(for: session))
         XCTAssertTrue(currentValue, "The new exact writer retains the real manual action")
     }
