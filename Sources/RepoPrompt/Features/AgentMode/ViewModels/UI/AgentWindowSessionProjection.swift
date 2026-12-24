@@ -388,6 +388,15 @@ final class AgentWindowSessionProjection: Identifiable {
         scheduleAutomaticHandoffIfNeeded()
     }
 
+    /// A handoff that came due during a workspace switch was skipped. A refused switch leaves this pane selected.
+    func retryHandoffAfterWorkspaceSwitch() {
+        if let snapshot = transcript.snapshot {
+            handleSnapshotUpdated(snapshot)
+        } else {
+            handleWriterReleased()
+        }
+    }
+
     fileprivate func scheduleAutomaticHandoffIfNeeded() {
         guard isRetainedSession, handoffTask == nil else { return }
         handoffTask = Task { @MainActor [weak self] in

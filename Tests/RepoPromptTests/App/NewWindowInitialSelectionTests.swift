@@ -2361,9 +2361,9 @@ import XCTest
             }
         }
 
-        /// A session's own host can shut down before its tab is picked or while the tab shows it.
+        /// A session's own host can shut down before its tab is picked, while the tab shows it, or while a switch is being refused.
         func testTabLoadsItselfAfterItsIndependentHostShutsDown() async throws {
-            for isOnScreen in [false, true] {
+            for (isOnScreen, duringRefusedSwitch) in [(false, false), (true, false), (true, true)] {
                 let foreground = ComposeTabState(name: "Foreground")
                 let id = UUID()
                 let lane = ComposeTabState(name: "Agent", activeAgentSessionID: id)
@@ -2407,9 +2407,25 @@ import XCTest
                             XCTAssertEqual(vm.ui.sharedSession.unavailableTabID, lane.id)
                         }
                         XCTAssertNil(vm.sessions[lane.id], "The tab must not load while the old writer holds the session")
+                        let workspaces = window.workspaceManager
+                        let refused = duringRefusedSwitch ? workspaces.beginWorkspaceSwitchOperation(to: nil, reason: "refusedSwitch") : nil
                         drain.startIfNeeded()
+                        if let refused {
+                            let pane = try XCTUnwrap(vm.ui.sharedSession.current)
+                            try await AsyncTestWait.waitUntil("the host's release reaches the pane during the switch", timeout: 15) {
+                                pane.transcript.snapshot == nil
+                            }
+                            // The release schedules one main-actor handoff. Let it run and be skipped.
+                            for _ in 0 ..< 5 {
+                                await Task.yield()
+                            }
+                            XCTAssertNil(vm.sessions[lane.id], "A tab cannot load during a switch")
+                            _ = await workspaces.completeWorkspaceSwitchOperation(refused, originalResult: .cancelled("Refused"))
+                        }
 
-                        try await AsyncTestWait.waitUntil("tab loads after its host shuts down, on screen: \(isOnScreen)", timeout: 15) {
+                        try await AsyncTestWait.waitUntil(
+                            "tab loads after its host shuts down, on screen: \(isOnScreen), refused switch: \(duringRefusedSwitch)", timeout: 15
+                        ) {
                             vm.sessions[lane.id]?.qualifiedRestorationReadiness.isAuthoritative == true
                         }
                         XCTAssertEqual(vm.sessions[lane.id]?.activeAgentSessionID, id)

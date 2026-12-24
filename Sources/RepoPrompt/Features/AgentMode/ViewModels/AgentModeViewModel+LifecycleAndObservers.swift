@@ -505,7 +505,9 @@ extension AgentModeViewModel {
                 if activity == nil {
                     // Re-evaluate again after the manager finishes the switch operation (§3/§4.5).
                     Task { @MainActor [weak self] in
-                        guard let self, !isActiveUISyncSuppressed else { return }
+                        guard let self else { return }
+                        ui.sharedSession.current?.retryHandoffAfterWorkspaceSwitch()
+                        guard !isActiveUISyncSuppressed else { return }
                         syncTranscriptUIState()
                         if isAgentModeActive || isAwaitingWorkspaceAdoption || refusedWorkspaceActivationOwner != nil || workspaceSwitchInFlight {
                             syncComposerUIState()
