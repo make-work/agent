@@ -166,6 +166,9 @@ package struct AIStreamResult {
     /// Raw ACP evidence; never synthesized from a projected or repaired tool row.
     package var antigravityQuietEvidence: AntigravityQuietEvidence?
 
+    /// Protocol type names of the provider message behind this result, for diagnostics only.
+    package var providerMessageKind: String?
+
     package let claudeCompactEvidence: ClaudeCompactEvidence?
     /// Optional provider conversation cleanup handle, used for best-effort Oracle cleanup.
     package let cleanupHandle: ProviderConversationCleanupHandle?

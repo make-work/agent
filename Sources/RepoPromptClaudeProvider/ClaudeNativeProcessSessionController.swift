@@ -1968,7 +1968,7 @@ package final actor ClaudeNativeProcessSessionController: NativeAgentRuntimeCont
             }
         }
         if !streamResults.contains(where: { $0.type == "event" }), Self.hasUnattributedAssistantMessage(payload) {
-            emitSemanticUncertainty("Unclassified provider activity")
+            emitSemanticUncertainty("Unclassified provider activity", messageKind: ClaudeCompatiblePluginNDJSONTranslator.messageKind(payload))
         }
         #if DEBUG
             if host.isReasoningExtractionEnabled() {
@@ -2058,7 +2058,7 @@ package final actor ClaudeNativeProcessSessionController: NativeAgentRuntimeCont
                 continue
             }
             if shouldSuppressUserFacingStreamResult(result) {
-                emitSemanticUncertainty("Suppressed provider activity")
+                emitSemanticUncertainty("Suppressed provider activity", messageKind: ClaudeCompatiblePluginNDJSONTranslator.messageKind(payload))
                 writeRawEventLogRecord(kind: "translator.streamResultSuppressed", payload: logPayload)
                 continue
             }
@@ -2203,9 +2203,11 @@ package final actor ClaudeNativeProcessSessionController: NativeAgentRuntimeCont
 
     /// Preserve negative evidence before transport/UI suppression, on the qualified first-party
     /// Agent Mode path only. Existing compatible and prompt-only event streams stay unchanged.
-    private func emitSemanticUncertainty(_ reason: String) {
+    private func emitSemanticUncertainty(_ reason: String, messageKind: String? = nil) {
         guard config.runtimeVariant == .standard, config.toolContext == .agentRun else { return }
-        emit(.stream(AIStreamResult(type: "event", text: reason)))
+        var result = AIStreamResult(type: "event", text: reason)
+        result.providerMessageKind = ([reason.replacingOccurrences(of: " ", with: "_")] + [messageKind].compactMap(\.self)).joined(separator: ":")
+        emit(.stream(result))
     }
 
     /// First-party message attribution is transport-owned. Output shape, unknown notifications

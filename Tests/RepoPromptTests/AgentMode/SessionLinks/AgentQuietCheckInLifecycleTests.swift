@@ -1358,3 +1358,86 @@ extension AgentQuietCheckInLifecycleTests {
         }
     }
 }
+
+extension AgentQuietCheckInLifecycleTests {
+    /// One whole routine wake: the lines Claude Code writes around an ordinary reply go through the
+    /// real controller, runner, tool tracker and terminal barrier to the rows the user sees.
+    func testOrdinaryClaudeTurnWithRoutineTelemetryIsHidden() async throws {
+        let token = AgentQuietCheckInMode.token
+        let cases: [(label: String, extra: [String], reply: String, quiet: Bool, kind: String?)] = [
+            ("ordinary", [], token, true, nil),
+            ("unknown message", [#"{"type":"system","subtype":"future_metadata","note":"private"}"#], token, false, "system/future_metadata"),
+            ("unknown lifecycle state", [#"{"type":"command_lifecycle","command_uuid":"INPUT","state":"future"}"#], token, false, "command_lifecycle"),
+            ("compaction outcome", [#"{"type":"system","subtype":"status","status":null,"compact_result":"failed"}"#], token, false, "system/status"),
+            (
+                "background task", [#"{"type":"system","subtype":"task_started","task_id":"t","description":"private"}"#], token, false,
+                "Suppressed_provider_activity:system/task_started"
+            ),
+            ("tool use", [
+                #"{"type":"assistant","message":{"id":"tool","content":[{"type":"tool_use","id":"toolu_1","name":"Read","input":{}}]}}"#,
+                #"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_1","content":"text"}]}}"#
+            ], token, false, nil),
+            ("other text", [], token + " All clear.", false, nil)
+        ]
+        for (label, extra, reply, quiet, kind) in cases {
+            let f = try AgentQuietReplyFixture()
+            let session = f.session
+            let vm = f.window.agentModeViewModel
+            let runID = try XCTUnwrap(session.runID)
+            await vm.test_claudeCoordinator.ensureClaudeToolTrackingIfNeeded(for: session, runID: runID)
+            let placement = session.reserveHostMarkerPlacement()
+            XCTAssertTrue(session.appendAcceptedHostMarker(
+                .laneUpdateAutoWake(wakeID: f.wakeID, acceptedAt: Date(), sequenceIndex: placement.sequenceIndex), placement: placement
+            ))
+
+            let controller = ClaudeNativeProcessSessionController(
+                host: ClaudeNativeSessionAppHost(),
+                runID: runID, tabID: session.tabID, windowID: -1, workspacePath: nil,
+                config: .agentMode(commandName: "/usr/bin/false")
+            )
+            await controller.test_installConfigurationTransport(write: { _ in })
+            let stream = await controller.events
+            guard case let .applied(proof) = try await controller.applyModelAndEffortWithProof(model: nil, effortLevel: nil) else {
+                return XCTFail("Expected configuration proof")
+            }
+            let initLine = #"{"type":"system","subtype":"init","session_id":"s","claude_code_version":"2.1.357","capabilities":["msg_lifecycle_v1"]}"#
+            await controller.test_receiveConfigurationResponseLine(Data(initLine.utf8))
+            let input = try await controller.sendUserMessage("Routine check-in", configuration: proof)
+            session.claudeExpectedTurnIDs.insert(input)
+            let wire = [
+                #"{"type":"command_lifecycle","command_uuid":"INPUT","state":"queued"}"#,
+                initLine,
+                #"{"type":"command_lifecycle","command_uuid":"INPUT","state":"started"}"#,
+                #"{"type":"command_lifecycle","command_uuid":"INPUT","state":"completed"}"#,
+                #"{"type":"system","subtype":"status","status":null}"#,
+                #"{"type":"system","subtype":"commands_changed","commands":[]}"#
+            ] + extra + [
+                #"{"type":"system","subtype":"thinking_tokens","estimated_tokens":40,"estimated_tokens_delta":40,"user_message_uuid":"INPUT"}"#,
+                #"{"type":"assistant","user_message_uuid":"INPUT","message":{"id":"m","content":[{"type":"thinking","thinking":"Nothing changed.","signature":"x"}]}}"#,
+                #"{"type":"assistant","message":{"id":"m","content":[{"type":"text","text":"\#(reply)"}]}}"#,
+                #"{"type":"rate_limit_event","rate_limit_info":{"status":"allowed"}}"#,
+                #"{"type":"result","subtype":"success","result":"\#(reply)","stop_reason":"end_turn","user_message_uuid":"INPUT"}"#
+            ]
+            for line in wire {
+                await controller.test_receiveConfigurationResponseLine(Data(line.replacingOccurrences(of: "INPUT", with: input.uuidString).utf8))
+            }
+            await controller.shutdown()
+
+            var refusedKind: String?
+            session.test_beforeQuietMetadataSeal = { refusedKind = session.quietLedger.firstVetoKind(owner: f.owner) }
+            let revision = await vm.test_consumeClaudeTerminalEvents(stream, session: session, runID: runID, owner: f.owner)
+            session.test_beforeQuietMetadataSeal = nil
+            await vm.test_claudeCoordinator.testToolTrackingHandler(for: session).stopTracking(for: session)
+
+            XCTAssertNotNil(revision, label)
+            XCTAssertEqual(refusedKind, kind, "\(label): the log names the message type and nothing else")
+            XCTAssertEqual(session.quietLedger.facts, .init(settledThrough: 1, ordinaryThrough: quiet ? 0 : 1), label)
+            let replies = session.items.filter { $0.sequenceIndex >= placement.sequenceIndex && $0.kind == .assistant }
+            XCTAssertEqual(replies.map(\.text), [reply], label)
+            XCTAssertEqual(replies.first?.quietCheckInWakeID, quiet ? f.wakeID : nil, label)
+            vm.refreshDerivedTranscriptState(for: session, publishActivePresentation: false)
+            let shown = AgentTranscriptProjectionBuilder.build(from: session.transcript, excludingQuiet: true)
+            XCTAssertEqual(shown.workingRows.contains { $0.text.contains(token) }, !quiet, label)
+        }
+    }
+}

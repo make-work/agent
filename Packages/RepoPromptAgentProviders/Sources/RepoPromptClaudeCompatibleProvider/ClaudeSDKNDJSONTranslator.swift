@@ -5,6 +5,8 @@ public struct ClaudeSDKNDJSONTranslator {
     /// Existing non-rendering activity channel: retain lost/unparseable input without copying
     /// opaque provider data into text. Both translation entry points share this contract.
     private static let unrepresentedActivity = ClaudeProviderStreamResult(type: "event", text: nil)
+    /// Recognized progress telemetry: it proves the process is alive and carries no output or work.
+    private static let transportActivity = ClaudeProviderStreamResult(type: "transport_activity", text: nil)
 
     public private(set) var cliSessionID: String?
     /// The session's main model as `system/init` announced it, in the CLI's own naming (which keeps
@@ -61,7 +63,9 @@ public struct ClaudeSDKNDJSONTranslator {
             if enableDebugLogging, let snippet = String(data: trimmed.prefix(160), encoding: .utf8) {
                 print("[DEBUG] ClaudeSDKTranslator: Skipping non-object payload: \(snippet)")
             }
-            return [Self.unrepresentedActivity]
+            var unparsed = Self.unrepresentedActivity
+            unparsed.messageKind = "unparsed"
+            return [unparsed]
         }
         return parseMessageDictionary(json)
     }
@@ -71,12 +75,58 @@ public struct ClaudeSDKNDJSONTranslator {
         parseMessageDictionary(payload.mapValues { $0.foundationObject() })
     }
 
+    /// Names a message by its protocol type tags alone, never its text, IDs or other values.
+    public static func messageKind(_ json: [String: Any]) -> String {
+        let event = json["event"] as? [String: Any]
+        let blocks = (json["message"] as? [String: Any])?["content"] as? [Any] ?? []
+        var tags = [json["type"], json["subtype"], event?["type"]]
+        tags += [event?["delta"], event?["content_block"]].map { ($0 as? [String: Any])?["type"] }
+        tags += blocks.prefix(4).map { ($0 as? [String: Any])?["type"] }
+        let names = tags.compactMap { $0 as? String }.map {
+            $0.range(of: #"\A[A-Za-z0-9_.-]{1,48}\z"#, options: .regularExpression) == nil ? "invalid" : $0
+        }
+        return names.isEmpty ? "untyped" : names.joined(separator: "/")
+    }
+
     private mutating func parseMessageDictionary(_ json: [String: Any]) -> [ClaudeProviderStreamResult] {
+        var results = translateMessage(json)
+        for index in results.indices where ["event", "status", "system"].contains(results[index].type) {
+            results[index].messageKind = Self.messageKind(json)
+        }
+        return results
+    }
+
+    /// Messages Claude Code sends by itself around an ordinary reply. Each is matched by exact type,
+    /// subtype and shape, so a new or malformed one stays unrepresented activity.
+    private func isRoutineTelemetry(_ json: [String: Any]) -> Bool {
+        guard !isSubagentMessage(json) else { return false }
+        switch (json["type"] as? String, json["subtype"] as? String) {
+        case ("command_lifecycle", nil):
+            return ["queued", "started", "completed"].contains(json["state"] as? String)
+                && (json["command_uuid"] as? String).flatMap(UUID.init(uuidString:)) != nil
+        case ("system", "thinking_tokens"):
+            return numberToInt(json["estimated_tokens"]) != nil && numberToInt(json["estimated_tokens_delta"]) != nil
+        case ("system", "status"):
+            // Null clears the last status. A compaction outcome on the same message is real work.
+            return json["status"] is NSNull && json["compact_result"] == nil && json["compact_error"] == nil
+        case ("system", "commands_changed"):
+            return json["commands"] is [Any]
+        case ("system", "hook_started"), ("system", "hook_progress"), ("system", "hook_response"):
+            // Startup hooks are always reported. One that failed or was cancelled stays visible.
+            return ["SessionStart", "Setup"].contains(json["hook_event"] as? String)
+                && (json["subtype"] as? String != "hook_response" || json["outcome"] as? String == "success")
+        default:
+            return false
+        }
+    }
+
+    private mutating func translateMessage(_ json: [String: Any]) -> [ClaudeProviderStreamResult] {
         if let sessionID = firstString(in: json, keys: ["session_id", "sessionId"]) {
             cliSessionID = sessionID
         }
         let type = (json["type"] as? String) ?? ""
         if type == "system", (json["subtype"] as? String)?.lowercased() == "init" { currentContentMessageID = nil }
+        if isRoutineTelemetry(json) { return [Self.transportActivity] }
         switch type {
         case "system":
             return parseSystemMessage(json)
@@ -287,6 +337,9 @@ public struct ClaudeSDKNDJSONTranslator {
                 } else {
                     reasoningDebug("assistant thinking block missing/empty thinking field keys=\(block.keys.sorted())")
                 }
+            case "redacted_thinking":
+                // Encrypted thinking: nothing to show, like the signature of a readable block.
+                if !(block["data"] is String) { results.append(Self.unrepresentedActivity) }
             case "tool_use":
                 let toolName = (block["name"] as? String) ?? "tool"
                 let toolUseID = toolUseID(in: block)
