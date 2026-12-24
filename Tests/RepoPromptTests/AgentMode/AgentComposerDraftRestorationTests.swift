@@ -6,6 +6,30 @@ import RepoPromptDomainRuntime
 import UniformTypeIdentifiers
 import XCTest
 
+/// Another window's composer: an open one takes its text back, a closed one refuses it.
+@MainActor
+final class StubPeerComposerInput: AgentPeerComposerInput {
+    let text: String
+    private let isOpen: Bool
+    private(set) var returned = 0
+
+    init(_ text: String, isOpen: Bool = true) {
+        self.text = text
+        self.isOpen = isOpen
+    }
+
+    func isCurrent(for _: AgentTabSession) -> Bool {
+        isOpen
+    }
+
+    func accepted() {}
+
+    func restore() -> Bool {
+        returned += 1
+        return isOpen
+    }
+}
+
 @MainActor
 final class AgentComposerDraftRestorationTests: XCTestCase {
     func testCoalescedManualAndQueuedRecoveriesRestoreEachFragmentOnce() throws {
@@ -355,6 +379,26 @@ final class AgentComposerDraftRestorationTests: XCTestCase {
             XCTAssertGreaterThan(host.test_syncComposerCallCount, syncs)
         }
     #endif
+
+    func testClosedWindowTextKeepsItsPlaceAmongReturnedMessages() {
+        let scope = AgentSessionRuntimeStore().makeScope()
+        let session = AgentTabSession(tabID: UUID())
+        scope.replaceSessions([session.tabID: session])
+        session.draftText = "newer draft"
+        let closed = StubPeerComposerInput("A", isOpen: false)
+        let open = StubPeerComposerInput("C")
+        let hooks = scope.drafts.makeRunHooks()
+
+        let drafts = hooks.takeLocalDrafts(session, [
+            (draft: "A", peer: .init(input: closed)), (draft: "B", peer: nil), (draft: "C", peer: .init(input: open))
+        ])
+        XCTAssertEqual(drafts, ["A", "B"])
+        hooks.restoreDraftText(session, drafts.joined(separator: "\n"), "Restored", .prependAlways)
+
+        XCTAssertEqual(session.draftText, "A\nB\nnewer draft")
+        XCTAssertEqual(session.composerState.recoveredQueue.map(\.text), ["A\nB\nnewer draft"], "the closed window's text is saved")
+        XCTAssertEqual([closed.returned, open.returned], [1, 1])
+    }
 
     func testRuntimeRouteRefusalRestoresOnlyLosslessOriginatingUserTurnWithoutUI() {
         let scope = AgentSessionRuntimeStore().makeScope()
