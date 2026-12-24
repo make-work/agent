@@ -1661,6 +1661,11 @@ final class MinibrainImportTransactionTests: XCTestCase {
         var record = try fixture.object(url)
         XCTAssertNotNil(record.removeValue(forKey: "autoEditEnabled"))
         try fixture.write(json: record, url)
+        let damaged = try (["false", "true", 1, NSNull()] as [Any]).map { value in
+            let id = UUID()
+            try fixture.session(id, in: directory, workspace: workspace, name: "Damaged", ["autoEditEnabled": value])
+            return id
+        }
 
         for choice in [nil, false, true] as [Bool?] {
             saved.forEach { defaults.removeObject(forKey: $0.0) }
@@ -1670,7 +1675,10 @@ final class MinibrainImportTransactionTests: XCTestCase {
             XCTAssertTrue(try importedSession(session).autoEditEnabled, label)
             XCTAssertFalse(try importedSession(other).autoEditEnabled, label)
             XCTAssertEqual(try importedSession(unset).autoEditEnabled, choice ?? true, label)
-            for id in [session, other, unset] {
+            for id in damaged {
+                XCTAssertFalse(try importedSession(id).autoEditEnabled, label)
+            }
+            for id in [session, other, unset] + damaged {
                 let copied = try fixture.object(copy.appendingPathComponent("AgentSessions/AgentSession-\(id.uuidString).json"))
                 XCTAssertEqual(copied["autoEditSettled"] as? Bool, true, label)
             }
