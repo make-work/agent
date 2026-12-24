@@ -12,9 +12,11 @@ extension AgentSessionHandoffRuntime {
 
         let agent: AgentProviderKind
         let model: String
-        let payload: String
+        /// Nil when the source has no history to hand over; nothing is staged then.
+        let payload: String?
         let cutoff: UUID?
         let parameters: ParameterChange?
+        var reasoningEffortRaw: String?
     }
 
     enum ProviderSwitchCommit {
@@ -67,16 +69,22 @@ extension AgentSessionHandoffRuntime {
                 session.selectedClaudeEffortRaw = effort.rawValue
             }
             if destination.agent != rollback.agent || destination.model != rollback.model {
-                session.selectedReasoningEffortRaw = nil
+                session.selectedReasoningEffortRaw = destination.reasoningEffortRaw
             }
+            session.permissionProfile = host.permissionProfile(for: session, switchingTo: destination.agent)
             if let parameters = destination.parameters {
                 session.recordAcceptedACPModelParameterWrite(parameters.writes)
                 session.acpModelParameterSelections = parameters.selections
             }
-            session.pendingHandoff = .init(
-                payload: destination.payload, createdAt: Date(), sourceItemID: destination.cutoff,
-                providerSwitchDelivery: .ready
-            )
+            if let payload = destination.payload {
+                session.pendingHandoff = .init(
+                    payload: payload, createdAt: Date(), sourceItemID: destination.cutoff,
+                    providerSwitchDelivery: .ready
+                )
+            } else {
+                // `.ready` without a payload would fail every later send as needing review.
+                session.pendingHandoff.clearAfterSend()
+            }
             links.agentSessionLinkReoweSupplementForRebuiltProviderContext(for: session)
             outcome = "applied"
         case .discard:
@@ -215,6 +223,7 @@ extension AgentSessionHandoffRuntime {
         let effort: String?
         let claudeEffort: String?
         let parameters: [ACPModelParameterSelection]
+        let permissionProfile: AgentProviderPermissionProfile
         let providerID: String?
         let cleanup: ProviderConversationCleanupHandle?
         let codexID: String?
@@ -235,6 +244,7 @@ extension AgentSessionHandoffRuntime {
             effort = session.selectedReasoningEffortRaw
             claudeEffort = session.selectedClaudeEffortRaw
             parameters = session.acpModelParameterSelections
+            permissionProfile = session.permissionProfile
             providerID = session.providerSessionID
             cleanup = session.providerCleanupHandle
             codexID = session.codexConversationID
@@ -255,6 +265,7 @@ extension AgentSessionHandoffRuntime {
             session.selectedReasoningEffortRaw = effort
             session.selectedClaudeEffortRaw = claudeEffort
             session.acpModelParameterSelections = parameters
+            session.permissionProfile = permissionProfile
             session.providerSessionID = providerID
             session.providerCleanupHandle = cleanup
             session.codexConversationID = codexID
@@ -305,6 +316,15 @@ extension AgentSessionRuntimeHost {
                 await claudeCoordinator.retireDetachedControllerForWorkspaceSwitch(claude, discardedSession: session)
             }
         }
+    }
+
+    /// The profile a switch to `agent` will run under. Sessions under MCP control follow the
+    /// sub-agent policy for that provider; every other session keeps its own profile.
+    func permissionProfile(
+        for session: AgentTabSession, switchingTo agent: AgentProviderKind
+    ) -> AgentProviderPermissionProfile {
+        guard session.mcpControlContext != nil else { return session.permissionProfile }
+        return providerBindingService.permissionProfileForMCPActivation(isSubagent: true, provider: agent.providerBindingID)
     }
 
     fileprivate func clearProviderContextForProviderSwitch(_ session: AgentTabSession) {

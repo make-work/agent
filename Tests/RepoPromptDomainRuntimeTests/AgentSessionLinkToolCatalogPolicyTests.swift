@@ -56,7 +56,7 @@ final class AgentSessionLinkToolCatalogPolicyTests: XCTestCase {
         let properties = try XCTUnwrap(current.inputSchema.objectValue?["properties"]?.objectValue)
         XCTAssertEqual(properties["model_id"], .object(["type": .string("string")]))
         XCTAssertTrue(current.inputSchema.objectValue?["description"]?.stringValue?.contains("role|model_id?") == true)
-        XCTAssertTrue(current.description.contains("`set_model`: [manage] same agent, idle; next turn."))
+        XCTAssertTrue(current.description.contains("`set_model`: [manage] idle; next turn. New agent: new thread + handover."))
         for partial in [
             MCPDomainToolDefinition(
                 name: current.name,

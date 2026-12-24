@@ -2587,6 +2587,8 @@ final class SessionAdminStructureTests: XCTestCase {
             return .stopped
         }
 
+        var modelOutcomes: [UUID: SessionAdminLifecycleOutcome] = [:]
+
         func setModel(
             sessionID: UUID,
             modelID: String,
@@ -2594,6 +2596,7 @@ final class SessionAdminStructureTests: XCTestCase {
         ) async -> SessionAdminLifecycleOutcome {
             modelCalls.append((sessionID, modelID))
             lastAuthorization = isStillAuthorized
+            if let outcome = modelOutcomes[sessionID] { return outcome }
             return isStillAuthorized() ? .applied(changed: true, fields: ["model_id": modelID]) : .blocked("revoked")
         }
 
@@ -3280,6 +3283,31 @@ final class SessionAdminStructureTests: XCTestCase {
         }
         fixture.runtime.revoke(scopeID: scope.id)
         XCTAssertEqual(fixture.structure.lastAuthorization?(), false, "a revoked scope cannot commit a late model change")
+    }
+
+    func testSetModelBatchReportsEachTargetWhenOnlySomeSwitchProvider() async throws {
+        let fixture = Fixture()
+        let overseer = UUID(), same = UUID(), switched = UUID(), blocked = UUID()
+        fixture.provenance.add(overseer, parent: nil)
+        for member in [same, switched, blocked] {
+            fixture.provenance.add(member, parent: overseer)
+        }
+        _ = try fixture.grant(overseer)
+        fixture.structure.modelOutcomes = [
+            switched: .applied(changed: true, fields: ["model_id": "codexExec:gpt", "handover": "newest_turns", "persistence": "saved"]),
+            blocked: .blocked("provider_switch_blocked: why")
+        ]
+        let reply = try await fixture.value(
+            .adminSetModel, caller: overseer, targets: [same, switched, blocked], args: ["model_id": .string("codexExec:gpt")]
+        )
+        let rows = items(reply)
+        XCTAssertEqual(rows[same.uuidString]?["result"], .string("applied"))
+        XCTAssertNil(rows[same.uuidString]?["handover"])
+        XCTAssertEqual(rows[switched.uuidString]?["result"], .string("applied"))
+        XCTAssertEqual(rows[switched.uuidString]?["handover"], .string("newest_turns"))
+        XCTAssertEqual(rows[switched.uuidString]?["persistence"], .string("saved"))
+        XCTAssertEqual(rows[blocked.uuidString]?["code"], .string("target_unavailable"))
+        XCTAssertEqual(rows[blocked.uuidString]?["detail"], .string("provider_switch_blocked: why"))
     }
 
     func testForkDepthUsesCallerPlacementRatherThanTranscriptSource() async throws {
@@ -10110,6 +10138,89 @@ final class SessionAdminInventoryReadTests: XCTestCase {
                 throw error
             }
             _ = await runtime.shutdown()
+        }
+    }
+
+    /// No window shows this session: the switch must run on its own prepared host.
+    func testSetModelSwitchesProviderOfASavedSessionThatIsNotOpen() async throws {
+        try await MCPSharedServerTestLease.shared.withLease { _ in
+            let catalog = AgentModelCatalogRuntime.shared
+            let visibleID = UUID(), targetID = UUID()
+            let visibleTab = ComposeTabState(name: "Visible", activeAgentSessionID: visibleID)
+            let savedTab = ComposeTabState(name: "Saved", activeAgentSessionID: targetID)
+            var workspace = WorkspaceModel(name: "Saved provider switch", repoPaths: [])
+            workspace.composeTabs = [visibleTab, savedTab]
+            workspace.activeComposeTabID = visibleTab.id
+            try await CanonicalSavedWorkspaceFixture.run(workspace) { canonical in
+                let window = WindowState(domainRuntime: AppDomainRuntimeComposition.shared.runtime)
+                WindowStatesManager.shared.registerWindowState(window)
+                let vm = window.agentModeViewModel
+                let keys = KeyManager()
+                let settings = APISettingsViewModel(
+                    aiQueriesService: AIQueriesService(keyManager: keys), keyManager: keys, loadStoredDataOnInit: false
+                )
+                settings.isCodexConnected = true
+                WindowStatesManager.shared.test_savedHostProviderEnvironments[targetID] = .init(resources: .live(), settings: settings)
+                let cleanup: @MainActor () async -> Void = {
+                    WindowStatesManager.shared.test_savedHostProviderEnvironments.removeValue(forKey: targetID)
+                    WindowStatesManager.shared.schedulePreparedOversightCleanup()
+                    await WindowStatesManager.shared.preparedOversightCleanupTask?.value
+                    await vm.test_retireAndCancelFixture()
+                    await window.tearDown()
+                    WindowStatesManager.shared.unregisterWindowState(window)
+                    catalog.invalidate(.codexExec)
+                }
+                do {
+                    for (id, tab) in [(visibleID, visibleTab), (targetID, savedTab)] {
+                        _ = try await AgentSessionDataService.shared.saveAgentSession(AgentSession(
+                            id: id, workspaceID: canonical.id, composeTabID: tab.id, name: tab.name,
+                            items: [
+                                AgentChatItemPersist(from: .user("Saved request", sequenceIndex: 0)),
+                                AgentChatItemPersist(from: .assistant("Saved reply", sequenceIndex: 1))
+                            ],
+                            agentKind: AgentProviderKind.claudeCode.rawValue
+                        ), for: canonical)
+                    }
+                    await window.workspaceManager.awaitInitialized()
+                    let projection = try XCTUnwrap(window.domainWorkspacePresentationBridgeForTesting)
+                    let refreshed = await projection.refreshForAgentAdmission()
+                    XCTAssertTrue(refreshed)
+                    let opened = await window.workspaceManager.switchWorkspace(to: canonical, saveState: false)
+                    XCTAssertTrue(opened.didSwitch)
+                    _ = await vm.ensureSessionReady(tabID: visibleTab.id, expectedWorkspaceID: canonical.id)
+                    WindowStatesManager.shared.attachAgentSessionLinkBridge()
+                    let windowCount = WindowState.windowCounter
+                    let option = try XCTUnwrap(AgentModelCatalog.options(for: .codexExec, availability: .init()).first)
+                    let modelID = AgentModelSelectionID(agentRaw: AgentProviderKind.codexExec.rawValue, modelRaw: option.rawValue).rawValue
+
+                    let host = SessionAdminWindowsStructureHost()
+                    let lost = await host.setModel(sessionID: targetID, modelID: modelID, isStillAuthorized: { false })
+                    if case .applied = lost { XCTFail("A lost scope must refuse") }
+                    var ownedHostChecks = 0
+                    let outcome = await host.setModel(sessionID: targetID, modelID: modelID, isStillAuthorized: {
+                        if let command = try? SessionAdminWindows.command(for: targetID), let executable = command.writer.scope.executableHost {
+                            ownedHostChecks += 1
+                            XCTAssertEqual(executable.route.identity.kind, .independent)
+                            XCTAssertTrue(executable.workspaceActivation?.owns(scope: command.writer.scope, route: executable.route) == true)
+                        }
+                        return true
+                    })
+                    guard case let .applied(changed, fields) = outcome else { throw SessionAdminHostError.invalid("\(outcome)") }
+                    XCTAssertTrue(changed)
+                    XCTAssertGreaterThan(ownedHostChecks, 0)
+                    XCTAssertEqual(fields["handover"], "history")
+                    XCTAssertEqual(fields["persistence"], "saved")
+                    XCTAssertEqual(WindowState.windowCounter, windowCount)
+                    XCTAssertEqual(window.promptManager.activeComposeTabID, visibleTab.id)
+                    XCTAssertNil(vm.sessions[savedTab.id])
+                    let saved = try await AgentSessionDataService.shared.loadAgentSession(id: targetID, for: canonical)
+                    XCTAssertEqual(saved?.agentKind, AgentProviderKind.codexExec.rawValue)
+                } catch {
+                    await cleanup()
+                    throw error
+                }
+                await cleanup()
+            }
         }
     }
 

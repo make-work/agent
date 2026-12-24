@@ -362,7 +362,7 @@ The recommended pattern when adding (for example) a hypothetical `acmeAgent` fam
 
 5. **Extend the runtime/factory wiring.**
    - Add the new cases to `AgentProviderKind` and the supporting maps (`commandName`, `displayName`, `mcpClientNameHint`, `runtimeKind`, `usesClaudeNativeRuntime` / new flags, `claudeRuntimeVariant` if relevant, `agentDescription`).
-   - Extend `AgentProviderBindingID` if the new family needs its own permission/settings grouping; otherwise reuse an existing binding ID and keep secure-store documents grouped accordingly.
+   - Extend `AgentProviderBindingID` if the new family needs its own permission/settings grouping; otherwise reuse an existing binding ID and keep secure-store documents grouped accordingly. A new permission level must set `isWarning` for unrestricted access: [overseer provider switches](agent-session-oversight-auto-wake.md#switching-provider) rely on it to refuse gaining Full Access.
    - Add a branch in `AgentRuntimeProviderService.makeProvider(...)` that builds and returns the headless provider, injecting app policy without a redundant forwarding wrapper.
    - For interactive runs, add a sibling of `AgentModeViewModel.makeClaudeCompatibleNativeController(...)` that constructs the adapter; pass it through `ClaudeAgentModeCoordinator`'s factory or add a coordinator analogue if the new family needs distinct steering rules.
 

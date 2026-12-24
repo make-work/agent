@@ -178,7 +178,7 @@ package enum MCPDomainSessionAdminToolDefinition {
                 "confirmation_id": .stringSchema("[confirmation_status, applying call] Confirmation UUID from pending_confirmation; its applied_result appears once the user approves. Pass it on an unchanged repeat of the carded call."),
                 "observer_session_id": .stringSchema("[unlink] Observer session UUID; default you. [link] Only you."),
                 "parent_session_id": .stringSchema("[reparent, adopt] Destination member session UUID; adopt defaults to you."),
-                "model_id": .stringSchema("[set_model] Same-agent model_id from agent_manage.list_agents."),
+                "model_id": .stringSchema("[set_model] model_id from agent_manage.list_agents. Changing agent starts a new thread with a handover."),
                 "effort": .stringSchema("[set_effort] Effort supported by the target's model."),
                 "up_to_item_id": .stringSchema("[fork] Transcript row cutoff; default the latest row."),
                 "repo_root": .stringSchema("[worktree_create, worktree_bind, merge_preview] Repository root in the target's workspace. When omitted, worktree_create and relative worktree_bind selectors use the target's sole worktree binding, or its declared PRIMARY root with no bindings; several bindings require repo_root or an identifying worktree. merge_preview uses it only to choose among the target's bound sources."),

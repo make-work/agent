@@ -85,46 +85,18 @@ extension AgentModeViewModel {
         case forcedStop, retirementTail, idleProbe, previewAugmentation
     }
 
-    /// Returns the work's result, or nil when its bounded wait expires. The worker is not
-    /// cancelled: captured-runtime cleanup can finish detached, while callers fence late writes.
-    /// Only the cancellable stream read and deadline sleep belong to the racing task group.
     private func providerSwitchAwaitDeadline<Value: Sendable>(
         _ kind: ProviderSwitchDeadline, work: @escaping @MainActor () async -> Value
     ) async -> Value? {
-        let (stream, continuation) = AsyncStream<Value>.makeStream()
-        Task { @MainActor in
-            await continuation.yield(work())
-            continuation.finish()
-        }
-        var seconds = AgentRunStopState.managedStopDeadlineSeconds
         #if DEBUG
-            if kind == .forcedStop || kind == .retirementTail {
-                seconds = test_providerSwitchStopDeadlineSeconds
-            }
-            let gate = test_providerSwitchDeadlineGates[kind]
+            return await AgentSessionHandoffRuntime.awaitProviderSwitchDeadline(
+                seconds: kind == .forcedStop || kind == .retirementTail
+                    ? test_providerSwitchStopDeadlineSeconds : AgentRunStopState.managedStopDeadlineSeconds,
+                expiry: test_providerSwitchDeadlineGates[kind], work: work
+            )
+        #else
+            return await AgentSessionHandoffRuntime.awaitProviderSwitchDeadline(work: work)
         #endif
-        let deadlineSeconds = seconds
-        let result = await withTaskGroup(of: Value?.self) { group in
-            group.addTask {
-                var iterator = stream.makeAsyncIterator()
-                return await iterator.next()
-            }
-            group.addTask {
-                #if DEBUG
-                    if let gate {
-                        await gate()
-                        return nil
-                    }
-                #endif
-                try? await Task.sleep(nanoseconds: UInt64(deadlineSeconds * 1_000_000_000))
-                return nil
-            }
-            let first = await group.next() ?? nil
-            group.cancelAll()
-            return first
-        }
-        continuation.finish()
-        return result
     }
 
     private func providerSwitchAwaitManagedStopDeadline(_ work: @escaping @MainActor () async -> Void) async -> Bool {
@@ -362,11 +334,10 @@ extension AgentModeViewModel {
             ? session.pendingHandoff.payload.flatMap(ProviderSwitchCarrierDescriptor.init) : nil
         // Corrupt retained source data must not acquire today's selected provider as its author.
         // A source-less Review remains available for the same claimed Discard mutation only.
-        let source: AgentProviderHandover.Source? = if session.pendingHandoff.providerSwitchDelivery != nil {
-            descriptor.flatMap { try? AgentProviderHandover.Source(provider: $0.sourceProvider, model: $0.sourceModel) }
-        } else {
-            try? AgentProviderHandover.Source(provider: session.selectedAgent.displayName, model: inputBarModelDisplayName(rawModel: session.selectedModelRaw, agentKind: session.selectedAgent))
-        }
+        let source = AgentSessionHandoffRuntime.providerSwitchSource(
+            session, descriptor: descriptor,
+            modelName: inputBarModelDisplayName(rawModel: session.selectedModelRaw, agentKind: session.selectedAgent)
+        )
         var preview = captureProviderSwitchPreview(session, agent: agent, model: model, source: source, descriptor: descriptor, updated: updated, cursorParameterIntent: cursorParameterIntent, retainingSummary: retainingSummary)
         preview.explicitSelection = explicitSelection
         providerSwitchPreview = preview
@@ -540,34 +511,13 @@ extension AgentModeViewModel {
             refreshProviderSwitchPreviewAfterDrift(preview)
             return
         }
-        let pendingMessageBytes = linkExecutionRuntime.pendingOverseerMessageRenderedBytes(for: session)
-        let budget = AgentProviderHandover.Budget(
-            catalogWindow: linkExecutionRuntime.providerSwitchCatalogWindow(agent: preview.destination, model: preview.model),
-            instructions: preview.instructions, composedInput: "\n\n" + composed, isPreview: true,
-            codexCarrierScalars: preview.destination == .codexExec
-                ? AgentProviderHandover.codexCarrierAllowance(
-                    composedInput: composed,
-                    parkedNote: session.selfCompactState.parkedNote?.frame,
-                    pendingOverseerMessageScalars: pendingMessageBytes
-                ) : nil,
-            antigravityCarrierBytes: preview.destination == .antigravity
-                ? AgentProviderHandover.antigravityCarrierAllowance(
-                    composedInput: composed,
-                    instructions: preview.instructions,
-                    pendingOverseerMessageBytes: pendingMessageBytes
-                ) : nil
+        let budget = linkExecutionRuntime.providerSwitchPreviewBudget(
+            session, destination: preview.destination, model: preview.model,
+            instructions: preview.instructions, composedInput: composed
         )
-        let server = preview.destination == .grokBuild ? RepoPromptMCPServerConfiguration.grokBuildRuntimeServerName : MCPIntegrationHelper.repoPromptMCPServerName
-        let reference = try? session.activeAgentSessionID.flatMap {
-            try AgentProviderHandover.HistoryReference(
-                server: server,
-                sessionID: $0,
-                historyAllowed: linkExecutionRuntime.providerSwitchHistoryToolAllowed(session, destination: preview.destination),
-                indicesMatch: true
-            )
-        }
+        let reference = linkExecutionRuntime.providerSwitchHistoryReference(session, destination: preview.destination)
         do {
-            let result = try await providerSwitchProjectedCarriers(
+            let result = try await AgentSessionHandoffRuntime.providerSwitchProjectedCarriers(
                 transcript: transcript, items: items, nextSequence: nextSequence, state: state,
                 originalSlot: originalSlot, stale: stale, source: source, reference: reference,
                 budget: budget
@@ -654,74 +604,6 @@ extension AgentModeViewModel {
         }
     }
 
-    /// Canonical retained-turn projection into the switch carriers. Preview building and the
-    /// forced-apply post-stop re-render share this so both measure identical cutoff and fit
-    /// semantics; only the transcript snapshot differs.
-    private func providerSwitchProjectedCarriers(
-        transcript: AgentTranscript, items: [AgentChatItem], nextSequence: Int,
-        state: AgentSessionRunState?, originalSlot: PendingHandoffState, stale: Bool,
-        source: AgentProviderHandover.Source, reference: AgentProviderHandover.HistoryReference?,
-        budget: AgentProviderHandover.Budget
-    ) async throws -> (projection: AgentProviderHandover.Projection, full: AgentProviderHandover.Carrier, recent: AgentProviderHandover.Carrier?, wordLimit: Int?, cutoff: UUID?) {
-        try await Task.detached(priority: .userInitiated) {
-            var canonical = AgentTranscriptIO.rebuiltTranscriptPreservingCompactedPrefix(
-                existingTranscript: transcript, workingItems: items, terminalState: state,
-                nextSequenceIndex: nextSequence, policy: .canonical
-            )
-            // Only canonical retained anchors survive normalization/save/restore. A raw tail
-            // can be one of import's three filtered meta tools and is not a durable cutoff.
-            var anchors: [(id: UUID, sequence: Int, reason: String?)] = []
-            var appliedNotices: [Int] = []
-            for turn in canonical.turns {
-                if let request = turn.request { anchors.append((request.id, request.sequenceIndex, nil)) }
-                for activity in turn.allActivities {
-                    anchors.append((activity.id, activity.sequenceIndex, activity.recoveryDiagnostic?.reason))
-                    if activity.recoveryDiagnostic?.reason == "providerSwitch", activity.recoveryDiagnostic?.outcome == "applied" { appliedNotices.append(activity.sequenceIndex) }
-                }
-                for diagnostic in turn.summary?.recoveryDiagnostics ?? [] {
-                    anchors.append((diagnostic.id, diagnostic.sequenceIndex, diagnostic.reason))
-                    if diagnostic.reason == "providerSwitch", diagnostic.outcome == "applied" { appliedNotices.append(diagnostic.sequenceIndex) }
-                }
-            }
-            let originalSequence = originalSlot.sourceItemID.flatMap { oldID in anchors.first(where: { $0.id == oldID })?.sequence }
-            let ownAppliedSequence = appliedNotices.filter { sequence in originalSequence.map { sequence > $0 } ?? true }.max()
-            func isOwnPendingNotice(_ sequence: Int, reason: String?) -> Bool {
-                guard originalSlot.providerSwitchDelivery != nil, reason == "providerSwitch" else { return false }
-                if let originalSequence { return sequence > originalSequence }
-                // Nil/missing old cutoff must not erase older completed switches. The latest
-                // applied notice identifies this still-pending transition without a new field.
-                return ownAppliedSequence.map { sequence >= $0 } ?? false
-            }
-            let cutoff = (!stale && originalSlot.providerSwitchDelivery != nil) ? originalSlot.sourceItemID
-                : anchors.filter { !isOwnPendingNotice($0.sequence, reason: $0.reason) }.max(by: { $0.sequence < $1.sequence })?.id
-            let cutoffSequence = cutoff.flatMap { id in anchors.first(where: { $0.id == id })?.sequence }
-            if let cutoffSequence {
-                canonical.turns = canonical.turns.filter { turn in
-                    (turn.request?.sequenceIndex ?? turn.allActivities.first?.sequenceIndex ?? turn.summary?.recoveryDiagnostics?.first?.sequenceIndex ?? 0) <= cutoffSequence
-                }
-            }
-            // Keep original ordinals, including retained compacted diagnostic anchors. Strip
-            // this pending transition's own notices even when its original history was empty.
-            for t in canonical.turns.indices {
-                for s in canonical.turns[t].responseSpans.indices {
-                    canonical.turns[t].responseSpans[s].activities.removeAll { activity in
-                        (cutoffSequence.map { activity.sequenceIndex > $0 } ?? false)
-                            || isOwnPendingNotice(activity.sequenceIndex, reason: activity.recoveryDiagnostic?.reason)
-                    }
-                }
-                canonical.turns[t].summary?.recoveryDiagnostics?.removeAll { diagnostic in
-                    (cutoffSequence.map { diagnostic.sequenceIndex > $0 } ?? false)
-                        || isOwnPendingNotice(diagnostic.sequenceIndex, reason: diagnostic.reason)
-                }
-            }
-            let projection = try AgentProviderHandover.project(canonical)
-            let full = AgentProviderHandover.history(projection, source: source, historyReference: reference)
-            let recent = AgentProviderHandover.newestCompleteTurns(projection, source: source, historyReference: reference, budget: budget)
-            let words = AgentProviderHandover.summaryWordLimit(for: projection, source: source, historyReference: reference, budget: budget)
-            return (projection, full, recent, words, cutoff)
-        }.value
-    }
-
     private func refreshProviderSwitchPreviewAfterDrift(_ preview: ProviderSwitchPreview) {
         guard providerSwitchPreview?.id == preview.id else { return }
         providerSwitchPreview?.building = false
@@ -802,7 +684,7 @@ extension AgentModeViewModel {
         guard let source = preview.source, let budget = preview.budget else { return nil }
         let revision = session.sourceItemsRevision
         do {
-            let result = try await providerSwitchProjectedCarriers(
+            let result = try await AgentSessionHandoffRuntime.providerSwitchProjectedCarriers(
                 transcript: session.transcript, items: session.items,
                 nextSequence: session.nextSequenceIndex, state: session.runState,
                 originalSlot: preview.originalHandoff,

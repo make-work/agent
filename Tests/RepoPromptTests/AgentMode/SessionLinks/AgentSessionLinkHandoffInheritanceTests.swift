@@ -2416,6 +2416,188 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
             }
         }
 
+        // MARK: Automatic switch
+
+        private func automaticSwitch(
+            _ fixture: Fixture, to agent: AgentProviderKind, model: String = "unknown-window",
+            fence: @escaping @MainActor () async -> AgentSessionLinkSendCommitOutcome = { .committed }
+        ) async throws -> AgentSessionLinkModelOutcome {
+            let vm = fixture.viewModel, session = fixture.sourceSession
+            let catalog = AgentModelCatalogRuntime.shared
+            catalog.record([.init(
+                rawValue: model, displayName: "Test model", description: nil, isPlaceholderDefault: false, isProviderDefault: false
+            )], for: agent, generation: catalog.productionGeneration(for: agent))
+            defer { catalog.invalidate(agent) }
+            return try await vm.linkExecutionRuntime.agentSessionLinkPerformSetModel(
+                to: automaticSwitchCandidate(fixture),
+                modelID: AgentModelSelectionID(agentRaw: agent.rawValue, modelRaw: model).rawValue,
+                liveness: { .init(observerEndpointIsLive: true, targetEndpointIsLive: true, targetWindowIsClosing: false) },
+                availability: { .init(openCodeAvailable: true, antigravityAvailable: true) }, reauthorize: fence
+            )
+        }
+
+        private func automaticSwitchCandidate(_ fixture: Fixture) throws -> AgentSessionLinkEndpointCandidate {
+            try XCTUnwrap(fixture.viewModel.agentSessionLinkCandidate(
+                tabID: fixture.sourceTabID, sessionID: XCTUnwrap(fixture.sourceSession.activeAgentSessionID),
+                tabName: "Target", isWindowClosing: false
+            ))
+        }
+
+        private func linkedSend(_ fixture: Fixture, message: String) async throws -> AgentSessionLinkSendTransactionOutcome {
+            let observer = DomainAgentSessionLinkEndpointIdentity(
+                windowID: 2, workspaceID: UUID(), tabID: UUID(), sessionID: UUID(),
+                persistentBindingGeneration: UUID(), bindingTransitionGeneration: 1
+            )
+            return try await fixture.viewModel.linkExecutionRuntime.agentSessionLinkPerformSend(
+                to: automaticSwitchCandidate(fixture),
+                request: .init(
+                    linkID: UUID(), linkGeneration: 1, observerEndpoint: observer,
+                    observerDisplayName: "Planning", message: message, workflow: nil
+                ),
+                liveness: { .init(observerEndpointIsLive: true, targetEndpointIsLive: true, targetWindowIsClosing: false) },
+                commitAuthorization: { .committed }
+            )
+        }
+
+        func testAutomaticSwitchAfterFailedCodexTurnRequiresATerminalReadableThread() async throws {
+            let cases: [(status: CodexNativeSessionController.ThreadSnapshot.RuntimeStatus, applies: Bool)] = [
+                (.systemError, true), (.notLoaded, true), (.active(activeFlags: []), false)
+            ]
+            for (status, applies) in cases {
+                try await withFixture { fixture in
+                    let session = fixture.sourceSession
+                    let recorder = LifecycleRecorder()
+                    session.selectedAgent = .codexExec
+                    session.permissionProfile = .mcpSafeDefaults
+                    session.codexConversationID = "failed-thread"
+                    session.runState = .failed
+                    session.codexController = LifecycleNoopCodexController(
+                        recorder: recorder, snapshotLatestTurnStatus: .failed, snapshotRuntimeStatus: status
+                    )
+                    fixture.viewModel.test_setAgentSessionSaver { _, _, _ in fixture.rootURL.appendingPathComponent("failed.json") }
+                    let outcome = try await automaticSwitch(fixture, to: .openCode)
+                    XCTAssertEqual(session.selectedAgent, applies ? .openCode : .codexExec, "\(status)")
+                    XCTAssertEqual(session.codexConversationID, applies ? nil : "failed-thread", "\(status)")
+                    XCTAssertEqual(recorder.events.contains("codex:shutdown"), applies, "\(status)")
+                    if applies {
+                        guard case .accepted = outcome else { return XCTFail("\(status): \(outcome)") }
+                    } else {
+                        guard case let .switchRefused(code, detail) = outcome else { return XCTFail("\(status): \(outcome)") }
+                        XCTAssertEqual(code, "provider_switch_blocked", "The session already reads as sendable, so waiting would loop")
+                        XCTAssertFalse(detail.contains("worktree"), detail)
+                    }
+                }
+            }
+        }
+
+        func testAutomaticSwitchReservesInitialContextForTheNextMessage() async throws {
+            for hasPrompt in [false, true] {
+                try await withFixture(isolatedRepository: true) { fixture in
+                    let session = fixture.sourceSession
+                    fixture.viewModel.test_setAgentSessionSaver { _, _, _ in fixture.rootURL.appendingPathComponent("context.json") }
+                    session.permissionProfile = .mcpSafeDefaults
+                    // One user message and no reply: a fresh provider would also get the prompt text.
+                    session.setItemsSilently([], reason: .testOverride)
+                    session.transcript = .empty
+                    let reserve = DomainAgentSessionLinkTextBudget.messageMaxBytes + AgentSessionLinkMessageEnvelope.framingMaxByteCount
+                    let instructions = fixture.viewModel.linkExecutionRuntime.providerSwitchInstructionStrings(session, destination: .antigravity)
+                    let allowance = AgentProviderHandover.antigravityCarrierAllowance(
+                        composedInput: String(repeating: "x", count: reserve), instructions: instructions
+                    )
+                    session.appendItem(.user(String(repeating: "h", count: allowance - 15000), sequenceIndex: session.nextSequenceIndex))
+                    if hasPrompt { fixture.window.promptManager.promptText = String(repeating: "p", count: 30000) }
+                    let outcome = try await automaticSwitch(fixture, to: .antigravity, model: "test-native")
+                    if hasPrompt {
+                        guard case .switchRefused("provider_handover_does_not_fit", _) = outcome else { return XCTFail("\(outcome)") }
+                    } else {
+                        guard case .accepted = outcome else { return XCTFail("\(outcome)") }
+                    }
+                }
+            }
+        }
+
+        func testAutomaticSwitchTwiceKeepsTheOriginalSourceAndCutoff() async throws {
+            try await withFixture { fixture in
+                let session = fixture.sourceSession
+                fixture.viewModel.test_setAgentSessionSaver { _, _, _ in fixture.rootURL.appendingPathComponent("twice.json") }
+                session.selectedAgent = .claudeCode
+                session.permissionProfile = .mcpSafeDefaults
+                let cutoff = session.items.last?.id
+                guard case .accepted = try await automaticSwitch(fixture, to: .codexExec) else { return XCTFail("first switch") }
+                let first = try XCTUnwrap(session.pendingHandoff.payload.flatMap(ProviderSwitchCarrierDescriptor.init))
+                XCTAssertEqual(first.sourceProvider, AgentProviderKind.claudeCode.displayName)
+                guard case .accepted = try await automaticSwitch(fixture, to: .openCode) else { return XCTFail("second switch") }
+                let second = try XCTUnwrap(session.pendingHandoff.payload.flatMap(ProviderSwitchCarrierDescriptor.init))
+                XCTAssertEqual(session.selectedAgent, .openCode)
+                XCTAssertEqual(second.sourceProvider, first.sourceProvider, "Codex never saw this history")
+                XCTAssertEqual(second.sourceModel, first.sourceModel)
+                XCTAssertEqual(session.pendingHandoff.sourceItemID, cutoff)
+            }
+        }
+
+        func testAutomaticSwitchWithoutHistoryStagesNothingAndTheNextSendIsAdmitted() async throws {
+            try await withFixture { fixture in
+                let session = fixture.sourceSession
+                fixture.viewModel.test_setAgentSessionSaver { _, _, _ in fixture.rootURL.appendingPathComponent("empty.json") }
+                session.permissionProfile = .mcpSafeDefaults
+                session.setItemsSilently([], reason: .testOverride)
+                session.transcript = .empty
+                guard case let .accepted(receipt) = try await automaticSwitch(fixture, to: .openCode) else { return XCTFail("switch") }
+                XCTAssertEqual(receipt.providerSwitch, .init(handover: nil, isSaved: true))
+                XCTAssertEqual(session.pendingHandoff, .init())
+                let admission = await fixture.viewModel.linkExecutionRuntime.providerSwitchSendAdmission(session: session, input: "begin")
+                guard case .success = admission else { return XCTFail("An empty switch must not block the next send: \(admission)") }
+            }
+        }
+
+        func testAutomaticSwitchSurvivesReloadWithCompactedHistoryAndDeliversOnce() async throws {
+            try await withFixture { fixture in
+                let vm = fixture.viewModel, session = fixture.sourceSession
+                vm.test_setAgentSessionSaver { saved, workspace, _ in
+                    try await AgentSessionDataService.shared.saveAgentSession(saved, for: workspace)
+                }
+                let request = AgentChatItem.user("compacted original task", sequenceIndex: 0)
+                var turn = AgentTranscriptTurn(
+                    request: .init(from: request), responseSpans: [], conclusionActivityID: nil,
+                    terminalState: .completed, startedAt: request.timestamp, completedAt: request.timestamp
+                )
+                turn.retentionTier = .condensed
+                turn.summary = .init(
+                    requestText: nil, conclusionText: "retained conclusion", compactConclusionText: nil, middleSummaryText: nil,
+                    toolCount: 0, notableToolNames: [], keyPaths: [], compactedActivityCount: 0, hadWarning: false, hadError: false
+                )
+                session.setItemsSilently([], reason: .testOverride)
+                session.transcript = AgentTranscript(turns: [turn])
+                session.nextSequenceIndex = 1
+                session.permissionProfile = .mcpSafeDefaults
+                session.organizationalParentID = UUID()
+                session.delegationScopeID = UUID()
+                let endpoint = vm.linkExecutionRuntime.agentSessionLinkObserverEndpoint(tabID: session.tabID)
+                let parent = session.organizationalParentID, delegation = session.delegationScopeID
+                let worktrees = session.worktreeBindings
+
+                guard case .accepted = try await automaticSwitch(fixture, to: .openCode) else { return XCTFail("switch") }
+                XCTAssertEqual(vm.linkExecutionRuntime.agentSessionLinkObserverEndpoint(tabID: session.tabID), endpoint)
+                session.hasLoadedPersistedState = false
+                let restored = await vm.ensureSessionReady(tabID: session.tabID, reconnectActiveProviders: false)
+                XCTAssertEqual(restored.selectedAgent, .openCode)
+                XCTAssertEqual(restored.pendingHandoff.providerSwitchDelivery, .ready)
+
+                var inputs: [String] = []
+                vm.test_providerSwitchStart = { _, input, _ in inputs.append(input) }
+                fixture.window.promptManager.apiSettingsViewModel?.isOpenCodeConnected = true
+                guard case .delivered = try await linkedSend(fixture, message: "carry me") else { return XCTFail("send") }
+                XCTAssertEqual(inputs.count, 1)
+                XCTAssertTrue(inputs.first?.contains("retained conclusion") == true)
+                XCTAssertTrue(inputs.first?.contains("carry me") == true)
+                XCTAssertEqual(restored.pendingHandoff.providerSwitchDelivery, .sending, "A second delivery needs review")
+                XCTAssertEqual(vm.linkExecutionRuntime.agentSessionLinkObserverEndpoint(tabID: session.tabID), endpoint, "Links stay bound")
+                XCTAssertEqual(restored.organizationalParentID, parent)
+                XCTAssertEqual(restored.delegationScopeID, delegation)
+                XCTAssertEqual(restored.worktreeBindings, worktrees)
+            }
+        }
+
         func testSwitchRollbackRequiresPrewriteEvidenceAndRetirementCannotSaveEmptyContext() async throws {
             enum Fault: Error { case possibleWrite }
             for fault in ["prewrite", "possibleWrite"] {

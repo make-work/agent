@@ -369,11 +369,17 @@ final class SessionAdminWindowsStructureHost: SessionAdminStructureHost {
         case let .accepted(receipt):
             var fields = ["model_id": receipt.modelID, "model": receipt.modelRaw]
             fields["effort"] = receipt.reasoningEffortRaw
+            if let providerSwitch = receipt.providerSwitch {
+                fields["handover"] = providerSwitch.handover
+                fields["persistence"] = providerSwitch.persistence
+            }
             return .applied(changed: receipt.changed, fields: fields)
         case let .blocked(failure):
             return .blocked(failure.rawValue)
         case let .refused(_, detail, _):
             return .invalid(detail)
+        case let .switchRefused(code, detail):
+            return .blocked("\(code): \(detail)")
         case let .invalid(message):
             return .invalid(message)
         }

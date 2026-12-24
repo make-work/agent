@@ -78,6 +78,10 @@ final class SessionAdminToolCatalogPolicyTests: XCTestCase {
         let definition = try XCTUnwrap(MCPDomainCanonicalToolDefinitions.definition(named: toolName))
         let schema = try XCTUnwrap(definition.inputSchema.objectValue)
         XCTAssertEqual(schema["additionalProperties"], .bool(false))
+        XCTAssertEqual(schema["properties"]?.objectValue?["model_id"], .object([
+            "type": .string("string"),
+            "description": .string("[set_model] model_id from agent_manage.list_agents. Changing agent starts a new thread with a handover.")
+        ]))
         XCTAssertEqual(schema["required"], .array([.string("op")]))
         let properties = try XCTUnwrap(schema["properties"]?.objectValue)
         XCTAssertEqual(

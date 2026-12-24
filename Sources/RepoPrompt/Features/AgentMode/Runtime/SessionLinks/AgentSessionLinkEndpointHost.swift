@@ -77,7 +77,7 @@ extension AgentSessionLinkEndpointHost {
         to _: AgentSessionLinkEndpointCandidate,
         modelID _: String,
         liveness _: @escaping AgentSessionLinkSendLivenessProbe,
-        reauthorize _: @MainActor () async -> AgentSessionLinkSendCommitOutcome
+        reauthorize _: @escaping @MainActor () async -> AgentSessionLinkSendCommitOutcome
     ) async -> AgentSessionLinkModelOutcome {
         .blocked(.endpointHost)
     }
@@ -260,7 +260,7 @@ protocol AgentSessionLinkRuntimeHost: AnyObject {
         to candidate: AgentSessionLinkEndpointCandidate,
         modelID: String,
         liveness: @escaping AgentSessionLinkSendLivenessProbe,
-        reauthorize: @MainActor () async -> AgentSessionLinkSendCommitOutcome
+        reauthorize: @escaping @MainActor () async -> AgentSessionLinkSendCommitOutcome
     ) async -> AgentSessionLinkModelOutcome
 
     /// Exact session-incarnation opt-in; default hosts fail closed. Neither method creates grants.

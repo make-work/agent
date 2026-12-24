@@ -647,6 +647,20 @@ final class AgentProviderPreferenceSnapshotStore {
         )
     }
 
+    func effectivePermissionLevel(
+        for agent: AgentProviderKind, profile: AgentProviderPermissionProfile
+    ) -> AgentProviderPermissionLevelID {
+        switch agent.providerBindingID {
+        case .codex: .codex(effectiveCodexPermissionLevel(profile: profile, documents: nil))
+        case .claude: .claude(effectiveClaudePermissionLevel(profile: profile, documents: nil))
+        case .openCode: .openCode(effectiveOpenCodePermissionLevel(profile: profile, documents: nil))
+        case .antigravity: .antigravity(effectiveAntigravityPermissionLevel(profile: profile, documents: nil))
+        case .cursor: .cursor(effectiveCursorPermissionLevel(profile: profile, documents: nil))
+        case .grokBuild: .grokBuild(effectiveGrokBuildPermissionLevel(profile: profile, documents: nil))
+        case .devin: .devin(effectiveDevinPermissionLevel(profile: profile, documents: nil))
+        }
+    }
+
     private func effectiveCodexPermissionLevel(
         profile: AgentProviderPermissionProfile,
         documents: AgentPermissionSecureStore.Documents?
