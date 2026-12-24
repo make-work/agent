@@ -1293,6 +1293,79 @@ import XCTest
             }
         }
 
+        func testStopReturnsQueuedCodexMessagesAboveThePaneDraft() async throws {
+            try await verifyStopReturnsQueuedCodexMessages(closesPane: false, paneDraft: "pane draft")
+        }
+
+        func testStopReturnsIdenticalQueuedMessagesToAnEmptyPane() async throws {
+            try await verifyStopReturnsQueuedCodexMessages(closesPane: false, paneDraft: "")
+        }
+
+        func testStopKeepsQueuedCodexMessagesWithTheWriterAfterThePaneCloses() async throws {
+            try await verifyStopReturnsQueuedCodexMessages(closesPane: true, paneDraft: "")
+        }
+
+        private func verifyStopReturnsQueuedCodexMessages(closesPane: Bool, paneDraft: String) async throws {
+            let fixture = try await DurableAgentAdmissionFixture.make()
+            trackCleanup { await fixture.cleanup() }
+            let shared = try await presentSharedAgentTab(in: fixture)
+            let reader = fixture.window
+            let owner = shared.writer.agentModeViewModel
+            let session = try XCTUnwrap(owner.sessions[shared.tab])
+            session.selectedAgent = .codexExec
+            owner.storeDraftText(for: shared.tab, "writer draft")
+            reader.promptManager.loadComposeTabsFromWorkspace(shared.workspace, syncPromptText: true)
+            reader.agentModeViewModel.setAgentModeActive(true)
+            let store = reader.agentModeViewModel.ui.sharedSession
+            let projection = try XCTUnwrap(store.current)
+
+            // Accept each message from the real pane, then queue it as an active Codex run would.
+            var inputs: [any AgentPeerComposerInput] = []
+            store.resolveActions = { _, _ in
+                AgentWindowSessionActions(submit: { _, input in
+                    if let input { inputs.append(input) }
+                    return .submitted
+                }, stop: { _ in false })
+            }
+            for text in ["B", "C", "C"] {
+                projection.draft.text = text
+                let sent = await projection.send(text)
+                XCTAssertEqual(sent, .submitted)
+                XCTAssertEqual(projection.draft.text, "")
+            }
+            XCTAssertEqual(inputs.count, 3)
+            session.codexFallbackQueue = inputs.map { input in
+                var entry = AgentTabSession.CodexFallbackQueueEntry(
+                    id: UUID(), providerText: input.text, attachments: [], taggedFileAttachments: [],
+                    model: nil, reasoningEffort: nil, serviceTier: nil, autoEffortApplied: false,
+                    attachmentReservationID: nil, optimisticUserItemID: nil, draftText: input.text,
+                    origin: .manual, fallbackReason: .activeWithoutAuthoritativeIdentity,
+                    originThreadID: "thread", originControllerInstanceID: ObjectIdentifier(session),
+                    originControllerGeneration: session.codexControllerGeneration, originRunID: UUID(),
+                    originRunAttemptID: UUID(), blockingTurn: nil, state: .queued,
+                    monitoringDispatchContext: nil, stopFence: nil
+                )
+                entry.peerOrigin = .init(input: input)
+                return entry
+            }
+            projection.draft.text = paneDraft
+            if closesPane {
+                reader.beginClose()
+                await reader.tearDown()
+                WindowStatesManager.shared.unregisterWindowState(reader)
+            }
+
+            owner.test_codexCoordinator.abandonCodexFallbackQueue(session: session, reason: "Stopped")
+
+            if closesPane {
+                XCTAssertEqual(session.draftText, "B\nC\nC\nwriter draft")
+                XCTAssertEqual(session.composerState.recoveredQueue.map(\.text), ["B\nC\nC\nwriter draft"])
+            } else {
+                XCTAssertEqual(projection.draft.text, paneDraft.isEmpty ? "B\nC\nC" : "B\nC\nC\npane draft")
+                XCTAssertEqual(session.draftText, "writer draft")
+            }
+        }
+
         func testPeerOpeningDuringHydrationFollowsTheWritersTranscriptAndRunState() async throws {
             let fixture = try await DurableAgentAdmissionFixture.make()
             trackCleanup { await fixture.cleanup() }
