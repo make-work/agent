@@ -3632,7 +3632,6 @@ private extension AgentModeViewModel {
             selectedWorkflow: selectedWorkflow,
             stagedSlashCommand: stagedSlashCommandProps(tabID: currentTabID),
             selectedAgent: selectedAgent,
-            autoEditPermissionGuidance: autoEditPermissionGuidance,
             runState: runState,
             autoEditEnabled: autoEditEnabled,
             interviewFirst: interviewFirst,

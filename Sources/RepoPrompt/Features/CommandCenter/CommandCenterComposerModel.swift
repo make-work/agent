@@ -310,7 +310,6 @@ final class CommandCenterComposerModel: ObservableObject {
                     selectedWorkflow: state.workflow,
                     stagedSlashCommand: nil,
                     selectedAgent: state.agent,
-                    autoEditPermissionGuidance: nil,
                     runState: .idle,
                     autoEditEnabled: state.effectiveAutoEdit,
                     interviewFirst: false,
