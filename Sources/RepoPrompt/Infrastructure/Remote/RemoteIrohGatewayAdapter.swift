@@ -268,22 +268,9 @@ final class RemoteIrohGatewayAdapter {
         }
 
         var messageID: UUID?
-        var pairing: SentryTelemetryBootstrap.PairingContext?
-        var pairingTrace: SentryTelemetryBootstrap.TraceSpan?
-        var pairingResponseSent = false
-        defer {
-            if let pairingTrace {
-                SentryTelemetryBootstrap.finishRemotePairing(pairingTrace, attemptID: pairing?.attemptID, delivered: pairingResponseSent)
-            }
-        }
         do {
             let frame = try request.frame()
             messageID = frame.messageID
-            if let step = SentryTelemetryBootstrap.PairingContext.Step(frame.kind) {
-                let context = SentryTelemetryBootstrap.PairingContext(step: step, path: path)
-                pairing = context
-                pairingTrace = SentryTelemetryBootstrap.beginRemotePairing(context)
-            }
             let isUnpairRequest = isUnpairRPC(frame)
             let originalContext: RemoteGatewayRequestContext? = if !isUnpairRequest,
                                                                    frame.kind == .rpcRequest || frame.kind == .eventSubscribe
@@ -295,10 +282,8 @@ final class RemoteIrohGatewayAdapter {
             let response = try await response(
                 to: frame,
                 peerEndpointID: peerEndpointID,
-                path: path,
-                pairing: &pairing
+                path: path
             )
-            pairing?.failure = .encodeResponse
             guard request.generation == activeGeneration else {
                 request.close()
                 return
@@ -312,12 +297,7 @@ final class RemoteIrohGatewayAdapter {
             if isUnpairRequest {
                 Self.unpairLogger.info("Sending framed Iroh Unpair response after durable revocation")
             }
-            pairing?.failure = .sendResponse
             try await request.respond(response)
-            if let pairing {
-                pairingResponseSent = true
-                SentryTelemetryBootstrap.recordRemotePairingResponse(pairing)
-            }
             if isUnpairRequest {
                 Self.unpairLogger.info("Framed Iroh Unpair response delivery completed")
             }
@@ -335,14 +315,6 @@ final class RemoteIrohGatewayAdapter {
             guard request.generation == activeGeneration else {
                 request.close()
                 return
-            }
-            if let pairing, !(error is CancellationError) {
-                let failure: SentryTelemetryBootstrap.PairingFailure = if case let RemoteIrohGatewayAdapterError.remote(response) = error {
-                    .init(code: response.code)
-                } else {
-                    pairing.failure
-                }
-                SentryTelemetryBootstrap.recordRemotePairingFailure(failure, context: pairing)
             }
             let frame = makeStreamError(error, messageID: messageID)
             do {
@@ -367,23 +339,18 @@ final class RemoteIrohGatewayAdapter {
     private func response(
         to frame: RemoteWireFrame,
         peerEndpointID: String,
-        path: RemoteIrohPathKind,
-        pairing: inout SentryTelemetryBootstrap.PairingContext?
+        path: RemoteIrohPathKind
     ) async throws -> RemoteWireFrame {
         guard frame.wireVersion == RemoteWireProtocol.currentVersion else {
-            pairing?.failure = .unsupportedWireVersion
             throw RemoteIrohGatewayAdapterError.unsupportedWireVersion
         }
 
         switch frame.kind {
         case .pairingHello, .pairingPrepare:
-            pairing?.failure = .decodeRequest
             let hello = try frame.decodedPayload(as: RemotePairingHello.self, expectedKind: frame.kind)
             guard (frame.kind == .pairingPrepare) == (hello.request.attemptID != nil) else {
                 throw RemoteIrohGatewayAdapterError.malformedPayload
             }
-            pairing?.attemptID = hello.request.attemptID ?? frame.messageID
-            pairing?.failure = .rejected
             let routed = await router.route(
                 .pairIroh(hello.request, authenticatedPeerEndpointID: peerEndpointID),
                 context: .init(endpointID: peerEndpointID, deviceID: "", authorizationHeader: nil)
@@ -392,18 +359,15 @@ final class RemoteIrohGatewayAdapter {
             return RemoteWireFrame(kind: .helloAccepted, messageID: frame.messageID, payload: payload)
 
         case .pairingConfirm:
-            pairing?.failure = .decodeRequest
             let confirmation = try frame.decodedPayload(
                 as: RemotePairingConfirmation.self,
                 expectedKind: .pairingConfirm
             )
-            pairing?.attemptID = confirmation.attemptID
             do {
                 try router.confirmIroh(confirmation, peerEndpointID: peerEndpointID)
             } catch {
                 throw RemoteIrohGatewayAdapterError.remote(RemoteGatewayRequestRouter.pairingError(error))
             }
-            pairing?.failure = .encodeResponse
             return try RemoteWireFrame(
                 kind: .pairingConfirmed, messageID: frame.messageID, encoding: confirmation.attemptID
             )

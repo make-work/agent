@@ -96,7 +96,7 @@ counts. Routine changes do not require full `make dev-test` or `preflight.sh pr-
 `Release Candidate` workflow for packaging changes.
 
 **Style means integration passed, not release-ready.** It still requires all root,
-provider, module, static, secret and Sentry/privacy obligations. Tip/stable qualify
+provider, module, static, secret and native app build obligations. Tip/stable qualify
 the exact artifact they publish, including older-runtime compatibility. See
 [integration admission](architecture/ci-admission.md) for the full boundary.
 

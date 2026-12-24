@@ -553,7 +553,7 @@ package final class StableMenuContextView: NSView {
 /// `NSMenu.popUp` runs a nested tracking run loop until the menu closes. libdispatch's
 /// main-queue drain is not re-entrant, so a popup started from a
 /// `DispatchQueue.main.async` block starves every other main-queue block — MainActor
-/// jobs, timers that hop through the queue, Sentry's hang probe — for as long as the
+/// jobs, timers that hop through the queue — for as long as the
 /// menu stays open, which surfaced as the REPOPROMPT-16N "App Hanging" group. A
 /// `CFRunLoopPerformBlock` callback carries no such guard: the nested tracking loop
 /// keeps servicing the main queue while the menu is up.

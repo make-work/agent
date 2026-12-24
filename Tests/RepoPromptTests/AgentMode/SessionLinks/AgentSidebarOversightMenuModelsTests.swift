@@ -3284,7 +3284,7 @@ final class StableMenuDeferredPresentationTests: XCTestCase {
     }
 
     /// Posts a main-queue block that sets the returned flag — the same path MainActor
-    /// jobs and Sentry's hang probe take.
+    /// jobs take.
     private func postMainQueueSentinel() -> Flag {
         let flag = Flag()
         DispatchQueue.main.async {

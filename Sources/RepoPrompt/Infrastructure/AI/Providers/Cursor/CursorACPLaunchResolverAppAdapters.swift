@@ -31,7 +31,7 @@ extension CursorACPLaunchResolver {
                     environmentFilter: ProviderEnvironmentFiltering.cliFilter(for: .cursor)
                 )
             },
-            failureRecorder: Self.recordAppFailure,
+            failureRecorder: { _, _ in },
             nowProvider: { ProcessInfo.processInfo.systemUptime },
             deadlineWaiter: CursorACPLaunchResolver.defaultDeadlineWaiter,
             aggregateProbeTimeout: 10,
@@ -46,7 +46,7 @@ extension CursorACPLaunchResolver {
         },
         probeRunner: ProbeRunner? = nil,
         environmentFilter: @escaping CLIProcessConfiguration.EnvironmentFilter = ProviderEnvironmentFiltering.cliFilter(for: .cursor),
-        failureRecorder: @escaping FailureRecorder = CursorACPLaunchResolver.recordAppFailure,
+        failureRecorder: @escaping FailureRecorder = { _, _ in },
         nowProvider: @escaping NowProvider = { ProcessInfo.processInfo.systemUptime },
         deadlineWaiter: @escaping DeadlineWaiter = CursorACPLaunchResolver.defaultDeadlineWaiter,
         aggregateProbeTimeout: TimeInterval = 10
@@ -77,7 +77,7 @@ extension CursorACPLaunchResolver {
         },
         probeRunner: ProbeRunner? = nil,
         environmentFilter: @escaping CLIProcessConfiguration.EnvironmentFilter = ProviderEnvironmentFiltering.cliFilter(for: .cursor),
-        failureRecorder: @escaping FailureRecorder = CursorACPLaunchResolver.recordAppFailure,
+        failureRecorder: @escaping FailureRecorder = { _, _ in },
         nowProvider: @escaping NowProvider = { ProcessInfo.processInfo.systemUptime },
         deadlineWaiter: @escaping DeadlineWaiter = CursorACPLaunchResolver.defaultDeadlineWaiter,
         aggregateProbeTimeout: TimeInterval = 10
@@ -104,7 +104,7 @@ extension CursorACPLaunchResolver {
             environmentProvider: @escaping @Sendable (_ enableDebugLogging: Bool) async -> [String: String],
             supplementalPathProvider: @escaping SupplementalPathProvider,
             probeRunner: @escaping ProbeRunner,
-            failureRecorder: @escaping FailureRecorder = CursorACPLaunchResolver.recordAppFailure,
+            failureRecorder: @escaping FailureRecorder = { _, _ in },
             nowProvider: @escaping NowProvider,
             deadlineWaiter: @escaping DeadlineWaiter,
             aggregateProbeTimeout: TimeInterval = 10,
@@ -124,10 +124,4 @@ extension CursorACPLaunchResolver {
             )
         }
     #endif
-
-    private static func recordAppFailure(_ source: ShellEnvironmentSource?, _ candidateCount: Int) {
-        AgentCLILaunchDiagnostics.recordPathResolutionFailure(
-            providerKind: .cursor, shellEnvironmentSource: source, candidateCount: candidateCount
-        )
-    }
 }

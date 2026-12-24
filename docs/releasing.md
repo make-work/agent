@@ -520,7 +520,7 @@ inventory in both environments:
 | Notarytool private key/key ID/issuer | `NOTARYTOOL_PRIVATE_KEY_BASE64` / `NOTARYTOOL_KEY_ID` / `NOTARYTOOL_ISSUER_ID` | `SUCCESSOR_NOTARYTOOL_PRIVATE_KEY_BASE64` / `SUCCESSOR_NOTARYTOOL_KEY_ID` / `SUCCESSOR_NOTARYTOOL_ISSUER_ID` |
 | Transition Installer P12/password | not used | `SUCCESSOR_DEVELOPER_ID_INSTALLER_P12_BASE64` / `SUCCESSOR_DEVELOPER_ID_INSTALLER_P12_PASSWORD` |
 
-Also retain `CI_KEYCHAIN_PASSWORD`, `SPARKLE_PRIVATE_KEY`, the Sentry credentials/configuration,
+Also retain `CI_KEYCHAIN_PASSWORD`, `SPARKLE_PRIVATE_KEY`,
 and the environment-specific update-repository token. The workflows derive application and Installer
 identity labels from `Scripts/apple_identity_policy.json` through `stable_rollout.py
 packaging-context`; do not configure `SIGN_IDENTITY`, `SUCCESSOR_SIGN_IDENTITY`, or an installer-name
@@ -538,16 +538,10 @@ final Installer-signed PKG is the only Apple submission in package mode. Every s
 Apple submission ID. A failed or non-accepted submission with an ID automatically retrieves its
 `notarytool log` before the step fails.
 
-Tip builds use the same Sentry-linked binary and symbolication policy as stable
-releases. The secret-free stage enables Sentry linking and carries release dSYMs
-inside the staged archive without a DSN or auth token. Only the protected
-`tip-release` signing job receives `SENTRY_DSN`, `SENTRY_AUTH_TOKEN`, and the
-Sentry org/project variables: it injects the DSN through
-`sign_staged_release.sh`, uploads the staged dSYMs before signed assets leave
-the job, and requires the final artifact manifest to record
-`telemetry_enabled: true`. The workflow materializes Sentry auth in an
-owner-only temporary token file and removes it through the job's always-run
-cleanup step.
+Tip builds use the same debug-symbol policy as stable releases. The secret-free
+stage generates dSYMs and carries them inside the staged archive; the protected
+`tip-release` signing job checks their UUIDs against the staged executables
+before signing. See [Debug symbols](#debug-symbols).
 
 ### Tip history: optional signed catalogs
 
@@ -722,8 +716,6 @@ these checks against their signed, checksum-bound artifacts; transition PKGs
 are expanded and checked without installation. Nothing is rebuilt or re-signed
 on the compatibility runners. The runtime and native architecture must match
 the selected matrix cell, and failures retain a JSON result plus smoke logs.
-Automated packaged smoke disables telemetry for the test process so CI activity
-does not contribute production Sentry events.
 
 This detects unknown missing-symbol and startup regressions beyond the bounded
 symbol denylist. It does **not** establish macOS 14 compatibility. GitHub retired
@@ -922,80 +914,19 @@ Add these environment secrets:
 | `SPARKLE_PRIVATE_KEY` | Modern Sparkle EdDSA private-key seed for the CE update channel. It must decode from base64 to exactly 32 bytes. |
 | `PUBLIC_UPDATE_REPOSITORY_TOKEN` | Fine-grained GitHub token scoped only to `repoprompt/repoprompt-ce-updates` with repository contents read/write permission. |
 | `TIP_UPDATE_REPOSITORY_TOKEN` | Fine-grained GitHub token scoped only to `repoprompt/repoprompt-ce-tip-updates` with repository contents read/write permission. Do not reuse the stable update token. |
-| `SENTRY_DSN` | Sentry DSN injected into official signed builds for release routing. It is not a credential, but keep it in the protected release environment so unofficial artifacts do not route telemetry to the official project. |
-| `SENTRY_AUTH_TOKEN` | Sentry Organization Token used for draft-time debug-symbol/release metadata and verified-promotion deploy recording. Create it with the fixed `org:ci` scope; Organization Token scopes are immutable, and release tooling does not inspect or change them. |
 
-Add these non-secret GitHub environment variables for Sentry symbol upload in
-both the `release` and `tip-release` environments. The workflows map them to
-the release scripts' `REPOPROMPT_SENTRY_*` names and explicitly set
-`REPOPROMPT_ENABLE_SENTRY=1` for official staging and signing.
+## Debug symbols
 
-| Variable | Contents |
-| --- | --- |
-| `SENTRY_ORG` | Sentry organization slug. |
-| `SENTRY_PROJECT` | Sentry project slug. |
+Stable and Tip staging set `REPOPROMPT_GENERATE_DSYMS=1` themselves. Packaging then
+writes dSYMs for the app, the MCP helper and Sparkle under
+`.build/debug-symbols/release`. Both lanes use `Scripts/release_debug_symbols.sh`
+to require those dSYMs, carry them inside the staged release ZIP, and match their
+UUIDs to the staged executables before signing. They are not published or sent to
+any service. The staged archive is the only copy, and its workflow artifact expires
+after seven days.
 
-Official stable promotion intentionally requires `SENTRY_AUTH_TOKEN` and the Sentry org/project/environment configuration so it can record the verified production deploy only after public verification.
-
-## Sentry telemetry and debug symbols
-
-Official telemetry-enabled release staging links the Sentry SDK when
-`REPOPROMPT_ENABLE_SENTRY=1`. The protected release environment provides
-`SENTRY_DSN`, and `Scripts/sign_staged_release.sh` injects it into `Info.plist`
-as `RepoPromptSentryDSN`. A DSN is not an auth secret, but it is not committed,
-logged, or recorded in artifact manifests so only official signed artifacts route
-telemetry to the official project. Manifests record only the non-secret
-`telemetry_enabled` boolean.
-
-When Sentry is enabled, stable and Tip staging generate dSYMs under
-`.build/sentry-symbols/release` and carry them inside their staged release ZIPs.
-Both lanes use the shared deterministic symbol policy to require, copy, and
-upload those staged symbols with `upload_sentry_debug_symbols.sh`.
-`release.sh publish-staged` additionally requires `SENTRY_AUTH_TOKEN` (or
-`REPOPROMPT_SENTRY_AUTH_TOKEN_FILE`), `REPOPROMPT_SENTRY_ORG`, and
-`REPOPROMPT_SENTRY_PROJECT` for official Sentry-enabled releases. Before code
-signing or notarization, it performs a read-only release API preflight. Release
-lookup, creation, commit association, and finalization use Sentry's release API,
-which accepts Organization Tokens with `org:ci`; only debug-symbol upload uses
-`sentry-cli`. After the GitHub draft exists, the script finalizes the Sentry
-release to mark its commit metadata and symbols ready. Finalization does not
-mean that the release is deployed to production.
-The upload helper runs:
-
-```bash
-sentry-cli debug-files upload
-```
-
-That uploads only dSYMs/debug files for official release crash symbolication; it
-intentionally does not enable source-context upload, so local source files and
-source paths are not uploaded to Sentry.
-
-Local/debug symbol upload is opt-in and is mainly for testing the integration:
-
-```bash
-REPOPROMPT_ENABLE_SENTRY=1 \
-REPOPROMPT_SENTRY_DSN="https://examplePublicKey@o0.ingest.sentry.io/0" \
-REPOPROMPT_UPLOAD_SENTRY_SYMBOLS=1 \
-REPOPROMPT_SENTRY_ORG="repoprompt" \
-REPOPROMPT_SENTRY_PROJECT="repoprompt" \
-REPOPROMPT_SENTRY_AUTH_TOKEN_FILE="$HOME/.config/repoprompt/sentry-token" \
-./Scripts/package_app.sh debug
-```
-
-Prefer `REPOPROMPT_SENTRY_AUTH_TOKEN_FILE` for coordinated `make dev-build` /
-conductor runs. The daemon intentionally does not pass through `SENTRY_AUTH_TOKEN`
-because it stores job environment snapshots for status and retry identity.
-
-DEBUG telemetry-enabled builds support a shell-only crash probe for validating
-Sentry event detail:
-
-```bash
-"$HOME/Library/Application Support/RepoPrompt CE/DebugApps/RepoPrompt.app/Contents/MacOS/RepoPrompt" \
-  --repoprompt-sentry-test-crash
-```
-
-Relaunch the app once without the argument so the SDK can flush the cached native
-crash report.
+Universal release candidates also generate dSYMs, but do not package them. The
+arm64-only candidate, which Make Work QA uses, does not generate them.
 
 Official workflows do not take an application or Installer identity label from a GitHub Actions
 string variable. They derive the expected labels from `Scripts/apple_identity_policy.json` through
@@ -1178,18 +1109,10 @@ it does not execute packaged helper code while source and updater tokens or the
 Sparkle private key are available. After verification, it creates or resumes an
 updater draft with the reviewed ZIP, appcast, and checksums, publishes the
 updater release, publishes the source release, explicitly marks both as latest,
-and immediately verifies every source and updater asset anonymously. Before the
-first publication mutation, promotion also performs a read-only Sentry deploy
-API preflight using a mode-`0600` ephemeral curl configuration. After anonymous
-publication verification succeeds, it repeats the deploy list and creates the
-exact production/tag deploy only when it is absent. The deploy release-name path
-segment is percent-encoded, and the deploy-creating POST is never automatically
-retried. The workflow serializes stable-channel
-promotion so two CI promotions cannot race. Rerunning the same tag safely
-resumes expected partial states only when the existing assets match exactly;
-list-before-create makes the Sentry marker idempotent across those serialized
-runs. HTTP `403` is reported as an auth/scope gate failure, while malformed API
-JSON fails closed separately.
+and immediately verifies every source and updater asset anonymously. The workflow
+serializes stable-channel promotion so two CI promotions cannot race. Rerunning the
+same tag safely resumes expected partial states only when the existing assets match
+exactly.
 
 ```text
 https://github.com/repoprompt/repoprompt-ce-updates/releases/latest
@@ -1300,11 +1223,7 @@ For an incomplete source draft, inspect its assets and either delete the
 incomplete draft before rerunning the protected build or resume only after
 checksum comparison. If promotion stops after creating or publishing an
 updater release, rerun **Promote Release** with the same tag. It resumes only
-when the existing updater assets match the reviewed source assets exactly. If
-both releases are already public but Sentry deploy creation failed, the same
-rerun re-verifies public assets and records the missing deploy; an existing
-exact environment/tag deploy is left unchanged. Tooling does not delete or
-rewrite premature deploy markers created by older release tooling. For
+when the existing updater assets match the reviewed source assets exactly. For
 a public regression, withdraw the bad release if policy allows it and publish a
 new hotfix tag with a higher `BUILD_NUMBER`; explicitly promote the hotfix as
 latest.

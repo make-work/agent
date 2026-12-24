@@ -36,13 +36,13 @@ def _build_key(family: str, fingerprint: str, commit: str) -> str:
 class CICachePruneTests(unittest.TestCase):
     def test_keeps_the_newest_seed_for_each_restore_prefix_and_cache_version(self) -> None:
         root = "root-debug-build"
-        sentry = "sentry-swiftbuild"
+        app = "app-swiftbuild"
         caches = [
             _entry(1, _build_key(root, "a", "1"), "2026-12-07T00:01:00Z"),
             _entry(2, _build_key(root, "a", "2"), "2026-12-07T02:00:00Z"),
             _entry(3, _build_key(root, "b", "3"), "2026-12-07T03:00:00Z"),
-            _entry(4, _build_key(sentry, "c", "2"), "2026-12-07T02:30:00Z"),
-            _entry(5, _build_key(sentry, "c", "3"), "2026-12-07T03:20:00Z"),
+            _entry(4, _build_key(app, "c", "2"), "2026-12-07T02:30:00Z"),
+            _entry(5, _build_key(app, "c", "3"), "2026-12-07T03:20:00Z"),
             _entry(6, _build_key(root, "a", "2"), "2026-12-07T02:10:00Z", version="e" * 64),
             # A paginated listing can surface the same cache after page boundaries shift.
             _entry(2, _build_key(root, "a", "2"), "2026-12-07T02:00:00Z"),

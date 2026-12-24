@@ -426,32 +426,6 @@ extension GlobalSettingsStore {
         }
     #endif
 
-    func setTelemetryEnabled(_ enabled: Bool, commit: Bool = true) {
-        defaults.set(enabled, forKey: Self.telemetryEnabledDefaultsKey)
-        updateTelemetryScalar(commit: commit) { settings in
-            settings.enabled = enabled
-        }
-        if enabled {
-            SentryTelemetryBootstrap.start()
-        } else {
-            SentryTelemetryBootstrap.disableAndClose()
-        }
-    }
-
-    func setTelemetryAppHangReportsEnabled(_ enabled: Bool, commit: Bool = true) {
-        updateTelemetryScalar(commit: commit) { settings in
-            settings.appHangReportsEnabled = enabled
-        }
-        SentryTelemetryBootstrap.restartIfStarted()
-    }
-
-    func setTelemetryPerformanceTracingEnabled(_ enabled: Bool, commit: Bool = true) {
-        updateTelemetryScalar(commit: commit) { settings in
-            settings.performanceTracingEnabled = enabled
-        }
-        SentryTelemetryBootstrap.restartIfStarted()
-    }
-
     func notificationPreferences() -> NotificationPreferences {
         (scalarPreferences.notifications ?? GlobalScalarPreferences.NotificationSettings()).resolved()
     }

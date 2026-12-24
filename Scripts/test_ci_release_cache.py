@@ -16,7 +16,7 @@ class ReleaseCacheTests(unittest.TestCase):
     def test_ci_reuses_the_same_git_only_support_cache(self):
         workflows = Path(__file__).resolve().parent.parent / '.github/upstream-workflows'
         ci = (workflows / 'ci.yml').read_text()
-        sentry = (workflows / 'ci-integration-products.yml').read_text()
+        integration = (workflows / 'ci-integration-products.yml').read_text()
         git_paths = (
             '.build/checkouts',
             '.build/repositories',
@@ -27,7 +27,7 @@ class ReleaseCacheTests(unittest.TestCase):
         for workflow, marker, is_save in (
             (ci, 'Restore SwiftPM dependencies and provider support cache', False),
             (ci, 'Save SwiftPM dependencies and provider support cache (main only)', True),
-            (sentry, 'Restore SwiftPM dependency repositories', False),
+            (integration, 'Restore SwiftPM dependency repositories', False),
         ):
             with self.subTest(step=marker):
                 step = workflow.split('      - name: ' + marker, 1)[1].split('\n      - name:', 1)[0]
@@ -81,7 +81,7 @@ class ReleaseCacheTests(unittest.TestCase):
         for path in ('.github/workflows/makework-qa.yml', 'Scripts/makework_artifact.py',
                      'Scripts/load_release_metadata.sh', 'Scripts/build_swiftpm_release_products.sh'):
             self.assertIn(path, cache.POLICY_FILES)
-        self.assertRegex(cache.key(root, root, False, {}), r'^swiftpm-release-v2-[0-9a-f]{64}$')
+        self.assertRegex(cache.key(root, root, {}), r'^swiftpm-release-v2-[0-9a-f]{64}$')
 
     def test_only_compatible_intermediates_share_a_key(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -94,17 +94,16 @@ class ReleaseCacheTests(unittest.TestCase):
                 path.write_text(name)
             toolchain = {'architecture': 'arm64', 'xcode': '26', 'swift': '6.2',
                          'sdk_path': '/sdk', 'sdk_version': '26', 'image_version': '1'}
-            original = cache.key(root, root, False, toolchain)
-            self.assertEqual(original, cache.key(root, root, False, dict(reversed(list(toolchain.items())))))
-            self.assertNotEqual(original, cache.key(root, root, True, toolchain))
+            original = cache.key(root, root, toolchain)
+            self.assertEqual(original, cache.key(root, root, dict(reversed(list(toolchain.items())))))
             for field in toolchain:
                 with self.subTest(field=field):
-                    self.assertNotEqual(original, cache.key(root, root, False, {**toolchain, field: 'changed'}))
+                    self.assertNotEqual(original, cache.key(root, root, {**toolchain, field: 'changed'}))
             for path in [p for p in root.rglob('*') if p.is_file()]:
                 previous = path.read_text()
                 path.write_text(previous + 'changed')
                 with self.subTest(path=path.relative_to(root)):
-                    self.assertNotEqual(original, cache.key(root, root, False, toolchain))
+                    self.assertNotEqual(original, cache.key(root, root, toolchain))
                 path.write_text(previous)
             # Current first-party sources must still be built; the compatibility
             # key deliberately does not create an immutable cache for every commit.
@@ -113,16 +112,16 @@ class ReleaseCacheTests(unittest.TestCase):
                 path = root / name
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_text('not cache compatibility policy')
-            self.assertEqual(original, cache.key(root, root, False, toolchain))
+            self.assertEqual(original, cache.key(root, root, toolchain))
             moved = root.with_name(root.name + '-moved')
             root.rename(moved)
             try:
-                self.assertNotEqual(original, cache.key(moved, moved, False, toolchain))
+                self.assertNotEqual(original, cache.key(moved, moved, toolchain))
             finally:
                 moved.rename(root)
             (root / 'Package.resolved').unlink()
             with self.assertRaises(FileNotFoundError):
-                cache.key(root, root, False, toolchain)
+                cache.key(root, root, toolchain)
 
 
 if __name__ == '__main__':

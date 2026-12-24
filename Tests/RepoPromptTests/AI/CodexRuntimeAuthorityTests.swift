@@ -421,11 +421,6 @@ final class CodexRuntimeAuthorityTests: XCTestCase {
             )
         }
 
-        XCTAssertEqual(SentryTelemetryValue.formatShellEnvironmentSource(.capturedLoginShell), "captured_login_shell")
-        XCTAssertEqual(SentryTelemetryValue.formatShellEnvironmentSource(.enrichedFallback), "enriched_fallback")
-        XCTAssertEqual(SentryTelemetryValue.formatShellEnvironmentSource(.inheritedRichEnvironment), "inherited_rich_environment")
-        XCTAssertEqual(SentryTelemetryValue.formatShellEnvironmentSource(.previousCapturedFallback), "previous_captured_fallback")
-
         let first = try await ProviderProcessLaunchPolicy.$allowsLaunchForTesting.withValue(true) { try await makeClient().prepareRuntimeForLaunch() }
         let newlyPrepared = try await ProviderProcessLaunchPolicy.$allowsLaunchForTesting.withValue(true) { try await makeClient().prepareRuntimeForLaunch() }
         XCTAssertEqual(first, newlyPrepared)
