@@ -15,6 +15,10 @@ package protocol AgentPeerComposerInput: AnyObject {
 package struct AgentPeerInputOrigin: Equatable {
     package let input: any AgentPeerComposerInput
 
+    package init(input: any AgentPeerComposerInput) {
+        self.input = input
+    }
+
     package static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.input === rhs.input
     }
