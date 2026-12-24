@@ -79,10 +79,10 @@ final class AgentWindowSessionProjection: Identifiable {
         transcript = AgentRunningSessionTranscript(
             writer: writer,
             title: manager.composeTab(with: tabID)?.name ?? "Agent Session",
+            screenUpdates: destination.ui.screenUpdates,
             carrierChanges: isRetained ? manager.$workspaces.dropFirst().map { _ in () }.eraseToAnyPublisher() : nil,
             selectionIsCurrent: selectionIsCurrent
         )
-        transcript.screenUpdates = destination.ui.screenUpdates
         transcript.onSnapshotUpdated = { [weak self] snapshot in
             self?.handleSnapshotUpdated(snapshot)
         }

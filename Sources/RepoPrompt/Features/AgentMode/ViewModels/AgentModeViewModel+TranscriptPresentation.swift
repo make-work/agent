@@ -825,7 +825,7 @@ extension AgentModeViewModel {
             pendingAssistantPresentationByTabID.removeAll()
         }
         if ui.screenUpdates.hasWindow, let currentTabID, let session = sessions[currentTabID],
-           pendingUIRefreshScopesByTabID[currentTabID]?.contains(.full) == true
+           pendingUIRefreshScopesByTabID[currentTabID] != nil
         {
             guard activeTranscriptIdentifies(session) else {
                 flushPendingUIRefresh()
@@ -833,7 +833,7 @@ extension AgentModeViewModel {
             }
             updateBindingsFromSession(session, rebuildsTranscript: false)
         }
-        ui.screenUpdates.request(.chat) { [weak self] in self?.flushPendingUIRefresh(cancelScheduled: true) }
+        ui.screenUpdates.request(.chat) { [weak self] in self?.flushPendingUIRefresh() }
     }
 
     /// Links, the window title and presence read which chat this is, so a change of chat can't wait.
@@ -845,17 +845,15 @@ extension AgentModeViewModel {
             && canBuildOrPublishActiveTranscriptBindings(for: session)
     }
 
-    func flushPendingUIRefresh(cancelScheduled: Bool = false) {
+    func flushPendingUIRefresh() {
         #if DEBUG
             let diagnosticsStartMS = perfRecorder.timestampMSIfEnabled()
         #endif
-        if cancelScheduled {
-            uiRefreshTask?.cancel()
-        }
+        uiRefreshTask?.cancel()
         uiRefreshTask = nil
         guard !pendingUIRefreshScopesByTabID.isEmpty || !pendingAssistantPresentationByTabID.isEmpty else {
             #if DEBUG
-                perfRecorder.event("ui.refresh.flushSkipped", fields: ["reason": "empty", "cancelScheduled": String(cancelScheduled)])
+                perfRecorder.event("ui.refresh.flushSkipped", fields: ["reason": "empty"])
             #endif
             return
         }
@@ -867,10 +865,7 @@ extension AgentModeViewModel {
             perfRecorder.increment("ui.refresh.flush")
             perfRecorder.event(
                 "ui.refresh.flushStart",
-                fields: [
-                    "tabCount": String(scopesByTabID.count),
-                    "cancelScheduled": String(cancelScheduled)
-                ]
+                fields: ["tabCount": String(scopesByTabID.count)]
             )
         #endif
         var didRequestFullRefresh = false

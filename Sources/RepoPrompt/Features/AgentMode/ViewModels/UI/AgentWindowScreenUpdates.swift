@@ -13,6 +13,8 @@ final class AgentWindowScreenUpdates: NSObject {
         case chat, sidebarRows
     }
 
+    /// Sent when the window is shown, before it redraws, so work skipped while it was hidden can catch up.
+    let shown = PassthroughSubject<Void, Never>()
     private var waitingSignals: [ObjectIdentifier: ObservableObjectPublisher] = [:]
     private var waitingRefreshes: [Refresh: () -> Void] = [:]
     private weak var window: NSWindow?
@@ -46,7 +48,12 @@ final class AgentWindowScreenUpdates: NSObject {
 
     func setVisible(_ visible: Bool) {
         isVisible = visible
-        if visible { run() } else { displayLink?.isPaused = true }
+        guard visible else {
+            displayLink?.isPaused = true
+            return
+        }
+        shown.send()
+        run()
     }
 
     func redraw(_ signal: ObservableObjectPublisher) {
@@ -56,6 +63,11 @@ final class AgentWindowScreenUpdates: NSObject {
         }
         waitingSignals[ObjectIdentifier(signal)] = signal
         resumeIfNeeded()
+    }
+
+    /// Sends a waiting redraw now, for a change that shows what the user is typing.
+    func redrawNow(_ signal: ObservableObjectPublisher) {
+        waitingSignals.removeValue(forKey: ObjectIdentifier(signal))?.send()
     }
 
     /// Replaces a waiting refresh of the same kind, so callers keep their own record of what is due.

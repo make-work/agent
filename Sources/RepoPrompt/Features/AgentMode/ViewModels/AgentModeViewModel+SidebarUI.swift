@@ -19,6 +19,8 @@ extension AgentModeViewModel {
         }
         syncSidebarRows(refresh: false, reason: reason, sidebarTabs: nil)
         admitSidebarRestoreCoverageForOwnerWorkspace()
+        // The first sight of a chat's owner only sets a baseline, so waiting for the comparison would
+        // lose the unseen badge of a run that ends before it.
         reconcileSidebarWriters(sidebarContentFingerprintTabs.compactMap { tab in
             tab.activeAgentSessionID
                 .flatMap { sidebarForeignWriter(tabID: tab.id, sessionID: $0) }
@@ -508,7 +510,7 @@ extension AgentModeViewModel {
                 state = .unavailable
             } else {
                 let collapsedThreadKeys = effectiveCollapsedSidebarThreadKeys(
-                    in: sidebarSessions(for: tabs),
+                    in: sidebarSessions(for: tabs, whileDrawing: true),
                     searchText: searchText
                 )
                 let allCollapsed = keys.allSatisfy { collapsedThreadKeys.contains($0) }

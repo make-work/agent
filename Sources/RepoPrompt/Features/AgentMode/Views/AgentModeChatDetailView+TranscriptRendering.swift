@@ -986,6 +986,11 @@ extension AgentModeChatDetailView {
                     guard let command else { return }
                     runtime.noteAskUserCardActivity(command: command, interactionID: pendingAskUser.interaction.id)
                 },
+                latestDraft: { questionID in
+                    guard let latest = command?.writer.session.pendingAskUser,
+                          latest.interaction.id == pendingAskUser.interaction.id else { return nil }
+                    return latest.draftsByQuestionID[questionID]
+                },
                 pendingFocusStore: runInteractionUI,
                 pendingFocusTabID: currentTabID
             )

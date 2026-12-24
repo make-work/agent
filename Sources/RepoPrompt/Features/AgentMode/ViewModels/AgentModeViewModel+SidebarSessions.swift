@@ -414,8 +414,11 @@ extension AgentModeViewModel {
 
     /// Session-linked sidebar data source for runtime behavior and navigation.
     /// Include foreground Agent drafts alongside bound sessions, keeping ordinary compose tabs hidden.
-    func sidebarSessions(for tabs: [ComposeTabState]) -> [SidebarSession] {
-        buildSidebarSessions(
+    /// A view body passes `whileDrawing: true`, because finishing the comparison publishes. It shows
+    /// the rows compared last, and the comparison redraws it.
+    func sidebarSessions(for tabs: [ComposeTabState], whileDrawing: Bool = false) -> [SidebarSession] {
+        if !whileDrawing { ui.screenUpdates.finish(.sidebarRows) }
+        return buildSidebarSessions(
             for: tabs,
             workspaceID: workspaceManager?.activeWorkspaceID,
             includeComposeTabsWithoutAgentSessions: false
@@ -424,7 +427,8 @@ extension AgentModeViewModel {
 
     /// Presentation data source for the active Agent Chats list.
     func agentChatsSidebarSessions(for tabs: [ComposeTabState]) -> [SidebarSession] {
-        buildSidebarSessions(
+        ui.screenUpdates.finish(.sidebarRows)
+        return buildSidebarSessions(
             for: tabs,
             workspaceID: workspaceManager?.activeWorkspaceID,
             includeComposeTabsWithoutAgentSessions: true
@@ -468,8 +472,6 @@ extension AgentModeViewModel {
         workspaceID: UUID?,
         includeComposeTabsWithoutAgentSessions: Bool
     ) -> [SidebarSession] {
-        // The revision below only covers changes that have been compared.
-        ui.screenUpdates.finish(.sidebarRows)
         let restorePresentation = sidebarRestorePresentationKey
         let unsentForegroundDraftTabIDs = sidebarUnsentForegroundDraftTabIDs(for: workspaceID, tabs: tabs)
         let cacheKey = SidebarSessionRowsCacheKey(
@@ -565,7 +567,7 @@ extension AgentModeViewModel {
         diagnosticSource _: String? = nil
     ) -> [AgentSidebarThreadKey] {
         guard searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return [] }
-        let canonicalRows = sidebarSessions(for: tabs)
+        let canonicalRows = sidebarSessions(for: tabs, whileDrawing: true)
         guard !canonicalRows.isEmpty else { return [] }
         let tab = ui.sessionSidebar.snapshot.sidebarTab
         if tab == .overseers {
