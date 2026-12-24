@@ -3443,6 +3443,30 @@ final class ClaudeNativeProviderTurnLifecycleTests: XCTestCase {
         await h.host.claudeCoordinator.shutdownClaudeSession(session)
     }
 
+    func testShutdownSavesASteerThatIsWaitingForItsRoute() async throws {
+        let (h, session, controller, service, route) = try await unroutedSteerFixture()
+        let held = AgentFileAttachment(source: .url("https://example.invalid/held.png"))
+        try queueSteer("waiting steer", in: session, service: service, files: [held])
+        try queueSteer("next steer", in: session, service: service)
+        _ = await service.submitQueuedClaudeSteeringIfSupported(session: session)
+        await until("the steer waits for its route") { route.checks >= 3 }
+        let flush = try XCTUnwrap(session.claudeSteeringFlushTask)
+
+        await service.cancelRun(
+            tabID: session.tabID, session: session, intent: .runtimeShutdown, completion: .terminalTeardownCompleted
+        )
+        await flush.task.value
+
+        XCTAssertEqual(session.composerState.recoveredQueue, [
+            .init(text: "waiting steer", attachments: [held], tags: [], workflow: nil),
+            .init(text: "next steer", tags: [], workflow: nil)
+        ])
+        XCTAssertEqual(session.draftText, "", "it is saved in one place only")
+        let sent = await controller.sentCount
+        XCTAssertEqual(sent, 0)
+        await h.host.claudeCoordinator.shutdownClaudeSession(session)
+    }
+
     func testSteerWhoseRouteNeverArrivesIsReturnedOnceWithItsFiles() async throws {
         let (h, session, controller, service, route) = try await unroutedSteerFixture()
         h.host.claudeCoordinator.test_setProviderInputRouteWaitBudget(perWaitSeconds: 0.3, totalSeconds: 0.3)

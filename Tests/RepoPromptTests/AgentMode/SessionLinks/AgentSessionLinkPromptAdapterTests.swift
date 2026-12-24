@@ -5015,7 +5015,7 @@ final class AgentSessionLinkNativeAndHeadlessPromptAdapterTests: XCTestCase {
             return XCTFail("expected route loss to fail closed, got \(outcome)")
         }
         XCTAssertTrue(message.contains("could not verify the exact RepoPrompt MCP route"))
-        XCTAssertTrue(routeWaitOffered, "steering waits for a late route instead of recycling")
+        XCTAssertFalse(routeWaitOffered, "a steer waits while still queued, never once it is being sent")
         XCTAssertEqual(policyReinstalls, 0, "steering never recycles, so it never re-arms a policy")
         XCTAssertEqual(factoryCalls, 1)
         XCTAssertEqual(physicalDispatchNotAttemptedCount, 1)

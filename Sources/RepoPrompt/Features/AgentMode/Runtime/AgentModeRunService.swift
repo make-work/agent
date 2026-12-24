@@ -834,6 +834,23 @@ final class AgentModeRunService {
                     )
                 }
 
+                // The process may still be connecting. Wait for its route before the steer leaves the queue.
+                if let waiting = session.pendingClaudeSteeringInstructions.first {
+                    let isRefused = await dependencies.claudeCoordinator.steeringRouteIsRefused(
+                        session: session, intent: .runAttempt(ownership: ownership, runID: runID)
+                    ) {
+                        ownsFlush() && session.pendingClaudeSteeringInstructions.first?.id == waiting.id
+                            && waiting.runtimeInputAdmission?.isCurrent() != false
+                    }
+                    guard ownsFlush() else { return }
+                    if isRefused {
+                        hooks.providerInput.recordPendingHandoffSendOutcome(session, false)
+                        restoreAllQueuedClaudeSteeringDrafts(tabID: tabID, session: session, strategy: .prependAlways)
+                        return
+                    }
+                    guard session.pendingClaudeSteeringInstructions.first?.id == waiting.id else { continue }
+                }
+
                 // Wait for all active MCP tool executions to finish before interrupting.
                 steeringDebugLog("[AgentRunSteeringWake] Claude flush waiting MCP idle tab=\(tabID) runID=\(runID) attempt=\(runAttemptID) queue=\(session.pendingClaudeSteeringInstructions.count)")
                 do {
@@ -946,8 +963,7 @@ final class AgentModeRunService {
                     attachments: [],
                     intent: .runAttempt(ownership: ownership, runID: runID),
                     // The active runner owns the current controller's event stream. Replacing it
-                    // here would strand the runner, so steering waits for a late route instead and
-                    // fails closed if it never arrives.
+                    // here would strand the runner, so steering fails closed if the route is lost.
                     allowsCatalogRouteControllerRecovery: false,
                     cooperativeSteering: cooperativeSteering,
                     steeringBecameCooperative: cooperativeSteering == nil ? { becameCooperative = true } : nil,

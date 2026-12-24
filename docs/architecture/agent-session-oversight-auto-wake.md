@@ -578,6 +578,8 @@ backstop; it never consults catalogs or the weaker `MCPRoutingWaiter` routed fla
 ownership is lost or the last outbound link is removed, and a timed-out wait recycles at most once. An
 ordinary turn on a reused controller with a missing route still recycles immediately. Steering never
 recycles: when its wait runs out it is refused and its text and files go back to the sender. A steer
+waits while it is still queued and before anything is interrupted for it, so Stop returns it and a
+shutdown saves it. A steer
 queued while the turn's own first message is still unsent stays in the existing steering queue until
 that message is settled, so it cannot overtake it. Its delivery is chosen again at that point, before it
 claims the turn, and Claude is asked once more just before an interrupt: a steer queued before Claude
@@ -588,7 +590,9 @@ route-recovery recycle re-arms the run's one-shot admission policy through the r
 consumed the original. When an initial run send is still refused (`[route:*]`, nothing dispatched),
 only the exact user row identified by its submission producer is withdrawn and its text and files
 restored together to an empty composer, as Codex already does. If the composer already holds newer text
-or files, the row keeps its own files and the newer draft is left alone. Rowless Auto-wake and maintenance starts never infer a rollback
+or files, the row keeps its own files and the newer draft is left alone. When messages waiting behind
+it are returned too, it goes back with them, on top. Text typed in another window returns to that
+window. Rowless Auto-wake and maintenance starts never infer a rollback
 row from transcript history, even if the last historical user row is unanswered.
 
 A Claude run without outbound links needs no route, but an ordinary turn still replaces a kept process

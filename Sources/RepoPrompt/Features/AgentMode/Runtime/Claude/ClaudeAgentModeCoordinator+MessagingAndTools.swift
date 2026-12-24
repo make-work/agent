@@ -162,13 +162,6 @@ extension ClaudeAgentModeCoordinator {
             }
             return nil
         }
-        /// The same refusal is reachable from three predicates that fail for different reasons and
-        /// are indistinguishable in the UI, which cost a full diagnostic cycle. The bracketed code
-        /// names the branch; it carries no identifiers or user content.
-        func routeVerificationFailure(_ code: String) -> String {
-            "\(session.selectedAgent.displayName) could not verify the exact RepoPrompt MCP route required for active oversight. No provider message was sent. Retry the run. \(ClaudeCoordinatorPolicy.routeVerificationFailureMarkerPrefix)\(code)]"
-        }
-
         @MainActor func prepareClearTurn(_ controller: any NativeAgentRuntimeControlling) async -> ClaudeNativeSendOutcome? {
             if let providerControlCommand,
                let refusal = await controlCommandRefusal(providerControlCommand, controller: controller)
@@ -367,18 +360,18 @@ extension ClaudeAgentModeCoordinator {
 
             // A control command carries no oversight supplement, so its ordinary native route
             // and conversation fences suffice without the additional oversight route proof.
-            // Steering (recovery disallowed) may not replace the process, whose child may still be
-            // connecting for the turn being steered. It waits instead, and then still fails closed.
-            let isSteering = !allowsCatalogRouteControllerRecovery
+            // Steering (recovery disallowed) never waits here: it already waited while still queued
+            // (`steeringRouteIsRefused`), so it fails closed at once.
             let mayWaitForRoute = !isMaintenance
-                && (isSteering || controllersLaunchedBySend.contains(ensuredControllerID))
+                && allowsCatalogRouteControllerRecovery
+                && controllersLaunchedBySend.contains(ensuredControllerID)
             var routeWait: AgentSessionLinkExecutionRuntime.ProviderInputRouteWait?
             let routeWaitBudget = min(
                 providerInputRouteWaitTimeoutSeconds,
                 providerInputRouteTotalWaitBudgetSeconds - routeWaitSecondsSpent
             )
             if mayWaitForRoute, routeWaitBudget > 0 {
-                routeWait = .init(timeout: routeWaitBudget, isSteering: isSteering) { [weak self] in
+                routeWait = .init(timeout: routeWaitBudget, isSteering: false) { [weak self] in
                     guard let self else { return false }
                     return intentIsCurrent(intent, for: session)
                         && sessionOwnsClaudeController(controller, for: session)
@@ -414,7 +407,7 @@ extension ClaudeAgentModeCoordinator {
                 // owned lease has no registration left: that process could never start.
                 if !rearmed, let receipts = await routingLease?.originatingRoutingCleanupReceipts(), receipts.isEmpty {
                     hostCapabilities.recordAgentSessionLinkPhysicalDispatchNotAttempted(session, promptDispatchID)
-                    return recordSendFailure(routeVerificationFailure("unavailable"), session: session, intent: intent)
+                    return recordSendFailure(routeVerificationFailure("unavailable", for: session), session: session, intent: intent)
                 }
                 guard await refreshTrackingAfterRouteRetry() else { return .superseded }
                 continue
@@ -448,7 +441,7 @@ extension ClaudeAgentModeCoordinator {
                 }
                 hostCapabilities.recordAgentSessionLinkPhysicalDispatchNotAttempted(session, promptDispatchID)
                 return recordSendFailure(
-                    routeVerificationFailure("unavailable"),
+                    routeVerificationFailure("unavailable", for: session),
                     session: session,
                     intent: intent
                 )
@@ -481,7 +474,7 @@ extension ClaudeAgentModeCoordinator {
                 }
                 hostCapabilities.recordAgentSessionLinkPhysicalDispatchNotAttempted(session, promptDispatchID)
                 return recordSendFailure(
-                    routeVerificationFailure("fence"),
+                    routeVerificationFailure("fence", for: session),
                     session: session,
                     intent: intent
                 )
@@ -626,7 +619,7 @@ extension ClaudeAgentModeCoordinator {
                    !hostCapabilities.hasCurrentAgentSessionLinkProviderInputRoute(session, routeReadiness)
                 {
                     return recordSendFailure(
-                        routeVerificationFailure("configuration-fence"),
+                        routeVerificationFailure("configuration-fence", for: session),
                         session: session,
                         intent: intent
                     )
@@ -997,6 +990,33 @@ extension ClaudeAgentModeCoordinator {
             return await reinstallRunRoutingPolicy()
         }
         return true
+    }
+
+    /// Waits, boundedly, for the route of the live process a steer is about to join: its MCP child may
+    /// still be connecting. The steer stays queued meanwhile, so Stop and the shutdown save still see
+    /// it, and nothing has been interrupted for it. True once the refusal has been recorded.
+    func steeringRouteIsRefused(
+        session: AgentTabSession, intent: ClaudeNativeSessionIntent, isCurrent: @escaping @MainActor () -> Bool
+    ) async -> Bool {
+        guard let controller = session.claudeController else { return false }
+        let timeout = min(providerInputRouteWaitTimeoutSeconds, providerInputRouteTotalWaitBudgetSeconds)
+        let mayContinue: @MainActor () -> Bool = { [weak self] in
+            guard let self else { return false }
+            return intentIsCurrent(intent, for: session) && sessionOwnsClaudeController(controller, for: session) && isCurrent()
+        }
+        let readiness = await hostCapabilities.qualifyAgentSessionLinkProviderInputRoute(
+            session, .init(timeout: timeout, isSteering: true, isCurrent: mayContinue)
+        )
+        guard readiness == .unavailable, mayContinue() else { return false }
+        _ = recordSendFailure(routeVerificationFailure("unavailable", for: session), session: session, intent: intent)
+        return true
+    }
+
+    /// The same refusal is reachable from three predicates that fail for different reasons and
+    /// are indistinguishable in the UI, which cost a full diagnostic cycle. The bracketed code
+    /// names the branch; it carries no identifiers or user content.
+    private func routeVerificationFailure(_ code: String, for session: AgentTabSession) -> String {
+        "\(session.selectedAgent.displayName) could not verify the exact RepoPrompt MCP route required for active oversight. No provider message was sent. Retry the run. \(ClaudeCoordinatorPolicy.routeVerificationFailureMarkerPrefix)\(code)]"
     }
 
     private func recordSendFailure(
