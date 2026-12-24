@@ -1493,10 +1493,12 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
             return XCTFail("Expected first turn to dispatch cleanly, got \(firstReply)")
         }
         XCTAssertEqual(firstStatus, .sent)
+        // Run ownership clears before terminal publication finishes. A second send is still busy during that gap.
         try await AsyncTestWait.waitUntil("First Antigravity turn completed and released run ownership", timeout: 4) {
             fixture.session.runState == .completed
                 && fixture.session.activeRunOwnership == nil
                 && fixture.session.agentTask == nil
+                && !fixture.session.terminalCommitInProgress
         }
         let reusedController = try XCTUnwrap(fixture.session.acpController)
 
@@ -1523,6 +1525,7 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
             fixture.session.runState == .completed
                 && fixture.session.activeRunOwnership == nil
                 && fixture.session.agentTask == nil
+                && !fixture.session.terminalCommitInProgress
         }
         await model.runService.cancelRun(tabID: fixture.tabID, session: fixture.session, completion: .terminalTeardownCompleted)
         await reusedController.shutdown()
