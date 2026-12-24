@@ -5561,6 +5561,63 @@ import XCTest
             }
         }
 
+        func testWindowsShareOneSavedReadPerFileVersion() async throws {
+            try await Fixture.run { f in
+                let managers = (0 ..< 3).map { _ in f.makeManager() }
+                let (dirty, target) = try await prepareRestoreClassificationRace(f, manager: managers[0], initiallyPending: false)
+                managers[0].activeWorkspace = managers[0].workspace(withID: Fixture.defaultID)
+                let record = try XCTUnwrap(dirty.workspaces.first { $0.document.workspaceID == target.id })
+                let other = try XCTUnwrap(dirty.workspaces.first { $0.document.workspaceID == Fixture.requestedID })
+                let file = record.document.fileURL
+                func reads() -> Int {
+                    WorkspaceManagerViewModel.savedMarkerReadsForTesting.withLock { $0[file.path, default: 0] }
+                }
+                var marked = target
+                marked.consolidatedIntoWorkspaceID = Fixture.requestedID
+                let unmarked = try JSONEncoder().encode(target)
+                // `WorkspaceModel` tolerates damage outside the two fields the check uses.
+                var damaged = try XCTUnwrap(JSONSerialization.jsonObject(with: unmarked) as? [String: Any])
+                damaged["composeTabs"] = 42
+                damaged["name"] = ["not a name"]
+
+                let versions: [(name: String, bytes: Data?, isIncomplete: Bool)] = try [
+                    ("marked", JSONEncoder().encode(marked), true),
+                    ("unmarked", unmarked, false),
+                    ("mismatched", other.document.documentBytes, true),
+                    ("damaged elsewhere", JSONSerialization.data(withJSONObject: damaged), false),
+                    ("not JSON", Data("{broken workspace".utf8), true),
+                    ("unmarked again", unmarked, false),
+                    ("missing", nil, true)
+                ]
+                var sequence = dirty.publicationSequence
+                for version in versions {
+                    if let bytes = version.bytes {
+                        try bytes.write(to: file, options: .atomic)
+                    } else {
+                        try FileManager.default.removeItem(at: file)
+                    }
+                    let before = reads()
+                    for _ in 0 ..< 3 {
+                        sequence += 1
+                        let publication = f.catalog(dirty, sequence: sequence, catalogRevision: dirty.catalogRevision)
+                        for manager in managers {
+                            XCTAssertNotNil(try manager.applyDomainWorkspaceCatalog(
+                                publication, projection: .full(f.decoded(publication)), preferredActiveWorkspaceID: nil,
+                                rootMapPolicy: .snapshotMetadata
+                            ).receipt)
+                        }
+                        for manager in managers {
+                            await manager.awaitAuthorityIncompleteRestoreClassificationForTesting()
+                            XCTAssertEqual(
+                                manager.pendingConsolidatedRestoreIDs.contains(target.id), version.isIncomplete, version.name
+                            )
+                        }
+                    }
+                    XCTAssertEqual(reads() - before, version.bytes == nil ? 0 : 1, version.name)
+                }
+            }
+        }
+
         func testCancelledSwitchDoesNotRetrySupersededSavedRead() async throws {
             for closing in [false, true] {
                 try await Fixture.run { f in
@@ -10248,6 +10305,19 @@ final class SessionLinkPlacementIndexTests: XCTestCase {
         }
         try await AsyncTestWait.waitUntil("the late mismatch is reported") { !reports.isEmpty }
         XCTAssertEqual(samples, 4)
+    }
+
+    func testOmittingTheSelectionLeavesEveryOtherTabFieldAlone() throws {
+        let tab = ComposeTabState(
+            name: "Tab", activeAgentSessionID: UUID(), selection: .init(selectedPaths: ["/a.swift"]), promptText: "Prompt"
+        )
+        let bytes = try JSONEncoder().encode([StashedTab(tab: tab)])
+        let decoder = JSONDecoder()
+        decoder.userInfo[ComposeTabState.omitsSelection] = true
+        var expected = try JSONDecoder().decode([StashedTab].self, from: bytes)
+        XCTAssertEqual(expected[0].tab.selection, tab.selection)
+        expected[0].tab.selection = .init()
+        XCTAssertEqual(try decoder.decode([StashedTab].self, from: bytes), expected)
     }
 
     // MARK: - Support

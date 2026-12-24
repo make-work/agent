@@ -1060,6 +1060,48 @@ extension WorkspaceManagerViewModel {
         }
     }
 
+    /// The two fields the marker check uses. `WorkspaceModel` tolerates damage in every other field
+    /// and rejects only bytes without a JSON object at the top, so both decoders agree on every file.
+    private struct SavedMarkerDocument: Decodable {
+        let id: UUID?
+        let consolidatedIntoWorkspaceID: UUID?
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: WorkspaceModel.CodingKeys.self)
+            id = try? c.decode(UUID.self, forKey: .id)
+            consolidatedIntoWorkspaceID = try? c.decodeIfPresent(UUID.self, forKey: .consolidatedIntoWorkspaceID)
+        }
+    }
+
+    private struct SavedMarkerVersion {
+        let file: SavedFileIdentity
+        /// Nil when the bytes are not a workspace document.
+        let document: SavedMarkerDocument?
+    }
+
+    /// The last version read of each saved file, by path. Shared by every window.
+    private nonisolated static let savedMarkers = OSAllocatedUnfairLock(initialState: [String: SavedMarkerVersion]())
+    #if DEBUG
+        nonisolated static let savedMarkerReadsForTesting = OSAllocatedUnfairLock(initialState: [String: Int]())
+    #endif
+
+    /// Runs every window's bulk check one at a time, so the first reads a changed file and the rest
+    /// reuse it. A superseded check stops before its next file; its caller discards the result.
+    private actor AuthorityIncompleteRestoreReader {
+        static let shared = AuthorityIncompleteRestoreReader()
+
+        func incompleteIDs(from candidates: [AuthorityIncompleteRestoreCandidate]) -> Set<UUID> {
+            var incomplete: Set<UUID> = []
+            for candidate in candidates {
+                guard !Task.isCancelled else { break }
+                if WorkspaceManagerViewModel.savedConsolidationMarkerStatus(for: candidate) != .unmarked {
+                    incomplete.insert(candidate.workspaceID)
+                }
+            }
+            return incomplete
+        }
+    }
+
     /// A completed saved read. The authority keeps its record in memory, so an identical snapshot
     /// does not prove that the saved file is still the one that was read.
     private struct ConsolidatedRestoreEvidence {
@@ -1120,21 +1162,28 @@ extension WorkspaceManagerViewModel {
 
     /// Reads the saved workspace document directly. The decode cache represents presentation
     /// state and may already contain the marker-cleared working document, so it cannot classify
-    /// whether the separate saved phase completed.
+    /// whether the separate saved phase completed. A file version already read is not read again.
     private nonisolated static func savedConsolidationMarkerStatus(
         for candidate: AuthorityIncompleteRestoreCandidate
     ) -> SavedConsolidationMarkerStatus {
-        guard FileManager.default.fileExists(atPath: candidate.savedFileURL.path) else {
-            return .unreadable
+        let path = candidate.savedFileURL.path
+        // Identify the file before reading it, so a replacement during the read is not reused.
+        guard let file = SavedFileIdentity(candidate.savedFileURL) else { return .unreadable }
+        let saved: SavedMarkerDocument?
+        if let known = savedMarkers.withLock({ $0[path] }), known.file == file {
+            saved = known.document
+        } else {
+            #if DEBUG
+                savedMarkerReadsForTesting.withLock { $0[path, default: 0] += 1 }
+            #endif
+            // A failed read may be temporary, so it is not remembered.
+            guard let data = try? Data(contentsOf: candidate.savedFileURL) else { return .unreadable }
+            let decoded = try? JSONDecoder().decode(SavedMarkerDocument.self, from: data)
+            savedMarkers.withLock { $0[path] = SavedMarkerVersion(file: file, document: decoded) }
+            saved = decoded
         }
-        do {
-            let data = try Data(contentsOf: candidate.savedFileURL)
-            let saved = try JSONDecoder().decode(WorkspaceModel.self, from: data)
-            guard saved.id == candidate.workspaceID else { return .unreadable }
-            return saved.consolidatedIntoWorkspaceID == nil ? .unmarked : .marked
-        } catch {
-            return .unreadable
-        }
+        guard saved?.id == candidate.workspaceID else { return .unreadable }
+        return saved?.consolidatedIntoWorkspaceID == nil ? .unmarked : .marked
     }
 
     /// Check the persisted marker without changing the presenting window's restore classification.
@@ -1145,21 +1194,6 @@ extension WorkspaceManagerViewModel {
             return false
         }
         return isUnmarked == true
-    }
-
-    private nonisolated static func authorityIncompleteRestoreIDs(
-        from candidates: [AuthorityIncompleteRestoreCandidate]
-    ) async -> Set<UUID> {
-        await Task.detached(priority: .utility) {
-            Set(candidates.compactMap { candidate in
-                switch Self.savedConsolidationMarkerStatus(for: candidate) {
-                case .marked, .unreadable:
-                    candidate.workspaceID
-                case .unmarked:
-                    nil
-                }
-            })
-        }.value
     }
 
     func cancelAuthorityRestoreClassification() {
@@ -1235,7 +1269,7 @@ extension WorkspaceManagerViewModel {
                 await beforeAuthorityRestoreSavedReadForTesting?(nil)
             #endif
             guard ownsAuthorityRestoreClassification(attemptID, publicationSequence: publicationSequence) else { return .superseded }
-            let incompleteIDs = await Self.authorityIncompleteRestoreIDs(from: candidates)
+            let incompleteIDs = await AuthorityIncompleteRestoreReader.shared.incompleteIDs(from: candidates)
             guard ownsAuthorityRestoreClassification(attemptID, publicationSequence: publicationSequence) else { return .superseded }
             // Consult live guards, never a pre-await capture. The attempt owns both membership and results.
             authorityIncompleteConsolidatedRestoreIDs = incompleteIDs.union(
