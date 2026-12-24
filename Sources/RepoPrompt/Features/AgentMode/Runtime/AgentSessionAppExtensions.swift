@@ -1,5 +1,6 @@
 import Foundation
 import RepoPromptAgentRuntime
+import RepoPromptDomainRuntime
 import RepoPromptVCS
 
 extension AgentSelfCompactOwner {
@@ -114,3 +115,20 @@ extension WorktreeOwnershipStore {
 }
 
 extension WorkspaceModel: AgentSessionWorkspaceTarget {}
+
+extension AgentSessionWorkspaceDescriptor {
+    /// The authority parsed these facts when it accepted the document, so reading them needs no
+    /// second decode. An unreadable document is refused there and never reaches this point.
+    init?(document: DomainWorkspaceDocument) {
+        let metadata = document.metadata
+        guard metadata.workspaceID == document.workspaceID else { return nil }
+        self.init(
+            id: metadata.workspaceID, name: metadata.name, isEphemeral: metadata.isEphemeral,
+            customStoragePath: metadata.customStoragePath,
+            registeredDocumentURL: document.fileURL.standardizedFileURL,
+            registeredStorageRoot: WorkspaceModel.registeredStorageRoot(
+                document: document.fileURL, customStoragePath: metadata.customStoragePath
+            )
+        )
+    }
+}
