@@ -1258,10 +1258,6 @@ extension ServerNetworkManager {
         if let receipt = policy.cleanupReceipt, receipt.routeOwner != nil, !ownsRunRegistration(receipt) {
             return .rejected(runID: policy.runID, reason: "stale_connection")
         }
-        if policy.deferredTransport?.selfNoop != nil {
-            await restoreDeferredSelfNoop(policy, client: clientName)
-            guard committedPolicyIsCurrent() else { return .rejected(runID: policy.runID, reason: "stale_connection") }
-        }
         await notifyToolListChanged(connectionID: connectionID)
         guard committedPolicyIsCurrent() else { return .rejected(runID: policy.runID, reason: "stale_connection") }
         if let receipt = policy.cleanupReceipt, receipt.routeOwner != nil, !ownsRunRegistration(receipt) {

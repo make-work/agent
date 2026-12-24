@@ -310,7 +310,6 @@ struct MCPRunCatalogOfferInputs: Equatable {
     var sessionAdvertisementRevision: MCPCatalogAdvertisementClock.SessionRevision = .init(global: 0, session: 0)
     let registryID: UUID
     let registryRevision: UInt64
-    let selfNoopRegistration: MCPDomainToolRegistrationHandle?
     let outboundRevision: UInt64
     let inboundRevision: UInt64
     var communicationRevision: UInt64 = 0
@@ -318,23 +317,6 @@ struct MCPRunCatalogOfferInputs: Equatable {
     let connectionPolicyRevision: UInt64
     let connectionIdentity: ObjectIdentifier?
     let clientIdentifier: String?
-
-    func matchesExceptRegistryAndLinks(_ other: Self) -> Bool {
-        matchesSelfNoopClient(other) && policyRevision == other.policyRevision && connectionPolicyRevision == other.connectionPolicyRevision
-    }
-
-    /// Live sampling brackets `liveSelfNoopDefinition`: unlike historical cross-turn comparisons,
-    /// consecutive live samples must also agree on `outboundRevision` so a concurrent last-link
-    /// revocation (including target deletion) between the grant read and revalidation fails closed.
-    func matchesLiveSelfNoopSample(_ other: Self) -> Bool {
-        matchesExceptRegistryAndLinks(other) && outboundRevision == other.outboundRevision
-    }
-
-    func matchesSelfNoopClient(_ other: Self) -> Bool {
-        sessionAdvertisementRevision == other.sessionAdvertisementRevision && registryID == other.registryID
-            && selfNoopRegistration != nil && selfNoopRegistration == other.selfNoopRegistration
-            && connectionIdentity == other.connectionIdentity && clientIdentifier == other.clientIdentifier
-    }
 }
 
 final class MCPCatalogAdvertisementClock: @unchecked Sendable {

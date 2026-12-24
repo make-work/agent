@@ -557,23 +557,14 @@ extension ServerNetworkManager {
             }
             // Follow-up crosses actors. A new list may have installed evidence while this
             // response had no qualified commit of its own.
-            let actualSelfNoop = completed.result.tools.filter { $0.name == MCPWindowToolName.selfNoop }
-            if let runID = completed.runID, let observation = runCatalogObservationByRunID[runID] {
-                if observation.routeToken == completed.shapingRoute,
-                   let observed = observation.projection.returnedSelfNoop, observed != actualSelfNoop
-                {
-                    throw MCPError.internalError(Self.runCatalogNotReadyDetail)
-                }
-                if completed.shapingRoute == nil,
-                   observation.origin != .deferredSelfNoop,
-                   observation.routeToken?.connectionID == incarnation.connectionID,
-                   observation.projectionRevision > completed.catalogStartProjectionRevision,
-                   isCurrentCatalogRouteToken(observation.routeToken),
-                   observation.origin == .completeList
-                   || (observation.projection.returnedSelfNoop != nil && observation.projection.returnedSelfNoop != actualSelfNoop)
-                {
-                    throw MCPError.internalError(Self.runCatalogNotReadyDetail)
-                }
+            if completed.shapingRoute == nil,
+               let runID = completed.runID, let observation = runCatalogObservationByRunID[runID],
+               observation.origin == .completeList,
+               observation.routeToken?.connectionID == incarnation.connectionID,
+               observation.projectionRevision > completed.catalogStartProjectionRevision,
+               isCurrentCatalogRouteToken(observation.routeToken)
+            {
+                throw MCPError.internalError(Self.runCatalogNotReadyDetail)
             }
         }
         if let route = completed.shapingRoute {
@@ -584,30 +575,6 @@ extension ServerNetworkManager {
         } else {
             // Even a list returned in the route-less interval replaces the client's prior offer.
             runCatalogListSuccessByConnectionID.removeValue(forKey: incarnation.connectionID)
-            let actualSelfNoop = completed.result.tools.filter { $0.name == MCPWindowToolName.selfNoop }
-            if let runID = completed.runID,
-               let observation = runCatalogObservationByRunID[runID],
-               observation.routeToken?.connectionID == incarnation.connectionID,
-               observation.origin == .deferredSelfNoop
-               || (
-                   observation.origin == .completeList
-                       && observation.projection.returnedSelfNoop != nil
-                       && observation.projection.returnedSelfNoop != actualSelfNoop
-               )
-            {
-                let invalidation = prepareRunCatalogObservation(
-                    runID: runID,
-                    routeToken: observation.routeToken,
-                    hasAgentSessionLink: nil,
-                    hasAnyActiveLink: observation.hasAnyActiveLink,
-                    hasActiveOutboundLink: observation.hasActiveOutboundLink,
-                    origin: .invalidation
-                )
-                Task {
-                    await deliverRunCatalogObservation(invalidation)
-                    await finishCatalogList(incarnation: incarnation, runID: runID, needsRelist: isEnabledState)
-                }
-            }
         }
         return completed.result
     }
