@@ -563,9 +563,7 @@ final class AppDeepLinkRouter {
             }
             return count == 1 || (allowsReplicas && count > 1)
         }
-        func focus(_ window: WindowState, tabID: UUID) {
-            guard showing(window), window.promptManager.activeComposeTabID == tabID,
-                  window.agentModeViewModel.sessions[tabID]?.activeAgentSessionID == sessionID else { return }
+        func raise(_ window: WindowState) {
             if MCPBackgroundModeCoordinator.shared.backgroundedWindowID == window.windowID {
                 trace.mark(.backgroundRestore)
                 MCPBackgroundModeCoordinator.shared.restore()
@@ -579,6 +577,11 @@ final class AppDeepLinkRouter {
             }
             trace.beforeWaiting(.revealBeforeWaiting)
             outcome = .revealReturned
+        }
+        func focus(_ window: WindowState, tabID: UUID) {
+            guard showing(window), window.promptManager.activeComposeTabID == tabID,
+                  window.agentModeViewModel.sessions[tabID]?.activeAgentSessionID == sessionID else { return }
+            raise(window)
             if route.interactionID != nil, showing(window), window.promptManager.activeComposeTabID == tabID,
                window.agentModeViewModel.sessions[tabID]?.activeAgentSessionID == sessionID
             {
@@ -586,6 +589,21 @@ final class AppDeepLinkRouter {
             }
         }
         func navigateExact(_ window: WindowState, tabID: UUID) async {
+            if window.agentModeViewModel.preparedSessionRuntimes?.hasPreparedRuntime(sessionID) == true {
+                // The chat runs outside this window. A route that names its tab can show it or take it over.
+                guard showing(window), hasOpenCarrier(tabID: tabID),
+                      let workspace = window.workspaceManager.activeWorkspace else { return }
+                let result = await window.routeToAgentSession(
+                    .init(workspaceID: id, tabID: tabID, sessionID: sessionID, interactionID: route.interactionID),
+                    validatedWorkspace: workspace, canReadRunningTranscript: true
+                )
+                // A settled chat can start moving into its selected tab before the route reports success.
+                let selected = window.promptManager.activeComposeTabID == tabID
+                    && window.workspaceManager.activeAgentSessionID(forTabID: tabID, inWorkspaceID: id) == sessionID
+                guard showing(window), result == .routed || selected else { return }
+                raise(window)
+                return
+            }
             guard let original = window.workspaceManager.activeWorkspace,
                   await window.navigateAgentDeepLinkTab(
                       tabID, sessionID: sessionID, workspaceID: id, workspaceLink: true, trace: trace,
