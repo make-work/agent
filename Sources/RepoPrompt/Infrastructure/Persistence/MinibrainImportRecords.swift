@@ -52,7 +52,7 @@ extension MinibrainImportRecordTransform {
         let version = session["serializationVersion"] as? Int ?? AgentSession.legacyUnversionedSerializationVersion
         guard version <= AgentSession.currentSerializationVersion else { throw RecordFailure.unsupportedVersion(version) }
 
-        detachSession(&session)
+        detachSession(&session, disabling: ["periodicIdleWakeEnabled"])
         for key in session.keys where key.hasPrefix("pendingHandoff") && key != Self.blockedKey {
             session.removeValue(forKey: key)
         }
@@ -70,8 +70,8 @@ extension MinibrainImportRecordTransform {
             session[Self.blockedKey] = blockedReason
         }
         session["worktreeBindings"] = [Any]()
-        // Applying edits without a review is a permission, and those are asked for again.
-        session["autoEditEnabled"] = false
+        // Keep the conversation's choice. The decoder requires a value even for legacy records.
+        session["autoEditEnabled"] = session["autoEditEnabled"] as? Bool ?? false
         session = try rebaseManagedAttachments(in: rebase(session))
         if let queue = session["pendingComposerQueueRecovery"] as? [[String: Any]] {
             session["pendingComposerQueueRecovery"] = try queue.map(rebaseAttachments)

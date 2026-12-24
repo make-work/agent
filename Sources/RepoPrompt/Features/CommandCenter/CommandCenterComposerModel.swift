@@ -15,7 +15,8 @@ final class CommandCenterComposerModel: ObservableObject {
         var selection: AgentSessionLanePolicy.RoleSelection?
         var attachments: [AgentFileAttachment] = []
         var windowID: Int?
-        var autoEdit = ApplyEditsApprovalStore.globalDefaultAutoEditEnabled()
+        // Nil until the user changes it here, so an untouched draft follows the current setting.
+        var autoEdit: Bool?
         var workflow: AgentWorkflowDefinition?
     }
 
@@ -215,7 +216,7 @@ final class CommandCenterComposerModel: ObservableObject {
             state.parameters = selection.modelParameterSelections
         }
         state.attachments = draft.attachments
-        state.autoEdit = draft.autoEdit
+        state.autoEdit = draft.autoEdit ?? ApplyEditsApprovalStore.globalDefaultAutoEditEnabled()
         state.workflow = draft.workflow
         return state
     }

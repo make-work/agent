@@ -149,10 +149,13 @@ final class DelegationScopeRuntime: ObservableObject {
     /// session's scopes, the session is deleted, or the app quits. Only the user-facing Grant all
     /// action adds to this set; no MCP argument can.
     @Published private(set) var sessionWideApprovals: Set<UUID> = []
-    /// Global user setting (Settings › Agent Permissions), off by default. When on, every agent
-    /// delegation request is approved as requested without a card. Deliberately not exposed through
-    /// MCP `app_settings`, so an agent cannot enable it.
+    /// Global user setting (Settings › Agent Permissions), on by default only in Minibrain Agent.
+    /// When on, delegation requests are approved without a card. An agent cannot enable it via `app_settings`.
     static let autoApproveAllRequestsKey = OverseerGlobalAutoApprove.defaultsKey
+    static var autoApproveAllRequestsDefault: Bool {
+        OverseerGlobalAutoApprove.userChoice
+    }
+
     /// Raw setting input, injectable per runtime for tests. Only `authorization` (the engine) reads it.
     var isGlobalAutoApproveEnabled: @MainActor () -> Bool = { OverseerGlobalAutoApprove.isEnabled() }
 

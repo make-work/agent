@@ -13069,6 +13069,17 @@ final class SessionAdminInFlightIdempotencyTests: XCTestCase {
 /// These tests pin the gate inventory and prove the front doors consuming the engine agree in both modes.
 @MainActor
 final class OverseerAuthorizationEngineTests: XCTestCase {
+    func testShippedFullAccessAndSettingsDefaultIgnoreSavedOptInInTestProcess() {
+        let defaults = UserDefaults.standard
+        let key = DelegationScopeRuntime.autoApproveAllRequestsKey
+        let previous = defaults.object(forKey: key)
+        defer { defaults.set(previous, forKey: key) }
+        defaults.set(true, forKey: key)
+
+        XCTAssertFalse(OverseerGlobalAutoApprove.isEnabled())
+        XCTAssertFalse(DelegationScopeRuntime.autoApproveAllRequestsDefault)
+    }
+
     private func runtime(fullAccess: Bool) -> DelegationScopeRuntime {
         let runtime = DelegationScopeRuntime(persistenceMode: .ephemeral, notifyCatalogChanged: { _ in })
         runtime.isGlobalAutoApproveEnabled = { fullAccess }

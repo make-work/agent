@@ -73,7 +73,7 @@ final class MCPApplyEditsToolProvider: MCPAppToolProviding {
     func buildTools() -> [Tool] {
         [
             runtime.canonicalTool(name: MCPWindowToolName.applyEdits, freshnessPolicy: .providerManaged) { [self] _, args in
-                try await Value(executeApplyEdits(args: args))
+                try await Self.settled(executeApplyEdits(args: args))
             }
         ]
     }
@@ -164,10 +164,19 @@ final class MCPApplyEditsToolProvider: MCPAppToolProviding {
     }
 
     static func executeHost(args: [String: Value], context: ExecutionContext) async throws -> Value {
-        try await Value(execute(args: args, resolve: { .admitted(context) }, mapFileError: { error, _ in
+        try await settled(execute(args: args, resolve: { .admitted(context) }, mapFileError: { error, _ in
             if case let .fileSystemServiceNotFoundWithContext(message) = error { return MCPError.invalidParams(message) }
             return MCPError.invalidParams(error.localizedDescription)
         }))
+    }
+
+    /// The journal treats a normal return as a completed write. Preserve no-write replies by
+    /// explicitly refusing before effects instead of letting settlement replace them with an error.
+    private static func settled(_ summary: EditSummary) throws -> Value {
+        let reply = try Value(summary)
+        let wrote = summary.editsApplied > 0 && (summary.reviewStatus ?? "accepted") == "accepted"
+        guard !wrote, MCPDomainMutationCommitContext.controller != nil else { return reply }
+        throw DomainMutationRefusedBeforeEffects(MCPError.internalError("apply_edits wrote nothing")) { reply }
     }
 
     private static func execute(

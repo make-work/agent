@@ -110,7 +110,9 @@ final class ProductFilesystemIdentityTests: XCTestCase {
         XCTAssertEqual(Set(debug.protectedCustomStorageSelections.map(\.key)), ["GlobalCustomStorageURL"])
         XCTAssertEqual(release.customStoragePreferenceKey, "GlobalCustomStorageURL")
         XCTAssertEqual(release.authorityPreferenceKey("agentModeAutoEditEnabled"), "agentModeAutoEditEnabled")
-        XCTAssertTrue(release.appliesEditsWithoutReviewByDefault)
+        for identity in [release, debug] {
+            XCTAssertFalse(identity.grantsOverseerFullAccessByDefault)
+        }
         XCTAssertEqual(debug.protectedStateRelativePaths, ["RepoPrompt CE", "com.pvncher.repoprompt"])
         XCTAssertEqual(
             repoPromptLaunchArguments(executableURL: URL(fileURLWithPath: "/usr/local/bin/rpce-cli"), identity: release),
@@ -185,13 +187,48 @@ final class ProductFilesystemIdentityTests: XCTestCase {
         }
         for identity in [minibrain, minibrainDebug] {
             XCTAssertTrue(identity.isolatesState)
-            XCTAssertFalse(identity.appliesEditsWithoutReviewByDefault)
+            XCTAssertTrue(identity.grantsOverseerFullAccessByDefault)
             XCTAssertEqual(identity.authorityPreferenceKey("agentModeAutoEditEnabled"), "b15.agentModeAutoEditEnabled")
             // Minibrain answers no links, commands or configuration another product created.
             XCTAssertEqual(identity.legacyURLSchemes, [])
             XCTAssertEqual(identity.legacyOpenCodeCommandNames, [])
             XCTAssertEqual(identity.legacyOpenCodeInstallDirectories, [])
         }
+    }
+
+    func testAuthorityChoiceHonorsCurrentKeysAndOnlyLegacyOptOuts() throws {
+        let suite = "ProductFilesystemIdentityTests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let key = "testAuthorityChoice.\(UUID().uuidString)"
+        let prefixed = minibrain.authorityPreferenceKey(key)
+        func choice(_ identity: MCPFilesystemIdentity, fallback: Bool) -> Bool {
+            identity.authorityChoice(key, in: defaults, default: fallback)
+        }
+
+        XCTAssertFalse(choice(release, fallback: false))
+        XCTAssertTrue(choice(minibrain, fallback: true))
+
+        defaults.set(true, forKey: key)
+        XCTAssertTrue(choice(release, fallback: false), "CE stores its current choice under the plain key")
+        XCTAssertFalse(choice(minibrain, fallback: false), "Legacy opt-in does not grant access")
+
+        defaults.set(false, forKey: key)
+        XCTAssertFalse(choice(release, fallback: true))
+        XCTAssertFalse(choice(minibrain, fallback: true), "Legacy opt-out still counts")
+        defaults.set(true, forKey: prefixed)
+        XCTAssertTrue(choice(minibrain, fallback: false), "Current opt-in takes precedence over legacy opt-out")
+        XCTAssertFalse(choice(release, fallback: true), "CE ignores Minibrain's key")
+
+        defaults.set(true, forKey: key)
+        defaults.set(false, forKey: prefixed)
+        XCTAssertFalse(choice(minibrain, fallback: true), "Current opt-out takes precedence over legacy opt-in")
+        defaults.set("0", forKey: prefixed)
+        XCTAssertFalse(choice(minibrain, fallback: true), "A stored text opt-out is not unset")
+        defaults.removeObject(forKey: prefixed)
+        defaults.set("0", forKey: key)
+        XCTAssertFalse(choice(release, fallback: true))
+        XCTAssertFalse(choice(minibrain, fallback: true), "Legacy text opt-out still counts")
     }
 
     func testMinibrainProtectsEveryOtherProfile() {

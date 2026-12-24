@@ -133,7 +133,8 @@ struct DelegationApprovalSlot: View {
 /// oversight monitor popover, alongside bounded diagnostic-only ending history.
 struct DelegationActiveScopesSection: View {
     @ObservedObject var runtime: DelegationScopeRuntime
-    @AppStorage(DelegationScopeRuntime.autoApproveAllRequestsKey) private var globalAutoApprove = false
+    @AppStorage(DelegationScopeRuntime.autoApproveAllRequestsKey)
+    private var globalAutoApprove = DelegationScopeRuntime.autoApproveAllRequestsDefault
 
     var body: some View {
         let scopes = runtime.allLiveScopes()

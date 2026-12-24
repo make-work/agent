@@ -39,7 +39,7 @@ MANIFEST = "Scripts/overseer_authorization_manifest.tsv"
 
 GATE_CALL = re.compile(r"\bwaives(?:TargetOwnership)?\(\s*\.([A-Za-z_][A-Za-z0-9_]*)")
 SETTING_INPUT = re.compile(r"\bisGlobalAutoApproveEnabled\(\)")
-SETTING_STORAGE = re.compile(r"\bOverseerGlobalAutoApprove\.isEnabled\(\)")
+SETTING_STORAGE = re.compile(r"\bOverseerGlobalAutoApprove\.(?:isEnabled\(\)|userChoice\b)")
 SCOPE_AUTHORITY_ENTRY = re.compile(r"\.authorize\(\s*DomainDelegationScopeAuthorizationRequest\(")
 OPERATION_AUTHORIZER = re.compile(r"\bDomainAgentSessionOperationAuthorizer\.authorize\(")
 ENGINE_ONLY_ALGORITHMS = re.compile(
@@ -112,8 +112,9 @@ def check(root: Path) -> list[str]:
             errors.append(f"{rel}: the setting input is named only by DelegationScopeRuntime and the engine")
         if ALL_SESSIONS_CEILING.search(text) and not is_engine(rel) and rel != RUNTIME:
             errors.append(f"{rel}: the all-sessions capability ceiling is decided by OverseerAuthorizationEngine")
-        if SETTING_STORAGE.search(text) and rel != RUNTIME:
-            errors.append(f"{rel}: read Overseer full access through OverseerAuthorizationEngine, not OverseerGlobalAutoApprove.isEnabled()")
+        if rel != RUNTIME:
+            for setting in SETTING_STORAGE.findall(text):
+                errors.append(f"{rel}: only DelegationScopeRuntime may read {setting}")
         if SCOPE_AUTHORITY_ENTRY.search(text) and not is_engine(rel):
             errors.append(f"{rel}: only OverseerAuthorizationEngine may run the restricted scope authority")
         if OPERATION_AUTHORIZER.search(text) and not is_engine(rel):
@@ -148,6 +149,7 @@ def self_test() -> int:
             "\n".join([
                 "let a = scopes.isGlobalAutoApproveEnabled()",
                 "let b = OverseerGlobalAutoApprove.isEnabled()",
+                "let defaultValue = OverseerGlobalAutoApprove.userChoice",
                 "let c = scopes.authorize(DomainDelegationScopeAuthorizationRequest(x))",
                 "let d = DomainAgentSessionOperationAuthorizer.authorize(op)",
                 "let e = OverseerPermissionPolicy.current",
@@ -166,7 +168,8 @@ def self_test() -> int:
         errors = check(root)
         expectations = [
             "may evaluate isGlobalAutoApproveEnabled",
-            "not OverseerGlobalAutoApprove.isEnabled",
+            "only DelegationScopeRuntime may read OverseerGlobalAutoApprove.isEnabled()",
+            "only DelegationScopeRuntime may read OverseerGlobalAutoApprove.userChoice",
             "restricted scope authority",
             "restricted operation authorizer",
             "retired parallel policy name",
