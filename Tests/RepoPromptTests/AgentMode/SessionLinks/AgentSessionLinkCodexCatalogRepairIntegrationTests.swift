@@ -898,8 +898,7 @@ final class AgentSessionLinkCodexCatalogRepairIntegrationTests: XCTestCase {
             if activeWorkspace.isSystemWorkspace {
                 let observer = DomainWorkspaceProjectionObserver(bridge: presentation)
                 let checkpoint = await observer.waitForProjection(
-                    afterGeneration: beforeRetirement, through: catalog.publicationSequence,
-                    requireCatalogApplication: true
+                    afterGeneration: beforeRetirement, through: catalog.publicationSequence
                 )
                 _ = try XCTUnwrap(checkpoint, "The window must apply the canonical catalog after lane retirement")
             }

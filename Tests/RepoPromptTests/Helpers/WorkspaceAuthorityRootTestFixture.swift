@@ -635,7 +635,9 @@ import XCTest
             self.bridge = bridge
         }
 
-        /// `requireCatalogApplication` skips self-echo baseline checkpoints, which never certify a catalog.
+        /// `requireCatalogApplication` accepts only a checkpoint with a `catalogReceipt`. Self-echo baselines
+        /// and one-row updates never certify a catalog, so after a save made elsewhere, wait without it
+        /// and assert what the window shows.
         func waitForProjection(
             afterGeneration: UInt64,
             through publicationSequence: UInt64 = 0,
