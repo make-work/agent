@@ -2728,7 +2728,7 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
     }
 
     func testAntigravityFileSteerReachesLiveTurnAndIsRetainedAtItsEnd() async throws {
-        for firstPromptHasFile in [false, true] {
+        for (firstPromptHasFile, text) in [(false, "Use these too"), (true, "Use these too"), (false, "")] {
             let fixture = try await makeRealFixture(providerID: .antigravity, extraEnv: ["ACP_TEST_IMAGE_INPUT": "1"])
             let vm = fixture.viewModel
             let session = fixture.session
@@ -2745,11 +2745,11 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
             let steered = [image.file, notes.file]
             session.pendingFileAttachments = steered
             XCTAssertEqual(
-                vm.enqueueComposerMessage(tabID: tabID, rawDraftSnapshot: "Use these too", onlyForFollowUp: true), .notEligible
+                vm.enqueueComposerMessage(tabID: tabID, rawDraftSnapshot: text, onlyForFollowUp: true), .notEligible
             )
-            XCTAssertEqual(vm.submitUserTurn(text: "Use these too", tabID: tabID), .submitted)
+            XCTAssertEqual(vm.submitUserTurn(text: text, tabID: tabID), .submitted)
             let prompt = try await fixture.scheduler.waitForPrompt(2)
-            XCTAssertTrue(prompt.text.contains("Use these too"))
+            if !text.isEmpty { XCTAssertTrue(prompt.text.contains(text)) }
             XCTAssertTrue(try prompt.text.contains(URL(fileURLWithPath: path(of: notes.file)).lastPathComponent))
             XCTAssertEqual(try imagePayloads(fixture, prompt: 2), [image.data])
             XCTAssertTrue(session.pendingFileAttachments.isEmpty)
@@ -2910,6 +2910,65 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
             XCTAssertEqual(session.pendingFileAttachments, [image.file])
             XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: path(of: image.file))), image.data)
             XCTAssertFalse(fixture.scheduler.hasPrompt(2))
+        }
+
+        func testRetiredFlushRestoresRefusedImageWithoutAnErrorRow() async throws {
+            let fixture = try await makeRealFixture(providerID: .antigravity)
+            let vm = fixture.viewModel
+            let session = fixture.session
+            let tabID = session.tabID
+            vm.submitUserTurn(text: "Start working", tabID: tabID)
+            _ = try await fixture.scheduler.waitForPrompt(1)
+
+            vm.test_afterProviderInputAugmentation = {
+                // Runs once the flush leaves the main actor for the controller checks, before the refusal.
+                Task { @MainActor in session.cancelEphemeralRuntimeState() }
+            }
+            defer { vm.test_afterProviderInputAugmentation = nil }
+            let image = try managedFile(fixture, .image).file
+            session.pendingFileAttachments = [image]
+            XCTAssertEqual(vm.submitUserTurn(text: "Look at this", tabID: tabID), .submitted)
+            try await AsyncTestWait.waitUntil("the refused message returns", timeout: 4.0) { !session.pendingFileAttachments.isEmpty }
+
+            XCTAssertEqual(session.pendingFileAttachments, [image])
+            XCTAssertEqual(session.draftText, "Look at this")
+            XCTAssertFalse(session.items.contains { $0.kind == .error && $0.text.contains("does not accept images") })
+            XCTAssertFalse(fixture.scheduler.hasPrompt(2))
+        }
+
+        func testStopDuringFileRolloverStartReleasesTheFileHold() async throws {
+            let fixture = try await makeFixture()
+            let vm = fixture.viewModel
+            let session = fixture.session
+            let files = vm.attachmentRuntime
+            let file = AgentFileAttachment(source: .localFile(path: "/rollover.png"))
+            let steer = AgentTabSession.ACPSteeringInstruction(
+                id: UUID(), targetRunID: session.runID, targetRunAttemptID: session.activeRunAttemptID,
+                providerText: "Look at this", attachments: [file], taggedFileAttachments: [], draftText: "Look at this",
+                optimisticUserItemID: nil, createdAt: Date()
+            )
+            let continuation = vm.runtimeSessionStore.continuation
+            var heldDuringStart = false
+            continuation.scheduleTypedACPFollowUp(
+                session: session,
+                instruction: .init(
+                    providerText: steer.providerText, localDraftText: steer.draftText,
+                    stopFence: AgentRunStartStopFence(session: session), acpManagedContext: .init(segments: [steer])
+                ),
+                launch: .init { target, current, outcome in
+                    guard let id = files.reserveAttachmentsForTurn(current.followUpAttachments, session: target) else { return }
+                    outcome.onQueuedFileReservation?(id)
+                    heldDuringStart = files.hasUnsettledFiles(for: target)
+                    vm.runService.withdrawQueuedWorkForManagedStop(tabID: target.tabID, session: target)
+                    outcome.recordStartFailure(message: "stopped")
+                }
+            )
+            await continuation.drainPendingStarts(for: session)
+            XCTAssertTrue(heldDuringStart)
+            XCTAssertFalse(files.hasUnsettledFiles(for: session), "waitForRetention would never return")
+            XCTAssertEqual(session.pendingFileAttachments, [file])
+            XCTAssertEqual(session.draftText, "Look at this")
+            XCTAssertNil(session.scheduledACPFollowUp)
         }
 
         func testRefusedFileRolloverLeavesFileInPlaceForComposer() async throws {

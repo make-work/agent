@@ -368,18 +368,18 @@ extension AgentModeRunService {
                     guard !ledger.wasClaimedForRecovery(batchID: batchID) else { return }
                     let wasActuallyCancelled = ledger.inFlight?.wasActuallyCancelled == true
                     ledger.releaseInFlight(batchID: batchID)
+                    let flushIsCurrent = !Task.isCancelled && session.acpSteeringFlushID == flushID
+                        && session.acpController === controller
+                        && flushStopFence.permitsStart(of: session)
+                        && hooks.queuedWorkRecovery.isCurrentSessionBinding(session, flushStopFence)
                     // A definite content refusal cannot become a warm follow-up with the same input.
-                    guard !contentRefused, !Task.isCancelled, session.acpSteeringFlushID == flushID,
-                          session.acpController === controller,
-                          flushStopFence.permitsStart(of: session),
-                          hooks.queuedWorkRecovery.isCurrentSessionBinding(session, flushStopFence)
-                    else {
+                    guard !contentRefused, flushIsCurrent else {
                         withdrawManagedACPSteering(steeringBatch, session: session, stopFence: flushStopFence)
                         restoreLocalACPSteeringDrafts(
                             steeringBatch, tabID: tabID, session: session, stopFence: flushStopFence,
                             removeUnsentRows: refusalMessage != nil
                         )
-                        if let refusalMessage, hooks.queuedWorkRecovery.isCurrentSessionBinding(session, flushStopFence) {
+                        if let refusalMessage, flushIsCurrent {
                             session.appendItem(.error(refusalMessage, sequenceIndex: session.nextSequenceIndex))
                             session.isDirty = true
                             hooks.bindingObservation.updateBindings(session)

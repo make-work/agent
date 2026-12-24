@@ -2568,6 +2568,34 @@ final class AgentImageAttachmentRetentionTests: XCTestCase {
         }
     }
 
+    func testLateSteerFilesStayInPlaceOnceTheirSessionIsGone() async throws {
+        for rebound in [false, true] {
+            let vm = makeViewModel()
+            let root = workspaceDirectory.appendingPathComponent("attachments", isDirectory: true)
+            vm.sessionAttachmentsRootOverride = { root }
+            let session = vm.session(for: UUID())
+            session.testInstallPersistentSessionBinding(sessionID: UUID())
+            let url = try writeTemporaryImage()
+            let file = AgentFileAttachment(source: .localFile(path: url.path))
+            session.appendItem(.user("steer", attachments: [file]))
+            let ownership = session.beginRunAttempt(source: "test")
+            let consume = vm.attachmentRuntime.steerFilesConsumer([file], session: session, ownership: ownership)
+
+            session.beginRunAttempt(source: "test.successor")
+            if rebound {
+                session.testInstallPersistentSessionBinding(sessionID: UUID())
+            } else {
+                vm.test_installLiveSession(AgentModeViewModel.TabSession(tabID: session.tabID))
+            }
+            consume()
+            await vm.attachmentRuntime.waitForRetention()
+
+            XCTAssertTrue(FileManager.default.fileExists(atPath: url.path), "The saved row still points at this file")
+            XCTAssertEqual(session.items.last?.attachments.first?.source, file.source)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: root.path))
+        }
+    }
+
     func testFinishedTurnMovesImagesIntoSessionStorageAndRewritesUserRow() async throws {
         let viewModel = makeViewModel()
         let attachmentsRoot = workspaceDirectory
