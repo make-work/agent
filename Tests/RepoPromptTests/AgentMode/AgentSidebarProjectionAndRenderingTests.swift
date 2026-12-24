@@ -1246,6 +1246,8 @@ final class AgentSidebarRowInvalidationTests: XCTestCase {
     override func tearDown() async throws {
         AgentSidebarRowRenderProbe.onSessionRowBody = nil
         AgentSidebarRowRenderProbe.onActiveRowModelChange = nil
+        AgentSidebarRowRenderProbe.onTitlebarToolbarBody = nil
+        AgentSidebarRowRenderProbe.onCollapseAllButtonBody = nil
         try await super.tearDown()
     }
 
@@ -1475,6 +1477,54 @@ final class AgentSidebarRowInvalidationTests: XCTestCase {
         await render(fixture, currentTabID: fixture.tabs[0].id)
 
         XCTAssertEqual(renderedTitles, [], "Prompt publishes the sidebar never reads must not re-render rows")
+    }
+
+    func testSidebarUpdatesLeaveTheTitlebarToolbarAlone() async throws {
+        let fixture = try await makeFixture()
+        var toolbarBodies = 0
+        AgentSidebarRowRenderProbe.onTitlebarToolbarBody = { toolbarBodies += 1 }
+
+        fixture.state.promptManager.promptText = "unrelated draft text"
+        fixture.vm.ui.sessionSidebar.setSidebarTab(.overseers)
+        await render(fixture, currentTabID: fixture.tabs[0].id)
+        await fixture.state.promptManager.switchComposeTab(fixture.tabs[1].id)
+        await render(fixture, currentTabID: fixture.tabs[1].id)
+        XCTAssertEqual(toolbarBodies, 0, "Evaluating the toolbar again makes AppKit remake its items")
+
+        let freshHost = NSHostingView(rootView: sidebar(for: fixture.state, tabID: fixture.tabs[1].id))
+        freshHost.frame = fixture.host.frame
+        freshHost.layoutSubtreeIfNeeded()
+        XCTAssertGreaterThan(toolbarBodies, 0, "Sanity: mounting the sidebar must evaluate its toolbar")
+    }
+
+    func testCollapseAllButtonFollowsItsOwnStateButNotUnrelatedPublishes() async throws {
+        let fixture = try await makeFixture()
+        var renderedTabs: [AgentSidebarTab] = []
+        AgentSidebarRowRenderProbe.onCollapseAllButtonBody = { renderedTabs.append($0) }
+        let host = NSHostingView(rootView: AgentSidebarCollapseAllControl(
+            agentModeVM: fixture.vm, sidebarUI: fixture.vm.ui.sessionSidebar, promptManager: fixture.state.promptManager
+        ))
+        host.frame = NSRect(x: 0, y: 0, width: 60, height: 40)
+        fixture.window.contentView = host
+        host.layoutSubtreeIfNeeded()
+        XCTAssertEqual(renderedTabs.last, fixture.vm.ui.sessionSidebar.snapshot.sidebarTab)
+
+        func settleButton() async {
+            for _ in 0 ..< 3 {
+                await Task.yield()
+                try? await Task.sleep(nanoseconds: 20_000_000)
+                host.layoutSubtreeIfNeeded()
+            }
+        }
+        await settleButton()
+        renderedTabs = []
+        fixture.state.promptManager.promptText = "unrelated draft text"
+        await settleButton()
+        XCTAssertEqual(renderedTabs, [], "Typing must not redraw the collapse button")
+
+        fixture.vm.ui.sessionSidebar.setSidebarTab(.overseers)
+        await settleButton()
+        XCTAssertEqual(renderedTabs.last, .overseers, "The button must follow the selected tab by itself")
     }
 
     /// Clicks are not deliverable in CI XCTest (see `AgentSidebarRunningTapTests`), so this pins the

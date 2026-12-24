@@ -124,7 +124,12 @@ struct AgentModeSessionsSidebarView: View {
         }
         // The titlebar accessory owns the toggle, beside the traffic lights.
         .toolbar(removing: .sidebarToggle)
-        .toolbar { titlebarActions }
+        .background {
+            AgentSidebarTitlebarToolbar(
+                agentModeVM: agentModeVM, sidebarUI: sidebarUI, promptManager: promptManager, onNewSession: onNewSession
+            )
+            .equatable()
+        }
     }
 
     /// Tabs choose the dataset; search, directly above the results, narrows it.
@@ -148,53 +153,6 @@ struct AgentModeSessionsSidebarView: View {
             let tab = AgentSidebarTab(rawValue: storedSidebarTab) ?? .all
             if tab != sidebarUI.snapshot.sidebarTab {
                 agentModeVM.ui.sessionSidebar.setSidebarTab(tab)
-            }
-        }
-    }
-
-    @ToolbarContentBuilder
-    private var titlebarActions: some ToolbarContent {
-        if #available(macOS 26.0, *) {
-            titlebarActionsGroup.sharedBackgroundVisibility(.hidden)
-        } else {
-            titlebarActionsGroup
-        }
-    }
-
-    @ToolbarContentBuilder
-    private var titlebarActionsGroup: some ToolbarContent {
-        ToolbarItemGroup(placement: .primaryAction) {
-            let searchText = sidebarUI.snapshot.searchText
-            AgentSidebarCollapseAllButton(
-                state: agentModeVM.sidebarCollapseAllState(
-                    for: promptManager.currentComposeTabs,
-                    currentTabID: currentTabID,
-                    searchText: searchText,
-                    diagnosticSource: "collapseAllButton.body"
-                ),
-                tab: sidebarUI.snapshot.sidebarTab,
-                isSearching: !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-                action: toggleAllThreads
-            )
-            AgentModeTitlebarNewSessionButton(action: onNewSession)
-        }
-    }
-
-    private func toggleAllThreads() {
-        let tabs = promptManager.currentComposeTabs
-        withAnimation(.easeInOut(duration: 0.15)) {
-            switch agentModeVM.sidebarCollapseAllState(
-                for: tabs,
-                currentTabID: currentTabID,
-                searchText: sidebarUI.snapshot.searchText,
-                diagnosticSource: "collapseAllButton.action"
-            ) {
-            case .canCollapse:
-                agentModeVM.collapseAllSidebarThreads(for: tabs, currentTabID: currentTabID)
-            case .canExpand:
-                agentModeVM.expandAllSidebarThreads(for: tabs, currentTabID: currentTabID)
-            case .unavailable:
-                break
             }
         }
     }
