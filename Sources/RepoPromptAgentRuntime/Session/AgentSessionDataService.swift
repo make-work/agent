@@ -210,15 +210,18 @@ package actor AgentSessionDataService {
         return fileURL
     }
 
+    /// Renames the file of a chat that is not open. `isClosed` is asked again after the load,
+    /// because a chat opened meanwhile may already have saved newer messages.
     package func renameAgentSession(
         id: UUID,
         to newName: String,
-        for workspace: some AgentSessionWorkspaceTarget
+        for workspace: some AgentSessionWorkspaceTarget,
+        isClosed: @MainActor @Sendable () -> Bool
     ) async throws {
         let validatedName = AgentSession.validatedName(newName)
         guard !validatedName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
         guard var session = try await loadAgentSession(id: id, for: workspace) else { return }
-        guard session.name != validatedName else { return }
+        guard session.name != validatedName, await isClosed() else { return }
         session.name = validatedName
         _ = try await saveAgentSession(session, for: workspace)
     }

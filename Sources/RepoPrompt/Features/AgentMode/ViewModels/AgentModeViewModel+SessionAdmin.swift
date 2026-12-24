@@ -155,8 +155,16 @@ extension AgentModeViewModel {
             owner.rename(writer.session, to: name)
         case .unavailable(.absent) where session == nil:
             guard let workspace else { return }
-            Task { [dataService] in
-                try? await dataService.renameAgentSession(id: sessionID, to: name, for: workspace)
+            let scope = runtimeSessionStore
+            let isClosed: @MainActor @Sendable () -> Bool = {
+                if case .unavailable(.absent) = scope.resolveWriter(sessionID: sessionID) { return true }
+                return false
+            }
+            Task { [self] in
+                try? await dataService.renameAgentSession(id: sessionID, to: name, for: workspace, isClosed: isClosed)
+                // Opened meanwhile: its owner takes the name, unless a later rename already replaced it.
+                guard !isClosed(), workspaceManager?.composeTab(with: tabID)?.name == name else { return }
+                saveRenamedSession(sessionID, tabID: tabID, name: name, source: source)
             }
         case .unavailable, .conflicting:
             // The owner is changing, or two claim the chat. The tab has the name for the next save.

@@ -874,6 +874,41 @@ final class AgentSessionPersistenceRuntimeTests: XCTestCase {
         try await f.assertSaved(name: "Renamed while closed", messages: ["Persist me without a window", "A real saved response"])
     }
 
+    func testChatOpenedWhileItsFileIsRenamedKeepsNewerMessagesAndTakesTheName() async throws {
+        let f = try Fixture(store: .shared)
+        defer { f.cleanUp() }
+        try await f.saveNow()
+        let window = await openWindow(on: f)
+        f.scope.replaceSessions([:])
+        f.scope.persistence.debounce = {}
+        let sessionID = try XCTUnwrap(f.session.activeAgentSessionID)
+        let loaded = TestReleaseFence(name: "rename has read the closed chat but not written it")
+        defer { loaded.release() }
+        await AgentSessionDataService.shared.test_setBeforeLoadRepairWriteHook { url in
+            guard url.lastPathComponent.contains(sessionID.uuidString) else { return }
+            await loaded.enterAndWait()
+        }
+        addTeardownBlock { await AgentSessionDataService.shared.test_setBeforeLoadRepairWriteHook(nil) }
+        window.renameSession(tabID: f.session.tabID, to: "Renamed while opening")
+        await loaded.waitUntilEntered()
+        f.scope.replaceSessions([f.session.tabID: f.session])
+        f.session.appendItem(.user("Sent after opening"))
+        f.session.isDirty = true
+        try await f.saveNow()
+        loaded.release()
+
+        let workspace = f.placement.workspace
+        try await AsyncTestWait.waitUntil("the new name reaches the file") {
+            let saved = try? await AgentSessionDataService.shared.readSavedConversation(id: sessionID, for: workspace)
+            return saved?.name == "Renamed while opening"
+        }
+        try await f.settleSaves()
+        try await f.assertSaved(
+            name: "Renamed while opening",
+            messages: ["Persist me without a window", "A real saved response", "Sent after opening"]
+        )
+    }
+
     func testRenameWithTwoLiveOwnersChangesOnlyTheTabUntilOneRemains() async throws {
         let f = try Fixture(store: .shared)
         defer { f.cleanUp() }
