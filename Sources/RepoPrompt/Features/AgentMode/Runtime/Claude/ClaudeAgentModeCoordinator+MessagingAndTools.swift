@@ -397,12 +397,17 @@ extension ClaudeAgentModeCoordinator {
                 return .superseded
             }
             if replacesReusedProcess {
-                // A refused policy only means the new process also starts without tools.
-                _ = await recycleClaudeControllerForCatalogRouteRecovery(
+                let rearmed = await recycleClaudeControllerForCatalogRouteRecovery(
                     session: session,
                     existingController: controller,
                     reinstallRunRoutingPolicy: reinstallRunRoutingPolicy
                 )
+                // A refused policy only means the new process also starts without tools, unless an
+                // owned lease has no registration left: that process could never start.
+                if !rearmed, let receipts = await routingLease?.originatingRoutingCleanupReceipts(), receipts.isEmpty {
+                    hostCapabilities.recordAgentSessionLinkPhysicalDispatchNotAttempted(session, promptDispatchID)
+                    return recordSendFailure(routeVerificationFailure("unavailable"), session: session, intent: intent)
+                }
                 guard await refreshTrackingAfterRouteRetry() else { return .superseded }
                 continue
             }

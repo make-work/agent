@@ -580,7 +580,8 @@ row from transcript history, even if the last historical user row is unanswered.
 
 A Claude run without outbound links needs no route, but an ordinary turn still replaces a kept process
 that has lost its route while the server is running and enabled, because that process would run the turn
-without tools. This happens at most once per send, never waits for a route and never refuses the send.
+without tools. This happens at most once per send and never waits for a route. The send is refused
+(`[route:unavailable]`) only when the old registration is used up and no new one could be installed.
 
 Prompt carry and wake admission read exact published membership and the claim epoch, not catalog
 freshness. Required rendered content, current authority, budget and provider acceptance still own
