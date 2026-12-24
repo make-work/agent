@@ -1197,6 +1197,101 @@ import XCTest
             XCTAssertNil(host.scope.retainedDrain)
         }
 
+        func testTablessSessionRaisesTheWindowAndShowsLoadingBeforeTheChatIsRead() async throws {
+            @MainActor final class Loading {
+                var fronts: Int?
+                var selectedTabID: UUID?
+                var loadingTabID: UUID?
+                var isHydrated: Bool?
+            }
+            let selected = ComposeTabState(name: "Selected")
+            let saved = ComposeTabState(name: "Saved", activeAgentSessionID: UUID())
+            let missing = ComposeTabState(name: "Missing", activeAgentSessionID: UUID())
+            let shared = ComposeTabState(name: "Open in two windows", activeAgentSessionID: UUID())
+            var workspace = Fixture.model(id: Fixture.requestedID, name: "Unloaded chats")
+            workspace.composeTabs = [selected, saved, missing, shared]
+            workspace.activeComposeTabID = selected.id
+            try await Fixture.run(seeds: [Fixture.model(id: Fixture.defaultID, name: "Default", isSystem: true), workspace]) { f in
+                let window = f.makeWindow()
+                let vm = window.agentModeViewModel
+                let manager = window.workspaceManager
+                await manager.awaitInitialized()
+                try await f.awaitCaughtUpWithCatalogBaseline(window)
+                let switched = await manager.requestWorkspaceSwitch(to: workspace, silent: true)
+                XCTAssertTrue(switched.didSwitch)
+                let adopted = await vm.awaitWorkspaceRuntimeAdoption(expectedWorkspaceID: workspace.id)
+                try f.ownAgentHostForCleanup(XCTUnwrap(adopted ? vm.runtimeHost : nil))
+                vm.setAgentModeActive(true)
+                let active = try XCTUnwrap(manager.activeWorkspace)
+                for tab in [saved, shared] {
+                    _ = try await AgentSessionDataService.shared.saveAgentSession(AgentSession(
+                        id: XCTUnwrap(tab.activeAgentSessionID), workspaceID: active.id, composeTabID: tab.id, name: tab.name,
+                        items: [AgentChatItemPersist(from: .user("Saved message", sequenceIndex: 0))]
+                    ), for: active)
+                }
+                let registry = WindowStatesManager.makeForTesting(
+                    windowSessionFileURL: FileManager.default.temporaryDirectory.appendingPathComponent("unloaded-session-link-\(UUID()).json")
+                )
+                window.windowStatesManager = registry
+                registry.registerWindowState(window)
+                defer { registry.unregisterWindowState(window) }
+                registry.loadWindowRestoreSessionIfNeeded()
+                let native = AgentDetailTestWindow(contentRect: .zero, styleMask: [.titled, .miniaturizable], backing: .buffered, defer: true)
+                native.mini = false
+                window.nsWindow = native
+                defer { withExtendedLifetime(native) { window.nsWindow = nil } }
+                let router = AppDeepLinkRouter(windowStatesManager: registry, workspaceStore: f.runtime.workspaceStore)
+                func open(_ tab: ComposeTabState) async throws {
+                    try await router.route(url: XCTUnwrap(URL(
+                        string: "repoprompt-ce://agent/session?workspace_id=\(active.id)&session_id=\(XCTUnwrap(tab.activeAgentSessionID))"
+                    )))
+                }
+
+                XCTAssertNotEqual(vm.sessions[saved.id]?.hasLoadedPersistedState, true)
+                let loading = Loading()
+                let savedID = saved.activeAgentSessionID, savedTabID = saved.id
+                await AgentSessionDataService.shared.test_setAfterHydrationPrepareHook { id in
+                    guard id == savedID else { return }
+                    await MainActor.run {
+                        loading.fronts = native.fronts
+                        loading.selectedTabID = window.promptManager.activeComposeTabID
+                        loading.loadingTabID = vm.activeSessionLoadInProgressTabID
+                        loading.isHydrated = vm.isActiveTranscriptPresentationHydrated(for: savedTabID)
+                    }
+                }
+                var fronts = native.fronts
+                try await open(saved)
+                await AgentSessionDataService.shared.test_setAfterHydrationPrepareHook(nil)
+                XCTAssertEqual(loading.fronts, fronts + 1, "The window must come forward before the chat has loaded")
+                XCTAssertEqual(loading.selectedTabID, saved.id, "The previous chat must not stay in front")
+                XCTAssertEqual(loading.loadingTabID, saved.id)
+                XCTAssertEqual(loading.isHydrated, false)
+                XCTAssertEqual(vm.sessions[saved.id]?.hasLoadedPersistedState, true)
+                XCTAssertEqual(native.fronts, fronts + 1, "Only the click itself may raise the window")
+                XCTAssertNil(manager.pendingWorkspaceSwitchBlockedNotice)
+
+                fronts = native.fronts
+                try await open(missing)
+                XCTAssertEqual(native.fronts, fronts + 1)
+                XCTAssertEqual(manager.pendingWorkspaceSwitchBlockedNotice?.title, "Couldn\u{2019}t Open Chat")
+                manager.setPendingWorkspaceSwitchBlockedNotice(nil)
+
+                let second = f.makeWindow()
+                await second.workspaceManager.awaitInitialized()
+                try await f.awaitCaughtUpWithCatalogBaseline(second)
+                let secondSwitched = await second.workspaceManager.requestWorkspaceSwitch(to: active, silent: true)
+                XCTAssertTrue(secondSwitched.didSwitch)
+                second.windowStatesManager = registry
+                registry.registerWindowState(second)
+                defer { registry.unregisterWindowState(second) }
+                fronts = native.fronts
+                try await open(shared)
+                XCTAssertEqual(native.fronts, fronts, "A link that fits two windows must not pick one")
+                XCTAssertEqual(window.promptManager.activeComposeTabID, missing.id)
+                XCTAssertNil(manager.pendingWorkspaceSwitchBlockedNotice)
+            }
+        }
+
         func testTablessSessionReachesAnIndependentHostAndRaisesTheWindow() async throws {
             for isStashed in [false, true] {
                 for isRunning in [false, true] {
