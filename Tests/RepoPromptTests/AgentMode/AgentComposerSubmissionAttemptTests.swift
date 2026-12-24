@@ -218,6 +218,47 @@ extension AgentComposerSubmissionAttemptTests {
         XCTAssertTrue(childModelRequest.question.choices.allSatisfy { $0.description.hasPrefix("Provider: claudeCode;") })
     }
 
+    /// The fresh turn runs without managed tooling. A fake controller never opens the tool connection that a managed start waits for.
+    func testCodexQueuedFileStartsNextTurnOnce() async throws {
+        let controller = ComposerRoutingCodexController()
+        let (viewModel, _) = try await makeRoutingViewModel(
+            backend: ComposerRoutingBackend(outcome: .abstain), codexController: controller
+        )
+        let tabID = UUID()
+        viewModel.test_setCurrentTabIDOverride(tabID)
+        let session = viewModel.session(for: tabID)
+        try installRestoredRoutingWriter(viewModel: viewModel, session: session)
+        session.selectedAgent = .codexExec
+        session.selectedModelRaw = "gpt-6.1-sol-high"
+        session.installRunID(UUID())
+        let first = session.beginRunAttempt(source: "codex-first-turn")
+        session.runState = .running
+
+        let image = FileManager.default.temporaryDirectory.appendingPathComponent("queued-\(UUID().uuidString).png")
+        try Data("queued image".utf8).write(to: image)
+        defer { try? FileManager.default.removeItem(at: image) }
+        let file = AgentFileAttachment(source: .localFile(path: image.path))
+        session.pendingFileAttachments = [file]
+        XCTAssertEqual(viewModel.enqueueComposerMessage(tabID: tabID, rawDraftSnapshot: "use this next"), .queued)
+        XCTAssertTrue(controller.submittedTurns.isEmpty, "The Queue button waits for the turn to end")
+
+        // The first turn ends and its terminal barrier reserves the queued message.
+        session.runState = .completed
+        _ = session.endRunAttempt(ifCurrent: first, source: "codex-first-turn")
+        let instruction = session.pendingInstructions.removeFirst()
+        session.mcpFollowUpRunPending = true
+        await viewModel.startFollowUpRun(for: session, instruction: instruction)
+
+        let failures = session.items.filter { $0.kind == .error }.map(\.text).joined(separator: "\n")
+        XCTAssertEqual(controller.submittedTurns.map(\.attachments), [[file]], failures)
+        XCTAssertEqual(controller.submittedTurns.map(\.expectedTurnID), [nil])
+        XCTAssertTrue(controller.submittedTurns.first?.text.contains("use this next") == true)
+        XCTAssertEqual(session.items.filter { $0.id == instruction.queuedTurn?.id }.map(\.attachments), [[file]])
+        XCTAssertEqual(session.draftText, "")
+        XCTAssertTrue(session.pendingFileAttachments.isEmpty)
+        XCTAssertTrue(session.composerState.dispatchingFiles.isEmpty)
+    }
+
     func testSavedScopeProviderFallsBackOnlyWhenUnavailable() async throws {
         let (viewModel, store) = try await makeRoutingViewModel(backend: ComposerRoutingBackend(outcome: .selectLast))
         store.setModelRouterProvider(.codexExec, scope: .primarySession)
@@ -2377,9 +2418,9 @@ final class AgentComposerProjectionEquivalenceTests: XCTestCase {
                     settings.setAutoEffortEnabled(managed, commit: false)
                     settings.setModelRouterEnabled(managed, commit: false)
                     var expected = vm.referenceCurrentComposerProps()
-                    // The pre-queue projection has no queue capability. This fixture
-                    // has no ACP controller and no Codex Computer Use or compaction.
-                    expected.canQueueWhileRunning = state == .running && (agent == .claudeCode || agent == .codexExec)
+                    // The pre-queue projection has no queue capability. This fixture has no Codex
+                    // Computer Use or compaction. Without a prompt to steer, Cursor queues in any active state.
+                    expected.canQueueWhileRunning = state == .running || (agent == .cursor && state.isActive)
                     XCTAssertEqual(vm.makeComposerProps(), expected, "\(agent) / \(state) / managed \(managed)")
                     var expectedStatus = vm.referenceCurrentStatusSnapshot()
                     if agent == .codexExec {
@@ -2985,58 +3026,6 @@ final class AgentComposerProjectionEquivalenceTests: XCTestCase {
 
     func testCodexQueuedFileRefusedAfterSendNowReturnsToTheComposer() async throws {
         try await assertCanonicalMidTurnCodexDispatch(withAttachment: true, bootstrapReady: false, fromQueue: true)
-    }
-
-    func testCodexQueuedFileStartsNextTurnOnce() async throws {
-        let fixture = try await makeCanonicalSession()
-        let (agent, host, session) = (fixture.agent, fixture.host, fixture.session)
-        let controller = ComposerRoutingCodexController()
-        _ = try await controller.startOrResume(existing: nil, baseInstructions: "", model: "gpt-5.4", reasoningEffort: nil, serviceTier: nil)
-        session.codexController = controller
-        session.codexConversationID = "queued-file-thread"
-        session.codexNeedsReconnect = false
-        session.codexControllerFeatureState = .init(
-            computerUseEnabled: false,
-            goalSupportEnabled: CodexGoalSupport.isEnabled,
-            reasoningSummariesEnabled: CodexReasoningSummaries.isEnabled,
-            memoriesEnabled: CodexMemories.isEnabled,
-            capabilities: host.codexCoordinator.codexCapabilitiesForLaunch(session.isMCPRelated)
-        )
-        session.codexControllerWorkspacePaths = try host.codexCoordinator.runtimeWorkspacePathsProvider(session)
-        session.codexControllerPermissionProfile = session.permissionProfile
-        session.codexControllerTaskLabelKind = session.mcpControlContext?.taskLabelKind
-        session.installRunID(UUID())
-        let first = session.beginRunAttempt(source: "codex-first-turn")
-        session.runState = .running
-        defer {
-            session.codexController = nil
-            session.runState = .idle
-            if let ownership = session.activeRunOwnership { _ = session.endRunAttempt(ifCurrent: ownership, source: "codex-queued-file") }
-        }
-
-        let image = fixture.directory.appendingPathComponent("queued.png")
-        try Data("queued image".utf8).write(to: image)
-        let file = AgentFileAttachment(source: .localFile(path: image.path))
-        session.pendingFileAttachments = [file]
-        XCTAssertEqual(agent.enqueueComposerMessage(tabID: session.tabID, rawDraftSnapshot: "use this next"), .queued)
-        let instruction = try XCTUnwrap(session.pendingInstructions.first)
-        XCTAssertTrue(controller.submittedTurns.isEmpty, "The Queue button waits for the turn to end")
-
-        // The first turn ends and its terminal barrier reserves the queued message.
-        session.runState = .completed
-        _ = session.endRunAttempt(ifCurrent: first, source: "codex-first-turn")
-        session.pendingInstructions.removeFirst()
-        session.mcpFollowUpRunPending = true
-        await host.scope.continuation.startFollowUp(
-            session: session, instruction: instruction, launch: host.makeCanonicalContinuationLaunch(for: session)
-        )
-        XCTAssertEqual(controller.submittedTurns.map(\.attachments), [[file]])
-        XCTAssertEqual(controller.submittedTurns.map(\.expectedTurnID), [nil])
-        XCTAssertTrue(controller.submittedTurns.first?.text.contains("use this next") == true)
-        XCTAssertEqual(session.items.filter { $0.id == instruction.queuedTurn?.id }.map(\.attachments), [[file]])
-        XCTAssertEqual(session.draftText, "")
-        XCTAssertTrue(session.pendingFileAttachments.isEmpty)
-        XCTAssertTrue(session.composerState.dispatchingFiles.isEmpty)
     }
 
     func testRefusedQueuedMessageReturnsItsTextAndFilesOnce() async throws {
