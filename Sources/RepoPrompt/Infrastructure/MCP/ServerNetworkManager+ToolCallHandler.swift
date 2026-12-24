@@ -442,7 +442,7 @@ extension ServerNetworkManager {
                     || toolName == MCPWindowToolName.sessionAdmin
                     || toolName == MCPWindowToolName.selfConfigureWake
             )
-                ? await liveSessionLinkGrantSnapshot(connectionID: connectionID, modelOnly: isMemoryOnlyModelCall)
+                ? await sessionLinkGrantSnapshotForToolCall(connectionID: connectionID, modelOnly: isMemoryOnlyModelCall)
                 : nil
             guard await isCurrentToolPolicyAdmission(policyAdmissionToken) else {
                 return policyChangedResult()
@@ -537,7 +537,7 @@ extension ServerNetworkManager {
                     || toolName == MCPWindowToolName.sessionAdmin
                     || toolName == MCPWindowToolName.selfConfigureWake
             )
-                ? await liveSessionLinkGrantSnapshot(connectionID: connectionID, modelOnly: isMemoryOnlyModelCall)
+                ? await sessionLinkGrantSnapshotForToolCall(connectionID: connectionID, modelOnly: isMemoryOnlyModelCall)
                 : nil
             guard await isCurrentToolPolicyAdmission(policyAdmissionToken) else {
                 return policyChangedResult()

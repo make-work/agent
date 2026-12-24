@@ -1098,11 +1098,47 @@ extension ServerNetworkManager {
         }
     }
 
+    /// One complete read of the caller's live access. Only `changedWhileReading` may be read again:
+    /// it says nothing about whether the caller has access.
+    private enum SessionLinkGrantRead {
+        case snapshot(LiveSessionLinkGrantSnapshot)
+        case noAccess
+        case changedWhileReading
+    }
+
     func liveSessionLinkGrantSnapshot(
         connectionID: UUID,
         modelOnly: Bool = false,
         startup: MCPStartupCatalog? = nil
     ) async -> LiveSessionLinkGrantSnapshot? {
+        guard case let .snapshot(snapshot) = await sessionLinkGrantRead(
+            connectionID: connectionID, modelOnly: modelOnly, startup: startup
+        ) else { return nil }
+        return snapshot
+    }
+
+    /// The `tools/call` access check. An unrelated session changing mid-read must not hide a tool this
+    /// caller holds, so a disturbed read is repeated in full, at most three reads in all. Access comes
+    /// only from one read that finished undisturbed; otherwise the call is refused as before.
+    func sessionLinkGrantSnapshotForToolCall(
+        connectionID: UUID,
+        modelOnly: Bool
+    ) async -> LiveSessionLinkGrantSnapshot? {
+        for _ in 0 ..< 3 {
+            switch await sessionLinkGrantRead(connectionID: connectionID, modelOnly: modelOnly, startup: nil) {
+            case let .snapshot(snapshot): return snapshot
+            case .noAccess: return nil
+            case .changedWhileReading: continue
+            }
+        }
+        return nil
+    }
+
+    private func sessionLinkGrantRead(
+        connectionID: UUID,
+        modelOnly: Bool,
+        startup: MCPStartupCatalog?
+    ) async -> SessionLinkGrantRead {
         #if DEBUG
             return await AgentSessionLinkCatalogReadScope.isRoleLookupTaskLocal.withValue(true) {
                 await readLiveSessionLinkGrantSnapshot(
@@ -1129,13 +1165,13 @@ extension ServerNetworkManager {
         connectionID: UUID,
         modelOnly: Bool,
         startup: MCPStartupCatalog?
-    ) async -> LiveSessionLinkGrantSnapshot? {
+    ) async -> SessionLinkGrantRead {
         let advertisementRevision = Self.catalogAdvertisementRevision
         guard let incarnation = runCatalogSocketIncarnation(for: connectionID),
               let runID = runIDByConnectionID[connectionID],
               let runState = runPolicyStateByRunID[runID],
               runState.purpose == .agentModeRun,
-              let tabID = runState.tabID else { return nil }
+              let tabID = runState.tabID else { return .noAccess }
         func currentRoute() async -> AgentSessionLinkRunCatalogRouteToken? {
             if let startup {
                 guard !modelOnly, startupCatalog(for: incarnation) === startup else { return nil }
@@ -1144,7 +1180,7 @@ extension ServerNetworkManager {
             if modelOnly { return await cachedModelCatalogRouteToken(connectionID: connectionID) }
             return await authoritativeRunCatalogRouteToken(runID: runID, windowID: runState.windowID, tabID: tabID)
         }
-        guard let routeToken = await currentRoute(), routeToken.connectionID == connectionID else { return nil }
+        guard let routeToken = await currentRoute(), routeToken.connectionID == connectionID else { return .noAccess }
         // The bridge's predicates only forward to this exact canonical authority.
         // Read revisions, live route flags, and derived surface in ONE atomic actor turn so
         // synchronous readiness loss can never split `hasActiveCommunication` from `derivedSurface`.
@@ -1216,17 +1252,23 @@ extension ServerNetworkManager {
         } else {
             revalidatedAuthority == authoritySnapshot
         }
-        guard await currentRoute() == routeToken else { return nil }
-        if startup == nil, await AgentSessionLinkRuntimeBridge.shared.overseerBootstrapState(for: routeToken.observerEndpoint) != roles.bootstrapState {
-            return nil
+        guard await currentRoute() == routeToken else { return .noAccess }
+        let bootstrapMatches = if startup == nil {
+            await AgentSessionLinkRuntimeBridge.shared.overseerBootstrapState(for: routeToken.observerEndpoint) == roles.bootstrapState
+        } else {
+            true
         }
-        guard authoritySnapshotMatches, Self.catalogAdvertisementRevision == advertisementRevision,
-              runCatalogSocketIsCurrent(incarnation), runIDByConnectionID[connectionID] == runID,
+        // A replaced connection, run, policy or route is final, so it is decided before the facts that
+        // another read could settle.
+        guard runCatalogSocketIsCurrent(incarnation), runIDByConnectionID[connectionID] == runID,
               runPolicyStateByRunID[runID]?.admissionRevision == runState.admissionRevision,
               pendingPolicyApplicationIDByRunID[runID] == nil, pendingPolicyApplicationIDByConnectionID[connectionID] == nil,
               isCurrentCatalogRouteToken(routeToken)
         else {
-            return nil
+            return .noAccess
+        }
+        guard bootstrapMatches, authoritySnapshotMatches, Self.catalogAdvertisementRevision == advertisementRevision else {
+            return .changedWhileReading
         }
         // Global Overseer full access (read above) lists the full oversight surface for every eligible
         // session from its first turn, as if activated; each operation still authorizes when it runs.
@@ -1257,7 +1299,7 @@ extension ServerNetworkManager {
             || runState.allowsAgentExternalControlTools
             || hasActiveOutboundLink
             || (activated && oversightEnabled)
-        return snapshot
+        return .snapshot(snapshot)
     }
 
     func isBecomeOverseerAvailable(connectionID: UUID, endpoint: DomainAgentSessionLinkEndpointIdentity) async -> Bool {
