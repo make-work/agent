@@ -6620,7 +6620,9 @@ import XCTest
                 defer { changes.cancel()
                     subject.cancel()
                 }
+                let comparisons = WorkspaceChooserPublication.test_rowComparisonCount
                 let receipt = try XCTUnwrap(manager.applyDomainWorkspaceCatalog(snapshot, projection: .metadata(baselineGeneration: manager.domainCatalogReconciliationGeneration), preferredActiveWorkspaceID: nil, rootMapPolicy: .snapshotMetadata).receipt)
+                XCTAssertEqual(WorkspaceChooserPublication.test_rowComparisonCount - comparisons, 1, "A new stamp must not compare every row twice")
                 XCTAssertEqual(invalidations, 0)
                 XCTAssertEqual(emitted, [manager.workspaceChooserPresentation])
                 XCTAssertNotEqual(initial, manager.workspaceChooserPresentation)
