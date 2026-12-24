@@ -138,8 +138,14 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
     private let optionalToolbarButtonsSubject = PassthroughSubject<Set<OptionalToolbarButton>, Never>()
     package private(set) lazy var optionalToolbarButtonChanges = optionalToolbarButtonsSubject.eraseToAnyPublisher()
 
+    private let optionalFeaturesLock = OSAllocatedUnfairLock(initialState: OptionalFeatureSnapshot())
+    private var featureEvidence: [OptionalFeature: Bool] = [:]
+    private let optionalFeaturesSubject = PassthroughSubject<OptionalFeatureSnapshot, Never>()
+    package private(set) lazy var optionalFeatureChanges = optionalFeaturesSubject.eraseToAnyPublisher()
+
     package var scalarPreferences = GlobalScalarPreferences() {
         didSet {
+            refreshOptionalFeatures()
             let paused = automaticWakesPaused()
             if paused != (oldValue.agentMode?.automaticWakesPaused ?? false) {
                 automaticWakePauseSubject.send(paused)
@@ -1712,6 +1718,64 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
         if before != scalarPreferences.notifications {
             emit(.notificationPreferencesChanged)
         }
+    }
+
+    // MARK: - Optional Features
+
+    package nonisolated func optionalFeatures() -> OptionalFeatureSnapshot {
+        optionalFeaturesLock.withLock { $0 }
+    }
+
+    /// The user's saved choice, or `nil` if they have not made one.
+    package func storedFeatureChoice(_ feature: OptionalFeature) -> Bool? {
+        guard let key = Self.legacyFeatureDefaultsKey(feature) else {
+            return scalarPreferences.features?[feature.rawValue]
+        }
+        return defaults.object(forKey: key) == nil ? nil : defaults.bool(forKey: key)
+    }
+
+    /// Saves several choices as one write and at most one published change.
+    package func setFeatures(_ choices: [OptionalFeature: Bool]) {
+        var features = scalarPreferences.features ?? [:]
+        for (feature, isOn) in choices {
+            if let key = Self.legacyFeatureDefaultsKey(feature) {
+                defaults.set(isOn, forKey: key)
+            } else {
+                features[feature.rawValue] = isOn
+            }
+        }
+        if features != scalarPreferences.features ?? [:] {
+            updateScalarPreferences(commit: true) { $0.features = features }
+        }
+        refreshOptionalFeatures()
+    }
+
+    /// Notes whether providers appear to be in use. Kept in memory for this process only.
+    package func recordEvidence(_ evidence: [OptionalFeature: Bool]) {
+        featureEvidence.merge(evidence) { _, new in new }
+        refreshOptionalFeatures()
+    }
+
+    /// These two switches predate the `features` group. They stay in user defaults so that an older
+    /// build never reopens the remote gateway from a stale value.
+    static func legacyFeatureDefaultsKey(_ feature: OptionalFeature) -> String? {
+        switch feature {
+        case .mobileRemote: MCPFilesystemIdentity.current.authorityPreferenceKey("RepoPrompt.remote.gatewayEnabled")
+        case .operatorPresence: "agentModeOperatorPresenceEnabled"
+        default: nil
+        }
+    }
+
+    private func refreshOptionalFeatures() {
+        let stored = OptionalFeature.allCases.reduce(into: [OptionalFeature: Bool]()) {
+            $0[$1] = storedFeatureChoice($1)
+        }
+        let current = optionalFeatures()
+        let updated = current.updated(stored: stored, evidence: featureEvidence)
+        guard updated != current else { return }
+        objectWillChange.send()
+        optionalFeaturesLock.withLock { $0 = updated }
+        optionalFeaturesSubject.send(updated)
     }
 
     package func updateUIScalar(

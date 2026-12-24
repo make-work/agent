@@ -786,6 +786,9 @@ package struct GlobalScalarPreferences: Codable, Equatable {
     /// raw-preserving save path keeps it, so it deliberately does not raise `requiredSchemaVersion`.
     package var notifications: NotificationSettings?
     package var subscriptionProfileCatalog: SubscriptionProfileCatalog?
+    /// On/off choices keyed by `OptionalFeature` raw value. Plain names keep choices written by other
+    /// builds across a save. Schema-neutral like `notifications`.
+    package var features: [String: Bool]?
 
     package init(
         ui: UISettings? = nil,
