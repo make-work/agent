@@ -100,6 +100,26 @@ extension AgentSessionLinkExecutionRuntime {
         return .ready(token)
     }
 
+    /// Whether a provider process kept from an earlier turn has lost its connection to this server.
+    /// Asked with or without links, because the process can't open that connection again. A server
+    /// that is stopped or turned off has no route to lose, so the process is kept.
+    func reusedProviderProcessLostRoute(for session: TabSession) async -> Bool {
+        guard commands.isAvailable(),
+              requiresExactSessionLinkProviderInputRoute(session.selectedAgent),
+              sessions[session.tabID] === session,
+              let runID = session.runID,
+              let endpoint = agentSessionLinkObserverEndpoint(tabID: session.tabID),
+              await agentSessionLinkAuthoritativeRunCatalogRouteToken(
+                  runID: runID, windowID: endpoint.windowID, tabID: session.tabID
+              ) == nil
+        else { return false }
+        let server = ServerNetworkManager.shared
+        return server.connectionLifecycleState.isRunning && server.toolsGloballyEnabled
+            && !Task.isCancelled
+            && session.runID == runID
+            && agentSessionLinkObserverEndpoint(tabID: session.tabID) == endpoint
+    }
+
     func agentSessionLinkHasActiveOutboundLink(
         _ endpoint: DomainAgentSessionLinkEndpointIdentity
     ) async -> Bool {

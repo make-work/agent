@@ -578,6 +578,10 @@ only the exact user row identified by its submission producer is withdrawn and i
 empty composer, as Codex already does. Rowless Auto-wake and maintenance starts never infer a rollback
 row from transcript history, even if the last historical user row is unanswered.
 
+A Claude run without outbound links needs no route, but an ordinary turn still replaces a kept process
+that has lost its route while the server is running and enabled, because that process would run the turn
+without tools. This happens at most once per send, never waits for a route and never refuses the send.
+
 Prompt carry and wake admission read exact published membership and the claim epoch, not catalog
 freshness. Required rendered content, current authority, budget and provider acceptance still own
 claims/receipts; catalog refresh cannot acknowledge them. ACP's existing route/startup and dispatch

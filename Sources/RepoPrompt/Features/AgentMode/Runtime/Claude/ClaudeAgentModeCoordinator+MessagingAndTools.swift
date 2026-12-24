@@ -261,6 +261,9 @@ extension ClaudeAgentModeCoordinator {
         var controllersLaunchedBySend: Set<ObjectIdentifier> = []
         var routeWaitSecondsSpent: TimeInterval = 0
         var hasRecycledAfterRouteWait = false
+        // Only an ordinary turn that can re-arm its connection policy may replace a kept process.
+        let mayReplaceReusedProcess = !isMaintenance && !announcing
+            && allowsCatalogRouteControllerRecovery && reinstallRunRoutingPolicy != nil
 
         for attempt in 0 ..< (announcing ? 1 : 3) {
             let controllerBeforeEnsure = session.claudeController.map { ObjectIdentifier($0 as AnyObject) }
@@ -277,6 +280,10 @@ extension ClaudeAgentModeCoordinator {
             if isCooperativeSteering {
                 guard await awaitPermissionUpdates(for: session, while: { intentIsCurrent(intent, for: session) }) else { return .superseded }
             }
+            // A controller can restart an exited process, whose MCP child is then still connecting.
+            let processWasActive = mayReplaceReusedProcess
+                ? await session.claudeController?.hasActiveSession == true
+                : false
             switch usesExistingControllerOnly ? .ready : await ensureClaudeNativeSession(session: session, intent: intent, providerLaunchInput: providerLaunchInput, routingLease: routingLease, controlCommand: providerControlCommand?.isClaudeOverflowRecovery == true ? providerControlCommand : nil) {
             case .ready:
                 break
@@ -377,11 +384,27 @@ extension ClaudeAgentModeCoordinator {
             if routeWait != nil {
                 routeWaitSecondsSpent += Date().timeIntervalSince(routeWaitStartedAt)
             }
+            // Without links no route is required, but a kept process that lost its connection would
+            // run the whole turn without tools. Replace it once; the new process follows today's rule.
+            let replacesReusedProcess = routeReadiness == .notRequired && processWasActive && attempt < 2
+                && !controllersLaunchedBySend.contains(ensuredControllerID)
+                ? await hostCapabilities.reusedProcessLostRoute(session)
+                : false
             guard intentIsCurrent(intent, for: session),
                   sessionOwnsClaudeController(controller, for: session)
             else {
                 hostCapabilities.recordAgentSessionLinkPhysicalDispatchNotAttempted(session, promptDispatchID)
                 return .superseded
+            }
+            if replacesReusedProcess {
+                // A refused policy only means the new process also starts without tools.
+                _ = await recycleClaudeControllerForCatalogRouteRecovery(
+                    session: session,
+                    existingController: controller,
+                    reinstallRunRoutingPolicy: reinstallRunRoutingPolicy
+                )
+                guard await refreshTrackingAfterRouteRetry() else { return .superseded }
+                continue
             }
             let requiresFinalRouteFence = !isMaintenance
             switch routeReadiness {
