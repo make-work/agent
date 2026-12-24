@@ -655,14 +655,11 @@ final class MainWindowSceneHostTests: XCTestCase {
                 log.events("created").compactMap { $0["branch"] }
             }
             typealias Branch = AgentColumnWitness.Branch
-            for transcript in [nil, projection.transcript, nil] {
-                store.readOnly = (tab.id, transcript)
+            for unavailable in [tab.id, nil] {
+                store.unavailableTabID = unavailable
                 view.layoutSubtreeIfNeeded()
                 XCTAssertEqual(branches(), [Branch.sidebar.rawValue])
             }
-            store.readOnly = nil
-            view.layoutSubtreeIfNeeded()
-            XCTAssertEqual(branches(), [Branch.sidebar.rawValue])
             XCTAssertTrue(reader.host.isAgentDetailDeferred)
             reader.window.deminiaturize(nil)
             try await AsyncTestWait.waitUntil("Shared detail built") {
@@ -672,12 +669,7 @@ final class MainWindowSceneHostTests: XCTestCase {
             XCTAssertEqual(branches(), [Branch.sidebar.rawValue, Branch.sharedReader.rawValue])
             XCTAssertTrue(store.current === projection && projection.isCurrent())
             XCTAssertEqual(projection.draft.text, "reader draft")
-            store.readOnly = (tab.id, projection.transcript)
-            try await AsyncTestWait.waitUntil("Read-only takes precedence over shared") {
-                view.layoutSubtreeIfNeeded()
-                return branches().last == Branch.reader.rawValue
-            }
-            store.readOnly = (tab.id, nil)
+            store.unavailableTabID = tab.id
             try await AsyncTestWait.waitUntil("Unavailable reader stays nonwritable") {
                 view.layoutSubtreeIfNeeded()
                 return branches().last == Branch.unavailable.rawValue
@@ -710,7 +702,7 @@ final class MainWindowSceneHostTests: XCTestCase {
         scene.window.contentView = view
         defer { scene.window.contentView = nil }
         view.layoutSubtreeIfNeeded()
-        vm.ui.sharedSession.readOnly = (tab.id, nil)
+        vm.ui.sharedSession.unavailableTabID = tab.id
         try await AsyncTestWait.waitUntil("Missing environment defaults to mounted") {
             view.layoutSubtreeIfNeeded()
             return log.events("created").contains { $0["branch"] == AgentColumnWitness.Branch.unavailable.rawValue }

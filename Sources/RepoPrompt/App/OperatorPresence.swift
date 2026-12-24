@@ -1074,12 +1074,12 @@ extension WindowState {
 
     func refreshOperatorPresence(_ incoming: AgentTranscriptPaneTarget? = nil) {
         let shared = agentModeViewModel.ui.sharedSession
-        refreshOperatorPresence(incoming, readOnly: shared.readOnly, current: shared.current)
+        refreshOperatorPresence(incoming, unavailableTabID: shared.unavailableTabID, current: shared.current)
     }
 
     func refreshOperatorPresence(
         _ incoming: AgentTranscriptPaneTarget? = nil,
-        readOnly: (tabID: UUID, transcript: AgentRunningSessionTranscript?)?,
+        unavailableTabID: UUID?,
         current: AgentWindowSessionProjection?
     ) {
         guard WindowOperatorPresence.enabled, !isClosing, let nsWindow, agentModeViewModel.isAgentModeActive,
@@ -1087,9 +1087,8 @@ extension WindowState {
         else { operatorPresence.clear()
             return
         }
-        if readOnly?.tabID == tabID || current?.tabID == tabID {
-            let transcript = readOnly?.tabID == tabID ? readOnly?.transcript : current?.transcript
-            guard let writer = transcript?.writerIdentity, writer.workspaceID == workspaceManager.activeWorkspaceID else { operatorPresence.clear()
+        if unavailableTabID == tabID || current?.tabID == tabID {
+            guard unavailableTabID != tabID, let writer = current?.transcript.writerIdentity, writer.workspaceID == workspaceManager.activeWorkspaceID else { operatorPresence.clear()
                 return
             }
             if nsWindow.isMiniaturized { operatorPresence.clear() }

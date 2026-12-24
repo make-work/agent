@@ -120,15 +120,9 @@ struct AgentModeView: View {
             } detail: {
                 if isAgentDetailDeferred {
                     Color.clear.allowsHitTesting(false).accessibilityHidden(true)
-                } else if let selection = sharedSession.readOnly, selection.tabID == currentTabID {
-                    if let transcript = selection.transcript {
-                        AgentRunningSessionTranscriptView(transcript: transcript, windowID: windowState.windowID, isSheet: false)
-                            .tracingAgentColumn(.reader, in: windowState)
-                            .id(transcript.id)
-                    } else {
-                        ContentUnavailableView("Session unavailable", systemImage: "text.bubble")
-                            .tracingAgentColumn(.unavailable, in: windowState)
-                    }
+                } else if let tabID = sharedSession.unavailableTabID, tabID == currentTabID {
+                    ContentUnavailableView("Session unavailable", systemImage: "text.bubble")
+                        .tracingAgentColumn(.unavailable, in: windowState)
                 } else if let projection = sharedSession.current, projection.tabID == currentTabID {
                     AgentSharedSessionView(
                         projection: projection, transcript: projection.transcript, windowID: windowState.windowID, draft: projection.draft
@@ -252,7 +246,7 @@ extension View {
 /// Native lifetime, not SwiftUI value creation or appearance. Layout counts
 /// measure this witness only; they do not attribute a hosting transaction.
 struct AgentColumnWitness: NSViewRepresentable {
-    enum Branch: Int { case sidebar = 1, detail, reader, unavailable, sharedReader }
+    enum Branch: Int { case sidebar = 1, detail, unavailable = 4, sharedReader }
 
     let branch: Branch
     let state: WindowState

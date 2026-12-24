@@ -1442,7 +1442,6 @@ final class AgentSavedSessionRuntimeLoadingTests: XCTestCase {
                         XCTAssertEqual(launchedWriter.session.parentSessionID, fixture.sessionID)
                         XCTAssertEqual(launchedWriter.session.mcpControlContext?.taskLabelKind, .engineer)
                         let control = try XCTUnwrap(launchedHost.retainedControlRegistration)
-                        XCTAssertTrue(launchedWriter.isRetainedTranscriptSource)
                         let reader = AgentRunningSessionTranscript(writer: launchedWriter, title: "Engineer", selectionIsCurrent: { true })
                         let (childReceipt, childConnectionID) = try await connectChild(launchedHost, writer: launchedWriter)
                         try await assertCurrentHostCatalogRoute(host: launchedHost, session: launchedWriter.session, connectionID: childConnectionID, registration: childReceipt)
