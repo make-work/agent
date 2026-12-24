@@ -4655,21 +4655,21 @@ final class ClaudeNativeProviderTurnLifecycleTests: XCTestCase {
         await h.host.claudeCoordinator.shutdownClaudeSession(session)
     }
 
-    func testProcessExitReturnsAMessageHeldForAPermissionChange() async throws {
+    func testProcessExitReturnsMessagesHeldForAPermissionChange() async throws {
         let (h, session, controller, _) = try await startCooperativeSpyRun(cooperative: true)
         await controller.setTurnInFlight(true)
         let defaults = try installPermissionPreferences(for: session, harness: h)
         let confirmation = await holdPermissionChange(
-            answering: false, for: ["message B"], in: session, controller: controller, defaults: defaults, harness: h
+            answering: false, for: ["message B", "message C"], in: session, controller: controller, defaults: defaults, harness: h
         )
 
         await controller.shutdown()
         await until("the run ends with the process") { !session.runState.isActive && session.activeRunOwnership == nil }
         confirmation.open()
-        await until("the message is back in the composer") { session.draftText == "message B" }
+        await until("both messages are back in the composer") { session.draftText == "message B\nmessage C" }
         XCTAssertTrue(session.pendingClaudeSteeringInstructions.isEmpty)
         let sent = await controller.sentCount
-        XCTAssertEqual(sent, 1, "The message was not sent")
+        XCTAssertEqual(sent, 1, "Neither message was sent")
         await h.host.claudeCoordinator.shutdownClaudeSession(session)
     }
 
