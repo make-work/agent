@@ -159,6 +159,29 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
         }
     }
 
+    func testCodexStartRefusedBeforeItsFirstTurnSaysWhy() async throws {
+        let fixture = makeFixture(restored: true, [[.success(Self.oldThreadID)]], shouldManageCodexTooling: false)
+        let session = fixture.session
+        await fixture.coordinator.ensureCodexNativeSession(session: session)
+        addTeardownBlock { @MainActor in await fixture.coordinator.shutdownCodexSession(session) }
+        let controller = try XCTUnwrap(fixture.factory.controllers.first)
+        let origin = try XCTUnwrap(fixture.viewModel.runtimeCommand(sessionID: XCTUnwrap(session.activeAgentSessionID)))
+        let launch = try AgentProviderLaunchInput(
+            origin: origin, workspace: .init(fallbackWorkspacePath: FileManager.default.temporaryDirectory.path), bindings: [],
+            resourcesAreCurrent: { true }, validateResources: { false }
+        )
+
+        let outcome = try await fixture.coordinator.sendCodexNativeMessage(
+            session: session, writerReceipt: XCTUnwrap(AgentSessionRuntimeStore.WriterReceipt(origin)),
+            ownership: XCTUnwrap(session.activeRunOwnership), text: "hello", attachments: [], providerLaunchInput: launch
+        )
+
+        XCTAssertEqual(outcome, .cancelled)
+        XCTAssertEqual(session.runState, .cancelled)
+        XCTAssertEqual(controller.startedTexts, [])
+        XCTAssertEqual(session.items.filter { $0.kind == .error }.map(\.text), [AgentRunStartEndReason.workspaceChanged.message])
+    }
+
     func testOperatorAnnouncementNeverWaitsForAHookDecision() async throws {
         for needsReview in [true, false] {
             let fixture = makeFixture(restored: true, [[.success(Self.oldThreadID)]], shouldManageCodexTooling: false)

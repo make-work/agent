@@ -1126,6 +1126,137 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
         XCTAssertFalse(session.items.contains { $0.recoveryDiagnostic?.outcome == "notDispatched" })
     }
 
+    /// One refusal, one message: a composer send comes back with its reason, a direct run keeps the row.
+    func testUnsentStartReportsItsReasonOnce() async throws {
+        for (agent, reason) in [(AgentProviderKind.openCode, AgentRunStartEndReason.hostResourcesChanged), (.codexExec, .workspaceChanged)] {
+            for fromComposer in [true, false] {
+                let label = "\(agent), composer: \(fromComposer)"
+                let codex = MonitorFakeCodexController(dispatches: MonitorCodexDispatchRecorder())
+                let (host, f, _, provider, _, editOwnPrompt, _) = try await hostStartupFixture(
+                    canonicalWorkspace: true, boundCanonicalCarrier: true, canonicalInput: true,
+                    codexController: agent == .codexExec ? codex : nil
+                )
+                let session = f.session
+                session.selectedAgent = agent
+                let directory = URL(fileURLWithPath: provider.commandPath).deletingLastPathComponent()
+                var refused = false
+                if agent == .codexExec {
+                    // The attempt has begun, and the last check before the send is still ahead.
+                    codex.setStartOrResumeHook { try? await editOwnPrompt() }
+                } else {
+                    let controller = try ACPAgentSessionController(
+                        provider: provider,
+                        runRequest: .init(
+                            agentKind: agent, modelString: nil, workspacePath: directory.path,
+                            resumeSessionID: nil, attachments: [], taskLabelKind: nil
+                        ),
+                        allowsProviderProcessLaunchForTesting: true
+                    )
+                    _ = try await controller.bootstrap()
+                    session.acpController = controller
+                    let service = try XCTUnwrap(host.scope.execution)
+                    service.testAfterACPExistingControllerProbe = { _ in
+                        guard !refused else { return }
+                        refused = true
+                        session.worktreeBindings = [.init(
+                            id: "primary", repositoryID: "repo", repoKey: "repo", logicalRootPath: "/tmp/host-logical",
+                            logicalRootName: "Project", worktreeID: "replacement", worktreeRootPath: "/tmp/host-replacement", source: "test"
+                        )]
+                    }
+                }
+                let message = "Never sent"
+                let command = try host.scope.admit(session: session)
+
+                if fromComposer {
+                    let imageURL = directory.appendingPathComponent("attachment.png")
+                    try Data([0x89, 0x50, 0x4E, 0x47]).write(to: imageURL)
+                    let attachment = AgentFileAttachment(source: .localFile(path: imageURL.path))
+                    session.pendingFileAttachments = [attachment]
+                    session.draftText = message
+                    let submissions = host.scope.submissions
+                    let target = try XCTUnwrap(submissions.programmaticTarget(command))
+                    let attempt = AgentComposerSubmitAttempt(
+                        id: UUID(), target: target, inputRevision: 0, noticeRevision: 0, rawDraftSnapshot: message
+                    )
+                    guard case let .claimed(claim) = submissions.claim(attempt, command: command) else {
+                        return XCTFail("Expected the composer claim: \(label)")
+                    }
+                    let row = AgentChatItem.user(message, attachments: [attachment])
+                    var returnedReasons: [String] = []
+                    let admission = submissions.acceptCanonicalInput(.init(
+                        row: row, message: message, providerTaggedFiles: [],
+                        restorationDraftText: message, followUpDraftText: message, steeringDraftText: message,
+                        workflow: nil, workflowMutationGeneration: nil, autoEffortSelection: nil,
+                        routerAudit: nil, autoEffortAudit: nil, repromptAudit: nil, steeringMessage: nil,
+                        skipsSlashExpansion: true, registersLocalComposerOrigin: true, consumesPreparedAttachments: true,
+                        stopFence: nil, providerSwitchPreparation: nil
+                    ), claim: claim, host: host, rejectedPresentation: { returnedReasons.append($0) })
+                    XCTAssertEqual(admission, .queued, label)
+                    XCTAssertTrue(submissions.clearSubmittedDraft(claim), label)
+                    XCTAssertTrue(session.pendingFileAttachments.isEmpty, label)
+                    submissions.release(claim)
+                    await host.scope.messageDelivery.drain(for: ObjectIdentifier(session))
+
+                    XCTAssertEqual(returnedReasons, [reason.message], label)
+                    XCTAssertEqual(session.draftText, message, label)
+                    XCTAssertEqual(session.pendingFileAttachments.map(\.id), [attachment.id], label)
+                    XCTAssertFalse(host.scope.attachments.hasPendingRetention, "A returned file must stay where it is: \(label)")
+                    XCTAssertTrue(FileManager.default.fileExists(atPath: imageURL.path), label)
+                    XCTAssertFalse(session.items.contains { $0.id == row.id }, label)
+                    XCTAssertFalse(session.items.contains { $0.kind == .error || $0.recoveryDiagnostic != nil }, label)
+                } else {
+                    _ = await host.startCanonicalRequest(
+                        command: command, message: message, options: .default, outcome: AgentRunStartOutcomeRecorder()
+                    )
+                    XCTAssertEqual(session.items.filter { $0.kind == .error }.map(\.text), [reason.message], label)
+                }
+                XCTAssertEqual(session.runState, .cancelled, label)
+                XCTAssertNil(session.activeRunOwnership, label)
+                XCTAssertTrue(codex.startedTurns.isEmpty, label)
+                XCTAssertTrue(provider.promptedMessages.isEmpty, label)
+            }
+        }
+    }
+
+    /// Stop arrives while Codex works out why it refused the start, so the message must not come back.
+    func testStopDuringTheReasonCheckEndsAnUnsentCodexStartQuietly() async throws {
+        let codex = MonitorFakeCodexController(dispatches: MonitorCodexDispatchRecorder())
+        let (host, f, _, _, _, editOwnPrompt, authority) = try await hostStartupFixture(
+            canonicalWorkspace: true, boundCanonicalCarrier: true, canonicalInput: true, codexController: codex
+        )
+        let session = f.session
+        session.selectedAgent = .codexExec
+        codex.setStartOrResumeHook { try? await editOwnPrompt() }
+        let service = try XCTUnwrap(host.scope.execution)
+        let links = try XCTUnwrap(host.scope.linkExecution)
+        let workspaceID = try XCTUnwrap(host.workspaceActivation?.key.owner.workspaceID)
+        let command = try host.scope.admit(session: session)
+        let resources = try await host.captureStartupResources(for: command)
+        var checksAfterEdit = 0
+        resources.test_beforeValidation = {
+            let current = await authority.canonicalWorkspaceSnapshot(workspaceID)
+            guard current?.document.documentBytes.range(of: Data("Changed after resource capture".utf8)) != nil else { return }
+            // The first check after the edit refuses the send; the second looks for the reason.
+            checksAfterEdit += 1
+            guard checksAfterEdit == 2 else { return }
+            await Task { await service.cancelRun(tabID: session.tabID, session: session) }.value
+        }
+        let outcome = AgentRunStartOutcomeRecorder()
+        outcome.returnsUnsentMessage = true
+        let result = try await host.scope.startup.start(
+            session: session, initialMessage: "Stopped before it was sent", startOutcome: outcome,
+            claudeCoordinator: host.claudeCoordinator, links: links,
+            environment: host.makeStartupEnvironment(resources: resources)
+        )
+
+        XCTAssertEqual(checksAfterEdit, 2)
+        XCTAssertEqual(result, .cancelled)
+        XCTAssertEqual(session.runState, .cancelled)
+        XCTAssertNil(session.activeRunOwnership)
+        XCTAssertTrue(codex.startedTurns.isEmpty)
+        XCTAssertFalse(session.items.contains { $0.kind == .error })
+    }
+
     func testRefusedClaudeInputsPreserveAcceptedTurnEstimates() async throws {
         let (host, fixture, _, _, _, _, _) = try await hostStartupFixture(
             canonicalWorkspace: true, boundCanonicalCarrier: true, canonicalInput: true, installsExecution: false

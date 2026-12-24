@@ -1859,13 +1859,7 @@ package struct DomainPersistenceCoordinator {
                     revisions: cleanRevisions,
                     savedDigest: document.contentDigest,
                     workingDocument: nil,
-                    contextRevisions: contextRevisions.mapValues { state in
-                        DomainRevisionState(
-                            workingRevision: state.workingRevision,
-                            savedRevision: state.workingRevision,
-                            dirtyRevision: nil
-                        )
-                    },
+                    contextRevisions: contextRevisions.mapValues(\.markedSaved),
                     contextDigests: Dictionary(uniqueKeysWithValues: document.metadata.contexts.map {
                         ($0.identity.contextID, $0.contentDigest)
                     }),
@@ -2021,13 +2015,12 @@ package struct DomainPersistenceCoordinator {
             if durable.revisions.savedRevision > newRevision.savedRevision {
                 for (id, next) in contextRevisions {
                     guard let saved = durable.contextRevisions[id], saved.savedRevision > next.savedRevision else { continue }
-                    effectiveContexts[id] = next.workingRevision == saved.workingRevision
-                        ? saved
-                        : DomainRevisionState(
-                            workingRevision: next.workingRevision,
-                            savedRevision: saved.savedRevision,
-                            dirtyRevision: next.dirtyRevision
-                        )
+                    effectiveContexts[id] = DomainRevisionState(
+                        workingRevision: next.workingRevision,
+                        savedRevision: saved.savedRevision,
+                        dirtyRevision: next.workingRevision == saved.workingRevision ? saved.dirtyRevision : next.dirtyRevision,
+                        executionRevision: next.executionRevision
+                    )
                 }
             }
             var operations = durable.committedOperations
@@ -2217,13 +2210,7 @@ package struct DomainPersistenceCoordinator {
                 revisions: cleanRevisions,
                 savedDigest: document.contentDigest,
                 workingDocument: nil,
-                contextRevisions: contextRevisions.mapValues { state in
-                    DomainRevisionState(
-                        workingRevision: state.workingRevision,
-                        savedRevision: state.workingRevision,
-                        dirtyRevision: nil
-                    )
-                },
+                contextRevisions: contextRevisions.mapValues(\.markedSaved),
                 contextDigests: Dictionary(uniqueKeysWithValues: document.metadata.contexts.map {
                     ($0.identity.contextID, $0.contentDigest)
                 }),
@@ -2299,13 +2286,7 @@ package struct DomainPersistenceCoordinator {
                 revisions: revisions,
                 savedDigest: document.contentDigest,
                 workingDocument: nil,
-                contextRevisions: contextRevisions.mapValues { state in
-                    DomainRevisionState(
-                        workingRevision: state.workingRevision,
-                        savedRevision: state.workingRevision,
-                        dirtyRevision: nil
-                    )
-                },
+                contextRevisions: contextRevisions.mapValues(\.markedSaved),
                 contextDigests: Dictionary(uniqueKeysWithValues: document.metadata.contexts.map {
                     ($0.identity.contextID, $0.contentDigest)
                 }),
@@ -2670,13 +2651,7 @@ package struct DomainPersistenceCoordinator {
             revisions: cleanRevisions,
             savedDigest: pendingSave.documentDigest,
             workingDocument: nil,
-            contextRevisions: journal.contextRevisions.mapValues { state in
-                DomainRevisionState(
-                    workingRevision: state.workingRevision,
-                    savedRevision: state.workingRevision,
-                    dirtyRevision: nil
-                )
-            },
+            contextRevisions: journal.contextRevisions.mapValues(\.markedSaved),
             contextDigests: journal.contextDigests,
             contextTombstones: journal.contextTombstones,
             operations: journal.operations,

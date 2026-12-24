@@ -236,7 +236,7 @@ final class AgentSessionHostWorkspaceActivation {
     }
 
     /// Compare the inputs the run borrows from the workspace. The selected tab, pin
-    /// state and unrelated document revisions are independent of this command.
+    /// state and other chats' edits are independent of this command.
     private func executionInputMatches(
         _ captured: DomainWorkspaceSnapshot, _ current: DomainWorkspaceSnapshot,
         command: AgentSessionRuntimeStore.Command
@@ -244,13 +244,7 @@ final class AgentSessionHostWorkspaceActivation {
         // A saved target's placement comes from the canonical document revision. Matching
         // bytes after removal and reinsertion cannot renew the old carrier receipt.
         if savedTarget != nil { return captured == current }
-        let before = captured.document.metadata
-        let after = current.document.metadata
-        guard captured.document.fileURL == current.document.fileURL,
-              before.repoPaths == after.repoPaths, before.customStoragePath == after.customStoragePath,
-              before.isSystemWorkspace == after.isSystemWorkspace, before.isEphemeral == after.isEphemeral,
-              before.consolidatedIntoWorkspaceID == after.consolidatedIntoWorkspaceID,
-              !captured.health.acceptsMutations || current.health.acceptsMutations,
+        guard current.changesOnlyOtherChats(since: captured, besides: command.writer.session.tabID),
               let original = executionTab(in: captured, command: command),
               let live = executionTab(in: current, command: command)
         else { return false }
@@ -260,9 +254,12 @@ final class AgentSessionHostWorkspaceActivation {
     func validateExecutionInput(
         lease: AgentHostWorkspaceResources.Lease, command: AgentSessionRuntimeStore.Command
     ) async -> Bool {
-        // The lease's execution lineage survives pinning and focus changes but rejects an
-        // execution-relevant edit even when the old bytes were subsequently restored.
-        guard isCurrent, command.isCurrent, await lease.isCurrent(requiresExactSnapshot: savedTarget != nil)
+        // Pinning, focus and other chats' edits leave the start alone. An edit to this chat's
+        // input ends it, even when the old bytes were subsequently restored.
+        guard isCurrent, command.isCurrent,
+              await lease.isCurrent(requiresExactSnapshot: savedTarget != nil, matchesSnapshot: {
+                  self.executionInputMatches($0, $1, command: command)
+              })
         else { return false }
         return isCurrent && command.isCurrent && lease.rootsAreCurrent && !Task.isCancelled
     }
@@ -335,9 +332,20 @@ final class AgentSessionHostWorkspaceActivation {
             throw AgentHostWorkspaceResources.Failure.authorityUnavailable
         }
         let lease = try await resources.acquire(
-            workspaceID: workspaceID, rootIDs: rootIDs, authority: .canonical, admits: admitsWorkspace
+            workspaceID: workspaceID, rootIDs: rootIDs, authority: .canonical,
+            matchesSnapshot: { self.workspaceMatches($0, $1) }, admits: admitsWorkspace
         )
         return try await installWorkspaceLease(lease) { self.isCurrent }
+    }
+
+    /// Checks the workspace before a command captures its chat's input. A host's own lease holds
+    /// only the project's folders, so it names no chat.
+    func workspaceMatches(
+        _ captured: DomainWorkspaceSnapshot, _ current: DomainWorkspaceSnapshot, besides tabID: UUID? = nil
+    ) -> Bool {
+        savedTarget == nil
+            ? current.changesOnlyOtherChats(since: captured, besides: tabID)
+            : current.isInSameExecutionLineage(as: captured)
     }
 
     private func admitsWorkspace(_ snapshot: DomainWorkspaceSnapshot) -> Bool {
@@ -352,7 +360,7 @@ final class AgentSessionHostWorkspaceActivation {
         let workspaceID = lease.snapshot.document.workspaceID
         guard let current = await authority.canonicalWorkspaceSnapshot(workspaceID),
               current.health != .removed,
-              current.isInSameExecutionLineage(as: lease.snapshot),
+              workspaceMatches(lease.snapshot, current),
               admitsWorkspace(current), isCurrent(), lease.rootsAreCurrent, !Task.isCancelled, workspaceLease == nil
         else {
             await lease.release()
@@ -660,7 +668,9 @@ final class AgentSessionHostWorkspaceActivation {
         )
         do {
             try await WorkspaceOpeningAvailability.requireAvailable(lease.snapshot)
-            guard await lease.isCurrent() else { throw AgentHostWorkspaceResources.Failure.contextChanged }
+            guard await lease.isCurrent(matchesSnapshot: matchesSnapshot) else {
+                throw AgentHostWorkspaceResources.Failure.contextChanged
+            }
             if savedTarget != nil {
                 guard let canonical = await authority.canonicalWorkspaceSnapshot(workspaceID),
                       executionInputMatches(lease.snapshot, canonical, command: command), lease.rootsAreCurrent

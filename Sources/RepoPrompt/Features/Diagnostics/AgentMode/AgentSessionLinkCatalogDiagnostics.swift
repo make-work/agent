@@ -226,6 +226,22 @@ enum AgentSessionLinkCatalogDiagnostics {
         return line
     }
 
+    /// One line per run that ended before its first turn without a user Stop. Returns the logged line.
+    @discardableResult
+    static func runStartEnded(
+        _ reason: AgentRunStartEndReason, sessionID: UUID, runID: UUID?, elapsed: Duration
+    ) -> String {
+        let line = [
+            "event=run-start-ended",
+            "reason=\(reason.rawValue)",
+            "session=\(hashedID(sessionID))",
+            "run=\(hashedID(runID))",
+            "elapsedMs=\(Int(elapsed / .milliseconds(1)))"
+        ].joined(separator: " ")
+        logger.notice("\(line, privacy: .public)")
+        return line
+    }
+
     static func toolCallReceived(runID: UUID?, tabID: UUID?, connectionID: UUID) {
         emit(Record(
             event: .toolCallReceived,

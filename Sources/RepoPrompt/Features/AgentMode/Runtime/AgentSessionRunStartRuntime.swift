@@ -437,7 +437,8 @@ final class AgentSessionRunStartRuntime {
                 visualLaunchInput?.retainingInputSources(inputSources)
             }
             providerLaunchInput = captured?.retainingDispatchAuthority(
-                directStartOptions.externalInputFence, observation: startOutcome?.dispatchObservation
+                directStartOptions.externalInputFence, observation: startOutcome?.dispatchObservation,
+                isAutoWake: directStartOptions.laneUpdateWakeID != nil || directStartOptions.periodicWakeID != nil
             )
             if directStartOptions.externalInputFence != nil, providerLaunchInput == nil {
                 throw AgentHostWorkspaceResources.Failure.authorityUnavailable

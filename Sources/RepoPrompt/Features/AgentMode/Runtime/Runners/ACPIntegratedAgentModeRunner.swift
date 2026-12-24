@@ -184,11 +184,15 @@ final class ACPIntegratedAgentModeRunner {
                session.selectedAgent == runRequest.agentKind, session.runID == expectedRunID,
                session.acpController === controller { return true }
             startOutcome?.recordStartFailure(message: nil)
+            let endedText = await providerLaunchInput?.recordEndedStart(
+                for: session, runID: existingRunID, allowsStartup: startOutcome?.allowsPostStartDispatch() != false
+            )
             // A lost claim cannot retire a controller or settle attachments now shared with a
             // successor. The still-exclusive original claim can cancel this unsent attempt.
             if origin.writer.ownsPersistentClaim, session.currentRestorationBindingToken == binding {
                 await cancelExistingControllerStartupBeforeSend(
-                    session: session, ownership: ownership, attachmentReservationID: attachmentReservationID
+                    session: session, ownership: ownership, attachmentReservationID: attachmentReservationID,
+                    errorText: endedText, startOutcome: startOutcome
                 )
             }
             return false
@@ -257,8 +261,12 @@ final class ACPIntegratedAgentModeRunner {
                       session.pendingACPSteeringInstructions.isEmpty, session.acpSteeringFlushTask == nil,
                       antigravityHostIsDrained(runID), retirement?.commit() == true
                 else {
+                    let endedText = await providerLaunchInput?.recordEndedStart(
+                        for: session, runID: runID, allowsStartup: startOutcome?.allowsPostStartDispatch() != false
+                    )
                     await cancelExistingControllerStartupBeforeSend(
-                        session: session, ownership: ownership, attachmentReservationID: attachmentReservationID
+                        session: session, ownership: ownership, attachmentReservationID: attachmentReservationID,
+                        errorText: endedText, startOutcome: startOutcome
                     )
                     return nil
                 }
@@ -1075,17 +1083,24 @@ final class ACPIntegratedAgentModeRunner {
     private func cancelExistingControllerStartupBeforeSend(
         session: AgentTabSession,
         ownership: AgentRunOwnership,
-        attachmentReservationID: UUID?
+        attachmentReservationID: UUID?,
+        errorText: String?,
+        startOutcome: AgentRunStartOutcomeRecorder?
     ) async {
         guard isStartupStillCurrent(session: session, runAttemptID: ownership.attemptID),
               session.activeRunOwnership == ownership else { return }
+        // A returned message keeps its files and carries the reason, so the chat gets no error row.
+        let returnsMessage = errorText != nil && startOutcome?.returnsUnsentMessage == true
+        if returnsMessage { startOutcome?.recordStartFailure(message: errorText) }
         hooks.providerInput.recordPendingHandoffSendOutcome(session, false)
         onACPSteeringTerminalCut?(session, ownership, nil, .cancelled)
         await terminalCommitBarrier.commit(.init(
             binding: hooks.bindTerminalSession(session), ownership: ownership,
             expectedRunID: session.runID, terminalState: .cancelled,
             source: "acp.existingControllerStartupCancelled",
-            attachmentReservationID: attachmentReservationID, attachmentDisposition: .deleteFiles,
+            errorText: returnsMessage ? nil : errorText,
+            attachmentReservationID: attachmentReservationID,
+            attachmentDisposition: returnsMessage ? .restoreToPending : .deleteFiles,
             finalizeNonCodexUsage: true, supportsFollowUp: false, notifyTurnComplete: false,
             prepareProviderState: { nil }
         ))
@@ -1129,10 +1144,15 @@ final class ACPIntegratedAgentModeRunner {
                     dedicatedNoteID, session: session
                 ) { hooks.persistence.scheduleSave(session) }
             }
+            let endedText = await providerLaunchInput?.recordEndedStart(
+                for: session, runID: runID, allowsStartup: allowsDispatch?() != false
+            )
+            guard isStartupStillCurrent(session: session, runID: runID, runAttemptID: runAttemptID),
+                  session.acpController === controller else { return false }
             await finalize(
                 session: session, runID: runID, runAttemptID: runAttemptID,
                 controller: controller, attachmentReservationID: attachmentReservationID,
-                terminalState: .cancelled, errorText: nil, notifyTurnComplete: false,
+                terminalState: .cancelled, errorText: endedText, notifyTurnComplete: false,
                 shouldShutdownController: !retainsController, retainsController: retainsController
             )
             return false

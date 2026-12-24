@@ -462,6 +462,7 @@ extension AgentSessionComposerSubmitRuntime {
         var options = turn.options
         options.stopFence = stop
         let startup = AgentRunStartOutcomeRecorder()
+        startup.returnsUnsentMessage = true
         if turn.providerSwitchPreparation?.agent == .antigravity, let links = host.scope.linkExecution {
             startup.recoverUnwrittenProviderSwitch = { dispatchID in
                 await links.providerSwitchRecoverUnwrittenDispatch(

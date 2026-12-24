@@ -146,6 +146,7 @@ final class CodexIntegratedAgentModeRunner {
                     selfCompactDispatchID: selfCompactDispatchID,
                     providerLaunchInput: providerLaunchInput,
                     recoverRejectedCodexStart: createdOwnership ? startOutcome?.recoverRejectedCodexStart : nil,
+                    returnsUnsentMessage: startOutcome?.returnsUnsentMessage == true,
                     inputResourcesAreCurrent: { allowsDispatch?() != false },
                     inputAttemptChanged: { if $0 { attemptedPhysicalSend = true } }
                 )

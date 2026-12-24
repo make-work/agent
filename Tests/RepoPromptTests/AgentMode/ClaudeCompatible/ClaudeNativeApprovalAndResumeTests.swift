@@ -4840,6 +4840,42 @@ final class ClaudeNativeProviderTurnLifecycleTests: XCTestCase {
         return confirmation
     }
 
+    func testClaudeStartRefusedBeforeItsFirstTurnSaysWhyUnlessStopped() async throws {
+        let cases: [(change: String, expected: AgentRunStartEndReason?)] = [
+            ("workspace", .workspaceChanged), ("resources", .hostResourcesChanged),
+            ("withdrawn", .sendWithdrawn), ("stop", nil)
+        ]
+        for (change, expected) in cases {
+            let (h, session, controller, _) = try await spyFixture(mcp: true)
+            // Everything is current until the last check before the send.
+            var reachedFinalCheck = false
+            let launch = try AgentProviderLaunchInput(
+                origin: h.startCommand(for: session), workspace: h.workspace, bindings: [],
+                resourcesAreCurrent: { !(reachedFinalCheck && change == "resources") },
+                validateResources: {
+                    reachedFinalCheck = true
+                    if change == "stop" { session.stopState.invalidateScheduledStarts() }
+                    return change != "workspace"
+                }
+            ).retainingDispatchAuthority(AgentDispatchFence { !(reachedFinalCheck && change == "withdrawn") }, observation: nil)
+            let row = AgentChatItem.user("host A", sequenceIndex: session.nextSequenceIndex)
+            session.appendItem(row)
+            let service = h.host.test_initializeRunService(expectedPIDPolicyArmer: { _ in true })
+            try await h.host.test_composeRunService(service).startRun(
+                tabID: session.tabID, session: session, origin: h.startCommand(for: session), providerLaunchInput: launch,
+                initialUserMessage: row.text, initialMessageForRun: row.text, attachments: [], initialUserItemID: row.id
+            )
+            await until("the refused start ends: \(change)") { session.runState == .cancelled && session.activeRunOwnership == nil }
+
+            let sent = await controller.sentCount
+            XCTAssertEqual(sent, 0, change)
+            XCTAssertEqual(session.items.filter { $0.kind == .error }.map(\.text), expected.map { [$0.message] } ?? [], change)
+            let result = h.host.mcpRuntime.mcpSnapshot(for: session, canonicalTerminalState: .cancelled)
+            XCTAssertEqual(result?.statusText, expected?.message ?? "Run cancelled.", change)
+            await h.host.claudeCoordinator.shutdownClaudeSession(session)
+        }
+    }
+
     func testStopReturnsMessagesHeldForAPermissionChange() async throws {
         let (h, session, controller, _) = try await startCooperativeSpyRun(cooperative: true)
         await controller.setTurnInFlight(true)
