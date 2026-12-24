@@ -543,7 +543,8 @@ final class ClaudeIntegratedAgentModeRunner {
                         if recordsHandoff { self.hooks.providerInput.recordPendingHandoffSendOutcome(session, false) }
                     }
                     // Route refusals happen before any provider write, so the user's message was never
-                    // sent. Mirror Codex: withdraw the unsent row and hand it back for a resend.
+                    // sent. Mirror Codex: withdraw the unsent row and hand it back for a resend. Its files
+                    // stay with the row until then, because the composer may already hold a newer draft.
                     let refusedUserItemID = queuedDelivery == nil && outcome.kind == .failed && !didSendToProvider
                         && routeRefusalMessage != nil ? rollbackUserItemID : nil
                     let revision = await self.finalize(
@@ -551,7 +552,7 @@ final class ClaudeIntegratedAgentModeRunner {
                         runID: runID,
                         ownership: ownership,
                         attachmentReservationID: attachmentReservationID,
-                        attachmentDisposition: refusedUserItemID == nil ? .deleteFiles : .restoreToPending,
+                        attachmentDisposition: refusedUserItemID == nil ? .deleteFiles : .keepFiles,
                         terminalState: terminalState,
                         errorText: outcome.kind == .failed ? nativeFailureMetadata?.errorText : nil,
                         notifyTurnComplete: outcome.kind == .completed && providerControlCommand?.claudeWakeCompaction == nil,

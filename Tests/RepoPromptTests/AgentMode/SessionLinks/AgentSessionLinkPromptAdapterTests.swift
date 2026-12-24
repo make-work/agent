@@ -4439,9 +4439,10 @@ final class AgentSessionLinkNativeAndHeadlessPromptAdapterTests: XCTestCase {
 
     /// On an independent host, stopping the old process uses up its registration. If no new one can be
     /// installed, the turn is refused and handed back; a new one that could not be armed still sends.
+    /// A newer draft is never mixed with the refused message: that message keeps its row and files.
     func testClaudeTurnIsHandedBackOnlyWhenAReplacementHasNoRegistrationLeft() async throws {
         #if DEBUG
-            for registrationRemains in [false, true] {
+            for (registrationRemains, hasNewerDraft) in [(false, false), (false, true), (true, false)] {
                 try await MCPSharedServerTestLease.shared.withLease { _ in
                     let controller = MonitorFakeNativeController(connectOwnedRoute: { _ in })
                     await controller.setFinishEventsAfterSend(true)
@@ -4465,6 +4466,13 @@ final class AgentSessionLinkNativeAndHeadlessPromptAdapterTests: XCTestCase {
                         sequenceIndex: session.nextSequenceIndex
                     )
                     session.appendItem(row)
+                    let newerImage = AgentFileAttachment(source: .url("https://example.invalid/newer.png"), title: "newer")
+                    let newerFile = AgentTaggedFileAttachment(relativePath: "newer.txt", displayName: "newer.txt")
+                    if hasNewerDraft {
+                        session.draftText = "newer draft"
+                        session.pendingFileAttachments = [newerImage]
+                        session.pendingTaggedFileAttachments = [newerFile]
+                    }
 
                     let route = MCPHostRouteResources(identity: MCPRouteIdentityAllocator.allocateHost(), coordinator: nil)
                     let installs = OSAllocatedUnfairLock(initialState: 0)
@@ -4528,10 +4536,20 @@ final class AgentSessionLinkNativeAndHeadlessPromptAdapterTests: XCTestCase {
                         XCTAssertEqual(userRows, [row.id])
                     } else {
                         XCTAssertTrue(sent.isEmpty)
-                        XCTAssertTrue(userRows.isEmpty, "a message that never went out is not shown as sent")
-                        XCTAssertEqual(session.draftText, row.text)
-                        XCTAssertEqual(session.pendingFileAttachments, row.attachments)
-                        XCTAssertEqual(session.pendingTaggedFileAttachments, row.taggedFileAttachments)
+                        if hasNewerDraft {
+                            let kept = try XCTUnwrap(session.items.first { $0.id == row.id })
+                            XCTAssertEqual(userRows, [row.id])
+                            XCTAssertEqual(kept.attachments, row.attachments, "the refused message keeps its own files")
+                            XCTAssertEqual(kept.taggedFileAttachments, row.taggedFileAttachments)
+                            XCTAssertEqual(session.draftText, "newer draft")
+                            XCTAssertEqual(session.pendingFileAttachments, [newerImage])
+                            XCTAssertEqual(session.pendingTaggedFileAttachments, [newerFile])
+                        } else {
+                            XCTAssertTrue(userRows.isEmpty, "a message that never went out is not shown as sent")
+                            XCTAssertEqual(session.draftText, row.text)
+                            XCTAssertEqual(session.pendingFileAttachments, row.attachments)
+                            XCTAssertEqual(session.pendingTaggedFileAttachments, row.taggedFileAttachments)
+                        }
                         XCTAssertEqual(session.runState, .failed)
                         XCTAssertTrue(session.items.contains { $0.kind == .error && $0.text.contains("[route:unavailable]") })
                     }

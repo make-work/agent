@@ -69,8 +69,8 @@ extension AgentModeViewModel {
     /// user row. The Claude-native counterpart of Codex's pre-dispatch rejection rollback.
     ///
     /// Narrowed to what it can restore losslessly: a row with text and no workflow or cross-session
-    /// attribution, followed only by error rows, and an empty composer.
-    /// Anything else keeps the row in the transcript for retry, as before.
+    /// attribution, followed only by error rows, and a composer with no text and no files.
+    /// Anything else keeps the row and its files in the transcript for retry.
     @discardableResult
     func restoreRouteRefusedUnsentTurn(
         session: TabSession,

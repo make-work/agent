@@ -580,7 +580,8 @@ route-recovery recycle re-arms the run's one-shot admission policy through the r
 (`MCPBootstrapLease.reinstallPolicyForReplacementProcess`), because the retired process's child
 consumed the original. When an initial run send is still refused (`[route:*]`, nothing dispatched),
 only the exact user row identified by its submission producer is withdrawn and its text and files
-restored to an empty composer, as Codex already does. Rowless Auto-wake and maintenance starts never infer a rollback
+restored together to an empty composer, as Codex already does. If the composer already holds newer text
+or files, the row keeps its own files and the newer draft is left alone. Rowless Auto-wake and maintenance starts never infer a rollback
 row from transcript history, even if the last historical user row is unanswered.
 
 A Claude run without outbound links needs no route, but an ordinary turn still replaces a kept process

@@ -388,6 +388,24 @@ final class AgentComposerDraftRestorationTests: XCTestCase {
         hooks.restoreRouteRefusedUnsentTurn(successor, user.id, "Do not displace newer typing")
         XCTAssertEqual(successor.items.count, 1)
         XCTAssertEqual(successor.draftText, "new typing")
+        XCTAssertTrue(successor.pendingFileAttachments.isEmpty)
+        XCTAssertTrue(successor.pendingTaggedFileAttachments.isEmpty)
+
+        successor.draftText = ""
+        let newerImage = AgentFileAttachment(source: .url("https://example.invalid/newer.png"), title: "newer")
+        successor.pendingFileAttachments = [newerImage]
+        hooks.restoreRouteRefusedUnsentTurn(successor, user.id, "Do not mix into a newer image")
+        XCTAssertEqual(successor.items, [user])
+        XCTAssertTrue(successor.draftText.isEmpty)
+        XCTAssertEqual(successor.pendingFileAttachments, [newerImage])
+
+        successor.pendingFileAttachments = []
+        let newerFile = AgentTaggedFileAttachment(relativePath: "newer.txt", displayName: "newer.txt")
+        successor.pendingTaggedFileAttachments = [newerFile]
+        hooks.restoreRouteRefusedUnsentTurn(successor, user.id, "Do not mix into a newer file")
+        XCTAssertEqual(successor.items, [user])
+        XCTAssertTrue(successor.draftText.isEmpty)
+        XCTAssertEqual(successor.pendingTaggedFileAttachments, [newerFile])
     }
 
     private func makeViewModel() -> AgentModeViewModel {
