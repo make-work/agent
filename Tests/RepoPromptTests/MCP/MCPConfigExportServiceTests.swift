@@ -1640,12 +1640,42 @@ final class MinibrainImportTransactionTests: XCTestCase {
         XCTAssertFalse(importedLegacy.autoWakeOnOversightUpdates)
         XCTAssertFalse(importedLegacy.routineWakeIntervalEnabled)
         XCTAssertFalse(importedLegacy.periodicIdleWakeEnabled)
-        XCTAssertFalse(importedLegacy.autoEditEnabled, "Legacy sessions without a choice still need review")
 
         let document = try fixture.object(copy.appendingPathComponent("workspace.json"))
         XCTAssertEqual(document["repoPaths"] as? [String], ["/Users/me/project"])
         XCTAssertEqual(document["isHiddenInMenus"] as? Bool, true)
         XCTAssertEqual((document["composeTabs"] as? [[String: Any]])?.first?["promptText"] as? String, text)
+    }
+
+    func testConversationWithoutAnAutoEditChoiceGetsTheAppDefault() throws {
+        let plain = AgentSessionAutoEditPreference.defaultsKey
+        let key = MCPFilesystemIdentity.current.authorityPreferenceKey(plain)
+        let defaults = UserDefaults.standard
+        let saved = Set([plain, key]).map { ($0, defaults.object(forKey: $0)) }
+        defer { saved.forEach { defaults.set($1, forKey: $0) } }
+
+        // `session` is on and `other` is off. The third conversation has no value.
+        try fixture.session(other, in: directory, workspace: workspace, name: "Off", ["autoEditEnabled": false])
+        let unset = UUID()
+        let url = try fixture.session(unset, in: directory, workspace: workspace, name: "Unset")
+        var record = try fixture.object(url)
+        XCTAssertNotNil(record.removeValue(forKey: "autoEditEnabled"))
+        try fixture.write(json: record, url)
+
+        for choice in [nil, false, true] as [Bool?] {
+            saved.forEach { defaults.removeObject(forKey: $0.0) }
+            if let choice { defaults.set(choice, forKey: key) }
+            try fixture.publish()
+            let label = "App default: \(String(describing: choice))"
+            XCTAssertTrue(try importedSession(session).autoEditEnabled, label)
+            XCTAssertFalse(try importedSession(other).autoEditEnabled, label)
+            XCTAssertEqual(try importedSession(unset).autoEditEnabled, choice ?? true, label)
+            for id in [session, other, unset] {
+                let copied = try fixture.object(copy.appendingPathComponent("AgentSessions/AgentSession-\(id.uuidString).json"))
+                XCTAssertEqual(copied["autoEditSettled"] as? Bool, true, label)
+            }
+            try FileManager.default.removeItem(at: fixture.minibrain.applicationSupportRoot)
+        }
     }
 
     /// A reference into the old profile must lead to a copied file or nowhere.

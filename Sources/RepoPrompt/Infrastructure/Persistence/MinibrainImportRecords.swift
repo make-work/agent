@@ -70,8 +70,8 @@ extension MinibrainImportRecordTransform {
             session[Self.blockedKey] = blockedReason
         }
         session["worktreeBindings"] = [Any]()
-        // Keep the conversation's choice. The decoder requires a value even for legacy records.
-        session["autoEditEnabled"] = session["autoEditEnabled"] as? Bool ?? false
+        // Keep the conversation's choice. One without a choice gets this app's default, not "off".
+        session["autoEditEnabled"] = session["autoEditEnabled"] as? Bool ?? AgentSessionAutoEditPreference.appDefault()
         session[AgentSession.CodingKeys.autoEditSettled.rawValue] = true
         session = try rebaseManagedAttachments(in: rebase(session))
         if let queue = session["pendingComposerQueueRecovery"] as? [[String: Any]] {
