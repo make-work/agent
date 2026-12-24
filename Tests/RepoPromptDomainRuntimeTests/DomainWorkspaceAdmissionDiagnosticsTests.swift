@@ -539,6 +539,97 @@ final class DomainWorkspaceAdmissionDiagnosticsTests: XCTestCase {
         }
     #endif
 
+    func testConflictThatLoadsNewerContentsPublishesThem() async throws {
+        let fixture = try Fixture()
+        defer { fixture.remove() }
+        let authority = fixture.authority()
+        let known = try await fixture.makeDirty(authority)
+        let external = try await fixture.authority().execute(
+            fixture.command(.replaceWorkingDocument(fixture.document("external")))
+        )
+        XCTAssertEqual(external.disposition, .applied)
+
+        let subscription = await authority.readySubscription()
+        let stale = try await authority.execute(.init(
+            operationID: UUID(), expectedWorkspaceRevision: known.workingRevision,
+            conflictRecoveryPolicy: .failClosed, origin: .appPresentation(windowID: 1),
+            command: .replaceWorkingDocument(fixture.document("stale"))
+        ))
+        XCTAssertEqual(stale.errorCode, .stateConflict)
+        let published = await Self.publishedEvents(subscription, by: authority)
+        XCTAssertEqual(published.map(\.kind), [.externalReloaded])
+        XCTAssertEqual(published.first?.workspaceID, fixture.workspaceID)
+        XCTAssertEqual(published.first?.revisions, external.after)
+        XCTAssertNil(published.first?.origin, "no window owns contents another process wrote")
+        let current = await authority.canonicalWorkspaceSnapshot(fixture.workspaceID)
+        XCTAssertEqual(current?.document.contentDigest, external.resultingDigest)
+    }
+
+    func testConflictThatFindsTheWorkspaceDeletedPublishesTheDeletion() async throws {
+        let fixture = try Fixture()
+        defer { fixture.remove() }
+        let authority = fixture.authority()
+        let known = try await fixture.makeDirty(authority)
+        let deleted = await fixture.authority().execute(
+            fixture.command(.deleteWorkspace(workspaceID: fixture.workspaceID))
+        )
+        XCTAssertEqual(deleted.disposition, .applied)
+
+        let subscription = await authority.readySubscription()
+        let stale = try await authority.execute(.init(
+            operationID: UUID(), expectedWorkspaceRevision: known.workingRevision,
+            conflictRecoveryPolicy: .failClosed, origin: .appPresentation(windowID: 1),
+            command: .replaceWorkingDocument(fixture.document("stale"))
+        ))
+        XCTAssertEqual(stale.errorCode, .stateConflict)
+        let published = await Self.publishedEvents(subscription, by: authority)
+        XCTAssertEqual(published.map(\.kind), [.workspaceDeleted])
+        XCTAssertEqual(published.first?.workspaceID, fixture.workspaceID)
+        let current = await authority.canonicalWorkspaceSnapshot(fixture.workspaceID)
+        XCTAssertNil(current)
+    }
+
+    func testConflictThatChangesNothingPublishesNothing() async throws {
+        let fixture = try Fixture()
+        defer { fixture.remove() }
+        let authority = fixture.authority()
+        _ = try await fixture.makeDirty(authority)
+        // Another process adds an unrelated workspace, so only the catalog revision has moved.
+        let unrelated = Fixture(sharing: fixture)
+        let added = try await fixture.authority().execute(
+            unrelated.command(.createWorkspace(unrelated.document("unrelated")))
+        )
+        XCTAssertEqual(added.disposition, .applied)
+
+        let subscription = await authority.readySubscription()
+        let before = await authority.canonicalWorkspaceSnapshot(fixture.workspaceID)
+        let conflict = await authority.execute(
+            fixture.command(.deleteWorkspace(workspaceID: fixture.workspaceID))
+        )
+        XCTAssertEqual(conflict.diagnostic, "durable_delete_conflict", "the refresh must have run")
+        XCTAssertEqual(conflict.catalogRevision, added.catalogRevision)
+        let published = await Self.publishedEvents(subscription, by: authority)
+        XCTAssertEqual(published.map(\.kind), [])
+        let after = await authority.canonicalWorkspaceSnapshot(fixture.workspaceID)
+        XCTAssertEqual(after?.document, before?.document)
+        XCTAssertEqual(after?.revisions, before?.revisions)
+    }
+
+    /// Reads exactly the events published since `subscription`, so a missing one fails instead of hanging.
+    private static func publishedEvents(
+        _ subscription: DomainWorkspaceSnapshotSubscription,
+        by authority: DomainWorkspaceContextAuthority
+    ) async -> [DomainWorkspaceEvent] {
+        let latest = await authority.snapshot().publicationSequence
+        var events = subscription.events.makeAsyncIterator()
+        var published: [DomainWorkspaceEvent] = []
+        for _ in subscription.snapshot.publicationSequence ..< latest {
+            guard let event = await events.next() else { break }
+            published.append(event)
+        }
+        return published
+    }
+
     func testLoadJournalReconcilesLaggedSavedRevisionFromSavedSidecar() async throws {
         let fixture = try Fixture()
         defer { fixture.remove() }
@@ -643,6 +734,11 @@ private struct Fixture {
     init() throws {
         root = FileManager.default.temporaryDirectory.appendingPathComponent("AdmissionDiagnostics-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    }
+
+    /// A second workspace in the same storage.
+    init(sharing other: Fixture) {
+        root = other.root
     }
 
     func authority() -> DomainWorkspaceContextAuthority {

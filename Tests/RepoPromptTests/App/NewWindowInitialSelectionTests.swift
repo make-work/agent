@@ -9104,6 +9104,64 @@ import XCTest
             }
         }
 
+        func testConflictWithAnotherProcessReachesEveryWindow() async throws {
+            try await Fixture.run { f in
+                var windows: [WindowState] = []
+                for _ in 0 ..< 2 {
+                    let (window, _, _, _) = await f.makeWindowWithHeldInitialProjection()
+                    window.restartDomainWorkspaceProjectionForTesting()
+                    try await f.awaitCatalogProjection(window)
+                    windows.append(window)
+                }
+                let peer = DomainWorkspaceAuthorityClient(store: f.makePeerProcess().workspaceStore, windowID: -11281)
+                let client = DomainWorkspaceAuthorityClient(store: f.runtime.workspaceStore, windowID: windows[0].windowID)
+
+                /// The peer process writes first, so the first window's write loses its revision check.
+                @MainActor func loseWrite(
+                    to id: UUID,
+                    after peerWrite: @MainActor (WorkspaceModel, DomainWorkspaceSnapshot) async throws -> DomainCommandOutcome
+                ) async throws {
+                    let current = await client.canonicalWorkspaceSnapshot(id)
+                    let record = try XCTUnwrap(current)
+                    var model = try windows[0].workspaceManager.decodeDomainWorkspaceCatalogRecord(record)
+                    let written = try await peerWrite(model, record)
+                    XCTAssertEqual(written.disposition, .applied)
+                    model.currentPromptText = "Stale"
+                    let lost = try await client.replaceWorkingFailClosed(
+                        model, fileURL: record.document.fileURL, expectedWorkspaceRevision: record.revisions.workingRevision
+                    )
+                    XCTAssertEqual(lost.errorCode, .stateConflict)
+                    for window in windows {
+                        try await f.awaitCatalogProjection(window)
+                    }
+                }
+
+                try await loseWrite(to: Fixture.aardvarkID) { model, record in
+                    var external = model
+                    external.currentPromptText = "Written by another process"
+                    return try await peer.replaceWorkingFailClosed(
+                        external, fileURL: record.document.fileURL, expectedWorkspaceRevision: record.revisions.workingRevision
+                    )
+                }
+                for window in windows {
+                    XCTAssertEqual(
+                        window.workspaceManager.workspace(withID: Fixture.aardvarkID)?.currentPromptText,
+                        "Written by another process"
+                    )
+                }
+
+                try await loseWrite(to: Fixture.requestedID) { _, record in
+                    await peer.delete(
+                        workspaceID: Fixture.requestedID, expectedCatalogRevision: nil,
+                        expectedWorkspaceRevision: record.revisions.workingRevision
+                    )
+                }
+                for window in windows {
+                    XCTAssertNil(window.workspaceManager.workspace(withID: Fixture.requestedID))
+                }
+            }
+        }
+
         func testUnregisteredSameWindowDocumentCommitRequiresFreshProjection() async throws {
             try await Fixture.run { f in
                 let (window, manager, _, _) = await f.makeWindowWithHeldInitialProjection()
@@ -9701,6 +9759,12 @@ import XCTest
         /// Indexed seeds written without a document: the runtime imports them as unavailable members.
         private let unavailableSeedIDs: Set<UUID>
         private(set) var runtime: MCPDomainRuntime!
+        private lazy var runtimeConfiguration = DomainRuntimeConfiguration(
+            mode: .app, profileIdentifier: "issue1128-\(UUID().uuidString)",
+            storageDirectory: base.appendingPathComponent("runtime"), workspaceStorageDirectory: storage,
+            eventDirectory: base.appendingPathComponent("events"), temporaryDirectory: base.appendingPathComponent("tmp"),
+            externalReloadInterval: nil
+        )
         private let polling = CodexModelPollingService(client: EmptyModelClient())
         private var windows: [WindowState] = []
         private var projectionObserversByWindowID: [Int: DomainWorkspaceProjectionObserver] = [:]
@@ -9791,12 +9855,7 @@ import XCTest
             }).write(to: indexURL, options: .atomic)
 
             try beforeRuntimeStart?(self)
-            runtime = MCPDomainRuntime(configuration: .init(
-                mode: .app, profileIdentifier: "issue1128-\(UUID().uuidString)",
-                storageDirectory: base.appendingPathComponent("runtime"), workspaceStorageDirectory: storage,
-                eventDirectory: base.appendingPathComponent("events"), temporaryDirectory: base.appendingPathComponent("tmp"),
-                externalReloadInterval: nil
-            ))
+            runtime = MCPDomainRuntime(configuration: runtimeConfiguration)
             if !deferredStart {
                 startRuntime()
                 try await joinRuntimeStartAndValidateSeeds()
@@ -9882,6 +9941,13 @@ import XCTest
 
         func legacyIDs() throws -> Set<UUID> {
             try Set(JSONDecoder().decode([WorkspaceIndexEntry].self, from: Data(contentsOf: indexURL)).map(\.id))
+        }
+
+        /// A store with its own memory over this fixture's files, as another process would have.
+        func makePeerProcess() -> MCPDomainRuntime {
+            let peer = MCPDomainRuntime(configuration: runtimeConfiguration)
+            ownedJoins.append { _ = await peer.shutdown() }
+            return peer
         }
 
         private var indexURL: URL {

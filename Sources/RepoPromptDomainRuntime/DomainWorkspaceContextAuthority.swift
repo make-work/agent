@@ -3700,24 +3700,57 @@ actor DomainWorkspaceContextAuthority {
         catalogMutationWaiters.removeFirst().resume()
     }
 
+    /// Loads what another process stored after a write lost its revision check. Subscribers follow
+    /// events, so every visible difference this installs is published; an unchanged refresh is silent.
     private func refreshAfterCASConflict(workspaceID: UUID, fileURL: URL) async {
         let previous = records[workspaceID]
         guard let refreshed = await persistence.refreshWorkspace(
             workspaceID: workspaceID,
             fallbackFileURL: fileURL
         ) else { return }
+        // Another command may have published during the read, so compare with the live record.
+        let published = records[workspaceID]
+        let catalogHealthChanged = health != refreshed.health
         health = refreshed.health
         catalogRevision = max(catalogRevision, refreshed.catalogRevision)
+        if catalogHealthChanged {
+            publish(
+                kind: health.acceptsMutations ? .externalReloaded : .degraded,
+                workspaceID: nil,
+                contextID: nil,
+                operationID: nil,
+                revisions: nil,
+                diagnostic: health.acceptsMutations
+                    ? "workspace_catalog_recovered"
+                    : "workspace_catalog_degraded"
+            )
+        }
         if refreshed.workspaceIsDeleted {
-            removeCanonicalRecord(workspaceID)
-            unavailableWorkspaces.removeValue(forKey: workspaceID)
+            let removedRecord = removeCanonicalRecord(workspaceID) != nil
+            let removedUnavailable = unavailableWorkspaces.removeValue(forKey: workspaceID) != nil
             deletedWorkspaceIDs.insert(workspaceID)
+            if removedRecord || removedUnavailable {
+                publish(
+                    kind: .workspaceDeleted,
+                    workspaceID: workspaceID,
+                    contextID: nil,
+                    operationID: nil,
+                    revisions: nil,
+                    diagnostic: "external_catalog_deletion"
+                )
+            }
             return
         }
         guard let workspace = refreshed.workspace else {
             if var previous {
                 previous.health = .degradedReadOnly(reason: "workspace_document_unavailable")
                 installRecordPreservingDiagnostics(previous)
+                publishRefreshedRecord(
+                    previous,
+                    replacing: published,
+                    kind: .degraded,
+                    diagnostic: "workspace_document_unavailable"
+                )
             }
             return
         }
@@ -3734,7 +3767,7 @@ actor DomainWorkspaceContextAuthority {
             nil
         }
         deletedWorkspaceIDs.remove(workspaceID)
-        installRecordPreservingDiagnostics(WorkspaceRecord(
+        let installed = WorkspaceRecord(
             document: workspace.document,
             savedDigest: workspace.savedDigest,
             revisions: workspace.revisions,
@@ -3748,9 +3781,36 @@ actor DomainWorkspaceContextAuthority {
             health: priorConflictDocument == nil ? workspace.health : previous?.health ?? workspace.health,
             externalDocument: priorConflictDocument,
             fileMetadata: workspace.fileMetadata
-        ))
+        )
+        installRecordPreservingDiagnostics(installed)
         unavailableWorkspaces.removeValue(forKey: workspaceID)
         recordReconstruction(workspaceID)
+        publishRefreshedRecord(
+            installed,
+            replacing: published,
+            kind: .externalReloaded,
+            diagnostic: "workspace_reloaded_after_conflict"
+        )
+    }
+
+    private func publishRefreshedRecord(
+        _ installed: WorkspaceRecord,
+        replacing published: WorkspaceRecord?,
+        kind: DomainWorkspaceEventKind,
+        diagnostic: String
+    ) {
+        guard published?.document != installed.document
+            || published?.revisions != installed.revisions
+            || published?.health != installed.health
+        else { return }
+        publish(
+            kind: kind,
+            workspaceID: installed.document.workspaceID,
+            contextID: nil,
+            operationID: nil,
+            revisions: installed.revisions,
+            diagnostic: diagnostic
+        )
     }
 
     private func healthRejectionOutcome(
