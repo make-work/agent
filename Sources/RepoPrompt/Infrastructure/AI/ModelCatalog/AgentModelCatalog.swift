@@ -5,6 +5,7 @@ import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptClaudeProvider
 import RepoPromptCodexProvider
+import RepoPromptDomainRuntime
 import RepoPromptSettingsCore
 
 enum AgentModelCatalog {
@@ -60,20 +61,47 @@ enum AgentModelCatalog {
             )
         }
 
+        /// Reports every provider that is switched off as unavailable.
+        func masked(by features: OptionalFeatureSnapshot) -> AvailabilityContext {
+            let compatibleBackends = features.isOn(.compatibleBackends)
+            return AvailabilityContext(
+                claudeCodeAvailable: claudeCodeAvailable,
+                codexAvailable: codexAvailable,
+                openCodeAvailable: openCodeAvailable && features.isOn(.openCode),
+                cursorAvailable: cursorAvailable && features.isOn(.cursor),
+                grokBuildAvailable: grokBuildAvailable && features.isOn(.grokBuild),
+                antigravityAvailable: antigravityAvailable,
+                antigravityCLIAvailable: antigravityCLIAvailable,
+                devinAvailable: devinAvailable && features.isOn(.devin),
+                zaiConfigured: zaiConfigured && compatibleBackends,
+                kimiConfigured: kimiConfigured && compatibleBackends,
+                customClaudeCompatibleConfigured: customClaudeCompatibleConfigured && compatibleBackends
+            )
+        }
+
         static var current: AvailabilityContext {
-            let store = ClaudeCodeCompatibleBackendStore.shared
+            detect(features: GlobalSettingsStore.sharedOptionalFeatures())
+        }
+
+        /// Checks the disk and saved configuration only for providers that are switched on.
+        static func detect(
+            features: OptionalFeatureSnapshot,
+            isDevinInstalled: () -> Bool = { DevinRuntimeLocator.isInstalledSync() },
+            isBackendAvailable: (ClaudeCodeCompatibleBackendID) -> Bool = { AgentModelCatalog.backendIsAvailable($0) }
+        ) -> AvailabilityContext {
+            let compatibleBackends = features.isOn(.compatibleBackends)
             return AvailabilityContext(
                 claudeCodeAvailable: true,
                 codexAvailable: true,
-                openCodeAvailable: true,
+                openCodeAvailable: features.isOn(.openCode),
                 cursorAvailable: false,
                 grokBuildAvailable: false,
                 antigravityAvailable: AntigravityCLILocator.isRuntimeInstalled(),
                 antigravityCLIAvailable: AntigravityCLILocator.installedCommand() != nil,
-                devinAvailable: DevinRuntimeLocator.isInstalledSync(),
-                zaiConfigured: backendIsAvailable(.glmZAI, store: store),
-                kimiConfigured: backendIsAvailable(.kimi, store: store),
-                customClaudeCompatibleConfigured: backendIsAvailable(.custom, store: store)
+                devinAvailable: features.isOn(.devin) && isDevinInstalled(),
+                zaiConfigured: compatibleBackends && isBackendAvailable(.glmZAI),
+                kimiConfigured: compatibleBackends && isBackendAvailable(.kimi),
+                customClaudeCompatibleConfigured: compatibleBackends && isBackendAvailable(.custom)
             )
         }
 
@@ -347,6 +375,23 @@ enum AgentModelCatalog {
         surface: AgentSelectionSurface = .general
     ) -> NormalizedAgentSelection {
         let parsedAgent = normalizedAgentKind(agentRaw)
+        // A provider that is switched off keeps its saved choice, so work never moves to another one.
+        if let parsedAgent, let feature = parsedAgent.optionalFeature,
+           !GlobalSettingsStore.sharedOptionalFeatures().isOn(feature), surface.allows(parsedAgent)
+        {
+            let savedModelRaw = modelRaw.flatMap {
+                $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : $0
+            }
+            return NormalizedAgentSelection(
+                agent: parsedAgent,
+                modelRaw: savedModelRaw ?? defaultModelRaw(
+                    for: parsedAgent,
+                    availability: availability.assumingAvailable(parsedAgent),
+                    codexDynamicModels: codexDynamicModels,
+                    surface: surface
+                )
+            )
+        }
         var agent = parsedAgent ?? .claudeCode
         var candidateModelRaw = ClaudeCompatibleModelCatalogAdapter.normalizedRawModel(modelRaw)
         var effectiveAvailability = availability

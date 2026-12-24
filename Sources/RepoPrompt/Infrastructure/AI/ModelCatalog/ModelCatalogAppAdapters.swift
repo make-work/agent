@@ -1,7 +1,32 @@
+import Combine
 import Foundation
 import RepoPromptACPProviders
 import RepoPromptAIContracts
 import RepoPromptCodexProvider
+import RepoPromptDomainRuntime
+import RepoPromptSettingsCore
+
+/// Keeps an app-lifetime poller in step with its provider's switch.
+/// Each pass reads the current answer, so switching quickly back and forth settles on the last one.
+@MainActor
+func followProviderSwitch(
+    _ feature: OptionalFeature,
+    in settings: GlobalSettingsStore,
+    suspend: () async -> Void,
+    resume: () async -> Void
+) async {
+    let (changes, continuation) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
+    let subscription = settings.optionalFeatureChanges.sink { _ in continuation.yield() }
+    defer { subscription.cancel() }
+    continuation.yield()
+    for await _ in changes {
+        if settings.optionalFeatures().isOn(feature) {
+            await resume()
+        } else {
+            await suspend()
+        }
+    }
+}
 
 extension DevinModelCatalog {
     static var current: DevinModelCatalog {
@@ -33,21 +58,40 @@ extension CursorACPModelPollingService.Registry {
 }
 
 extension CursorACPModelPollingService {
-    static let shared = CursorACPModelPollingService(
-        client: CursorACPControllerModelDiscoveryClient(), registry: .app
-    )
+    static let shared: CursorACPModelPollingService = {
+        let service = CursorACPModelPollingService(
+            client: CursorACPControllerModelDiscoveryClient(),
+            registry: .app,
+            isSuspended: !GlobalSettingsStore.sharedOptionalFeatures().isOn(.cursor)
+        )
+        Task { @MainActor in
+            await followProviderSwitch(
+                .cursor, in: .shared, suspend: { await service.suspend() }, resume: { await service.resume() }
+            )
+        }
+        return service
+    }()
 }
 
 extension GrokBuildACPModelPollingService {
-    static let shared = GrokBuildACPModelPollingService(
-        client: GrokBuildACPControllerModelDiscoveryClient(),
-        registry: AgentModelCatalogRuntime.shared.acpRegistry,
-        logFailure: { message in
-            if AgentRuntimeProviderService.enableDebugLogging {
-                print("[GrokBuildACPModelPolling] refresh failed: \(message)")
-            }
+    static let shared: GrokBuildACPModelPollingService = {
+        let service = GrokBuildACPModelPollingService(
+            client: GrokBuildACPControllerModelDiscoveryClient(),
+            registry: AgentModelCatalogRuntime.shared.acpRegistry,
+            logFailure: { message in
+                if AgentRuntimeProviderService.enableDebugLogging {
+                    print("[GrokBuildACPModelPolling] refresh failed: \(message)")
+                }
+            },
+            isSuspended: !GlobalSettingsStore.sharedOptionalFeatures().isOn(.grokBuild)
+        )
+        Task { @MainActor in
+            await followProviderSwitch(
+                .grokBuild, in: .shared, suspend: { await service.suspend() }, resume: { await service.resume() }
+            )
         }
-    )
+        return service
+    }()
 }
 
 extension OpenCodeACPModelPollingService.Registry {
@@ -61,9 +105,19 @@ extension OpenCodeACPModelPollingService.Registry {
 }
 
 extension OpenCodeACPModelPollingService {
-    static let shared = OpenCodeACPModelPollingService(
-        client: OpenCodeACPControllerModelDiscoveryClient(), registry: .app
-    )
+    static let shared: OpenCodeACPModelPollingService = {
+        let service = OpenCodeACPModelPollingService(
+            client: OpenCodeACPControllerModelDiscoveryClient(),
+            registry: .app,
+            isSuspended: !GlobalSettingsStore.sharedOptionalFeatures().isOn(.openCode)
+        )
+        Task { @MainActor in
+            await followProviderSwitch(
+                .openCode, in: .shared, suspend: { await service.suspend() }, resume: { await service.resume() }
+            )
+        }
+        return service
+    }()
 }
 
 /// App convenience boundaries retain the existing lazy persisted-catalog lookup.
