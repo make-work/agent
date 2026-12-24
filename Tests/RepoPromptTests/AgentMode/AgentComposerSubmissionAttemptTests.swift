@@ -3453,7 +3453,7 @@ final class AgentComposerProjectionEquivalenceTests: XCTestCase {
             defaults: defaults, fileStore: GlobalSettingsFileStore(fileURL: directory.appendingPathComponent("settings.json"))
         )
         let backend = AgentRepromptDecisionBackend()
-        let gate = AgentRepromptStartGate()
+        let gate = AgentComposerTestGate()
         await backend.setGate(gate)
         settings.setAutoEffortBackendRaw(backend.id.rawValue)
         settings.setAutoEffortEnabled(true)

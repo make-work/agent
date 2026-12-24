@@ -4170,7 +4170,7 @@ final class OperatorPresenceAdmissionTests: XCTestCase {
             enum Claim: CaseIterable { case never, duringToolWait, duringInterrupt }
             for claim in Claim.allCases {
                 let controller = MonitorFakeNativeController()
-                let interruptGate = AgentRepromptStartGate()
+                let interruptGate = AgentComposerTestGate()
                 defer { Task { await interruptGate.release() } }
                 await controller.setTurnInFlight(true)
                 await controller.setInterruptSuspension { _ = await interruptGate.wait() }

@@ -1664,8 +1664,8 @@ final class AgentSidebarRowInvalidationTests: XCTestCase {
         let source = fixture.tabs[0].id
         let destination = fixture.tabs[1].id
         let session = vm.session(for: source)
-        let first = AgentRepromptStartGate()
-        let second = AgentRepromptStartGate()
+        let first = AgentComposerTestGate()
+        let second = AgentComposerTestGate()
         defer {
             vm.cancelReprompt()
             Task {
