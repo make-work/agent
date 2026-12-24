@@ -1350,7 +1350,7 @@ extension WindowStatesManager: AgentSessionLinkEndpointHost, PreparedAgentSessio
         to candidate: AgentSessionLinkEndpointCandidate,
         modelID: String,
         liveness: @escaping AgentSessionLinkSendLivenessProbe,
-        reauthorize: @MainActor () async -> AgentSessionLinkSendCommitOutcome
+        reauthorize: @escaping @MainActor () async -> AgentSessionLinkSendCommitOutcome
     ) async -> AgentSessionLinkModelOutcome {
         guard !isTerminating else { return .blocked(.shuttingDown) }
         guard let runtime = agentSessionLinkCommandRuntime(for: candidate) else {

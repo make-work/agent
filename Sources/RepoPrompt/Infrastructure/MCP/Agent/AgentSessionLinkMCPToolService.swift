@@ -268,14 +268,34 @@ struct AgentSessionLinkMCPToolService {
         }
         switch await bridge.setModel(target: target, modelID: modelID) {
         case let .accepted(receipt):
-            return .object([
+            var reply: [String: Value] = [
                 "result": .string("accepted"), "session_id": .string(sessionID.uuidString),
                 "model_id": .string(receipt.modelID), "model": .string(receipt.modelRaw),
                 "reasoning_effort": AgentMCPToolHelpers.stringOrNull(receipt.reasoningEffortRaw),
                 "changed": .bool(receipt.changed), "applies_to": .string("next_turn"),
                 "persistence": .string("scheduled"),
                 "hint": .string("Configuration only; no turn started or provider contacted. Next ordinary turn applies it and may fail. Default/Auto follows provider policy, not a guaranteed reset; enabled automatic effort/routing remains enabled.")
-            ])
+            ]
+            if let providerSwitch = receipt.providerSwitch {
+                reply["handover"] = providerSwitch.handover.map(Value.string)
+                reply["persistence"] = .string(providerSwitch.persistence)
+                reply["hint"] = .string(Self.providerSwitchHint(providerSwitch))
+            }
+            return .object(reply)
+        case let .switchRefused(code, detail, retryable):
+            var reply: [String: Value] = [
+                "result": .string("not_applied"), "code": .string(code), "subreason": .string(code),
+                "detail": .string(detail), "session_id": .string(sessionID.uuidString),
+                "affected": .array([.string(sessionID.uuidString)]), "retryable": .bool(retryable)
+            ]
+            // Another model can fix only a handover that is too large.
+            if code == AgentSessionLinkSendFailure.providerHandoverDoesNotFit.rawValue {
+                reply["next_call"] = .object([
+                    "tool": .string("agent_manage"),
+                    "args": .object(["op": .string("list_agents"), "roles_only": .bool(false)])
+                ])
+            }
+            return .object(reply)
         case let .refused(code, detail, alternatives):
             return .object([
                 "result": .string("not_applied"), "code": .string(code), "subreason": .string(code),
@@ -317,6 +337,12 @@ struct AgentSessionLinkMCPToolService {
                 "hint": .string("No model change. Use wait(until: \"sendable\"), then retry set_model.")
             ])
         }
+    }
+
+    private static func providerSwitchHint(_ providerSwitch: AgentSessionLinkModelReceipt.ProviderSwitch) -> String {
+        "Provider switched; not contacted yet. The next turn starts a new thread"
+            + (providerSwitch.handover == nil ? " and may fail. There was no history to hand over." : " with this handover and may fail.")
+            + (providerSwitch.isSaved ? "" : " The save is unconfirmed: the switch may not survive a restart.")
     }
 
     func executeSetWaitingOn(args: [String: Value]) async throws -> Value {

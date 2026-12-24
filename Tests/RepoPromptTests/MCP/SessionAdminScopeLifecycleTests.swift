@@ -837,7 +837,7 @@ final class SessionAdminScopeLifecycleTests: XCTestCase {
         let modelHost = SessionAdminWindowsStructureHost(preparation: { _, _ in modelPrepared += 1
             return .missing
         })
-        let model = await modelHost.setModel(sessionID: source, modelID: "explore", isStillAuthorized: { true })
+        let model = await modelHost.setModel(sessionID: source, modelID: "explore", approvedAgent: nil, isStillAuthorized: { true })
         XCTAssertEqual(modelPrepared, 1, "set_model prepares an unloaded target instead of refusing it as not live")
         guard case let .invalid(detail) = model else { return XCTFail("expected the preparation refusal, got \(model)") }
         XCTAssertTrue(detail.contains("not found"), detail)
@@ -2587,13 +2587,17 @@ final class SessionAdminStructureTests: XCTestCase {
             return .stopped
         }
 
+        var modelOutcomes: [UUID: SessionAdminLifecycleOutcome] = [:]
+
         func setModel(
             sessionID: UUID,
             modelID: String,
+            approvedAgent _: AgentProviderKind?,
             isStillAuthorized: @escaping @MainActor () -> Bool
         ) async -> SessionAdminLifecycleOutcome {
             modelCalls.append((sessionID, modelID))
             lastAuthorization = isStillAuthorized
+            if let outcome = modelOutcomes[sessionID] { return outcome }
             return isStillAuthorized() ? .applied(changed: true, fields: ["model_id": modelID]) : .blocked("revoked")
         }
 
@@ -3280,6 +3284,31 @@ final class SessionAdminStructureTests: XCTestCase {
         }
         fixture.runtime.revoke(scopeID: scope.id)
         XCTAssertEqual(fixture.structure.lastAuthorization?(), false, "a revoked scope cannot commit a late model change")
+    }
+
+    func testSetModelBatchReportsEachTargetWhenOnlySomeSwitchProvider() async throws {
+        let fixture = Fixture()
+        let overseer = UUID(), same = UUID(), switched = UUID(), blocked = UUID()
+        fixture.provenance.add(overseer, parent: nil)
+        for member in [same, switched, blocked] {
+            fixture.provenance.add(member, parent: overseer)
+        }
+        _ = try fixture.grant(overseer)
+        fixture.structure.modelOutcomes = [
+            switched: .applied(changed: true, fields: ["model_id": "codexExec:gpt", "handover": "newest_turns", "persistence": "saved"]),
+            blocked: .blocked("provider_switch_blocked: why")
+        ]
+        let reply = try await fixture.value(
+            .adminSetModel, caller: overseer, targets: [same, switched, blocked], args: ["model_id": .string("codexExec:gpt")]
+        )
+        let rows = items(reply)
+        XCTAssertEqual(rows[same.uuidString]?["result"], .string("applied"))
+        XCTAssertNil(rows[same.uuidString]?["handover"])
+        XCTAssertEqual(rows[switched.uuidString]?["result"], .string("applied"))
+        XCTAssertEqual(rows[switched.uuidString]?["handover"], .string("newest_turns"))
+        XCTAssertEqual(rows[switched.uuidString]?["persistence"], .string("saved"))
+        XCTAssertEqual(rows[blocked.uuidString]?["code"], .string("target_unavailable"))
+        XCTAssertEqual(rows[blocked.uuidString]?["detail"], .string("provider_switch_blocked: why"))
     }
 
     func testForkDepthUsesCallerPlacementRatherThanTranscriptSource() async throws {
@@ -7883,7 +7912,7 @@ final class DelegationCommitFenceTests: XCTestCase {
             return .applied(changed: true, fields: [:])
         }
 
-        func setModel(sessionID: UUID, modelID _: String, isStillAuthorized: @escaping @MainActor () -> Bool) async -> SessionAdminLifecycleOutcome {
+        func setModel(sessionID: UUID, modelID _: String, approvedAgent _: AgentProviderKind?, isStillAuthorized: @escaping @MainActor () -> Bool) async -> SessionAdminLifecycleOutcome {
             await commit(sessionID, authorized: isStillAuthorized)
         }
 
@@ -10110,6 +10139,300 @@ final class SessionAdminInventoryReadTests: XCTestCase {
                 throw error
             }
             _ = await runtime.shutdown()
+        }
+    }
+
+    /// No window shows this session: the switch must run on its own prepared host.
+    func testSetModelSwitchesProviderOfASavedSessionThatIsNotOpen() async throws {
+        try await withSavedSwitchWorkspace { fixture in
+            let window = fixture.window, vm = window.agentModeViewModel
+            let visibleID = try XCTUnwrap(fixture.visible.activeAgentSessionID)
+            let targetID = try XCTUnwrap(fixture.saved.activeAgentSessionID)
+            let windowCount = WindowState.windowCounter
+            let modelID = fixture.modelID
+
+            let host = SessionAdminWindowsStructureHost()
+            try await assertSetModelPreviewsAndCards(
+                host, open: visibleID, saved: targetID, workspace: fixture.workspace.id, modelID: modelID
+            )
+            XCTAssertEqual(vm.sessions[fixture.visible.id]?.selectedAgent, .claudeCode)
+            XCTAssertNil(vm.sessions[fixture.saved.id])
+            let lost = await host.setModel(sessionID: targetID, modelID: modelID, approvedAgent: nil, isStillAuthorized: { false })
+            if case .applied = lost { XCTFail("A lost scope must refuse") }
+            var ownedHostChecks = 0
+            let outcome = await host.setModel(sessionID: targetID, modelID: modelID, approvedAgent: nil, isStillAuthorized: {
+                if let command = try? SessionAdminWindows.command(for: targetID), let executable = command.writer.scope.executableHost {
+                    ownedHostChecks += 1
+                    XCTAssertEqual(executable.route.identity.kind, .independent)
+                    XCTAssertTrue(executable.workspaceActivation?.owns(scope: command.writer.scope, route: executable.route) == true)
+                }
+                return true
+            })
+            guard case let .applied(changed, fields) = outcome else { throw SessionAdminHostError.invalid("\(outcome)") }
+            XCTAssertTrue(changed)
+            XCTAssertGreaterThan(ownedHostChecks, 0)
+            XCTAssertEqual(fields["handover"], "history")
+            XCTAssertEqual(fields["persistence"], "saved")
+            XCTAssertEqual(WindowState.windowCounter, windowCount)
+            XCTAssertEqual(window.promptManager.activeComposeTabID, fixture.visible.id)
+            XCTAssertNil(vm.sessions[fixture.saved.id])
+            let saved = try await AgentSessionDataService.shared.loadAgentSession(id: targetID, for: fixture.workspace)
+            XCTAssertEqual(saved?.agentKind, AgentProviderKind.codexExec.rawValue)
+        }
+    }
+
+    /// Losing the workspace leaves the writer valid, so only the commit notices. Before staging,
+    /// nothing was saved and the reply must not mention a failed save. During the save, the switch
+    /// is on disk and the reply must say so.
+    func testSetModelReportsWhatWasSavedWhenTheHostLosesItsWorkspace() async throws {
+        for isDuringSave in [false, true] {
+            try await withSavedSwitchWorkspace { fixture in
+                let vm = fixture.window.agentModeViewModel
+                let session = try XCTUnwrap(vm.sessions[fixture.visible.id])
+                let activation = try XCTUnwrap(vm.runtimeHost.workspaceActivation)
+                var saves = 0, fences = 0
+                vm.test_setAgentSessionSaver { _, _, _ in
+                    saves += 1
+                    if isDuringSave { await activation.release() }
+                    return URL(fileURLWithPath: "/dev/null")
+                }
+                let agent = session.selectedAgent, rows = session.items.map(\.id)
+                let link = vm.linkExecutionRuntime
+                let endpoint = try XCTUnwrap(link.agentSessionLinkObserverEndpoint(tabID: fixture.visible.id))
+                let outcome = try await link.agentSessionLinkPerformSetModel(
+                    to: XCTUnwrap(link.agentSessionLinkRuntimeCandidate(for: endpoint, displayName: "Visible")),
+                    modelID: fixture.modelID,
+                    liveness: { .init(observerEndpointIsLive: true, targetEndpointIsLive: true, targetWindowIsClosing: false) },
+                    availability: { .init(codexAvailable: true) },
+                    reauthorize: {
+                        fences += 1
+                        if fences == 2, !isDuringSave { await activation.release() }
+                        return .committed
+                    }
+                )
+                XCTAssertEqual(fences, 2)
+                if isDuringSave {
+                    guard case let .accepted(receipt) = outcome else { return XCTFail("\(outcome)") }
+                    XCTAssertEqual(receipt.providerSwitch, .init(handover: "history", isSaved: true))
+                    XCTAssertEqual(session.selectedAgent, .codexExec)
+                } else {
+                    guard case .blocked(.endpointInvalidated) = outcome else { return XCTFail("\(outcome)") }
+                    XCTAssertEqual(session.selectedAgent, agent)
+                    XCTAssertEqual(session.items.map(\.id), rows)
+                }
+                XCTAssertEqual(saves, isDuringSave ? 1 : 0)
+                XCTAssertNil(vm.providerSwitchMutation)
+                XCTAssertNil(session.activeComposerSubmitAttempt)
+            }
+        }
+    }
+
+    private struct SavedSwitchWorkspace {
+        let window: WindowState
+        let workspace: WorkspaceModel
+        /// Loaded in the window; `saved` exists only on disk.
+        let visible: ComposeTabState
+        let saved: ComposeTabState
+        /// Another provider's model.
+        let modelID: String
+    }
+
+    private func withSavedSwitchWorkspace(_ body: (SavedSwitchWorkspace) async throws -> Void) async throws {
+        try await MCPSharedServerTestLease.shared.withLease { _ in
+            let catalog = AgentModelCatalogRuntime.shared
+            let visibleID = UUID(), targetID = UUID()
+            let visibleTab = ComposeTabState(name: "Visible", activeAgentSessionID: visibleID)
+            let savedTab = ComposeTabState(name: "Saved", activeAgentSessionID: targetID)
+            var workspace = WorkspaceModel(name: "Saved provider switch", repoPaths: [])
+            workspace.composeTabs = [visibleTab, savedTab]
+            workspace.activeComposeTabID = visibleTab.id
+            try await CanonicalSavedWorkspaceFixture.run(workspace) { canonical in
+                let window = WindowState(domainRuntime: AppDomainRuntimeComposition.shared.runtime)
+                WindowStatesManager.shared.registerWindowState(window)
+                let vm = window.agentModeViewModel
+                let keys = KeyManager()
+                let settings = APISettingsViewModel(
+                    aiQueriesService: AIQueriesService(keyManager: keys), keyManager: keys, loadStoredDataOnInit: false
+                )
+                settings.isCodexConnected = true
+                settings.isClaudeCodeConnected = true
+                WindowStatesManager.shared.test_savedHostProviderEnvironments[targetID] = .init(resources: .live(), settings: settings)
+                let cleanup: @MainActor () async -> Void = {
+                    WindowStatesManager.shared.test_savedHostProviderEnvironments.removeValue(forKey: targetID)
+                    WindowStatesManager.shared.schedulePreparedOversightCleanup()
+                    await WindowStatesManager.shared.preparedOversightCleanupTask?.value
+                    await vm.test_retireAndCancelFixture()
+                    await window.tearDown()
+                    WindowStatesManager.shared.unregisterWindowState(window)
+                    catalog.invalidate(.codexExec)
+                }
+                do {
+                    for (id, tab) in [(visibleID, visibleTab), (targetID, savedTab)] {
+                        _ = try await AgentSessionDataService.shared.saveAgentSession(AgentSession(
+                            id: id, workspaceID: canonical.id, composeTabID: tab.id, name: tab.name,
+                            items: [
+                                AgentChatItemPersist(from: .user("Saved request", sequenceIndex: 0)),
+                                AgentChatItemPersist(from: .assistant("Saved reply", sequenceIndex: 1))
+                            ],
+                            agentKind: AgentProviderKind.claudeCode.rawValue
+                        ), for: canonical)
+                    }
+                    await window.workspaceManager.awaitInitialized()
+                    let projection = try XCTUnwrap(window.domainWorkspacePresentationBridgeForTesting)
+                    let refreshed = await projection.refreshForAgentAdmission()
+                    XCTAssertTrue(refreshed)
+                    let opened = await window.workspaceManager.switchWorkspace(to: canonical, saveState: false)
+                    XCTAssertTrue(opened.didSwitch)
+                    _ = await vm.ensureSessionReady(tabID: visibleTab.id, expectedWorkspaceID: canonical.id)
+                    WindowStatesManager.shared.attachAgentSessionLinkBridge()
+                    let option = try XCTUnwrap(AgentModelCatalog.options(for: .codexExec, availability: .init()).first)
+                    let modelID = AgentModelSelectionID(agentRaw: AgentProviderKind.codexExec.rawValue, modelRaw: option.rawValue).rawValue
+                    try await body(.init(window: window, workspace: canonical, visible: visibleTab, saved: savedTab, modelID: modelID))
+                } catch {
+                    await cleanup()
+                    throw error
+                }
+                await cleanup()
+            }
+        }
+    }
+
+    /// Neither a preview nor an approval card may change or load a session.
+    private func assertSetModelPreviewsAndCards(
+        _ host: SessionAdminWindowsStructureHost, open: UUID, saved: UUID, workspace: UUID, modelID: String
+    ) async throws {
+        let caller = try SetModelCaller(host: host, targets: [open, saved], workspace: workspace)
+        let claude = AgentProviderKind.claudeCode.displayName, long = "codexExec:" + String(repeating: "m", count: 200)
+        for (id, shown, openEffect) in [
+            (modelID, modelID, "Switch from \(claude) to \(modelID); new thread + handover"),
+            // Applying trims the ID, so describing it must too.
+            (" \(modelID)\n", modelID, "Switch from \(claude) to \(modelID); new thread + handover"),
+            (long, "\(long.prefix(120))…", "Switch from \(claude) to \(long.prefix(120))…; new thread + handover"),
+            ("claudeCode:opus", "claudeCode:opus", "Set model to claudeCode:opus; same thread")
+        ] {
+            let expected = [
+                open: openEffect,
+                saved: "Set model to \(shown); session not loaded, so if this changes agent: new thread + handover"
+            ]
+            guard case let .completed(reply) = try await caller.setModel(id, preview: true) else { return XCTFail("\(id): preview must complete") }
+            XCTAssertEqual(reply.objectValue?["requires_confirmation"], .bool(true))
+            let rows = reply.objectValue?["items"]?.arrayValue?.compactMap(\.objectValue) ?? []
+            XCTAssertEqual(rows.count, 2)
+            for (session, effect) in expected {
+                XCTAssertEqual(rows.first { $0["session_id"] == .string(session.uuidString) }?["effect"], .string(effect))
+            }
+            guard case let .pendingConfirmation(card, _) = try await caller.setModel(id, preview: false) else {
+                return XCTFail("Two targets over one need a card")
+            }
+            XCTAssertEqual(Dictionary(uniqueKeysWithValues: card.items.map { ($0.sessionID, $0.effect) }), expected)
+        }
+    }
+
+    /// The user approved "same thread" for the open session and an explicit "if" for the unloaded one.
+    func testSetModelApprovalDoesNotSwitchASessionWhoseProviderChangedMeanwhile() async throws {
+        try await withSavedSwitchWorkspace { fixture in
+            let vm = fixture.window.agentModeViewModel
+            let openID = try XCTUnwrap(fixture.visible.activeAgentSessionID)
+            let savedID = try XCTUnwrap(fixture.saved.activeAgentSessionID)
+            let session = try XCTUnwrap(vm.sessions[fixture.visible.id])
+            let caller = try SetModelCaller(
+                host: SessionAdminWindowsStructureHost(), targets: [openID, savedID], workspace: fixture.workspace.id
+            )
+            let codex = fixture.modelID
+            let claude = try AgentModelSelectionID(
+                agentRaw: AgentProviderKind.claudeCode.rawValue,
+                modelRaw: XCTUnwrap(AgentModelCatalog.options(for: .claudeCode, availability: .init()).last).rawValue
+            ).rawValue
+            defer { AgentModelCatalogRuntime.shared.invalidate(.claudeCode) }
+
+            guard case let .pendingConfirmation(card, _) = try await caller.setModel(" \(claude) ", preview: false) else {
+                return XCTFail("Two targets over one need a card")
+            }
+            XCTAssertEqual(card.items.map(\.sourceAgent), [.claudeCode, nil])
+            session.selectedAgent = .codexExec
+            session.selectedModelRaw = try XCTUnwrap(AgentModelSelectionID.parse(codex)).modelRaw
+            session.codexConversationID = "changed-meanwhile"
+            let rows = session.items.map(\.id)
+
+            let results = try await caller.approve(card)
+            let refused = try XCTUnwrap(results[openID])
+            XCTAssertEqual(refused["result"], .string("not_applied"))
+            XCTAssertEqual(refused["code"], .string("approval_outdated"))
+            XCTAssertNil(refused["next_call"], "The detail already names the next step")
+            XCTAssertEqual(session.selectedAgent, .codexExec)
+            XCTAssertEqual(session.codexConversationID, "changed-meanwhile")
+            XCTAssertEqual(session.items.map(\.id), rows)
+            XCTAssertEqual(results[savedID]?["result"], .string("applied"), "\(String(describing: results[savedID]))")
+
+            // The refusal is not a dead end: a new card describes the session as it is now.
+            guard case let .pendingConfirmation(renewed, _) = try await caller.setModel(claude, preview: false) else {
+                return XCTFail("A new key must raise a new card")
+            }
+            XCTAssertEqual(renewed.items.first?.sourceAgent, .codexExec)
+            XCTAssertEqual(
+                renewed.items.first?.effect,
+                "Switch from \(AgentProviderKind.codexExec.displayName) to \(claude); new thread + handover"
+            )
+        }
+    }
+
+    /// An overseer calling the production front door, handler and host over real sessions; only scope
+    /// membership is supplied. Every change over one target needs a card.
+    private struct SetModelCaller {
+        let frontDoor: AgentSessionAdministrationFrontDoor
+        let targets: [UUID]
+        let overseer = UUID()
+        let callerTab = UUID()
+
+        @MainActor
+        init(host: SessionAdminWindowsStructureHost, targets: [UUID], workspace: UUID) throws {
+            self.targets = targets
+            typealias Organizing = SessionAdminOrganizingOperationTests
+            let overseer = overseer, callerTab = callerTab
+            let provenance = SessionAdminStructureTests.Provenance()
+            let inventoryProvenance = SessionAdminScopeLifecycleTests.FakeProvenance()
+            let organizer = Organizing.FakeOrganizer()
+            for (id, parent) in [(overseer, nil)] + targets.map({ ($0, overseer) }) as [(UUID, UUID?)] {
+                provenance.add(id, parent: parent, workspace: workspace)
+                inventoryProvenance.add(id, parent: parent, workspace: workspace)
+                organizer.add(id, workspace: workspace, name: "Member")
+            }
+            let runtime = DelegationScopeRuntime(persistenceMode: .ephemeral, notifyCatalogChanged: { _ in })
+            let projector = SpawnProvenanceDelegationMembershipProjector(source: provenance)
+            let links = Organizing.FakeLinks()
+            frontDoor = AgentSessionAdministrationFrontDoor(
+                core: AgentSessionAdministrationCore(scopes: runtime, projector: projector), scopes: runtime, projector: projector,
+                inventory: Organizing.FakeInventory(organizer: organizer, provenance: inventoryProvenance, links: links, now: Date()),
+                liveBoundSession: { $0 == callerTab ? overseer : nil }
+            )
+            frontDoor.registerStructureHandlers(
+                scopes: runtime, worktreeOwnership: WorktreeOwnershipStore(), projector: projector,
+                structureHost: host, worktreeHost: SessionAdminStructureTests.WorktreeHost()
+            )
+            let request = try runtime.requestScope(
+                requesterSessionID: overseer, requesterTabID: nil, kind: .tree(rootSessionID: overseer),
+                capabilities: DomainDelegationScopeCapability.manageTreePreset, guardrails: .init(bulkConfirmationThreshold: 1),
+                reason: nil, idempotencyKey: nil
+            ).get()
+            _ = try runtime.approve(requestID: request.id).get()
+        }
+
+        @MainActor
+        func setModel(_ modelID: String, preview: Bool) async throws -> AgentSessionAdministrationOutcome {
+            try await frontDoor.perform(.init(
+                operation: .adminSetModel, caller: .agentSession(overseer), callerTabID: callerTab, targetSessionIDs: targets,
+                idempotencyKey: preview ? nil : UUID().uuidString, preview: preview, arguments: ["model_id": .string(modelID)]
+            ))
+        }
+
+        /// The user approves every item. Returns each target's row from the applied result.
+        @MainActor
+        func approve(_ card: PendingBatchConfirmation) async throws -> [UUID: [String: Value]] {
+            await frontDoor.approveAndApply(confirmationID: card.id, presentedTabID: callerTab, presentedSessionID: overseer)
+            let items = try XCTUnwrap(frontDoor.appliedResult(forConfirmation: card.id)?.objectValue?["items"]?.arrayValue)
+            return Dictionary(uniqueKeysWithValues: items.compactMap(\.objectValue).compactMap { row in
+                row["session_id"]?.stringValue.flatMap(UUID.init(uuidString:)).map { ($0, row) }
+            })
         }
     }
 

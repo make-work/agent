@@ -585,10 +585,11 @@ fences remain in place without importing a native pre-discovery requirement into
 Catalog observations and `tools/list_changed` remain discovery/usability signals, not authority.
 Role-sized advertisement and explicit session-local activation change discovery, not target grants.
 
-## Configuration-only model selection
+## Model selection
 
 `set_model(session_id, model_id)` requires the exact original **Manage** lease and a fully idle,
-loaded target of the same agent kind. The target owns the final authority hop; after it returns,
+loaded target. A model of the same agent changes configuration only; an exact ID for another agent
+switches provider, as described below. The target owns the final authority hop; after it returns,
 endpoint identity, readiness, destination availability, and advertised membership are checked and
 configuration committed synchronously. A concurrent composer claim wins. Revocation/relink before
 that hop cannot substitute a new grant; later revocation does not undo an already admitted commit.
@@ -600,6 +601,39 @@ provider discovery, or legacy resolver fallback. Registry/backend changes invali
 a cold index tells the caller to refresh `agent_manage.list_agents` in the destination window.
 `create_lane` accepts either an explicit `model_id` using this same admission or the existing
 `role`/default path; specifying both is an error. Explicit selection never silently substitutes a role.
+
+### Switching provider
+
+An exact `model_id` for another agent retires the current provider thread and stages a handover for the
+next turn. `AgentSessionHandoffRuntime.switchProviderAutomatically` owns this for `agent_session_link` and
+`session_admin`, using the same mutation, detach, and commit as the reviewed switch in the app. It sends
+nothing, never stops a run or answers a prompt, and needs no window. Role labels never change agent.
+
+- **Handover:** full history when it fits, otherwise the newest complete turns, otherwise a refusal. Fit
+  reserves room for the largest linked message after XML escaping and any first-turn context. Send admission
+  measures the real message again. A handover still waiting to be sent, including a reviewed summary, is
+  rebuilt from the transcript and credited to its original author. A transcript holding only switch notices
+  has no history, so nothing is staged.
+- **Authority:** the lease is checked before detach and again after the old provider retires. A refusal at
+  the second check keeps the saved thread IDs, so the next turn resumes the original thread. After detach
+  the work runs as a retained message effect; cancelling the caller cannot abandon it. Each check also
+  requires the same transcript, settings, permission profile, and MCP control activation as at the start.
+- **Permissions:** the destination uses the user's level for that provider. The switch is refused if it
+  would gain Full Access or leave Codex Read Only. A session that an MCP caller controls or could resume is
+  checked under both the direct and the sub-agent policy, because control can end or resume later without
+  another check. Computer Use is never carried over.
+- **Saving:** a failure before the write restores the original thread. It restores the permission profile
+  only if MCP control and the staged profile are unchanged; otherwise current policy applies. If the write
+  may have landed, the session stays on the destination and the reply says `persistence: unconfirmed`.
+- **Previews and approval cards:** `session_admin` names the requested model and, per session, whether it
+  keeps its thread or switches provider. It never loads a session to find out, so an unloaded one is
+  described conditionally.
+  An approval card also records each loaded session's agent. If that agent has changed by the time the
+  approval is applied, the target is refused with `approval_outdated` and needs a new card.
+
+States that block a switch while the session still reads as sendable return `provider_switch_blocked`
+rather than `target_not_idle`, because waiting for `sendable` would return at once. Only another session's
+switch in the same window or host is `retryable`.
 
 The `set_model` transport and service caller resolvers read only already-installed connection/run/context maps.
 They refuse cold, pending, displaced, ambiguous, or terminal routes actionably instead of invoking generic

@@ -316,6 +316,7 @@ final class LifecycleNoopCodexController: CodexSessionControllerTurnDispatchTest
     private let snapshotLatestTurnStatus: CodexNativeSessionController.TurnStatus?
     private let snapshotRuntimeStatus: CodexNativeSessionController.ThreadSnapshot.RuntimeStatus
     private let shutdownDelay: Duration?
+    private let onSnapshot: (@Sendable () async -> Void)?
     private(set) var hasActiveThread = false
 
     init(
@@ -323,8 +324,10 @@ final class LifecycleNoopCodexController: CodexSessionControllerTurnDispatchTest
         resumeGate: TestReleaseFence? = nil,
         snapshotLatestTurnStatus: CodexNativeSessionController.TurnStatus? = nil,
         snapshotRuntimeStatus: CodexNativeSessionController.ThreadSnapshot.RuntimeStatus = .idle,
-        shutdownDelay: Duration? = nil
+        shutdownDelay: Duration? = nil,
+        onSnapshot: (@Sendable () async -> Void)? = nil
     ) {
+        self.onSnapshot = onSnapshot
         self.recorder = recorder
         self.resumeGate = resumeGate
         self.snapshotLatestTurnStatus = snapshotLatestTurnStatus
@@ -387,7 +390,8 @@ final class LifecycleNoopCodexController: CodexSessionControllerTurnDispatchTest
         includeTurns _: Bool,
         timeout _: TimeInterval?
     ) async throws -> CodexNativeSessionController.ThreadSnapshot {
-        CodexNativeSessionController.ThreadSnapshot(
+        await onSnapshot?()
+        return CodexNativeSessionController.ThreadSnapshot(
             conversationID: "lifecycle",
             rolloutPath: nil,
             model: nil,

@@ -233,8 +233,8 @@ enum SessionAdminReply {
             "next_call": .object(["tool": .string("session_admin"), "arguments": .object(["op": .string("scope_status")])])
         ]
         if code == "target_busy" { result["retryable"] = .bool(true) }
-        // Nothing failed, so there is no recovery call to suggest.
-        if code == "no_change" { result.removeValue(forKey: "next_call") }
+        // Nothing failed, or `detail` already names the next step.
+        if ["no_change", "approval_outdated"].contains(code) { result.removeValue(forKey: "next_call") }
         if ["workspace_writer_unavailable", "group_state_changed", "group_projection_changed", "group_persistence_rejected", "group_persistence_unconfirmed", "group_save_incomplete"].contains(code) {
             result.removeValue(forKey: "next_call")
             result["recovery"] = .string("manual")

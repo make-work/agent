@@ -1,6 +1,7 @@
 import Foundation
 import MCP
 import RepoPromptAgentRuntime
+import RepoPromptAIContracts
 import RepoPromptDomainRuntime
 import RepoPromptVCS
 import RepoPromptWorkspaceContext
@@ -337,6 +338,7 @@ final class SessionAdminWindowsStructureHost: SessionAdminStructureHost {
     func setModel(
         sessionID: UUID,
         modelID: String,
+        approvedAgent: AgentProviderKind?,
         isStillAuthorized: @escaping @MainActor () -> Bool
     ) async -> SessionAdminLifecycleOutcome {
         let windows = WindowStatesManager.shared
@@ -353,6 +355,15 @@ final class SessionAdminWindowsStructureHost: SessionAdminStructureHost {
               let endpoint = runtime.agentSessionLinkObserverEndpoint(tabID: command.writer.session.tabID),
               let modelCandidate = runtime.agentSessionLinkModelCandidate(for: endpoint)
         else { return .blocked("The target session is not live.") }
+        // Preparing may have suspended. Nothing does between here and the model path choosing whether
+        // this is a switch, and that path refuses if the agent changes later.
+        let agent = command.writer.session.selectedAgent
+        if let approvedAgent, approvedAgent != agent {
+            return .approvalOutdated(
+                "The user approved this while the session used \(approvedAgent.displayName); it now uses \(agent.displayName). "
+                    + "Nothing changed. Repeat set_model with a new idempotency_key to request a new approval."
+            )
+        }
         // Same commit seam as `agent_session_link set_model`; the scope lease is the final fence.
         let outcome = await windows.agentSessionLinkPerformSetModel(
             to: modelCandidate,
@@ -369,14 +380,28 @@ final class SessionAdminWindowsStructureHost: SessionAdminStructureHost {
         case let .accepted(receipt):
             var fields = ["model_id": receipt.modelID, "model": receipt.modelRaw]
             fields["effort"] = receipt.reasoningEffortRaw
+            if let providerSwitch = receipt.providerSwitch {
+                fields["handover"] = providerSwitch.handover
+                fields["persistence"] = providerSwitch.persistence
+            }
             return .applied(changed: receipt.changed, fields: fields)
         case let .blocked(failure):
             return .blocked(failure.rawValue)
         case let .refused(_, detail, _):
             return .invalid(detail)
+        case let .switchRefused(code, detail, _):
+            return .blocked("\(code): \(detail)")
         case let .invalid(message):
             return .invalid(message)
         }
+    }
+
+    func setModelEffect(sessionID: UUID, modelID: String) -> SessionAdminModelEffect {
+        // Cold or conflicting sessions throw or resolve to nil; describing one must not load it.
+        guard let session = (try? SessionAdminWindows.command(for: sessionID))?.writer.session,
+              session.hasLoadedPersistedState else { return .unknown }
+        guard AgentSessionLinkExecutionRuntime.otherAgent(in: modelID, than: session) != nil else { return .sameAgent(session.selectedAgent) }
+        return .switchesAgent(from: session.selectedAgent)
     }
 
     func setEffort(

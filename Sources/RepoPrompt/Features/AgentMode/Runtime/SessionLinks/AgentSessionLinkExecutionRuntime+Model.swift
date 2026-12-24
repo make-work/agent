@@ -72,26 +72,24 @@ extension AgentSessionLinkExecutionRuntime {
         to candidate: AgentSessionLinkEndpointCandidate,
         modelID: String,
         liveness: @escaping AgentSessionLinkSendLivenessProbe,
-        availability: @MainActor () -> AgentModelCatalog.AvailabilityContext?,
+        availability: @escaping @MainActor () -> AgentModelCatalog.AvailabilityContext?,
         roleSelectionProvider: AgentMCPSelectionResolver.RoleSelectionProvider? = nil,
-        reauthorize: @MainActor () async -> AgentSessionLinkSendCommitOutcome
+        reauthorize: @escaping @MainActor () async -> AgentSessionLinkSendCommitOutcome
     ) async -> AgentSessionLinkModelOutcome {
         guard let command = admit(candidate),
               liveness().permitsDelivery, !Task.isCancelled else { return .blocked(.endpointInvalidated) }
         let session = command.writer.session
+        if Self.otherAgent(in: modelID, than: session) != nil {
+            return await agentSessionLinkSwitchProvider(
+                to: modelID, candidate: candidate, command: command,
+                liveness: liveness, availability: availability, reauthorize: reauthorize
+            )
+        }
         if let failure = agentSessionLinkModelReadiness(session) { return .blocked(failure) }
         guard let admittedAvailability = availability() else { return .blocked(.endpointHost) }
         let admittedModelID: String
         func invalid(_ detail: String, code: String = "model_catalog_admission_failed") -> AgentSessionLinkModelOutcome {
-            let alternatives = AgentModelCatalogRuntime.shared.modelIDs(
-                for: session.selectedAgent, availability: availability() ?? admittedAvailability
-            )
-            return .refused(
-                code: code,
-                detail: detail + " Usable same-agent model_ids: [" + alternatives.joined(separator: ", ")
-                    + "]. Next: agent_manage {op: list_agents, roles_only: false} in the destination workspace.",
-                alternatives: alternatives
-            )
+            Self.modelRefusal(detail, code: code, session: session, availability: availability() ?? admittedAvailability)
         }
         if AgentModelCatalog.TaskLabelKind(rawValue: modelID.lowercased()) != nil {
             do {
@@ -106,10 +104,8 @@ extension AgentSessionLinkExecutionRuntime {
                 admittedModelID = AgentModelSelectionID(agentRaw: agent, modelRaw: raw).rawValue
             } catch { return invalid("Role resolution failed: " + error.localizedDescription, code: "model_role_unavailable") }
         } else { admittedModelID = modelID }
-        if let id = AgentModelSelectionID.parse(admittedModelID), id.rawValue == admittedModelID,
-           let agent = AgentProviderKind(rawValue: id.agentRaw), agent != session.selectedAgent
-        {
-            return invalid("set_model cannot change agent kind (current: \(session.selectedAgent.rawValue)). Use agent_manage.list_agents for a same-agent model_id.", code: "model_agent_mismatch")
+        if Self.otherAgent(in: admittedModelID, than: session) != nil {
+            return invalid("A role label cannot change agent (current: \(session.selectedAgent.rawValue)). To switch, pass its exact model_id: \(admittedModelID).", code: "model_agent_mismatch")
         }
         do {
             _ = try AgentModelCatalogRuntime.shared.selection(admittedModelID, availability: admittedAvailability)
@@ -127,9 +123,7 @@ extension AgentSessionLinkExecutionRuntime {
         guard availability() == admittedAvailability else {
             return invalid("Destination model availability changed. Refresh agent_manage.list_agents and retry.", code: "model_availability_changed")
         }
-        if let id = AgentModelSelectionID.parse(admittedModelID), id.rawValue == admittedModelID,
-           let agent = AgentProviderKind(rawValue: id.agentRaw), agent != session.selectedAgent
-        {
+        if Self.otherAgent(in: admittedModelID, than: session) != nil {
             return invalid("The target agent changed. Refresh agent_manage.list_agents and choose a same-agent model_id.", code: "model_agent_changed")
         }
         do {
@@ -137,6 +131,74 @@ extension AgentSessionLinkExecutionRuntime {
             return .accepted(agentSessionLinkCommitModel(selection, command: command))
         } catch let error as AgentModelCatalogRuntime.AdmissionError { return invalid(error.message, code: error.diagnosticCode) }
         catch { return invalid("Model catalogue admission failed.") }
+    }
+
+    /// An exact ID for another agent. The handoff runtime owns the switch; this supplies the link's
+    /// readiness, catalog and authority checks.
+    private func agentSessionLinkSwitchProvider(
+        to modelID: String,
+        candidate: AgentSessionLinkEndpointCandidate,
+        command: AgentSessionRuntimeStore.Command,
+        liveness: @escaping AgentSessionLinkSendLivenessProbe,
+        availability: @escaping @MainActor () -> AgentModelCatalog.AvailabilityContext?,
+        reauthorize: @escaping @MainActor () async -> AgentSessionLinkSendCommitOutcome
+    ) async -> AgentSessionLinkModelOutcome {
+        let session = command.writer.session
+        switch agentSessionLinkModelReadiness(session) {
+        case let failure? where [.targetNotIdle, .targetLoading].contains(failure):
+            return .blocked(failure)
+        case let failure? where [.providerSwitchUnconfirmed, .providerHandoverNeedsReview].contains(failure):
+            return .switchRefused(code: failure.rawValue, detail: failure.message)
+        default: break // Switch admission reports every other block with its reason.
+        }
+        guard let admittedAvailability = availability(), let handoff = scope?.handoff else { return .blocked(.endpointHost) }
+        let selection: AgentModelCatalogRuntime.Selection
+        do {
+            selection = try AgentModelCatalogRuntime.shared.selection(modelID, availability: admittedAvailability)
+        } catch {
+            let admission = error as? AgentModelCatalogRuntime.AdmissionError
+            return Self.modelRefusal(
+                admission?.message ?? "Model catalogue admission failed.",
+                code: admission?.diagnosticCode ?? "model_catalog_admission_failed",
+                session: session, availability: admittedAvailability
+            )
+        }
+        return await handoff.switchProviderAutomatically(
+            to: selection, command: command,
+            recheck: { [weak self] in
+                guard let self, liveness().permitsDelivery, command.isCurrent,
+                      agentSessionLinkObserverEndpoint(tabID: candidate.tabID) == candidate.domainEndpoint
+                else { return .blocked(.endpointInvalidated) }
+                guard availability() == admittedAvailability,
+                      (try? AgentModelCatalogRuntime.shared.selection(modelID, availability: admittedAvailability)) != nil
+                else {
+                    return Self.modelRefusal(
+                        "Destination model availability changed. Refresh agent_manage.list_agents and retry.",
+                        code: "model_availability_changed", session: session, availability: availability() ?? admittedAvailability
+                    )
+                }
+                return nil
+            },
+            reauthorize: reauthorize
+        )
+    }
+
+    static func otherAgent(in modelID: String, than session: TabSession) -> AgentProviderKind? {
+        guard let id = AgentModelSelectionID.parse(modelID), id.rawValue == modelID,
+              let agent = AgentProviderKind(rawValue: id.agentRaw), agent != session.selectedAgent else { return nil }
+        return agent
+    }
+
+    private static func modelRefusal(
+        _ detail: String, code: String, session: TabSession, availability: AgentModelCatalog.AvailabilityContext
+    ) -> AgentSessionLinkModelOutcome {
+        let alternatives = AgentModelCatalogRuntime.shared.modelIDs(for: session.selectedAgent, availability: availability)
+        return .refused(
+            code: code,
+            detail: detail + " Usable same-agent model_ids: [" + alternatives.joined(separator: ", ")
+                + "]. Next: agent_manage {op: list_agents, roles_only: false} in the destination workspace.",
+            alternatives: alternatives
+        )
     }
 
     /// Delegation effort changes use the same exact writer as link model changes. The scope lease

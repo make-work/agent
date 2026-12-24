@@ -2,21 +2,41 @@ import Foundation
 import RepoPromptDomainRuntime
 
 package struct AgentSessionLinkModelReceipt: Equatable {
+    /// Present only when the model change moved the session to another agent.
+    package struct ProviderSwitch: Equatable {
+        /// `AgentProviderHandover.Mode` raw value; nil when there was no history to hand over.
+        package let handover: String?
+        /// False when the save failed after it may have been written.
+        package let isSaved: Bool
+
+        package init(handover: String?, isSaved: Bool) {
+            self.handover = handover
+            self.isSaved = isSaved
+        }
+
+        package var persistence: String {
+            isSaved ? "saved" : "unconfirmed"
+        }
+    }
+
     package let modelID: String
     package let modelRaw: String
     package let reasoningEffortRaw: String?
     package let changed: Bool
+    package let providerSwitch: ProviderSwitch?
 
     package init(
         modelID: String,
         modelRaw: String,
         reasoningEffortRaw: String?,
-        changed: Bool
+        changed: Bool,
+        providerSwitch: ProviderSwitch? = nil
     ) {
         self.modelID = modelID
         self.modelRaw = modelRaw
         self.reasoningEffortRaw = reasoningEffortRaw
         self.changed = changed
+        self.providerSwitch = providerSwitch
     }
 }
 
@@ -25,6 +45,8 @@ package enum AgentSessionLinkModelOutcome: Equatable {
     case blocked(AgentSessionLinkSendFailure)
     case invalid(String)
     case refused(code: String, detail: String, alternatives: [String])
+    /// A request for another agent's model that left the session on its current thread.
+    case switchRefused(code: String, detail: String, retryable: Bool = false)
 }
 
 /// Counts only the parent's authority-active outbound inventory captured at the source snapshot.

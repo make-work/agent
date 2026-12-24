@@ -285,7 +285,7 @@ final class AgentSessionLinkRuntimeBridgeTests: XCTestCase {
         func agentSessionLinkPerformSetModel(
             to _: AgentSessionLinkEndpointCandidate, modelID: String,
             liveness: @escaping AgentSessionLinkSendLivenessProbe,
-            reauthorize: @MainActor () async -> AgentSessionLinkSendCommitOutcome
+            reauthorize: @escaping @MainActor () async -> AgentSessionLinkSendCommitOutcome
         ) async -> AgentSessionLinkModelOutcome {
             await beforeModelFence?()
             let commit = await reauthorize()

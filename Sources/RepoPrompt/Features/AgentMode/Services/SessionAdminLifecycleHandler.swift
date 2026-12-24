@@ -1,5 +1,7 @@
 import Foundation
 import MCP
+import RepoPromptAgentRuntime
+import RepoPromptAIContracts
 import RepoPromptDomainRuntime
 
 /// `set_model`, `set_effort` (scope `control`) and `fork` (scope `spawn`).
@@ -36,12 +38,39 @@ final class SessionAdminLifecycleHandler: AgentSessionAdministrationOperationHan
         self.host = host
     }
 
+    func confirmationItems(
+        for request: AgentSessionAdministrationRequest, scope _: DomainDelegationScopeRecord
+    ) -> [BatchConfirmationItem] {
+        request.targetSessionIDs.map { sessionID in
+            var effect = request.operation.rawValue
+            var sourceAgent: AgentProviderKind?
+            // The same reading of `model_id` that `perform` applies; `preflight` already refused an invalid one.
+            if request.operation == .adminSetModel, let modelID = try? Self.modelID(request.arguments) {
+                // Caller text on the user's approval card: one short line. Only the display is shortened.
+                let line = modelID.split(whereSeparator: \.isNewline).joined(separator: " ")
+                let model = line.count > 120 ? "\(line.prefix(120))…" : line
+                let change = host.setModelEffect(sessionID: sessionID, modelID: modelID)
+                sourceAgent = change.sourceAgent
+                effect = switch change {
+                case .sameAgent: "Set model to \(model); same thread"
+                case let .switchesAgent(from): "Switch from \(from.displayName) to \(model); new thread + handover"
+                case .unknown: "Set model to \(model); session not loaded, so if this changes agent: new thread + handover"
+                }
+            }
+            return BatchConfirmationItem(sessionID: sessionID, title: sessionID.uuidString, effect: effect, sourceAgent: sourceAgent)
+        }
+    }
+
+    private static func modelID(_ arguments: [String: Value]) throws -> String {
+        try SessionAdminArguments.requiredString(arguments, "model_id", op: "set_model")
+    }
+
     func preflight(_ batch: AgentSessionAdministrationAuthorizedBatch) throws -> Value? {
         let args = batch.request.arguments
         switch batch.request.operation {
         case .adminSetModel:
             try SessionAdminArguments.requireOnly(["model_id"], in: args, op: "set_model")
-            _ = try SessionAdminArguments.requiredString(args, "model_id", op: "set_model")
+            _ = try Self.modelID(args)
         case .adminSetEffort:
             try SessionAdminArguments.requireOnly(["effort"], in: args, op: "set_effort")
             _ = try SessionAdminArguments.requiredString(args, "effort", op: "set_effort")
@@ -63,9 +92,13 @@ final class SessionAdminLifecycleHandler: AgentSessionAdministrationOperationHan
     func perform(_ batch: AgentSessionAdministrationAuthorizedBatch) async throws -> Value {
         switch batch.request.operation {
         case .adminSetModel:
-            let modelID = try SessionAdminArguments.requiredString(batch.request.arguments, "model_id", op: "set_model")
+            let modelID = try Self.modelID(batch.request.arguments)
+            let approved = batch.confirmation.flatMap { context.scopes.confirmations.confirmations[$0.confirmationID] }?.items ?? []
             return await apply(batch, op: "set_model") { [host] target, authorized in
-                await host.setModel(sessionID: target, modelID: modelID, isStillAuthorized: authorized)
+                await host.setModel(
+                    sessionID: target, modelID: modelID,
+                    approvedAgent: approved.first { $0.sessionID == target }?.sourceAgent, isStillAuthorized: authorized
+                )
             }
         case .adminSetEffort:
             let effort = try SessionAdminArguments.requiredString(batch.request.arguments, "effort", op: "set_effort")
@@ -114,6 +147,10 @@ final class SessionAdminLifecycleHandler: AgentSessionAdministrationOperationHan
             case let .invalid(detail):
                 items.append(SessionAdminItemResult(
                     sessionID: target, result: "not_applied", code: "invalid_value", fields: ["detail": .string(detail)]
+                ))
+            case let .approvalOutdated(detail):
+                items.append(SessionAdminItemResult(
+                    sessionID: target, result: "not_applied", code: "approval_outdated", fields: ["detail": .string(detail)]
                 ))
             }
         }

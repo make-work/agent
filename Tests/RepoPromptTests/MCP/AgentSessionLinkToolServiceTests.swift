@@ -384,6 +384,74 @@ final class AgentSessionLinkToolServiceTests: XCTestCase {
         XCTAssertEqual(fixture.host.laneCreationCount, 0)
     }
 
+    func testSetModelSameAgentRepliesAreUnchangedAndSwitchRepliesSayWhatHappened() async throws {
+        let fixture = try await makeReadReleaseFixture()
+        defer { fixture.tearDown() }
+        let id = Value.string(fixture.target.sessionID.uuidString)
+        let args: [String: Value] = ["op": .string("set_model"), "session_id": id, "model_id": .string("codexExec:gpt:high")]
+        func reply(_ outcome: AgentSessionLinkModelOutcome) async throws -> [String: Value] {
+            fixture.host.modelOutcome = outcome
+            return try await Self.executeObject(fixture.service, args: args)
+        }
+        func receipt(_ providerSwitch: AgentSessionLinkModelReceipt.ProviderSwitch?) -> AgentSessionLinkModelOutcome {
+            .accepted(.init(
+                modelID: "codexExec:gpt:high", modelRaw: "gpt:high", reasoningEffortRaw: "high", changed: true, providerSwitch: providerSwitch
+            ))
+        }
+        let list: Value = .object([
+            "tool": .string("agent_manage"),
+            "args": .object(["op": .string("list_agents"), "roles_only": .bool(false)])
+        ])
+
+        var accepted: [String: Value] = [
+            "result": .string("accepted"), "session_id": id, "model_id": .string("codexExec:gpt:high"),
+            "model": .string("gpt:high"), "reasoning_effort": .string("high"), "changed": .bool(true),
+            "applies_to": .string("next_turn"), "persistence": .string("scheduled"),
+            "hint": .string("Configuration only; no turn started or provider contacted. Next ordinary turn applies it and may fail. Default/Auto follows provider policy, not a guaranteed reset; enabled automatic effort/routing remains enabled.")
+        ]
+        let sameAgent = try await reply(receipt(nil))
+        XCTAssertEqual(sameAgent, accepted)
+        let refused = try await reply(.refused(code: "model_not_advertised", detail: "d", alternatives: ["a:b"]))
+        XCTAssertEqual(refused, [
+            "result": .string("not_applied"), "code": .string("model_not_advertised"), "subreason": .string("model_not_advertised"),
+            "detail": .string("d"), "session_id": id, "affected": .array([id]), "retryable": .bool(false),
+            "same_agent_model_ids": .array([.string("a:b")]), "next_call": list
+        ])
+        let busy = try await reply(.blocked(.targetNotIdle))
+        XCTAssertEqual(busy, [
+            "result": .string("not_applied"), "session_id": id, "code": .string("target_not_idle"), "subreason": .string("target_not_idle"),
+            "detail": .string("The target is busy or loading. No model configuration changed."), "affected": .array([id]),
+            "next_call": .object([
+                "tool": .string("agent_session_link"),
+                "args": .object(["op": .string("wait"), "session_id": id, "until": .string("sendable")])
+            ]),
+            "retryable": .bool(true), "hint": .string("No model change. Use wait(until: \"sendable\"), then retry set_model.")
+        ])
+
+        accepted["persistence"] = .string("saved")
+        accepted["handover"] = .string("history")
+        accepted["hint"] = .string("Provider switched; not contacted yet. The next turn starts a new thread with this handover and may fail.")
+        let switched = try await reply(receipt(.init(handover: "history", isSaved: true)))
+        XCTAssertEqual(switched, accepted)
+        let empty = try await reply(receipt(.init(handover: nil, isSaved: false)))
+        XCTAssertNil(empty["handover"])
+        XCTAssertEqual(empty["persistence"], .string("unconfirmed"))
+        XCTAssertEqual(empty["hint"], .string("Provider switched; not contacted yet. The next turn starts a new thread and may fail. There was no history to hand over. The save is unconfirmed: the switch may not survive a restart."))
+
+        for (code, next) in [("provider_handover_does_not_fit", Optional(list)), ("provider_switch_blocked", nil)] {
+            var expected: [String: Value] = [
+                "result": .string("not_applied"), "code": .string(code), "subreason": .string(code), "detail": .string("why"),
+                "session_id": id, "affected": .array([id]), "retryable": .bool(false)
+            ]
+            expected["next_call"] = next
+            for retryable in [false, true] {
+                expected["retryable"] = .bool(retryable)
+                let actual = try await reply(.switchRefused(code: code, detail: "why", retryable: retryable))
+                XCTAssertEqual(actual, expected)
+            }
+        }
+    }
+
     // MARK: - Target parsing
 
     func testTargetFormsAreMutuallyExclusiveAndRequired() {
@@ -4542,11 +4610,14 @@ final class AgentSessionLinkToolServiceTests: XCTestCase {
             candidates.first { $0.domainEndpoint == endpoint }
         }
 
+        var modelOutcome: AgentSessionLinkModelOutcome?
+
         func agentSessionLinkPerformSetModel(
             to _: AgentSessionLinkEndpointCandidate, modelID: String,
             liveness: @escaping AgentSessionLinkSendLivenessProbe,
-            reauthorize: @MainActor () async -> AgentSessionLinkSendCommitOutcome
+            reauthorize: @escaping @MainActor () async -> AgentSessionLinkSendCommitOutcome
         ) async -> AgentSessionLinkModelOutcome {
+            if let modelOutcome { return modelOutcome }
             let result = await reauthorize()
             guard result == .committed else { return .blocked(result.refusal) }
             guard liveness().permitsDelivery else { return .blocked(.endpointInvalidated) }

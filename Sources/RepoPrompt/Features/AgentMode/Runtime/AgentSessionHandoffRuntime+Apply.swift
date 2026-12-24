@@ -12,9 +12,11 @@ extension AgentSessionHandoffRuntime {
 
         let agent: AgentProviderKind
         let model: String
-        let payload: String
+        /// Nil when the source has no history to hand over; nothing is staged then.
+        let payload: String?
         let cutoff: UUID?
         let parameters: ParameterChange?
+        var reasoningEffortRaw: String?
     }
 
     enum ProviderSwitchCommit {
@@ -23,9 +25,14 @@ extension AgentSessionHandoffRuntime {
     }
 
     enum ProviderSwitchCommitResult {
-        case applied
+        /// Nothing was staged.
         case refused
-        case failed(String)
+        /// The save failed before writing, so the original state was put back.
+        case rolledBack(String)
+        /// On disk. Not current when the session lost its writer or workspace during the save.
+        case saved(isCurrent: Bool)
+        /// Staged in memory; the write failed, or could not be rolled back, and may not have landed.
+        case unconfirmed(String)
     }
 
     func detachProviderForSwitch(
@@ -67,16 +74,22 @@ extension AgentSessionHandoffRuntime {
                 session.selectedClaudeEffortRaw = effort.rawValue
             }
             if destination.agent != rollback.agent || destination.model != rollback.model {
-                session.selectedReasoningEffortRaw = nil
+                session.selectedReasoningEffortRaw = destination.reasoningEffortRaw
             }
+            session.permissionProfile = host.permissionProfile(for: session, switchingTo: destination.agent)
             if let parameters = destination.parameters {
                 session.recordAcceptedACPModelParameterWrite(parameters.writes)
                 session.acpModelParameterSelections = parameters.selections
             }
-            session.pendingHandoff = .init(
-                payload: destination.payload, createdAt: Date(), sourceItemID: destination.cutoff,
-                providerSwitchDelivery: .ready
-            )
+            if let payload = destination.payload {
+                session.pendingHandoff = .init(
+                    payload: payload, createdAt: Date(), sourceItemID: destination.cutoff,
+                    providerSwitchDelivery: .ready
+                )
+            } else {
+                // `.ready` without a payload would fail every later send as needing review.
+                session.pendingHandoff.clearAfterSend()
+            }
             links.agentSessionLinkReoweSupplementForRebuiltProviderContext(for: session)
             outcome = "applied"
         case .discard:
@@ -88,6 +101,7 @@ extension AgentSessionHandoffRuntime {
         }
 
         let staged = session.pendingHandoff
+        let stagedProfile = session.permissionProfile
         let notice = AgentChatItem.system(
             message, sequenceIndex: session.nextSequenceIndex,
             recoveryDiagnostic: .init(reason: "providerSwitch", outcome: outcome, text: message)
@@ -101,14 +115,24 @@ extension AgentSessionHandoffRuntime {
         let result = await owner.persistence.flushSaveRequired(writer: command.writer, observingSavePhase: { phase = $0 })
         switch result {
         case .success:
-            guard switchWriterIsCurrent(claim, mutationID: mutationID), session.pendingHandoff == staged else { return .refused }
+            guard switchWriterIsCurrent(claim, mutationID: mutationID), session.pendingHandoff == staged else {
+                return .saved(isCurrent: false)
+            }
             owner.presentation.bindingChanged(session)
-            return .applied
+            return .saved(isCurrent: true)
         case let .failure(failure):
+            var isRolledBack = false
             if switchWriterIsCurrent(claim, mutationID: mutationID), session.pendingHandoff == staged {
                 if phase == .beforeWrite {
+                    if session.mcpControlActivationGeneration == rollback.controlGeneration, session.permissionProfile == stagedProfile {
+                        session.permissionProfile = rollback.permissionProfile
+                    } else if let host = owner.executableHost {
+                        // MCP control or its policy changed since, so the captured profile is obsolete.
+                        session.permissionProfile = host.permissionProfile(for: session, switchingTo: rollback.agent)
+                    }
                     rollback.restore(session)
                     removeProviderSwitchNotice(noticeID: notice.id, from: session)
+                    isRolledBack = true
                 }
                 if !presentFailure(failure.message) {
                     session.appendItem(.error(failure.message, sequenceIndex: session.nextSequenceIndex))
@@ -117,7 +141,8 @@ extension AgentSessionHandoffRuntime {
             } else {
                 _ = presentFailure(failure.message)
             }
-            return .failed(failure.message)
+            if isRolledBack { return .rolledBack(failure.message) }
+            return .unconfirmed(failure.message)
         }
     }
 
@@ -215,6 +240,8 @@ extension AgentSessionHandoffRuntime {
         let effort: String?
         let claudeEffort: String?
         let parameters: [ACPModelParameterSelection]
+        let permissionProfile: AgentProviderPermissionProfile
+        let controlGeneration: UInt64
         let providerID: String?
         let cleanup: ProviderConversationCleanupHandle?
         let codexID: String?
@@ -235,6 +262,8 @@ extension AgentSessionHandoffRuntime {
             effort = session.selectedReasoningEffortRaw
             claudeEffort = session.selectedClaudeEffortRaw
             parameters = session.acpModelParameterSelections
+            permissionProfile = session.permissionProfile
+            controlGeneration = session.mcpControlActivationGeneration
             providerID = session.providerSessionID
             cleanup = session.providerCleanupHandle
             codexID = session.codexConversationID
@@ -249,6 +278,7 @@ extension AgentSessionHandoffRuntime {
             handoff = session.pendingHandoff
         }
 
+        /// Leaves the permission profile alone: only the commit knows whether it still owns it.
         func restore(_ session: AgentTabSession) {
             session.selectedAgent = agent
             session.selectedModelRaw = model
@@ -305,6 +335,15 @@ extension AgentSessionRuntimeHost {
                 await claudeCoordinator.retireDetachedControllerForWorkspaceSwitch(claude, discardedSession: session)
             }
         }
+    }
+
+    /// The profile a switch to `agent` will run under. Sessions under MCP control follow the
+    /// sub-agent policy for that provider; every other session keeps its own profile.
+    func permissionProfile(
+        for session: AgentTabSession, switchingTo agent: AgentProviderKind
+    ) -> AgentProviderPermissionProfile {
+        guard session.mcpControlContext != nil else { return session.permissionProfile }
+        return providerBindingService.permissionProfileForMCPActivation(isSubagent: true, provider: agent.providerBindingID)
     }
 
     fileprivate func clearProviderContextForProviderSwitch(_ session: AgentTabSession) {
