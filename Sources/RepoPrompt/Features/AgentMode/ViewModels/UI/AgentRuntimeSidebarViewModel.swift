@@ -88,7 +88,6 @@ final class AgentRuntimeSidebarViewModel: ObservableObject {
     }
 
     @Published private(set) var snapshot: ContextSnapshot = .init()
-    @Published private(set) var latestContextBuilderResult: ToolResultDTOs.ContextBuilderDTO?
 
     private struct SelectionToolMetrics: Equatable {
         let fileCount: Int
@@ -173,14 +172,6 @@ final class AgentRuntimeSidebarViewModel: ObservableObject {
         }
         if nextManageSelection != latestManageSelection {
             latestManageSelection = nextManageSelection
-            meaningfulChange = true
-        }
-
-        let nextContextBuilderResult = transcriptSnapshot.latestContextBuilderItem.flatMap {
-            ToolJSON.decodeResult(ToolResultDTOs.ContextBuilderDTO.self, from: $0.toolResultJSON)
-        }
-        if nextContextBuilderResult != latestContextBuilderResult {
-            latestContextBuilderResult = nextContextBuilderResult
             meaningfulChange = true
         }
 
@@ -335,7 +326,6 @@ final class AgentRuntimeSidebarViewModel: ObservableObject {
             processedItemIDs.removeAll()
             latestWorkspaceContext = nil
             latestManageSelection = nil
-            latestContextBuilderResult = nil
             observedReadFiles.removeAll()
             lastUpdatedAt = nil
         }
@@ -371,11 +361,6 @@ final class AgentRuntimeSidebarViewModel: ObservableObject {
         case "manage_selection":
             if let dto = ToolJSON.decodeResult(ToolResultDTOs.SelectionReply.self, from: item.toolResultJSON) {
                 latestManageSelection = TimestampedToolResult(value: dto, timestamp: item.timestamp)
-                lastUpdatedAt = item.timestamp
-            }
-        case "context_builder":
-            if let dto = ToolJSON.decodeResult(ToolResultDTOs.ContextBuilderDTO.self, from: item.toolResultJSON) {
-                latestContextBuilderResult = dto
                 lastUpdatedAt = item.timestamp
             }
         case "read_file":

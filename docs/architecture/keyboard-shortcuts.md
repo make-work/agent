@@ -15,7 +15,7 @@ The master switch enables shortcuts only while the app is active. Workspace/sess
 | Save workspace / Save & Exit | Already configurable through Carbon, but native menu equivalents reserved the original keys independently. Remove the duplicate dispatch path. |
 | Current session | Pin, rename, stash, handoff, copy ID, and delete lacked bindings. Reuse titlebar snapshots/actions, including incarnation validation, feedback, and confirmations. |
 | New sessions and tab navigation | Already configurable: Cmd-T, Option-Cmd-N, Cmd-W, Control-Tab / Shift-Control-Tab, Cmd-1…9, and Option-Cmd-brackets. Preserve names and defaults. |
-| Navigation and layout | Already configurable: session switcher, all-session search, session sidebar, Context Composer. |
+| Navigation and layout | Already configurable: session switcher, all-session search, session sidebar. |
 | Workspace presets / text size | Already configurable: save/create/switch presets and font increase/decrease. |
 | Text editing and local dialogs | Keep native responder-chain conventions: copy/paste, undo/redo, Return/Escape, sheet confirmations, contextual approval/merge-card buttons, and mention/editor navigation. These are local controls, not global commands. |
 
@@ -23,7 +23,7 @@ The master switch enables shortcuts only while the app is active. Workspace/sess
 
 | Action | Default | Rationale |
 | --- | --- | --- |
-| Pin / unpin | Shift-Cmd-P | Mnemonic P; Cmd-P already toggles Context Composer. |
+| Pin / unpin | Shift-Cmd-P | Mnemonic P. |
 | Rename | Shift-Cmd-R | Mnemonic R; does not steal Return from editing or submission. |
 | Stash | Shift-Cmd-E | Mnemonic E for exiting the session without deleting it; leaves Save & Exit Workspace unchanged. |
 | Copy handoff prompt | Shift-Cmd-H | Mnemonic H; leaves macOS Cmd-H and Option-Cmd-H intact. |

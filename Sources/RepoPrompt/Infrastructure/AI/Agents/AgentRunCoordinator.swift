@@ -135,7 +135,7 @@ final class AgentRunCoordinator {
     /// Cleanup ownership:
     /// - Policy cleanup: clearClientConnectionPolicy(for:windowID:) is invoked here.
     /// - Provider lifecycle: provider.dispose() is invoked here.
-    /// Context Builder runs perform their own policy cleanup in ContextBuilderAgentViewModel (runContextBuilderAgent) to coordinate
+    /// Context Builder runs perform their own policy cleanup in ContextBuilderAgentViewModel (performContextBuilderAgentRun) to coordinate
     /// end‑of‑run tab‑context commit/clear ordering.
     func cleanup(_ spec: AgentRunSpec, provider: HeadlessAgentProvider?) async {
         if let clientName = spec.agentKind.mcpClientNameHint {

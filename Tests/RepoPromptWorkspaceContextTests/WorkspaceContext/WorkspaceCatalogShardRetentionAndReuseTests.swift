@@ -316,34 +316,6 @@ final class WorkspaceCatalogShardRetentionAndReuseTests: XCTestCase {
         )
     }
 
-    func testBrowseServiceBoundsSearchIndexCacheAndClearsOnSessionEnd() async throws {
-        let store = WorkspaceFileContextStore()
-        var roots: [WorkspaceRootRecord] = []
-        for index in 0 ..< 12 {
-            let dir = try makeRootDirectory(name: "BrowseRoot\(index)")
-            try write("content \(index)", to: dir.appendingPathComponent("Target\(index).swift"))
-            try await roots.append(store.loadRoot(path: dir.path))
-        }
-
-        let service = AgentContextFileBrowseService(store: store)
-        for root in roots {
-            _ = try await service.search(
-                query: "Target",
-                scope: .root(root.id),
-                lookupContext: .visibleWorkspace
-            )
-        }
-
-        let cachedAfter12 = await service.cachedSearchIndexCountForTesting()
-        XCTAssertLessThanOrEqual(cachedAfter12, 8, "AgentContextFileBrowseService.searchIndexesByKey must be LRU-bounded")
-
-        await service.clearCaches()
-        let cachedAfterClear = await service.cachedSearchIndexCountForTesting()
-        let treesAfterClear = await service.cachedTreeIndexCountForTesting()
-        XCTAssertEqual(cachedAfterClear, 0)
-        XCTAssertEqual(treesAfterClear, 0)
-    }
-
     func testStoreBackedWorkspaceSearchDoesNotMaterializePathIndexes() async throws {
         let rootURL = try makeRootDirectory(name: "SearchRecordsOnly")
         try write("let needleToken = 42\n", to: rootURL.appendingPathComponent("Needle.swift"))

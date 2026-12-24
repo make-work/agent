@@ -616,13 +616,6 @@ final class ClaudeContextWindowResolutionTests: XCTestCase {
         reported.contextWindowTokens = 400_000
         XCTAssertEqual(reported.effectiveContextWindowTokens, 400_000)
     }
-
-    func testDrawerTokenPillShowsCountWithoutAGuessedDenominator() {
-        XCTAssertEqual(AgentContextDrawerTokenEstimatePill.tokenSummaryText(usedTokens: 12300, contextWindowTokens: nil), "12.3K tokens")
-        XCTAssertEqual(AgentContextDrawerTokenEstimatePill.tokenSummaryText(usedTokens: 12300, contextWindowTokens: 400_000), "12.3K / 400.0K")
-        XCTAssertEqual(AgentContextDrawerTokenEstimatePill.budgetText(usedPercent: nil), "Context window unknown")
-        XCTAssertEqual(AgentContextDrawerTokenEstimatePill.budgetText(usedPercent: 3.1), "3% of budget")
-    }
 }
 
 /// Follow-up to #1594 (issue #506): the auto-compact cap sizes the displayed window only. The model's

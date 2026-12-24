@@ -1171,8 +1171,7 @@ extension AgentModeViewModel {
         }
         if contextUsage == nil,
            analyticsSnapshot.latestWorkspaceContextItem != nil
-           || analyticsSnapshot.latestManageSelectionItem != nil
-           || analyticsSnapshot.latestContextBuilderItem != nil,
+           || analyticsSnapshot.latestManageSelectionItem != nil,
            runtimeSnapshot.usageSource == .unavailable
         {
             invalidation.insert(.runtimeMetrics)

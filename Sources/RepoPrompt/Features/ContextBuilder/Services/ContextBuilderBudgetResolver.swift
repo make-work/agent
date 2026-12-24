@@ -1,17 +1,9 @@
 import Foundation
 import RepoPromptSettingsCore
 
-/// Centralizes context builder budget selection so UI and MCP paths resolve
-/// clarify/omitted runs and follow-up-generation runs consistently.
+/// Picks the token budget for a run: the analysis budget when a response follows discovery,
+/// otherwise the context budget.
 enum ContextBuilderBudgetResolver {
-    static func resolveUIBudget(
-        behaviorSettings: ContextBuilderBehaviorSettings
-    ) -> Int {
-        behaviorSettings.followUpAnalysisEnabled
-            ? behaviorSettings.analysisTokenBudget
-            : behaviorSettings.contextTokenBudget
-    }
-
     static func resolveMCPBudget(
         wantsResponse: Bool,
         behaviorSettings: ContextBuilderBehaviorSettings

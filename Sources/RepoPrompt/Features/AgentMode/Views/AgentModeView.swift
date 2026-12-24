@@ -333,7 +333,6 @@ struct AgentModeChatDetailView: View {
     @ObservedObject var transcriptUI: AgentTranscriptUIStore
     @ObservedObject var runInteractionUI: AgentRunInteractionUIStore
     let statusPillsUI: AgentStatusPillsUIStore
-    let openContextDrawerFiles: () -> Void
     let contextBuilderAgentVM: ContextBuilderAgentViewModel
     let isContextBuilderQuestionPresented: Bool
     let oracleViewModel: OracleViewModel
@@ -766,7 +765,6 @@ struct AgentModeChatDetailView: View {
             transcriptUI: AgentTranscriptUIStore,
             runInteractionUI: AgentRunInteractionUIStore,
             statusPillsUI: AgentStatusPillsUIStore,
-            openContextDrawerFiles: @escaping () -> Void,
             contextBuilderAgentVM: ContextBuilderAgentViewModel,
             isContextBuilderQuestionPresented: Bool,
             oracleViewModel: OracleViewModel,
@@ -783,7 +781,6 @@ struct AgentModeChatDetailView: View {
             _transcriptUI = ObservedObject(wrappedValue: transcriptUI)
             _runInteractionUI = ObservedObject(wrappedValue: runInteractionUI)
             self.statusPillsUI = statusPillsUI
-            self.openContextDrawerFiles = openContextDrawerFiles
             self.contextBuilderAgentVM = contextBuilderAgentVM
             self.isContextBuilderQuestionPresented = isContextBuilderQuestionPresented
             self.oracleViewModel = oracleViewModel
@@ -802,7 +799,6 @@ struct AgentModeChatDetailView: View {
             transcriptUI: AgentTranscriptUIStore,
             runInteractionUI: AgentRunInteractionUIStore,
             statusPillsUI: AgentStatusPillsUIStore,
-            openContextDrawerFiles: @escaping () -> Void,
             contextBuilderAgentVM: ContextBuilderAgentViewModel,
             isContextBuilderQuestionPresented: Bool,
             oracleViewModel: OracleViewModel,
@@ -818,7 +814,6 @@ struct AgentModeChatDetailView: View {
             _transcriptUI = ObservedObject(wrappedValue: transcriptUI)
             _runInteractionUI = ObservedObject(wrappedValue: runInteractionUI)
             self.statusPillsUI = statusPillsUI
-            self.openContextDrawerFiles = openContextDrawerFiles
             self.contextBuilderAgentVM = contextBuilderAgentVM
             self.isContextBuilderQuestionPresented = isContextBuilderQuestionPresented
             self.oracleViewModel = oracleViewModel
@@ -891,7 +886,6 @@ struct AgentModeChatDetailView: View {
                     agentModeVM: agentModeVM,
                     composerUI: agentModeVM.ui.composer,
                     statusPillsUI: agentModeVM.ui.statusPills,
-                    openContextDrawerFiles: openContextDrawerFiles,
                     oracleViewModel: oracleViewModel,
                     promptManager: promptManager,
                     workspaceSearchService: workspaceSearchService,
@@ -1037,7 +1031,6 @@ private struct AgentIsolatedInputBar: View, @MainActor Equatable {
     let agentModeVM: AgentModeViewModel
     let composerUI: AgentComposerUIStore
     let statusPillsUI: AgentStatusPillsUIStore
-    let openContextDrawerFiles: () -> Void
     let oracleViewModel: OracleViewModel
     let promptManager: PromptViewModel
     let workspaceSearchService: WorkspaceSearchService
@@ -1070,7 +1063,6 @@ private struct AgentIsolatedInputBar: View, @MainActor Equatable {
             agentModeVM: agentModeVM,
             composerUI: composerUI,
             statusPillsUI: statusPillsUI,
-            openContextDrawerFiles: openContextDrawerFiles,
             oracleViewModel: oracleViewModel,
             promptManager: promptManager,
             workspaceSearchService: workspaceSearchService,

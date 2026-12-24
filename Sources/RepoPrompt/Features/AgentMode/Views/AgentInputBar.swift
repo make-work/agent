@@ -119,7 +119,6 @@ struct AgentInputBar: View {
     let agentModeVM: AgentModeViewModel?
     @ObservedObject var composerUI: AgentComposerUIStore
     @ObservedObject var statusPillsUI: AgentStatusPillsUIStore
-    let openContextDrawerFiles: () -> Void
     let oracleViewModel: OracleViewModel?
     let promptManager: PromptViewModel?
     let workspaceSearchService: WorkspaceSearchService?
@@ -227,7 +226,7 @@ struct AgentInputBar: View {
     }
 
     private var composerActions: AgentComposerActions {
-        actionsOverride ?? AgentComposerActions.make(vm: agentModeVM!, subject: subject, composerUI: composerUI, windowID: windowID, isCurrent: ownerIsCurrent, openInWorkspace: openContextDrawerFiles)
+        actionsOverride ?? AgentComposerActions.make(vm: agentModeVM!, subject: subject, composerUI: composerUI, windowID: windowID, isCurrent: ownerIsCurrent)
     }
 
     @ViewBuilder
@@ -241,7 +240,6 @@ struct AgentInputBar: View {
             computerUse: composerUI.props.computerUse,
             computerUseTarget: composerUI.props.submitTarget,
             toggleComputerUse: composerActions.toggleComputerUse,
-            openContextDrawerFiles: openContextDrawerFiles,
             oracleViewModel: oracleViewModel,
             promptManager: promptManager,
             selectionCoordinator: selectionCoordinator,
