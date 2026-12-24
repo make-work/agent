@@ -307,7 +307,8 @@ package final class AgentSessionDraftRuntime {
               !item.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               item.workflow == nil, !item.hasNonLocalProvenance,
               session.draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-              session.pendingFileAttachments.isEmpty, session.pendingTaggedFileAttachments.isEmpty
+              session.pendingFileAttachments.isEmpty, session.pendingTaggedFileAttachments.isEmpty,
+              !session.hasDraftIntake
         else { return false }
         guard session.removeItem(at: index) != nil else { return false }
         session.pendingTurnRuntimeAnchors.removeAll { $0.userItemID == userItemID }

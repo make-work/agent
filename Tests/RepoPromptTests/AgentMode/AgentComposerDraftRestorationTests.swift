@@ -406,6 +406,15 @@ final class AgentComposerDraftRestorationTests: XCTestCase {
         XCTAssertEqual(successor.items, [user])
         XCTAssertTrue(successor.draftText.isEmpty)
         XCTAssertEqual(successor.pendingTaggedFileAttachments, [newerFile])
+
+        successor.pendingTaggedFileAttachments = []
+        withExtendedLifetime(successor.beginDraftAttachmentIntake()) {
+            hooks.restoreRouteRefusedUnsentTurn(successor, user.id, "Do not join a newer file that is still importing")
+        }
+        XCTAssertEqual(successor.items, [user])
+        XCTAssertTrue(successor.draftText.isEmpty)
+        XCTAssertTrue(successor.pendingFileAttachments.isEmpty)
+        XCTAssertTrue(successor.pendingTaggedFileAttachments.isEmpty)
     }
 
     private func makeViewModel() -> AgentModeViewModel {
