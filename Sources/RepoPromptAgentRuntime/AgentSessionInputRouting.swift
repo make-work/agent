@@ -61,7 +61,7 @@ package struct AgentSessionInputRouting {
 
     package var activeSteering: ActiveSteeringRoute? {
         guard state == .running, !hasApproval else { return nil }
-        if provider.acpProviderID != nil, acpPromptAvailable, !hasImages { return .acpPrompt }
+        if provider.acpProviderID != nil, acpPromptAvailable { return .acpPrompt }
         return provider.usesClaudeNativeRuntime ? .claudeNativeInterrupt : nil
     }
 }

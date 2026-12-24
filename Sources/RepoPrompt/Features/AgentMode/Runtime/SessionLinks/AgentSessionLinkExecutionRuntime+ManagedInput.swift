@@ -13,6 +13,7 @@ extension AgentSessionLinkExecutionRuntime {
             acpPromptAvailable: session.pendingAskUser == nil
                 && session.pendingUserInputRequest == nil && session.pendingPermissionsRequest == nil
                 && session.runID != nil && session.activeRunAttemptID != nil && session.acpController != nil
+                && (!hasImages || session.acpController?.steersWithoutCancellingPrompt == true)
         )
     }
 

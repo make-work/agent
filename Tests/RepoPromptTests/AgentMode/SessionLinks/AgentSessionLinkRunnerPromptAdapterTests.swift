@@ -664,7 +664,7 @@ final class AgentSessionLinkACPRunnerPromptAdapterTests: XCTestCase {
         let sent = await fixture.harness.service.submitActiveACPPromptIfSupported(
             session: session, messageForRun: tooBig, attachments: [], targetRunID: session.runID,
             targetRunAttemptID: session.activeRunAttemptID, targetController: controller,
-            onBudgetRefusal: { budgetRefused = true }
+            onContentRefusal: { budgetRefused = $0 == nil }
         )
         XCTAssertFalse(sent)
         XCTAssertTrue(budgetRefused)

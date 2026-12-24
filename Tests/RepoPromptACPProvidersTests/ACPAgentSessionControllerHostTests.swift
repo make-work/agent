@@ -1055,6 +1055,45 @@ final class ACPAgentSessionControllerHostTests: XCTestCase {
         }
     }
 
+    func testImageRefusalFollowsTheAdvertisedCapability() async throws {
+        for advertised in [false, true] {
+            let directory = FileManager.default.temporaryDirectory.appendingPathComponent("ACPImages-\(UUID().uuidString)", isDirectory: true)
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: directory) }
+            let script = directory.appendingPathComponent("server.py")
+            try """
+            import json, sys
+            for line in sys.stdin:
+                request = json.loads(line)
+                if 'id' not in request: continue
+                method = request.get('method')
+                result = {}
+                if method == 'initialize':
+                    result = {'agentCapabilities': {'promptCapabilities': {'image': \(advertised ? "True" : "False")}}}
+                elif method == 'session/new':
+                    result = {'sessionId': 'fixture'}
+                print(json.dumps({'jsonrpc': '2.0', 'id': request['id'], 'result': result}), flush=True)
+            """.write(to: script, atomically: true, encoding: .utf8)
+            let provider = FixtureProvider(
+                providerID: .openCode, script: script.path, observations: directory.appendingPathComponent("observations").path
+            )
+            let request = ACPRunRequest(
+                agentKind: .openCode, modelString: nil, workspacePath: directory.path, resumeSessionID: nil, attachments: [], taskLabelKind: nil
+            )
+            let controller = try ACPAgentSessionController(
+                provider: provider, runRequest: request, host: RecordingHost(), allowsProviderProcessLaunchForTesting: true
+            )
+            _ = try await controller.bootstrap()
+            let image = AgentFileAttachment(source: .localFile(path: "/image.png"))
+            let text = AgentFileAttachment(source: .localFile(path: "/notes.txt"), kind: .text)
+            let refusesImage = await controller.refusesImages(in: [text, image])
+            let refusesText = await controller.refusesImages(in: [text])
+            await controller.shutdown()
+            XCTAssertEqual(refusesImage, !advertised)
+            XCTAssertFalse(refusesText)
+        }
+    }
+
     func testRequiredHostRoutesLaunchAndReadsRegistryAtSelectionTime() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("ACPHost-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)

@@ -157,6 +157,7 @@ package final class AgentSessionRunContinuationRuntime {
                 allowsPostStartDispatch: postStartIsCurrent
             )
             var revoked = false
+            var settleFiles: ((Bool) -> Void)?
             if outcome.allowsStartup() {
                 if let current = recomposeACPManagedFollowUpIfNeeded(instruction, session: session, owner: owner) {
                     postStartInputChecks = (current.acpManagedContext?.segments ?? []).compactMap { segment in
@@ -168,8 +169,14 @@ package final class AgentSessionRunContinuationRuntime {
                                 && admission?.isCurrent() != false
                         }
                     }
+                    if !current.followUpAttachments.isEmpty {
+                        outcome.onQueuedFileReservation = { id in
+                            settleFiles = owner.appHooks.protectQueuedFiles(session, id)
+                        }
+                    }
                     if current.acpManagedContext != nil {
                         let delivery = AgentACPSteeringAttemptLedger.InitialDelivery { [weak self, weak session, weak owner] sent in
+                            settleFiles?(sent)
                             guard !sent, let self, let session, let owner, !owner.hasReleasedWriterClaims,
                                   owner.membership(of: session)?.identity == membership,
                                   session.persistentSessionBindingIdentity == stopFence.binding else { return }
@@ -190,6 +197,7 @@ package final class AgentSessionRunContinuationRuntime {
                     if outcome.allowsStartup() {
                         await launch?.start(session, current.retainingStopFence(stopFence), outcome)
                     }
+                    if outcome.acpInitialDelivery?.installed != true { settleFiles?(outcome.outcome.didStart) }
                 } else {
                     revoked = true
                 }
@@ -325,7 +333,7 @@ package final class AgentSessionRunContinuationRuntime {
         if !revokedManaged.isEmpty {
             withdrawACPManagedEntries(revokedManaged, session: session, owner: owner)
         }
-        return steeringTexts.isEmpty ? nil : current
+        return current.hasProviderInput ? current : nil
     }
 
     private func withdrawACPManagedFollowUpRows(

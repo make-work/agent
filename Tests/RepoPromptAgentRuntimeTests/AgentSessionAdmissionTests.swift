@@ -35,11 +35,11 @@ final class AgentSessionAdmissionTests: XCTestCase {
     func testComposerAndManagedSteeringShareProviderDispatchPolicy() {
         func routing(
             _ provider: AgentProviderKind, _ state: AgentSessionRunState,
-            continuation: Bool = false, images: Bool = false, approval: Bool = false
+            continuation: Bool = false, images: Bool = false, approval: Bool = false, acpPromptAvailable: Bool = true
         ) -> AgentSessionInputRouting {
             .init(
                 provider: provider, state: state, hasContinuation: continuation,
-                hasImages: images, hasApproval: approval, acpPromptAvailable: true
+                hasImages: images, hasApproval: approval, acpPromptAvailable: acpPromptAvailable
             )
         }
 
@@ -53,7 +53,8 @@ final class AgentSessionAdmissionTests: XCTestCase {
         let runningACP = routing(.cursor, .running)
         XCTAssertEqual(runningACP.composer, .steer(.acpPrompt))
         XCTAssertEqual(runningACP.managedSteering, .acpQueued)
-        XCTAssertEqual(routing(.cursor, .running, images: true).composer, .followUp)
+        XCTAssertEqual(routing(.antigravity, .running, images: true).composer, .steer(.acpPrompt))
+        XCTAssertEqual(routing(.cursor, .running, images: true, acpPromptAvailable: false).composer, .followUp)
         XCTAssertNil(routing(.cursor, .running, approval: true).managedSteering)
         XCTAssertEqual(routing(.claudeCode, .waitingForUser, continuation: true, images: true).composer, .restartClaudeForImages)
 
