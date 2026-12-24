@@ -24,7 +24,7 @@ actor AgentToolTracker {
         runID: UUID,
         onCalled: @escaping @Sendable (UUID, String, [String: Value]?) async -> Void,
         onCompleted: @escaping @Sendable (UUID, String, [String: Value]?, String, Bool) async -> Void,
-        onRawHostRequest: (@Sendable (AgentHostRawToolRequestKind) -> Void)? = nil
+        onRawHostRequest: (@Sendable () -> Void)? = nil
     ) async -> UUID {
         let manager = ServerNetworkManager.shared
 
@@ -275,7 +275,7 @@ final class AgentToolTrackingController {
         clientNameHint: String?,
         onCalled: @escaping @MainActor (_ invocationID: UUID, _ toolName: String, _ args: [String: Value]?) -> Void,
         onCompleted: @escaping @MainActor (_ invocationID: UUID, _ toolName: String, _ args: [String: Value]?, _ resultJSON: String, _ isError: Bool) -> Void,
-        onRawHostRequest: (@MainActor @Sendable (AgentHostRawToolRequestKind) -> Void)? = nil
+        onRawHostRequest: (@MainActor @Sendable () -> Void)? = nil
     ) async {
         if trackedRunID == runID, trackingAttemptID == attemptID {
             if registrationRunID == runID, let registrationTask {
@@ -403,12 +403,12 @@ final class AgentToolTrackingController {
                     }
                 },
                 onRawHostRequest: onRawHostRequest.map { callback in
-                    let deliver: @MainActor @Sendable (AgentHostRawToolRequestKind) -> Void = { [weak self] kind in
+                    let deliver: @MainActor @Sendable () -> Void = { [weak self] in
                         guard let self, trackedRunID == runID, trackingGeneration == generation else { return }
-                        callback(kind)
+                        callback()
                     }
-                    return { @Sendable [eventDeliveryMailbox] kind in
-                        eventDeliveryMailbox.enqueue { await deliver(kind) }
+                    return { @Sendable [eventDeliveryMailbox] in
+                        eventDeliveryMailbox.enqueue { await deliver() }
                     }
                 }
             )

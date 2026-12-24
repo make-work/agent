@@ -6196,7 +6196,7 @@ final class AgentSessionLinkPeerMessagingIntegrationTests: XCTestCase {
 
     // MARK: - 5. Truthful route-union surface separates communication from outbound observation
 
-    func testToolSurfaceSeparatesCommunicationFromOutboundObservationAndSelfNoop() async throws {
+    func testToolSurfaceSeparatesCommunicationFromOutboundObservation() async throws {
         let h = makeHarness()
         defer { h.tearDown() }
 

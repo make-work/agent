@@ -1,5 +1,6 @@
 import Foundation
 import RepoPromptAgentRuntime
+import RepoPromptAIContracts
 @_spi(TestSupport) @testable import RepoPromptApp
 import RepoPromptDomainRuntime
 import XCTest
@@ -89,5 +90,119 @@ enum AgentQuietCheckInReplay {
             startedAt: date,
             completedAt: date
         )
+    }
+}
+
+/// A real window, session and attempt that has received one routine wake. Replies enter through the
+/// accepted stream and the ordinary source rows, as a provider's do.
+@MainActor
+final class AgentQuietReplyFixture {
+    let window: WindowState
+    var workspace: WorkspaceManagerViewModel
+    let session: AgentTabSession
+    private(set) var owner: AgentRunOwnership
+    let endpoint: DomainAgentSessionLinkEndpointIdentity
+    private(set) var wakeID = UUID()
+
+    init(routine: Bool = true, ordinaryRows: [AgentChatItem]? = nil, preparedWindow: WindowState? = nil, preparedTabID: UUID? = nil, agent: AgentProviderKind = .claudeCode) throws {
+        let window = preparedWindow ?? WindowState()
+        self.window = window
+        let tabID = preparedTabID ?? UUID()
+        workspace = preparedWindow != nil ? window.workspaceManager : AgentSessionLinkEndpointTestSupport.installWorkspace(on: window.agentModeViewModel, tabID: tabID, name: "Quiet reply")
+        session = window.agentModeViewModel.session(for: tabID)
+        session.selectedAgent = agent
+        session.hasLoadedPersistedState = true
+        _ = try XCTUnwrap(window.agentModeViewModel.test_installPersistentSessionBinding(sessionID: UUID(), on: session, updateWorkspaceMetadata: true))
+        session.recordRestorationAuthoritative(.persistedPayloadApplied)
+        session.installRunID(UUID())
+        for row in ordinaryRows ?? [.user("Existing ordinary request", sequenceIndex: 0), .assistant("Existing ordinary conclusion", sequenceIndex: 1)] {
+            session.appendItem(row)
+        }
+        // Imported test tool payloads must first pass the normal active retention
+        // writer, before a physical attempt owns the source range. Otherwise
+        // the first running publication structurally reconciles that raw fixture.
+        if ordinaryRows != nil {
+            session.runState = .running
+            window.agentModeViewModel.refreshDerivedTranscriptState(for: session, publishActivePresentation: false)
+        }
+        session.runState = .completed
+        window.agentModeViewModel.refreshDerivedTranscriptState(for: session, publishActivePresentation: false)
+        owner = session.beginRunAttempt(source: "quiet-reply-test")
+        let preparedRevision = session.sourceItemsRevision
+        session.runState = .running
+        if ordinaryRows != nil { XCTAssertEqual(session.sourceItemsRevision, preparedRevision, "Imported fixture must be normalized before opening an attempt") }
+        endpoint = try AgentSessionLinkEndpointTestSupport.endpoint(window.agentModeViewModel, tabID: tabID)
+        if routine { session.quietLedger.markRoutineWake(owner: owner, wakeID: wakeID) }
+    }
+
+    /// Use the actual window manager and existing workspace-adoption owner BEFORE
+    /// creating/binding/beginning the session. A VM-only endpoint manager does not
+    /// establish the pane owner needed by window readers and published hydration.
+    static func assembled(agent: AgentProviderKind = .claudeCode, routine: Bool = true) async throws -> AgentQuietReplyFixture {
+        let window = WindowState()
+        let manager = window.workspaceManager
+        let vm = window.agentModeViewModel
+        await manager.awaitInitialized()
+        let tabID = UUID()
+        let model = WorkspaceModel(name: "W4 assembled fake", repoPaths: [], ephemeralFlag: true, composeTabs: [ComposeTabState(id: tabID, name: "T1")], activeComposeTabID: tabID)
+        manager.workspaces = [model]
+        manager.activeWorkspace = model
+        vm.workspaceManager = manager
+        window.promptManager.loadComposeTabsFromWorkspace(model, syncPromptText: false)
+        let adoption = vm.test_receiveWorkspaceSwitchNotification(model)
+        await vm.test_handleWorkspaceSwitch(model, owner: adoption)
+        await vm.test_waitForSessionListCacheRefresh()
+        vm.test_setCurrentTabIDOverride(tabID)
+        XCTAssertEqual(vm.currentPaneOwner?.workspaceID, model.id)
+        return try AgentQuietReplyFixture(routine: routine, preparedWindow: window, preparedTabID: tabID, agent: agent)
+    }
+
+    func beginNextAttempt() {
+        XCTAssertFalse(session.runState.isActive)
+        session.installRunID(UUID())
+        owner = session.beginRunAttempt(source: "quiet-reply-test")
+        session.runState = .running
+        wakeID = UUID()
+    }
+
+    /// Streams the reply into one row in two pieces.
+    @discardableResult
+    func appendReply(_ text: String = AgentQuietCheckInMode.token, midway: () -> Void = {}) throws -> UUID {
+        let head = String(text.prefix(text.count / 2))
+        session.noteAcceptedStream(.init(type: "content", text: head), owner: owner)
+        var row = AgentChatItem.assistant(head, sequenceIndex: session.nextSequenceIndex)
+        row.isStreaming = true
+        session.appendItem(row)
+        midway()
+        session.noteAcceptedStream(.init(type: "content", text: String(text.dropFirst(head.count))), owner: owner)
+        let index = try XCTUnwrap(session.items.lastIndex { $0.id == row.id })
+        session.mutateItem(at: index) {
+            $0.text = text
+            $0.isStreaming = false
+        }
+        return row.id
+    }
+
+    /// Display tests start at the ordered session ingress. The runner suite owns the terminal drains.
+    @discardableResult
+    func appendACPReply(midway: () -> Void = {}) throws -> UUID {
+        try session.quietLedger.noteACPProviderInputHandoff(
+            owner: owner, runID: XCTUnwrap(session.runID), tracker: ObjectIdentifier(self), controller: ObjectIdentifier(session), drainGeneration: 0
+        )
+        let id = try appendReply(midway: midway)
+        endAntigravityTurn()
+        XCTAssertNotNil(session.quietDisplayCandidate)
+        return id
+    }
+
+    func endAntigravityTurn() {
+        var stop = AIStreamResult(type: "message_stop", text: nil, stopReason: "end_turn")
+        stop.antigravityQuietEvidence = .idleStartEndTurn
+        session.noteAcceptedStream(stop, owner: owner)
+    }
+
+    func seal() -> AgentRunQuietFacts? {
+        session.sealQuietCheckIn(owner: owner, terminalState: .completed, normal: true, hasSuccessor: false)
+        return session.quietLedger.facts
     }
 }

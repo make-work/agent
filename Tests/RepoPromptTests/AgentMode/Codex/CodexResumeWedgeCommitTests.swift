@@ -4413,6 +4413,61 @@ extension CodexResumeWedgeCommitTests {
 }
 
 extension CodexResumeWedgeCommitTests {
+    /// The controller drops late or contradictory assistant text. Dropped prose must still make the
+    /// wake ordinary, while a repeat of the token must not.
+    func testDroppedAssistantTextMakesTheWakeOrdinaryUnlessItRepeatsTheToken() async throws {
+        enum Drop: CaseIterable { case lateDelta, legacySameItem, legacyWithoutItem, nonPrefixMessage, repeatedCompletion }
+        let token = AgentQuietCheckInMode.token
+        for drop in Drop.allCases {
+            for text in [token, " \n", "Something else"] {
+                let label = "\(drop) \(text.debugDescription)"
+                let f = try makeQuietEventFixture()
+                defer { f.session.saveDebounceTask?.cancel() }
+                f.viewModel.test_initializeRunService()
+                let runID = UUID()
+                f.session.installRunID(runID)
+                let controller = CodexNativeSessionController(
+                    client: CodexAppServerClient(), runID: runID, tabID: f.session.tabID,
+                    windowID: -1, workspacePaths: .uniform(nil)
+                )
+                f.session.codexController = controller
+                f.session.codexConversationID = Self.oldThreadID
+                let owner = try XCTUnwrap(f.session.activeRunOwnership)
+                f.session.quietLedger.markRoutineWake(owner: owner, wakeID: UUID())
+                await controller.test_installThreadState(threadID: Self.oldThreadID, authoritativeTurnID: "raw-turn", routingTurnID: "raw-turn")
+                func send(_ method: String, _ payload: [String: CodexJSONValue]) async {
+                    await controller.test_handleNotification(method: method, params: payload.merging([
+                        "threadId": .string(Self.oldThreadID), "turnId": .string("raw-turn")
+                    ]) { _, scope in scope })
+                }
+                func complete(_ text: String) async {
+                    await send("item/completed", ["item": .object(["id": .string("answer"), "type": .string("agentMessage"), "text": .string(text)])])
+                }
+                let legacy: [String: CodexJSONValue] = ["msg": .object(["type": .string("agent_message"), "message": .string(text)])]
+                if drop == .nonPrefixMessage {
+                    await send("item/agentMessage/delta", ["itemId": .string("answer"), "delta": .string(token)])
+                    await send("codex/event/agent_message", legacy.merging(["itemId": .string("answer")]) { current, _ in current })
+                }
+                await complete(token)
+                switch drop {
+                case .lateDelta: await send("item/agentMessage/delta", ["itemId": .string("answer"), "delta": .string(text)])
+                case .legacySameItem: await send("codex/event/agent_message", legacy.merging(["itemId": .string("answer")]) { current, _ in current })
+                case .legacyWithoutItem: await send("codex/event/agent_message", legacy)
+                case .nonPrefixMessage: break
+                case .repeatedCompletion: await complete(text)
+                }
+                await controller.shutdown()
+                await f.coordinator.test_handleCodexNativeEvent(.turnStarted(turnID: "raw-turn"), session: f.session, sourceController: controller)
+                for await event in controller.events {
+                    await f.coordinator.test_handleCodexNativeEvent(event, session: f.session, sourceController: controller)
+                }
+                // A legacy message without an item id is always uncertain, whatever it says.
+                XCTAssertEqual(f.session.quietLedger.hasOrdinaryOccurrence(owner: owner), text == "Something else" || drop == .legacyWithoutItem, label)
+                XCTAssertEqual(f.session.items.filter { $0.kind == .assistant }.map(\.text), [token], label)
+            }
+        }
+    }
+
     func testQuietRawNativeIngressCurrentForeignUnknownAndFinishedAck() async throws {
         for variant in 0 ..< 18 {
             let f = try makeQuietEventFixture()
@@ -5058,10 +5113,10 @@ extension CodexResumeWedgeCommitTests {
             ("number-text", ["text": .number(7)], true),
             ("object-text", ["text": .object([:])], true),
             ("array-text", ["text": .array([])], true),
-            ("message-fallback", ["message": .string("[ack]")], true),
+            ("message-fallback", ["message": .string("[rp:noop]")], true),
             ("empty-text", ["text": .string("")], false),
-            ("ack-text", ["text": .string("[ack]")], false),
-            ("empty-text-fallback", ["text": .string(""), "message": .string("[ack]")], false),
+            ("ack-text", ["text": .string("[rp:noop]")], false),
+            ("empty-text-fallback", ["text": .string(""), "message": .string("[rp:noop]")], false),
             ("reasoning-defaults", ["type": .string("reasoning")], false),
             ("reasoning-empty", ["type": .string("reasoning"), "summary": .array([]), "content": .array([])], false),
             ("reasoning-strings", ["type": .string("reasoning"), "summary": .array([.string("Thinking")]), "content": .array([.string("Thinking")])], false)
@@ -5099,14 +5154,14 @@ extension CodexResumeWedgeCommitTests {
                 let turn = scope == "foreign-turn" ? "foreign-turn" : "completion-turn"
                 if scope == "completed-item" {
                     var valid = item
-                    valid["text"] = .string("[ack]")
+                    valid["text"] = .string("[rp:noop]")
                     valid["summary"] = .array([])
                     valid["content"] = .array([])
                     await controller.test_handleNotification(method: "item/completed", params: [
                         "threadId": .string(thread), "turnId": .string(turn), "item": .object(valid)
                     ])
                 } else if !malformed, item["type"] == .string("agentMessage"),
-                          item["text"] == .string("[ack]") || item["message"] == .string("[ack]")
+                          item["text"] == .string("[rp:noop]") || item["message"] == .string("[rp:noop]")
                 {
                     // Valid final replacement may discard prior streaming prose without uncertainty.
                     await controller.test_handleNotification(method: "item/agentMessage/delta", params: [
@@ -5199,7 +5254,7 @@ extension CodexResumeWedgeCommitTests {
         let scope: [String: CodexJSONValue] = ["threadId": .string(Self.oldThreadID), "turnId": .string("progress-turn")]
         let successful: [String: CodexJSONValue] = [
             "id": .string(itemID), "type": .string("mcpToolCall"), "server": .string("RepoPromptCE"),
-            "tool": .string("self_noop"), "arguments": .object([:]), "status": .string("completed"),
+            "tool": .string("read_file"), "arguments": .object([:]), "status": .string("completed"),
             "result": .object(["content": .array([])])
         ]
         await controller.test_handleNotification(method: "item/completed", params: scope.merging(["item": .object(successful)]) { _, value in value })
@@ -5210,7 +5265,7 @@ extension CodexResumeWedgeCommitTests {
         await controller.test_handleNotification(method: "codex/event/mcp_tool_call_end", params: scope.merging([
             "msg": .object([
                 "call_id": .string(itemID),
-                "invocation": .object(["server": .string("RepoPromptCE"), "tool": .string("self_noop"), "arguments": .object([:])]),
+                "invocation": .object(["server": .string("RepoPromptCE"), "tool": .string("read_file"), "arguments": .object([:])]),
                 "result": .object(["Err": .string("conflicting failure")])
             ])
         ]) { _, value in value })
@@ -5669,11 +5724,10 @@ extension CodexResumeWedgeCommitTests {
             await controller.test_handleNotification(method: "turn/started", params: [
                 "threadId": thread, "turn": .object(["id": turn, "status": .string("inProgress"), "items": .array([])])
             ])
-            // Preserve the incident ordering: wake -> final ack -> metadata/output -> completion.
-            // The undeclared ack is ordinary; warning and typed-metadata evidence discriminate ingress.
+            // Preserve the incident ordering: wake -> final token -> metadata/output -> completion.
             await controller.test_handleNotification(method: "item/completed", params: [
                 "threadId": thread, "turnId": turn, "completedAtMs": .number(0),
-                "item": .object(["id": .string("w0e-answer"), "type": .string("agentMessage"), "text": .string("[ack]")])
+                "item": .object(["id": .string("w0e-answer"), "type": .string("agentMessage"), "text": .string("[rp:noop]")])
             ])
             // Settings has no turnId in the pinned schema. It is still received during this turn.
             let scope: [String: CodexJSONValue] = method == "thread/settings/updated" ? ["threadId": thread] : ["threadId": thread, "turnId": turn]
@@ -5689,7 +5743,7 @@ extension CodexResumeWedgeCommitTests {
                 if case let .livenessActivity(activity) = event, activity.kind == .warning { warnings.append(activity.method) }
                 if case .turnCompleted = event {
                     reachedTerminal = true
-                    XCTAssertNil(f.session.quietLedger.candidateStartKey(owner: owner), "The preceding undeclared ack is ordinary: \(label)")
+                    XCTAssertEqual(f.session.quietLedger.candidateStartKey(owner: owner) == nil, ordinary, "Only real ingress may veto the token: \(label)")
                 }
                 if case .canonicalAssistantDelta = event {
                     XCTAssertNotNil(f.session.quietLedger.candidateStartKey(owner: owner), "Probe follows the ack; no uncertainty may arrive earlier: \(label)")
@@ -5710,7 +5764,7 @@ extension CodexResumeWedgeCommitTests {
             XCTAssertTrue(reachedTerminal, label)
             XCTAssertEqual(warnings, ordinary ? [method] : [], label)
             XCTAssertEqual(f.session.runState, .completed, label)
-            XCTAssertEqual(f.session.quietLedger.facts, .init(settledThrough: 1, ordinaryThrough: 1), "Undeclared closes remain ordinary: \(label)")
+            XCTAssertEqual(f.session.quietLedger.facts, .init(settledThrough: 1, ordinaryThrough: 1), "No wake marker was accepted, so the close stays ordinary: \(label)")
             XCTAssertTrue(f.session.quietLedger.hiddenSourceIDs.isEmpty, label)
             print("W0E_REPAIRED_CODEX \(label) warning=\(warnings) ordinary=\(ordinary)")
         }
@@ -5739,7 +5793,7 @@ enum CodexProtocolMetadataTestFixtures {
 
 /// Characterizes an approved pre-existing upstream transport-decoder limitation, not desired loss handling.
 /// Frames dropped before dispatch cannot reach classification; decoded unknown/malformed output is
-/// protected independently. This legacy [ack] control is not an eventual self_noop declaration.
+/// protected independently. This legacy [ack] control is not the quiet closing token.
 extension CodexResumeWedgeCommitTests {
     func testPreExistingUpstreamDecoderLimitationDropsUndecodableFramesBeforeClassification() async throws {
         for badLine in ["unparseable provider bytes", "{}"] {

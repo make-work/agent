@@ -847,20 +847,19 @@ extension AgentSessionLinkExecutionRuntime {
                 locationLabelsByReference[reference] = locationLabel
             }
         }
-        // Preparation preserves only the original idle-route candidacy. Catalog eligibility is
-        // finalized from the actual current-route response before physical acquisition.
+        // Decided when the lane batch is first reserved, on the idle route. A rebuilt batch may keep
+        // the instruction but never gains it.
         let routineQuietMode: AgentQuietCheckInMode? = if let proposedMode, proposedMode == context.epoch.providerContext.quietMode,
                                                           let attempt = session.oversight.pendingAutoWake, !attempt.isPeriodic, !attempt.isManual, attempt.wakeID == effectiveID.autoWakeID
         {
             if attempt.phase.ownsTransportBoundary,
                let reserved = agentSessionLinkPromptClaimStore.pendingClaim(dispatchID: effectiveID, observerSessionID: context.epoch.endpoint.sessionID)
             {
-                (reserved.routineQuietMode != nil || (attempt.phase == .preparingDispatch && attempt.routineQuietCandidate))
+                reserved.routineQuietMode != nil
                     && quietModeIsCurrent(for: session, provider: context.epoch.providerContext) ? context.epoch.providerContext.quietMode : nil
             } else {
                 attempt.admissionBasis == .routineStatusOrOverflow
                     && agentSessionLinkAutoWakeRoute(session) == .idleFollowUp
-                    && context.epoch.providerContext.quietMode != nil
                     && quietModeIsCurrent(for: session, provider: context.epoch.providerContext) ? context.epoch.providerContext.quietMode : nil
             }
         } else {
@@ -994,8 +993,7 @@ extension AgentSessionLinkExecutionRuntime {
     }
 
     private func quietModeIsCurrent(for session: TabSession, provider: AgentSessionLinkPromptProviderContext) -> Bool {
-        guard commands.isAvailable(), ToolAvailabilityStore.shared.isEnabled(MCPWindowToolName.selfNoop),
-              sessions[session.tabID] === session,
+        guard commands.isAvailable(), sessions[session.tabID] === session,
               provider.quietMode != nil,
               provider == .init(agentKind: session.selectedAgent),
               agentSessionLinkObserverEndpoint(tabID: session.tabID) != nil else { return false }
@@ -1006,30 +1004,9 @@ extension AgentSessionLinkExecutionRuntime {
                 return false
             }
         }
-        if provider == .antigravity, session.hasOwnPendingQuietInteraction || (session.acpController?.antigravityToolInventory ?? .empty) != .empty {
-            return false
-        }
-        return selfNoopHintIsCurrent(for: session)
-    }
-
-    func selfNoopHintIsCurrent(for session: TabSession) -> Bool {
-        guard commands.isAvailable() else { return false }
-        guard ToolAvailabilityStore.shared.isEnabled(MCPWindowToolName.selfNoop),
-              let endpoint = agentSessionLinkObserverEndpoint(tabID: session.tabID),
-              let projection = agentSessionLinkRunCatalogProjectionByEndpoint[endpoint],
-              let route = projection.routeToken, route.runID == session.runID,
-              route.observerEndpoint == endpoint,
-              hasCurrentRunCatalogRouteTokenInCurrentMCPServer(route, tabID: session.tabID),
-              projection.hasUnchangedOffer, projection.selfNoopFence?.live(at: Date()) == true,
-              projection.containsReturnedTool(Self.selfNoopCatalogDefinition) else { return false }
-        if let owner = session.activeRunOwnership,
-           session.quietLedger.hasOrdinaryOccurrence(owner: owner) { return false }
-        return true
-    }
-
-    static var selfNoopCatalogDefinition: MCP.Tool {
-        let definition = AgentSelfNoopTool.definition
-        return MCP.Tool(name: definition.name, description: definition.description, inputSchema: definition.inputSchema)
+        // A Codex send holds its own hook gate here. The terminal seal checks every provider.
+        return provider != .antigravity
+            || (!session.hasOwnPendingQuietInteraction && (session.acpController?.antigravityToolInventory ?? .empty) == .empty)
     }
 
     func agentSessionLinkProveProviderInput(
@@ -1038,8 +1015,6 @@ extension AgentSessionLinkExecutionRuntime {
         guard commands.isAvailable() else { return await AgentSessionLinkProviderInputRelease.prove(claim) { _ in false } }
         let owner = session.activeRunOwnership
         let attempt = session.oversight.pendingAutoWake
-        let canUpgrade = claim?.dispatchID.autoWakeID == attempt?.wakeID
-            && attempt?.phase == .preparingDispatch && attempt?.routineQuietCandidate == true
         let proof: AgentSessionLinkProviderInputRelease.Proof
         #if DEBUG
             let authorityHasHistoryForObserver: Bool
@@ -1169,10 +1144,7 @@ extension AgentSessionLinkExecutionRuntime {
                 }
             )
         #endif
-        // Keep the server's stable-input observation proof the last await: a withdrawal during
-        // optional local-read proof must not survive through a lagging MainActor mirror. Its two
-        // bounded input collections establish a coherent sample, not a cross-actor atomic send.
-        // Mutations after that shared sample point linearize after the proof.
+        // Qualify after the last await, so nothing that happened while proving can be missed.
         if let attempt, attempt.isPeriodic, attempt.phase == .preparingDispatch,
            claim == nil || claim?.dispatchID.autoWakeID == attempt.wakeID
         {
@@ -1183,71 +1155,38 @@ extension AgentSessionLinkExecutionRuntime {
                claim?.passive?.receipt.deliveredAttentionOccurrences.isEmpty != false,
                AgentSessionLinkPrompts.periodicQuietSuffix(for: provider, after: claim?.fragment) != nil
             {
-                result.quietOffer = await proveQuietOffer(session, attempt: attempt, owner: owner, provider: provider)
+                result.quietOffer = proveQuietOffer(session, attempt: attempt, owner: owner, provider: provider)
             }
             return result
         }
-        let provider = owner.flatMap { session.quietLedger.provider(owner: $0) } ?? .unselected
-        let needsDeclarationProof = canUpgrade || claim?.routineQuietMode != nil
-        guard needsDeclarationProof, let claim, let owner, let attempt, !attempt.isManual, !attempt.isPeriodic,
+        guard let claim, claim.routineQuietMode != nil, let owner, let attempt, !attempt.isManual, !attempt.isPeriodic,
               attempt.wakeID == claim.dispatchID.autoWakeID, claim.observerEndpoint == attempt.observerEndpoint,
-              session.isCurrentRunAttemptForCurrentBinding(owner)
+              session.isCurrentRunAttemptForCurrentBinding(owner), let provider = session.quietLedger.provider(owner: owner)
         else { return proof }
-        let offer = await proveQuietOffer(session, attempt: attempt, owner: owner, provider: provider)
-        guard session.isCurrentRunAttemptForCurrentBinding(owner) else { return proof }
-        let supportHolds = offer != nil
-        let qualifies = supportHolds && agentSessionLinkPromptClaimStore.isPending(claim)
-        var finalized: AgentSessionLinkOutboundPromptClaim? = claim
-        let mayUpgrade = session.oversight.pendingAutoWake.map { $0.wakeID == claim.dispatchID.autoWakeID && $0.phase == .preparingDispatch } == true
-        if agentSessionLinkPromptClaimStore.isPending(claim),
-           !qualifies && claim.routineQuietMode != nil || qualifies && claim.routineQuietMode == nil && mayUpgrade
-        {
-            finalized = agentSessionLinkPromptClaimOutcome(for: session, dispatchID: claim.dispatchID, routineQuietMode: qualifies ? provider.quietMode : nil).claim
+        let isPending = agentSessionLinkPromptClaimStore.isPending(claim)
+        if isPending, let offer = proveQuietOffer(session, attempt: attempt, owner: owner, provider: provider) {
+            var result = proof
+            result.quietOffer = offer
+            return result
         }
-        // Adding the hint cannot select different debt or membership from the reserved batch.
-        // If its budget would change that receipt, keep the ordinary rendering instead.
-        if finalized?.routineQuietMode != nil,
-           finalized?.passive != claim.passive || finalized?.membership != claim.membership
-        {
-            finalized = agentSessionLinkPromptClaimOutcome(for: session, dispatchID: claim.dispatchID, routineQuietMode: nil).claim
-        }
-        if var current = session.oversight.pendingAutoWake,
-           current.wakeID == claim.dispatchID.autoWakeID, current.phase == .preparingDispatch,
-           current.routineQuietCandidate
-        {
-            current.routineQuietCandidate = false
-            session.oversight.pendingAutoWake = current
-        }
-        if !supportHolds || claim.routineQuietMode != nil && finalized?.routineQuietMode != claim.routineQuietMode {
-            session.quietLedger.noteOccurrence(owner: owner, reason: .proof)
-        }
-        var result = proof.replacingClaim(finalized)
-        if qualifies { result.quietOffer = offer }
-        return result
+        // Withdraw the instruction, keep the update, and let the turn end as ordinary work.
+        session.quietLedger.noteOccurrence(owner: owner, reason: .proof)
+        guard isPending else { return proof }
+        return proof.replacingClaim(
+            agentSessionLinkPromptClaimOutcome(for: session, dispatchID: claim.dispatchID, routineQuietMode: nil).claim
+        )
     }
 
     private func proveQuietOffer(
         _ session: TabSession, attempt: AgentSessionLinkAutoWakeAttempt, owner: AgentRunOwnership,
         provider: AgentSessionLinkPromptProviderContext
-    ) async -> AgentSessionLinkProviderInputRelease.QuietOffer? {
-        let endpoint = attempt.observerEndpoint
-        guard attempt.phase == .preparingDispatch, let projection = agentSessionLinkRunCatalogProjectionByEndpoint[endpoint],
-              let route = projection.routeToken, route.observerEndpoint == endpoint,
-              quietModeIsCurrent(for: session, provider: provider) else { return nil }
-        let revision = projection.projectionRevision
+    ) -> AgentSessionLinkProviderInputRelease.QuietOffer? {
+        guard session.oversight.pendingAutoWake?.phase == .preparingDispatch, let runID = session.runID else { return nil }
         let offer = AgentSessionLinkProviderInputRelease.QuietOffer(
             wakeID: attempt.wakeID, owner: owner, producer: attempt.periodicProducerDispatchID,
-            runID: route.runID, connectionID: route.connectionID, provider: provider, endpoint: endpoint,
-            catalogIsCurrent: { [weak self] in
-                guard let current = self?.agentSessionLinkRunCatalogProjectionByEndpoint[endpoint] else { return false }
-                return current.routeToken == route && (current.projectionRevision == revision || current.upgradedFromDeferredRevision == revision)
-            }
+            runID: runID, provider: provider, endpoint: attempt.observerEndpoint
         )
-        guard await ServerNetworkManager.shared.hasCurrentReturnedTool(
-            Self.selfNoopCatalogDefinition, routeToken: route, projectionRevision: revision
-        ), session.oversight.pendingAutoWake?.phase == .preparingDispatch,
-        quietOfferIsCurrent(offer, for: session) else { return nil }
-        return offer
+        return quietOfferIsCurrent(offer, for: session) ? offer : nil
     }
 
     private func quietOfferIsCurrent(_ offer: AgentSessionLinkProviderInputRelease.QuietOffer, for session: TabSession) -> Bool {
@@ -1256,7 +1195,7 @@ extension AgentSessionLinkExecutionRuntime {
               attempt.periodicProducerDispatchID == offer.producer, attempt.isPeriodic == (offer.producer != nil),
               session.isCurrentRunAttemptForCurrentBinding(offer.owner, expectedRunID: offer.runID),
               session.quietLedger.provider(owner: offer.owner) == offer.provider,
-              offer.catalogIsCurrent(), quietModeIsCurrent(for: session, provider: offer.provider)
+              quietModeIsCurrent(for: session, provider: offer.provider)
         else { return false }
         if attempt.isPeriodic || (offer.provider == .antigravity && attempt.phase == .preparingDispatch) {
             return !session.hasOwnPendingQuietInteraction
@@ -1329,7 +1268,7 @@ extension AgentSessionLinkExecutionRuntime {
         }
         agentSessionLinkReconcileReleasedWakeMessages(for: session, dispatchID: dispatchID, finalized: finalized, released: released)
         // Callers retain their transport fences around proof. Synchronous handoff may only
-        // remove qualification, including qualification first gained by this proof.
+        // remove qualification.
         if finalized?.routineQuietMode != nil, released.claim?.routineQuietMode != finalized?.routineQuietMode,
            let owner = proof.quietOffer?.owner, session.isCurrentRunAttemptForCurrentBinding(owner)
         {
@@ -1352,26 +1291,15 @@ extension AgentSessionLinkExecutionRuntime {
                 session.noteAcceptedTaskInput()
             }
         }
-        if let offer, offer.provider == .antigravity, released.routineQuietMode != nil {
-            session.quietLedger.bindACPCatalogRoute(
-                owner: offer.owner, wakeID: offer.wakeID, runID: offer.runID, endpoint: offer.endpoint, connectionID: offer.connectionID
-            )
-        }
         if let attempt, attempt.phase == .dispatching, !attempt.isManual,
            attempt.wakeID == effectiveReleaseID.autoWakeID
         {
-            let projection = agentSessionLinkRunCatalogProjectionByEndpoint[attempt.observerEndpoint]
-            let definition: AgentSessionLinkReturnedDefinition = if let matches = projection?.returnedSelfNoop {
-                matches.isEmpty ? .absent : matches.count != 1 ? .ambiguous
-                    : matches[0] == Self.selfNoopCatalogDefinition ? .exact : .different
-            } else { .unknown }
             let outcome: AgentSessionLinkQuietReleaseOutcome = if released.mustAbortDispatch { .aborted }
             else if released.routineQuietMode != nil { .instructed }
             else if proof.quietOffer == nil { .unqualified }
-            else if !attempt.isPeriodic, finalized?.routineQuietMode == nil { .omitted }
             else if offer == nil { .withdrawn }
             else { .omitted }
-            catalogDiagnosticsSink.record(.quietQualification(periodic: attempt.isPeriodic, definition: definition, outcome: outcome))
+            catalogDiagnosticsSink.record(.quietQualification(periodic: attempt.isPeriodic, outcome: outcome))
         }
         // An auto-wake can own the claim even when the delivery is an MCP tool result.
         guard !isInstructionResult, !released.mustAbortDispatch else { return released }

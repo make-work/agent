@@ -1090,39 +1090,39 @@ Accepted work, attention, interaction, recovery, incomplete evidence, or a queue
 keeps the turn ordinary. Manual wakes, natural turns, waiting continuations, control commands,
 watchdog completion and replay onto a new owner remain ordinary.
 
-Antigravity uses `self_noop` when the current client has received the authorized tool definition,
-and delivers an ordinary wake without a fallback protocol otherwise. Its instruction—`This replaces
-earlier routine wake instructions. If no action or reply is needed, call self_noop once, then reply
-briefly.`—uses only space left after selecting the owed lane batch, and a periodic wake can
-carry it without a lane claim. The provider must start idle and finish with `end_turn` and a known
-empty tool inventory. The ACP controller tracks open tools across warm prompts and load replay;
-uncertainty lasts until a fresh session. Certification proves one independent no-argument `self_noop`
-declaration across both the host stream (one provisional empty raw request before refusal, one
-accepted body, and one exact tracker call/result on the bound catalog route) and the pre-normalization
-ACP native stream (one qualified start, optional progress transitions on the same raw ID bytes, and
-one completed finish) in either arrival order, bound to one indexed transcript row without heuristic
-fallback. Any other host or native tool activity, any leading nonempty assistant text (including
-whitespace) before the declaration, or any dropped/malformed update vetoes immediately; closing
-assistant text after the declaration is allowed and locally omitted on certification. Valid
-candidates stage hidden locally and unveil immediately on veto across active and detached viewers
-without requiring a source edit. The canonical transcript retains the declaration and closing text.
+Antigravity, Claude Code and Codex share one rule. A qualified wake carries
+`Nothing needed? Reply only [rp:noop], without tools.` in the dispatch's lane guidance, within the
+existing 24 KiB budget and deterministic subset selection. The turn is quiet only when the whole reply is the exact token
+`[rp:noop]` and nothing else happened. ASCII whitespace is allowed around the token, never inside it.
+The token has no meaning outside a qualified routine wake or periodic Keep-alive.
 
-The prompt owner rechecks the captured provider, attempt, local opt-out, returned catalog offer, and
-rendered attention at handoff. Claude Code and Codex require one accepted same-run `self_noop`
-declaration with its successful, identity-correlated result; leading assistant output remains
-ordinary while closing text after the declaration is allowed. Current route authorization remains
-required for all three providers. The returned offer keeps its original routing-generation token. It
-can survive a generation renewal, unrelated registry and link revisions, or a verified warm
-Antigravity deferred-transport handoff on the same client socket when `self_noop` retains its
-original scoped registration, identical client-shaped definition, unchanged list receipt, and live
-outbound consent (never synthesizing family readiness). The manager checks the exact client and
-endpoint, the advertisement and connection policy revisions, and the captured and current consent
-expiries. Invalidated evidence requires a fresh returned list.
+Everything else leaves an ordinary, visible turn:
 
-Qualification may upgrade only before acquisition and may still be removed until release. Proof
-requires one matching returned definition before dispatch. Claude Code receives `Nothing needed? Call self_noop, then reply briefly.` and Codex
-receives `Nothing needed? Call self_noop.` in the dispatch's lane guidance within the existing 24 KiB
-budget and deterministic subset selection. The reserved receipt still governs delivery.
+- any tool request, including a refused, unknown or hidden tool. `ServerNetworkManager` reports each
+  request for the run before admission, and the provider stream reports its own tool events;
+- any other text, a repeated token, an empty reply, or streamed text that a later message replaces.
+  Text the transcript drops still counts;
+- a question, approval, error, stop, attachment, human message or second provider input; and
+- an event the provider adapter does not recognise.
+
+The first such event is sticky for the attempt. A matching reply stays hidden locally while it streams
+and appears at the first byte that does not match. Before sealing, the barrier waits for the run's
+queued host tool observations; a missing or replaced tool tracker never certifies. The seal then
+requires the attempt's complete, contiguous source rows to hold only reasoning, this wake's own marker
+and assistant text spelling the token. A `QuietWake` log line names the first veto.
+
+Antigravity has two further conditions: the turn starts with a known empty tool inventory, and it
+finishes with `end_turn`. The ACP controller tracks open tools across warm prompts and load replay, and
+uncertainty lasts until a fresh session. Usage, session-info and other known telemetry updates are
+neutral, with or without `_meta`; an update that carries a tool field or cannot be normalized vetoes.
+
+The quiet decision is made when an idle lane batch is first reserved. The prompt owner rechecks the
+provider, attempt, local opt-out and rendered attention at handoff, plus pending interactions for
+Antigravity and periodic Keep-alive. The seal checks pending interactions for every provider. A recheck
+or a rebuilt batch can withdraw the instruction but never add it, and the owed update is still delivered.
+The rule depends on no tool advertisement, so a reconnect or warm transport handoff does not affect it.
+The reserved receipt still governs delivery.
+
 Peer `latest_assistant_preview` reads a mutation-maintained index over live full-detail rows that
 excludes active quiet display candidates and validly certified quiet assistant rows (including
 persisted legacy stamps with valid local carriers) while exposing revoked, malformed, and ordinary
@@ -1807,9 +1807,9 @@ does not converge.
 
 Quiet work is omitted only from local transcript presentation. Canonical items and structured audit,
 Read (including link reads and MCP logs/handoff), replay/save/export, previews and completion
-notifications remain intact. Tool-based provisional candidates are staged before local
-grouping, so their marker, reasoning, declaration card and closing text do not flash. An ordinary veto
-or failed certification releases the actual ordinary work. Provisional staging never mints saved proof.
+notifications remain intact. Provisional candidates are staged before local grouping, so their
+marker, reasoning and closing token do not flash. An ordinary veto or failed certification releases the
+actual ordinary work. Provisional staging never mints saved proof.
 The UI synchronization owner prepares one derived presentation keyed by exact session/binding,
 base presentation revision and internal display-mask revision. Getters never rebuild it. Every
 archive install/reset invalidates it; unchanged reads reuse the same archived array buffer.

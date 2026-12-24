@@ -352,7 +352,7 @@ final class AgentSessionLinkHeadlessRunnerPromptAdapterTests: XCTestCase {
                 linkSetRevision: 1, isEnabled: true, isDeliverable: true, entries: [],
                 unacknowledgedOverflowCount: 1, overflowProduced: 1
             )
-            let hint = "Nothing needed? Call self_noop, then reply briefly."
+            let hint = "Nothing needed? Reply only [rp:noop], without tools."
             var sawFrozenHint = false
             harness.beforeProviderInputProof = {
                 let frozen = harness.claimStore.pendingClaim(dispatchID: .autoWake(wakeID: wakeID), observerSessionID: harness.observerSessionID)

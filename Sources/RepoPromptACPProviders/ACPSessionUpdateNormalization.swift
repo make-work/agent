@@ -10,15 +10,11 @@ package enum ACPRuntimeEventParsing {
             return true
         }
         if let block = value as? [String: Any] {
-            return block.count == 2 && block["type"] as? String == "text" && block["text"] is String
+            return block["type"] as? String == "text" && block["text"] is String
+                && block.keys.allSatisfy { ["type", "text", "_meta"].contains($0) }
         }
-        if let blocks = value as? [Any], !blocks.isEmpty {
-            return blocks.allSatisfy { block in
-                guard let text = block as? [String: Any] else { return false }
-                return text.count == 2 && text["type"] as? String == "text" && text["text"] is String
-            }
-        }
-        return false
+        guard let blocks = value as? [Any], !blocks.isEmpty else { return false }
+        return blocks.allSatisfy { $0 is [String: Any] && isCompleteTextContent($0) }
     }
 
     package static func extractContentText(from value: Any?) -> String? {

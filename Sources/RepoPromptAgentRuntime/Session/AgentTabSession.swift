@@ -2213,10 +2213,6 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
     #if DEBUG
         package var test_beforeQuietMetadataSeal: (() -> Void)?
         package var test_observeQuietSealEligibility: ((Bool) -> Void)?
-        package var test_flushQuietToolObservations: (@MainActor () async -> Bool)?
-        package var test_quietToolObservationsAreComplete: @MainActor () -> Bool = { true }
-        package var test_quietDeclarationMembership: ((AIStreamResult) -> Bool)?
-        package var test_codexQuietDeclarationMembership: ((CodexMCPToolIdentity) -> Bool)?
         /// Actual member validation/write visits; excludes source-boundary lookup and array CoW.
         package var test_quietMetadataVisitedItems = 0
     #endif

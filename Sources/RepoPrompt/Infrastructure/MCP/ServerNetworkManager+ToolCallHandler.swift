@@ -24,11 +24,11 @@ private let log = mcpConnectionManagerLog
 
 extension ServerNetworkManager {
     /// A refused request may never produce a tool card. Capture the current run's
-    /// observers and enqueue the raw classification without suspending on this actor.
-    private func observeToolRequest(_ kind: AgentHostRawToolRequestKind, connectionID: UUID) {
+    /// observers and notify them without suspending on this actor.
+    private func observeToolRequest(connectionID: UUID) {
         guard let runID = runIDByConnectionID[connectionID], let observers = toolEventObservers[runID] else { return }
         for observer in observers.values {
-            observer.onRawHostRequest?(kind)
+            observer.onRawHostRequest?()
         }
     }
 
@@ -36,7 +36,7 @@ extension ServerNetworkManager {
         _ params: CallTool.Parameters,
         connectionID: UUID
     ) async -> CallTool.Result {
-        await observeToolRequest(AgentHostRawToolRequestKind(params), connectionID: connectionID)
+        await observeToolRequest(connectionID: connectionID)
         let originalName = params.name
         let toolName = Self.canonicalToolName(for: originalName)
         connectionLog("tools/call received original=\(originalName) canonical=\(toolName) connection=\(connectionID)")
@@ -440,7 +440,6 @@ extension ServerNetworkManager {
                 toolName == MCPWindowToolName.agentSessionLink
                     || toolName == MCPWindowToolName.becomeOverseer
                     || toolName == MCPWindowToolName.sessionAdmin
-                    || toolName == MCPWindowToolName.selfNoop
                     || toolName == MCPWindowToolName.selfConfigureWake
             )
                 ? await liveSessionLinkGrantSnapshot(connectionID: connectionID, modelOnly: isMemoryOnlyModelCall)
@@ -536,7 +535,6 @@ extension ServerNetworkManager {
                 toolName == MCPWindowToolName.agentSessionLink
                     || toolName == MCPWindowToolName.becomeOverseer
                     || toolName == MCPWindowToolName.sessionAdmin
-                    || toolName == MCPWindowToolName.selfNoop
                     || toolName == MCPWindowToolName.selfConfigureWake
             )
                 ? await liveSessionLinkGrantSnapshot(connectionID: connectionID, modelOnly: isMemoryOnlyModelCall)

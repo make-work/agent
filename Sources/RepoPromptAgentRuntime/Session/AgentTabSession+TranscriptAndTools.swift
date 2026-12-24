@@ -580,7 +580,7 @@ package extension AgentTabSession {
             payloadUpdate: payloadUpdate,
             localInputIdentity: localInputIdentity,
             diagnosticContext: "setItemsSilently reason=\(reason.rawValue)",
-            preservesQuietRange: reason == .retentionCompaction && retentionPreservesQuietDeclaration(in: items),
+            preservesQuietRange: reason == .retentionCompaction && retentionPreservesQuietRange(in: items),
             preservesQuietCertificates: reason == .persistedSessionHydration || reason == .routeActivation || reason == .retentionCompaction
         )
         pendingSourceItemsMutationSummary = nil
@@ -590,32 +590,10 @@ package extension AgentTabSession {
         derivedTranscriptRefreshTask = nil
     }
 
-    private func retentionPreservesQuietDeclaration(in replacement: [AgentChatItem]) -> Bool {
+    /// Retention may trim older rows, but the current attempt's rows must come through unchanged.
+    private func retentionPreservesQuietRange(in replacement: [AgentChatItem]) -> Bool {
         guard let owner = activeRunOwnership, let start = quietLedger.candidateStartKey(owner: owner) else { return false }
-        let before = quietSourceSuffix(in: items, startKey: start)
-        let after = quietSourceSuffix(in: replacement, startKey: start)
-        guard before.count == after.count else { return false }
-        // Retention can trim older rows while ACP is still awaiting the marker receipt.
-        let acp = quietLedger.provider(owner: owner) == .antigravity
-        var compactedDeclaration = false
-        let preservesMembership = zip(before, after).allSatisfy { previous, current in
-            if previous == current { return true }
-            // The declaration was proved at ingress. Summary retention must not erase that
-            // proof, but it cannot change the invocation, outcome, or source membership.
-            guard !acp || previous.id == quietLedger.acpRow(owner: owner)?.id,
-                  previous.kind == .toolResult, previous.toolName == MCPWindowToolName.selfNoop,
-                  previous.toolIsError != true, previous.toolResultJSON != nil,
-                  let sanitized = AgentToolResultPersistencePolicy.sanitizedToolResult(for: previous),
-                  sanitized.shouldRetainEphemeralRawPayload, sanitized.resultJSON != nil,
-                  sanitized.toolIsError == previous.toolIsError else { return false }
-            var expected = previous
-            expected.text = sanitized.text
-            expected.toolResultJSON = sanitized.resultJSON
-            guard expected == current else { return false }
-            compactedDeclaration = true
-            return true
-        }
-        return preservesMembership && (acp || compactedDeclaration)
+        return quietSourceSuffix(in: items, startKey: start).elementsEqual(quietSourceSuffix(in: replacement, startKey: start))
     }
 
     @discardableResult

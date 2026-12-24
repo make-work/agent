@@ -56,24 +56,19 @@ package enum AgentSessionLinkProviderInputRelease {
         package let owner: AgentRunOwnership
         package let producer: AgentSessionLinkPromptDispatchID?
         package let runID: UUID
-        package let connectionID: UUID
         package let provider: AgentSessionLinkPromptProviderContext
         package let endpoint: DomainAgentSessionLinkEndpointIdentity
-        package let catalogIsCurrent: AgentDispatchCondition
 
         package init(
-            wakeID: UUID, owner: AgentRunOwnership, producer: AgentSessionLinkPromptDispatchID?, runID: UUID, connectionID: UUID,
-            provider: AgentSessionLinkPromptProviderContext, endpoint: DomainAgentSessionLinkEndpointIdentity,
-            catalogIsCurrent: @escaping AgentDispatchCondition
+            wakeID: UUID, owner: AgentRunOwnership, producer: AgentSessionLinkPromptDispatchID?, runID: UUID,
+            provider: AgentSessionLinkPromptProviderContext, endpoint: DomainAgentSessionLinkEndpointIdentity
         ) {
             self.wakeID = wakeID
             self.owner = owner
             self.producer = producer
             self.runID = runID
-            self.connectionID = connectionID
             self.provider = provider
             self.endpoint = endpoint
-            self.catalogIsCurrent = catalogIsCurrent
         }
     }
 

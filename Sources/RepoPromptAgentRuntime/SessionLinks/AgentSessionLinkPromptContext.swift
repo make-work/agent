@@ -244,8 +244,33 @@ package struct AgentSessionLinkPromptEpochToken: Hashable {
     }
 }
 
+/// How a provider closes a routine wake that needs nothing. The reply is exactly `token`, with no
+/// tool call; anything else is an ordinary, visible turn.
 package enum AgentQuietCheckInMode: Hashable {
-    case selfNoopTool
+    case exactToken
+
+    package static let token = "[rp:noop]"
+    package static let tokenBytes = Array(token.utf8)
+
+    /// Advances an exact byte match, allowing ASCII whitespace only outside the token.
+    /// Returns nil at the first byte that cannot belong.
+    package static func matchedTokenBytes(_ matched: Int, appending text: String) -> Int? {
+        var matched = matched
+        for byte in text.utf8 {
+            if matched < tokenBytes.count, byte == tokenBytes[matched] {
+                matched += 1
+            } else if matched != 0, matched != tokenBytes.count {
+                return nil
+            } else if ![32, 9, 13, 10].contains(byte) {
+                return nil
+            }
+        }
+        return matched
+    }
+
+    package static func isExactToken(_ text: String) -> Bool {
+        matchedTokenBytes(0, appending: text) == tokenBytes.count
+    }
 }
 
 /// Exhaustive, nonlocalized identity of the **provider context** a supplement is rendered for.
@@ -259,7 +284,7 @@ package enum AgentQuietCheckInMode: Hashable {
 package enum AgentSessionLinkPromptProviderContext: String, Hashable, CaseIterable {
     package var quietMode: AgentQuietCheckInMode? {
         switch self {
-        case .antigravity, .claudeCode, .codexExec: .selfNoopTool
+        case .antigravity, .claudeCode, .codexExec: .exactToken
         // Devin remains unsupported until its raw negative-evidence qualification closes.
         case .unselected, .claudeCodeGLM, .kimiCode, .customClaudeCompatible, .openCode, .cursor, .grokBuild, .devin: nil
         }

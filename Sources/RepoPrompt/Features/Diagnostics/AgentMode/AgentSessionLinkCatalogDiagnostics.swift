@@ -188,15 +188,13 @@ enum AgentSessionLinkCatalogDiagnostics {
         ))
     }
 
-    typealias ReturnedDefinition = AgentSessionLinkReturnedDefinition
-
     /// One bounded record at an attempt's final qualification; never input to the decision.
     @discardableResult
     static func quietQualification(
-        periodic: Bool, definition: ReturnedDefinition, outcome: AgentSessionLinkQuietReleaseOutcome
+        periodic: Bool, outcome: AgentSessionLinkQuietReleaseOutcome
     ) -> Bool {
         guard logHandle.isEnabled(type: .default) else { return false }
-        logger.notice("event=quiet-qualification periodic=\(periodic, privacy: .public) definition=\(definition.rawValue, privacy: .public) outcome=\(outcome.rawValue, privacy: .public)")
+        logger.notice("event=quiet-qualification periodic=\(periodic, privacy: .public) outcome=\(outcome.rawValue, privacy: .public)")
         return true
     }
 
@@ -259,8 +257,8 @@ struct AppAgentSessionLinkCatalogEventSink: AgentSessionLinkCatalogEventSink {
             AgentSessionLinkCatalogDiagnostics.repairTransition(runID: runID, tabID: tabID, outcome: outcome)
         case let .toolCallReceived(runID, tabID, connectionID):
             AgentSessionLinkCatalogDiagnostics.toolCallReceived(runID: runID, tabID: tabID, connectionID: connectionID)
-        case let .quietQualification(periodic, definition, outcome):
-            AgentSessionLinkCatalogDiagnostics.quietQualification(periodic: periodic, definition: definition, outcome: outcome)
+        case let .quietQualification(periodic, outcome):
+            AgentSessionLinkCatalogDiagnostics.quietQualification(periodic: periodic, outcome: outcome)
         }
     }
 }

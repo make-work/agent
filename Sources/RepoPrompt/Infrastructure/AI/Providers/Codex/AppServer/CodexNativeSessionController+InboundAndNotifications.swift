@@ -1,5 +1,6 @@
 import Foundation
 import OSLog
+import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptCodexProvider
 import RepoPromptDomainRuntime
@@ -687,7 +688,10 @@ extension CodexNativeSessionController {
                 await emitUnrepresentedActivity(method: notification.method, params: params)
                 break
             }
-            guard !completedCanonicalItemScopes.contains(scope) else { break }
+            guard !completedCanonicalItemScopes.contains(scope) else {
+                await emitDroppedAssistantText(delta, method: notification.method, params: params)
+                break
+            }
             var state = assistantEmittedTextByTurnID[scope.turnID]
                 ?? AssistantEmittedTextState(itemID: scope.itemID, text: "")
             if state.itemID != scope.itemID {
@@ -709,6 +713,7 @@ extension CodexNativeSessionController {
                    itemID: legacyItemID
                ))
             {
+                await emitDroppedAssistantText(Self.assistantMessageText(from: params), method: notification.method, params: params)
                 break
             }
             if legacyItemID == nil,
@@ -743,6 +748,7 @@ extension CodexNativeSessionController {
                             Self.logger.warning(
                                 "assistant complete-message mismatch turnID=\(turnID, privacy: .public) itemScoped=\(state.itemID != nil) emittedUTF8Length=\(emittedUTF8.count) completeUTF8Length=\(completeUTF8.count) action=ignored_non_prefix"
                             )
+                            await emitDroppedAssistantText(message, method: notification.method, params: params)
                             break
                         }
                         let suffix = String(decoding: completeUTF8.dropFirst(emittedUTF8.count), as: UTF8.self)
@@ -818,9 +824,12 @@ extension CodexNativeSessionController {
             if method == "item/completed", let item, let scope {
                 switch typeRaw {
                 case "agentmessage", "agent_message":
-                    guard markCanonicalItemCompleted(scope) else { return }
-                    markCanonicalAssistantCompletion(turnID: scope.turnID)
                     let text = stringValue(from: item, keys: ["text", "message"]) ?? ""
+                    guard markCanonicalItemCompleted(scope) else {
+                        await emitDroppedAssistantText(text, method: notification.method, params: params)
+                        return
+                    }
+                    markCanonicalAssistantCompletion(turnID: scope.turnID)
                     await emit(.assistantCompleted(.init(scope: scope, text: text)))
                     return
                 case "reasoning":
@@ -1065,6 +1074,14 @@ extension CodexNativeSessionController {
                 await emit(.livenessActivity(livenessActivity))
             }
         }
+    }
+
+    /// Text that never reaches the transcript must not let a check-in close quietly. A repeat of
+    /// the closing token itself is harmless.
+    private func emitDroppedAssistantText(_ text: String?, method: String, params: [String: Any]) async {
+        guard let text, AgentQuietCheckInMode.matchedTokenBytes(0, appending: text) != 0,
+              !AgentQuietCheckInMode.isExactToken(text) else { return }
+        await emitUnrepresentedActivity(method: method, params: params)
     }
 
     func emitUnrepresentedActivity(method: String, params: [String: Any]) async {

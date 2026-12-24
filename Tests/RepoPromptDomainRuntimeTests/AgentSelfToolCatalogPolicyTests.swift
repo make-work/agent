@@ -4,19 +4,13 @@ import MCP
 import XCTest
 
 final class AgentSelfToolCatalogPolicyTests: XCTestCase {
-    func testRawHostRequestRequiresExactSelfNoopAndNoArguments() throws {
-        func kind(_ json: String) throws -> AgentHostRawToolRequestKind {
-            try AgentHostRawToolRequestKind(JSONDecoder().decode(CallTool.Parameters.self, from: Data(json.utf8)))
-        }
-        XCTAssertEqual(try kind(#"{"name":"self_noop"}"#), .provisionalEmptySelfNoop)
-        XCTAssertEqual(try kind(#"{"name":"self_noop","arguments":{}}"#), .provisionalEmptySelfNoop)
-        for other in [
-            #"{"name":"self_noop","arguments":{"toolSummary":"metadata"}}"#,
-            #"{"name":"self_noop","arguments":{"extra":null}}"#,
-            #"{"name":"mcp_RepoPromptCE_self_noop"}"#, #"{"name":"self_noop "}"#,
-            #"{"name":"SELF_NOOP"}"#, #"{"name":"unknown_quiet_probe"}"#
-        ] {
-            XCTAssertEqual(try kind(other), .other)
+    /// Quiet check-ins need no tool. Nothing may advertise the retired one, on any surface.
+    func testNoCatalogDefinesTheRetiredQuietCheckInTool() {
+        let name = "self_noop"
+        XCTAssertNil(MCPDomainCanonicalToolDefinitions.definition(named: name))
+        XCTAssertNil(MCPDomainToolCatalog.entry(named: name))
+        for profile in MCPClientToolPolicyProfile.allCases {
+            XCTAssertFalse(MCPClientToolPolicyCatalog.resolvedToolNames(for: profile).contains(name), profile.rawValue)
         }
     }
 
