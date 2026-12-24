@@ -332,7 +332,7 @@ extension AgentRunHostAdmission {
             case .queuedInterrupt: return route == .claudeInterrupt ? .queuedClaudeInterrupt : .queuedACPInterrupt
             default: return .dispatchedCodexTurn
             }
-        case let .notAccepted(message), let .unconfirmed(message):
+        case let .notAccepted(message, _), let .unconfirmed(message):
             throw MCPError.invalidParams(message)
         }
     }

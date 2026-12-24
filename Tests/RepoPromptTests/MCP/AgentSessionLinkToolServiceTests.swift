@@ -4347,6 +4347,28 @@ final class AgentSessionLinkToolServiceTests: XCTestCase {
         XCTAssertNotNil(payload["accepted_at"])
     }
 
+    func testSteerQueuedForTheNextTurnIsNotReportedAsDelivered() {
+        let receipt = DomainAgentSessionLinkSendReceipt(
+            targetSessionID: UUID(), targetItemID: UUID().uuidString, acceptedAt: Date(timeIntervalSince1970: 1000),
+            deliveryState: .queuedFollowUp, resultingRunState: "running", duplicate: false
+        )
+        let payload = AgentSessionLinkResponseRenderer.sendReceiptValue(receipt).objectValue
+        XCTAssertEqual(payload?["result"], .string("queued"))
+        XCTAssertEqual(payload?["delivery_state"], .string("queued_follow_up"))
+    }
+
+    func testSteerRefusedForAnUnreadableImageSaysWhyAndWhenToRetry() throws {
+        let payload = try XCTUnwrap(AgentSessionLinkResponseRenderer.sendBlockedValue(
+            .steerImageUnreadable, targetSessionID: UUID()
+        ).objectValue)
+        XCTAssertEqual(payload["result"], .string("steer_image_unreadable"))
+        XCTAssertEqual(payload["delivered"], .bool(false))
+        XCTAssertEqual(payload["retryable"], .bool(true))
+        let detail = try XCTUnwrap(payload["detail"]?.stringValue)
+        XCTAssertTrue(detail.contains("image in the running prompt"))
+        XCTAssertTrue(detail.contains("once that turn ends"))
+    }
+
     func testBlockedAndRejectedSendsReportRetryabilityWithoutDelivering() {
         let sessionID = UUID()
         guard case let .object(busy) = AgentSessionLinkResponseRenderer.sendBlockedValue(

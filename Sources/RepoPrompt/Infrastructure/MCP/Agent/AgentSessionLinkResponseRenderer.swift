@@ -463,8 +463,13 @@ enum AgentSessionLinkResponseRenderer {
 
     /// Stable delivery receipt. Identical for a duplicate retry except for `duplicate: true`.
     static func sendReceiptValue(_ receipt: DomainAgentSessionLinkSendReceipt) -> Value {
-        .object([
-            "result": .string(receipt.deliveryState == .providerPromptWritten ? "submitted" : "delivered"),
+        let result = switch receipt.deliveryState {
+        case .providerPromptWritten: "submitted"
+        case .queuedFollowUp: "queued"
+        default: "delivered"
+        }
+        return .object([
+            "result": .string(result),
             "session_id": .string(receipt.targetSessionID.uuidString),
             "target_session_id": .string(receipt.targetSessionID.uuidString),
             "target_item_id": .string(receipt.targetItemID),
@@ -552,7 +557,7 @@ enum AgentSessionLinkResponseRenderer {
              .targetLoading, .targetRestoreUnavailable, .targetCreationIncomplete, .targetSubscriptionReadOnly,
              .targetNotIdle, .shuttingDown, .notSupported,
              .noProviderSession, .managementRevoked, .targetAwaitingInteraction, .targetBusy, .targetStopped,
-             .steerUnavailable, .steerNotAccepted, .steerUnconfirmed,
+             .steerUnavailable, .steerNotAccepted, .steerImageUnreadable, .steerUnconfirmed,
              .providerSwitchUnconfirmed, .providerHandoverDoesNotFit, .providerHandoverNeedsReview,
              .turnBudgetExhausted, .turnBudgetUnavailable:
             failure.message

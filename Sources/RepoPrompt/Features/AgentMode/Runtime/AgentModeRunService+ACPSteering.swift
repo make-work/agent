@@ -381,7 +381,12 @@ extension AgentModeRunService {
                         && hooks.queuedWorkRecovery.isCurrentSessionBinding(session, flushStopFence)
                     // A definite content refusal cannot become a warm follow-up with the same input.
                     guard !contentRefused, flushIsCurrent else {
-                        withdrawManagedACPSteering(steeringBatch, session: session, stopFence: flushStopFence)
+                        // The running prompt already sent its images, so the provider takes them and only a read can fail.
+                        let imageUnreadable = contentRefused && interruptedIntents.flatMap(\.attachments).contains { $0.kind == .image }
+                        withdrawManagedACPSteering(
+                            steeringBatch, session: session, stopFence: flushStopFence,
+                            failure: imageUnreadable ? .steerImageUnreadable : .steerNotAccepted
+                        )
                         restoreLocalACPSteeringDrafts(
                             steeringBatch, tabID: tabID, session: session, stopFence: flushStopFence,
                             removeUnsentRows: refusalMessage != nil
@@ -628,7 +633,8 @@ extension AgentModeRunService {
     func withdrawManagedACPSteering(
         _ instructions: [AgentTabSession.ACPSteeringInstruction],
         session: AgentTabSession,
-        stopFence: AgentRunStartStopFence? = nil
+        stopFence: AgentRunStartStopFence? = nil,
+        failure: AgentSessionLinkSendFailure = .steerNotAccepted
     ) {
         let mayMutateOriginalBinding = stopFence.map {
             hooks.queuedWorkRecovery.isCurrentSessionBinding(session, $0)
@@ -645,7 +651,11 @@ extension AgentModeRunService {
             if instruction.runtimeInputAdmission?.ownsCleanup() == false {
                 managed.sink.resolve(.unconfirmed(message: "The originating ACP writer changed before input settlement."))
             } else {
-                managed.sink.resolve(.notAccepted(message: "The ACP steer was withdrawn before the provider accepted it."))
+                managed.sink.resolve(.notAccepted(
+                    message: failure == .steerNotAccepted
+                        ? "The ACP steer was withdrawn before the provider accepted it." : failure.message,
+                    failure: failure
+                ))
             }
         }
         if removedRow {

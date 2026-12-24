@@ -352,6 +352,7 @@ extension AgentModeViewModel {
                 case .queuedInterrupt: return route == .claudeInterrupt ? .queuedClaudeInterrupt : .queuedACPInterrupt
                 default: return .dispatchedCodexTurn
                 }
+            case let .notAccepted(message, .steerImageUnreadable): throw MCPError.invalidParams(message)
             case .notAccepted: throw MCPError.invalidParams(Self.mcpResidentBusyError)
             case .unconfirmed: throw MCPError.invalidParams(Self.mcpResidentUnconfirmedError)
             }
