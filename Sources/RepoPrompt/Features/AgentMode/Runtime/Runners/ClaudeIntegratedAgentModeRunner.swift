@@ -850,6 +850,8 @@ final class ClaudeIntegratedAgentModeRunner {
                         guard isCurrent() else { return .stale }
                         return claudeCoordinator.claudeToolPermissionAdmission(for: session, appliedMode: appliedMode)
                     }) {
+                        // It never reaches the screen, so nothing else wakes a steer waiting for it.
+                        session.monitorObservationSignal.send(())
                         continue eventLoop
                     }
                     guard isCurrent() else { continue eventLoop }

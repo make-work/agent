@@ -6277,6 +6277,18 @@ actor MonitorFakeNativeController: NativeAgentRuntimeControlling, MCPRunRoutingC
         rejectBeforeWrite = enabled
     }
 
+    private var autoApproves = false
+
+    func setAutoApproves(_ enabled: Bool) {
+        autoApproves = enabled
+    }
+
+    func autoApproveAdmittedPermissionRequest(
+        id _: String, admission _: @MainActor @Sendable (String) -> NativeAgentRuntimePermissionAdmission
+    ) async -> Bool {
+        autoApproves
+    }
+
     private var interruptedTurnID: UUID?
 
     func setInterruptedTurnID(_ id: UUID) {

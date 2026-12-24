@@ -1001,7 +1001,7 @@ final class AgentModeRunService {
                     }
                     while ownsFlush(), isCurrentClaudeSteeringAttempt(session: session, runID: runID, runAttemptID: runAttemptID),
                           !session.supportsClaudeCooperativeSteeringForCurrentController,
-                          session.pendingApprovals.contains(where: { steering.approvalsWhenQueued?.contains($0.requestID) == false })
+                          dependencies.claudeCoordinator.hasApproval(newerThan: steering, session: session)
                     {
                         for await _ in session.monitorReadinessChangePublisher.values {
                             break

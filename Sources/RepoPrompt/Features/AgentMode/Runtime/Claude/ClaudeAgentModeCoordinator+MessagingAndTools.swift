@@ -1082,7 +1082,7 @@ extension ClaudeAgentModeCoordinator {
     }
 
     /// Whether an approval the sender had not seen is waiting, on screen or still in the event stream.
-    private func hasApproval(newerThan steering: AgentTabSession.ClaudeSteeringInstruction?, session: AgentTabSession) -> Bool {
+    func hasApproval(newerThan steering: AgentTabSession.ClaudeSteeringInstruction?, session: AgentTabSession) -> Bool {
         guard let seen = steering?.approvalsWhenQueued else { return false }
         let arriving = controllerListeners[session.tabID]?.pendingApprovalIDs ?? []
         return !seen.isSuperset(of: session.pendingApprovals.map(\.requestID) + arriving.map(AgentApprovalRequestID.claudeControl))

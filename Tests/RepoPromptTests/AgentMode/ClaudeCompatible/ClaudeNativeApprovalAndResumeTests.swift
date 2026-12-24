@@ -5331,6 +5331,49 @@ final class ClaudeNativeProviderTurnLifecycleTests: XCTestCase {
         }
     }
 
+    /// The run may not have read the approval yet. The steer must wait for it, not retry in a loop.
+    func testSteerWaitsWithoutRetryingForAnApprovalStillInTheStream() async throws {
+        for autoApproved in [false, true] {
+            let label = "auto-approved: \(autoApproved)"
+            let (h, session, controller, service) = try await startRunWithAnEarlySteer()
+            await controller.setAutoApproves(autoApproved)
+            let stream = try XCTUnwrap(h.host.claudeCoordinator.controllerListeners[session.tabID]?.subscription)
+            stream.beginInputHandoff()
+            let approval = lateApproval("unread-receipt")
+            await controller.emit(.approvalRequest(approval))
+            await until("the approval is in the stream") { stream.pendingApprovalIDs == ["unread-receipt"] }
+
+            session.isMCPInstructionDispatchInProgress = false
+            let flush = try await startFlushUntilTheSteerIsHeld(session: session, service: service)
+            var retries = 0
+            let changes = session.monitorObservationSignal.sink { _ in
+                if session.pendingClaudeSteeringInstructions.isEmpty { retries += 1 }
+            }
+            for _ in 0 ..< 500 {
+                await Task.yield()
+            }
+            changes.cancel()
+            XCTAssertEqual(retries, 0, label)
+            let sentWhileHeld = await controller.sentCount
+            XCTAssertEqual(sentWhileHeld, 1, "Only the first message has gone out; \(label)")
+
+            stream.endInputHandoff()
+            if !autoApproved {
+                await until("the approval is on screen") { session.pendingApproval?.id == approval.id }
+                let command = try XCTUnwrap(h.host.runtimeCommand(sessionID: XCTUnwrap(session.activeAgentSessionID)))
+                XCTAssertTrue(h.host.interactionRuntime.submitApprovalDecision(
+                    command: command, requestID: approval.id, decision: .accept
+                ))
+            }
+            await flush.task.value
+
+            let messages = await controller.sentMessages
+            XCTAssertEqual(messages.count { $0.contains("early steer") }, 1, label)
+            await service.cancelRun(tabID: session.tabID, session: session, completion: .terminalTeardownCompleted)
+            await h.host.claudeCoordinator.shutdownClaudeSession(session)
+        }
+    }
+
     func testStartThatBecomesASteerKeepsAnApprovalThatAppearedDuringAdoption() async throws {
         let (h, session, controller, _) = try await spyFixture(mcp: true)
         let service = h.host.test_initializeRunService(expectedPIDPolicyArmer: { _ in true })
