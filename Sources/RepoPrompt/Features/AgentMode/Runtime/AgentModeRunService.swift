@@ -149,6 +149,22 @@ final class AgentModeRunService {
                 dependencies.providerRuntimePermissionResolver(.antigravity, profile)
             }
         )
+        claudeRunner.onOpeningInputSettled = { [weak self] session, attemptID in
+            guard let self, let first = session.pendingClaudeSteeringInstructions.first else { return }
+            // Claim the turn before the runner can read its result; the flush itself starts later.
+            protectCurrentClaudeTurnForAcceptedSteeringIfNeeded(session: session, steeringID: first.id)
+            // An MCP dispatch in progress starts the flush for its own instruction.
+            guard !session.isMCPInstructionDispatchInProgress else { return }
+            Task { @MainActor [weak self, weak session] in
+                guard let self, let session else { return }
+                guard await !submitQueuedClaudeSteeringIfSupported(session: session) else { return }
+                // The turn ended without sending, so nothing else returns what was queued behind it.
+                restoreQueuedClaudeSteeringDrafts(
+                    tabID: session.tabID, session: session, strategy: .prependAlways,
+                    matching: { $0.targetRunAttemptID == attemptID }
+                )
+            }
+        }
         acpRunner.onACPSteeringAttemptReady = { [weak self] session in
             guard let self,
                   session.runState == .running,
@@ -731,6 +747,12 @@ final class AgentModeRunService {
 
         guard !session.pendingClaudeSteeringInstructions.isEmpty else { return false }
 
+        // A turn's own first message goes out before anything that steers it. The runner starts this
+        // flush as soon as that message is settled (`onOpeningInputSettled`).
+        if let openingAttemptID = session.claudeOpeningInputAttemptID, openingAttemptID == session.activeRunAttemptID {
+            return true
+        }
+
         guard let runID = session.runID,
               let ownership = session.activeRunOwnership else { return false }
         let runAttemptID = ownership.attemptID
@@ -916,7 +938,8 @@ final class AgentModeRunService {
                     attachments: [],
                     intent: .runAttempt(ownership: ownership, runID: runID),
                     // The active runner owns the current controller's event stream. Replacing it
-                    // here would strand the runner, so steering must keep failing closed.
+                    // here would strand the runner, so steering waits for a late route instead and
+                    // fails closed if it never arrives.
                     allowsCatalogRouteControllerRecovery: false,
                     cooperativeSteering: cooperativeSteering,
                     inputAttemptChanged: { inputWasAttempted = $0 },

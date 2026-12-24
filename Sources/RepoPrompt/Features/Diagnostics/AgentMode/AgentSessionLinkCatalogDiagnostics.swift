@@ -198,6 +198,34 @@ enum AgentSessionLinkCatalogDiagnostics {
         return true
     }
 
+    /// The first route check still failing when a send's bounded route wait ran out.
+    enum RouteGap: String {
+        case policy
+        case notConnected = "not-connected"
+        case connectionState = "connection-state"
+        case attemptMismatch = "attempt-mismatch"
+        case endpoint
+        /// Every check passes now, so the state changed after the wait ended.
+        case changed
+    }
+
+    /// One line per route wait that ran out; never input to the decision. Returns the logged line.
+    @discardableResult
+    static func routeUnavailable(
+        _ gap: RouteGap, isSteering: Bool, runID: UUID, tabID: UUID, waited: Duration
+    ) -> String {
+        let line = [
+            "event=route-unavailable",
+            "reason=\(gap.rawValue)",
+            "input=\(isSteering ? "steering" : "first-send")",
+            "run=\(hashedID(runID))",
+            "tab=\(hashedID(tabID))",
+            "waitedMs=\(Int(waited / .milliseconds(1)))"
+        ].joined(separator: " ")
+        logger.notice("\(line, privacy: .public)")
+        return line
+    }
+
     static func toolCallReceived(runID: UUID?, tabID: UUID?, connectionID: UUID) {
         emit(Record(
             event: .toolCallReceived,

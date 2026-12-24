@@ -563,14 +563,19 @@ failure still refuses or uses the existing bounded route recovery. Unknown, abse
 are not route failures and never trigger send-time controller recycling.
 
 The one permitted wait is on the route token itself, and only for a Claude controller the same send
-just launched (a fresh start after an app restart, or a recovery replacement): its `repoprompt-mcp`
-child may not yet have connected, passed the PID gate and admission, and committed the run mapping.
+just launched (a fresh start after an app restart, or a recovery replacement) or for steering a turn
+that is already running: the `repoprompt-mcp` child may not yet have connected, passed the PID gate and
+admission, and committed the run mapping.
 `ServerNetworkManager.awaitAuthoritativeRunCatalogRouteToken` re-runs the strict token query, waking
 on a per-run route-change pulse (route commit, run mapping, cleanup/revoke) with a short poll as
 backstop; it never consults catalogs or the weaker `MCPRoutingWaiter` routed flag. The wait is bounded
 (about 10 s per controller, 15 s per send), abandoned as soon as the send's intent or controller
-ownership is lost, and a timed-out wait recycles at most once. A reused controller with a missing
-route still recycles immediately, and steering still fails closed with no wait and no recycle. Every
+ownership is lost or the last outbound link is removed, and a timed-out wait recycles at most once. An
+ordinary turn on a reused controller with a missing route still recycles immediately. Steering never
+recycles: when its wait runs out it is refused and its text and files go back to the sender. A steer
+queued while the turn's own first message is still unsent stays in the existing steering queue until
+that message is settled, so it cannot overtake it. Each wait that runs out logs one `route-unavailable`
+line with a fixed reason code, steering or first send, hashed IDs and the time waited. Every
 route-recovery recycle re-arms the run's one-shot admission policy through the run's bootstrap lease
 (`MCPBootstrapLease.reinstallPolicyForReplacementProcess`), because the retired process's child
 consumed the original. When an initial run send is still refused (`[route:*]`, nothing dispatched),

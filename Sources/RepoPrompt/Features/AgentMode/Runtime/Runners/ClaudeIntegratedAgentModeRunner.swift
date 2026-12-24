@@ -26,6 +26,9 @@ final class ClaudeIntegratedAgentModeRunner {
     private let hooks: AgentModeRunService.Hooks
     private let terminalCommitBarrier: AgentRunTerminalCommitBarrier
     private let quotaService: ClaudeRunRateLimitTelemetryService
+    /// Host-owned callback, fired once per started attempt: after its first message is sent, or once a
+    /// start that sent nothing has been cleaned up.
+    var onOpeningInputSettled: (@MainActor (AgentTabSession, UUID) -> Void)?
 
     #if DEBUG
         private func reasoningDebug(_ message: @autoclosure () -> String) {
@@ -301,12 +304,23 @@ final class ClaudeIntegratedAgentModeRunner {
             : nil
         let queuedDelivery = startOutcome?.installQueuedClaudeDelivery()
         let allowsStartup = startOutcome?.allowsPostStartDispatch
+        session.claudeOpeningInputAttemptID = runAttemptID
+        let openingInputSettled = onOpeningInputSettled
         session.agentTask = Task { [weak self, weak session, weak startOutcome, hooks] in
             var attempted = false
             defer { queuedDelivery?(attempted) }
             let dispatchObservation = providerLaunchInput?.dispatchObservation
             defer { dispatchObservation?.finish() }
             guard let session else { return }
+            var openingInputIsPending = true
+            @MainActor func settleOpeningInput() {
+                guard openingInputIsPending else { return }
+                openingInputIsPending = false
+                if session.claudeOpeningInputAttemptID == runAttemptID { session.claudeOpeningInputAttemptID = nil }
+                openingInputSettled?(session, runAttemptID)
+            }
+            // Runs after this attempt's own recovery, so a refused first message is returned first.
+            defer { settleOpeningInput() }
             defer {
                 if receipt.disposition(for: session) != .claimLost {
                     session.settleLocalComposerOrigin(localComposerCandidate, disposition: .retained)
@@ -432,6 +446,7 @@ final class ClaudeIntegratedAgentModeRunner {
                     )
                     queuedDelivery?(sendOutcome == .sent || attempted)
                     if sendOutcome == .sent {
+                        settleOpeningInput()
                         session.settleLocalComposerOrigin(localComposerCandidate, disposition: .retained)
                     } else {
                         dispatchObservation?.finish()

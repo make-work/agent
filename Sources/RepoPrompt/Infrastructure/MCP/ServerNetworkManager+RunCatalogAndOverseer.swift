@@ -1609,12 +1609,42 @@ extension ServerNetworkManager {
         )
     }
 
+    /// Names the first check that keeps `authoritativeRunCatalogRouteToken` from yielding a token.
+    /// Diagnostics only: it reads the state again after a refusal and never admits or refuses a send.
+    func runCatalogRouteGap(
+        runID: UUID, windowID: Int, tabID: UUID, attemptID: UUID?
+    ) async -> AgentSessionLinkCatalogDiagnostics.RouteGap {
+        guard let state = runPolicyStateByRunID[runID] else { return .policy }
+        let registration = state.cleanupReceipt
+        let isHostOwned = registration?.routeOwner != nil
+        if isHostOwned, let registration, registration.routeID != windowID || !ownsRunRegistration(registration) {
+            return .policy
+        }
+        let mapping: (connectionID: UUID, attemptID: UUID?)? = await MainActor.run {
+            let bindings: MCPRunRouteBindings? = if isHostOwned { registration?.routeOwner?.runRouteBindings }
+            else { WindowStatesManager.shared.window(withID: windowID)?.mcpServer.runRouteBindings }
+            guard let bindings, let connectionID = bindings.connectionID(forRunID: runID) else { return nil }
+            return (connectionID, bindings.tabContextByConnectionID[connectionID]?.runAttemptIDAtBinding)
+        }
+        guard let mapping else { return .notConnected }
+        guard await runCatalogEndpointProjection(
+            runID: runID, windowID: windowID, tabID: tabID, workspaceID: state.workspaceID, registration: registration
+        ) != nil else {
+            return mapping.attemptID.map { $0 != attemptID } == true ? .attemptMismatch : .endpoint
+        }
+        guard authoritativeRunRouteActorSnapshot(
+            runID: runID, connectionID: mapping.connectionID, windowID: windowID, tabID: tabID
+        ) != nil, runRoutingAuthorityGenerationByRunID[runID] != nil else { return .connectionState }
+        return .changed
+    }
+
     /// Bounded wait for the exact server-owned route of one run.
     ///
     /// Re-runs the strict `authoritativeRunCatalogRouteToken` query until it yields a token, the
     /// timeout elapses, or the calling task is cancelled; it never builds a token any other way.
-    /// Used only for a provider process the caller has just launched, whose RepoPrompt MCP child may
-    /// not yet have connected, passed the PID gate and admission, and committed its run mapping.
+    /// Used for a provider process the caller has just launched, and for steering a turn whose process
+    /// is still starting: its RepoPrompt MCP child may not yet have connected, passed the PID gate and
+    /// admission, and committed its run mapping.
     ///
     /// This deliberately waits on route authority, never on tool-catalog freshness or the weaker
     /// `MCPRoutingWaiter` routed flag: a stale catalog is a discovery fact and must not delay or
