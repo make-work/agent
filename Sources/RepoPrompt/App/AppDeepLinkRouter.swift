@@ -623,19 +623,13 @@ final class AppDeepLinkRouter {
         /// When only one window has this chat in an open tab, act like a click on that tab: raise the
         /// window and show the tab loading, instead of reading the chat before anything changes.
         func openUnloadedTab() async -> Bool {
-            let windows = windowStatesManager.allWindows.filter { !$0.isClosing && $0.workspaceManager.activeWorkspaceID == id }
-            guard windows.count == 1, let window = windows.first, isPresented(window), showing(window),
-                  carriers().agrees(sessionID: sessionID, workspaceID: id),
-                  !AgentSessionDeletionRegistry.shared.isDeletionInProgress(sessionID: sessionID),
-                  let tabID = window.workspaceManager.activeWorkspace?.composeTabs.first(where: { $0.activeAgentSessionID == sessionID })?.id,
-                  hasOpenCarrier(tabID: tabID) else { return false }
+            guard available(), let (window, tabID) = unloadedOpenTab(workspaceID: id, sessionID: sessionID) else { return false }
             let vm = window.agentModeViewModel
-            guard vm.preparedSessionRuntimes?.hasPreparedRuntime(sessionID) != true else { return false }
-            if let session = vm.sessions[tabID] {
-                // Only the slower route below retries an interrupted load.
-                guard session.activeAgentSessionID == sessionID, !session.hasLoadedPersistedState, !session.bindingTransitionInProgress,
-                      !session.qualifiedRestorationReadiness.isInterrupted else { return false }
+            if vm.preparedSessionRuntimes?.hasPreparedRuntime(sessionID) == true {
+                await navigateExact(window, tabID: tabID)
+                return true
             }
+            // The tab switch starts in this same turn, so the previous chat's composer gets no input in between.
             raise(window)
             if window.promptManager.activeComposeTabID != tabID {
                 await window.promptManager.switchComposeTab(tabID, trace: trace)
@@ -692,6 +686,10 @@ final class AppDeepLinkRouter {
         }
         let canonical = route.opensWorkspace ? await canonicalWorkspace() : nil
         guard available(), !route.opensWorkspace || canonical != nil else { return }
+        if windowStatesManager.allWindows.contains(where: { $0.hasRevealedWorkspace(id, after: trace.receipt) }) {
+            outcome = .stale
+            return
+        }
         if await openUnloadedTab() { return }
         if await navigateLive() { return }
         let savedWorkspace = if let canonical { canonical } else { await canonicalWorkspace() }
@@ -767,6 +765,27 @@ final class AppDeepLinkRouter {
         guard isPresented(window), showing(window), let active = window.workspaceManager.activeWorkspace,
               Self.matchesSavedCarrier(target, in: active) else { return }
         await navigateExact(window, tabID: target.tab.id)
+    }
+
+    /// The one open tab, in the one window showing the project, that names a chat this window has not loaded.
+    private func unloadedOpenTab(workspaceID: UUID, sessionID: UUID) -> (window: WindowState, tabID: UUID)? {
+        let open = windowStatesManager.allWindows.filter { !$0.isClosing }
+        let windows = open.filter { $0.workspaceManager.activeWorkspaceID == workspaceID }
+        guard windows.count == 1, let window = windows.first, isPresented(window), !window.hasUnfinishedRestoreExecution else { return nil }
+        let manager = window.workspaceManager, vm = window.agentModeViewModel
+        guard manager.isInitialized, !manager.isSwitchingWorkspace, manager.activeWorkspaceSwitch == nil,
+              let workspace = manager.activeWorkspace, !workspace.composeTabsDecodeWasLossy,
+              let tabID = workspace.composeTabs.first(where: { $0.activeAgentSessionID == sessionID })?.id,
+              (workspace.composeTabs + workspace.stashedTabs.map(\.tab)).count(where: { $0.id == tabID || $0.activeAgentSessionID == sessionID }) == 1,
+              AgentSessionCarrierResolver.capture(windows: open, sessionIDs: [sessionID], includeRuntimeOwners: true)
+              .agrees(sessionID: sessionID, workspaceID: workspaceID),
+              !AgentSessionDeletionRegistry.shared.isDeletionInProgress(sessionID: sessionID) else { return nil }
+        if let session = vm.sessions[tabID] {
+            // Only the slower routes retry an interrupted load.
+            guard session.activeAgentSessionID == sessionID, !session.hasLoadedPersistedState, !session.bindingTransitionInProgress,
+                  !session.qualifiedRestorationReadiness.isInterrupted else { return nil }
+        }
+        return (window, tabID)
     }
 
     private static func matchesSavedCarrier(_ target: AgentSavedSessionTargetLoader.Target, in workspace: WorkspaceModel) -> Bool {
@@ -880,6 +899,15 @@ final class AppDeepLinkRouter {
         _ route: WorkspaceDeepLinkRoute, sourceURL: URL?, trace: WorkspaceRevealTrace, revealed: WindowState?,
         presence: (isCurrent: @MainActor () -> Bool, show: @MainActor (OperatorPresenceCoordinator.Showing) -> Void)? = nil
     ) async {
+        // A link that names one unloaded chat exactly must not wait here for that chat before it raises the window.
+        if revealed == nil, let sourceURL, let sessionID = route.sessionID, windowStatesManager.hasLinkDestination,
+           let tab = unloadedOpenTab(workspaceID: route.workspaceID, sessionID: sessionID), tab.tabID == route.tabID,
+           let components = URLComponents(url: sourceURL, resolvingAgainstBaseURL: false),
+           let lookup = AgentSessionLookupDeepLinkRoute(components, opensWorkspace: true)
+        {
+            await routeSessionLookup(lookup, sourceURL: sourceURL, trace: trace)
+            return
+        }
         trace.mark(.entry, fields: ["immediate": revealed == nil ? 0 : 1])
         var outcome = WorkspaceRevealTrace.Point.stopped
         defer { trace.mark(outcome) }
@@ -1058,7 +1086,7 @@ final class AppDeepLinkRouter {
     ) async -> WorkspaceRevealTrace.Point {
         // The per-workspace navigation slot is held through the entire switch.
         let id = route.workspaceID
-        if let newer = target.lastFastWorkspaceReveal, newer.workspaceID == id, newer.receipt > trace.receipt { return .stale }
+        if target.hasRevealedWorkspace(id, after: trace.receipt) { return .stale }
         if let tabID = route.tabID {
             // Fast tab state alone does not guarantee the native editor has exchanged drafts.
             let result = await target.navigateAgentDeepLinkTab(tabID, sessionID: route.sessionID, workspaceID: id, workspaceLink: true, trace: trace)

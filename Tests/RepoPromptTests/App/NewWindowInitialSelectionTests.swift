@@ -1198,13 +1198,22 @@ import XCTest
         }
 
         func testTablessSessionRaisesTheWindowAndShowsLoadingBeforeTheChatIsRead() async throws {
+            try await verifyLinkRaisesTheWindowBeforeTheChatIsRead(namesTab: false)
+        }
+
+        func testWorkspaceLinkNamingItsTabRaisesTheWindowAndShowsLoadingBeforeTheChatIsRead() async throws {
+            try await verifyLinkRaisesTheWindowBeforeTheChatIsRead(namesTab: true)
+        }
+
+        private func verifyLinkRaisesTheWindowBeforeTheChatIsRead(namesTab: Bool) async throws {
             @MainActor final class Loading {
                 var fronts: Int?
                 var selectedTabID: UUID?
                 var loadingTabID: UUID?
                 var isHydrated: Bool?
+                var previousChatAcceptsMessage: Bool?
             }
-            let selected = ComposeTabState(name: "Selected")
+            let selected = ComposeTabState(name: "Selected", activeAgentSessionID: UUID())
             let saved = ComposeTabState(name: "Saved", activeAgentSessionID: UUID())
             let missing = ComposeTabState(name: "Missing", activeAgentSessionID: UUID())
             let shared = ComposeTabState(name: "Open in two windows", activeAgentSessionID: UUID())
@@ -1217,18 +1226,24 @@ import XCTest
                 let manager = window.workspaceManager
                 await manager.awaitInitialized()
                 try await f.awaitCaughtUpWithCatalogBaseline(window)
+                let model = try XCTUnwrap(manager.workspace(withID: workspace.id))
+                for tab in [selected, saved, shared] {
+                    _ = try await AgentSessionDataService.shared.saveAgentSession(AgentSession(
+                        id: XCTUnwrap(tab.activeAgentSessionID), workspaceID: model.id, composeTabID: tab.id, name: tab.name,
+                        items: [AgentChatItemPersist(from: .user("Saved message", sequenceIndex: 0))]
+                    ), for: model)
+                }
                 let switched = await manager.requestWorkspaceSwitch(to: workspace, silent: true)
                 XCTAssertTrue(switched.didSwitch)
                 let adopted = await vm.awaitWorkspaceRuntimeAdoption(expectedWorkspaceID: workspace.id)
                 try f.ownAgentHostForCleanup(XCTUnwrap(adopted ? vm.runtimeHost : nil))
                 vm.setAgentModeActive(true)
+                let previous = await vm.ensureSessionReady(tabID: selected.id, expectedWorkspaceID: workspace.id)
+                XCTAssertTrue(previous.permitsBoundOperationAndSave)
+                vm.storeDraftText(for: selected.id, "Unsent")
+                vm.onTabChanged(selected.id)
+                let previousTarget = try XCTUnwrap(vm.ui.composer.props.submitTarget)
                 let active = try XCTUnwrap(manager.activeWorkspace)
-                for tab in [saved, shared] {
-                    _ = try await AgentSessionDataService.shared.saveAgentSession(AgentSession(
-                        id: XCTUnwrap(tab.activeAgentSessionID), workspaceID: active.id, composeTabID: tab.id, name: tab.name,
-                        items: [AgentChatItemPersist(from: .user("Saved message", sequenceIndex: 0))]
-                    ), for: active)
-                }
                 let registry = WindowStatesManager.makeForTesting(
                     windowSessionFileURL: FileManager.default.temporaryDirectory.appendingPathComponent("unloaded-session-link-\(UUID()).json")
                 )
@@ -1242,8 +1257,10 @@ import XCTest
                 defer { withExtendedLifetime(native) { window.nsWindow = nil } }
                 let router = AppDeepLinkRouter(windowStatesManager: registry, workspaceStore: f.runtime.workspaceStore)
                 func open(_ tab: ComposeTabState) async throws {
+                    let sessionID = try XCTUnwrap(tab.activeAgentSessionID)
+                    let link = namesTab ? "workspace/open?tab_id=\(tab.id)&" : "agent/session?"
                     try await router.route(url: XCTUnwrap(URL(
-                        string: "repoprompt-ce://agent/session?workspace_id=\(active.id)&session_id=\(XCTUnwrap(tab.activeAgentSessionID))"
+                        string: "repoprompt-ce://\(link)workspace_id=\(active.id)&session_id=\(sessionID)"
                     )))
                 }
 
@@ -1256,6 +1273,14 @@ import XCTest
                         loading.fronts = native.fronts
                         loading.selectedTabID = window.promptManager.activeComposeTabID
                         loading.loadingTabID = vm.activeSessionLoadInProgressTabID
+                        let attempt = AgentComposerSubmitAttempt(
+                            id: UUID(), target: previousTarget, inputRevision: 0, noticeRevision: 0, rawDraftSnapshot: "Unsent"
+                        )
+                        if case .rejected = vm.claimComposerSubmitAttempt(attempt) {
+                            loading.previousChatAcceptsMessage = false
+                        } else {
+                            loading.previousChatAcceptsMessage = true
+                        }
                         loading.isHydrated = vm.isActiveTranscriptPresentationHydrated(for: savedTabID)
                     }
                 }
@@ -1266,6 +1291,8 @@ import XCTest
                 XCTAssertEqual(loading.selectedTabID, saved.id, "The previous chat must not stay in front")
                 XCTAssertEqual(loading.loadingTabID, saved.id)
                 XCTAssertEqual(loading.isHydrated, false)
+                XCTAssertEqual(loading.previousChatAcceptsMessage, false)
+                XCTAssertEqual(vm.draftRuntime.loadSnapshot(tabID: selected.id).text, "Unsent")
                 XCTAssertEqual(vm.sessions[saved.id]?.hasLoadedPersistedState, true)
                 XCTAssertEqual(native.fronts, fronts + 1, "Only the click itself may raise the window")
                 XCTAssertNil(manager.pendingWorkspaceSwitchBlockedNotice)
@@ -1276,6 +1303,8 @@ import XCTest
                 XCTAssertEqual(manager.pendingWorkspaceSwitchBlockedNotice?.title, "Couldn\u{2019}t Open Chat")
                 manager.setPendingWorkspaceSwitchBlockedNotice(nil)
 
+                // With two matching windows, a workspace link still picks one by its usual rules.
+                guard !namesTab else { return }
                 let second = f.makeWindow()
                 await second.workspaceManager.awaitInitialized()
                 try await f.awaitCaughtUpWithCatalogBaseline(second)
@@ -1304,6 +1333,12 @@ import XCTest
             }
         }
 
+        func testWorkspaceLinkNamingItsTabShowsAnAgentRunningOutsideTheWindow() async throws {
+            try await verifyTablessSessionReachesIndependentHost(
+                isStashed: false, isRunning: true, isMinimized: true, namesTab: true
+            )
+        }
+
         func testLinkSaysItFailedWhenItsTabStartsShowingAnotherChat() async throws {
             try await verifyTablessSessionReachesIndependentHost(
                 isStashed: false, isRunning: true, isMinimized: false, replacesSession: true
@@ -1311,7 +1346,7 @@ import XCTest
         }
 
         private func verifyTablessSessionReachesIndependentHost(
-            isStashed: Bool, isRunning: Bool, isMinimized: Bool, replacesSession: Bool = false
+            isStashed: Bool, isRunning: Bool, isMinimized: Bool, replacesSession: Bool = false, namesTab: Bool = false
         ) async throws {
             let label = "stashed: \(isStashed), running: \(isRunning), minimized: \(isMinimized)"
             let sessionID = UUID()
@@ -1373,7 +1408,8 @@ import XCTest
 
                     XCTAssertTrue(manager.hasPreparedRuntime(sessionID), label)
                     let router = AppDeepLinkRouter(windowStatesManager: registry, workspaceStore: f.runtime.workspaceStore)
-                    let url = try XCTUnwrap(URL(string: "repoprompt-ce://agent/session?workspace_id=\(active.id)&session_id=\(sessionID)"))
+                    let link = namesTab ? "workspace/open?tab_id=\(tab.id)&" : "agent/session?"
+                    let url = try XCTUnwrap(URL(string: "repoprompt-ce://\(link)workspace_id=\(active.id)&session_id=\(sessionID)"))
                     let index = try XCTUnwrap(window.workspaceManager.workspaces.firstIndex { $0.id == active.id })
                     let resolver = vm.ui.sharedSession.resolveActions
                     defer { vm.ui.sharedSession.resolveActions = resolver }
