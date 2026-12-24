@@ -3827,18 +3827,7 @@ final class OperatorPresenceAdmissionTests: XCTestCase {
             let target = try await resolveReady(fixture)
             let id = UUID()
             let request = Wire.Request.submit(id: id, target: target, text: "start without a window")
-            var settled: Wire.Response?
-            let submission = Task { @MainActor in
-                let reply = await fixture.service.handle(request)
-                settled = reply
-                return reply
-            }
-            try await AsyncTestWait.waitUntil("windowless run launches its provider") {
-                settled != nil || (session.runID != nil && session.acpController != nil)
-            }
-            if let settled { return XCTFail("The send settled before its provider started: \(settled)") }
-            try await routeScriptedProvider(session)
-            let reply = await submission.value
+            let reply = try await submitStartingProvider(request, in: fixture)
             guard case .receipt(id, .sent, true, true, true, let itemID?, target, nil) = reply else {
                 let errors = session.items.filter { $0.kind == .error }.map(\.text)
                 return XCTFail("Expected an idle start without a window, got \(reply) \(errors)")
@@ -3850,6 +3839,50 @@ final class OperatorPresenceAdmissionTests: XCTestCase {
             XCTAssertEqual(provider.promptedMessages.count, 1)
             XCTAssertTrue(provider.promptedMessages.first?.userMessage.contains("start without a window") == true)
             XCTAssertEqual(openWindowIDs(), windowIDs)
+        }
+
+        /// The same saved chat answers sends from its own host, then from the window that takes it over.
+        func testSettledIndependentSessionAcceptsSendsBeforeAndAfterTheWindowTakesItOver() async throws {
+            let directory = try makeDirectory()
+            let script = try AgentSessionLinkACPServerScript.write(to: directory)
+            let provider = AgentSessionLinkCapturingACPProvider(
+                providerID: .openCode, commandPath: script.path, environment: ["ACP_LOAD": "1"]
+            )
+            let fixture = try await makeFixture(directory: directory, provider: provider, inBackgroundTab: true)
+            let window = try await openWindow(fixture)
+            window.apiSettingsViewModel.isOpenCodeConnected = true
+            let model = window.agentModeViewModel
+            try await loadIndependentSession(fixture, idleAgent: .openCode)
+            let independent = try fixture.liveSession()
+            let independentHost = try fixture.liveHost()
+            model.setAgentModeActive(true)
+            await window.promptManager.switchComposeTab(fixture.tabID)
+            XCTAssertNotNil(model.ui.sharedSession.current)
+
+            @MainActor func assertDelivered(_ text: String, route: Int, line: UInt = #line) async throws {
+                let target = try await resolveReady(fixture, line: line)
+                XCTAssertEqual(target.windowID, route, line: line)
+                let id = UUID()
+                let reply = try await submitStartingProvider(.submit(id: id, target: target, text: text), in: fixture)
+                guard case .receipt(id, .sent, true, true, true, _?, target, nil) = reply else {
+                    return XCTFail("Expected delivery, got \(reply)", line: line)
+                }
+                try await fixture.liveSession().agentTask?.value
+                XCTAssertTrue(provider.promptedMessages.last?.userMessage.contains(text) == true, line: line)
+            }
+            try await assertDelivered("sent to its own host", route: independentHost.routeID)
+            XCTAssertNil(model.sessions[fixture.tabID])
+
+            WindowStatesManager.shared.endPreparedOversightPreparation(fixture.sessionID)
+            try await AsyncTestWait.waitUntil("window takes the settled session over", timeout: 15) {
+                model.sessions[fixture.tabID]?.hasLoadedPersistedState == true
+            }
+            let local = try XCTUnwrap(model.sessions[fixture.tabID])
+            XCTAssertFalse(local === independent)
+            fixture.host = model.runtimeHost
+            fixture.session = local
+            try await assertDelivered("sent to the window", route: window.windowID)
+            XCTAssertEqual(provider.promptedMessages.count, 2)
         }
 
         func testWindowOpenedDuringSendKeepsTheAcceptedMessage() async throws {
@@ -4453,11 +4486,13 @@ final class OperatorPresenceAdmissionTests: XCTestCase {
         }
 
         /// Loads the saved session on a host of its own, as oversight does when no window runs it.
-        private func loadIndependentSession(_ fixture: Fixture) async throws {
+        /// It is mid-run unless `idleAgent` names a provider it can start.
+        private func loadIndependentSession(_ fixture: Fixture, idleAgent: AgentProviderKind? = nil) async throws {
             _ = try await AgentSessionDataService.shared.saveAgentSession(
                 .init(
                     id: fixture.sessionID, workspaceID: fixture.workspace.id, composeTabID: fixture.tabID, name: "Agent",
-                    items: [AgentChatItemPersist(from: .user("Earlier prompt", sequenceIndex: 0))]
+                    items: [AgentChatItemPersist(from: .user("Earlier prompt", sequenceIndex: 0))],
+                    agentKind: idleAgent?.rawValue
                 ),
                 for: fixture.workspace
             )
@@ -4468,26 +4503,30 @@ final class OperatorPresenceAdmissionTests: XCTestCase {
                 fixture.sessionID, domain: fixture.runtime, isStillAuthorized: { true }
             )
             let keys = KeyManager()
+            let settings = APISettingsViewModel(
+                aiQueriesService: AIQueriesService(keyManager: keys), keyManager: keys, loadStoredDataOnInit: false
+            )
+            if idleAgent == .openCode { settings.isOpenCodeConnected = true }
             let loaded = try await AppSavedAgentSessionExecution.compose(
                 target: lookup.target, catalog: lookup.catalog, domain: fixture.runtime,
                 installRoute: { try await $0.registerHostCatalog(service: fixture.transport) },
-                providerEnvironment: .init(
-                    resources: fixture.providers,
-                    settings: APISettingsViewModel(
-                        aiQueriesService: AIQueriesService(keyManager: keys), keyManager: keys, loadStoredDataOnInit: false
-                    )
-                ),
+                providerEnvironment: .init(resources: fixture.providers, settings: settings),
                 rootProbeCheckpoint: nil, isStillAuthorized: { true }
             )
             let host = try XCTUnwrap(loaded.writer.scope.executableHost)
             fixture.hosts[ObjectIdentifier(host)] = host
             XCTAssertEqual(host.workspaceActivation?.retainedCarrierSessionID, fixture.sessionID)
             let session = loaded.writer.session
+            fixture.host = host
+            fixture.session = session
+            if let idleAgent {
+                session.selectedAgent = idleAgent
+                session.oversight.autoWakeOnUpdates = false
+                return
+            }
             session.installRunID(UUID())
             _ = session.beginRunAttempt(source: "independent-direct-send-fixture")
             session.runState = .running
-            fixture.host = host
-            fixture.session = session
         }
 
         /// A running Codex thread whose turn has not been identified yet, so new input must queue.
@@ -4532,6 +4571,22 @@ final class OperatorPresenceAdmissionTests: XCTestCase {
             try await AsyncTestWait.waitUntil("send published its row") {
                 session.items.contains { $0.kind == .user && $0.text == text }
             }
+        }
+
+        /// Submits to an idle session, acknowledging the provider it starts. An early refusal returns as is.
+        private func submitStartingProvider(_ request: Wire.Request, in fixture: Fixture) async throws -> Wire.Response {
+            let session = try fixture.liveSession()
+            var settled: Wire.Response?
+            let submission = Task { @MainActor in
+                let reply = await fixture.service.handle(request)
+                settled = reply
+                return reply
+            }
+            try await AsyncTestWait.waitUntil("send launches its provider") {
+                settled != nil || (session.runID != nil && session.acpController != nil)
+            }
+            if settled == nil { try await routeScriptedProvider(session) }
+            return await submission.value
         }
 
         /// The scripted provider never calls back, so acknowledge its routing here.

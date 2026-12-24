@@ -53,7 +53,7 @@ extension CodexAgentModeCoordinator {
             attempt.periodicProducerDispatchID = .codexFallback(queueID: submission.queueID)
             session.oversight.pendingAutoWake = attempt
         }
-        let entry = AgentTabSession.CodexFallbackQueueEntry(
+        var entry = AgentTabSession.CodexFallbackQueueEntry(
             id: submission.queueID,
             providerText: submission.providerText,
             attachments: submission.attachments,
@@ -78,6 +78,7 @@ extension CodexAgentModeCoordinator {
             stopFence: submission.stopFence ?? stopFence,
             externalInputFence: externalInputFence
         )
+        entry.peerOrigin = submission.peerOrigin
         detachCodexFallbackAttachmentReservation(attachmentReservationID, session: session)
         session.codexFallbackQueue.append(entry)
         if let auditTurnID = submission.optimisticUserItemID {
@@ -750,7 +751,8 @@ extension CodexAgentModeCoordinator {
                 !pendingTaggedIDs.contains($0.id)
             })
             if case .manual = entry.origin,
-               !entry.draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+               !entry.draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+               draftRecovery?.takeLocalDrafts(session, [(draft: entry.draftText, peer: entry.peerOrigin)]).isEmpty == false
             {
                 draftRecovery?.restoreDraftText(
                     session,
@@ -874,7 +876,8 @@ extension CodexAgentModeCoordinator {
                     !pendingTaggedIDs.contains($0.id)
                 })
                 if case .manual = entry.origin,
-                   !entry.draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                   !entry.draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                   draftRecovery?.takeLocalDrafts(session, [(draft: entry.draftText, peer: entry.peerOrigin)]).isEmpty == false
                 {
                     draftRecovery?.restoreDraftText(session, entry.draftText, reason, .prependAlways)
                 }

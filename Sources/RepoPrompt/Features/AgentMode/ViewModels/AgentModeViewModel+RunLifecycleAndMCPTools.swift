@@ -199,16 +199,8 @@ extension AgentModeViewModel {
         session: TabSession,
         expectedPendingUserInputReceipt: CodexServerRequestReceipt? = nil
     ) -> AgentRunCancelTarget {
-        AgentRunCancelTarget(
-            tabID: tabID,
-            expectedRunID: session.runID,
-            expectedActiveAgentSessionID: session.activeAgentSessionID,
-            expectedRunAttemptID: session.activeRunAttemptID,
-            expectedPendingUserInputReceipt: expectedPendingUserInputReceipt,
-            expectedPendingComposerAttemptID: session.composerStartCancellation?.canWithdraw(on: session) == true
-                ? session.composerStartCancellation?.attemptID : nil,
-            expectedPendingComposerSession: session.composerStartCancellation?.canWithdraw(on: session) == true
-                ? ObjectIdentifier(session) : nil
+        AgentRunCancelTarget.capture(
+            tabID: tabID, session: session, expectedPendingUserInputReceipt: expectedPendingUserInputReceipt
         )
     }
 
@@ -721,7 +713,7 @@ extension AgentModeViewModel {
                     if inputFence.permitsStart(of: session) {
                         session.pendingInstructions.insert(queuedText, at: 0)
                         session.isDirty = true
-                    } else if let draft = queuedText.localDraftText {
+                    } else if let draft = draftRuntime.takeLocalDrafts(queuedText.restorableDrafts, for: session).first {
                         restoreComposerDraft(
                             tabID: session.tabID, text: draft,
                             message: "Restored local queued instruction after refused preparation",

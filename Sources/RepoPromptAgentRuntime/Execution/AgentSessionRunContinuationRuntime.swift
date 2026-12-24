@@ -560,8 +560,8 @@ package final class AgentSessionRunContinuationRuntime {
         _ instructions: [AgentRunPendingInstruction], session: AgentTabSession,
         owner: AgentSessionRuntimeStore.Scope, reason: String
     ) {
-        let drafts = instructions.compactMap(\.restorableDraftText)
-        let local = instructions.flatMap(\.localACPSegments)
+        let drafts = owner.drafts.takeLocalDrafts(instructions.flatMap(\.restorableDrafts), for: session)
+        let local = instructions.flatMap(\.localACPSegments).filter { $0.peerOrigin == nil }
         guard !drafts.isEmpty || !local.isEmpty else { return }
         owner.drafts.restoreRejectedSubmission(
             session: session, draftText: drafts.joined(separator: "\n"),

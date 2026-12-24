@@ -879,9 +879,9 @@ class WindowState: ObservableObject {
         .store(in: &cancellables)
 
         let shared = agentModeViewModel.ui.sharedSession
-        shared.$readOnly.combineLatest(shared.$current).dropFirst()
-            .sink { [weak self] readOnly, current in
-                self?.refreshOperatorPresence(readOnly: readOnly, current: current)
+        shared.$unavailableTabID.combineLatest(shared.$current).dropFirst()
+            .sink { [weak self] unavailableTabID, current in
+                self?.refreshOperatorPresence(unavailableTabID: unavailableTabID, current: current)
             }
             .store(in: &cancellables)
 

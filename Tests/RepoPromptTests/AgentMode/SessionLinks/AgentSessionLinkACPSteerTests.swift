@@ -3812,7 +3812,7 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
                 launch: .init { _, current, outcome in
                     launches += 1
                     XCTAssertEqual(current.providerText, healthy.providerText)
-                    XCTAssertEqual(session.scheduledACPFollowUp?.instruction.restorableDraftText, "still live")
+                    XCTAssertEqual(session.scheduledACPFollowUp?.instruction.restorableDrafts.map { $0.draft }, ["still live"])
                     outcome.recordStartFailure(message: "refused")
                 }
             )

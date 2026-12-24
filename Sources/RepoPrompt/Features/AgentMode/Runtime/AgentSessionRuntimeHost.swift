@@ -60,6 +60,7 @@ final class AgentSessionRuntimeHost {
         let release: @MainActor @Sendable (AgentRunSessionStore.Registration) -> Void = { [weak self] registration in
             guard let self, retainedControlRegistration == registration else { return }
             retainedControlRegistration = nil
+            scope.presentation.notifyTranscriptReaders()
             onReleased()
         }
         let store = route.agentRunSessionStore

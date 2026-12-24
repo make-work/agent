@@ -1249,6 +1249,50 @@ import XCTest
             guard case .blocked = await projection.send(text) else { return XCTFail("A stale window must not send") }
         }
 
+        func testMessageRefusedAfterItsWindowClosedIsSavedWithTheWriter() async throws {
+            let fixture = try await DurableAgentAdmissionFixture.make()
+            trackCleanup { await fixture.cleanup() }
+            let shared = try await presentSharedAgentTab(in: fixture)
+            let reader = fixture.window
+            let session = try XCTUnwrap(shared.writer.agentModeViewModel.sessions[shared.tab])
+            let workspace = try XCTUnwrap(shared.writer.workspaceManager.activeWorkspace)
+            session.selectedAgent = .codexExec
+            session.installRunID(UUID())
+            let run = session.beginRunAttempt(source: "closed-reader-refusal")
+            session.runState = .running
+            // The accepted message waits here until its window has closed.
+            let hold = session.codexDispatchSerialGate.issueTicket()
+            defer { session.codexDispatchSerialGate.finish(hold) }
+
+            reader.promptManager.loadComposeTabsFromWorkspace(shared.workspace, syncPromptText: true)
+            reader.agentModeViewModel.setAgentModeActive(true)
+            let projection = try XCTUnwrap(reader.agentModeViewModel.ui.sharedSession.current)
+            let text = "typed in a window that closes"
+            projection.draft.text = text
+            let sent = await projection.send(text)
+            XCTAssertEqual(sent, .submitted)
+            XCTAssertEqual(projection.draft.text, "")
+            XCTAssertTrue(session.items.contains { $0.kind == .user && $0.text == text })
+
+            reader.beginClose()
+            await reader.tearDown()
+            WindowStatesManager.shared.unregisterWindowState(reader)
+            session.stopState.invalidateScheduledStarts()
+            session.codexDispatchSerialGate.finish(hold)
+            try await waitUntil("the refused message to leave the transcript") {
+                !session.items.contains { $0.kind == .user && $0.text == text }
+            }
+            XCTAssertEqual(session.draftText, text)
+            session.runState = .idle
+            _ = session.endRunAttempt(ifCurrent: run, source: "closed-reader-refusal")
+
+            // Read the file back: a restart must find the message too.
+            try await waitUntil("the refused message to be saved") {
+                let saved = try? await AgentSessionDataService.shared.loadAgentSession(id: shared.session, for: workspace)
+                return saved?.pendingComposerQueueRecovery?.map(\.text) == [text]
+            }
+        }
+
         func testPeerOpeningDuringHydrationFollowsTheWritersTranscriptAndRunState() async throws {
             let fixture = try await DurableAgentAdmissionFixture.make()
             trackCleanup { await fixture.cleanup() }

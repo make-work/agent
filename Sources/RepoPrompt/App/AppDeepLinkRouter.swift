@@ -979,7 +979,7 @@ final class AppDeepLinkRouter {
                 presence.show(.init(windowID: target.windowID) {
                     let shared = target.agentModeViewModel.ui.sharedSession
                     guard isCurrent(), isShowing(target), displaysRoute(target),
-                          shared.readOnly?.tabID != tabID, shared.current?.tabID != tabID else { return nil }
+                          shared.unavailableTabID != tabID, shared.current?.tabID != tabID else { return nil }
                     return WindowOperatorPresence.unblocked(target)
                 })
                 unshown = nil

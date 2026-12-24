@@ -61,7 +61,7 @@ extension AgentSessionLinkExecutionRuntime {
             // Claude native steering. The run service waits for MCP tools to go idle,
             // sends session/cancel, waits for the active ACP prompt to settle, then
             // submits the steering session/prompt. Do not prompt directly here.
-            let steering = TabSession.ACPSteeringInstruction(
+            var steering = TabSession.ACPSteeringInstruction(
                 id: UUID(),
                 targetRunID: session.runID,
                 targetRunAttemptID: session.activeRunAttemptID,
@@ -84,6 +84,7 @@ extension AgentSessionLinkExecutionRuntime {
                 providerTaggedFileAttachments: providerTaggedFiles,
                 runtimeInputAdmission: inputAdmission
             )
+            steering.peerOrigin = session.peerOrigin(ofRow: userItem.id)
             let command = originatingCommand ?? instructionCommand(for: session)
             #if DEBUG
                 let steeringAdmitted: @MainActor () -> Bool = { command?.isCurrent ?? (owner.executableHost?.workspaceActivation == nil) }
