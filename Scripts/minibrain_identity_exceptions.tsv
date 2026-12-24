@@ -4,10 +4,6 @@ bundle	Sources/RepoPrompt/App/CLI/CLISymlinkManager.swift	4	Bundle.main.url(forA
 bundle	Sources/RepoPrompt/App/MCPBackgroundModeCoordinator.swift	1	NSImage(named:	RepoPromptLogoNoBg_Monochrome
 bundle	Sources/RepoPrompt/Features/AgentMode/Runtime/Codex/CodexAgentModeCoordinator+WatchdogAndLiveness.swift	1	reasons.append(	repoprompt-mcp
 bundle	Sources/RepoPrompt/Infrastructure/MCP/ServerController.swift	1	Bundle.main.url(forAuxiliaryExecutable:	repoprompt-mcp
-bundle	Sources/RepoPrompt/Infrastructure/Telemetry/SentryTelemetryBootstrap.swift	1	Bundle.main.object(forInfoDictionaryKey:	RepoPromptSentryDSN
-bundle	Sources/RepoPrompt/Infrastructure/Telemetry/SentryTelemetryBootstrap.swift	1	options.add(inAppInclude:	RepoPrompt
-bundle	Sources/RepoPrompt/Infrastructure/Telemetry/SentryTelemetryBootstrap.swift	1	options.add(inAppInclude:	RepoPromptMCP
-bundle	Sources/RepoPrompt/Infrastructure/Telemetry/SentryTelemetryBootstrap.swift	1	options.add(inAppInclude:	RepoPromptShared
 bundle	Sources/RepoPromptDomainRuntime/MCPDomainCanonicalToolDefinitions.swift	1	Provenance(generatedFrom:	Sources/RepoPromptDomainRuntime/MCPDomainCanonicalToolDefinitions.swift
 bundle	Sources/RepoPromptMCPCore/MCPCLIProcess.swift	1	if invokedName ==	repoprompt-mcp
 bundle	Sources/RepoPromptMCPCore/MCPCLIStartup.swift	1	app.appendingPathComponent(	Contents/MacOS/repoprompt-mcp

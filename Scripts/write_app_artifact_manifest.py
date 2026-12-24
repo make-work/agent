@@ -237,9 +237,10 @@ def main() -> int:
         recorded = json.loads(args.manifest.read_text(encoding="utf-8"))
     except Exception as exc:
         fail(f"could not read artifact manifest {args.manifest}: {exc}")
-    # Manifests written before error reporting was removed also record this field.
-    if isinstance(recorded, dict) and isinstance(recorded.get("bundle"), dict):
-        recorded["bundle"].pop("telemetry_enabled", None)
+    # Manifests written before error reporting was removed also record this boolean.
+    bundle = recorded.get("bundle") if isinstance(recorded, dict) else None
+    if isinstance(bundle, dict) and isinstance(bundle.get("telemetry_enabled"), bool):
+        del bundle["telemetry_enabled"]
     if canonical_bytes(recorded) != canonical_bytes(actual):
         fail(f"artifact manifest does not match app bundle: {args.manifest}")
     print(f"OK: artifact manifest matches app bundle: {args.manifest}")

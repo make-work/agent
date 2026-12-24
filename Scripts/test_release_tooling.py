@@ -434,6 +434,7 @@ class ArtifactManifestCompatibilityTests(unittest.TestCase):
             manifest = Path(directory) / "manifest.json"
             arguments = ["write_app_artifact_manifest.py", "verify", "--app", directory, "--manifest", str(manifest)]
             for extra, accepted in (({}, True), ({"telemetry_enabled": True}, True), ({"telemetry_enabled": False}, True),
+                                    *(({"telemetry_enabled": value}, False) for value in (None, 0, 1, "true", [], {})),
                                     ({"unknown": True}, False), ({"identifier": "other"}, False)):
                 with self.subTest(extra=extra):
                     manifest.write_text(json.dumps({**actual, "bundle": {**actual["bundle"], **extra}}))
@@ -506,6 +507,61 @@ class ReleaseSparkleDebugSymbolsTests(unittest.TestCase):
             mismatch = run(verify)
             self.assertEqual(mismatch.returncode, 1)
             self.assertIn("dSYM UUIDs do not match staged executable: Sparkle.framework.dSYM", mismatch.stderr)
+
+
+class DebugSymbolRequestTests(unittest.TestCase):
+    """Each lane asks package_app.sh for dSYMs explicitly; losing the request drops them silently."""
+
+    # Stop at the packaging call and print its arguments instead of building.
+    STUBS = ('record() { printf "%s\\n" "$@"; exit 0; }; RUN_WITHOUT_GITHUB_TOKENS=record; require_command() { :; }; '
+             'resolve_without_lockfile_drift() { :; }; run_preflight() { :; }; prepare_dist() { :; }; ')
+
+    def packaging_request(self, script: str, body: str, **env: str) -> tuple[list[str], list[str]]:
+        result = subprocess.run(
+            ["bash", "-c", f'set -euo pipefail; source "$1"; {self.STUBS}{body}', "test", str(SCRIPT_DIR / script)],
+            cwd=ROOT_DIR, env={"PATH": os.environ["PATH"], "HOME": os.environ["HOME"], **env},
+            text=True, capture_output=True, timeout=30,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        arguments = result.stdout.splitlines()
+        package = next(index for index, value in enumerate(arguments) if value.endswith("/package_app.sh"))
+        requested = [value for value in arguments[:package] if value.startswith("REPOPROMPT_GENERATE_DSYMS=")]
+        return requested, arguments[package + 1:]
+
+    def test_stable_and_tip_packaging_request_debug_symbols(self) -> None:
+        stable = self.packaging_request("release.sh", "stage_package", RELEASE_TAG="v0.0.0", RELEASE_COMMIT="0" * 40)
+        self.assertEqual(stable, (["REPOPROMPT_GENERATE_DSYMS=1"], ["release"]))
+        with tempfile.TemporaryDirectory() as directory:
+            preflight = Path(directory) / "release.sh"
+            preflight.write_text("#!/bin/bash\n[[ $1 == preflight-tip ]]\n")
+            preflight.chmod(0o755)
+            tip = self.packaging_request("main_tip_release.sh", 'CONTROL_PLANE_SCRIPTS_DIR="$FIXTURE_SCRIPTS"; stage_tip',
+                                         TIP_BUILD_NUMBER="1.0.0", FIXTURE_SCRIPTS=directory)
+        self.assertEqual(tip, (["REPOPROMPT_GENERATE_DSYMS=1"], ["release"]))
+
+    def test_only_the_arm64_candidate_skips_debug_symbols(self) -> None:
+        workflow = (ROOT_DIR / ".github/workflows/makework-qa.yml").read_text(encoding="utf-8")
+        self.assertIn("REPOPROMPT_RELEASE_ARCHS: arm64\n", workflow)
+        for architectures, flag in (("arm64", "0"), ("arm64,x86_64", "1")):
+            with self.subTest(architectures=architectures):
+                request = self.packaging_request("release.sh", "package_release_candidate", REPOPROMPT_RELEASE_ARCHS=architectures)
+                self.assertEqual(request, ([f"REPOPROMPT_GENERATE_DSYMS={flag}"], ["release", architectures]))
+
+    def test_packaging_creates_debug_symbols_only_on_request(self) -> None:
+        package = (SCRIPT_DIR / "package_app.sh").read_text(encoding="utf-8")
+        functions = "".join(f"{name}(){{" + package.split(f"{name}(){{", 1)[1].split("\n}\n", 1)[0] + "\n}\n"
+                            for name in ("dsym_generation_enabled", "generate_debug_symbols"))
+        with tempfile.TemporaryDirectory() as directory:
+            for executable in ("RepoPrompt", "repoprompt-mcp"):
+                (Path(directory) / executable).touch()
+            body = (functions + 'phase() { :; }; xcrun() { :; }; run() { echo "$*"; }; fail() { echo "$*"; exit 3; }\n'
+                    'APP_NAME=RepoPrompt BUILD_DIR="$1" DEBUG_SYMBOLS_DIR="$1/symbols" PUBLIC_RELEASE=0\ngenerate_debug_symbols\n')
+            for flag, count in (("1", 2), ("0", 0), ("", 0)):
+                with self.subTest(flag=flag):
+                    result = subprocess.run(["bash", "-euc", body, "package", directory], text=True, capture_output=True,
+                                            env={"PATH": os.environ["PATH"], "REPOPROMPT_GENERATE_DSYMS": flag}, timeout=10)
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    self.assertEqual(result.stdout.count("xcrun dsymutil"), count)
 
 
 class ReleaseStagePhaseTests(unittest.TestCase):
