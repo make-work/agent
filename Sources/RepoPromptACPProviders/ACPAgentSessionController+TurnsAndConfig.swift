@@ -52,7 +52,8 @@ extension ACPAgentSessionController {
         do {
             let promptRequest = effectivePromptRunRequest(override: overrideRunRequest)
             if case let .message(message) = payload,
-               refusesImages(in: message.attachments + promptRequest.attachments)
+               refusesImages(in: promptRequest.attachments)
+               || (!promptImagesSupported && message.attachments.contains { $0.kind == .image })
             {
                 refusedUnsupportedImages = true
                 throw AIProviderError.invalidConfiguration(
