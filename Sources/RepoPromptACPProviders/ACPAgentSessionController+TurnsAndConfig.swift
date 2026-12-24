@@ -944,7 +944,8 @@ extension ACPAgentSessionController {
 
     package func interruptActivePromptForSteering(
         timeoutSeconds: TimeInterval = 15,
-        replacementBatchID: UUID?
+        replacementBatchID: UUID?,
+        oldestMessageSentAt: Date? = nil
     ) async throws -> SteeringInterruptDisposition {
         guard sessionID != nil else {
             throw ControllerError.invalidState(expected: "sessionOpen or promptRunning", actual: state)
@@ -968,6 +969,13 @@ extension ACPAgentSessionController {
         if let promptTurnID = activePromptTurnID {
             guard state == .promptRunning || state == .sessionOpen else {
                 throw ControllerError.invalidState(expected: "sessionOpen or promptRunning", actual: state)
+            }
+            // Nothing may suspend between this check and the cancel below, or an approval could land unseen.
+            if state == .promptRunning, let oldestMessageSentAt,
+               !pendingPermissionRequests.isEmpty || lastPermissionAnsweredAt.map({ $0 >= oldestMessageSentAt }) == true
+            {
+                log("ACP steering interrupt held for a tool approval turn=\(promptTurnID)")
+                return .heldForApproval
             }
             let token = replacementBatchID.map {
                 SteeringReplacementToken(predecessorPromptTurnID: promptTurnID, replacementBatchID: $0)
@@ -1063,6 +1071,7 @@ extension ACPAgentSessionController {
     @discardableResult
     func removePendingPermissionRequest(approvalID: String) -> PendingPermissionRequest? {
         guard let storageKey = permissionStorageKeyByApprovalID.removeValue(forKey: approvalID) else { return nil }
+        lastPermissionAnsweredAt = Date()
         return pendingPermissionRequests.removeValue(forKey: storageKey)
     }
 

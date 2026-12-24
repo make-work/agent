@@ -306,9 +306,6 @@ extension AgentModeRunService {
                         augmentedSteeringText.dispatchIsCurrent()
                             && ledger.canWrite(batchID: batchID)
                             && interruptedIntentsAreCurrent()
-                            // Never cancel a tool approved after these messages were sent; they go out next turn.
-                            && (!cancelFirst || ledger.inFlight?.wasActuallyCancelled == true
-                                || steeringBatch.contains { $0.createdAt > session.lastACPApprovalAnsweredAt ?? .distantPast })
                             && steeringBatch.allSatisfy { instruction in
                                 instruction.runtimeInputAdmission?.isCurrent() != false
                                     && instruction.managed.map { session.admitsManagedACPSteering($0) } != false

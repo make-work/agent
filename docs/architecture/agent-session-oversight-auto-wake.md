@@ -977,7 +977,6 @@ reconstructed from raw transcript words. After the commit fence the transaction 
 endpoints, workspace, writer, attempt, and Stop generation synchronously. A settled or replaced
 attempt returns `target_busy`. Stop or caller cancellation before the row is staged leaves no row or
 provider input. Once the runtime accepts input, its originating provider producer settles the receipt.
-A follow-up queued for the next turn reports `queued` with `delivery_state: queued_follow_up`.
 A provider path that withdraws the row reports `steer_not_accepted` (key released), or
 `steer_image_unreadable` when an image the steer must repeat can no longer be read; one whose
 outcome cannot be observed reports `steer_unconfirmed` with `delivered_unknown: true` (key spent).

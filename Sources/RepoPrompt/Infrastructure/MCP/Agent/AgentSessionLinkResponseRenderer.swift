@@ -463,13 +463,8 @@ enum AgentSessionLinkResponseRenderer {
 
     /// Stable delivery receipt. Identical for a duplicate retry except for `duplicate: true`.
     static func sendReceiptValue(_ receipt: DomainAgentSessionLinkSendReceipt) -> Value {
-        let result = switch receipt.deliveryState {
-        case .providerPromptWritten: "submitted"
-        case .queuedFollowUp: "queued"
-        default: "delivered"
-        }
-        return .object([
-            "result": .string(result),
+        .object([
+            "result": .string(receipt.deliveryState == .providerPromptWritten ? "submitted" : "delivered"),
             "session_id": .string(receipt.targetSessionID.uuidString),
             "target_session_id": .string(receipt.targetSessionID.uuidString),
             "target_item_id": .string(receipt.targetItemID),

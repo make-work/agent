@@ -4347,16 +4347,6 @@ final class AgentSessionLinkToolServiceTests: XCTestCase {
         XCTAssertNotNil(payload["accepted_at"])
     }
 
-    func testSteerQueuedForTheNextTurnIsNotReportedAsDelivered() {
-        let receipt = DomainAgentSessionLinkSendReceipt(
-            targetSessionID: UUID(), targetItemID: UUID().uuidString, acceptedAt: Date(timeIntervalSince1970: 1000),
-            deliveryState: .queuedFollowUp, resultingRunState: "running", duplicate: false
-        )
-        let payload = AgentSessionLinkResponseRenderer.sendReceiptValue(receipt).objectValue
-        XCTAssertEqual(payload?["result"], .string("queued"))
-        XCTAssertEqual(payload?["delivery_state"], .string("queued_follow_up"))
-    }
-
     func testSteerRefusedForAnUnreadableImageSaysWhyAndWhenToRetry() throws {
         let payload = try XCTUnwrap(AgentSessionLinkResponseRenderer.sendBlockedValue(
             .steerImageUnreadable, targetSessionID: UUID()

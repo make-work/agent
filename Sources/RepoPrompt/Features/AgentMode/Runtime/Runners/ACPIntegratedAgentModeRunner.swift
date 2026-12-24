@@ -799,7 +799,10 @@ final class ACPIntegratedAgentModeRunner {
             setRunningStatus("Interrupting…", source: .transport, session: session, urgent: true)
             log("active steering interrupt begin attempt=\(runAttemptID)", runID: runID)
             do {
-                let disposition = try await controller.interruptActivePromptForSteering(replacementBatchID: batchID)
+                let disposition = try await controller.interruptActivePromptForSteering(
+                    replacementBatchID: batchID,
+                    oldestMessageSentAt: ledger?.inFlight?.entries.map(\.createdAt).min()
+                )
                 switch disposition {
                 case let .interrupted(token):
                     replacementToken = token
@@ -809,6 +812,13 @@ final class ACPIntegratedAgentModeRunner {
                     // Predecessor settled naturally; route this batch to warm typed follow-up
                     // instead of writing into a finished attempt.
                     log("active steering skipped; predecessor already completed attempt=\(runAttemptID)", runID: runID)
+                    return false
+                case .heldForApproval:
+                    // The whole batch goes out with the next turn, in order.
+                    if session.runState == .running {
+                        setRunningStatus("Thinking…", source: .transport, session: session, urgent: true)
+                    }
+                    log("active steering held for a tool approval attempt=\(runAttemptID)", runID: runID)
                     return false
                 case .readyWithoutPredecessor:
                     log("active steering continuing without active predecessor attempt=\(runAttemptID)", runID: runID)
