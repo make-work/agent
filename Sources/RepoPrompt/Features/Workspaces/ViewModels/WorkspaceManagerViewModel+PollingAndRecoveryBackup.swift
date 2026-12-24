@@ -1094,6 +1094,7 @@ extension WorkspaceManagerViewModel {
     /// files leave entries behind, so a full table is cleared; each file in use is then read once more.
     private nonisolated static let savedMarkers = OSAllocatedUnfairLock(initialState: [String: SavedMarker]())
     nonisolated static let savedMarkerLimit = 256
+    private nonisolated static let savedMarkerReads = SavedMarkerReads()
     #if DEBUG
         nonisolated static let savedMarkerReadsForTesting = OSAllocatedUnfairLock(initialState: [String: Int]())
         nonisolated static let beforeSavedMarkerReadForTesting =
@@ -1106,7 +1107,6 @@ extension WorkspaceManagerViewModel {
     /// Lets every window's bulk check share one read of each file version. A stalled read holds up
     /// only the checks that need that file, because one slot remains for the others.
     private actor SavedMarkerReads {
-        static let shared = SavedMarkerReads()
         private var inProgress: [SavedFileVersion: Task<SavedMarkerDocument?, Never>] = [:]
         private let queue: OperationQueue = {
             let queue = OperationQueue()
@@ -1244,7 +1244,7 @@ extension WorkspaceManagerViewModel {
             var status = SavedConsolidationMarkerStatus.unreadable
             if let version = SavedFileVersion(candidate.savedFileURL) {
                 status = await markerStatus(
-                    SavedMarkerReads.shared.document(for: version), workspaceID: candidate.workspaceID
+                    savedMarkerReads.document(for: version), workspaceID: candidate.workspaceID
                 )
             }
             if status != .unmarked { incomplete.insert(candidate.workspaceID) }
