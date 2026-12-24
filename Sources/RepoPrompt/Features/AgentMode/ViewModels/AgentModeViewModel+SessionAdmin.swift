@@ -114,20 +114,9 @@ extension AgentModeViewModel {
               !onlyIfDefaultName || (tab.hasDefaultName && tab.name != validatedName),
               promptManager.renameComposeTab(target.tabID, to: validatedName)
         else { return false }
-        guard let identitySessionID = target.identity?.sessionID, let session else { return true }
-        if var entry = ownerValidatedSessionIndex[identitySessionID] {
-            entry.name = validatedName
-            applyLocalSessionIndexUpsert(entry)
+        if let identitySessionID = target.identity?.sessionID {
+            saveRenamedSession(identitySessionID, tabID: target.tabID, name: validatedName, source: "renameSession.lifecycleAuthority")
         }
-        session.isDirty = true
-        persistenceRuntime.scheduleSave(for: target.tabID)
-        mcpRuntime.handleObservedMCPStateChange(for: session)
-        codexCoordinator.scheduleCodexThreadNameSyncIfPossible(
-            for: session,
-            name: validatedName,
-            explicitThreadID: session.codexConversationID,
-            source: "renameSession.lifecycleAuthority"
-        )
         return true
     }
 
@@ -136,40 +125,72 @@ extension AgentModeViewModel {
         let validatedName = AgentSession.validatedName(newName)
         guard !validatedName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
 
-        promptManager?.renameComposeTab(tabID, to: validatedName)
+        // A tab that refuses the new name must not leave its chat's file with a different one.
+        guard promptManager?.renameComposeTab(tabID, to: validatedName) != false else { return }
 
         guard let sessionID = boundSessionID(for: tabID) else { return }
+        if let session = sessions[tabID], session.activeAgentSessionID == nil {
+            _ = installPersistentSessionBindingUpdatingInferredWorkspace(
+                sessionID: sessionID,
+                on: session,
+                invalidateAsyncWork: true
+            )
+        }
+        saveRenamedSession(sessionID, tabID: tabID, name: validatedName, source: "renameSession")
+    }
+
+    /// Every chat rename ends here, after its tab has the new name. While a chat is open anywhere,
+    /// only its owner writes the file; rewriting it from here could replace newer messages.
+    private func saveRenamedSession(_ sessionID: UUID, tabID: UUID, name: String, source: String) {
         if var entry = ownerValidatedSessionIndex[sessionID] {
-            entry.name = validatedName
+            entry.name = name
             applyLocalSessionIndexUpsert(entry)
         }
-
-        if let session = sessions[tabID] {
-            if session.activeAgentSessionID == nil {
-                _ = installPersistentSessionBindingUpdatingInferredWorkspace(
-                    sessionID: sessionID,
-                    on: session,
-                    invalidateAsyncWork: true
-                )
+        let session = sessions[tabID]
+        let workspace = workspaceManager?.activeWorkspace ?? lastKnownWorkspaceSnapshot
+        let scope = runtimeSessionStore
+        switch scope.resolveWriter(sessionID: sessionID, expectedWorkspaceID: workspace?.id) {
+        case let .unique(writer):
+            renameLiveSession(sessionID, writer: writer, to: name)
+        case .unavailable(.absent) where session == nil:
+            guard let workspace else { return }
+            let workspaceID = workspace.id
+            // The window may show another workspace before this finishes, so look only in the chat's own.
+            let isLatestName: @MainActor @Sendable () -> Bool = { [self] in
+                let tab = workspaceManager?.composeTab(for: .init(workspaceID: workspaceID, tabID: tabID))
+                return tab == nil || tab?.name == name
             }
-            session.isDirty = true
-            persistenceRuntime.scheduleSave(for: tabID)
-            mcpRuntime.handleObservedMCPStateChange(for: session)
-            codexCoordinator.scheduleCodexThreadNameSyncIfPossible(
-                for: session,
-                name: validatedName,
-                explicitThreadID: session.codexConversationID,
-                source: "renameSession"
-            )
-        } else if let workspace = workspaceManager?.activeWorkspace ?? lastKnownWorkspaceSnapshot {
-            Task { [dataService] in
-                try? await dataService.renameAgentSession(
-                    id: sessionID,
-                    to: validatedName,
-                    for: workspace
-                )
+            let isWanted: @MainActor @Sendable () -> Bool = {
+                guard case .unavailable(.absent) = scope.resolveWriter(sessionID: sessionID) else { return false }
+                return isLatestName()
             }
+            Task { [self] in
+                try? await dataService.renameAgentSession(id: sessionID, to: name, for: workspace, isWanted: isWanted)
+                // Opened meanwhile: its owner takes the name.
+                guard isLatestName(),
+                      case let .unique(writer) = scope.resolveWriter(sessionID: sessionID, expectedWorkspaceID: workspaceID)
+                else { return }
+                renameLiveSession(sessionID, writer: writer, to: name)
+            }
+        case .unavailable, .conflicting:
+            // The owner is changing, or two claim the chat. The tab has the name for the next save.
+            // A copy open here also keeps it, and cannot write until it is the only owner.
+            if let session { persistenceRuntime.rename(session, to: name) }
         }
+        guard let session else { return }
+        mcpRuntime.handleObservedMCPStateChange(for: session)
+        codexCoordinator.scheduleCodexThreadNameSyncIfPossible(
+            for: session,
+            name: name,
+            explicitThreadID: session.codexConversationID,
+            source: source
+        )
+    }
+
+    private func renameLiveSession(_ sessionID: UUID, writer: AgentSessionRuntimeStore.Writer, to name: String) {
+        writer.scope.executableHost?.workspaceActivation?.renameSavedSession(sessionID, to: name)
+        let owner = writer.scope === runtimeSessionStore ? persistenceRuntime : writer.scope.persistence
+        owner.rename(writer.session, to: name)
     }
 
     func cleanupACPStateForDeletedSession(_ session: TabSession) async {
@@ -858,38 +879,6 @@ extension AgentModeViewModel {
             }
         ), currentTabID == tab.id else { return }
         promptManager.requestUserComposerActivation(tabID: tab.id)
-    }
-
-    func sendFromForegroundDraft(
-        _ text: String, repromptedText: String?, claim: AgentComposerSubmitClaim, host: AgentSessionRuntimeHost, draft: ComposeTabState
-    ) async -> UserTurnSubmissionResult {
-        let session = claim.sourceSession
-        guard let workspaceID = host.workspaceActivation?.key.owner.workspaceID else {
-            return .blocked(message: "This draft’s workspace is unavailable.")
-        }
-        if let blocked = preflightInitialUserTurn(text: text, session: session) { return blocked }
-        func projectSavedBinding() {
-            guard session.permitsBoundOperationAndSave, let binding = session.persistentSessionBindingIdentity,
-                  binding.workspaceID == workspaceID, claim.cancellation.sourceWriterIdentity?.sessionID == binding.sessionID
-            else { return }
-            _ = workspaceManager?.compareAndSetActiveAgentSessionID(
-                expected: nil, replacement: binding.sessionID, forTabID: binding.tabID, inWorkspaceID: workspaceID
-            )
-            if currentTabID == session.tabID, sessions[session.tabID] === session {
-                updateBindingsFromSession(session)
-            }
-        }
-        do {
-            _ = try await host.prepareFreshCreation(submission: claim, draftCarrier: draft)
-        } catch {
-            projectSavedBinding()
-            if claim.cancellation.isWithdrawn { return .blocked(message: "") }
-            return .blocked(message: (error as? LocalizedError)?.errorDescription ?? "Couldn’t send this message. Your draft was kept.")
-        }
-        projectSavedBinding()
-        return await submitClaimedComposerUserTurn(
-            text: text, claim: claim, session: session, destinationTabID: session.tabID, repromptedText: repromptedText
-        )
     }
 
     func createAndActivateSessionTab(composerClaim: AgentComposerSubmitClaim? = nil) async -> UUID? {

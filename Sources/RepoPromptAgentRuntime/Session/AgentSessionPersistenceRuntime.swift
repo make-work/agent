@@ -176,6 +176,14 @@ package final class AgentSessionPersistenceRuntime {
     }
 
     private var detachedFinalSaveFailures: [UUID: DetachedFinalSaveFailure] = [:]
+
+    private struct PendingName {
+        weak var session: AgentTabSession?
+        let name: String
+    }
+
+    /// Names a rename gave to live chats whose tab still shows the old one here.
+    private var pendingNames: [UUID: PendingName] = [:]
     package var perfRecorder: any AgentModePerfRecording = NoopAgentModePerfRecorder()
     package var saver: Saver = { payload, workspace, count in
         try await AgentSessionDataService.shared.saveAgentSession(
@@ -290,6 +298,25 @@ package final class AgentSessionPersistenceRuntime {
             retainDetachedFinalSaveFailure(failure.message, writer)
             return
         }
+    }
+
+    /// The one way to rename a chat that is open, from any window. Its next save writes the new
+    /// name with the newest messages, even if this owner has not received the tab's change yet.
+    package func rename(_ session: TabSession, to name: String) {
+        guard sessions[session.tabID] === session, let sessionID = session.activeAgentSessionID,
+              !session.subscriptionAccountBinding.blocksProviderOperations else { return }
+        pendingNames[sessionID] = PendingName(session: session, name: name)
+        // A chat with unsaved changes may refuse to load, so until its file has loaded the name only waits.
+        guard session.hasLoadedPersistedState || session.restorationAdmissionFailureMessage == nil else { return }
+        savePendingName(for: session)
+    }
+
+    /// Saves a name that was waiting for the chat's file to load.
+    package func savePendingName(for session: TabSession) {
+        guard let sessionID = session.activeAgentSessionID, pendingNames[sessionID]?.session === session,
+              !session.subscriptionAccountBinding.blocksProviderOperations else { return }
+        session.isDirty = true
+        scheduleSave(for: session)
     }
 
     package func scheduleSave(for tabID: UUID) {
@@ -543,7 +570,11 @@ package final class AgentSessionPersistenceRuntime {
                 return composition?.canonicalDisplayName?(workspace, tabID)
                     ?? AgentSessionRestoreSupport.normalizedSessionTitle(pending.displayName)
             }
-            return composition?.displayName(for: tabID, in: workspace) ?? AgentSessionRestoreSupport.normalizedSessionTitle(nil)
+            let tabName = composition?.displayName(for: tabID, in: workspace) ?? AgentSessionRestoreSupport.normalizedSessionTitle(nil)
+            // A first save is only valid for the name it was prepared with, so a rename waits for the next one.
+            guard effectiveCreationSave == nil, let pending = pendingNames[sessionID], pending.session === session else { return tabName }
+            if tabName == pending.name { pendingNames[sessionID] = nil }
+            return pending.name
         }
         let sessionName = displayName(in: workspace)
         var lastValidatedWorkspace = workspace

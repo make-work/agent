@@ -421,6 +421,38 @@ extension AgentModeViewModel {
         }
     }
 
+    func sendFromForegroundDraft(
+        _ text: String, repromptedText: String?, claim: AgentComposerSubmitClaim, host: AgentSessionRuntimeHost, draft: ComposeTabState
+    ) async -> UserTurnSubmissionResult {
+        let session = claim.sourceSession
+        guard let workspaceID = host.workspaceActivation?.key.owner.workspaceID else {
+            return .blocked(message: "This draft’s workspace is unavailable.")
+        }
+        if let blocked = preflightInitialUserTurn(text: text, session: session) { return blocked }
+        func projectSavedBinding() {
+            guard session.permitsBoundOperationAndSave, let binding = session.persistentSessionBindingIdentity,
+                  binding.workspaceID == workspaceID, claim.cancellation.sourceWriterIdentity?.sessionID == binding.sessionID
+            else { return }
+            _ = workspaceManager?.compareAndSetActiveAgentSessionID(
+                expected: nil, replacement: binding.sessionID, forTabID: binding.tabID, inWorkspaceID: workspaceID
+            )
+            if currentTabID == session.tabID, sessions[session.tabID] === session {
+                updateBindingsFromSession(session)
+            }
+        }
+        do {
+            _ = try await host.prepareFreshCreation(submission: claim, draftCarrier: draft)
+        } catch {
+            projectSavedBinding()
+            if claim.cancellation.isWithdrawn { return .blocked(message: "") }
+            return .blocked(message: (error as? LocalizedError)?.errorDescription ?? "Couldn’t send this message. Your draft was kept.")
+        }
+        projectSavedBinding()
+        return await submitClaimedComposerUserTurn(
+            text: text, claim: claim, session: session, destinationTabID: session.tabID, repromptedText: repromptedText
+        )
+    }
+
     /// Local consent belongs to the validated destination, not the source tab that
     /// supplied the draft. Raw MCP/delivered submissions never pass through this seam.
     func submitClaimedComposerUserTurn(
