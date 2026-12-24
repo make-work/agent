@@ -90,6 +90,7 @@ class WorkspaceManagerViewModel: ObservableObject {
     #if DEBUG
         var test_sessionCarrierRowsVisited = 0
         var test_sessionCarrierIndexRebuildCount = 0
+        var test_rootManifestCount = 0
         /// Actual carrier/position visits in each pass of full rebuilds and structural delta updates.
         var test_sessionCarrierIndexMaintenanceRowsVisited = 0
     #endif

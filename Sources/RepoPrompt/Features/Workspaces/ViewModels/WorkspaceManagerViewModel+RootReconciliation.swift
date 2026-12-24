@@ -677,7 +677,10 @@ extension WorkspaceManagerViewModel {
     static let agentDeepLinkSwitchReason = "agentDeepLink"
 
     func rootManifest(_ paths: [String]) -> WorkspacePrimaryRootManifest {
-        WorkspacePrimaryRootManifest(normalizedPaths: paths.map { fileManager.workspaceRootIdentity(for: $0) })
+        #if DEBUG
+            test_rootManifestCount += 1
+        #endif
+        return WorkspacePrimaryRootManifest(normalizedPaths: paths.map { fileManager.workspaceRootIdentity(for: $0) })
     }
 
     private func newestRootProposal(workspaceID: UUID) -> RootEditSaveContext? {
@@ -740,7 +743,7 @@ extension WorkspaceManagerViewModel {
 
     @discardableResult
     func observeCanonicalRoots(_ workspace: WorkspaceModel, revisions: DomainRevisionState, publishesRoots: Bool = true) -> [String] {
-        let manifest = WorkspacePrimaryRootManifest(normalizedPaths: workspace.repoPaths.map { fileManager.workspaceRootIdentity(for: $0) })
+        let manifest = rootManifest(workspace.repoPaths)
         let previous = canonicalRootStateByWorkspaceID[workspace.id]
         guard revisions.workingRevision >= (previous?.revisions.workingRevision ?? 0),
               revisions.savedRevision >= (previous?.revisions.savedRevision ?? 0)

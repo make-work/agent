@@ -6612,17 +6612,10 @@ import XCTest
                 let manager = f.makeManager()
                 let snapshot = await f.runtime.workspaceStore.snapshot()
                 let models = try f.decoded(snapshot)
-                manager.rootTargets.removeAll()
+                let normalizations = manager.test_rootManifestCount
                 XCTAssertNotNil(manager.applyDomainWorkspaceCatalog(snapshot, projection: .full(models), preferredActiveWorkspaceID: nil, rootMapPolicy: .snapshotMetadata).receipt)
-                let canonical = try XCTUnwrap(manager.canonicalRootStateByWorkspaceID[row.id]).manifest
-                let target = try XCTUnwrap(manager.rootTargets[row.id]).manifest
-                XCTAssertEqual(target.orderedPaths, row.repoPaths)
-                XCTAssertEqual(target, canonical)
-                // Shared storage proves the target reuses the observed manifest; a second pass allocates its own.
-                XCTAssertEqual(
-                    target.orderedPaths.withUnsafeBufferPointer { $0.baseAddress },
-                    canonical.orderedPaths.withUnsafeBufferPointer { $0.baseAddress }
-                )
+                XCTAssertEqual(manager.test_rootManifestCount - normalizations, models.count, "Normalize each workspace's folders once")
+                XCTAssertEqual(manager.rootTargets[row.id]?.manifest.orderedPaths, row.repoPaths)
             }
         }
 
