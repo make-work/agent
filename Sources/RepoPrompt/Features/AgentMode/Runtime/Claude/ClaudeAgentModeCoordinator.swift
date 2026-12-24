@@ -716,7 +716,17 @@ final class ClaudeAgentModeCoordinator {
                     permissionUpdatesByTabID.removeValue(forKey: tabID)
                 }
             }
-            guard applied, let session, sessionOwnsClaudeController(controller, for: session) else { return }
+            guard let session, sessionOwnsClaudeController(controller, for: session) else { return }
+            guard applied else {
+                // Without a running turn, the next message relaunches the process at the new level.
+                guard !policy.requiresRestart, choosesFullAccess(runtime, for: session), await controller.hasTurnInFlight,
+                      permissionUpdatesByTabID[tabID]?.id == updateID, sessionOwnsClaudeController(controller, for: session)
+                else { return }
+                session.appendItem(.system(ClaudeCoordinatorPolicy.fullAccessWaitsMessage, sequenceIndex: session.nextSequenceIndex))
+                hostCapabilities.requestUIRefresh(session, true)
+                hostCapabilities.scheduleSave(session)
+                return
+            }
             lifecycleState.controllerLaunchSettingsByTabID[tabID]?.permissionMode = mode
             lifecycleState.controllerLaunchSettingsByTabID[tabID]?.allowsSessionToolGrants = policy.allowsSessionToolGrants
 

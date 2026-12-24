@@ -4516,6 +4516,10 @@ final class ClaudeNativeProviderTurnLifecycleTests: XCTestCase {
         harness.host.claudeCoordinator.lifecycleState.controllerLaunchSettingsByTabID[session.tabID]
     }
 
+    private func fullAccessNoticeCount(in session: AgentTabSession) -> Int {
+        session.items.count(where: { $0.kind == .system && $0.text == ClaudeCoordinatorPolicy.fullAccessWaitsMessage })
+    }
+
     /// The running process cannot take either change. Both used to refuse every message until the turn ended.
     func testMidTurnMessageIsDeliveredWhileMoreAccessWaitsForTheNextLaunch() async throws {
         for turnsShellOn in [false, true] {
@@ -4542,6 +4546,7 @@ final class ClaudeNativeProviderTurnLifecycleTests: XCTestCase {
             XCTAssertEqual(deliveries, [.standard, .cooperativeNext])
             XCTAssertEqual(session.draftText, "")
             XCTAssertFalse(session.items.contains { $0.kind == .error })
+            XCTAssertEqual(fullAccessNoticeCount(in: session), turnsShellOn ? 0 : 1)
             XCTAssertEqual(launchSettings(of: session, harness: h), launched, "The running process keeps its level")
             XCTAssertEqual(coordinator.claudeToolPermissionAdmission(for: session, appliedMode: "default"), .automatic)
             XCTAssertTrue(coordinator.hasEffectiveClaudeControllerLaunchSettingsMismatch(for: session))
@@ -4562,6 +4567,19 @@ final class ClaudeNativeProviderTurnLifecycleTests: XCTestCase {
             XCTAssertEqual(relaunched.allowNativeBashTool, turnsShellOn ? true : launched.allowNativeBashTool)
             await coordinator.shutdownClaudeSession(session)
         }
+    }
+
+    func testRefusedFullAccessSaysNothingWithoutARunningTurn() async throws {
+        let (h, session, controller, _) = try await startCooperativeSpyRun(cooperative: true)
+        await controller.setTurnInFlight(false)
+        let defaults = try installPermissionPreferences(for: session, harness: h)
+        controller.setPermissionAnswer { false }
+        ClaudeAgentToolPreferences.setPermissionLevel(.fullAccess, defaults: defaults)
+        h.host.claudeCoordinator.handlePermissionPreferencesChanged(for: session)
+        let settled = await h.host.claudeCoordinator.awaitPermissionUpdates(for: session, while: { true })
+        XCTAssertTrue(settled)
+        XCTAssertEqual(fullAccessNoticeCount(in: session), 0)
+        await h.host.claudeCoordinator.shutdownClaudeSession(session)
     }
 
     func testMidTurnMessageWaitsForALowerLevelToBeConfirmed() async throws {
