@@ -92,7 +92,7 @@ def resolve(root: Path, scratch_path: str | None = None, *, attempts: int = 3,
     if not 1 <= attempts <= 5 or not 1 <= timeout <= 600:
         raise ValueError('resolution retry bounds exceeded')
     command = ['swift', 'package']
-    # The dependency-free provider package has no lockfile. Root/Sentry jobs
+    # The dependency-free provider package has no lockfile. Root jobs
     # always have one: prohibit pin rewrites there while resolving downloads.
     pinned = (root / 'Package.resolved').is_file()
     if pinned:

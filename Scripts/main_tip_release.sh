@@ -291,7 +291,7 @@ CODEX_MANIFEST="$APPROVED_SOURCE_ROOT/Vendor/Codex/manifest.json"
 cd "$ROOT_DIR"
 
 source "$CONTROL_PLANE_SCRIPTS_DIR/load_release_metadata.sh"
-source "$CONTROL_PLANE_SCRIPTS_DIR/release_sentry_symbols.sh"
+source "$CONTROL_PLANE_SCRIPTS_DIR/release_debug_symbols.sh"
 load_release_metadata "$ROOT_DIR"
 
 fail() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
@@ -339,8 +339,8 @@ fi
 APPCAST="$DIST_DIR/appcast.xml"
 CHECKSUMS="$DIST_DIR/SHA256SUMS"
 BUILD_ARTIFACT_MANIFEST="$ROOT_DIR/.build/release/$APP_NAME-artifact-manifest.json"
-SENTRY_SYMBOLS_DIR="$ROOT_DIR/.build/sentry-symbols/release"
-configure_release_sentry_symbol_mappings "$APP_NAME"
+DEBUG_SYMBOLS_DIR="$ROOT_DIR/.build/debug-symbols/release"
+configure_release_dsym_mappings "$APP_NAME"
 FINAL_ARTIFACT_MANIFEST="$DIST_DIR/$ARCHIVE_BASENAME-artifact-manifest.json"
 FINAL_METADATA="$DIST_DIR/$ARCHIVE_BASENAME-metadata.json"
 ROLLOUT_MANIFEST="$DIST_DIR/identity-rollout.json"
@@ -480,31 +480,6 @@ write_tip_metadata() {
 JSON
 }
 
-require_tip_sentry_configuration() {
-    release_sentry_linking_enabled ||
-        fail "Official Tip signing requires REPOPROMPT_ENABLE_SENTRY=1"
-    require_env SENTRY_DSN
-    require_env REPOPROMPT_SENTRY_AUTH_TOKEN_FILE
-    require_file "$REPOPROMPT_SENTRY_AUTH_TOKEN_FILE"
-    [[ -s "$REPOPROMPT_SENTRY_AUTH_TOKEN_FILE" ]] || fail "Tip Sentry auth token file must not be empty"
-    require_env REPOPROMPT_SENTRY_ORG
-    require_env REPOPROMPT_SENTRY_PROJECT
-    require_command sentry-cli
-    require_file "$CONTROL_PLANE_SCRIPTS_DIR/upload_sentry_debug_symbols.sh"
-}
-
-assert_tip_manifest_telemetry_enabled() {
-    python3 - "$FINAL_ARTIFACT_MANIFEST" <<'PYTHON'
-import json
-import sys
-from pathlib import Path
-
-manifest = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
-if manifest.get("bundle", {}).get("telemetry_enabled") is not True:
-    raise SystemExit("ERROR: final Tip artifact manifest must record telemetry_enabled=true")
-PYTHON
-}
-
 stage_tip() {
     require_command ditto
     require_command curl
@@ -527,7 +502,7 @@ stage_tip() {
         REPOPROMPT_RELEASE_BUILD_NUMBER_OVERRIDE="$TIP_BUILD_NUMBER" \
         REPOPROMPT_TIP_ARCHIVE_CONTRACT=tip-rollout-v1 \
         REPOPROMPT_IDENTITY_MIGRATION_PHASE="$REPOPROMPT_IDENTITY_MIGRATION_PHASE" \
-        REPOPROMPT_ENABLE_SENTRY=1 \
+        REPOPROMPT_GENERATE_DSYMS=1 \
         RELEASE_ALLOW_ADHOC_SIGNING=1 \
         "$CONTROL_PLANE_SCRIPTS_DIR/package_app.sh" release
     REPOPROMPT_RELEASE_SOURCE_ROOT="$ROOT_DIR" \
@@ -536,19 +511,17 @@ stage_tip() {
         "$CONTROL_PLANE_SCRIPTS_DIR/release.sh" preflight-tip
     validate_packaged_legal "$APP_BUNDLE"
     validate_public_app "$APP_BUNDLE" "$BUILD_ARTIFACT_MANIFEST" "Tip staging"
-    REPOPROMPT_ENABLE_SENTRY=1 require_release_sentry_symbols_when_enabled \
-        "$SENTRY_SYMBOLS_DIR" \
-        "${RELEASE_SENTRY_SYMBOL_MAPPINGS[@]}"
+    require_release_dsyms "$DEBUG_SYMBOLS_DIR" "${RELEASE_DSYM_MAPPINGS[@]}"
 
     TMP_DIR="$(mktemp -d)"
     local stage_root="$TMP_DIR/tip-stage"
     mkdir -p "$stage_root/.build/release"
     ditto "$APP_BUNDLE" "$stage_root/.build/release/$APP_NAME.app"
     cp "$BUILD_ARTIFACT_MANIFEST" "$stage_root/.build/release/$APP_NAME-artifact-manifest.json"
-    REPOPROMPT_ENABLE_SENTRY=1 stage_release_sentry_symbols \
-        "$SENTRY_SYMBOLS_DIR" \
-        "$stage_root/.build/sentry-symbols/release" \
-        "${RELEASE_SENTRY_SYMBOL_MAPPINGS[@]}"
+    stage_release_dsyms \
+        "$DEBUG_SYMBOLS_DIR" \
+        "$stage_root/.build/debug-symbols/release" \
+        "${RELEASE_DSYM_MAPPINGS[@]}"
     cp "$ROLLOUT_DECLARATION" "$stage_root/tip-rollout.json"
     write_tip_version_env "$stage_root/version.env"
     cp "$ROOT_DIR/LICENSE" "$ROOT_DIR/THIRD_PARTY_NOTICES.md" "$stage_root/"
@@ -864,7 +837,6 @@ sign_tip_application_phase() {
     require_env REPOPROMPT_PROVISIONING_PROFILE
     require_env RELEASE_COMMIT
     require_env REPOPROMPT_APPROVED_SOURCE_ROOT
-    require_tip_sentry_configuration
     [[ "$SIGN_IDENTITY" == "$EXPECTED_SIGN_IDENTITY" ]] ||
         fail "SIGN_IDENTITY does not match the reviewed $ROLLOUT_IDENTITY identity"
     [[ "$RELEASE_COMMIT" == "$TIP_COMMIT" ]] || fail "RELEASE_COMMIT must match TIP_COMMIT"
@@ -874,10 +846,10 @@ sign_tip_application_phase() {
         REPOPROMPT_TIP_ARCHIVE_CONTRACT=tip-rollout-v1 \
         REPOPROMPT_IDENTITY_MIGRATION_PHASE="$REPOPROMPT_IDENTITY_MIGRATION_PHASE" \
         "$CONTROL_PLANE_SCRIPTS_DIR/validate_staged_release.sh"
-    verify_release_sentry_symbol_uuids_before_signing \
-        "$SENTRY_SYMBOLS_DIR" \
+    verify_release_dsym_uuids_before_signing \
+        "$DEBUG_SYMBOLS_DIR" \
         "$APP_BUNDLE" \
-        "${RELEASE_SENTRY_SYMBOL_MAPPINGS[@]}"
+        "${RELEASE_DSYM_MAPPINGS[@]}"
     REPOPROMPT_RELEASE_SOURCE_ROOT="$ROOT_DIR" \
         REPOPROMPT_RELEASE_BUILD_NUMBER_OVERRIDE="$TIP_BUILD_NUMBER" \
         REPOPROMPT_TIP_ARCHIVE_CONTRACT=tip-rollout-v1 \
@@ -892,13 +864,8 @@ sign_tip_application_phase() {
         --app "$APP_BUNDLE" \
         --output "$FINAL_ARTIFACT_MANIFEST" \
         --expected-architectures "arm64,x86_64"
-    assert_tip_manifest_telemetry_enabled
     write_tip_metadata
     validate_public_app "$APP_BUNDLE" "$FINAL_ARTIFACT_MANIFEST" "Final tip Developer ID app" "$SIGNING_TEAM_ID"
-    upload_release_sentry_symbols \
-        "$SENTRY_SYMBOLS_DIR" \
-        "$CONTROL_PLANE_SCRIPTS_DIR/upload_sentry_debug_symbols.sh" \
-        "${RELEASE_SENTRY_SYMBOL_MAPPINGS[@]}"
 
     if [[ "$ROLLOUT_INSTALLATION_TYPE" == "package" ]]; then
         printf 'OK: signed and validated Tip application for package rollout %s.\n' "$TIP_TAG"

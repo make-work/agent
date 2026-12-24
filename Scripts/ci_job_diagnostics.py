@@ -14,7 +14,7 @@ JOBS = {
     'build-test-bundles': 'Build and Static Gates',
     'build-and-test': 'Root test shards',
     'secret-scan': 'Secret Scan',
-    'integration-products': 'Sentry build / privacy',
+    'integration-products': 'Native app build',
 }
 RECOVERY = '''### Recovery (no gate bypass)
 - Open the failed job/step above. Skipped dependents are consequences, not root causes.
@@ -71,7 +71,7 @@ def prerequisite_report(needs: dict, event: str, *, docs_only: bool = False) -> 
             failure = safe_ids(outputs.get('failure', '')) if result == 'failure' else '—'
         text += f'| {label} | {result} | {failure} |\n'
     if docs_fast_path:
-        text += '\n**Docs-only PR fast path:** macOS build, root shards, and Sentry checks were skipped because every changed file is non-executable documentation; candidate declaration, portable checks, and secret scan all ran and must pass.\n'
+        text += '\n**Docs-only PR fast path:** macOS build, root shards, and the native app build were skipped because every changed file is non-executable documentation; candidate declaration, portable checks, and secret scan all ran and must pass.\n'
     else:
         text += '\n**Prerequisites are not the final verdict:** exact build identity and complete test receipts must also pass below.\n'
     if event == 'push':

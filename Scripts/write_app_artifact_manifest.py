@@ -152,9 +152,6 @@ def collect_manifest(app: Path, expected_architectures: list[str] | None) -> dic
     signing_mode = info.get("RepoPromptSigningMode")
     allow_adhoc_without_requirement = signing_mode == "release-candidate-adhoc"
     require_leaf_certificate = signing_mode in {"developer-id", "local-self-signed", "makework-developer-id"}
-    # Record only whether telemetry is enabled, never the DSN value itself (it is secret).
-    sentry_dsn = info.get("RepoPromptSentryDSN")
-    telemetry_enabled = isinstance(sentry_dsn, str) and bool(sentry_dsn.strip())
     entries = [
         executable_entry(
             app,
@@ -193,7 +190,6 @@ def collect_manifest(app: Path, expected_architectures: list[str] | None) -> dic
             "marketing_version": info.get("CFBundleShortVersionString"),
             "build_number": info.get("CFBundleVersion"),
             "signing_mode": signing_mode,
-            "telemetry_enabled": telemetry_enabled,
             "architecture_policy": "universal-public"
             if actual_architectures == ["arm64", "x86_64"]
             else "host-native",
@@ -241,6 +237,9 @@ def main() -> int:
         recorded = json.loads(args.manifest.read_text(encoding="utf-8"))
     except Exception as exc:
         fail(f"could not read artifact manifest {args.manifest}: {exc}")
+    # Manifests written before error reporting was removed also record this field.
+    if isinstance(recorded, dict) and isinstance(recorded.get("bundle"), dict):
+        recorded["bundle"].pop("telemetry_enabled", None)
     if canonical_bytes(recorded) != canonical_bytes(actual):
         fail(f"artifact manifest does not match app bundle: {args.manifest}")
     print(f"OK: artifact manifest matches app bundle: {args.manifest}")

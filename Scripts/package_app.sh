@@ -36,13 +36,8 @@ truthy(){
         *) return 1 ;;
     esac
 }
-sentry_linking_enabled(){
-    [[ "${REPOPROMPT_ENABLE_SENTRY:-}" == "1" ]]
-}
-require_sentry_upload_credentials(){
-    if [[ -z "${SENTRY_AUTH_TOKEN:-}" && -z "${REPOPROMPT_SENTRY_AUTH_TOKEN_FILE:-}" && -z "${SENTRY_AUTH_TOKEN_FILE:-}" ]]; then
-        fail "REPOPROMPT_UPLOAD_SENTRY_SYMBOLS requires SENTRY_AUTH_TOKEN or REPOPROMPT_SENTRY_AUTH_TOKEN_FILE."
-    fi
+dsym_generation_enabled(){
+    [[ "${REPOPROMPT_GENERATE_DSYMS:-}" == "1" ]]
 }
 remove_stale_artifact_manifests(){
     local manifests=()
@@ -104,7 +99,7 @@ disabled | legacy-preparer) ;;
 *) fail "REPOPROMPT_IDENTITY_MIGRATION_PHASE must be disabled or legacy-preparer" ;;
 esac
 ARTIFACT_MANIFEST="$ROOT_DIR/.build/release/$APP_NAME-artifact-manifest.json"
-SENTRY_SYMBOLS_DIR="$ROOT_DIR/.build/sentry-symbols/$CONF"
+DEBUG_SYMBOLS_DIR="$ROOT_DIR/.build/debug-symbols/$CONF"
 
 IS_RELEASE=0
 [[ "$CONF" == "release" ]] && IS_RELEASE=1
@@ -127,7 +122,6 @@ if [[ "$IDENTITY_PRODUCT" != repoprompt-ce ]]; then
     # version.env describes RepoPrompt CE. Everything else this package is called comes from the product.
     [[ -z "$BUNDLE_ID_OVERRIDE$SIGNING_TEAM_ID_OVERRIDE${REPOPROMPT_STABLE_RELEASE_CONTEXT:-}${REPOPROMPT_TIP_ARCHIVE_CONTRACT:-}" &&
         "$IDENTITY_MIGRATION_PHASE" == disabled ]] || fail "MAKEWORK_PRODUCT=$IDENTITY_PRODUCT cannot use another release identity"
-    ! sentry_linking_enabled || fail "MAKEWORK_PRODUCT=$IDENTITY_PRODUCT is built without telemetry"
     BUNDLE_ID="$IDENTITY_BUNDLE_ID"
     DISPLAY_NAME="$IDENTITY_DISPLAY_NAME"
     BUNDLE_NAME="$IDENTITY_DISPLAY_NAME"
@@ -256,7 +250,7 @@ printf 'Debug secure storage backend marker: %s\n' "$DEBUG_STORAGE_BACKEND_MARKE
 printf 'Signing mode marker: %s\n' "$SIGNING_MODE_MARKER"
 
 SWIFT_BUILD_ARGS=(-c "$CONF")
-if sentry_linking_enabled; then
+if dsym_generation_enabled; then
     SWIFT_BUILD_ARGS+=(-debug-info-format dwarf)
 fi
 SWIFT_SCRATCH="$ROOT_DIR/.build"
@@ -325,25 +319,25 @@ if [[ "$IDENTITY_PRODUCT" != repoprompt-ce ]] && (( ! IS_RELEASE )); then COMPAT
 CLI_PATH="$BUILD_DIR/repoprompt-mcp"
 printf 'BUILD_DIR=%s\nAPP_BUNDLE=%s\nCOMPAT_APP_BUNDLE=%s\nCLI_PATH=%s\nAD_HOC_SIGNING=%s\nARCHITECTURE_POLICY=%s\n' "$BUILD_DIR" "$APP_BUNDLE" "$COMPAT_APP_BUNDLE" "$CLI_PATH" "$USE_ADHOC_SIGNING" "$ARCHITECTURE_POLICY"
 
-generate_sentry_debug_symbols(){
-    sentry_linking_enabled || return 0
-    phase "Generating Sentry debug symbols"
+generate_debug_symbols(){
+    dsym_generation_enabled || return 0
+    phase "Generating debug symbols"
     command -v xcrun >/dev/null 2>&1 || fail "xcrun is required to generate dSYMs."
-    run rm -rf "$SENTRY_SYMBOLS_DIR"
-    run mkdir -p "$SENTRY_SYMBOLS_DIR"
+    run rm -rf "$DEBUG_SYMBOLS_DIR"
+    run mkdir -p "$DEBUG_SYMBOLS_DIR"
     for exe in "$APP_NAME" repoprompt-mcp; do
         [[ -f "$BUILD_DIR/$exe" ]] || fail "Missing built executable for dSYM generation: $BUILD_DIR/$exe"
-        run xcrun dsymutil "$BUILD_DIR/$exe" -o "$SENTRY_SYMBOLS_DIR/$exe.dSYM"
+        run xcrun dsymutil "$BUILD_DIR/$exe" -o "$DEBUG_SYMBOLS_DIR/$exe.dSYM"
     done
     if (( PUBLIC_RELEASE )); then
         local sparkle_dsym="$ROOT_DIR/Vendor/Sparkle/Sparkle.xcframework/macos-arm64_x86_64/dSYMs/Sparkle.framework.dSYM"
         [[ -f "$sparkle_dsym/Contents/Resources/DWARF/Sparkle" ]] ||
             fail "Missing vendored Sparkle framework dSYM payload: $sparkle_dsym"
-        run ditto "$sparkle_dsym" "$SENTRY_SYMBOLS_DIR/Sparkle.framework.dSYM"
+        run ditto "$sparkle_dsym" "$DEBUG_SYMBOLS_DIR/Sparkle.framework.dSYM"
     fi
-    printf 'Sentry debug symbols: %s\n' "$SENTRY_SYMBOLS_DIR"
+    printf 'Debug symbols: %s\n' "$DEBUG_SYMBOLS_DIR"
 }
-generate_sentry_debug_symbols
+generate_debug_symbols
 
 phase "Creating app bundle layout"
 run rm -rf "$APP_BUNDLE"
@@ -600,11 +594,6 @@ if (( PUBLIC_RELEASE )); then
 fi
 run "$CONTROL_PLANE_SCRIPTS_DIR/validate_embedded_mcp_helper_layout.sh" "$APP_BUNDLE" "Packaged app MCP helper layout"
 run "$RUN_WITHOUT_GITHUB_TOKENS" "$CONTROL_PLANE_SCRIPTS_DIR/smoke_embedded_mcp_helper.sh" "$APP_BUNDLE" "Packaged app MCP helper" "$IDENTITY_COMMAND"
-if truthy "${REPOPROMPT_UPLOAD_SENTRY_SYMBOLS:-}"; then
-    sentry_linking_enabled || fail "REPOPROMPT_UPLOAD_SENTRY_SYMBOLS requires REPOPROMPT_ENABLE_SENTRY=1."
-    require_sentry_upload_credentials
-    run "$CONTROL_PLANE_SCRIPTS_DIR/upload_sentry_debug_symbols.sh" "$SENTRY_SYMBOLS_DIR"
-fi
 if [[ "$APP_BUNDLE_MATCHES_COMPAT" != "1" ]]; then
     phase "Updating compatibility app bundle link"
     run mkdir -p "$(dirname "$COMPAT_APP_BUNDLE")"

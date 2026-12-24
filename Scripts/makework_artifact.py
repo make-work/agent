@@ -149,11 +149,11 @@ def reviewed(commit):
 
 
 def context(env):
-    forbidden = ('REPOPROMPT_STABLE_', 'REPOPROMPT_TIP_', 'REPOPROMPT_IDENTITY_', 'REPOPROMPT_SENTRY_',
-                 'EXPECTED_', 'ROLLOUT_', 'LOCAL_SIGNING_', 'LOCAL_SELF_SIGNED', 'SENTRY_')
+    forbidden = ('REPOPROMPT_STABLE_', 'REPOPROMPT_TIP_', 'REPOPROMPT_IDENTITY_',
+                 'EXPECTED_', 'ROLLOUT_', 'LOCAL_SIGNING_', 'LOCAL_SELF_SIGNED')
     require(not any(k.startswith(forbidden) for k in env) and not set(env).intersection({
         'BUNDLE_ID', 'SIGNING_TEAM_ID', 'RELEASE_TAG', 'RELEASE_ALLOW_ADHOC_SIGNING', 'CODESIGN', 'LIPO',
-        'REPOPROMPT_RELEASE_BUILD_NUMBER_OVERRIDE', 'REPOPROMPT_ENABLE_SENTRY', 'REPOPROMPT_UPLOAD_SENTRY_SYMBOLS',
+        'REPOPROMPT_RELEASE_BUILD_NUMBER_OVERRIDE', 'REPOPROMPT_GENERATE_DSYMS',
         'REPOPROMPT_RELEASE_ARCHS', 'REPOPROMPT_CODEX_ARCH', 'REPOPROMPT_EXPECTED_ARCHITECTURES',
         'REPOPROMPT_CONTROL_PLANE_SCRIPTS_DIR', 'MAKEWORK_PRODUCT'}), 'mixed release context')
     require(env.get('SIGN_IDENTITY') == LABEL, 'identity label')
@@ -200,7 +200,7 @@ def candidate(app):
     info = plistlib.loads((app / 'Contents/Info.plist').read_bytes())
     policy(info)
     product_metadata(app, info, CANDIDATE_BUNDLE)
-    require(info['RepoPromptIdentityMigrationPhase'] == 'disabled' and not info['RepoPromptSentryDSN']
+    require(info['RepoPromptIdentityMigrationPhase'] == 'disabled'
             and info['RepoPromptSigningMode'] == 'release-candidate-adhoc', 'candidate markers')
     run('codesign', '--verify', '--deep', '--strict', '--all-architectures', app)
     for executable in (app, app / 'Contents/MacOS' / HELPER):
@@ -254,7 +254,7 @@ def signed(app, selected=None):
         require(info['CFBundleVersion'] == build_number(), 'signed build number')
     product_metadata(app, info, BUNDLE)
     require(info['RepoPromptSigningMode'] == 'makework-developer-id'
-            and info['RepoPromptIdentityMigrationPhase'] == 'disabled' and not info['RepoPromptSentryDSN']
+            and info['RepoPromptIdentityMigrationPhase'] == 'disabled'
             and info['RepoPromptDebugSecureStorageBackend'] == 'keychain', 'signed app metadata')
     profile = app / 'Contents/embedded.provisionprofile'
     run('python3', SCRIPTS / 'embedded_provisioning_profile.py', 'validate', profile)
@@ -394,8 +394,8 @@ def verify_return(directory, commit, stage_hash, receipt_hash):
     if os.environ.get('GITHUB_ACTIONS') == 'true':
         manifest = json.loads((directory / MANIFEST).read_bytes())
         require(manifest['bundle'] == dict(identifier=BUNDLE, build_number=build_number(), marketing_version=marketing(),
-                signing_mode='makework-developer-id', architecture_policy='host-native', architectures=[ARCHS],
-                telemetry_enabled=False) and manifest['bundle']['telemetry_enabled'] is False, 'signed manifest')
+                signing_mode='makework-developer-id', architecture_policy='host-native', architectures=[ARCHS]),
+                'signed manifest')
     path = directory / 'receipt.json'
     receipt_bytes = path.read_bytes()
     require(hashlib.sha256(receipt_bytes).hexdigest() == receipt_hash, 'return digest')

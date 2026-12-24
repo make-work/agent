@@ -81,7 +81,6 @@ STYLE_PATHS=(
     "Tests/RepoPromptPersistenceTests"
     "Tests/RepoPromptSettingsCoreTests"
     "Tests/RepoPromptProviderQuotaTests"
-    "Tests/RepoPromptSentryTests"
     "Tests/RepoPromptAIContractsTests"
     "Tests/RepoPromptACPProvidersTests"
     "Tests/RepoPromptAgentProviderContractsTests"

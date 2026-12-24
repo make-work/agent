@@ -119,13 +119,13 @@ class PlannerTests(unittest.TestCase):
         for bad in ('Cancelled by user', 'Canceling since a higher priority waiting request for ci-tests-main-2 exists'):
             self.assertEqual(recovery.plan(source(), jobs, {**texts, 21: bad}, [], jobs).action, 'none')
 
-    def test_parallel_sentry_and_shard_evictions_retry_only_failed_jobs(self):
+    def test_parallel_app_build_and_shard_evictions_retry_only_failed_jobs(self):
         texts = {
             20: 'Canceling since a higher priority waiting request for ci-tests-main-1 exists',
-            30: 'Canceling since a higher priority waiting request for ci-sentry-main exists',
+            30: 'Canceling since a higher priority waiting request for ci-app-main exists',
         }
-        for name in ('integration-products', 'integration-products / Sentry Build and Privacy'):
-            with self.subTest(sentry_job=name):
+        for name in ('integration-products', 'integration-products / Native App Build'):
+            with self.subTest(app_job=name):
                 jobs = [job(recovery.ROOT, 10),
                         job('Test Root Shard (No Build) (1)', 20, 'cancelled', assigned=False),
                         job(name, 30, 'cancelled', assigned=False), aggregate()]
@@ -133,7 +133,7 @@ class PlannerTests(unittest.TestCase):
                 self.assertEqual((decision.action, decision.job_id), ('retry_failed', None))
 
                 for bad in ('', texts[20], 'Cancelled by user', STARTUP):
-                    with self.subTest(sentry_annotation=bad):
+                    with self.subTest(app_annotation=bad):
                         self.assertEqual(recovery.plan(source(), jobs, {**texts, 30: bad}, [], jobs).action, 'none')
 
                 evicted_root = job(recovery.ROOT, 10, 'cancelled', assigned=False)
@@ -181,11 +181,11 @@ class PlannerTests(unittest.TestCase):
                 self.assertEqual(decision.action, 'none')
 
     def test_reusable_caller_eviction_requires_exact_name_and_annotation(self):
-        text = 'Canceling since a higher priority waiting request for ci-sentry-main exists'
+        text = 'Canceling since a higher priority waiting request for ci-app-main exists'
         for name, evidence, assigned, expected in (
                 ('integration-products', text, False, 'retry_job'),
                 ('integration-products-other', text, False, 'none'),
-                ('integration-products', text.replace('ci-sentry-main', 'ci-build-main'), False, 'none'),
+                ('integration-products', text.replace('ci-app-main', 'ci-build-main'), False, 'none'),
                 ('integration-products', '', False, 'none'),
                 ('integration-products', text, True, 'none')):
             with self.subTest(name=name, evidence=evidence, assigned=assigned):

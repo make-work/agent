@@ -827,22 +827,22 @@ class ModuleExecutionTests(unittest.TestCase):
         pkg_frameworks.mkdir(parents=True)
         sparkle = self.root / "Vendor/Sparkle/Sparkle.xcframework/macos-arm64_x86_64/Sparkle.framework"
         sparkle.mkdir(parents=True)
-        sentry = self.root / ".build/swiftbuild/artifacts/sentry-cocoa/Sentry-Dynamic.xcframework/macos-arm64_x86_64/Sentry.framework"
-        sentry.mkdir(parents=True)
-        static_sentry = self.root / ".build/swiftbuild/artifacts/sentry-cocoa/Sentry.xcframework/macos-arm64_x86_64/Sentry.framework"
-        static_sentry.mkdir(parents=True)
-        (static_sentry / "Sentry").write_bytes(b"!<arch>\nstatic")
-        ios_sentry = self.root / ".build/swiftbuild/artifacts/sentry-cocoa/Sentry-Dynamic.xcframework/ios-arm64/Sentry.framework"
-        ios_sentry.mkdir(parents=True)
-        bundle = products / "RepoPromptSentryTests.xctest"
+        dynamic = self.root / ".build/swiftbuild/artifacts/fixture/Fixture-Dynamic.xcframework/macos-arm64_x86_64/Fixture.framework"
+        dynamic.mkdir(parents=True)
+        static = self.root / ".build/swiftbuild/artifacts/fixture/Fixture.xcframework/macos-arm64_x86_64/Fixture.framework"
+        static.mkdir(parents=True)
+        (static / "Fixture").write_bytes(b"!<arch>\nstatic")
+        ios = self.root / ".build/swiftbuild/artifacts/fixture/Fixture-Dynamic.xcframework/ios-arm64/Fixture.framework"
+        ios.mkdir(parents=True)
+        bundle = products / "RepoPromptMCPCoreTests.xctest"
         bundle.mkdir()
 
         env = runner.module_runtime_environment(bundle, {"DYLD_FRAMEWORK_PATH": "/existing"}, self.root)
         fw_paths = env["DYLD_FRAMEWORK_PATH"].split(":")
-        self.assertEqual(fw_paths[:4], [str(products), str(pkg_frameworks), str(sparkle.parent), str(sentry.parent)])
+        self.assertEqual(fw_paths[:4], [str(products), str(pkg_frameworks), str(sparkle.parent), str(dynamic.parent)])
         self.assertEqual(fw_paths[-1], "/existing")
-        self.assertNotIn(str(static_sentry.parent), fw_paths)
-        self.assertNotIn(str(ios_sentry.parent), fw_paths)
+        self.assertNotIn(str(static.parent), fw_paths)
+        self.assertNotIn(str(ios.parent), fw_paths)
         self.assertEqual(env["DYLD_LIBRARY_PATH"].split(":")[:4], fw_paths[:4])
 
     def test_module_run_rejects_non_test_targets_and_missing_bundles(self) -> None:

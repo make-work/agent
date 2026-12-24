@@ -1,8 +1,8 @@
 # CI test gate contract
 
 `CI` uses six macOS jobs total: one **Build and Static Gates** job, four
-**Test Root Shard (No Build)** matrix workers, and the secret-free Sentry
-build/privacy job. Each shard retains its own execution deadline and exact artifact
+**Test Root Shard (No Build)** matrix workers, and the secret-free
+**Native App Build** job. Each shard retains its own execution deadline and exact artifact
 output; `fail-fast: false` keeps ordinary failures from cancelling siblings.
 The #1623 sequential-worker experiment is reverted without reverting build-once
 reuse, producer-bound retry validation, or full coverage.
@@ -10,7 +10,7 @@ Universal release packaging and older-runtime artifact smoke instead qualify the
 exact artifacts in Tip, stable, and explicit manual Release Candidate workflows.
 The exact required check **Style** runs last
 on Linux. It depends on the candidate declaration, shared job, all shards,
-Secret Scan, and Sentry/privacy. Code changes require every prerequisite to
+Secret Scan, and the native app build. Code changes require every prerequisite to
 succeed. The verified docs-only path can skip the macOS jobs.
 The final gate prints those prerequisite results in its job summary so an
 upstream test or infrastructure failure is not mistaken for a formatting error.
@@ -25,24 +25,23 @@ The shared job builds all root and app-free test targets once via `ci-build-test
 and the four root shards execute every test target with exact union coverage
 verification (avoiding a redundant second SwiftBuild compile/run loop of all
 app-free modules on every PR; `./conductor test --module <Target>` remains
-available for fast local development). Sentry-enabled build/privacy checks gate
+available for fast local development). The native app build gates
 Style through the secret-free product workflow (`ci-integration-products.yml`,
 which also supports manual `workflow_dispatch`). `Release Candidate` remains a
 supplemental manual workflow with independent scheduling. Only obsolete
 first-attempt PR previews supersede one another in CI; queue/main profile runs
 retain their evidence. There are no test/build retries or continue-on-error.
 
-Sentry/privacy waits for the root build/static gates and secret scan to succeed
+The native app build waits for the root build/static gates and secret scan to succeed
 so rejected candidates do not consume additional macOS capacity, then runs in
-parallel with the four root shards using an isolated `RepoPromptSentryTests`
-target so it does not recompile the entire test suite. On `pull_request` runs
+parallel with the four root shards. On `pull_request` runs
 whose verified diff touches exclusively non-executable documentation files,
 macOS jobs are skipped while candidate admission, portable checks, secret scan,
-and final Style remain blocking. Skipped Sentry/privacy remains a failing
+and final Style remain blocking. A skipped native app build remains a failing
 prerequisite for Style on all other runs. The manual Release Candidate
 job can reuse a main-diagnostic-seeded cache of compatible SwiftPM intermediates, but still rebuilds and
 packages the current candidate and executes every smoke check. Root type-check
-measurements remain clean, and the Sentry job restores only dependency git
+measurements remain clean, and the native app build restores only dependency git
 mirrors/checkouts and checksum-verified dependency binaries (never compiled
 products). See [capacity and scheduling](ci-admission.md#runner-capacity-and-scheduling)
 for the measured backlog and the isolated-run latency tradeoff.
@@ -93,7 +92,7 @@ Every suite requires a zero process exit, a terminal XCTest success/count,
 **executed == assigned**, and exact completed-identity multiplicities. Zero,
 partial, duplicate, wrong-identity, crashed, and early-exit results cannot
 publish a success receipt. XCTest skips count as executed by XCTest, but are
-recorded separately as skipped, not passed. CI filtered Sentry runs and module
+recorded separately as skipped, not passed. CI module
 XCTest executions apply the same count/identity checks; developer no-match
 semantics remain unchanged.
 
@@ -130,7 +129,7 @@ Existing source/compiled caches remain intact. SwiftPM remains responsible for
 binary checksums and workspace state; no partial-download cache is saved on
 failure.
 
-Root, owning-module scratch, provider, and Sentry package resolution is explicit
+Root, owning-module scratch, provider, and native app package resolution is explicit
 before package-consuming checks. Each gets at most three five-minute attempts,
 with 10s/20s backoff. Each attempt owns a private process session. Timeout or
 nonzero exit terminates all remaining process groups in that session before
@@ -141,10 +140,10 @@ the dependency-free provider has none.
 Exhaustion is labeled infrastructure failure and remains red. Builds and tests
 are never retried to hide deterministic failures.
 
-Remaining limits: caches and retries cannot guarantee GitHub/Sentry availability;
+Remaining limits: caches and retries cannot guarantee GitHub availability;
 skipped tests are visible exceptions, not proof their assertions ran; raw-log/receipt
 parsing is XCTest-specific and intentionally fails closed if its output format
-changes. Sentry failures block integration; packaging and artifact compatibility failures
+changes. Native app build failures block integration; packaging and artifact compatibility failures
 block release qualification/publication, not Style. The integration profile uses
 six macOS jobs; this scheduling boundary does not eliminate transport failures,
 runner capacity limits, or timing variance. Green Style alone is not publishability.

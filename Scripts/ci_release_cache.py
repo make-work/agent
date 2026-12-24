@@ -34,7 +34,7 @@ POLICY_FILES = (
     'Scripts/package_app.sh',
     'Scripts/release.sh',
     'Scripts/main_tip_release.sh',
-    'Scripts/release_sentry_symbols.sh',
+    'Scripts/release_debug_symbols.sh',
     'Scripts/conductor.py',
     'Vendor/Sparkle/SHA256SUMS',
     '.github/upstream-workflows/ci-integration-products.yml',
@@ -50,7 +50,7 @@ def _package_directories(source: Path):
         yield from os.walk(source / name)
 
 
-def key(source: Path, tooling: Path, sentry: bool, toolchain: dict, product: str = product_identity.REPOPROMPT_CE) -> str:
+def key(source: Path, tooling: Path, toolchain: dict, product: str = product_identity.REPOPROMPT_CE) -> str:
     files = {}
     for path in ('Package.swift', 'Package.resolved'):
         files['source/' + path] = (source / path).read_bytes().hex()
@@ -66,7 +66,7 @@ def key(source: Path, tooling: Path, sentry: bool, toolchain: dict, product: str
     for path in sorted((tooling / 'Scripts/patches').glob('*.patch')):
         files['tooling/' + path.relative_to(tooling).as_posix()] = path.read_bytes().hex()
     identity = {'schema': 1, 'source_path': str(source.resolve()),
-                'tooling_path': str(tooling.resolve()), 'sentry': sentry,
+                'tooling_path': str(tooling.resolve()),
                 'toolchain': toolchain, 'files': files, 'product': product}
     digest = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
     return 'swiftpm-release-v2-' + digest
@@ -88,10 +88,9 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--source-root', type=Path, default=Path.cwd())
     parser.add_argument('--tooling-root', type=Path, default=Path.cwd())
-    parser.add_argument('--sentry', choices=('0', '1'), required=True)
     args = parser.parse_args()
     print(key(args.source_root.resolve(), args.tooling_root.resolve(),
-              args.sentry == '1', installed_toolchain(), product_identity.selected()))
+              installed_toolchain(), product_identity.selected()))
 
 
 if __name__ == '__main__':
