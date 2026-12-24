@@ -86,15 +86,18 @@ struct WorkspaceSwitchBlockageReport: Equatable {
 
 struct WorkspaceSwitchBlockedNotice: Identifiable, Equatable {
     let id: UUID
+    let title: String
     let message: String
     let blockingOperationID: UUID?
 
     init(
         id: UUID = UUID(),
+        title: String = "Workspace Switch Blocked",
         message: String,
         blockingOperationID: UUID? = nil
     ) {
         self.id = id
+        self.title = title
         self.message = message
         self.blockingOperationID = blockingOperationID
     }
@@ -247,7 +250,7 @@ struct WorkspaceSwitchConfirmationModifier: ViewModifier {
                 {
                     Color.clear
                         .alert(
-                            "Workspace Switch Blocked",
+                            notice.title,
                             isPresented: Self.blockedNoticePresentationBinding(
                                 manager: workspaceManager,
                                 noticeID: notice.id
