@@ -2979,13 +2979,118 @@ final class AgentComposerProjectionEquivalenceTests: XCTestCase {
         try await assertCanonicalMidTurnCodexDispatch(withAttachment: true, cancelBeforeWrite: true)
     }
 
-    private func assertCanonicalMidTurnCodexDispatch(
-        withAttachment: Bool, bootstrapReady: Bool = true, cancelDuringSetup: Bool = false, cancelBeforeWrite: Bool = false
-    ) async throws {
+    func testCodexQueuedFileSendNowSteersActiveTurn() async throws {
+        try await assertCanonicalMidTurnCodexDispatch(withAttachment: true, fromQueue: true)
+    }
+
+    func testCodexQueuedFileRefusedAfterSendNowReturnsToTheComposer() async throws {
+        try await assertCanonicalMidTurnCodexDispatch(withAttachment: true, bootstrapReady: false, fromQueue: true)
+    }
+
+    func testCodexQueuedFileStartsNextTurnOnce() async throws {
+        let fixture = try await makeCanonicalSession()
+        let (agent, host, session) = (fixture.agent, fixture.host, fixture.session)
+        let controller = ComposerRoutingCodexController()
+        _ = try await controller.startOrResume(existing: nil, baseInstructions: "", model: "gpt-5.4", reasoningEffort: nil, serviceTier: nil)
+        session.codexController = controller
+        session.codexConversationID = "queued-file-thread"
+        session.codexNeedsReconnect = false
+        session.codexControllerFeatureState = .init(
+            computerUseEnabled: false,
+            goalSupportEnabled: CodexGoalSupport.isEnabled,
+            reasoningSummariesEnabled: CodexReasoningSummaries.isEnabled,
+            memoriesEnabled: CodexMemories.isEnabled,
+            capabilities: host.codexCoordinator.codexCapabilitiesForLaunch(session.isMCPRelated)
+        )
+        session.codexControllerWorkspacePaths = try host.codexCoordinator.runtimeWorkspacePathsProvider(session)
+        session.codexControllerPermissionProfile = session.permissionProfile
+        session.codexControllerTaskLabelKind = session.mcpControlContext?.taskLabelKind
+        session.installRunID(UUID())
+        let first = session.beginRunAttempt(source: "codex-first-turn")
+        session.runState = .running
+        defer {
+            session.codexController = nil
+            session.runState = .idle
+            if let ownership = session.activeRunOwnership { _ = session.endRunAttempt(ifCurrent: ownership, source: "codex-queued-file") }
+        }
+
+        let image = fixture.directory.appendingPathComponent("queued.png")
+        try Data("queued image".utf8).write(to: image)
+        let file = AgentFileAttachment(source: .localFile(path: image.path))
+        session.pendingFileAttachments = [file]
+        XCTAssertEqual(agent.enqueueComposerMessage(tabID: session.tabID, rawDraftSnapshot: "use this next"), .queued)
+        let instruction = try XCTUnwrap(session.pendingInstructions.first)
+        XCTAssertTrue(controller.submittedTurns.isEmpty, "The Queue button waits for the turn to end")
+
+        // The first turn ends and its terminal barrier reserves the queued message.
+        session.runState = .completed
+        _ = session.endRunAttempt(ifCurrent: first, source: "codex-first-turn")
+        session.pendingInstructions.removeFirst()
+        session.mcpFollowUpRunPending = true
+        await host.scope.continuation.startFollowUp(
+            session: session, instruction: instruction, launch: host.makeCanonicalContinuationLaunch(for: session)
+        )
+        XCTAssertEqual(controller.submittedTurns.map(\.attachments), [[file]])
+        XCTAssertEqual(controller.submittedTurns.map(\.expectedTurnID), [nil])
+        XCTAssertTrue(controller.submittedTurns.first?.text.contains("use this next") == true)
+        XCTAssertEqual(session.items.filter { $0.id == instruction.queuedTurn?.id }.map(\.attachments), [[file]])
+        XCTAssertEqual(session.draftText, "")
+        XCTAssertTrue(session.pendingFileAttachments.isEmpty)
+        XCTAssertTrue(session.composerState.dispatchingFiles.isEmpty)
+    }
+
+    func testRefusedQueuedMessageReturnsItsTextAndFilesOnce() async throws {
+        let path = "QueuedNote.swift"
+        let fixture = try await makeCanonicalSession(repoFiles: [path: "let queuedMarker = 1"])
+        let (agent, session) = (fixture.agent, fixture.session)
+        session.selectedAgent = .claudeCode
+        session.installRunID(UUID())
+        let ownership = session.beginRunAttempt(source: "queued-refusal")
+        session.runState = .waitingForApproval
+        defer {
+            session.runState = .idle
+            _ = session.endRunAttempt(ifCurrent: ownership, source: "queued-refusal")
+        }
+        agent.addPendingTaggedFile(tabID: session.tabID, relativePath: path)
+        let tags = session.pendingTaggedFileAttachments
+        XCTAssertEqual(tags.map(\.relativePath), [path])
+        XCTAssertEqual(
+            agent.enqueueComposerMessage(tabID: session.tabID, rawDraftSnapshot: "read this", delivery: .steerWhenReady), .queued
+        )
+        let id = try XCTUnwrap(session.pendingInstructions.first?.queuedTurn?.id)
+        let rows = session.items
+
+        // Another approval appears while the file is being read, so the writer refuses after publishing the row.
+        agent.test_afterExplicitTaggedFilePreparation = { $0.runState = .waitingForApproval }
+        defer { agent.test_afterExplicitTaggedFilePreparation = nil }
+        session.runState = .running
+        XCTAssertEqual(agent.promoteQueuedComposerMessageToSteer(tabID: session.tabID, id: id), .submitted)
+        try await AsyncTestWait.waitUntil("the refused message returns", timeout: 5) {
+            session.pendingTaggedFileAttachments == tags && session.activeComposerSubmitAttempt == nil
+        }
+        XCTAssertEqual(session.runState, .waitingForApproval, "The refusal must come after preparation")
+        XCTAssertEqual(session.draftText, "read this")
+        XCTAssertEqual(session.items, rows)
+        XCTAssertTrue(session.pendingInstructions.isEmpty)
+        XCTAssertTrue(session.composerState.dispatchingFiles.isEmpty)
+    }
+
+    private struct CanonicalSessionFixture {
+        let agent: AgentModeViewModel
+        let host: AgentSessionRuntimeHost
+        let session: AgentTabSession
+        let directory: URL
+    }
+
+    /// One saved session behind a real window and workspace host, with no provider running.
+    private func makeCanonicalSession(repoFiles: [String: String] = [:]) async throws -> CanonicalSessionFixture {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("CanonicalMidTurnCodexPositive-\(UUID().uuidString)", isDirectory: true)
         let repoURL = directory.appendingPathComponent("repo", isDirectory: true)
         try FileManager.default.createDirectory(at: repoURL, withIntermediateDirectories: true)
+        for (name, contents) in repoFiles {
+            try Data(contents.utf8).write(to: repoURL.appendingPathComponent(name))
+        }
         let runtime = MCPDomainRuntime(configuration: .init(
             mode: .app, profileIdentifier: "canonical-codex-row1-\(UUID().uuidString)", storageDirectory: directory,
             workspaceStorageDirectory: directory.appendingPathComponent("workspaces"),
@@ -3067,6 +3172,15 @@ final class AgentComposerProjectionEquivalenceTests: XCTestCase {
         agent.setAgentModeActive(true)
         try await AsyncTestWait.waitUntil("select codex row 1 tab") { agent.currentTabID == sourceTab.id }
         let session = await agent.ensureSessionReady(tabID: sourceTab.id, expectedWorkspaceID: workspace.id)
+        return .init(agent: agent, host: host, session: session, directory: directory)
+    }
+
+    private func assertCanonicalMidTurnCodexDispatch(
+        withAttachment: Bool, bootstrapReady: Bool = true, cancelDuringSetup: Bool = false, cancelBeforeWrite: Bool = false,
+        fromQueue: Bool = false
+    ) async throws {
+        let fixture = try await makeCanonicalSession()
+        let (agent, host, session, directory) = (fixture.agent, fixture.host, fixture.session, fixture.directory)
         session.selectedAgent = .codexExec
 
         var observerCancellations = 0
@@ -3150,22 +3264,33 @@ final class AgentComposerProjectionEquivalenceTests: XCTestCase {
         let secondPrompt = "Second mid-turn input"
         var presentedTarget: AgentComposerSubmitTarget?
         try await AsyncTestWait.waitUntil("canonical Codex Row 1 publishes submit target") {
-            presentedTarget = agent.makeComposerSubmitTarget(tabID: sourceTab.id, session: session)
+            presentedTarget = agent.makeComposerSubmitTarget(tabID: session.tabID, session: session)
             return presentedTarget != nil
         }
         let target = try XCTUnwrap(presentedTarget)
-        let attempt = AgentComposerSubmitAttempt(
-            id: UUID(), target: target, inputRevision: 0, noticeRevision: 0, rawDraftSnapshot: secondPrompt
-        )
-        guard case let .claimed(claim) = agent.claimComposerSubmitForImmediatePresentation(attempt) else {
-            return XCTFail("Canonical Codex composer failed to claim Row 1 second input")
+        if fromQueue {
+            XCTAssertEqual(agent.enqueueComposerMessage(tabID: session.tabID, rawDraftSnapshot: secondPrompt), .queued)
+            XCTAssertTrue(session.pendingFileAttachments.isEmpty)
+            let turn = try XCTUnwrap(session.pendingInstructions.first?.queuedTurn)
+            XCTAssertEqual(turn.attachments, files)
+            XCTAssertEqual(agent.promoteQueuedComposerMessageToSteer(tabID: session.tabID, id: turn.id), .submitted)
+            XCTAssertTrue(session.pendingInstructions.isEmpty)
+            XCTAssertTrue(session.composerState.dispatchingFiles.isEmpty)
+            XCTAssertNil(session.activeComposerSubmitAttempt)
+        } else {
+            let attempt = AgentComposerSubmitAttempt(
+                id: UUID(), target: target, inputRevision: 0, noticeRevision: 0, rawDraftSnapshot: secondPrompt
+            )
+            guard case let .claimed(claim) = agent.claimComposerSubmitForImmediatePresentation(attempt) else {
+                return XCTFail("Canonical Codex composer failed to claim Row 1 second input")
+            }
+            let submission = await agent.executePresentedComposerSubmitAttempt(text: secondPrompt, claim: claim)
+            XCTAssertEqual(submission, .submitted)
+            XCTAssertFalse(
+                host.scope.linkExecution?.composerSubmitClaimIsCurrent(claim) ?? true,
+                "Composer claim must be released immediately after handing the queued input to the active run"
+            )
         }
-        let submission = await agent.executePresentedComposerSubmitAttempt(text: secondPrompt, claim: claim)
-        XCTAssertEqual(submission, .submitted)
-        XCTAssertFalse(
-            host.scope.linkExecution?.composerSubmitClaimIsCurrent(claim) ?? true,
-            "Composer claim must be released immediately after handing the queued input to the active run"
-        )
         XCTAssertTrue(controller.submittedTurns.isEmpty)
         XCTAssertTrue(session.pendingFileAttachments.isEmpty)
         XCTAssertEqual(session.attachmentTurnState, originalTurnState)

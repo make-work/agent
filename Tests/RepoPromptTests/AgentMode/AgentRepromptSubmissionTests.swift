@@ -35,8 +35,8 @@ final class AgentRepromptSubmissionTests: XCTestCase {
         let actions = AgentComposerActions.make(vm: vm, subject: .tab(tab), composerUI: vm.ui.composer, windowID: 1)
         let target = try XCTUnwrap(vm.makeComposerSubmitTarget(tabID: tab, session: session))
         actions.storeDraft(tab, "first", 0)
-        XCTAssertEqual(actions.queueMessage(target, "first", true), .queued)
-        let row = try XCTUnwrap(session.userQueuedComposerMessages(canPromoteUnreserved: true).first)
+        XCTAssertEqual(actions.queueMessage(target, "first", .steerWhenReady), .queued)
+        let row = try XCTUnwrap(session.userQueuedComposerMessages(canPromote: { vm.canPromoteQueuedComposerMessage($0, for: session) }).first)
         XCTAssertFalse(row.canPromoteNow)
         XCTAssertEqual(row.attachmentCount, 1)
         XCTAssertEqual(row.taggedFileCount, 1)
@@ -48,7 +48,7 @@ final class AgentRepromptSubmissionTests: XCTestCase {
         let restored = actions.loadDraft(tab)
         XCTAssertEqual(restored.text, "first")
         actions.storeDraft(tab, restored.text, restored.restorationSequence)
-        XCTAssertEqual(actions.queueMessage(target, restored.text, false), .queued)
+        XCTAssertEqual(actions.queueMessage(target, restored.text, .afterTurn), .queued)
         XCTAssertEqual(vm.enqueueComposerMessage(tabID: tab, rawDraftSnapshot: "second"), .queued)
         vm.storeDraftText(for: tab, "newer")
         let head = session.pendingInstructions.removeFirst()
@@ -139,7 +139,7 @@ final class AgentRepromptSubmissionTests: XCTestCase {
         for _ in 0 ..< 2 {
             XCTAssertEqual(vm.enqueueComposerMessage(tabID: tabID, rawDraftSnapshot: "same"), .queued)
         }
-        let rows = session.userQueuedComposerMessages(canPromoteUnreserved: true)
+        let rows = session.userQueuedComposerMessages(canPromote: { _ in true })
         XCTAssertEqual(rows.map(\.displayText), ["same", "same"])
         XCTAssertEqual(Set(rows.map(\.id)).count, 2)
         XCTAssertEqual(session.items, original)

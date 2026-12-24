@@ -61,7 +61,7 @@ extension AgentModeViewModel {
         switch links.inputRouting(for: session, hasImages: !session.pendingFileAttachments.isEmpty).composer {
         case .followUp: return true
         case .steer:
-            return session.acpSteerSlotIsTaken
+            return session.acpSteerSlotIsTaken || session.pendingHandoff.providerSwitchDelivery == .sending
                 || session.pendingInstructions.contains { $0.queuedTurn?.delivery == .steerWhenReady }
         case .codex, .start, .waitingInstruction, .restartClaudeForImages: return false
         }

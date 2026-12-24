@@ -2745,7 +2745,7 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
             let steered = [image.file, notes.file]
             session.pendingFileAttachments = steered
             XCTAssertEqual(
-                vm.enqueueComposerMessage(tabID: tabID, rawDraftSnapshot: text, onlyForFollowUp: true), .notEligible
+                vm.enqueueComposerMessage(tabID: tabID, rawDraftSnapshot: text, delivery: .steerWhenReady), .notEligible
             )
             XCTAssertEqual(vm.submitUserTurn(text: text, tabID: tabID), .submitted)
             let prompt = try await fixture.scheduler.waitForPrompt(2)
@@ -2840,7 +2840,7 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
         )
         XCTAssertEqual(session.pendingFileAttachments, [image])
         XCTAssertEqual(
-            vm.enqueueComposerMessage(tabID: tabID, rawDraftSnapshot: "Look at this", onlyForFollowUp: true), .queued
+            vm.enqueueComposerMessage(tabID: tabID, rawDraftSnapshot: "Look at this", delivery: .steerWhenReady), .queued
         )
         XCTAssertEqual(session.pendingInstructions.first?.queuedTurn?.attachments, [image])
         XCTAssertTrue(session.pendingACPSteeringInstructions.isEmpty)
