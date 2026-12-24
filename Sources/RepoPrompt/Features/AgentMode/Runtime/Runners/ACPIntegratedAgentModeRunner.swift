@@ -191,7 +191,7 @@ final class ACPIntegratedAgentModeRunner {
             if origin.writer.ownsPersistentClaim, session.currentRestorationBindingToken == binding {
                 await cancelExistingControllerStartupBeforeSend(
                     session: session, ownership: ownership, attachmentReservationID: attachmentReservationID,
-                    errorText: endedText
+                    errorText: endedText, startOutcome: startOutcome
                 )
             }
             return false
@@ -265,7 +265,7 @@ final class ACPIntegratedAgentModeRunner {
                     )
                     await cancelExistingControllerStartupBeforeSend(
                         session: session, ownership: ownership, attachmentReservationID: attachmentReservationID,
-                        errorText: endedText
+                        errorText: endedText, startOutcome: startOutcome
                     )
                     return nil
                 }
@@ -1079,18 +1079,23 @@ final class ACPIntegratedAgentModeRunner {
         session: AgentTabSession,
         ownership: AgentRunOwnership,
         attachmentReservationID: UUID?,
-        errorText: String?
+        errorText: String?,
+        startOutcome: AgentRunStartOutcomeRecorder?
     ) async {
         guard isStartupStillCurrent(session: session, runAttemptID: ownership.attemptID),
               session.activeRunOwnership == ownership else { return }
+        // A returned message keeps its files and carries the reason, so the chat gets no error row.
+        let returnsMessage = errorText != nil && startOutcome?.returnsUnsentMessage == true
+        if returnsMessage { startOutcome?.recordStartFailure(message: errorText) }
         hooks.providerInput.recordPendingHandoffSendOutcome(session, false)
         onACPSteeringTerminalCut?(session, ownership, nil, .cancelled)
         await terminalCommitBarrier.commit(.init(
             binding: hooks.bindTerminalSession(session), ownership: ownership,
             expectedRunID: session.runID, terminalState: .cancelled,
             source: "acp.existingControllerStartupCancelled",
-            errorText: errorText,
-            attachmentReservationID: attachmentReservationID, attachmentDisposition: .deleteFiles,
+            errorText: returnsMessage ? nil : errorText,
+            attachmentReservationID: attachmentReservationID,
+            attachmentDisposition: returnsMessage ? .restoreToPending : .deleteFiles,
             finalizeNonCodexUsage: true, supportsFollowUp: false, notifyTurnComplete: false,
             prepareProviderState: { nil }
         ))

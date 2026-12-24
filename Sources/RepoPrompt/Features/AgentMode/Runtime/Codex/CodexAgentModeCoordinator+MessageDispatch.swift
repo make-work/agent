@@ -103,6 +103,7 @@ extension CodexAgentModeCoordinator {
         selfCompactDispatchID: AgentSelfCompactionDispatchID? = nil,
         providerLaunchInput: AgentProviderLaunchInput? = nil,
         recoverRejectedCodexStart: (@MainActor (AgentRunOwnership, String) async -> Void)? = nil,
+        returnsUnsentMessage: Bool = false,
         inputResourcesAreCurrent callerResourcesAreCurrent: @escaping @MainActor () -> Bool = { true },
         validateInputResources: (@MainActor () async -> Bool)? = nil,
         inputAttemptChanged: (@MainActor (Bool) -> Void)? = nil
@@ -1316,14 +1317,22 @@ extension CodexAgentModeCoordinator {
                             for: session, runID: sendRunID, allowsStartup: callerResourcesAreCurrent()
                         )
                     }
+                    // A returned message keeps its files and carries the reason, so the chat gets no error row.
+                    let returnedReason = returnsUnsentMessage ? endedText : nil
+                    if returnedReason != nil {
+                        attachmentRuntime?.finalizeAttachmentsForTurn(
+                            for: session, reservationID: attachmentReservationID, disposition: .restoreToPending
+                        )
+                    }
                     await finalizeCodexRun(
                         session,
                         turnStatus: .interrupted,
                         reason: "send-cancelled",
-                        errorMessage: endedText,
+                        errorMessage: returnedReason == nil ? endedText : nil,
                         notifyOnCompleted: false,
                         expectedOwnership: ownership
                     )
+                    if let returnedReason { return .preDispatchRejected(message: returnedReason) }
                 } else {
                     attachmentRuntime?.finalizeAttachmentsForTurn(
                         for: session,
