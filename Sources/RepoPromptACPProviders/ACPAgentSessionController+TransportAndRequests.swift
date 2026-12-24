@@ -529,9 +529,14 @@ extension ACPAgentSessionController {
 
     private func isNeutralConfigOption(_ option: [String: Any]) -> Bool {
         let current = option["currentValue"]
+        let matchesType = switch (option["type"] as? String)?.lowercased() {
+        case nil, "select": current is String
+        case "boolean": (current as? NSNumber).map { CFGetTypeID($0) == CFBooleanGetTypeID() } == true
+        default: false
+        }
         return option["id"] is String
             && isNeutralEntry(option, strings: ["id", "name", "description", "category", "type"], nested: ["currentValue", "options"])
-            && (!isPresent(current) || current is String || current is Bool)
+            && (!isPresent(current) || matchesType)
             && (!isPresent(option["options"]) || areNeutralConfigChoices(option["options"]))
     }
 
@@ -557,7 +562,7 @@ extension ACPAgentSessionController {
             default: true
             }
         }
-        return object.allSatisfy { key, value in
+        return !hasAntigravityToolFields(object) && object.allSatisfy { key, value in
             known.contains(key) || key == "_meta" || (isNeutral(value) && (key != "error" || !isPresent(value)))
         }
     }
