@@ -1,6 +1,7 @@
 import Foundation
 import RepoPromptAgentRuntime
 @testable import RepoPromptApp
+import RepoPromptDomainRuntime
 import RepoPromptWorkspaceContext
 import XCTest
 
@@ -15,17 +16,26 @@ final class AgentRunStartEndReasonTests: XCTestCase {
         let expected: [(change: String, reason: AgentRunStartEndReason?)] = [
             ("task", .taskCancelled), ("owner", .chatOwnerChanged), ("startup", .sendWithdrawn), ("fence", .sendWithdrawn),
             ("resources", .hostResourcesChanged), ("workspace", .workspaceChanged), ("input", .inputChanged),
-            ("provider", .providerSetupChanged), ("stop", nil)
+            ("provider", .providerSetupChanged), ("stop", nil),
+            ("stop during the workspace check", nil), ("stop during the input check", nil)
         ]
         for (change, reason) in expected {
             let (harness, session) = try makeBoundSession()
             let source = AgentSessionProviderInputRuntime.WorkspaceSource(
                 store: WorkspaceFileContextStore(codemapGraphIndexBuildLaunchPolicyForTesting: .disabled), lookupSource: nil,
-                validation: .captured(isCurrent: { true }, validate: { change != "input" })
+                validation: .captured(isCurrent: { true }, validate: {
+                    guard change == "stop during the input check" else { return change != "input" }
+                    session.stopState.invalidateScheduledStarts()
+                    return false
+                })
             )
             let launch = try AgentProviderLaunchInput(
                 origin: harness.startCommand(for: session), workspace: harness.workspace, bindings: [],
-                resourcesAreCurrent: { change != "resources" }, validateResources: { change != "workspace" },
+                resourcesAreCurrent: { change != "resources" }, validateResources: {
+                    guard change == "stop during the workspace check" else { return change != "workspace" }
+                    session.stopState.invalidateScheduledStarts()
+                    return false
+                },
                 inputSources: [source]
             ).retainingDispatchAuthority(AgentDispatchFence { change != "fence" }, observation: nil)
             if change == "owner" { harness.host.runtimeSessionStore.replaceSessions([:]) }
@@ -52,6 +62,30 @@ final class AgentRunStartEndReasonTests: XCTestCase {
             .retainingDispatchAuthority(AgentDispatchFence(isOperatorAnnouncement: true) { true }, observation: nil)
             .recordEndedStart(for: session, runID: nil)
         XCTAssertNil(quiet)
+    }
+
+    /// A wake waiting on the same chat must not hide why the user's own send was refused.
+    func testOnlyTheAutoWakesOwnStartEndsQuietly() async throws {
+        let (harness, session) = try makeBoundSession()
+        let command = try harness.startCommand(for: session)
+        session.oversight.pendingAutoWake = .init(
+            wakeID: UUID(),
+            observerEndpoint: .init(
+                windowID: 1, workspaceID: command.identity.workspaceID, tabID: session.tabID,
+                sessionID: command.identity.sessionID, persistentBindingGeneration: nil, bindingTransitionGeneration: 0
+            ),
+            queueEpoch: nil, queueRevision: 0, wakeFingerprint: nil, admissionBasis: .manual,
+            attemptedFingerprint: nil, physicalOutcome: .notAttempted, phase: .preparingDispatch, task: nil
+        )
+        let launch = try AgentProviderLaunchInput(
+            origin: command, workspace: harness.workspace, bindings: [],
+            resourcesAreCurrent: { true }, validateResources: { false }
+        )
+        let userSend = await launch.recordEndedStart(for: session, runID: nil)
+        XCTAssertEqual(userSend, AgentRunStartEndReason.workspaceChanged.message)
+        let wake = await launch.retainingDispatchAuthority(nil, observation: nil, isAutoWake: true)
+            .recordEndedStart(for: session, runID: nil)
+        XCTAssertNil(wake)
     }
 
     func testEveryReasonCanBeReadBackFromItsMessage() {

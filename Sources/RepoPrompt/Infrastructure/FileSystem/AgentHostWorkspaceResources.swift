@@ -169,7 +169,7 @@ struct AgentHostWorkspaceResources {
         do {
             return try await acquire(
                 workspaceID: original.document.workspaceID, rootIDs: rootIDs, authority: .canonical,
-                fileAccess: access, admits: {
+                fileAccess: access, matchesSnapshot: { $1.changesOnlyOtherChats(since: $0, besides: nil) }, admits: {
                     $0.document.fileURL == original.document.fileURL
                         && $0.document.metadata.canonicalLoadableRepoPaths == paths
                 }
@@ -214,6 +214,7 @@ struct AgentHostWorkspaceResources {
         matchesSnapshot: ((DomainWorkspaceSnapshot, DomainWorkspaceSnapshot) -> Bool)? = nil,
         admits: (DomainWorkspaceSnapshot) -> Bool
     ) async throws -> Lease {
+        let matchesSnapshot = authority == .canonical ? matchesSnapshot : nil
         try Task.checkCancellation()
         guard contexts != nil else { throw Failure.authorityUnavailable }
         guard let snapshot = await workspaceSnapshot(for: workspaceID, authority: authority),
@@ -325,12 +326,12 @@ struct AgentHostWorkspaceResources {
             requiresExactSnapshot: Bool = false,
             matchesSnapshot: ((DomainWorkspaceSnapshot, DomainWorkspaceSnapshot) -> Bool)? = nil
         ) async -> Bool {
+            let matchesSnapshot = snapshotAuthority == .canonical ? matchesSnapshot : nil
             guard !isInvalidated, rootsAreCurrent,
                   let current = await resources.workspaceSnapshot(
                       for: snapshot.document.workspaceID, authority: snapshotAuthority
                   ),
-                  current.isInSameExecutionLineage(as: snapshot)
-                  || (snapshotAuthority == .canonical && matchesSnapshot?(snapshot, current) == true),
+                  matchesSnapshot?(snapshot, current) ?? current.isInSameExecutionLineage(as: snapshot),
                   !requiresExactSnapshot || current == snapshot
             else {
                 isInvalidated = true
@@ -358,6 +359,7 @@ struct AgentHostWorkspaceResources {
             admits: (DomainWorkspaceSnapshot) -> Bool
         ) async throws -> Lease {
             let effectiveAuthority = authority ?? snapshotAuthority
+            let matchesSnapshot = effectiveAuthority == .canonical ? matchesSnapshot : nil
             try Task.checkCancellation()
             guard rootsAreCurrent, workspaceID == snapshot.document.workspaceID,
                   let current = await resources.workspaceSnapshot(for: workspaceID, authority: effectiveAuthority),
@@ -418,16 +420,21 @@ extension DomainWorkspaceSnapshot {
         return true
     }
 
-    /// `baseline` with nothing changed since except other chats. This chat's own revision counts
-    /// every edit to its record, so a change that was later undone still fails, as does a chat
-    /// that was removed and added back. Pass nil before any chat's content has been read.
+    /// `baseline` with nothing changed since except other chats and this chat's presentation-only
+    /// fields, such as its name and pin. A change to this chat's input still fails after it is
+    /// undone, as does a chat that was removed and added back. Folders or health that changed and
+    /// changed back between two checks pass, because the input is right when it is sent.
+    /// Pass nil before any chat's content has been read.
     func changesOnlyOtherChats(since baseline: DomainWorkspaceSnapshot, besides tabID: UUID?) -> Bool {
         if isInSameExecutionLineage(as: baseline) { return true }
-        func ownRevision(in snapshot: DomainWorkspaceSnapshot) -> UInt64? {
-            snapshot.contexts.first { $0.metadata.identity.contextID == tabID }?.revisions.workingRevision
-        }
-        return health != .removed && health == baseline.health && hasSamePlacement(as: baseline)
-            && revisions.workingRevision >= baseline.revisions.workingRevision
-            && ownRevision(in: self) == ownRevision(in: baseline)
+        guard health != .removed, health == baseline.health, hasSamePlacement(as: baseline),
+              revisions.workingRevision >= baseline.revisions.workingRevision
+        else { return false }
+        let own = contexts.first { $0.metadata.identity.contextID == tabID }
+        let original = baseline.contexts.first { $0.metadata.identity.contextID == tabID }
+        guard let own, let original else { return own == nil && original == nil }
+        // A reload can pair changed bytes with an old revision, so compare the content too.
+        return own.revisions.executionRevision == original.revisions.executionRevision
+            && own.metadata.hasSameExecutionContent(as: original.metadata)
     }
 }

@@ -51,7 +51,7 @@ struct AgentProviderLaunchInput {
     private var inputSources: [AgentSessionProviderInputRuntime.WorkspaceSource]
     private let capturedAt = ContinuousClock.now
     /// An Auto-wake carries no message from the user, so ending one early stays quiet in the chat.
-    private let isAutoWake: Bool
+    private var isAutoWake = false
 
     init(
         origin: AgentSessionRuntimeStore.Command,
@@ -75,7 +75,6 @@ struct AgentProviderLaunchInput {
         self.resourcesAreCurrent = resourcesAreCurrent
         self.validateResources = validateResources
         self.inputSources = inputSources
-        isAutoWake = origin.writer.session.oversight.pendingAutoWake != nil
     }
 
     func isCurrent(for session: AgentTabSession) -> Bool {
@@ -95,16 +94,22 @@ struct AgentProviderLaunchInput {
     }
 
     /// Explains an unsent start that is about to be recorded as cancelled. It only reports; the
-    /// refusal has already happened. Nil means the user pressed Stop.
+    /// refusal has already happened. Nil means the user pressed Stop, even during these checks.
     func endReason(for session: AgentTabSession, allowsStartup: Bool) async -> AgentRunStartEndReason? {
         guard origin.writer.session === session, origin.isCurrent else { return .chatOwnerChanged }
         guard stopFence.permitsStart(of: session) else { return nil }
         if Task.isCancelled { return .taskCancelled }
         guard allowsStartup, dispatchFence?.isCurrent() != false else { return .sendWithdrawn }
         guard resourcesAreCurrent() else { return .hostResourcesChanged }
-        if let validateResources, await !validateResources() { return .workspaceChanged }
+        if let validateResources {
+            let isValid = await validateResources()
+            guard stopFence.permitsStart(of: session) else { return nil }
+            guard isValid else { return .workspaceChanged }
+        }
         for source in inputSources {
-            guard await source.validate(), source.isCurrent() else { return .inputChanged }
+            let isValid = await source.validate()
+            guard stopFence.permitsStart(of: session) else { return nil }
+            guard isValid, source.isCurrent() else { return .inputChanged }
         }
         return .providerSetupChanged
     }
@@ -124,8 +129,11 @@ struct AgentProviderLaunchInput {
         return captured
     }
 
-    func retainingDispatchAuthority(_ fence: DispatchFence?, observation: AgentRunDispatchObservation?) -> Self {
+    func retainingDispatchAuthority(
+        _ fence: DispatchFence?, observation: AgentRunDispatchObservation?, isAutoWake: Bool = false
+    ) -> Self {
         var captured = self
+        captured.isAutoWake = isAutoWake
         captured.dispatchFence = fence
         captured.dispatchObservation = observation
         return captured

@@ -31,11 +31,32 @@ package struct DomainRevisionState: Codable, Equatable {
     package let workingRevision: UInt64
     package let savedRevision: UInt64
     package let dirtyRevision: UInt64?
+    /// For one chat, the workspace revision that last changed more than its presentation-only
+    /// fields. It never repeats, even when the chat is removed and added back.
+    package let executionRevision: UInt64
 
-    package init(workingRevision: UInt64, savedRevision: UInt64, dirtyRevision: UInt64?) {
+    package init(workingRevision: UInt64, savedRevision: UInt64, dirtyRevision: UInt64?, executionRevision: UInt64? = nil) {
         self.workingRevision = workingRevision
         self.savedRevision = savedRevision
         self.dirtyRevision = dirtyRevision
+        self.executionRevision = executionRevision ?? workingRevision
+    }
+
+    package init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        try self.init(
+            workingRevision: values.decode(UInt64.self, forKey: .workingRevision),
+            savedRevision: values.decode(UInt64.self, forKey: .savedRevision),
+            dirtyRevision: values.decodeIfPresent(UInt64.self, forKey: .dirtyRevision),
+            executionRevision: values.decodeIfPresent(UInt64.self, forKey: .executionRevision)
+        )
+    }
+
+    var markedSaved: Self {
+        .init(
+            workingRevision: workingRevision, savedRevision: workingRevision,
+            dirtyRevision: nil, executionRevision: executionRevision
+        )
     }
 
     package static let initial = DomainRevisionState(
@@ -148,6 +169,14 @@ package struct DomainContextMetadata: Codable, Equatable {
         self.activeChatSessionID = activeChatSessionID
         self.documentBytes = documentBytes
         self.contentDigest = contentDigest
+    }
+
+    /// Ignores presentation-only fields such as the chat's name and pin. Reads only this chat's
+    /// record, and only when its bytes differ. An unreadable record never matches.
+    package func hasSameExecutionContent(as other: Self) -> Bool {
+        if contentDigest == other.contentDigest { return true }
+        guard let content = DomainWorkspaceDocumentDecoder.executionContent(ofTab: documentBytes) else { return false }
+        return content == DomainWorkspaceDocumentDecoder.executionContent(ofTab: other.documentBytes)
     }
 }
 
@@ -638,6 +667,14 @@ private enum DomainWorkspaceDocumentDecoder {
         "activeChatSessionID", // Selection in the separate Chat mode.
         "expandedFolders"
     ]
+
+    static func executionContent(ofTab data: Data) -> Data? {
+        guard var tab = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return nil }
+        for key in composeTabPresentationOnlyKeys {
+            tab.removeValue(forKey: key)
+        }
+        return try? JSONSerialization.data(withJSONObject: tab, options: [.sortedKeys])
+    }
 
     /// Hashes workspace JSON without save timestamps or presentation-only fields. Changing the
     /// active tab can update its view state and the workspace's prompt mirror. The captured

@@ -1201,6 +1201,7 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
                     XCTAssertEqual(session.draftText, message, label)
                     XCTAssertEqual(session.pendingFileAttachments.map(\.id), [attachment.id], label)
                     XCTAssertFalse(host.scope.attachments.hasPendingRetention, "A returned file must stay where it is: \(label)")
+                    XCTAssertTrue(FileManager.default.fileExists(atPath: imageURL.path), label)
                     XCTAssertFalse(session.items.contains { $0.id == row.id }, label)
                     XCTAssertFalse(session.items.contains { $0.kind == .error || $0.recoveryDiagnostic != nil }, label)
                 } else {
@@ -1215,6 +1216,45 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
                 XCTAssertTrue(provider.promptedMessages.isEmpty, label)
             }
         }
+    }
+
+    /// Stop arrives while Codex works out why it refused the start, so the message must not come back.
+    func testStopDuringTheReasonCheckEndsAnUnsentCodexStartQuietly() async throws {
+        let codex = MonitorFakeCodexController(dispatches: MonitorCodexDispatchRecorder())
+        let (host, f, _, _, _, editOwnPrompt, authority) = try await hostStartupFixture(
+            canonicalWorkspace: true, boundCanonicalCarrier: true, canonicalInput: true, codexController: codex
+        )
+        let session = f.session
+        session.selectedAgent = .codexExec
+        codex.setStartOrResumeHook { try? await editOwnPrompt() }
+        let service = try XCTUnwrap(host.scope.execution)
+        let links = try XCTUnwrap(host.scope.linkExecution)
+        let workspaceID = try XCTUnwrap(host.workspaceActivation?.key.owner.workspaceID)
+        let command = try host.scope.admit(session: session)
+        let resources = try await host.captureStartupResources(for: command)
+        var checksAfterEdit = 0
+        resources.test_beforeValidation = {
+            let current = await authority.canonicalWorkspaceSnapshot(workspaceID)
+            guard current?.document.documentBytes.range(of: Data("Changed after resource capture".utf8)) != nil else { return }
+            // The first check after the edit refuses the send; the second looks for the reason.
+            checksAfterEdit += 1
+            guard checksAfterEdit == 2 else { return }
+            await Task { await service.cancelRun(tabID: session.tabID, session: session) }.value
+        }
+        let outcome = AgentRunStartOutcomeRecorder()
+        outcome.returnsUnsentMessage = true
+        let result = try await host.scope.startup.start(
+            session: session, initialMessage: "Stopped before it was sent", startOutcome: outcome,
+            claudeCoordinator: host.claudeCoordinator, links: links,
+            environment: host.makeStartupEnvironment(resources: resources)
+        )
+
+        XCTAssertEqual(checksAfterEdit, 2)
+        XCTAssertEqual(result, .cancelled)
+        XCTAssertEqual(session.runState, .cancelled)
+        XCTAssertNil(session.activeRunOwnership)
+        XCTAssertTrue(codex.startedTurns.isEmpty)
+        XCTAssertFalse(session.items.contains { $0.kind == .error })
     }
 
     func testRefusedClaudeInputsPreserveAcceptedTurnEstimates() async throws {

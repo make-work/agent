@@ -1317,6 +1317,9 @@ extension CodexAgentModeCoordinator {
                             for: session, runID: sendRunID, allowsStartup: callerResourcesAreCurrent()
                         )
                     }
+                    // Stop or a new owner may have ended this run during that wait.
+                    guard writerReceipt.disposition(for: session) != .claimLost,
+                          session.activeRunOwnership == ownership else { return .cancelled }
                     // A returned message keeps its files and carries the reason, so the chat gets no error row.
                     let returnedReason = returnsUnsentMessage ? endedText : nil
                     if returnedReason != nil {

@@ -4058,24 +4058,25 @@ actor DomainWorkspaceContextAuthority {
         workspaceRevision: DomainRevisionState
     ) -> (revisions: [UUID: DomainRevisionState], tombstones: [UUID: UInt64]) {
         let old = Dictionary(uniqueKeysWithValues: previousDocument.metadata.contexts.map {
-            ($0.identity.contextID, $0.contentDigest)
+            ($0.identity.contextID, $0)
         })
         let new = Dictionary(uniqueKeysWithValues: nextDocument.metadata.contexts.map {
-            ($0.identity.contextID, $0.contentDigest)
+            ($0.identity.contextID, $0)
         })
         var revisions: [UUID: DomainRevisionState] = [:]
-        for (contextID, digest) in new {
-            if old[contextID] == digest, let existing = previousRevisions[contextID] {
+        for (contextID, metadata) in new {
+            let existing = previousRevisions[contextID]
+            if old[contextID]?.contentDigest == metadata.contentDigest, let existing {
                 revisions[contextID] = existing
             } else {
-                // No chat's revision exceeds its workspace's, so starting there means a chat
-                // that was removed and added back never repeats a revision it already had.
-                let previous = previousRevisions[contextID]
-                let nextWorking = previous.map { $0.workingRevision &+ 1 } ?? workspaceRevision.workingRevision
+                let previous = existing ?? .initial
+                let nextWorking = previous.workingRevision &+ 1
+                let keepsExecution = old[contextID]?.hasSameExecutionContent(as: metadata) == true
                 revisions[contextID] = DomainRevisionState(
                     workingRevision: nextWorking,
-                    savedRevision: previous?.savedRevision ?? 0,
-                    dirtyRevision: nextWorking
+                    savedRevision: previous.savedRevision,
+                    dirtyRevision: nextWorking,
+                    executionRevision: (keepsExecution ? existing?.executionRevision : nil) ?? workspaceRevision.workingRevision
                 )
             }
         }

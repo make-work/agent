@@ -877,6 +877,24 @@ final class AgentSessionPinDuringInitTests: XCTestCase {
         XCTAssertEqual(harness.provider.promptedMessages.count, 1)
     }
 
+    func testNamingAndPinningThisChatDoNotLetAnotherChatsEditEndTheStart() async throws {
+        let harness = try await makeHarness(boundCanonicalCarrier: true)
+        let didStart = try await start(harness, whileEditing: [
+            { workspace, tabID in
+                let index = try XCTUnwrap(workspace.composeTabs.firstIndex { $0.id == tabID })
+                workspace.composeTabs[index].name = "Named after its first message"
+                workspace.composeTabs[index].isPinned = true
+                workspace.composeTabs[index].pinnedOrder = 0
+                workspace.composeTabs[index].lastModified = Date().addingTimeInterval(5)
+            },
+            { workspace, tabID in try Self.editAnotherChat(in: &workspace, besides: tabID) }
+        ])
+        XCTAssertTrue(didStart)
+        try await routeScriptedHostProvider(harness.session)
+        await harness.session.agentTask?.value
+        XCTAssertEqual(harness.provider.promptedMessages.count, 1)
+    }
+
     func testThisChatsOwnEditsDuringLaunchStillRefuseAfterAnotherChatsEdit() async throws {
         typealias Edit = (inout WorkspaceModel, UUID) throws -> Void
         func own(_ change: @escaping (inout ComposeTabState) -> Void) -> Edit {
@@ -889,7 +907,12 @@ final class AgentSessionPinDuringInitTests: XCTestCase {
         let cases: [(String, [Edit])] = [
             ("prompt", [own { $0.promptText = "Changed" }]),
             ("selection", [own { $0.selection = StoredSelection(selectedPaths: ["/project/Own.swift"]) }]),
-            ("prompt changed and undone", [own { $0.promptText = "Changed" }, own { $0.promptText = "Initial prompt" }]),
+            ("prompt changed and undone", [
+                own { XCTAssertEqual($0.promptText, "Initial prompt", "The undo must restore the real prompt")
+                    $0.promptText = "Changed"
+                },
+                own { $0.promptText = "Initial prompt" }
+            ]),
             ("folders", [{ workspace, _ in workspace.repoPaths = ["/project/added"] }]),
             // The chat's record is still at its first revision here, the one a restarted count would repeat.
             ("removed and added back", [
@@ -920,7 +943,8 @@ final class AgentSessionPinDuringInitTests: XCTestCase {
         )
         let submission = try claimFreshSubmission(in: harness)
         defer { _ = harness.host.scope.submissions.release(submission) }
-        let pending = Task { try await harness.host.prepareFreshCreation(submission: submission) }
+        // No draft carrier: a draft is matched on placement alone and would pass without the fix.
+        let pending = Task { try await harness.host.prepareFreshCreation(submission: submission, draftCarrier: nil) }
         await gate.waitUntilEntered()
         try await mutateCanonicalWorkspace(in: harness) { try Self.editAnotherChat(in: &$0, besides: harness.tabID) }
         await gate.open()
@@ -936,6 +960,18 @@ final class AgentSessionPinDuringInitTests: XCTestCase {
     }
 
     func testAnotherChatsEditDuringHostSetupKeepsTheFolderLease() async throws {
+        try await assertAnotherChatsEditKeepsTheLease { try await $0.retainHostFileResources(rootIDs: []) }
+    }
+
+    func testAnotherChatsEditWhileAWindowPreparesItsWorkspaceKeepsTheLease() async throws {
+        try await assertAnotherChatsEditKeepsTheLease {
+            try await $0.prepareVisibleWorkspace(fileSystemSettings: GlobalSettingsStore.shared.fileSystemSettingsSnapshot())
+        }
+    }
+
+    private func assertAnotherChatsEditKeepsTheLease(
+        _ prepare: (AgentSessionHostWorkspaceActivation) async throws -> AgentHostWorkspaceResources.Lease
+    ) async throws {
         let harness = try await makeHarness(boundCanonicalCarrier: true)
         var resources = AgentHostWorkspaceResources(files: harness.files, contexts: harness.domain.contextStore)
         var edits = 0
@@ -955,7 +991,7 @@ final class AgentSessionPinDuringInitTests: XCTestCase {
         )
         addTeardownBlock { await activation.release() }
 
-        let lease = try await activation.retainHostFileResources(rootIDs: [])
+        let lease = try await prepare(activation)
         XCTAssertEqual(edits, 1)
         XCTAssertTrue(lease.rootsAreCurrent)
     }
