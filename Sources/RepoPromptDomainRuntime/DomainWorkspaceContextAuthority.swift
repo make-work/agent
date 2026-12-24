@@ -554,6 +554,9 @@ actor DomainWorkspaceContextAuthority {
     private var globalOperations = BoundedDomainOperationIndex(capacity: maximumGlobalOperations)
     private var health: DomainAuthorityHealth = .writable
     private var catalogRevision: UInt64 = 0
+    /// The newest revision whose every member is loaded here. A save or a conflict read learns a newer
+    /// `catalogRevision` from one workspace, so the next reload must still look for the others.
+    private var loadedCatalogRevision: UInt64 = 0
     private(set) var publicationSequence: UInt64 = 0
     private var subscribers: [UUID: AsyncStream<DomainWorkspaceEvent>.Continuation] = [:]
     private var bootstrapTask: Task<DomainPersistenceBootstrap, Never>?
@@ -597,6 +600,7 @@ actor DomainWorkspaceContextAuthority {
         guard !didBootstrap else { return }
         health = loaded.health
         catalogRevision = loaded.catalogRevision
+        loadedCatalogRevision = loaded.catalogRevision
         let durableOperations = loaded.deletedOperations
             + loaded.workspaces.flatMap(\.operations)
         globalOperations.replace(with: durableOperations)
@@ -1598,7 +1602,7 @@ actor DomainWorkspaceContextAuthority {
             return .recoveryPending
         }
 
-        let catalogChanged = observedCatalogRevision.map { $0 != catalogRevision }
+        let catalogChanged = observedCatalogRevision.map { $0 != loadedCatalogRevision }
             ?? (catalogRevision != 0)
         if catalogChanged || !health.acceptsMutations {
             let durableCatalog = await persistence.bootstrap()
@@ -1606,6 +1610,7 @@ actor DomainWorkspaceContextAuthority {
             let previousHealth = health
             health = durableCatalog.health
             catalogRevision = max(catalogRevision, durableCatalog.catalogRevision)
+            loadedCatalogRevision = durableCatalog.catalogRevision
             deletedWorkspaceIDs = durableCatalog.deletedWorkspaceIDs
             for operation in durableCatalog.deletedOperations
                 + durableCatalog.workspaces.flatMap(\.operations)
@@ -1615,8 +1620,8 @@ actor DomainWorkspaceContextAuthority {
             for workspaceID in durableCatalog.deletedWorkspaceIDs.sorted(by: {
                 $0.uuidString < $1.uuidString
             }) {
-                unavailableWorkspaces.removeValue(forKey: workspaceID)
-                if removeCanonicalRecord(workspaceID) != nil {
+                let removedUnavailable = unavailableWorkspaces.removeValue(forKey: workspaceID) != nil
+                if removeCanonicalRecord(workspaceID) != nil || removedUnavailable {
                     readRegistrations.removeValue(forKey: workspaceID)
                     changed = true
                     publish(
@@ -2531,6 +2536,7 @@ actor DomainWorkspaceContextAuthority {
                 now: recorded.recordedAt
             )
             catalogRevision = persisted.catalogRevision
+            if catalogRevision == loadedCatalogRevision &+ 1 { loadedCatalogRevision = catalogRevision }
             let record = WorkspaceRecord(
                 document: document,
                 savedDigest: persisted.journal.savedDigest,
@@ -2654,6 +2660,7 @@ actor DomainWorkspaceContextAuthority {
             removeCanonicalRecord(workspaceID)
             deletedWorkspaceIDs.insert(workspaceID)
             catalogRevision = deleted.catalogRevision
+            if catalogRevision == loadedCatalogRevision &+ 1 { loadedCatalogRevision = catalogRevision }
             let cleanupDiagnostic = deleted.tombstone.operation.diagnostic
             let outcome = DomainCommandOutcome(
                 operationID: envelope.operationID,
@@ -3727,12 +3734,12 @@ actor DomainWorkspaceContextAuthority {
             await testAfterConflictRefreshRead?(workspaceID)
         #endif
         // Another command may have published during the read. Its record is newer than what was read,
-        // so it stays, and the unchanged catalog revision lets the next reload find the rest.
+        // so it stays, and the next reload finds the rest.
         let published = records[workspaceID]
         let isOvertaken = published?.revisions != previous?.revisions
         let catalogHealthChanged = health != refreshed.health
         health = refreshed.health
-        if !isOvertaken { catalogRevision = max(catalogRevision, refreshed.catalogRevision) }
+        catalogRevision = max(catalogRevision, refreshed.catalogRevision)
         if catalogHealthChanged {
             publish(
                 kind: health.acceptsMutations ? .externalReloaded : .degraded,

@@ -684,6 +684,63 @@ final class DomainWorkspaceAdmissionDiagnosticsTests: XCTestCase {
         XCTAssertEqual(published.map(\.workspaceID), [missing.workspaceID, readable.workspaceID])
     }
 
+    /// A save and a lost write each learn the newest catalog revision while reading only their own workspace.
+    func testWorkOnOneWorkspaceDoesNotHideAnotherWorkspacesDeletion() async throws {
+        for losesWrite in [true, false] {
+            let fixture = try Fixture()
+            defer { fixture.remove() }
+            let authority = fixture.authority()
+            _ = try await fixture.makeDirty(authority)
+            let other = fixture.authority()
+            let second = Fixture(sharing: fixture)
+            let created = try await other.execute(second.command(.createWorkspace(second.document("second"))))
+            XCTAssertEqual(created.disposition, .applied)
+            _ = await authority.reloadExternalChanges()
+            let known = await authority.canonicalWorkspaceSnapshot(second.workspaceID)
+            XCTAssertNotNil(known)
+            let deleted = await other.execute(second.command(.deleteWorkspace(workspaceID: second.workspaceID)))
+            XCTAssertEqual(deleted.disposition, .applied)
+
+            let own = await authority.execute(fixture.command(
+                losesWrite ? .deleteWorkspace(workspaceID: fixture.workspaceID) : .saveWorkspaceDocument(workspaceID: fixture.workspaceID)
+            ))
+            XCTAssertEqual(own.disposition, losesWrite ? .conflict : .applied)
+            let subscription = await authority.readySubscription()
+            _ = await authority.reloadExternalChanges()
+            let published = await Self.publishedEvents(subscription, by: authority)
+            XCTAssertEqual(published.map(\.kind), [.workspaceDeleted], "losesWrite: \(losesWrite)")
+            XCTAssertEqual(published.map(\.workspaceID), [second.workspaceID], "losesWrite: \(losesWrite)")
+        }
+    }
+
+    func testDeletionOfAnUnavailableWorkspaceIsAnnouncedOnce() async throws {
+        let fixture = try Fixture()
+        defer { fixture.remove() }
+        let authority = fixture.authority()
+        _ = try await fixture.makeDirty(authority)
+        let other = fixture.authority()
+        let missing = Fixture(sharing: fixture)
+        let document = try missing.document("missing")
+        let created = await other.execute(missing.command(.createWorkspace(document)))
+        XCTAssertEqual(created.disposition, .applied)
+        try FileManager.default.removeItem(at: document.fileURL.deletingLastPathComponent())
+        _ = await authority.reloadExternalChanges()
+        let unavailable = await authority.snapshot().unavailableWorkspaceIDs
+        XCTAssertEqual(unavailable, [missing.workspaceID])
+
+        let subscription = await authority.readySubscription()
+        let deleted = await other.execute(missing.command(.deleteWorkspace(workspaceID: missing.workspaceID)))
+        XCTAssertEqual(deleted.disposition, .applied)
+        _ = await authority.reloadExternalChanges()
+        _ = await authority.reloadExternalChanges()
+
+        let published = await Self.publishedEvents(subscription, by: authority)
+        XCTAssertEqual(published.map(\.kind), [.workspaceDeleted])
+        XCTAssertEqual(published.map(\.workspaceID), [missing.workspaceID])
+        let remaining = await authority.snapshot().unavailableWorkspaceIDs
+        XCTAssertEqual(remaining, [])
+    }
+
     /// Reads exactly the events published since `subscription`, so a missing one fails instead of hanging.
     private static func publishedEvents(
         _ subscription: DomainWorkspaceSnapshotSubscription,
