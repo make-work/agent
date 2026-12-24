@@ -3266,7 +3266,7 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
             await fulfillment(of: [prepared], timeout: 4.0)
             _ = try? await question.value
             try await AsyncTestWait.waitUntil("the message is back in the queue", timeout: 4.0) {
-                session.activeComposerSubmitAttempt == nil && waiting(session) == ["Read this"]
+                session.activeComposerSubmitAttempt == nil && self.waiting(session) == ["Read this"]
             }
             await Task { @MainActor in }.value
             XCTAssertEqual(session.pendingInstructions.compactMap(\.queuedTurn).map(\.delivery), [.steerWhenReady])
