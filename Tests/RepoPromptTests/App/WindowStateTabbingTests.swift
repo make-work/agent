@@ -50,25 +50,6 @@ final class WindowStateTabbingTests: XCTestCase {
         XCTAssertEqual(native.keyEquivalent, "w")
     }
 
-    func testWindowCommandVisibilityPublishesOnlyEffectiveChanges() async {
-        let url = FileManager.default.temporaryDirectory.appendingPathComponent("Menu-\(UUID()).json")
-        let settings = GlobalSettingsStore(fileStore: GlobalSettingsFileStore(fileURL: url))
-        settings.setExperimentalCommandCenter(false, commit: false)
-        let display = GlobalKeyboardShortcutsCoordinator.shared.bindingDisplay
-        let item = CommandCenterMenuItem(settings: settings, display: display)
-        var changes: [String?] = []
-        let observation = item.$title.sink { changes.append($0) }
-        defer { observation.cancel() }
-        settings.setMCPAutoStart(!settings.mcpAutoStart(), commit: false)
-        await nextMenuTurn()
-        XCTAssertEqual(changes, [nil])
-        settings.setExperimentalCommandCenter(true, commit: false)
-        await nextMenuTurn()
-        settings.setExperimentalCommandCenter(false, commit: false)
-        await nextMenuTurn()
-        XCTAssertEqual(changes, [nil, display.title("Command Center", for: .showCommandCenter), nil])
-    }
-
     private func nextMenuTurn() async {
         await withCheckedContinuation { continuation in
             RunLoop.main.perform(inModes: [.default]) { continuation.resume() }

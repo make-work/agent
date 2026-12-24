@@ -2618,7 +2618,7 @@ final class AppDomainRuntimeCompositionTests: XCTestCase {
     }
 
     @MainActor
-    func testDetachedCanonicalHostVisibleInCommandCenterCensusAndConversationHost() async throws {
+    func testDetachedCanonicalHostIsVisibleToOversightAndAcceptsLiveOutput() async throws {
         let sessionID = UUID()
         let fixture = try await makeVisibleHostPreparationFixture(activeSessionID: sessionID)
         let tab = try XCTUnwrap(fixture.workspace.composeTabs.first)
@@ -2642,40 +2642,27 @@ final class AppDomainRuntimeCompositionTests: XCTestCase {
             session.runState = .idle
             session.isDirty = false
         }
-        session.appendItem(.user("detached cc prompt", sequenceIndex: 0))
-        session.appendItem(.assistant("detached cc live output", sequenceIndex: 1))
+        session.appendItem(.user("detached prompt", sequenceIndex: 0))
+        session.appendItem(.assistant("detached live output", sequenceIndex: 1))
         session.runState = .running
 
         XCTAssertNil(host.workspaceActivation?.retainedCarrierSessionID)
-        let samples = WindowStatesManager.shared.savedHostStatusSamples()
-        let sample = try XCTUnwrap(samples.first(where: { $0.candidate.sessionID == sessionID }))
-        XCTAssertEqual(sample.candidate.workspaceID, fixture.workspace.id)
-        XCTAssertNotNil(sample.status)
+        let manager = WindowStatesManager.shared
+        let candidate = try XCTUnwrap(manager.agentSessionLinkCandidates(includeLocation: false).first { $0.sessionID == sessionID })
+        XCTAssertEqual(candidate.workspaceID, fixture.workspace.id)
+        XCTAssertEqual(candidate.windowID, host.routeID)
+        XCTAssertEqual(manager.agentSessionLinkStatusProjection(for: candidate)?.status, .running)
         let cold = AgentSessionLinkCensusStore(workspaceID: fixture.workspace.id, runtime: host.scope.store)
         try await cold.refresh(from: XCTUnwrap(host.workspaceActivation))
         XCTAssertFalse(cold.available, "A metadata refresh alone cannot establish active tab membership")
-        try await verifyDetachedChildCensus(sample.candidate, store: host.scope.store, fixture: fixture)
+        try await verifyDetachedChildCensus(candidate, store: host.scope.store, fixture: fixture)
 
-        let row = CommandCenterSessionRow(
-            sessionID: sessionID,
-            workspaceID: fixture.workspace.id,
-            tabID: tab.id,
-            name: "Detached Host Session",
-            provider: nil,
-            attention: .working,
-            detail: nil,
-            provenance: .live(sample.candidate.domainEndpoint, sequence: 1, observedAt: Date())
-        )
-        let loadResult = await CommandCenterConversationHost.load(
-            row, isEnabled: { true }, workspaceStore: fixture.runtime.workspaceStore
-        )
-        guard case let .ready(source) = loadResult else {
-            return XCTFail("Expected detached canonical host to load as live .ready source, got \(loadResult)")
+        guard case let .unique(writer) = AgentSessionRuntimeStore.shared.resolveWriter(sessionID: sessionID) else {
+            return XCTFail("Expected the detached host to keep the session's writer")
         }
-        let snapshot: CommandCenterConversationModel.Snapshot = try XCTUnwrap(source.snapshot(50))
-        XCTAssertNil(snapshot.windowID)
-        XCTAssertEqual(snapshot.runState, AgentSessionRunState.running.rawValue)
-        XCTAssertTrue(snapshot.rows.contains(where: { $0.text.contains("detached cc live output") }))
+        XCTAssertTrue(writer.session === session)
+        XCTAssertTrue(writer.scope.executableHost === host)
+        XCTAssertTrue(AgentMCPCanonicalSessionResolver.isDetachedCanonicalHost(writer))
 
         let presenter = host.scope.presentation.attach(session, sink: .init(
             activityChanged: { _, _ in }, refresh: { _, _, _ in },

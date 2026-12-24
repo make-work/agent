@@ -821,7 +821,7 @@ extension AgentModeViewModel {
         )
     }
 
-    /// Bulk equivalent of the scalar accessor for the HUD. Resolve the first exact
+    /// Bulk equivalent of the scalar accessor for the sidebar. Resolve the first exact
     /// owning workspace (as `agentSessionLifecycleIdentity` does) in one membership
     /// pass, rather than scanning every workspace's tabs once for each sidebar row.
     /// This is a transient read-only projection, not a second identity cache.
@@ -832,8 +832,6 @@ extension AgentModeViewModel {
         return agentSessionLinkOversightRoles(expectedSessionIDs: expectedSessionIDs)
     }
 
-    /// Also serves role-only HUD invalidation, using identities from the existing
-    /// snapshot rather than reconstructing sidebar rows on activity notifications.
     func agentSessionLinkOversightRoles(expectedSessionIDs: [UUID: UUID]) -> [UUID: (overseeingCount: Int, isOverseen: Bool)] {
         guard !expectedSessionIDs.isEmpty, !monitorPillPropsByEndpoint.isEmpty else { return [:] }
         var resolvedTabIDs: Set<UUID> = []

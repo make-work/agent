@@ -25,20 +25,6 @@ struct ExperimentalSettingsView: View {
                     )
                     toolbarToggle("Codex Computer Use", button: .computerUse)
                 }
-                VStack(alignment: .leading, spacing: 12) {
-                    Text("Experimental features")
-                        .font(fontPreset.swiftUIFont(sizeAtNormal: 16, weight: .semibold))
-                    SettingToggle(
-                        title: "Command Center",
-                        description: "Browse sessions across workspaces. Turning this off stops updates and leaves windows and sessions open.",
-                        isOn: Binding(get: { settings.experimentalCommandCenter() }, set: { settings.setExperimentalCommandCenter($0) })
-                    )
-                    SettingToggle(
-                        title: "Enable @-Mention Menu",
-                        description: "Allows you to tag files directly in the compose prompt box using \"@file\" suggestions.",
-                        isOn: Binding(get: { settings.experimentalAttributedTextEditor() }, set: { settings.setExperimentalAttributedTextEditor($0) })
-                    )
-                }
             }
             .padding(fontPreset.scaledClamped(20, max: 28))
             .frame(maxWidth: .infinity, alignment: .topLeading)

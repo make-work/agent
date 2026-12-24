@@ -469,12 +469,6 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                 vm.storeDraftText(for: session.tabID, previousDraft)
                 vm.syncComposerUIState()
             }
-            let settings = GlobalSettingsStore.shared
-            let previousGate = settings.experimentalCommandCenter()
-            settings.setExperimentalCommandCenter(true, commit: false)
-            defer { settings.setExperimentalCommandCenter(previousGate, commit: false) }
-            let draft = CommandCenterComposerModel()
-            defer { draft.stop() }
             do {
                 // Use the same canonical fake availability as the native Send fixture, not
                 // a disconnected-provider projection that hides the real footer controls.
@@ -501,26 +495,10 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                         resetTextFieldTrigger: reset, composerBottomInset: .constant(0), transcriptBottomClearance: .constant(0)
                     )
                 }
-                draft.start()
-                draft.newDraft(projectID: nil, selection: .init(role: .pair, agentRaw: session.selectedAgent.rawValue, modelRaw: session.selectedModelRaw, reasoningEffortRaw: session.selectedReasoningEffortRaw, modelParameterSelections: session.acpModelParameterSelections))
-                draft.storeLocalDraftText(sampleText)
-                let unbound: (Binding<Bool>) -> AgentInputBar = { reset in
-                    AgentInputBar(
-                        agentModeVM: vm, composerUI: draft.composerUI, statusPillsUI: draft.statusPillsUI,
-                        openContextDrawerFiles: {}, oracleViewModel: nil, promptManager: nil,
-                        workspaceSearchService: nil, selectionCoordinator: nil, runtimeVM: nil,
-                        windowID: fixture.window.windowID, currentTabID: draft.presentationID,
-                        subject: draft.subject, actionsOverride: draft.actions(),
-                        projectChip: AnyView(CommandCenterProjectPicker(projects: [], selectedID: nil, selectedName: nil, recentID: nil, isDisabled: { _ in false }, choose: draft.chooseProject, openFolder: {})),
-                        selectWorkflowOverride: draft.selectWorkflow,
-                        resetTextFieldTrigger: reset, composerBottomInset: .constant(0), transcriptBottomClearance: .constant(0)
-                    )
-                }
                 for width in [CGFloat(900), CGFloat(1710)] {
                     let suffix = "-\(Int(width))"
                     try await writeComposerBitmap(name: "regular" + suffix, width: width, content: PickerResetBacking(content: regular), directory: directory)
-                    try await writeComposerBitmap(name: "cc-hosted" + suffix, width: width, content: PickerResetBacking(content: hosted), directory: directory)
-                    try await writeComposerBitmap(name: "cc-unbound" + suffix, width: width, content: PickerResetBacking(content: unbound), directory: directory)
+                    try await writeComposerBitmap(name: "hosted" + suffix, width: width, content: PickerResetBacking(content: hosted), directory: directory)
                 }
                 XCTAssertEqual(Set(vm.sessions.keys), heldSessions, "Capturing presentation must never materialize a session or another writer")
             } catch {

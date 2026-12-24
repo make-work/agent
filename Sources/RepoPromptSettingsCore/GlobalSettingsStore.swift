@@ -730,27 +730,6 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
         updateUIScalar(commit: true) { $0[keyPath: button.preference] = shown }
     }
 
-    package func experimentalAttributedTextEditor() -> Bool {
-        scalarPreferences.ui?.experimentalAttributedTextEditor ?? false
-    }
-
-    /// Opt-in presentation experiment. Missing preferences always leave Lookout disabled.
-    package func experimentalCommandCenter() -> Bool {
-        scalarPreferences.ui?.experimentalCommandCenter ?? false
-    }
-
-    package func setExperimentalCommandCenter(_ enabled: Bool, commit: Bool = true) {
-        updateUIScalar(commit: commit) { settings in
-            settings.experimentalCommandCenter = enabled
-        }
-    }
-
-    package func setExperimentalAttributedTextEditor(_ enabled: Bool, commit: Bool = true) {
-        updateUIScalar(commit: commit) { settings in
-            settings.experimentalAttributedTextEditor = enabled
-        }
-    }
-
     package func enableKeyboardShortcuts() -> Bool {
         scalarPreferences.ui?.enableKeyboardShortcuts ?? true
     }

@@ -76,7 +76,7 @@ enum MainWindowOpenIntent: Equatable {
     case empty
     case nativeRestored
     case expiredProgrammatic
-    /// Programmatic MCP / Remote / Command Center / workspace deep-link window; the request ID pairs it with its waiter.
+    /// Programmatic MCP / Remote / workspace deep-link window; the request ID pairs it with its waiter.
     case mcp(requestID: UUID)
 }
 

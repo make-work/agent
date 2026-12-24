@@ -31,13 +31,6 @@ extension AgentModeViewModel {
         let sessionIDByStashedTabID: [UUID: UUID]
     }
 
-    struct ArchivedHUDSessionDescriptor {
-        let stashedTab: StashedTab
-        let entry: AgentSessionIndexEntry?
-        let dateInfo: SidebarSessionDateInfo
-        let searchFields: AgentSessionSearchFields
-    }
-
     private struct ArchivedSidebarSessionMetadata {
         let dateInfoByStashedTabID: [UUID: SidebarSessionDateInfo]
         let sessionIDByStashedTabID: [UUID: UUID]
@@ -148,31 +141,6 @@ extension AgentModeViewModel {
 
     func archivedSessionDateInfo(for stashedTab: StashedTab) -> SidebarSessionDateInfo {
         archivedSessionDateInfo(for: stashedTab, lookup: archivedSidebarSessionLookup())
-    }
-
-    func archivedHUDSessionDescriptors(_ stashedTabs: [StashedTab]) -> [ArchivedHUDSessionDescriptor] {
-        let lookup = archivedSidebarSessionLookup()
-        let filteredTabs = filteredArchivedSessionTabs(
-            stashedTabs,
-            searchText: nil,
-            lookup: lookup
-        )
-        let dateInfoByID = archivedSessionDateInfoByID(for: filteredTabs, lookup: lookup)
-        let sortedTabs = sortedFilteredArchivedSessionTabs(
-            filteredTabs,
-            diagnosticInputStashedCount: stashedTabs.count,
-            diagnosticSearchActive: false,
-            dateInfoByID: dateInfoByID
-        )
-        return sortedTabs.map { stashedTab in
-            let entry = archivedSidebarEntry(for: stashedTab, lookup: lookup)
-            return ArchivedHUDSessionDescriptor(
-                stashedTab: stashedTab,
-                entry: entry,
-                dateInfo: dateInfoByID[stashedTab.id] ?? archivedSessionDateInfo(for: stashedTab, lookup: lookup),
-                searchFields: archivedSidebarSearchFields(for: stashedTab, entry: entry)
-            )
-        }
     }
 
     private func archivedSessionDateInfo(

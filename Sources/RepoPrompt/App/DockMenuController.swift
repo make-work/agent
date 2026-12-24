@@ -1,12 +1,9 @@
 import AppKit
-import RepoPromptSettingsCore
 
 @MainActor
 final class DockMenuController: NSObject {
     private let activateApplication: @MainActor () -> Void
     private let requestNewWindow: @MainActor () -> Void
-    private let requestCommandCenter: @MainActor () -> Void
-    private let commandCenterEnabled: @MainActor () -> Bool
     private let backgroundProjects: @MainActor () -> [BackgroundProject]
     private let reopenBackgroundProject: @MainActor (UUID) -> Void
     /// Menu items hold their targets weakly.
@@ -19,15 +16,11 @@ final class DockMenuController: NSObject {
         requestNewWindow: @escaping @MainActor () -> Void = {
             AppWindowOpener.shared.requestMainWindowFromDock()
         },
-        requestCommandCenter: @escaping @MainActor () -> Void = { AppWindowOpener.shared.commandCenter.show() },
-        commandCenterEnabled: @escaping @MainActor () -> Bool = { GlobalSettingsStore.shared.experimentalCommandCenter() },
         backgroundProjects: @escaping @MainActor () -> [BackgroundProject] = { WindowStatesManager.shared.backgroundProjects() },
         reopenBackgroundProject: @escaping @MainActor (UUID) -> Void
     ) {
         self.activateApplication = activateApplication
         self.requestNewWindow = requestNewWindow
-        self.requestCommandCenter = requestCommandCenter
-        self.commandCenterEnabled = commandCenterEnabled
         self.backgroundProjects = backgroundProjects
         self.reopenBackgroundProject = reopenBackgroundProject
         super.init()
@@ -42,11 +35,6 @@ final class DockMenuController: NSObject {
         )
         newWindowItem.target = self
         menu.addItem(newWindowItem)
-        if commandCenterEnabled() {
-            let centerItem = NSMenuItem(title: "Command Center", action: #selector(openCommandCenter(_:)), keyEquivalent: "")
-            centerItem.target = self
-            menu.addItem(centerItem)
-        }
         addBackgroundProjects(to: menu)
         return menu
     }
@@ -83,12 +71,6 @@ final class DockMenuController: NSObject {
         @objc func open(_ sender: Any?) {
             action()
         }
-    }
-
-    @objc private func openCommandCenter(_ sender: Any?) {
-        guard commandCenterEnabled() else { return }
-        requestCommandCenter()
-        activateApplication()
     }
 
     @objc private func openNewWindow(_ sender: Any?) {

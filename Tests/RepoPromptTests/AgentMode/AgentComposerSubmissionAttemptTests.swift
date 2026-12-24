@@ -2549,7 +2549,7 @@ final class AgentComposerProjectionEquivalenceTests: XCTestCase {
         XCTAssertNil(adoptingPropsFirst.submitTarget)
         XCTAssertEqual(adoptingPropsFirst.submitDisabledReason, "Wait for this workspace to finish loading.")
 
-        // Command Center unbound drafts borrowing this VM as a catalog donor must not inherit its adoption gate.
+        // Unbound drafts borrowing this VM as a catalog donor must not inherit its adoption gate.
         let donorDraft = AgentComposerDraftState(text: "draft")
         XCTAssertNil(
             AgentComposerProjection.props(vm: vm, subject: .draft(donorDraft.id), draft: donorDraft).submitDisabledReason

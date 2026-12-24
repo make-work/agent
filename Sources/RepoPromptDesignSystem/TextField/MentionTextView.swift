@@ -2,9 +2,8 @@ import AppKit
 
 // MARK: – Delegate ----------------------------------------------------------
 
-/// Very thin delegate that receives high-level mention events. Implemented
-/// by `MentionCoordinator` which owns all heavy logic (search, overlay UI,
-/// folder navigation, etc.).
+/// Very thin delegate that receives high-level mention events and owns all heavy
+/// logic (search, overlay UI, folder navigation, etc.).
 @MainActor
 package protocol MentionTextViewDelegate: AnyObject {
     func mentionStarted(at caret: NSRect)
@@ -21,7 +20,7 @@ package enum MentionNavigationCommand { case up, down, left, right }
 /// ---------------------------------------------------------------------------
 /// NSTextView subclass that *only* detects "@ …" ranges and converts accepted
 /// suggestions into attributed tokens. All expensive work has been moved out
-/// into `MentionCoordinator`.
+/// into the delegate.
 @MainActor
 package final class MentionTextView: NSTextView {
     // MARK: – External delegate

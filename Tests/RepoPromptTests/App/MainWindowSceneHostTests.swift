@@ -228,7 +228,7 @@ final class MainWindowSceneHostTests: XCTestCase {
 
         owner.unregisterWindowState(state)
         XCTAssertEqual(owner.routingSceneCount, 0)
-        let opener = AppWindowOpener(commandCenter: CommandCenterWindowOpener(isEnabled: { true }))
+        let opener = AppWindowOpener(currentTime: { .now })
         var requests: [UUID] = []
         opener.install { requests.append($0) }
         owner.pendingURLs = try [XCTUnwrap(URL(string: "repoprompt://open"))]

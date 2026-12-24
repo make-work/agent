@@ -39,7 +39,7 @@ package enum DomainAgentSessionInventoryRunState: String, CaseIterable, Hashable
     }
 }
 
-/// A session's oversight role, mirroring the HUD role filter.
+/// A session's oversight role.
 package enum DomainAgentSessionInventoryRole: String, CaseIterable, Hashable, Sendable {
     /// Observes at least one session (live link or persisted intent).
     case overseer

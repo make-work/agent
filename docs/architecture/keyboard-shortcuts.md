@@ -15,7 +15,7 @@ The master switch enables shortcuts only while the app is active. Workspace/sess
 | Save workspace / Save & Exit | Already configurable through Carbon, but native menu equivalents reserved the original keys independently. Remove the duplicate dispatch path. |
 | Current session | Pin, rename, stash, handoff, copy ID, and delete lacked bindings. Reuse titlebar snapshots/actions, including incarnation validation, feedback, and confirmations. |
 | New sessions and tab navigation | Already configurable: Cmd-T, Option-Cmd-N, Cmd-W, Control-Tab / Shift-Control-Tab, Cmd-1…9, and Option-Cmd-brackets. Preserve names and defaults. |
-| Navigation and layout | Already configurable: session switcher, all-session search, session sidebar, Context Composer. |
+| Navigation and layout | Already configurable: session sidebar, Context Composer. |
 | Workspace presets / text size | Already configurable: save/create/switch presets and font increase/decrease. |
 | Text editing and local dialogs | Keep native responder-chain conventions: copy/paste, undo/redo, Return/Escape, sheet confirmations, contextual approval/merge-card buttons, and mention/editor navigation. These are local controls, not global commands. |
 

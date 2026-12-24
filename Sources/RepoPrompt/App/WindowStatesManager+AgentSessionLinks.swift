@@ -482,32 +482,6 @@ extension WindowStatesManager: AgentSessionLinkEndpointHost, PreparedAgentSessio
         }
     }
 
-    /// Lookout gets a value-only read of detached canonical runs (saved-target, child, or
-    /// switched/closed visible-workspace hosts), without promoting them to presenters.
-    func savedHostStatusSamples(excludingPresentedSessionIDs presentedSessionIDs: Set<UUID> = []) -> [AgentSessionStatusCensus.Sample] {
-        independentLinkCandidates(includeLocation: false).compactMap { candidate in
-            guard !presentedSessionIDs.contains(candidate.sessionID),
-                  let runtime = independentLinkRuntime(for: candidate.domainEndpoint),
-                  let command = runtime.admit(candidate),
-                  let host = command.writer.scope.executableHost,
-                  let activation = host.workspaceActivation,
-                  activation.isCurrent,
-                  activation.owns(scope: command.writer.scope, route: host.route),
-                  !command.writer.scope.sessions.values.contains(where: { command.writer.scope.presentation.hasPresenter(for: $0) })
-            else { return nil }
-            let session = command.writer.session
-            var sample = AgentSessionStatusCensus.Sample(
-                candidate: candidate, status: AgentModeViewModel.statusProjection(for: session),
-                outcome: AgentModeViewModel.laneBoard(for: session, blockers: [], subagentCounts: (0, 0)).runOutcome,
-                ownerIdentity: ObjectIdentifier(host), sessionIdentity: ObjectIdentifier(session)
-            )
-            let workspace = activation.catalogFileLease?.snapshot.document.metadata
-            sample.workspaceName = activation.oversightWorkspaceName ?? workspace?.name
-            sample.workspaceRoots = workspace?.repoPaths ?? []
-            return sample
-        }
-    }
-
     func agentSessionLinkCandidates(includeLocation: Bool) -> [AgentSessionLinkEndpointCandidate] {
         #if DEBUG
             if AgentSessionLinkCatalogReadProbe.enabled {

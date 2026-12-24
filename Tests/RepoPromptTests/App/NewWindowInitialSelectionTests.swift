@@ -550,7 +550,7 @@ import XCTest
         }
 
         func testWindowCountsAsOpeningUntilClaimedOrAbandoned() throws {
-            let opener = AppWindowOpener(commandCenter: CommandCenterWindowOpener(isEnabled: { true }))
+            let opener = AppWindowOpener(currentTime: { .now })
             var keys: [UUID] = []
             XCTAssertFalse(opener.isOpeningMainWindow)
             opener.requestMainWindowFromDock()
@@ -570,9 +570,7 @@ import XCTest
 
         func testFirstWindowThatNeverArrivesDoesNotBlockTheNextRequest() {
             var time = ContinuousClock.now
-            let opener = AppWindowOpener(
-                commandCenter: CommandCenterWindowOpener(isEnabled: { true }), currentTime: { time }
-            )
+            let opener = AppWindowOpener(currentTime: { time })
             var opens = 0
             opener.requestFirstMainWindow()
             opener.install { _ in opens += 1 }
