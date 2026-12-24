@@ -66,6 +66,30 @@ package final class AgentSessionDraftRuntime {
         return true
     }
 
+    /// Another window's text goes back to that window. Once it is gone, keep the text with this writer and save it.
+    package func returnToPeer(_ peer: any AgentPeerComposerInput, for session: AgentTabSession) {
+        guard !peer.restore(), let scope, !scope.hasReleasedWriterClaims else { return }
+        if !scope.isRetiring, scope.sessions[session.tabID] === session {
+            restore(tabID: session.tabID, text: peer.text, message: "Restored a message from a closed window", strategy: .prependAlways)
+            Self.preserveQueuedEditor(session)
+            scope.persistence.scheduleSave(for: session)
+        } else {
+            session.composerState.recoveredQueue.insert(.init(text: peer.text, tags: [], workflow: nil), at: 0)
+            session.isDirty = true
+        }
+    }
+
+    /// Returns other windows' text to them and leaves the text this writer's own composer should get back.
+    package func takeLocalDrafts(
+        _ queued: [(draft: String, peer: AgentPeerInputOrigin?)], for session: AgentTabSession
+    ) -> [String] {
+        // Each return lands above the window's current text, so go backwards to keep the order sent.
+        for item in queued.reversed() {
+            if let peer = item.peer { returnToPeer(peer.input, for: session) }
+        }
+        return queued.compactMap { $0.peer == nil ? $0.draft : nil }
+    }
+
     package func makeRunHooks() -> AgentQueuedWorkRecoveryHooks {
         .init(
             restoreDraftText: { [self] session, text, message, strategy in
@@ -80,6 +104,7 @@ package final class AgentSessionDraftRuntime {
                 scope?.sessions[session.tabID] === session
                     && session.persistentSessionBindingIdentity == fence.binding
             },
+            takeLocalDrafts: { [self] in takeLocalDrafts($1, for: $0) },
             restoreRouteRefusedUnsentTurn: { [self] session, userItemID, message in
                 _ = restoreRouteRefusedUnsentTurn(session: session, userItemID: userItemID, message: message)
             }
@@ -88,7 +113,9 @@ package final class AgentSessionDraftRuntime {
 
     /// Keep the user's own files and workflow associated with the undelivered
     /// instruction. A reused tab cannot inherit another binding's draft.
-    package static func restoreLocalFollowUpInputs(_ session: AgentTabSession) -> [String] {
+    package static func restoreLocalFollowUpInputs(
+        _ session: AgentTabSession
+    ) -> [(draft: String, peer: AgentPeerInputOrigin?)] {
         let pending = session.pendingInstructions.filter {
             $0.stopFence == nil || $0.stopFence?.binding == session.persistentSessionBindingIdentity
         }
@@ -102,15 +129,16 @@ package final class AgentSessionDraftRuntime {
         ) || !turns.isEmpty {
             session.isDirty = true
         }
-        let local = pending.filter { $0.restorableDraftText != nil }
+        let local = pending.filter { !$0.restorableDrafts.isEmpty }
         if local.count == 1, let turn = turns.first,
            session.selectedWorkflow == nil, session.userWorkflowSelectionMutationGeneration == turn.workflowGeneration
         {
             session.selectedWorkflow = turn.workflow
-            return local.compactMap(\.restorableDraftText)
+            return local.flatMap(\.restorableDrafts)
         }
-        return local.compactMap { instruction in
-            AgentQueuedDraft(instruction)?.reviewText(selecting: nil) ?? instruction.restorableDraftText
+        return local.flatMap { instruction in
+            guard let draft = AgentQueuedDraft(instruction) else { return instruction.restorableDrafts }
+            return [(draft: draft.reviewText(selecting: nil), peer: nil)]
         }
     }
 

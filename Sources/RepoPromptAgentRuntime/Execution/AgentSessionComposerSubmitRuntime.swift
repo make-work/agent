@@ -4,9 +4,28 @@ import Foundation
 /// is handed off or withdrawn. No window or presenter is required for local input.
 @MainActor
 package protocol AgentPeerComposerInput: AnyObject {
+    var text: String { get }
     func isCurrent(for session: AgentTabSession) -> Bool
     func accepted()
-    func restore()
+    /// False when the window that typed this is gone. The writer must then keep the text.
+    func restore() -> Bool
+}
+
+/// The other window that typed a queued message, kept with the message until it is sent.
+package struct AgentPeerInputOrigin: Equatable {
+    package let input: any AgentPeerComposerInput
+
+    package static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.input === rhs.input
+    }
+}
+
+package extension AgentTabSession {
+    /// Valid while the send that published this row is being handed to a queue.
+    func peerOrigin(ofRow id: UUID) -> AgentPeerInputOrigin? {
+        guard let start = composerStartCancellation, start.optimisticUserItemID == id else { return nil }
+        return start.peerInput.map { AgentPeerInputOrigin(input: $0) }
+    }
 }
 
 /// A transient claim retains the source of the draft. Execution uses the existing source writer
@@ -305,7 +324,11 @@ package final class AgentSessionComposerSubmitRuntime {
     fileprivate func restoreDraft(_ cancellation: AgentComposerStartCancellation, message: String = "Send cancelled. Your draft was restored.") {
         guard let scope else { return }
         if let peer = cancellation.peerInput {
-            peer.restore()
+            if let session = cancellation.runTarget {
+                scope.drafts.returnToPeer(peer, for: session)
+            } else {
+                _ = peer.restore()
+            }
             return
         }
         // Draft recovery is cleanup, not command admission. Preserve it after a rebind/retirement
