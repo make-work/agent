@@ -1115,7 +1115,7 @@ Antigravity has two further conditions: the turn starts with a known empty tool 
 finishes with `end_turn`. The ACP controller tracks open tools across warm prompts and load replay, and
 uncertainty lasts until a fresh session. Usage, session-info and other known telemetry updates are
 neutral, with or without `_meta`. A malformed known field, a tool field, or an added field that carries
-text or an error vetoes.
+text or an error vetoes, including inside a command or config option.
 
 The quiet decision is made when an idle lane batch is first reserved. The prompt owner rechecks the
 provider, attempt, local opt-out and rendered attention at handoff, plus pending interactions for

@@ -458,10 +458,11 @@ extension ACPAgentSessionController {
         ["toolCallId", "toolCall", "toolName", "rawInput", "rawOutput", "args", "isError", "status"].contains { update[$0] != nil }
     }
 
-    /// Telemetry needs well-formed known fields. A field added by a new CLI version stays neutral
-    /// unless it carries text or an error, which normalization would drop. Content must be complete
-    /// text, and `_meta` is the protocol's reserved extension point. An unknown kind, a tool field or
-    /// another session's update is never neutral.
+    /// Telemetry needs well-formed known fields, down to each command and config option. A field
+    /// added by a new CLI version stays neutral unless it carries text or an error, which
+    /// normalization would drop. Content must be complete text, and `_meta` is the protocol's
+    /// reserved extension point. An unknown kind, a tool field or another session's update is never
+    /// neutral.
     private func isAntigravityNeutralRawUpdate(_ update: [String: Any], incomingSessionID: String?) -> Bool {
         let loadingSessionID: String? = if suppressSessionLoadReplayUpdates, case let .load(existingSessionID) = sessionConfiguration.mode {
             existingSessionID
@@ -480,18 +481,20 @@ extension ACPAgentSessionController {
             return suppressSessionLoadReplayUpdates && update.keys.allSatisfy { ["sessionUpdate", "currentModeId", "_meta"].contains($0) }
                 && (update["currentModeId"] as? String)?.isEmpty == false
         case "usage_update":
-            return hasOnlyNeutralExtensions(update, besides: ["used", "size", "cost"])
+            return hasOnlyNeutralExtensions(update, besides: ["sessionUpdate", "used", "size", "cost"])
                 && ["used", "size", "cost"].contains { isPresent(update[$0]) }
                 && ["used", "size"].allSatisfy { !isPresent(update[$0]) || isTokenCount(update[$0]) }
                 && (!isPresent(update["cost"]) || isUsageCost(update["cost"]))
         case "session_info_update":
-            return hasOnlyNeutralExtensions(update, besides: ["title", "updatedAt"])
-                && ["title", "updatedAt"].allSatisfy { !isPresent(update[$0]) || update[$0] is String }
+            return isNeutralEntry(update, strings: ["sessionUpdate", "title", "updatedAt"])
         case "available_commands_update":
-            return hasOnlyNeutralExtensions(update, besides: ["availableCommands"])
-                && update["availableCommands"] is [[String: Any]]
+            guard hasOnlyNeutralExtensions(update, besides: ["sessionUpdate", "availableCommands"]),
+                  let commands = update["availableCommands"] as? [[String: Any]] else { return false }
+            return commands.allSatisfy(isNeutralCommand)
         case "config_option_update":
-            guard hasOnlyNeutralExtensions(update, besides: ["configOptions"]), let options = update["configOptions"] as? [[String: Any]] else { return false }
+            guard hasOnlyNeutralExtensions(update, besides: ["sessionUpdate", "configOptions"]),
+                  let options = update["configOptions"] as? [[String: Any]],
+                  options.allSatisfy(isNeutralConfigOption) else { return false }
             if case .malformed = parseModernModeSnapshot(fromConfigOptions: options) {
                 return false
             }
@@ -516,6 +519,35 @@ extension ACPAgentSessionController {
         return amount.doubleValue >= 0 && hasOnlyNeutralExtensions(cost, besides: ["amount", "currency"])
     }
 
+    private func isNeutralCommand(_ command: [String: Any]) -> Bool {
+        guard command["name"] is String,
+              isNeutralEntry(command, strings: ["name", "description"], nested: ["input"]) else { return false }
+        guard isPresent(command["input"]) else { return true }
+        guard let input = command["input"] as? [String: Any] else { return false }
+        return isNeutralEntry(input, strings: ["hint"])
+    }
+
+    private func isNeutralConfigOption(_ option: [String: Any]) -> Bool {
+        let current = option["currentValue"]
+        return option["id"] is String
+            && isNeutralEntry(option, strings: ["id", "name", "description", "category", "type"], nested: ["currentValue", "options"])
+            && (!isPresent(current) || current is String || current is Bool)
+            && (!isPresent(option["options"]) || areNeutralConfigChoices(option["options"]))
+    }
+
+    /// A choice is a value or a named group of choices.
+    private func areNeutralConfigChoices(_ value: Any?) -> Bool {
+        (value as? [[String: Any]])?.allSatisfy { choice in
+            isNeutralEntry(choice, strings: ["value", "group", "name", "description"], nested: ["options"])
+                && (choice["options"] == nil ? choice["value"] is String : areNeutralConfigChoices(choice["options"]))
+        } == true
+    }
+
+    private func isNeutralEntry(_ entry: [String: Any], strings: Set<String>, nested: Set<String> = []) -> Bool {
+        strings.allSatisfy { !isPresent(entry[$0]) || entry[$0] is String }
+            && hasOnlyNeutralExtensions(entry, besides: strings.union(nested))
+    }
+
     private func hasOnlyNeutralExtensions(_ object: [String: Any], besides known: Set<String>) -> Bool {
         func isNeutral(_ value: Any) -> Bool {
             switch value {
@@ -526,7 +558,7 @@ extension ACPAgentSessionController {
             }
         }
         return object.allSatisfy { key, value in
-            known.contains(key) || key == "sessionUpdate" || key == "_meta" || (isNeutral(value) && (key != "error" || !isPresent(value)))
+            known.contains(key) || key == "_meta" || (isNeutral(value) && (key != "error" || !isPresent(value)))
         }
     }
 

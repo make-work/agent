@@ -5313,6 +5313,10 @@ extension CodexResumeWedgeCommitTests {
             ("started-text", [started("Investigating"), completion], "item/started"),
             ("mirror-identical", [completion, mirror(token)], nil),
             ("mirror-split", [completion, mirror("[rp:", "noop]")], nil),
+            ("mirror-padded", [completion, mirror(token + "\n")], nil),
+            ("mirror-empty", [completion, mirror("")], "rawResponseItem/completed"),
+            ("mirror-blank", [completion, mirror(" \n")], "rawResponseItem/completed"),
+            ("mirror-without-parts", [completion, mirror()], "rawResponseItem/completed"),
             ("mirror-differs", [completion, mirror("Work done")], "rawResponseItem/completed"),
             ("mirror-extends", [completion, mirror(token, "Work done")], "rawResponseItem/completed"),
             (

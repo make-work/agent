@@ -182,6 +182,7 @@ final class ACPAgentSessionControllerHostTests: XCTestCase {
                 ["sessionUpdate": "future_update"], ["sessionUpdate": 7], ["sessionUpdate": "plan", "entries": [String]()],
                 ["sessionUpdate": "usage_update", "used": 1, "content": ["type": "text", "text": "Work done"]],
                 ["sessionUpdate": "usage_update", "used": 1, "future": [["note": "Work done"]]],
+                ["sessionUpdate": "usage_update", "used": 1, "future": ["sessionUpdate": "Work done"]],
                 ["sessionUpdate": "usage_update", "used": 1, "error": ["code": 500]],
                 ["sessionUpdate": "usage_update", "used": "1"], ["sessionUpdate": "usage_update", "used": 1, "size": true],
                 ["sessionUpdate": "usage_update", "used": 1, "cost": "free"], ["sessionUpdate": "usage_update"],
@@ -193,6 +194,46 @@ final class ACPAgentSessionControllerHostTests: XCTestCase {
                 ["sessionUpdate": "config_option_update", "configOptions": [[String: Any]](), "content": "Work done"],
                 ["sessionUpdate": "agent_message_chunk", "content": text, "future": 1],
                 ["sessionUpdate": "agent_message_chunk", "content": ["type": "image", "data": ""]]
+            ]
+            for update in rejected {
+                let (rows, _) = try await observe([update])
+                XCTAssertEqual(rows.compactMap(\.antigravityQuietEvidence), [.rejectedUpdate], "\(update)")
+            }
+        }
+
+        /// Normalization drops these lists whole, so each entry has to be plain telemetry.
+        func testAntigravityCommandAndConfigEntriesCannotHideTextOrErrors() async throws {
+            func commands(_ entry: [String: Any]) -> [String: Any] {
+                ["sessionUpdate": "available_commands_update", "availableCommands": [["name": "a"], entry]]
+            }
+            func config(_ fields: [String: Any]) -> [String: Any] {
+                let option: [String: Any] = [
+                    "id": "model", "name": "Model", "category": "model", "type": "select", "currentValue": "m",
+                    "options": [["value": "m", "name": "M"]]
+                ]
+                return ["sessionUpdate": "config_option_update", "configOptions": [option.merging(fields) { _, new in new }]]
+            }
+            let error: [String: Any] = ["code": 500]
+            let neutral = [
+                commands(["name": "b", "description": "B", "input": ["hint": "path"], "future": 1, "_meta": ["note": "x"]]),
+                commands(["name": "b", "input": NSNull()]),
+                config(["future": ["nested": true]]),
+                config(["type": "boolean", "currentValue": true, "options": NSNull()]),
+                config(["options": [["group": "g", "name": "G", "options": [["value": "m", "name": "M", "description": "M"]]]]])
+            ]
+            let quiet = try await observe(neutral)
+            XCTAssertTrue(quiet.rows.isEmpty, "\(quiet.rows)")
+            let rejected = [
+                commands(["name": 7, "error": error]), commands(["name": 7]), commands([:]),
+                commands(["name": "b", "error": error]), commands(["name": "b", "message": "Work done"]),
+                commands(["name": "b", "description": 7]), commands(["name": "b", "input": "path"]),
+                commands(["name": "b", "input": ["hint": 7]]),
+                commands(["name": "b", "input": ["hint": "path", "error": error]]),
+                commands(["name": "b", "sessionUpdate": "Work done"]),
+                config(["id": 7]), config(["error": error]), config(["message": "Work done"]),
+                config(["name": 7]), config(["currentValue": ["text": "Work done"]]), config(["options": "m"]),
+                config(["options": [["value": "m", "error": error]]]), config(["options": [["name": "M"]]]),
+                config(["options": [["group": "g", "options": [["value": "m", "text": "Work done"]]]]])
             ]
             for update in rejected {
                 let (rows, _) = try await observe([update])

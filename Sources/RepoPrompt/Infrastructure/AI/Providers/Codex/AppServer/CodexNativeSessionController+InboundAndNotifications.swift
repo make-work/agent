@@ -1213,14 +1213,15 @@ extension CodexNativeSessionController {
                 }
             case "assistant":
                 // Core emits canonical completion before recording this raw model-output mirror.
-                // The mirror is represented only when it repeats that completed text.
+                // The mirror is represented only when it repeats that completed text. Whitespace
+                // around the closing token may differ, as it may in the reply itself.
                 guard completedCanonicalItemScopes.contains(scope), content.allSatisfy({
                     ["input_text", "output_text"].contains($0["type"] as? String ?? "") && $0["text"] is String
-                }) else { return true }
+                }), let completed = assistantEmittedTextByTurnID[scope.turnID], completed.itemID == scope.itemID
+                else { return true }
                 let text = content.compactMap { $0["text"] as? String }.joined()
-                let completed = assistantEmittedTextByTurnID[scope.turnID]
-                return Self.isOrdinaryText(text)
-                    && !(completed?.itemID == scope.itemID && completed?.text.utf8.elementsEqual(text.utf8) == true)
+                return !completed.text.utf8.elementsEqual(text.utf8)
+                    && !(AgentQuietCheckInMode.isExactToken(completed.text) && AgentQuietCheckInMode.isExactToken(text))
             default: return true
             }
         case "reasoning":
