@@ -47,6 +47,7 @@ package enum ClaudeAdoptedRunRoutePreparation: Equatable {
 
 package enum ClaudeCoordinatorPolicy {
     package static let inputNotSentMessage = "Claude dispatch was cancelled or its configuration changed. No message was sent; retry the turn."
+    package static let fullAccessWaitsMessage = "This turn keeps its current permission level. Full Access starts with your first message after it ends."
     package static let unexpectedStreamEndMessage = "Claude events stream ended unexpectedly. The run may need to be restarted."
 
     /// Prefix of the bracketed code every route-verification refusal ends with. Each such refusal

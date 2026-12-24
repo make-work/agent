@@ -567,6 +567,12 @@ extension AgentComposerView {
                     .foregroundStyle(.secondary)
 
                 if let permissionBinding {
+                    if !permissionControlsDisabled {
+                        Text("Applies to all your chats and lanes with this provider.")
+                            .font(fontPreset.swiftUIFont(sizeAtNormal: 10))
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                     ForEach(permissionBinding.options) { option in
                         permissionRow(
                             title: option.title,
@@ -603,9 +609,10 @@ extension AgentComposerView {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Auto Edit")
                         .font(fontPreset.swiftUIFont(sizeAtNormal: 12, weight: .medium))
-                    Text("Apply file edits without approval")
+                    Text("Applies this app's file edits without approval. The level above controls the provider's own tools.")
                         .font(fontPreset.swiftUIFont(sizeAtNormal: 10))
                         .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
             }
             .toggleStyle(.switch)

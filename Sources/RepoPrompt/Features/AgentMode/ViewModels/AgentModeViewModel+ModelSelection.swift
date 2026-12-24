@@ -479,10 +479,6 @@ extension AgentModeViewModel {
                 oversightPolicy: { [weak self] session in
                     self?.agentSessionLinkWakePolicyDidChange(session)
                 },
-                permissions: { [weak self] session in
-                    guard let self, sessions[session.tabID] === session, currentTabID == session.tabID else { return }
-                    refreshAutoEditPermissionGuidanceForActiveSession()
-                },
                 providerSwitchSummary: { [weak self] tabID in
                     guard let self, let session = sessions[tabID] else { return }
                     providerSwitchGenerationSettled(session)
