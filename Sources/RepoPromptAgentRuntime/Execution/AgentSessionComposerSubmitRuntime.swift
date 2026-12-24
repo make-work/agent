@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptDomainRuntime
 
 /// A peer editor owns its own text. The writer keeps this receipt until queued input
 /// is handed off or withdrawn. No window or presenter is required for local input.
