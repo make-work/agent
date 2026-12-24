@@ -10,6 +10,14 @@ package struct AgentTabSessionComposerState {
         !draftText.isEmpty || !pendingFileAttachments.isEmpty || !pendingTaggedFileAttachments.isEmpty || !recoveredQueue.isEmpty
     }
 
+    /// What a restart would lose, or `nil` when there is nothing to keep.
+    var unsentDraft: AgentQueuedDraft? {
+        let draft = AgentQueuedDraft(
+            text: draftText, attachments: pendingFileAttachments, tags: pendingTaggedFileAttachments, workflow: selectedWorkflow
+        )
+        return draft.hasInput ? draft : nil
+    }
+
     package var recoveredQueue: [AgentQueuedDraft] = []
     private var isRetiring = false
 

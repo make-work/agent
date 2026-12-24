@@ -123,6 +123,9 @@ package final class AgentSessionObservationRuntime {
             scope.persistence.scheduleSave(for: session)
             scheduleDerivedTranscriptRefresh(for: session, reason: .liveMutation, mutation: mutation)
         }
+        session.onComposerInputChanged = { [self] session in
+            scope?.drafts.composerInputChanged(session)
+        }
         session.onQuietDisplayMaskChanged = { [self] session in
             scheduleDetachedQuietDisplayRefreshIfNeeded(for: session)
             scope?.presentation.requestUIRefresh(for: session, scope: .transcriptRuntime)

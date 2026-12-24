@@ -847,8 +847,8 @@ extension AgentModeViewModel {
             return
         }
         guard !isAwaitingWorkspaceAdoption else { return }
+        // Saved text can return after a force-quit only to a tab that is on disk.
         guard case let .created(tab) = await promptManager.createBlankComposeTab(
-            schedulesWorkspaceSave: false,
             onAgentDraftCreated: { [self] tab in
                 guard runtimeHost === host, sessions[tab.id] == nil else { return false }
                 let draft = makeSession(for: tab.id)

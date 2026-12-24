@@ -252,6 +252,8 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
     }
 
     package var onLinkedWakeComposerChange: ((AgentTabSession) -> Void)?
+    /// The composer or its queue may have changed. Runs on every keystroke, so it must stay cheap.
+    package var onComposerInputChanged: ((AgentTabSession) -> Void)?
 
     /// Owned composer draft, workflow, and pending-attachment state (non-`@Published` so keystrokes
     /// never emit `objectWillChange`; attachment setters publish explicitly).
@@ -260,6 +262,7 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
             if oldValue.hasDraft != composerState.hasDraft, !hasDraftIntake {
                 noteDraftOccupancyChanged()
             }
+            onComposerInputChanged?(self)
         }
     }
 
@@ -882,6 +885,7 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
         didSet {
             if oldValue.count != pendingInstructions.count {
                 noteMonitorObservationInputsChanged()
+                onComposerInputChanged?(self)
             }
         }
     }

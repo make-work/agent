@@ -586,6 +586,7 @@ extension AgentModeViewModel {
         } else {
             completeWorkspaceAdoption(owner)
         }
+        openUnsentText(for: owner)
         #if DEBUG
             restorePerfRecorder.event(
                 "agentMode.workspaceSwitch.clearState",

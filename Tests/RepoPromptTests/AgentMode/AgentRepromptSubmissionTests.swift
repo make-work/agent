@@ -164,6 +164,7 @@ final class AgentRepromptSubmissionTests: XCTestCase {
             session.draftText == "read this" && session.activeComposerSubmitAttempt == nil
         }
         XCTAssertEqual(session.pendingTaggedFileAttachments, [unreadableTag])
+        XCTAssertEqual(session.composerState.recoveredQueue.map(\.text), ["read this"])
 
         vm.sendReadyMessages(in: session, mayInterrupt: true)
         let held = try XCTUnwrap(session.pendingInstructions.first?.queuedTurn)
@@ -204,6 +205,60 @@ final class AgentRepromptSubmissionTests: XCTestCase {
         XCTAssertEqual(session.draftText.split(separator: "\n"), ["first", "second", "third"])
         XCTAssertEqual(session.pendingFileAttachments, files)
         XCTAssertTrue(session.pendingInstructions.isEmpty)
+    }
+
+    /// Whatever the two files hold is what a force-quit at that moment brings back.
+    func testReturnedTextOnlyMessageIsAlwaysSavedExactlyOnce() async throws {
+        for stops in [false, true] {
+            let fixture = try await makeBusyFixture()
+            defer { fixture.cleanUp() }
+            let folder = FileManager.default.temporaryDirectory.appendingPathComponent("ReturnedText-\(UUID())")
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: folder) }
+            let session = fixture.session, vm = fixture.viewModel, tabID = session.tabID
+            let drafts = vm.draftRuntime
+            let location = WorkspaceSessionLocation(
+                AgentSessionWorkspaceDescriptor(id: UUID(), name: "Returned", customStoragePath: folder), root: folder
+            )
+            drafts.unsentTextStore = AgentUnsentTextStore()
+            await drafts.openUnsentText(
+                at: location, keeping: nil, isShown: { true }, workflow: { _ in nil }, restore: { _, _ in }
+            )?.value
+            func savedTexts() async throws -> [String] {
+                drafts.saveChangedInput()
+                await drafts.unsentTextStore.flushAll()
+                var chat = AgentSession(name: "Chat")
+                AgentSessionPayloadBuilder.refreshCreationConfiguration(from: session, name: chat.name, payload: &chat)
+                chat = try JSONDecoder().decode(AgentSession.self, from: JSONEncoder().encode(chat))
+                let file = folder.appendingPathComponent(AgentUnsentTextStore.filename)
+                let entries = FileManager.default.fileExists(atPath: file.path)
+                    ? try JSONDecoder().decode([String: AgentQueuedDraft].self, from: Data(contentsOf: file)) : [:]
+                return (chat.pendingComposerQueueRecovery ?? []).map(\.text) + entries.values.map(\.text)
+            }
+
+            XCTAssertEqual(enqueue("waiting", .afterTurn, in: fixture), .queued)
+            var texts = try await savedTexts()
+            XCTAssertEqual(texts, ["waiting"])
+
+            if stops {
+                vm.runService.withdrawQueuedWorkForManagedStop(tabID: tabID, session: session)
+            } else {
+                let id = try XCTUnwrap(session.pendingInstructions.first?.queuedTurn?.id)
+                XCTAssertTrue(vm.cancelQueuedComposerMessage(tabID: tabID, id: id))
+            }
+            XCTAssertEqual(session.draftText, "waiting")
+            texts = try await savedTexts()
+            XCTAssertEqual(texts, ["waiting"], "stops: \(stops)")
+
+            let shown = drafts.loadSnapshot(tabID: tabID)
+            vm.storeDraftText(for: tabID, shown.text + " and more", acknowledgingThrough: shown.restorationSequence)
+            texts = try await savedTexts()
+            XCTAssertEqual(texts, ["waiting and more"], "stops: \(stops)")
+
+            vm.storeDraftText(for: tabID, "")
+            texts = try await savedTexts()
+            XCTAssertEqual(texts, [], "stops: \(stops)")
+        }
     }
 
     func testAcceptedClaudeTaskRestoresUnwrittenQueuedTagsOnlyOnce() async throws {
@@ -392,6 +447,7 @@ final class AgentRepromptSubmissionTests: XCTestCase {
         XCTAssertFalse(session.items.contains { $0.id == turn.id })
         XCTAssertFalse(session.mcpFollowUpRunPending)
         XCTAssertTrue(session.draftText.contains("later"))
+        XCTAssertEqual(session.composerState.recoveredQueue.map(\.text), [session.draftText])
     }
 
     func testShutdownPreservesOnlyLocalComposerInputForManualRecovery() async throws {

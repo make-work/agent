@@ -209,7 +209,7 @@ extension AgentModeViewModel {
             session: session, draftText: turn.restorationText(for: session, draft: instruction.localDraftText ?? ""), attachments: turn.attachments, taggedFiles: turn.tags,
             workflow: turn.workflow, workflowMutationGeneration: turn.workflowGeneration, message: "Returned queued message to the composer"
         )
-        if !turn.attachments.isEmpty, sessions[tabID] === session,
+        if sessions[tabID] === session,
            instruction.stopFence?.binding == session.persistentSessionBindingIdentity
         {
             AgentSessionDraftRuntime.preserveQueuedEditor(session)
@@ -283,6 +283,7 @@ extension AgentModeViewModel {
                     attachments: turn.attachments, taggedFiles: turn.tags,
                     workflow: turn.workflow, workflowMutationGeneration: turn.workflowGeneration, message: "Queued message could not be sent"
                 )
+                AgentSessionDraftRuntime.preserveQueuedEditor(session)
                 if currentTabID == tabID { selectedWorkflow = session.selectedWorkflow }
             }
             publishQueueChange(session)

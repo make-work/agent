@@ -1193,9 +1193,9 @@ final class AgentModeRunService {
         }
     }
 
-    private func preserveRestoredFileQueue(_ session: AgentTabSession) {
+    private func preserveRestoredQueue(_ session: AgentTabSession) {
         guard session.pendingInstructions.contains(where: {
-            $0.queuedTurn?.attachments.isEmpty == false && $0.stopFence?.binding == session.persistentSessionBindingIdentity
+            $0.queuedTurn != nil && $0.stopFence?.binding == session.persistentSessionBindingIdentity
         }) else { return }
         AgentSessionDraftRuntime.preserveQueuedEditor(session)
         hooks.persistence.scheduleSave(session)
@@ -1224,7 +1224,7 @@ final class AgentModeRunService {
         if !drafts.isEmpty {
             hooks.queuedWorkRecovery.restoreDraftText(session, drafts.joined(separator: "\n"), "Restored queued messages after changing execution location", strategy)
         }
-        preserveRestoredFileQueue(session)
+        preserveRestoredQueue(session)
     }
 
     /// Concatenates all queued Claude steering draft texts and restores them to the composer.
@@ -1301,7 +1301,7 @@ final class AgentModeRunService {
                 "Restored local queued instructions after Stop", .prependAlways
             )
         }
-        preserveRestoredFileQueue(session)
+        preserveRestoredQueue(session)
         session.pendingInstructions.removeAll()
         session.pendingNonCodexUserInputTokenQueue.removeAll()
         session.pendingSupersedingTurnCompletions = 0

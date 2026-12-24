@@ -468,6 +468,8 @@ package final class AgentSessionRunContinuationRuntime {
                 workflow: turn.workflow, workflowMutationGeneration: turn.workflowGeneration,
                 message: reason ?? "Restored a queued message that could not start"
             )
+            AgentSessionDraftRuntime.preserveQueuedEditor(session)
+            owner.persistence.scheduleSave(for: session)
             owner.appHooks.onObservedMCPStateChange(session)
         }
         defer { session.composerState.dispatchingFiles[turn.id] = nil }
