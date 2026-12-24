@@ -1091,7 +1091,7 @@ extension WorkspaceManagerViewModel {
     }
 
     /// The last version read of each saved file, by path. Shared by every window. Moved and deleted
-    /// files are never looked up again, so a full table drops an entry; dropping one costs a read.
+    /// files leave entries behind, so a full table is cleared; each file in use is then read once more.
     private nonisolated static let savedMarkers = OSAllocatedUnfairLock(initialState: [String: SavedMarker]())
     nonisolated static let savedMarkerLimit = 256
     #if DEBUG
@@ -1227,7 +1227,7 @@ extension WorkspaceManagerViewModel {
         let document = try? JSONDecoder().decode(SavedMarkerDocument.self, from: data)
         savedMarkers.withLock { markers in
             if markers[version.path] == nil, markers.count >= savedMarkerLimit {
-                markers.remove(at: markers.startIndex)
+                markers.removeAll(keepingCapacity: true)
             }
             markers[version.path] = SavedMarker(version: version, document: document)
         }
