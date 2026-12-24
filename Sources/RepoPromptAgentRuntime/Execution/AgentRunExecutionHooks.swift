@@ -99,19 +99,23 @@ package struct AgentRunAttachmentLifecycleHooks {
     package let stageConsumedAttachmentFilesForDeferredCleanup: ([AgentFileAttachment], AgentTabSession) -> Void
     package let consumeDeferredAttachmentCleanup: (AgentTabSession, Bool) -> Void
     package let finalizeAttachmentsForTurn: (AgentTabSession, UUID?, DomainAgentRunAttachmentTurnDisposition) -> Void
+    /// Capture before a steer's write; call once the provider may have received its files.
+    package let steerFilesConsumer: ([AgentFileAttachment], AgentTabSession, AgentRunOwnership) -> @MainActor () -> Void
 
     package init(
         reserveAttachmentsForTurn: @escaping ([AgentFileAttachment], AgentTabSession) -> UUID?,
         markAttachmentsConsumed: @escaping (AgentTabSession, UUID?) -> Void,
         stageConsumedAttachmentFilesForDeferredCleanup: @escaping ([AgentFileAttachment], AgentTabSession) -> Void,
         consumeDeferredAttachmentCleanup: @escaping (AgentTabSession, Bool) -> Void,
-        finalizeAttachmentsForTurn: @escaping (AgentTabSession, UUID?, DomainAgentRunAttachmentTurnDisposition) -> Void
+        finalizeAttachmentsForTurn: @escaping (AgentTabSession, UUID?, DomainAgentRunAttachmentTurnDisposition) -> Void,
+        steerFilesConsumer: @escaping ([AgentFileAttachment], AgentTabSession, AgentRunOwnership) -> @MainActor () -> Void = { _, _, _ in {} }
     ) {
         self.reserveAttachmentsForTurn = reserveAttachmentsForTurn
         self.markAttachmentsConsumed = markAttachmentsConsumed
         self.stageConsumedAttachmentFilesForDeferredCleanup = stageConsumedAttachmentFilesForDeferredCleanup
         self.consumeDeferredAttachmentCleanup = consumeDeferredAttachmentCleanup
         self.finalizeAttachmentsForTurn = finalizeAttachmentsForTurn
+        self.steerFilesConsumer = steerFilesConsumer
     }
 }
 

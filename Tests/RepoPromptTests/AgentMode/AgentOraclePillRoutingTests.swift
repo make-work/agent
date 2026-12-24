@@ -2521,6 +2521,53 @@ final class AgentImageAttachmentRetentionTests: XCTestCase {
         }
     }
 
+    func testSteerFilesAreRetainedBeforeAndAfterTheTerminal() async throws {
+        for turnEndsFirst in [false, true] {
+            let vm = makeViewModel()
+            let root = workspaceDirectory.appendingPathComponent("attachments", isDirectory: true)
+            vm.sessionAttachmentsRootOverride = { root }
+            let session = vm.session(for: UUID())
+            let sessionID = UUID()
+            session.testInstallPersistentSessionBinding(sessionID: sessionID)
+            let runtime = vm.attachmentRuntime
+            let url = try writeTemporaryImage()
+            let file = AgentFileAttachment(source: .localFile(path: url.path))
+            session.appendItem(.user("steer", attachments: [file]))
+            let ownership = session.beginRunAttempt(source: "test")
+            let consume = runtime.steerFilesConsumer([file], session: session, ownership: ownership)
+
+            let next = AgentFileAttachment(source: .localFile(path: "/next.png"))
+            var successor: UUID?
+            if turnEndsFirst {
+                runtime.finalizeAttachmentsForTurn(for: session, disposition: .deleteFiles)
+                session.beginRunAttempt(source: "test.successor")
+                successor = runtime.reserveAttachmentsForTurn([next], session: session)
+            }
+            consume()
+            consume()
+            if !turnEndsFirst {
+                await runtime.waitForRetention()
+                XCTAssertTrue(FileManager.default.fileExists(atPath: url.path), "The running turn can still read it")
+                XCTAssertEqual(session.attachmentsPendingProviderConsumptionCleanup, [file])
+                runtime.finalizeAttachmentsForTurn(for: session, disposition: .deleteFiles)
+            }
+            await runtime.waitForRetention()
+
+            let kept = AgentSessionAttachmentStore(rootURL: root).sessionFolderURL(sessionID: sessionID)
+                .appendingPathComponent("\(file.id.uuidString).png").path
+            XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
+            XCTAssertTrue(FileManager.default.fileExists(atPath: kept))
+            XCTAssertEqual(session.items.last?.attachments.first?.source, .localFile(path: kept))
+            XCTAssertTrue(session.attachmentsPendingProviderConsumptionCleanup.isEmpty)
+            if turnEndsFirst {
+                guard case let .reserved(current, files) = session.attachmentTurnState else { return XCTFail("Lost successor") }
+                XCTAssertEqual(current, successor)
+                XCTAssertEqual(files, [next])
+                XCTAssertNotNil(session.attachmentRetentionPlacement)
+            }
+        }
+    }
+
     func testFinishedTurnMovesImagesIntoSessionStorageAndRewritesUserRow() async throws {
         let viewModel = makeViewModel()
         let attachmentsRoot = workspaceDirectory

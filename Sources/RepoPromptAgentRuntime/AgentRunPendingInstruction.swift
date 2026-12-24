@@ -129,6 +129,12 @@ package struct AgentRunPendingInstruction: Equatable, ExpressibleByStringLiteral
         return acpManagedContext?.segments.flatMap { $0.providerTaggedFileAttachments ?? $0.taggedFileAttachments } ?? []
     }
 
+    /// Files and tags are input on their own; a steer needs no text.
+    package var hasProviderInput: Bool {
+        !providerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            || !followUpAttachments.isEmpty || !followUpTags.isEmpty
+    }
+
     package var followUpOptions: AgentDirectRunStartOptions {
         .init(
             skipsSlashExpansion: skipsSlashExpansion, stopFence: stopFence,

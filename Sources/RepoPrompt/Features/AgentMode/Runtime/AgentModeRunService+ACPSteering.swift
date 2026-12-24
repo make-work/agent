@@ -202,8 +202,11 @@ extension AgentModeRunService {
                     ? dequeuedUserInputTokens.reduce(0, +)
                     : hooks.usage.estimateRuntimeTokens(providerTextForSend)
 
+                // The prompt call returns only when the turn ends, so hand over at the write.
+                let consumeFiles = hooks.attachments.steerFilesConsumer(steeringBatch.flatMap(\.attachments), session, ownership)
                 let writeReceipt = ACPAgentSessionController.PromptWriteReceipt { [weak ledger] in
                     Task { @MainActor in
+                        consumeFiles()
                         steeringBatch.forEach { $0.managed?.sink.resolve(.delivered(.providerPromptWritten)) }
                         ledger?.recordConfirmedWrite(batchID: batchID, messages: batchProvenance)
                     }
@@ -283,7 +286,8 @@ extension AgentModeRunService {
                     )
                     return
                 }
-                var exceededBudget = false
+                var contentRefused = false
+                var refusalMessage: String?
                 let sent = await submitActiveACPPromptIfSupported(
                     session: session,
                     messageForRun: augmentedSteeringText.text,
@@ -303,8 +307,13 @@ extension AgentModeRunService {
                                     && instruction.managed.map { session.admitsManagedACPSteering($0) } != false
                             }
                     }, validateInputResources: augmentedSteeringText.validateResources,
-                    onBudgetRefusal: { exceededBudget = true }
+                    onContentRefusal: { message in
+                        contentRefused = true
+                        refusalMessage = message
+                    }
                 )
+                // Covers a partial write and a write callback that has not run yet.
+                if sent || writeReceipt.mayHaveBeenWritten { consumeFiles() }
                 if !Task.isCancelled, session.acpSteeringFlushID == flushID,
                    session.acpController === controller,
                    hooks.queuedWorkRecovery.isCurrentSessionBinding(session, flushStopFence)
@@ -359,14 +368,23 @@ extension AgentModeRunService {
                     guard !ledger.wasClaimedForRecovery(batchID: batchID) else { return }
                     let wasActuallyCancelled = ledger.inFlight?.wasActuallyCancelled == true
                     ledger.releaseInFlight(batchID: batchID)
-                    // A definite size refusal cannot become a warm follow-up with the same input.
-                    guard !exceededBudget, !Task.isCancelled, session.acpSteeringFlushID == flushID,
+                    // A definite content refusal cannot become a warm follow-up with the same input.
+                    guard !contentRefused, !Task.isCancelled, session.acpSteeringFlushID == flushID,
                           session.acpController === controller,
                           flushStopFence.permitsStart(of: session),
                           hooks.queuedWorkRecovery.isCurrentSessionBinding(session, flushStopFence)
                     else {
                         withdrawManagedACPSteering(steeringBatch, session: session, stopFence: flushStopFence)
-                        restoreLocalACPSteeringDrafts(steeringBatch, tabID: tabID, session: session, stopFence: flushStopFence)
+                        restoreLocalACPSteeringDrafts(
+                            steeringBatch, tabID: tabID, session: session, stopFence: flushStopFence,
+                            removeUnsentRows: refusalMessage != nil
+                        )
+                        if let refusalMessage, hooks.queuedWorkRecovery.isCurrentSessionBinding(session, flushStopFence) {
+                            session.appendItem(.error(refusalMessage, sequenceIndex: session.nextSequenceIndex))
+                            session.isDirty = true
+                            hooks.bindingObservation.updateBindings(session)
+                            hooks.persistence.scheduleSave(session)
+                        }
                         return
                     }
                     // If the run already ended in failure/cancel OR the predecessor was actually
@@ -816,10 +834,6 @@ extension AgentModeRunService {
             interrupted: [],
             cancelFirst: false
         )
-        guard !providerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            current.forEach { $0.managed?.sink.resolve(.notAccepted(message: "The ACP steer contained no provider text.")) }
-            return
-        }
         let localDrafts = current.filter { $0.managed == nil }
             .map(\.draftText)
             .filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
@@ -830,6 +844,10 @@ extension AgentModeRunService {
             skipsSlashExpansion: current.contains(where: \.skipsSlashExpansion),
             acpManagedContext: .init(segments: current)
         )
+        guard followUp.hasProviderInput else {
+            current.forEach { $0.managed?.sink.resolve(.notAccepted(message: "The ACP steer contained no provider text.")) }
+            return
+        }
         current.forEach { $0.managed?.sink.resolve(.delivered(.queuedFollowUp)) }
         if allowImmediateFollowUpLaunch, session.runState == .completed, session.acpController != nil {
             session.mcpFollowUpRunPending = true

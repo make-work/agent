@@ -3710,6 +3710,44 @@ final class ClaudeNativeProviderTurnLifecycleTests: XCTestCase {
         await cleanup(f)
     }
 
+    func testSentFileSteerIsRetainedWithItsTurn() async throws {
+        let (h, session, controller, _) = try await spyFixture()
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("ClaudeSteerFiles-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        h.host.sessionAttachmentsRootOverride = { root }
+        let service = h.host.test_initializeRunService(expectedPIDPolicyArmer: { _ in true })
+        let providerID = UUID()
+        await controller.setTurnInFlight(true)
+        await controller.emit(.providerTurnStarted(turnID: providerID))
+        await until("provider starts") { session.runState == .running }
+
+        let directory = try XCTUnwrap(h.host.attachmentLocation(for: session)).workspaceDirectory
+        let managedRoot = AgentAttachmentStore.managedStorageRootURL(for: directory)
+        try FileManager.default.createDirectory(at: managedRoot, withIntermediateDirectories: true)
+        let url = managedRoot.appendingPathComponent("\(UUID().uuidString).png")
+        try Data("steered image".utf8).write(to: url)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let file = AgentFileAttachment(source: .localFile(path: url.path))
+        try queueSteer("use this", in: session, service: service, files: [file])
+        let accepted = await service.submitQueuedClaudeSteeringIfSupported(session: session)
+        XCTAssertTrue(accepted)
+        await until("the running turn owns the file") { session.attachmentsPendingProviderConsumptionCleanup == [file] }
+        XCTAssertTrue(FileManager.default.fileExists(atPath: url.path))
+
+        await controller.emit(.turnsCompleted(turnIDs: [providerID], status: .completed))
+        await controller.completeLastTurn(status: .completed)
+        await until("the steered turn completes") { session.runState == .completed && session.agentTask == nil }
+        await h.host.attachmentRuntime.waitForRetention()
+        let sessionID = try XCTUnwrap(session.activeAgentSessionID)
+        let kept = AgentSessionAttachmentStore(rootURL: root).sessionFolderURL(sessionID: sessionID)
+            .appendingPathComponent("\(file.id.uuidString).png").path
+        XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
+        XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: kept)), Data("steered image".utf8))
+        XCTAssertEqual(session.items.first { $0.text == "use this" }?.attachments.first?.source, .localFile(path: kept))
+        XCTAssertTrue(session.pendingFileAttachments.isEmpty)
+        await h.host.claudeCoordinator.shutdownClaudeSession(session)
+    }
+
     func testUncertainSteerWriteCannotReplayProtectedProviderSuccess() async throws {
         let (h, session, controller, _) = try await spyFixture()
         let service = h.host.test_initializeRunService(expectedPIDPolicyArmer: { _ in true })

@@ -541,6 +541,7 @@ package final class AgentSessionRuntimeStore {
                 attachments += session.pendingInstructions.flatMap(\.followUpAttachments)
                 attachments += session.composerState.recoveredQueue.flatMap(\.attachments)
                 attachments += session.pendingACPSteeringInstructions.flatMap(\.attachments)
+                attachments += session.acpSteeringAttemptLedger?.inFlight?.entries.flatMap(\.attachments) ?? []
                 attachments += session.pendingClaudeSteeringInstructions.flatMap(\.attachments)
                 if let scheduled = session.scheduledACPFollowUp {
                     attachments += scheduled.instruction.followUpAttachments

@@ -731,7 +731,7 @@ final class ACPIntegratedAgentModeRunner {
         writeReceipt: ACPAgentSessionController.PromptWriteReceipt? = nil,
         inputResourcesAreCurrent validateCurrentInput: @escaping @MainActor () -> Bool = { true },
         validateInputResources: (@MainActor () async -> Bool)? = nil,
-        onBudgetRefusal: @MainActor () -> Void = {}
+        onContentRefusal: @MainActor (String?) -> Void = { _ in }
     ) async -> Bool {
         let inputResourcesAreCurrent: @MainActor () -> Bool = { [self] in
             guard validateCurrentInput(), ledger?.canWrite(batchID: batchID) != false else { return false }
@@ -758,6 +758,10 @@ final class ACPIntegratedAgentModeRunner {
         }
         guard await controller.isCompatibleWith(request: runRequest, forActiveSteering: true) else {
             log("active prompt preflight rejected incompatible ACP request model=\(runRequest.modelString ?? "default") workspace=\(runRequest.workspacePath ?? "nil")", runID: runID)
+            return false
+        }
+        if await controller.refusesImages(in: attachments) {
+            onContentRefusal("This agent does not accept images. Your message is back in the composer.")
             return false
         }
         guard inputResourcesAreCurrent(), session.runState == .running,
@@ -961,7 +965,12 @@ final class ACPIntegratedAgentModeRunner {
         } catch is ACPAgentSessionController.PromptTextBudgetExceeded {
             // The budget is checked on the serialized blocks, before the transport write.
             abandonBeforeWrite()
-            onBudgetRefusal()
+            onContentRefusal(nil)
+            await abandonReplacementIfNeeded()
+            return false
+        } catch let error as ACPPromptContentBuilder.Error {
+            abandonBeforeWrite()
+            onContentRefusal(error.localizedDescription)
             await abandonReplacementIfNeeded()
             return false
         } catch {

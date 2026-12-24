@@ -547,7 +547,7 @@ final class AgentModeRunService {
         writeReceipt: ACPAgentSessionController.PromptWriteReceipt? = nil,
         inputResourcesAreCurrent: @escaping @MainActor () -> Bool = { true },
         validateInputResources: (@MainActor () async -> Bool)? = nil,
-        onBudgetRefusal: @MainActor () -> Void = {}
+        onContentRefusal: @MainActor (String?) -> Void = { _ in }
     ) async -> Bool {
         guard inputResourcesAreCurrent() else { return false }
         guard session.operationAdmissionFailureMessage == nil else { return false }
@@ -555,7 +555,7 @@ final class AgentModeRunService {
         let runtimePermission = dependencies.providerRuntimePermissionResolver(selectedAgent, session.permissionProfile)
         guard selectedAgent.acpProviderID != nil,
               session.runState == .running,
-              attachments.isEmpty,
+              attachments.isEmpty || targetController.steersWithoutCancellingPrompt,
               session.runID == targetRunID,
               session.activeRunAttemptID == targetRunAttemptID,
               session.acpController === targetController
@@ -594,7 +594,7 @@ final class AgentModeRunService {
             ledger: ledger,
             writeReceipt: writeReceipt,
             inputResourcesAreCurrent: inputResourcesAreCurrent, validateInputResources: validateInputResources,
-            onBudgetRefusal: onBudgetRefusal
+            onContentRefusal: onContentRefusal
         )
         steeringDebugLog("[AgentRunSteeringWake] ACP active submit runner returned sent=\(sent) agent=\(selectedAgent.rawValue) model=\(runRequest.modelString ?? "default") runID=\(String(describing: targetRunID)) attempt=\(String(describing: targetRunAttemptID))")
         return sent
@@ -907,6 +907,7 @@ final class AgentModeRunService {
                     guard !session.pendingNonCodexUserInputTokenQueue.isEmpty else { return nil }
                     return session.pendingNonCodexUserInputTokenQueue.removeFirst()
                 }()
+                let consumeFiles = hooks.attachments.steerFilesConsumer(steering.attachments, session, ownership)
                 let cooperativeSteering = ClaudeAgentModeCoordinator.CooperativeSteeringContext(steering, attemptID: runAttemptID)
                 steeringDebugLog("[AgentRunSteeringWake] Claude flush sending native \(cooperativeSteering != nil ? "cooperative" : "interrupt") id=\(steering.id) tab=\(tabID) runID=\(runID) attempt=\(runAttemptID)")
                 var inputWasAttempted = false
@@ -929,6 +930,7 @@ final class AgentModeRunService {
                     }
                 )
                 steeringDebugLog("[AgentRunSteeringWake] Claude flush send completed id=\(steering.id) tab=\(tabID) runID=\(runID) attempt=\(runAttemptID) outcome=\(String(describing: sendOutcome))")
+                if inputWasAttempted { consumeFiles() }
                 @MainActor func recoverDetachedInput() {
                     guard !inputWasAttempted else { return }
                     guard steering.runtimeInputAdmission?.ownsCleanup() != false,
@@ -1068,6 +1070,19 @@ final class AgentModeRunService {
         guard !drafts.isEmpty else { return }
         let combined = drafts.joined(separator: "\n")
         hooks.queuedWorkRecovery.restoreDraftText(session, combined, "Restored queued steering messages", strategy)
+    }
+
+    /// Local steers that left the composer but never reached the provider, in the order sent.
+    private func unsentLocalSteers(_ session: AgentTabSession) -> [AgentQueuedDraft] {
+        let claude = session.pendingClaudeSteeringInstructions.filter { $0.runtimeInputAdmission?.ownsCleanup() != false }
+            .map { AgentQueuedDraft(text: $0.draftText, attachments: $0.attachments, tags: $0.taggedFileAttachments, workflow: nil) }
+        let rolledOver = session.pendingInstructions
+            .filter { $0.stopFence?.binding == session.persistentSessionBindingIdentity }.flatMap(\.localACPSegments)
+        let acp = session.pendingACPSteeringInstructions
+            .filter { $0.managed == nil && $0.runtimeInputAdmission?.ownsCleanup() != false }
+        return (claude + (rolledOver + acp).map {
+            AgentQueuedDraft(text: $0.draftText, attachments: $0.attachments, tags: $0.taggedFileAttachments, workflow: nil)
+        }).filter { !$0.text.isEmpty || !$0.attachments.isEmpty || !$0.tags.isEmpty }
     }
 
     private func withdrawRolloverRows(_ session: AgentTabSession) {
@@ -1321,8 +1336,9 @@ final class AgentModeRunService {
         case .runtimeShutdown:
             // The cancelled terminal save must not overwrite durable local drafts with an empty queue.
             // Leave only editable recovery, never a provider instruction that could run on restart.
+            let steers = unsentLocalSteers(session)
             withdrawRolloverRows(session)
-            session.composerState.recoveredQueue = AgentSessionPayloadBuilder.queuedDrafts(session) ?? []
+            session.composerState.recoveredQueue = steers + (AgentSessionPayloadBuilder.queuedDrafts(session) ?? [])
         }
 
         let hadPendingTokenQueue = !session.pendingNonCodexUserInputTokenQueue.isEmpty

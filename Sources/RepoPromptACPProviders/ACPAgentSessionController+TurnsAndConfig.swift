@@ -13,6 +13,10 @@ extension ACPAgentSessionController {
         case providerCommand(String)
     }
 
+    package func refusesImages(in attachments: [AgentFileAttachment]) -> Bool {
+        !promptImagesSupported && attachments.contains { $0.kind == .image }
+    }
+
     func submitPromptTurn(
         _ payload: PromptPayload,
         sessionID: String,
@@ -48,8 +52,7 @@ extension ACPAgentSessionController {
         do {
             let promptRequest = effectivePromptRunRequest(override: overrideRunRequest)
             if case let .message(message) = payload,
-               !promptImagesSupported,
-               message.attachments.contains(where: { $0.kind == .image }) || promptRequest.attachments.contains(where: { $0.kind == .image })
+               refusesImages(in: message.attachments + promptRequest.attachments)
             {
                 refusedUnsupportedImages = true
                 throw AIProviderError.invalidConfiguration(
