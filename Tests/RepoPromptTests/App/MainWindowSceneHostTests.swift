@@ -798,7 +798,7 @@ final class MainWindowSceneHostTests: XCTestCase {
     /// Run through Tests/Diagnostics/run-window-activation.sh on the isolated lab desktop.
     @MainActor
     final class WindowActivationBenchmarkTests: XCTestCase {
-        private struct Root: View {
+        struct Root: View {
             @ObservedObject var host: MainWindowSceneHost
             @ObservedObject var state: WindowState
 

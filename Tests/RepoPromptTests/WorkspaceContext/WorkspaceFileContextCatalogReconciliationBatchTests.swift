@@ -38,6 +38,74 @@ final class WorkspaceFileContextCatalogReconciliationBatchTests: XCTestCase {
         let cataloged = await store.file(rootID: root.id, relativePath: tailPath)
         XCTAssertNotNil(cataloged)
     }
+
+    /// The replacement is populated before it moves, so no per-file event describes its contents.
+    func testReplacedRootIsRescannedAndStaysWatchedWithoutCodeMaps() async throws {
+        let container = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ReplacedRoot-\(UUID().uuidString)", isDirectory: true)
+        let rootURL = container.appendingPathComponent("root", isDirectory: true)
+        let replacementURL = container.appendingPathComponent("replacement", isDirectory: true)
+        func write(_ relativePath: String, in directory: URL) throws {
+            let url = directory.appendingPathComponent(relativePath)
+            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try "\(UUID())\n".write(to: url, atomically: false, encoding: .utf8)
+        }
+        try write("shared.swift", in: rootURL)
+        try write("old/retired.swift", in: rootURL)
+        try write("shared.swift", in: replacementURL)
+        try write("new/first.swift", in: replacementURL)
+        try write("new/nested/second.swift", in: replacementURL)
+
+        let store = WorkspaceFileContextStore(codeMapsGloballyDisabled: true)
+        let root = try await store.loadRoot(path: rootURL.path)
+        addTeardownBlock {
+            await store.unloadRoot(id: root.id)
+            try? FileManager.default.removeItem(at: container)
+        }
+        try await store.startWatchingRoot(id: root.id)
+
+        // Prove the watcher is live first, so a later miss is about the replacement.
+        try write("probe.swift", in: rootURL)
+        let original: Set = ["shared.swift", "old/retired.swift", "probe.swift"]
+        let probed = await waitForCatalog(original, store: store, rootID: root.id)
+        guard probed == original else { return XCTFail("The watcher never became live: \(probed)") }
+
+        try FileManager.default.moveItem(at: rootURL, to: container.appendingPathComponent("retired"))
+        try FileManager.default.moveItem(at: replacementURL, to: rootURL)
+        let replaced: Set = ["shared.swift", "new/first.swift", "new/nested/second.swift"]
+        let afterReplacement = await waitForCatalog(replaced, store: store, rootID: root.id)
+        XCTAssertEqual(afterReplacement, replaced)
+
+        // Later changes inside the new directory must still arrive.
+        let editedPath = "new/nested/second.swift"
+        let edited = expectation(description: "Edit inside the replacement")
+        let events = await store.fileSystemDeltaEvents()
+        let observation = Task {
+            for await event in events where event.rootID == root.id {
+                if case .fileModified(editedPath, _) = event.delta { return edited.fulfill() }
+            }
+        }
+        defer { observation.cancel() }
+        try write(editedPath, in: rootURL)
+        await fulfillment(of: [edited], timeout: 10)
+        try write("new/third.swift", in: rootURL)
+        let afterAddition = await waitForCatalog(replaced.union(["new/third.swift"]), store: store, rootID: root.id)
+        XCTAssertTrue(afterAddition.contains("new/third.swift"))
+    }
+
+    /// Reads the catalog without asking for a rescan, until it matches or the wait gives up.
+    private func waitForCatalog(
+        _ expected: Set<String>,
+        store: WorkspaceFileContextStore,
+        rootID: UUID
+    ) async -> Set<String> {
+        let deadline = ContinuousClock.now.advanced(by: .seconds(10))
+        while true {
+            let paths = await Set(store.files(inRoot: rootID).map(\.standardizedRelativePath))
+            if paths == expected || ContinuousClock.now >= deadline { return paths }
+            try? await Task.sleep(for: .milliseconds(20))
+        }
+    }
 }
 
 @MainActor
