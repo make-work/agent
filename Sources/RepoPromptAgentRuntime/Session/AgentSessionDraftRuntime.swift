@@ -88,10 +88,13 @@ package final class AgentSessionDraftRuntime {
 
     /// Keep the user's own files and workflow associated with the undelivered
     /// instruction. A reused tab cannot inherit another binding's draft.
-    package static func restoreLocalFollowUpInputs(_ session: AgentTabSession) -> [String] {
-        let pending = session.pendingInstructions.filter {
+    package static func restoreLocalFollowUpInputs(
+        _ session: AgentTabSession, where included: (AgentRunPendingInstruction) -> Bool = { _ in true }
+    ) -> [String] {
+        let all = session.pendingInstructions.filter {
             $0.stopFence == nil || $0.stopFence?.binding == session.persistentSessionBindingIdentity
         }
+        let pending = all.filter(included)
         let turns = pending.compactMap(\.queuedTurn)
         let files = pending.flatMap { $0.queuedTurn?.attachments ?? $0.localACPSegments.flatMap(\.attachments) }
         let tagged = pending.flatMap { instruction in
@@ -103,7 +106,7 @@ package final class AgentSessionDraftRuntime {
             session.isDirty = true
         }
         let local = pending.filter { $0.restorableDraftText != nil }
-        if local.count == 1, let turn = turns.first,
+        if local.count == 1, all.count(where: { $0.restorableDraftText != nil }) == 1, let turn = turns.first,
            session.selectedWorkflow == nil, session.userWorkflowSelectionMutationGeneration == turn.workflowGeneration
         {
             session.selectedWorkflow = turn.workflow

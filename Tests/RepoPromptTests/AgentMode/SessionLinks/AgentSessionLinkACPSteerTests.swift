@@ -2863,6 +2863,18 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
         return fixture.viewModel.enqueueComposerMessage(tabID: fixture.session.tabID, rawDraftSnapshot: text, delivery: .steerWhenReady)
     }
 
+    /// A readable tagged file, so sending it has to suspend.
+    private func loadNote(in fixture: RealFixture) async throws -> AgentTaggedFileAttachment {
+        let notes = fixture.directory.appendingPathComponent("notes", isDirectory: true)
+        try FileManager.default.createDirectory(at: notes, withIntermediateDirectories: true)
+        let note = notes.appendingPathComponent("queued.txt")
+        try Data("contents of the queued note".utf8).write(to: note)
+        let store = try XCTUnwrap(fixture.viewModel.promptManager?.workspaceFileContextStore)
+        let root = try await store.loadRoot(path: notes.path)
+        addTeardownBlock { await store.unloadRoot(id: root.id) }
+        return .init(relativePath: note.path, displayName: "queued.txt")
+    }
+
     /// The live prompt asks for an approval, input is typed, and the user then approves.
     private func approve(in fixture: RealFixture, afterTyping: () throws -> Void) async throws {
         let session = fixture.session
@@ -3011,17 +3023,11 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
         let fixture = try await makeRealFixture(providerID: .openCode)
         let vm = fixture.viewModel
         let session = fixture.session
-        let notes = fixture.directory.appendingPathComponent("notes", isDirectory: true)
-        try FileManager.default.createDirectory(at: notes, withIntermediateDirectories: true)
-        let note = notes.appendingPathComponent("queued.txt")
-        try Data("contents of the queued note".utf8).write(to: note)
-        let store = try XCTUnwrap(vm.promptManager?.workspaceFileContextStore)
-        let root = try await store.loadRoot(path: notes.path)
-        addTeardownBlock { await store.unloadRoot(id: root.id) }
+        let note = try await loadNote(in: fixture)
         vm.submitUserTurn(text: "Start working", tabID: session.tabID)
         _ = try await fixture.scheduler.waitForPrompt(1)
         try await approve(in: fixture) {
-            session.pendingTaggedFileAttachments = [.init(relativePath: note.path, displayName: "queued.txt")]
+            session.pendingTaggedFileAttachments = [note]
             XCTAssertEqual(pressReturn("Read this", in: fixture), .queued)
         }
 
@@ -3078,6 +3084,92 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
     }
 
     #if DEBUG
+        func testQuestionThatEndsDuringPreparationNeverInterrupts() async throws {
+            let fixture = try await makeRealFixture(providerID: .openCode)
+            let vm = fixture.viewModel
+            let session = fixture.session
+            let note = try await loadNote(in: fixture)
+            vm.submitUserTurn(text: "Start working", tabID: session.tabID)
+            _ = try await fixture.scheduler.waitForPrompt(1)
+            try await approve(in: fixture) {
+                session.pendingTaggedFileAttachments = [note]
+                XCTAssertEqual(pressReturn("Read this", in: fixture), .queued)
+            }
+            let users = session.items.count(where: { $0.kind == .user })
+
+            let prepared = expectation(description: "the question ends after the file is read")
+            vm.test_afterExplicitTaggedFilePreparation = { session in
+                let question = session.instructionContinuation
+                session.instructionWait = nil
+                session.runState = .running
+                question?.resume(throwing: CancellationError())
+                prepared.fulfill()
+            }
+            defer { vm.test_afterExplicitTaggedFilePreparation = nil }
+            // The question is a safe opening, so the message starts out as its answer.
+            let question = Task { @MainActor in
+                try await withCheckedThrowingContinuation {
+                    installInstructionWaitForTest(session: session, runtime: vm.linkExecutionRuntime, continuation: $0)
+                    session.runState = .waitingForUser
+                }
+            }
+            await fulfillment(of: [prepared], timeout: 4.0)
+            _ = try? await question.value
+            try await AsyncTestWait.waitUntil("the message is back in the queue", timeout: 4.0) {
+                session.activeComposerSubmitAttempt == nil && waiting(session) == ["Read this"]
+            }
+            await Task { @MainActor in }.value
+            XCTAssertEqual(session.pendingInstructions.compactMap(\.queuedTurn).map(\.delivery), [.steerWhenReady])
+            XCTAssertEqual(session.pendingInstructions.first?.queuedTurn?.tags, [note])
+            XCTAssertEqual(session.draftText, "")
+            XCTAssertTrue(session.pendingTaggedFileAttachments.isEmpty)
+            XCTAssertTrue(session.pendingACPSteeringInstructions.isEmpty)
+            XCTAssertEqual(session.items.count(where: { $0.kind == .user }), users)
+            XCTAssertFalse(readRPCMethods(from: fixture.rpcLogURL).contains("session/cancel"), "Nobody asked to interrupt")
+
+            fixture.scheduler.complete(1, stopReason: "end_turn")
+            let prompt = try await fixture.scheduler.waitForPrompt(2)
+            XCTAssertTrue(prompt.text.contains("contents of the queued note"))
+            fixture.scheduler.complete(2, stopReason: "end_turn")
+            try await AsyncTestWait.waitUntil("the next turn completes", timeout: 4.0) { session.runState == .completed }
+            XCTAssertFalse(fixture.scheduler.hasPrompt(3))
+        }
+
+        func testStopReturnsAStalledSteerAboveNewerMessages() async throws {
+            let fixture = try await makeRealFixture(providerID: .antigravity, extraEnv: ["ACP_TEST_IMAGE_INPUT": "1"])
+            let vm = fixture.viewModel
+            let session = fixture.session
+            vm.submitUserTurn(text: "Start working", tabID: session.tabID)
+            _ = try await fixture.scheduler.waitForPrompt(1)
+
+            let stalled = expectation(description: "the steer stalls before its write")
+            let release = AgentSessionLinkStopSignal<Void>()
+            addTeardownBlock { release.finish(()) }
+            vm.test_afterProviderInputAugmentation = {
+                stalled.fulfill()
+                await release.value()
+            }
+            defer { vm.test_afterProviderInputAugmentation = nil }
+            let files = try [managedFile(fixture, .image).file, managedFile(fixture, .image).file]
+            session.pendingFileAttachments = [files[0]]
+            XCTAssertEqual(vm.submitUserTurn(text: "Look at this", tabID: session.tabID), .submitted)
+            await fulfillment(of: [stalled], timeout: 4.0)
+            XCTAssertEqual(pressReturn("Then this one", files: [files[1]], in: fixture), .queued)
+            XCTAssertEqual(waiting(session), ["Then this one"])
+
+            let stop = Task { await vm.cancelAgentRun(tabID: session.tabID, completion: .terminalTeardownCompleted) }
+            try await AsyncTestWait.waitUntil("Stop returns the messages", timeout: 4.0) { !session.pendingFileAttachments.isEmpty }
+            release.finish(())
+            await stop.value
+            XCTAssertEqual(session.draftText.split(separator: "\n"), ["Look at this", "Then this one"])
+            XCTAssertEqual(session.pendingFileAttachments, files)
+            // A reload restores this saved copy.
+            let saved = AgentSessionPayloadBuilder.queuedDrafts(session) ?? []
+            XCTAssertEqual(saved.flatMap { $0.text.split(separator: "\n") }, ["Look at this", "Then this one"])
+            XCTAssertEqual(saved.flatMap(\.attachments), files)
+            XCTAssertFalse(fixture.scheduler.hasPrompt(2))
+        }
+
         func testRefusedSteerHoldsWaitingMessage() async throws {
             // Without ACP_TEST_IMAGE_INPUT the provider refuses the image just before the write.
             let fixture = try await makeRealFixture(providerID: .antigravity)

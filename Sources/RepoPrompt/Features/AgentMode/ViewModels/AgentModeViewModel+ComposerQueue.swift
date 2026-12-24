@@ -191,7 +191,7 @@ extension AgentModeViewModel {
               mayInterrupt || session.runState == .waitingForUser || session.steersWithoutInterrupting,
               let turn = session.pendingInstructions.lazy.compactMap(\.queuedTurn).first(where: { $0.delivery == .steerWhenReady }),
               canPromoteQueuedComposerMessage(turn, for: session) else { return }
-        _ = promoteQueuedComposerMessageToSteer(tabID: session.tabID, id: turn.id) { [weak self] in
+        _ = promoteQueuedComposerMessageToSteer(tabID: session.tabID, id: turn.id, mayInterrupt: mayInterrupt) { [weak self] in
             self?.sendReadyMessages(in: session, mayInterrupt: mayInterrupt)
         }
     }
@@ -220,7 +220,9 @@ extension AgentModeViewModel {
     }
 
     /// Send the captured input through the same steering route as Return, without consuming a newer draft.
-    func promoteQueuedComposerMessageToSteer(tabID: UUID, id: UUID, onAccepted: (() -> Void)? = nil) -> UserTurnSubmissionResult {
+    func promoteQueuedComposerMessageToSteer(
+        tabID: UUID, id: UUID, mayInterrupt: Bool = true, onAccepted: (() -> Void)? = nil
+    ) -> UserTurnSubmissionResult {
         guard let session = sessions[tabID],
               let instruction = session.pendingInstructions.first(where: { $0.queuedTurn?.id == id }),
               let turn = instruction.queuedTurn, let raw = instruction.localDraftText,
@@ -246,8 +248,30 @@ extension AgentModeViewModel {
         @MainActor func bindingIsCurrent() -> Bool {
             sessions[tabID] === session && instruction.stopFence?.binding == session.persistentSessionBindingIdentity
         }
+        var returnedToQueue = false
+        // Reading tagged files suspends. The opening an automatic send started from may have closed.
+        @MainActor func mayStillSend() -> Bool {
+            guard !mayInterrupt, let links = runtimeSessionStore.linkExecution else { return true }
+            switch links.inputRouting(for: session, hasImages: !turn.attachments.isEmpty).composer {
+            case .codex, .start, .waitingInstruction: return true
+            case .steer: if session.steersWithoutInterrupting { return true }
+            case .followUp, .restartClaudeForImages: break
+            }
+            // A run that is ending has already taken its next message, so this one returns to the composer.
+            guard session.runState.isActive, !session.terminalCommitInProgress else { return false }
+            _ = claim.cancellation.takeOwedDraftForRecovery()
+            let firstQueued = session.pendingInstructions.firstIndex { $0.queuedTurn != nil }
+            session.pendingInstructions.insert(instruction, at: firstQueued ?? session.pendingInstructions.endIndex)
+            returnedToQueue = true
+            return false
+        }
         @MainActor func finish(_ result: UserTurnSubmissionResult) {
             session.composerState.dispatchingFiles[id] = nil
+            if returnedToQueue {
+                releaseComposerSubmitClaim(claim)
+                if bindingIsCurrent() { publishQueueChange(session) }
+                return
+            }
             // Releasing the claim schedules the next check, so hold the messages behind a refusal first.
             if case .blocked = result, bindingIsCurrent() { session.holdWaitingMessages() }
             releaseComposerSubmitClaim(claim)
@@ -271,6 +295,7 @@ extension AgentModeViewModel {
             taggedFilesToSend: turn.tags, activeWorkflow: turn.workflow, rawDraftText: raw, composerOrigin: .localComposer,
             restorationSelectedWorkflow: turn.workflow, restorationSelectedWorkflowMutationGeneration: turn.workflowGeneration,
             stopFence: instruction.stopFence, remoteInterviewFirst: false, providerSwitchClaim: claim, consumesComposerState: false,
+            mayStillSend: mayStillSend,
             scheduledProviderSwitchSubmission: { task in
                 scheduled = true
                 Task { @MainActor in
