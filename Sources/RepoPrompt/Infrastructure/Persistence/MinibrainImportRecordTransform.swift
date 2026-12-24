@@ -70,14 +70,14 @@ struct MinibrainImportRecordTransform {
 
     // MARK: - Sessions
 
-    func detachSession(_ session: inout [String: Any]) {
+    func detachSession(_ session: inout [String: Any], disabling: [String] = MinibrainImportRecordTransform.disabledSessionKeys) {
         if session.keys.contains("subscriptionAccountBinding") {
             session["subscriptionAccountBinding"] = AgentSessionSubscriptionBinding.detachedSnapshotValue
         }
         for key in Self.detachedSessionKeys {
             session.removeValue(forKey: key)
         }
-        for key in Self.disabledSessionKeys {
+        for key in disabling {
             session[key] = false
         }
         session["worktreeMergeOperations"] = [Any]()

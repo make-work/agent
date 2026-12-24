@@ -198,7 +198,8 @@ extension AgentModeViewModel {
             session.delegationScopeID = scopeID
         }
         if case .human = creationKind, let humanDraft {
-            session.autoEditEnabled = humanDraft.autoEdit
+            // The caller applies an explicit edit choice through the approval store after the first save.
+            // Setting it here disagrees with that store, which reverts it mid-save and fails creation.
             session.selectedWorkflow = humanDraft.workflow
         }
         // Provenance was installed by the fresh-session seam before this first dirty marking.

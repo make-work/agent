@@ -5,6 +5,7 @@ import RepoPromptAIContracts
 @testable import RepoPromptApp
 @testable import RepoPromptDomainRuntime
 import RepoPromptSettingsCore
+import RepoPromptShared
 import XCTest
 
 @MainActor
@@ -1181,6 +1182,82 @@ final class CommandCenterSendCoordinatorTests: XCTestCase {
         XCTAssertEqual(model.draftText, "project B")
         XCTAssertNil(model.window)
         XCTAssertNil(model.presentationID)
+    }
+
+    func testUntouchedDraftFollowsCurrentAutoEditWhileTouchedDraftKeepsItsChoice() async {
+        let defaults = UserDefaults.standard
+        let key = MCPFilesystemIdentity.current.authorityPreferenceKey("agentModeAutoEditEnabled")
+        let previous = defaults.object(forKey: key)
+        defer { defaults.set(previous, forKey: key) }
+        let settings = GlobalSettingsStore.shared
+        let previouslyEnabled = settings.experimentalCommandCenter()
+        settings.setExperimentalCommandCenter(true, commit: false)
+        defer { settings.setExperimentalCommandCenter(previouslyEnabled, commit: false) }
+
+        var submittedAutoEdit: [Bool] = []
+        var environment = CommandCenterSendCoordinator.Environment(
+            isEnabled: { true }, resolve: { _ in nil }, destinations: { _ in [1] },
+            create: { _, _, _, _, _ in
+                XCTFail("Expected the submitted draft configuration")
+                return .incomplete(self.id)
+            }
+        )
+        environment.createConfigured = { _, _, _, _, _, draft in
+            submittedAutoEdit.append(draft.effectiveAutoEdit)
+            return .incomplete(self.id)
+        }
+        let coordinator = CommandCenterSendCoordinator(environment: environment)
+
+        defaults.set(true, forKey: key)
+        let untouched = CommandCenterComposerModel(coordinator: coordinator)
+        untouched.newDraft(projectID: id.workspaceID, selection: selection)
+        defaults.set(false, forKey: key)
+        let touched = CommandCenterComposerModel(coordinator: coordinator)
+        touched.newDraft(projectID: id.workspaceID, selection: selection)
+        touched.actions().setAutoEditEnabled(true)
+
+        _ = await untouched.send("Use the latest global setting")
+        _ = await touched.send("Use my explicit draft choice")
+        XCTAssertEqual(submittedAutoEdit, [false, true])
+    }
+
+    func testOptOutWhileOpenAndSendWaitsReachesTheUntouchedDraft() async {
+        let defaults = UserDefaults.standard
+        let key = MCPFilesystemIdentity.current.authorityPreferenceKey("agentModeAutoEditEnabled")
+        let previous = defaults.object(forKey: key)
+        defer { defaults.set(previous, forKey: key) }
+        let settings = GlobalSettingsStore.shared
+        let previouslyEnabled = settings.experimentalCommandCenter()
+        settings.setExperimentalCommandCenter(true, commit: false)
+        defer { settings.setExperimentalCommandCenter(previouslyEnabled, commit: false) }
+
+        var hosts: [Int] = []
+        var created: [AgentComposerDraftState] = []
+        var environment = CommandCenterSendCoordinator.Environment(
+            isEnabled: { true }, resolve: { _ in nil }, destinations: { _ in hosts },
+            create: { _, _, _, _, _ in
+                XCTFail("Expected the submitted draft configuration")
+                return .incomplete(self.id)
+            }
+        )
+        environment.openDestination = { _ in
+            ApplyEditsApprovalStore.setGlobalDefaultAutoEditEnabled(false)
+            hosts = [1]
+            return 1
+        }
+        environment.createConfigured = { _, _, _, _, _, draft in
+            created.append(draft)
+            return .incomplete(self.id)
+        }
+
+        ApplyEditsApprovalStore.setGlobalDefaultAutoEditEnabled(true)
+        let model = CommandCenterComposerModel(coordinator: CommandCenterSendCoordinator(environment: environment))
+        model.newDraft(projectID: id.workspaceID, selection: selection)
+        _ = await model.send("Open the project, then send")
+
+        XCTAssertEqual(created.count, 1)
+        XCTAssertNil(created.first?.autoEdit, "An inherited value must not look like the user's choice")
+        XCTAssertEqual(created.first?.effectiveAutoEdit, false)
     }
 
     func testTypingDuringAllocationSurvivesSuccessBlockedAndIncompleteWithoutReallocation() async {

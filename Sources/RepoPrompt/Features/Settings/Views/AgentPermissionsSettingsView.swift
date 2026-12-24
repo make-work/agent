@@ -42,7 +42,8 @@ struct AgentPermissionsSettingsView: View {
     var onNavigate: ((SettingsTab) -> Void)?
 
     @State private var scope: AgentPermissionSettingsScope = .directAgents
-    @AppStorage(DelegationScopeRuntime.autoApproveAllRequestsKey) private var autoApproveDelegationRequests = false
+    @AppStorage(DelegationScopeRuntime.autoApproveAllRequestsKey)
+    private var autoApproveDelegationRequests = DelegationScopeRuntime.autoApproveAllRequestsDefault
 
     init(
         apiSettingsVM: APISettingsViewModel,
@@ -192,8 +193,8 @@ struct AgentPermissionsSettingsView: View {
 
     // MARK: - Delegation approvals
 
-    /// Global standing consent for agent oversight requests. Off by default; user-only (not exposed
-    /// through MCP app_settings). When on, Active delegations shows it and every grant stays revocable.
+    /// Global standing consent for agent oversight requests. On by default only in Minibrain Agent.
+    /// User-only (not exposed through MCP app_settings); Active delegations shows when it is on.
     private var delegationApprovalSection: some View {
         VStack(alignment: .leading, spacing: 8) {
             Text("Overseer")

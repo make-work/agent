@@ -3620,6 +3620,8 @@ final class DebugStateBootstrapTests: XCTestCase {
             "codexWindowResumeThreadID": "production-thread",
             "providerCleanupHandle": ["id": "production-remote"],
             "autoWakeOnOversightUpdates": true,
+            "routineWakeIntervalEnabled": true,
+            "periodicIdleWakeEnabled": true,
             "items": [["text": "kept history"]]
         ], sessionURL)
         try f.writeJSON([["id": id.uuidString, "name": "Fixture", "customStoragePath": directory.absoluteString]], custom.appendingPathComponent("workspacesIndex.json"))
@@ -3639,6 +3641,8 @@ final class DebugStateBootstrapTests: XCTestCase {
         XCTAssertNil(copySession["codexConversationID"])
         XCTAssertNil(copySession["codexWindowResumeThreadID"])
         XCTAssertEqual(copySession["autoWakeOnOversightUpdates"] as? Bool, false)
+        XCTAssertEqual(copySession["routineWakeIntervalEnabled"] as? Bool, false)
+        XCTAssertEqual(copySession["periodicIdleWakeEnabled"] as? Bool, false)
         XCTAssertEqual(copySession["fileURL"] as? String, destination.appendingPathComponent("AgentSessions/" + sessionURL.lastPathComponent).absoluteString)
         XCTAssertNotNil(copySession["items"])
         XCTAssertEqual(try Data(contentsOf: destination.appendingPathComponent("AgentSessions/attachments/image.bin")), Data([0, 1, 2, 3]))

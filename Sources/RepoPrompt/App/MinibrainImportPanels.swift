@@ -57,10 +57,13 @@ struct MinibrainImportPanels: MinibrainImportInterface {
         Keep \(source) closed until the copy is done. If anything in it changes, the copy stops and nothing is imported.
 
         Both apps will have the same conversations, with the same IDs. Continuing one here starts a new session with the AI provider \
-        and does not change the other app's copy. Automatic wakes are off, and links between conversations are kept as history only. \
-        No conversation can control another one it had started.
+        and does not change the other app's copy. Conversations keep their Auto-wake and edit-review choices, but Keep-alive is off. \
+        Links are kept as history only. Conversations no longer own the ones they started.
 
-        Not copied: sign-ins, permissions, connected devices, tool configuration, Git data and worktrees, and the settings for chat, \
+        App-wide permissions are not copied. By default, \(product) gives Overseers full access and new conversations apply edits \
+        without review. You can change both.
+
+        Not copied: sign-ins, connected devices, tool configuration, Git data and worktrees, and the settings for chat, \
         models, providers and automation. \(product) creates its own device identity and MCP configuration. Conversations that ran in \
         a \(source) worktree can be read but not continued. Provider keys saved by an earlier Make Work build may still be available.
         """

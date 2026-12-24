@@ -515,11 +515,24 @@ final class MinibrainAppIsolationTests: XCTestCase {
             }
         }
 
-        func testEditsNeedReviewEvenIfBuild67AppliedThemDirectly() {
+        func testEditsApplyByDefaultButHonorLegacyOptOut() {
             let defaults = UserDefaults.standard
-            defaults.set(true, forKey: "agentModeAutoEditEnabled")
-            defer { defaults.removeObject(forKey: "agentModeAutoEditEnabled") }
+            let plain = "agentModeAutoEditEnabled"
+            let current = MCPFilesystemIdentity.current.authorityPreferenceKey(plain)
+            let previousPlain = defaults.object(forKey: plain)
+            let previousCurrent = defaults.object(forKey: current)
+            defer {
+                defaults.set(previousPlain, forKey: plain)
+                defaults.set(previousCurrent, forKey: current)
+            }
+
+            defaults.removeObject(forKey: plain)
+            defaults.removeObject(forKey: current)
+            XCTAssertTrue(ApplyEditsApprovalStore.globalDefaultAutoEditEnabled())
+            defaults.set(false, forKey: plain)
             XCTAssertFalse(ApplyEditsApprovalStore.globalDefaultAutoEditEnabled())
+            defaults.set(true, forKey: current)
+            XCTAssertTrue(ApplyEditsApprovalStore.globalDefaultAutoEditEnabled())
         }
     #endif
 }
@@ -954,7 +967,11 @@ final class MinibrainProfileAdmissionTests: XCTestCase {
     @MainActor func testUserIsToldWhatIsSharedAndWhatIsNot() throws {
         let terms = MinibrainImportPanels.terms(source: "Old", product: "New")
         for text in [
-            "same IDs", "No conversation can control another", "starts a new session with the AI provider", "chat, models, providers and automation",
+            "same IDs", "starts a new session with the AI provider", "chat, models, providers and automation",
+            "keep their Auto-wake and edit-review choices, but Keep-alive is off",
+            "Links are kept as history only", "Conversations no longer own the ones they started",
+            "App-wide permissions are not copied", "By default, New gives Overseers full access",
+            "new conversations apply edits without review. You can change both",
             "New creates its own device identity and MCP configuration"
         ] {
             XCTAssertTrue(terms.replacingOccurrences(of: "\n", with: " ").contains(text), text)
@@ -1576,7 +1593,19 @@ final class MinibrainImportTransactionTests: XCTestCase {
 
     // MARK: - Content
 
-    func testConversationKeepsItsHistoryAndLosesEverythingThatCouldAct() throws {
+    func testConversationKeepsHistoryAndPreferencesButLosesResumeAuthority() throws {
+        try fixture.session(other, in: directory, workspace: workspace, name: "Opted out", [
+            "autoWakeOnOversightUpdates": false, "routineWakeIntervalEnabled": false,
+            "periodicIdleWakeEnabled": false, "autoEditEnabled": false
+        ])
+        let legacyID = UUID()
+        let legacyURL = try fixture.session(legacyID, in: directory, workspace: workspace, name: "Legacy")
+        var legacy = try fixture.object(legacyURL)
+        for key in ["autoEditEnabled", "autoWakeOnOversightUpdates", "routineWakeIntervalEnabled", "periodicIdleWakeEnabled"] {
+            legacy.removeValue(forKey: key)
+        }
+        try fixture.write(json: legacy, legacyURL)
+
         try fixture.leavingSourceUntouched { try fixture.publish() }
         let imported = try importedSession(session)
         XCTAssertEqual(imported.id, session)
@@ -1596,9 +1625,22 @@ final class MinibrainImportTransactionTests: XCTestCase {
         ] {
             XCTAssertNil(value)
         }
-        XCTAssertFalse(imported.autoWakeOnOversightUpdates || imported.routineWakeIntervalEnabled || imported.periodicIdleWakeEnabled)
+        XCTAssertTrue(imported.autoWakeOnOversightUpdates)
+        XCTAssertTrue(imported.routineWakeIntervalEnabled)
+        XCTAssertFalse(imported.periodicIdleWakeEnabled)
         XCTAssertEqual(imported.agentSessionLinkAutoWakeTargetSessionIDs, [])
-        XCTAssertFalse(imported.autoEditEnabled, "Applying edits unreviewed is a permission")
+        XCTAssertTrue(imported.autoEditEnabled)
+
+        let optedOut = try importedSession(other)
+        XCTAssertFalse(optedOut.autoWakeOnOversightUpdates)
+        XCTAssertFalse(optedOut.routineWakeIntervalEnabled)
+        XCTAssertFalse(optedOut.periodicIdleWakeEnabled)
+        XCTAssertFalse(optedOut.autoEditEnabled)
+        let importedLegacy = try importedSession(legacyID)
+        XCTAssertFalse(importedLegacy.autoWakeOnOversightUpdates)
+        XCTAssertFalse(importedLegacy.routineWakeIntervalEnabled)
+        XCTAssertFalse(importedLegacy.periodicIdleWakeEnabled)
+        XCTAssertFalse(importedLegacy.autoEditEnabled, "Legacy sessions without a choice still need review")
 
         let document = try fixture.object(copy.appendingPathComponent("workspace.json"))
         XCTAssertEqual(document["repoPaths"] as? [String], ["/Users/me/project"])

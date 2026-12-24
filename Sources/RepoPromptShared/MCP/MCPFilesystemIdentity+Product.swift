@@ -91,8 +91,8 @@ public extension MCPFilesystemIdentity {
     static let authorityPreferencePrefix = "b15."
 
     /// The stored key for a preference that grants access or starts work unattended. Make Work builds
-    /// of RepoPrompt CE saved such choices in the domain Minibrain now uses. They were not given to
-    /// this product, so it neither reads nor deletes them.
+    /// of RepoPrompt CE saved such choices in the domain Minibrain now uses. Minibrain keeps
+    /// new choices separate and never modifies the old keys.
     func authorityPreferenceKey(_ key: String) -> String {
         switch product {
         case .repoPromptCE: key
@@ -100,11 +100,20 @@ public extension MCPFilesystemIdentity {
         }
     }
 
-    /// Whether edits apply without review until the user chooses otherwise.
-    var appliesEditsWithoutReviewByDefault: Bool {
+    /// The user's choice for a setting that grants access, or `fallback` if there is none. Builds up to 67
+    /// saved choices under plain keys. Minibrain honors an old opt-out, but not an old opt-in.
+    func authorityChoice(_ key: String, in defaults: UserDefaults, default fallback: Bool) -> Bool {
+        let stored = authorityPreferenceKey(key)
+        if defaults.object(forKey: stored) != nil { return defaults.bool(forKey: stored) }
+        if defaults.object(forKey: key) != nil, !defaults.bool(forKey: key) { return false }
+        return fallback
+    }
+
+    /// Whether an Overseer has full access until the user chooses otherwise.
+    var grantsOverseerFullAccessByDefault: Bool {
         switch product {
-        case .repoPromptCE: true
-        case .minibrainAgent: false
+        case .repoPromptCE: false
+        case .minibrainAgent: true
         }
     }
 

@@ -113,10 +113,10 @@ enum CommandCenterSubmissionHost {
             let source = endpoint(owner)
             let vm = owner.location.window.agentModeViewModel
             guard source.isCurrent() else { return .incomplete(id) }
-            if let draft {
-                guard let write = vm.interactionRuntime.setAutoEditEnabled(draft.autoEdit, for: owner.session) else { return .incomplete(id) }
-                await write.value
-                guard source.isCurrent() else { return .incomplete(id) }
+            // This also sets the global default, so an untouched draft must not reach it.
+            if let autoEdit = draft?.autoEdit {
+                guard let write = vm.interactionRuntime.setAutoEditEnabled(autoEdit, for: owner.session),
+                      await write.value, source.isCurrent() else { return .incomplete(id) }
             }
             // CC retains the submitted snapshot until its receipt. Do not overwrite a
             // draft a human may have typed in the newly visible background tab.

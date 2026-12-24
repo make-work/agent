@@ -5,28 +5,34 @@ import RepoPromptShared
 ///
 /// Storage only: the stored value is the production input of `DelegationScopeRuntime`'s
 /// `isGlobalAutoApproveEnabled`. What "on" permits is decided solely by `OverseerAuthorizationEngine`;
-/// no admission or authorization code reads this setting directly. Off by default. Written only by the
-/// Settings toggle; deliberately not exposed through MCP `app_settings`, so an agent cannot turn it on.
+/// no admission or authorization code reads this setting directly. Defaults to on in Minibrain Agent
+/// and off in RepoPrompt CE. Only the Settings toggle writes it; MCP `app_settings` cannot turn it on.
 @MainActor
 enum OverseerGlobalAutoApprove {
-    static let defaultsKey = MCPFilesystemIdentity.current.authorityPreferenceKey("agentMode.delegation.autoApproveAllRequests")
+    private static let key = "agentMode.delegation.autoApproveAllRequests"
+    static let defaultsKey = MCPFilesystemIdentity.current.authorityPreferenceKey(key)
 
-    /// Injectable for tests; production reads the user's stored setting.
-    static var isEnabled: @MainActor () -> Bool = {
-        // Like AppLaunchConfiguration.isUnitTestProcess: an XCTest process can share the debug
-        // app's defaults domain and must never inherit the user's real full-access choice. Tests
-        // that exercise full access set this closure explicitly.
+    /// The user's stored choice, or the product default.
+    static var userChoice: Bool {
+        // Debug and Release tests must not inherit saved full access or the product default.
+        // Tests that exercise full access set isEnabled explicitly.
         guard !isUnitTestProcess else { return false }
-        return UserDefaults.standard.bool(forKey: defaultsKey)
+        let identity = MCPFilesystemIdentity.current
+        return identity.authorityChoice(key, in: .standard, default: identity.grantsOverseerFullAccessByDefault)
     }
 
+    /// Injectable for tests; production reads the user's stored setting.
+    static var isEnabled: @MainActor () -> Bool = { userChoice }
+
     private static var isUnitTestProcess: Bool {
+        if Bundle.main.bundleURL.pathExtension == "xctest" || NSClassFromString("XCTestCase") != nil {
+            return true
+        }
+        // In Release, only process-intrinsic checks count; a stray environment variable must not disable full access.
         #if DEBUG
-            Bundle.main.bundleURL.pathExtension == "xctest"
-                || ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
-                || NSClassFromString("XCTestCase") != nil
+            return ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
         #else
-            false
+            return false
         #endif
     }
 }

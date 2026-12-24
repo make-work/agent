@@ -34,8 +34,13 @@ struct AgentComposerDraftState {
     var effort: String?
     var parameters: [ACPModelParameterSelection] = []
     var attachments: [AgentFileAttachment] = []
-    var autoEdit = ApplyEditsApprovalStore.globalDefaultAutoEditEnabled()
+    /// Nil until the user chooses in this draft. Only a choice may become the global default.
+    var autoEdit: Bool?
     var workflow: AgentWorkflowDefinition?
+
+    var effectiveAutoEdit: Bool {
+        autoEdit ?? ApplyEditsApprovalStore.globalDefaultAutoEditEnabled()
+    }
 }
 
 /// One projection for the workspace, exact inactive sessions and unbound human drafts. Catalog
@@ -122,7 +127,7 @@ enum AgentComposerProjection {
             availableAgents: vm?.availableAgents ?? AgentProviderKind.allCases.filter { AgentModelCatalog.isAgentAvailable($0, availability: availability) },
             isProviderPickerLockedForCurrentTab: vm?.isProviderPickerLocked(tabID: tabID) ?? false,
             lockedAgentSelectionMessage: !current && state.isActive ? "Wait for this run to settle before changing model settings." : vm?.lockedAgentSelectionMessage(tabID: tabID),
-            autoEditEnabled: current ? (vm?.autoEditEnabled ?? false) : (session?.autoEditEnabled ?? draft?.autoEdit ?? false),
+            autoEditEnabled: current ? (vm?.autoEditEnabled ?? false) : (session?.autoEditEnabled ?? draft?.effectiveAutoEdit ?? false),
             stagedSlashCommand: vm?.stagedSlashCommandProps(tabID: tabID),
             draftRestorationEvent: vm?.draftRestorationEvent.flatMap { event in
                 current || event.tabID == tabID ? AgentDraftRestorationProps(event) : nil

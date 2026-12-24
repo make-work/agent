@@ -952,8 +952,8 @@ enum AgentSessionLinkACPServerScript {
                     "currentValue": current_mode,
                     "options": [
                         {"value": "ask", "name": "Ask"},
-                        {"value": "repoprompt_acp", "name": "RepoPrompt"},
-                        {"value": "repoprompt_acp_full_access", "name": "RepoPrompt Full Access"},
+                        {"value": "\#(OpenCodeAgentConfig.managedSessionModeID)", "name": "RepoPrompt"},
+                        {"value": "\#(OpenCodeAgentConfig.managedFullAccessSessionModeID)", "name": "RepoPrompt Full Access"},
                         {"value": "auto_edit", "name": "Auto Edit"}
                     ] + ([{"value": "default", "name": "Default"}] if default_mode else [])
                 }

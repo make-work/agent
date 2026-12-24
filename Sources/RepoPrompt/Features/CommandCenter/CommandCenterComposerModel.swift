@@ -15,7 +15,8 @@ final class CommandCenterComposerModel: ObservableObject {
         var selection: AgentSessionLanePolicy.RoleSelection?
         var attachments: [AgentFileAttachment] = []
         var windowID: Int?
-        var autoEdit = ApplyEditsApprovalStore.globalDefaultAutoEditEnabled()
+        // Nil until the user changes it here, so an untouched draft follows the current setting.
+        var autoEdit: Bool?
         var workflow: AgentWorkflowDefinition?
     }
 
@@ -311,7 +312,7 @@ final class CommandCenterComposerModel: ObservableObject {
                     selectedAgent: state.agent,
                     autoEditPermissionGuidance: nil,
                     runState: .idle,
-                    autoEditEnabled: state.autoEdit,
+                    autoEditEnabled: state.effectiveAutoEdit,
                     interviewFirst: false,
                     modelRouter: vm?.modelRouterPillProps(tabID: id) ?? .init(isOn: false, isAvailable: true, isRouting: false, disabledReason: nil, routedModelDisplayName: nil),
                     autoEffort: vm?.autoEffortPillProps(tabID: id) ?? .init(isOn: GlobalSettingsStore.shared.autoEffortEnabled(), isAvailable: true, isJudging: false, feedback: nil),

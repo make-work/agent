@@ -14,6 +14,109 @@ import RepoPromptWorkspaceCore
 import XCTest
 
 final class MCPReadMutationPathContractTests: XCTestCase {
+    @MainActor
+    func testApplyEditsHostPreservesNoWriteRepliesAndCommitsARealWrite() async throws {
+        let root = try makeTemporaryDirectory(name: "ApplyEditsHostSettlement")
+        let target = root.appendingPathComponent("Target.swift")
+        try write("original token\n", to: target)
+        let store = WorkspaceFileContextStore()
+        _ = try await store.loadRoot(path: root.path)
+        let approvals = ApplyEditsApprovalStore()
+        let scope = ApplyEditsApprovalScope(windowID: 1, tabID: UUID())
+        let context = MCPApplyEditsToolProvider.ExecutionContext(
+            metadata: .init(connectionID: nil, clientName: nil, windowID: scope.windowID),
+            workspaceID: UUID(), tabID: scope.tabID, store: store, lookup: .visibleWorkspace,
+            approvalStore: approvals, approvalScope: scope, selectCreated: { _ in nil }
+        )
+        let noWrite = DomainMutationCommitController(willCommit: { XCTFail("A no-write edit reached the commit fence") })
+        await approvals.setAutoEditEnabled(true, for: scope, updateGlobalDefault: false)
+        do {
+            _ = try await MCPDomainMutationCommitContext.controllerTaskLocal.withValue(noWrite) {
+                try await MCPApplyEditsToolProvider.executeHost(args: [
+                    "path": .string(target.path),
+                    "edits": .array([.object(["search": .string("absent line"), "replace": .string("replacement")])])
+                ], context: context)
+            }
+            XCTFail("An unmatched batch must refuse before effects with its own reply")
+        } catch let refusal as DomainMutationRefusedBeforeEffects {
+            let reply = try XCTUnwrap(refusal.reply)()
+            XCTAssertEqual(reply.objectValue?["status"], .string("failed"))
+            XCTAssertEqual(reply.objectValue?["edits_applied"], .int(0))
+            XCTAssertEqual(reply.objectValue?["results"]?.arrayValue?.first?.objectValue?["status"], .string("failed"))
+            XCTAssertNotNil(reply.objectValue?["results"]?.arrayValue?.first?.objectValue?["error"]?.stringValue)
+        }
+
+        let args: [String: Value] = ["path": .string(target.path), "rewrite": .string("updated token\n")]
+        await approvals.setAutoEditEnabled(false, for: scope, updateGlobalDefault: false)
+        let subscription = await approvals.subscribe(scope: scope)
+        let reviewHandled = expectation(description: "the write preview was rejected")
+        let reject = Task {
+            for await snapshot in subscription.stream {
+                guard let review = snapshot.pendingReview else { continue }
+                let resolved = await approvals.resolveReview(scope: scope, reviewID: review.id, decision: .reject(reason: "Keep the original"))
+                reviewHandled.fulfill()
+                return resolved
+            }
+            return false
+        }
+        let reviewed = Task {
+            try await MCPDomainMutationCommitContext.controllerTaskLocal.withValue(noWrite) {
+                try await MCPApplyEditsToolProvider.executeHost(args: args, context: context)
+            }
+        }
+        await fulfillment(of: [reviewHandled], timeout: 5)
+        await approvals.unsubscribe(scope: scope, id: subscription.id)
+        guard await reject.value else {
+            reviewed.cancel()
+            _ = await reviewed.result
+            return XCTFail("Expected a pending review to reject")
+        }
+        do {
+            _ = try await reviewed.value
+            XCTFail("A rejected review must refuse before effects with its own reply")
+        } catch let refusal as DomainMutationRefusedBeforeEffects {
+            let reply = try XCTUnwrap(refusal.reply)()
+            XCTAssertEqual(reply.objectValue?["review_status"], .string("rejected"))
+            XCTAssertEqual(reply.objectValue?["rejection_reason"], .string("Keep the original"))
+            XCTAssertEqual(reply.objectValue?["edits_applied"], .int(1), "The preview counted an edit that was never written")
+        }
+        XCTAssertEqual(try String(contentsOf: target, encoding: .utf8), "original token\n")
+
+        await approvals.setAutoEditEnabled(true, for: scope, updateGlobalDefault: false)
+        let committed = expectation(description: "the real write reached the commit fence")
+        let controller = DomainMutationCommitController(willCommit: { committed.fulfill() })
+        let written = try await MCPDomainMutationCommitContext.controllerTaskLocal.withValue(controller) {
+            try await MCPApplyEditsToolProvider.executeHost(args: args, context: context)
+        }
+        await fulfillment(of: [committed], timeout: 2)
+        XCTAssertEqual(written.objectValue?["edits_applied"], .int(1))
+        XCTAssertEqual(written.objectValue?["mutation_state"], .string("applied"))
+        XCTAssertEqual(try String(contentsOf: target, encoding: .utf8), "updated token\n")
+
+        await approvals.setAutoEditEnabled(false, for: scope, updateGlobalDefault: false)
+        let accepting = await approvals.subscribe(scope: scope)
+        let accept = Task {
+            for await snapshot in accepting.stream {
+                guard let review = snapshot.pendingReview else { continue }
+                return await approvals.resolveReview(scope: scope, reviewID: review.id, decision: .accept)
+            }
+            return false
+        }
+        let acceptedCommit = expectation(description: "the accepted write reached the commit fence")
+        let acceptedController = DomainMutationCommitController(willCommit: { acceptedCommit.fulfill() })
+        let accepted = try await MCPDomainMutationCommitContext.controllerTaskLocal.withValue(acceptedController) {
+            try await MCPApplyEditsToolProvider.executeHost(
+                args: ["path": .string(target.path), "rewrite": .string("accepted token\n")], context: context
+            )
+        }
+        await approvals.unsubscribe(scope: scope, id: accepting.id)
+        let didAccept = await accept.value
+        XCTAssertTrue(didAccept)
+        await fulfillment(of: [acceptedCommit], timeout: 2)
+        XCTAssertEqual(accepted.objectValue?["review_status"], .string("accepted"))
+        XCTAssertEqual(try String(contentsOf: target, encoding: .utf8), "accepted token\n")
+    }
+
     func testApplyEditsMissingTargetPolicyFailsClosedAcrossProjectedNamespace() {
         let addressedRoot = WorkspaceRootRef(
             id: UUID(),
