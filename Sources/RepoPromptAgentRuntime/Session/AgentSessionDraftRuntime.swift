@@ -330,7 +330,8 @@ package final class AgentSessionDraftRuntime {
         // Joining other messages names the workflow in the text, as a returned queue does.
         let text = AgentQueuedDraft(text: item.text, tags: [], workflow: item.workflow).reviewText(selecting: nil)
         if !context.joinsReturnedMessages {
-            guard item.workflow == nil, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return false }
+            // Another window gets its own typed text back, so nothing is lost with the row's workflow.
+            guard item.workflow == nil || context.peer != nil, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return false }
         }
         if context.peer == nil, !context.joinsReturnedMessages {
             guard session.draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,

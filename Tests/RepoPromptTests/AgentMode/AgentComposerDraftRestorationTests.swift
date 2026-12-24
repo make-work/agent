@@ -400,6 +400,24 @@ final class AgentComposerDraftRestorationTests: XCTestCase {
         XCTAssertEqual([closed.returned, open.returned], [1, 1])
     }
 
+    func testRefusedSlashSkillMessageReturnsToItsSenderOnce() {
+        for isOpen in [true, false] {
+            let scope = AgentSessionRuntimeStore().makeScope()
+            let session = AgentTabSession(tabID: UUID())
+            let window = StubPeerComposerInput("/review this change", isOpen: isOpen)
+            let row = AgentChatItem.user(window.text, workflow: .init(builtIn: .review))
+            session.items = [row, AgentChatItem(kind: .error, text: "route refused")]
+            scope.replaceSessions([session.tabID: session])
+            let hooks = scope.drafts.makeRunHooks()
+            for _ in 0 ..< 2 {
+                hooks.restoreRouteRefusedUnsentTurn(session, row.id, "Restored", .init(peer: .init(input: window)))
+            }
+            XCTAssertEqual(window.returned, 1)
+            XCTAssertEqual(session.items.map(\.kind), [.error], "the unsent row leaves the history")
+            XCTAssertEqual(session.draftText, isOpen ? "" : window.text, "a closed window's text comes back here, as typed")
+        }
+    }
+
     func testRuntimeRouteRefusalRestoresOnlyLosslessOriginatingUserTurnWithoutUI() {
         let scope = AgentSessionRuntimeStore().makeScope()
         let session = AgentTabSession(tabID: UUID())
