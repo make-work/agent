@@ -17,7 +17,9 @@ struct AgentModeView: View {
     @ObservedObject var windowState: WindowState
     let agentModeVM: AgentModeViewModel
     @ObservedObject var promptManager: PromptViewModel
-    @ObservedObject private var workspaceManager: WorkspaceManagerViewModel
+    /// Not observed: every workspace publish would re-run this view, its sidebar and its toolbar.
+    /// `rootsSidebarStore` publishes the active workspace's changes.
+    private let workspaceManager: WorkspaceManagerViewModel
 
     @Environment(\.isAgentDetailDeferred) private var isAgentDetailDeferred
     @ObservedObject private var sharedSession: AgentWindowSessionStore
@@ -42,7 +44,7 @@ struct AgentModeView: View {
         self.windowState = windowState
         self.agentModeVM = agentModeVM
         self.promptManager = promptManager
-        _workspaceManager = ObservedObject(wrappedValue: windowState.workspaceManager)
+        workspaceManager = windowState.workspaceManager
 
         _sharedSession = ObservedObject(wrappedValue: agentModeVM.ui.sharedSession)
         _navigationController = StateObject(wrappedValue: AgentModeNavigationController())
@@ -189,7 +191,7 @@ struct AgentModeView: View {
         .onChange(of: navigationController.columnVisibility, initial: true) { _, visibility in
             windowState.setAgentSidebarCollapsed(visibility == .detailOnly)
         }
-        .onChange(of: hasNoActiveWorkspace) { _, isEmpty in
+        .onChange(of: rootsSidebarStore.isExitDisabled) { _, isEmpty in
             navigationController.onWorkspaceModeChanged(
                 isEmptyWorkspace: isEmpty,
                 windowState: windowState,

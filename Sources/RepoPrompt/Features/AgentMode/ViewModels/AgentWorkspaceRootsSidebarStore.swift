@@ -420,6 +420,8 @@ final class AgentWorkspaceRootsSidebarStore: ObservableObject {
     @Published private(set) var rootRows: [AgentWorkspaceRootRow] = []
     @Published private(set) var workspaceLabel = "No Workspace"
     @Published private(set) var isExitDisabled = true
+    /// Lets `AgentModeView` follow a switch between workspaces that share a label.
+    @Published private(set) var activeWorkspaceID: UUID?
     @Published private(set) var codemapActionRootIDs: Set<UUID> = []
 
     private let rootProjections: @MainActor () -> [WorkspaceRootShellProjection]
@@ -628,6 +630,9 @@ final class AgentWorkspaceRootsSidebarStore: ObservableObject {
         }
         if isExitDisabled != nextIsExitDisabled {
             isExitDisabled = nextIsExitDisabled
+        }
+        if activeWorkspaceID != workspaceManager.activeWorkspaceID {
+            activeWorkspaceID = workspaceManager.activeWorkspaceID
         }
     }
 
