@@ -5,6 +5,7 @@ import RepoPromptAgentRuntime
     import RepoPromptACPProviders
     @testable import RepoPromptApp
     import RepoPromptDomainRuntime
+    import RepoPromptSettingsCore
     import XCTest
 
     final class AgentProviderSwitchTests: XCTestCase {
@@ -516,6 +517,28 @@ import RepoPromptAgentRuntime
                 XCTAssertNotEqual(readable.historyReference, revised.historyReference, "Integration must require a revised preview when this changes")
                 XCTAssertFalse(Handover.render(revised).contains("get_session"))
                 XCTAssertTrue(Handover.render(revised).contains("availability=\"not_in_handover\""))
+            }
+        }
+
+        @MainActor
+        func testHandoverOffersTheHistoryToolOnlyWhileItIsOn() {
+            let settings = GlobalSettingsStore.shared
+            defer { settings.setFeatures([.history: true]) }
+            let viewModel = AgentModeViewModel(
+                testWindowID: -991,
+                testWorkspacePath: FileManager.default.currentDirectoryPath,
+                codexControllerFactory: { _, _, _, _, _, _ in
+                    preconditionFailure("This test must not start a Codex session")
+                },
+                connectionPolicyInstaller: { _, _, _, _, _, _, _, _, _, _, _, _, _ in },
+                mcpServerEnabler: { true }
+            )
+            let session = viewModel.session(for: UUID())
+            for isOn in [true, false, true] {
+                settings.setFeatures([.history: isOn])
+                XCTAssertEqual(
+                    viewModel.linkExecutionRuntime.providerSwitchHistoryToolAllowed(session, destination: .codexExec), isOn
+                )
             }
         }
 

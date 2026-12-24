@@ -58,24 +58,18 @@ final class ToolAvailabilityStore: ObservableObject {
     private var cancellables = Set<AnyCancellable>()
     private let defaults: UserDefaults
 
-    init(defaults: UserDefaults = .standard) {
+    init(defaults: UserDefaults = .standard, settings: GlobalSettingsStore = .shared) {
         self.defaults = defaults
         let saved = Set(defaults.stringArray(forKey: Self.defaultsKey) ?? [])
         disabledTools = Set(saved.map { $0 == "agent_self" ? "self_compact" : $0 })
-        globallySuppressedTools = Self.suppressedToolNames(
-            codeMapsGloballyDisabled: GlobalSettingsStore.shared.globalCodeMapsDisabled()
-        )
+        globallySuppressedTools = settings.optionalFeatures().suppressedToolNames
         if disabledTools != saved {
             save()
         }
 
-        GlobalSettingsStore.shared.$codeMapsGloballyDisabled
-            .removeDuplicates()
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] disabled in
-                Task { @MainActor in
-                    self?.setGloballySuppressedTools(Self.suppressedToolNames(codeMapsGloballyDisabled: disabled))
-                }
+        settings.optionalFeatureChanges
+            .sink { [weak self] features in
+                self?.setGloballySuppressedTools(features.suppressedToolNames)
             }
             .store(in: &cancellables)
     }
@@ -104,14 +98,6 @@ final class ToolAvailabilityStore: ObservableObject {
     /// Returns `true` when the tool is *enabled* (not in the effective disabled set).
     func isEnabled(_ name: String) -> Bool {
         !effectiveDisabledTools.contains(name)
-    }
-
-    func globalSuppressionReason(for name: String) -> String? {
-        guard globallySuppressedTools.contains(name) else { return nil }
-        if name == "get_code_structure" {
-            return "Code Maps are globally disabled in Advanced Settings."
-        }
-        return "This tool is temporarily unavailable due to global settings."
     }
 
     /// Toggle tool availability and persist change.
@@ -224,10 +210,6 @@ final class ToolAvailabilityStore: ObservableObject {
     }
 
     private static let defaultsKey = "mcp.disabledTools"
-
-    nonisolated static func suppressedToolNames(codeMapsGloballyDisabled _: Bool) -> Set<String> {
-        []
-    }
 
     private func setGloballySuppressedTools(_ names: Set<String>) {
         guard globallySuppressedTools != names else { return }

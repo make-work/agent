@@ -512,6 +512,7 @@ extension AgentSessionLinkExecutionRuntime {
     }
 
     func providerSwitchHistoryToolAllowed(_ session: TabSession, destination: AgentProviderKind? = nil) -> Bool {
+        guard GlobalSettingsStore.shared.optionalFeatures().isOn(.history) else { return false }
         guard AgentModeMCPToolAdvertisementPolicy.shouldAdvertise(toolName: "history", taskLabelKind: session.mcpControlContext?.taskLabelKind) else { return false }
         if (destination ?? session.selectedAgent).usesClaudeNativeRuntime {
             return !MCPIntegrationHelper.claudeDisallowedTools(for: .agentRun).contains("mcp__\(MCPIntegrationHelper.repoPromptMCPServerName)__history")

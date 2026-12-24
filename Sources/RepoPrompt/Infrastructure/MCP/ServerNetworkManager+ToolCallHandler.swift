@@ -170,10 +170,8 @@ extension ServerNetworkManager {
             correlation: lifecycleCorrelation,
             EditFlowPerf.Dimensions(toolName: toolName)
         )
-        // CE exposes all MCP tools that are registered for the current connection.
-        // Avoid calling the MainActor-backed ToolAvailabilityStore from this hot path;
-        // it can block tool responses while settings/UI work is in flight.
-        connectionLog("tools/call \(toolName): tool availability gate skipped for CE")
+        // Calls do not check the user's own tool toggles. The MainActor-backed ToolAvailabilityStore
+        // must stay out of this hot path; it can block responses while settings/UI work is in flight.
         let totalState = EditFlowPerf.begin(
             EditFlowPerf.Stage.MCPToolCall.total,
             EditFlowPerf.Dimensions(toolName: toolName)
@@ -240,6 +238,11 @@ extension ServerNetworkManager {
                 message: failure.message,
                 metadata: failure.metadata
             )
+        }
+        // Lists already hide these tools. A client that still holds an older list gets the reason,
+        // before window routing can answer with an unrelated error.
+        if let refusal = GlobalSettingsStore.sharedOptionalFeatures().refusal(forTool: toolName) {
+            return Self.toolErrorResult(rawJSON: capturedRawJSON, message: refusal)
         }
         let executionWatchdogEnvironment = await toolExecutionWatchdogEnvironment
         let promptExportExecutionEnvelope = PromptExportExecutionEnvelope.capture(

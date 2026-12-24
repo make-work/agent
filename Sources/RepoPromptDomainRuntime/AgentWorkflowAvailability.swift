@@ -6,6 +6,8 @@ package enum AgentWorkflowAvailability: Equatable {
 
     package enum Reason: Error, Equatable {
         case mcpDisabled
+        /// Carries the refusal, which names the feature and where to turn it on.
+        case featureOff(String)
         case disabledTools([String])
         case missingRouteCapabilities([String])
 
@@ -13,6 +15,8 @@ package enum AgentWorkflowAvailability: Equatable {
             switch self {
             case .mcpDisabled:
                 "MCP is disabled."
+            case let .featureOff(refusal):
+                refusal
             case let .disabledTools(names):
                 "Disabled in MCP Tool Settings: " + names.joined(separator: ", ") + "."
             case let .missingRouteCapabilities(names):
@@ -64,6 +68,7 @@ package enum AgentWorkflowAvailability: Equatable {
         routeToolSupport: MCPRouteToolSupport,
         sessionPolicy: SessionPolicy = .init(),
         disabledToolNames: Set<String>,
+        features: OptionalFeatureSnapshot = .init(),
         isMCPEnabled: Bool
     ) -> Self {
         guard let builtIn else { return .available }
@@ -71,7 +76,18 @@ package enum AgentWorkflowAvailability: Equatable {
         let requirements = builtIn.requirements
         let missing = requirements.filter { !routeToolSupport.supports($0) || !sessionPolicy.allows($0) }.map(\.toolName)
         if !missing.isEmpty { return .unavailable(.missingRouteCapabilities(missing)) }
-        let disabled = requirements.map(\.toolName).filter(disabledToolNames.contains)
+        let toolNames = requirements.map(\.toolName)
+        if let refusal = toolNames.lazy.compactMap({ features.refusal(forTool: $0) }).first {
+            return .unavailable(.featureOff(refusal))
+        }
+        let disabled = toolNames.filter(disabledToolNames.contains)
         return disabled.isEmpty ? .available : .unavailable(.disabledTools(disabled))
+    }
+}
+
+package extension OptionalFeatureSnapshot {
+    /// Why a call to this tool is refused, or `nil` if no switched-off feature owns it.
+    func refusal(forTool toolName: String) -> String? {
+        OptionalFeature.allCases.first { !isOn($0) && $0.toolNames.contains(toolName) }.flatMap { refusal(for: $0) }
     }
 }
