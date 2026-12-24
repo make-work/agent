@@ -905,7 +905,8 @@ extension ACPIntegratedAgentModeRunner {
         lease: MCPBootstrapLease,
         receipt: AgentSessionRuntimeStore.WriterReceipt,
         providerLaunchInput: AgentProviderLaunchInput?,
-        attachmentReservationID: UUID?
+        attachmentReservationID: UUID?,
+        opening: AgentRunOpeningInput?
     ) async {
         let outcome = await lease.acquireFailureOutcome
         guard await admitStartupTask(
@@ -920,7 +921,7 @@ extension ACPIntegratedAgentModeRunner {
             session: session, outcome: outcome, runID: runID, ownership: ownership,
             attachmentReservationID: attachmentReservationID,
             source: "acp.acquireFailure", supportsFollowUp: false,
-            barrier: terminalCommitBarrier,
+            barrier: terminalCommitBarrier, opening: opening,
             prepareProviderState: {
                 if session.acpController === controller {
                     session.acpController = nil

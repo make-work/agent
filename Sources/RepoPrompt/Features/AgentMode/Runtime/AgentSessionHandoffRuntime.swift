@@ -203,6 +203,8 @@ final class AgentSessionHandoffRuntime {
                 return .started
             }
             let recorder = AgentRunStartOutcomeRecorder()
+            // Nobody typed this request, so it never goes to the composer.
+            recorder.refusedInputOwner = .caller
             if let testStart {
                 await testStart(session, text, recorder)
             } else {

@@ -379,7 +379,11 @@ final class AgentModeRunService {
             workspacePath = try workspace.resolve(bindings: session.worktreeBindings)
         } catch {
             let message = AgentRunExecutionContracts.providerStartupFailureMessage(for: error)
-            await failBeforeProviderStartup(session: session, message: message)
+            let opening = startOutcome?.refusedInputOwner ?? .run == .run
+                ? AgentRunOpeningInput(rowID: initialUserItemID, session: session, startOutcome: startOutcome) : nil
+            if await failBeforeProviderStartup(session: session, message: message, opening: opening) {
+                startOutcome?.returnedInput = true
+            }
             // The non-Codex return is `nil`, which is indistinguishable from success. The recorder is
             // the only channel that tells a caller this run never reached a provider.
             startOutcome?.recordStartFailure(message: message)
@@ -522,7 +526,8 @@ final class AgentModeRunService {
             makeLease: makeLease,
             startOutcome: startOutcome,
             stopFence: stopFence,
-            localComposerCandidate: localComposerCandidate
+            localComposerCandidate: localComposerCandidate,
+            initialUserItemID: initialUserItemID
         )
         if let resources {
             return .resources(resources)
@@ -619,7 +624,11 @@ final class AgentModeRunService {
         return sent
     }
 
-    private func failBeforeProviderStartup(session: AgentTabSession, message: String) async {
+    /// - Returns: whether the message that opened this run went back.
+    @discardableResult
+    private func failBeforeProviderStartup(
+        session: AgentTabSession, message: String, opening: AgentRunOpeningInput? = nil
+    ) async -> Bool {
         let ownership = session.activeRunOwnership ?? session.beginRunAttempt(source: "runService.startupFailure", beginsProviderRun: false)
         hooks.providerInput.recordPendingHandoffSendOutcome(session, false)
         if session.selectedAgent.acpProviderID != nil {
@@ -630,7 +639,7 @@ final class AgentModeRunService {
                 terminalState: .failed
             )
         }
-        await terminalCommitBarrier.commit(.init(
+        return await hooks.core.commitUnsent(.init(
             binding: hooks.bindTerminalSession(session),
             ownership: ownership,
             expectedRunID: session.runID,
@@ -645,7 +654,7 @@ final class AgentModeRunService {
                 session.provider = nil
                 return nil
             }
-        ))
+        ), session: session, barrier: terminalCommitBarrier, opening: opening)
     }
 
     /// Claims superseding protection for the currently outstanding Claude turn when

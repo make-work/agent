@@ -490,6 +490,10 @@ extension AgentSessionComposerSubmitRuntime {
             autoEffortSelection: turn.autoEffortSelection, options: options, outcome: startup,
             providerSwitchPreparation: turn.providerSwitchPreparation
         )
+        if startup.returnedInput {
+            receipt.settle(.accepted)
+            return (outcome, false)
+        }
         switch outcome {
         case let .preDispatchRejected(message):
             receipt.settle(.notDispatched(message))
