@@ -422,7 +422,7 @@ final class RecommendationWizardViewModel: ObservableObject {
                 let next = makeCurrentTarget()
                 guard next == target else {
                     applyTargetChange(next)
-                    return false // Already recomputed synchronously.
+                    return false // Already recomputed, or waiting until the window is shown.
                 }
                 return true
             }
@@ -626,7 +626,8 @@ final class RecommendationWizardViewModel: ObservableObject {
             return // Only the dirty bit survives until reveal.
         }
         let began = ProcessInfo.processInfo.systemUptime
-        refresh(navigation: .preserveCurrentStep)
+        // A target that changed while hidden has no steps to preserve, so it starts at the intro.
+        refresh(navigation: steps.isEmpty ? .resetToIntro : .preserveCurrentStep)
         let end = ProcessInfo.processInfo.systemUptime
         // A shared result completes every contributing edit, each relative to its own start.
         for trace in traces {
@@ -646,9 +647,14 @@ final class RecommendationWizardViewModel: ObservableObject {
         clearPassiveRefresh()
         clearComputedState(isLoading: nextTarget != nil)
         target = nextTarget
-        if let nextTarget {
-            refresh(target: nextTarget, navigation: .resetToIntro)
+        guard let nextTarget else { return }
+        guard isPresentationVisible || isPopoverPresented() else {
+            // Showing the window computes the new target from the cleared state.
+            actionRevisionGuard.invalidate()
+            needsPassiveRefresh = true
+            return
         }
+        refresh(target: nextTarget, navigation: .resetToIntro)
     }
 
     private func clearComputedState(isLoading: Bool) {
