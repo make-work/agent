@@ -55,7 +55,7 @@ struct AgentSidebarActiveRowModel: Equatable {
     @MainActor
     enum AgentSidebarRowRenderProbe {
         static var onTitlebarToolbarBody: (() -> Void)?
-        static var onCollapseAllButtonBody: ((AgentSidebarTab) -> Void)?
+        static var onCollapseAllButtonBody: ((AgentSidebarTab, AgentModeViewModel.SidebarCollapseAllState) -> Void)?
         static var onSessionRowBody: ((String) -> Void)?
         /// Reports the model each active row body renders.
         static var onActiveRowBody: ((AgentSidebarActiveRowModel) -> Void)?

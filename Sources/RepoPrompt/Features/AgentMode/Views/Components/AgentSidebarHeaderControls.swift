@@ -274,8 +274,12 @@ struct AgentSidebarCollapseAllControl: View {
     let agentModeVM: AgentModeViewModel
     @ObservedObject var sidebarUI: AgentSessionSidebarUIStore
     @ObservedObject var promptManager: PromptViewModel
+    /// The live links last seen on the Overseers tab, the only tab that groups by them.
+    @State private var liveRelations: Set<AgentSidebarOverseerRelation> = []
 
     var body: some View {
+        // Neither store publishes a link change, so reading this lets one update the button.
+        let _ = liveRelations
         let searchText = sidebarUI.snapshot.searchText
         AgentSidebarCollapseAllButton(
             state: collapseAllState(diagnosticSource: "collapseAllButton.body"),
@@ -284,6 +288,19 @@ struct AgentSidebarCollapseAllControl: View {
             action: toggleAllThreads
         )
         .equatable()
+        .onChange(of: sidebarUI.snapshot.sidebarTab, initial: true) { refreshLiveRelations() }
+        .onReceive(
+            NotificationCenter.default.publisher(for: .agentSessionLinkOverseerProjectionDidChange, object: agentModeVM)
+                .receive(on: DispatchQueue.main)
+        ) { _ in
+            refreshLiveRelations()
+        }
+    }
+
+    private func refreshLiveRelations() {
+        guard sidebarUI.snapshot.sidebarTab == .overseers else { return }
+        let relations = agentModeVM.sidebarLiveOverseerRelations()
+        if relations != liveRelations { liveRelations = relations }
     }
 
     private func collapseAllState(diagnosticSource: String) -> AgentModeViewModel.SidebarCollapseAllState {
@@ -345,7 +362,7 @@ struct AgentSidebarCollapseAllButton: View, Equatable {
 
     var body: some View {
         #if DEBUG
-            let _ = AgentSidebarRowRenderProbe.onCollapseAllButtonBody?(tab)
+            let _ = AgentSidebarRowRenderProbe.onCollapseAllButtonBody?(tab, state)
         #endif
         Button {
             clickTick &+= 1

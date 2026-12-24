@@ -1500,7 +1500,11 @@ final class AgentSidebarRowInvalidationTests: XCTestCase {
     func testCollapseAllButtonFollowsItsOwnStateButNotUnrelatedPublishes() async throws {
         let fixture = try await makeFixture()
         var renderedTabs: [AgentSidebarTab] = []
-        AgentSidebarRowRenderProbe.onCollapseAllButtonBody = { renderedTabs.append($0) }
+        var renderedState: AgentModeViewModel.SidebarCollapseAllState?
+        AgentSidebarRowRenderProbe.onCollapseAllButtonBody = { tab, state in
+            renderedTabs.append(tab)
+            renderedState = state
+        }
         let host = NSHostingView(rootView: AgentSidebarCollapseAllControl(
             agentModeVM: fixture.vm, sidebarUI: fixture.vm.ui.sessionSidebar, promptManager: fixture.state.promptManager
         ))
@@ -1525,6 +1529,26 @@ final class AgentSidebarRowInvalidationTests: XCTestCase {
         fixture.vm.ui.sessionSidebar.setSidebarTab(.overseers)
         await settleButton()
         XCTAssertEqual(renderedTabs.last, .overseers, "The button must follow the selected tab by itself")
+        XCTAssertEqual(renderedState, .unavailable, "Unlinked chats have no groups to fold")
+
+        // Links live outside both observed stores; the tab stays the same throughout.
+        let observerID = try XCTUnwrap(fixture.tabs[0].activeAgentSessionID)
+        let targetID = try XCTUnwrap(fixture.tabs[1].activeAgentSessionID)
+        let bridge = AgentSessionLinkRuntimeBridge.shared
+        let outcome = await bridge.addMonitorLink(observerSessionID: observerID, rawTargetSessionID: targetID.uuidString)
+        guard case .added = outcome else { return XCTFail("Real bridge grant failed: \(outcome)") }
+        await bridge.test_settleProjections()
+        await settleButton()
+        XCTAssertEqual(renderedState, .canCollapse, "The first link must enable the button")
+
+        let link = try XCTUnwrap(fixture.vm.monitorPillPropsByEndpoint.values.flatMap(\.outbound).first)
+        let stopped = await bridge.stopMonitorLink(
+            observerSessionID: observerID, targetSessionID: targetID, linkID: link.linkID, generation: link.generation
+        )
+        XCTAssertEqual(stopped, .stopped)
+        await bridge.test_settleProjections()
+        await settleButton()
+        XCTAssertEqual(renderedState, .unavailable, "Removing the last link must disable the button")
     }
 
     /// Clicks are not deliverable in CI XCTest (see `AgentSidebarRunningTapTests`), so this pins the
