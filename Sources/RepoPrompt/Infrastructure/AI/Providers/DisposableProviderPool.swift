@@ -8,7 +8,9 @@
 import Foundation
 import RepoPromptAgentProviderContracts
 import RepoPromptAIContracts
+import RepoPromptDomainRuntime
 import RepoPromptHTTPProviders
+import RepoPromptSettingsCore
 
 actor DisposableProviderPool {
     private let keyManager: KeyManager
@@ -31,6 +33,8 @@ actor DisposableProviderPool {
         azureConfiguration: AzureOpenAIConfiguration? = nil
     ) async throws -> AIProvider {
         let providerType = model.providerType
+        // Checked here as well as in the factory because this pool reads the key first.
+        try GlobalSettingsStore.sharedOptionalFeatures().require(providerType.optionalFeature)
 
         switch providerType {
         case .ollama:

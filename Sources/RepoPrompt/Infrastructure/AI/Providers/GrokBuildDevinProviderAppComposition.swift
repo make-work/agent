@@ -61,7 +61,7 @@ extension GrokBuildACPHeadlessAgentProvider {
                     includeRepoPromptMCPServer: config.includeRepoPromptMCPServer,
                     alwaysApproveTools: config.alwaysApproveTools,
                     discoveryMode: config.discoveryMode,
-                    apiKey: KeyManager().getAPIKey(for: .grok),
+                    apiKey: ACPAgentProviderFactory.storedGrokAPIKey(),
                     backgroundFeatureEnvironment: config.backgroundFeatureEnvironment
                 )
             )
@@ -100,9 +100,7 @@ extension GrokBuildOneShotHeadlessAgentProvider {
         config: GrokBuildAgentConfig,
         launchResolver: GrokBuildACPLaunchResolver = GrokBuildACPLaunchResolver(),
         requestTimeout: TimeInterval = 6000,
-        apiKeyProvider: @escaping APIKeyProvider = {
-            try await KeyManager().getAPIKey(for: .grok)
-        },
+        apiKeyProvider: @escaping APIKeyProvider = ACPAgentProviderFactory.storedGrokAPIKey,
         removedNamesProvider: ProviderEnvironmentFiltering.RemovedNamesProvider? = nil
     ) {
         self.init(

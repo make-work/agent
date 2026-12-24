@@ -46,6 +46,8 @@ package actor CursorACPModelPollingService {
     }
 
     private var inFlightRefresh: Task<RefreshResult, Never>?
+    /// The refresh `suspend()` cancelled. Nothing new starts until it has ended.
+    private var stoppedRefresh: Task<RefreshResult, Never>?
     private var continuations: [UUID: AsyncStream<Snapshot>.Continuation] = [:]
     #if DEBUG
         private var testRefreshNowInFlightJoinObservers: [UUID: AsyncStream<Void>.Continuation] = [:]
@@ -53,15 +55,18 @@ package actor CursorACPModelPollingService {
     private var latest: Snapshot?
     private var preferredWorkspacePath: String?
     private var isShutdown = false
+    private var isSuspended: Bool
 
     package init(
         client: any CursorACPModelDiscoveryClient,
         registry: Registry,
-        intervalNanos: UInt64 = 300_000_000_000
+        intervalNanos: UInt64 = 300_000_000_000,
+        isSuspended: Bool = false
     ) {
         self.client = client
         self.registry = registry
         self.intervalNanos = intervalNanos
+        self.isSuspended = isSuspended
     }
 
     package func latestSnapshot() async -> Snapshot? {
@@ -85,10 +90,12 @@ package actor CursorACPModelPollingService {
 
     package func discoverOnce(workspacePath: String?) async throws -> Snapshot? {
         guard !isShutdown else { return nil }
+        await awaitStoppedRefresh()
+        guard !isSuspended else { throw CancellationError() }
         preferredWorkspacePath = normalizedWorkspacePath(workspacePath)
-        guard let discovered = try await client.discoverModels(workspacePath: preferredWorkspacePath) else {
-            return nil
-        }
+        let discovered = try await client.discoverModels(workspacePath: preferredWorkspacePath)
+        guard !isSuspended else { throw CancellationError() }
+        guard let discovered else { return nil }
         applyRefreshResult(discovered)
         return await latestSnapshot()
     }
@@ -132,7 +139,7 @@ package actor CursorACPModelPollingService {
     }
 
     package func refreshCatalog(workspacePath: String?) async -> RefreshResult {
-        guard !isShutdown else { return .init(isReady: false, advertisedCount: nil, errorMessage: "Cursor discovery is stopped.") }
+        guard !isShutdown, !isSuspended else { return .init(isReady: false, advertisedCount: nil, errorMessage: "Cursor discovery is stopped.") }
         preferredWorkspacePath = normalizedWorkspacePath(workspacePath)
         if let existing = inFlightRefresh {
             #if DEBUG
@@ -141,6 +148,35 @@ package actor CursorACPModelPollingService {
             return await existing.value
         }
         return await performRefresh()
+    }
+
+    /// Stops discovery while the provider is switched off, and returns once the refresh in flight has
+    /// ended. Unlike `shutdown()`, subscribers stay attached so that `resume()` can serve them again.
+    package func suspend() async {
+        guard !isShutdown else { return }
+        isSuspended = true
+        latest = nil
+        pollingTask?.cancel()
+        pollingTask = nil
+        if let inFlightRefresh {
+            inFlightRefresh.cancel()
+            stoppedRefresh = inFlightRefresh
+            self.inFlightRefresh = nil
+        }
+        await awaitStoppedRefresh()
+    }
+
+    package func resume() {
+        guard !isShutdown, isSuspended else { return }
+        isSuspended = false
+        if !continuations.isEmpty { startPollingIfNeeded() }
+    }
+
+    private func awaitStoppedRefresh() async {
+        while let refresh = stoppedRefresh {
+            _ = await refresh.value
+            if stoppedRefresh == refresh { stoppedRefresh = nil }
+        }
     }
 
     package func shutdown(finishSubscribers: Bool = true) async {
@@ -166,7 +202,7 @@ package actor CursorACPModelPollingService {
     }
 
     private func startPollingIfNeeded() {
-        guard !isShutdown else { return }
+        guard !isShutdown, !isSuspended else { return }
         guard pollingTask == nil else { return }
         pollingTask = Task { [weak self] in
             guard let self else { return }
@@ -205,7 +241,8 @@ package actor CursorACPModelPollingService {
     #endif
 
     private func performRefresh() async -> RefreshResult {
-        guard !isShutdown else { return .init(isReady: false, advertisedCount: nil, errorMessage: "Cursor discovery is stopped.") }
+        await awaitStoppedRefresh()
+        guard !isShutdown, !isSuspended else { return .init(isReady: false, advertisedCount: nil, errorMessage: "Cursor discovery is stopped.") }
         if let existing = inFlightRefresh {
             return await existing.value
         }
@@ -228,12 +265,12 @@ package actor CursorACPModelPollingService {
             }
         }
         inFlightRefresh = task
-        defer { inFlightRefresh = nil }
+        defer { if inFlightRefresh == task { inFlightRefresh = nil } }
         return await task.value
     }
 
     private func publishLiveReadinessWithoutModels() {
-        guard !isShutdown else { return }
+        guard !isShutdown, !isSuspended else { return }
         let models = latest?.models
             ?? registry.snapshot()
             ?? ACPDiscoveredSessionModels(options: [], currentModelRaw: nil)
@@ -246,7 +283,7 @@ package actor CursorACPModelPollingService {
     }
 
     private func applyRefreshResult(_ discovered: ACPDiscoveredSessionModels) {
-        guard !isShutdown else { return }
+        guard !isShutdown, !isSuspended else { return }
         _ = registry.update(discovered)
         guard let normalized = registry.snapshot() else { return }
         let snapshot = Snapshot(models: normalized, fetchedAt: Date(), isLiveDiscovery: true)

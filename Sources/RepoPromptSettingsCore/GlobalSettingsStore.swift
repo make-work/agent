@@ -21,7 +21,10 @@ package protocol CodexHookApprovalSettingsProviding {
 /// Windows use WindowSettingsManager to maintain local overlays.
 @MainActor
 package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsProviding {
-    package static let shared = GlobalSettingsStore()
+    package static let shared = GlobalSettingsStore(
+        optionalFeaturesLock: sharedOptionalFeaturesLock,
+        featureEvidence: sharedFeatureEvidence
+    )
 
     /// App composition installs a synchronous adapter before settings-driven feature work.
     /// Events are emitted at the original memory/write boundary, including commit=false.
@@ -138,8 +141,8 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
     private let optionalToolbarButtonsSubject = PassthroughSubject<Set<OptionalToolbarButton>, Never>()
     package private(set) lazy var optionalToolbarButtonChanges = optionalToolbarButtonsSubject.eraseToAnyPublisher()
 
-    private let optionalFeaturesLock = OSAllocatedUnfairLock(initialState: OptionalFeatureSnapshot())
-    private var featureEvidence: [OptionalFeature: Bool] = [:]
+    private let optionalFeaturesLock: OSAllocatedUnfairLock<OptionalFeatureSnapshot>
+    private var featureEvidence: [OptionalFeature: Bool]
     private let optionalFeaturesSubject = PassthroughSubject<OptionalFeatureSnapshot, Never>()
     package private(set) lazy var optionalFeatureChanges = optionalFeaturesSubject.eraseToAnyPublisher()
 
@@ -175,9 +178,13 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
     package init(
         defaults: UserDefaults? = nil,
         fileStore: GlobalSettingsFileStoring = GlobalSettingsFileStore(),
+        optionalFeaturesLock: OSAllocatedUnfairLock<OptionalFeatureSnapshot> = .init(initialState: .init()),
+        featureEvidence: [OptionalFeature: Bool] = [:],
         invalidAgentModelsProfileAssertion: @escaping (String) -> Void = { assertionFailure($0) }
     ) {
         self.defaults = defaults ?? Self.defaultUserDefaults
+        self.optionalFeaturesLock = optionalFeaturesLock
+        self.featureEvidence = featureEvidence
         persistence = GlobalSettingsPersistence(fileStore: fileStore)
         self.invalidAgentModelsProfileAssertion = invalidAgentModelsProfileAssertion
         load()
@@ -1725,6 +1732,22 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
     package nonisolated func optionalFeatures() -> OptionalFeatureSnapshot {
         optionalFeaturesLock.withLock { $0 }
     }
+
+    /// The shared store's answer for synchronous code off the main actor, which cannot reach `shared`.
+    package nonisolated static func sharedOptionalFeatures() -> OptionalFeatureSnapshot {
+        sharedOptionalFeaturesLock.withLock { $0 }
+    }
+
+    private nonisolated static let sharedOptionalFeaturesLock = OSAllocatedUnfairLock(
+        initialState: OptionalFeatureSnapshot(evidence: sharedFeatureEvidence)
+    )
+
+    /// Most suites predate the provider switches, so a test process starts as a profile that uses
+    /// every provider. Tests of the real defaults build their own store.
+    private nonisolated static let sharedFeatureEvidence: [OptionalFeature: Bool] =
+        SettingsProcessEnvironment.isUnitTestProcess
+            ? Dictionary(uniqueKeysWithValues: OptionalFeature.allCases.filter(\.isProvider).map { ($0, true) })
+            : [:]
 
     /// The user's saved choice, or `nil` if they have not made one.
     package func storedFeatureChoice(_ feature: OptionalFeature) -> Bool? {

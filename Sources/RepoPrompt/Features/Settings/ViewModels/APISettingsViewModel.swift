@@ -3,6 +3,7 @@ import RepoPromptACPProviders
 import RepoPromptAIContracts
 import RepoPromptClaudeProvider
 import RepoPromptCodexProvider
+import RepoPromptDomainRuntime
 import RepoPromptHTTPProviders
 import RepoPromptProcess
 import RepoPromptSecureStorage
@@ -235,6 +236,10 @@ public class APISettingsViewModel: ObservableObject {
     var hasLoadedStoredData = false
     var isLoadingStoredData = false
     var hasStoredZAIKey = false
+    /// Providers whose stored keys and subscriptions this view model has loaded.
+    var appliedProviders: Set<OptionalFeature> = []
+    /// Switches flipped while stored keys load are applied when the load ends.
+    var isLoadingStoredKeys = false
     var agentAvailabilityCancellable: AnyCancellable?
 
     /// Current Claude Code-compatible backend configurations (GLM/Z.ai, Kimi, Custom), keyed by backend ID.
@@ -266,7 +271,7 @@ public class APISettingsViewModel: ObservableObject {
             zaiConfigured: compatibleBackendIsActive(.glmZAI),
             kimiConfigured: compatibleBackendIsActive(.kimi),
             customClaudeCompatibleConfigured: compatibleBackendIsActive(.custom)
-        )
+        ).masked(by: featureSettings.optionalFeatures())
     }
 
     /// Published mirror of `agentModeAvailabilityContext`. Consumers subscribe to this
@@ -323,7 +328,8 @@ public class APISettingsViewModel: ObservableObject {
         }
         let standaloneOverride = antigravityCLIInstalledProvider?()
         let runtimeOverride = antigravityRuntimeInstalledProvider?()
-        let devinOverride = devinRuntimeInstalledProvider?()
+        let checksDevin = featureSettings.storedFeatureChoice(.devin) != false
+        let devinOverride = checksDevin ? devinRuntimeInstalledProvider?() : false
         let task = Task { [weak self] in
             guard !Task.isCancelled, self?.hasPreparedForWindowClose == false else {
                 self?.cliAvailabilityRefresh = nil
@@ -369,6 +375,11 @@ public class APISettingsViewModel: ObservableObject {
     }
 
     func applyCLIAvailability(standalone antigravityCLIInstalled: Bool, runtime antigravityInstalled: Bool, devin devinInstalled: Bool) {
+        if devinInstalled {
+            // Installed is in use. Whoever asked discovers the models, so this is not a flipped switch.
+            featureSettings.recordEvidence([.devin: true])
+            appliedProviders.insert(.devin)
+        }
         if isAntigravityCLIInstalled != antigravityCLIInstalled {
             isAntigravityCLIInstalled = antigravityCLIInstalled
         }
@@ -396,6 +407,7 @@ public class APISettingsViewModel: ObservableObject {
         if isGrokBuildConnected { providers.insert(.grokBuild) }
         if isAntigravityConnected { providers.insert(.antigravity) }
         if isDevinRuntimeInstalled { providers.insert(.devin) }
+        providers = providers.filter { isOn($0.optionalFeature) }
         guard providers != directConnectedCLIProviders else { return }
         directConnectedCLIProviders = providers
     }
@@ -445,7 +457,7 @@ public class APISettingsViewModel: ObservableObject {
             zaiConfigured: compatibleBackendIsActive(.glmZAI),
             kimiConfigured: compatibleBackendIsActive(.kimi),
             customClaudeCompatibleConfigured: compatibleBackendIsActive(.custom)
-        )
+        ).masked(by: featureSettings.optionalFeatures())
     }
 
     /// Provider availability safe for automatic routing. Persisted connection flags are only
@@ -470,7 +482,7 @@ public class APISettingsViewModel: ObservableObject {
         isConnected: Bool,
         provider: AgentProviderKind
     ) -> ProviderStatusSnapshot.Availability {
-        guard isConnected else { return .notConfigured }
+        guard isConnected, isOn(provider.optionalFeature) else { return .notConfigured }
         if isVerifiedContextBuilderProvider(provider) { return .ready }
         return isContextBuilderProviderValidationComplete ? .notConfigured : .configured
     }
@@ -493,8 +505,10 @@ public class APISettingsViewModel: ObservableObject {
         contextBuilderVerifiedCLIProviders = updated
     }
 
+    /// Connected and switched on.
     func contextBuilderProviderIsConnected(_ provider: AgentProviderKind) -> Bool {
-        switch provider {
+        guard isOn(provider.optionalFeature) else { return false }
+        return switch provider {
         case .claudeCode:
             isClaudeCodeConnected
         case .codexExec:
@@ -637,12 +651,14 @@ public class APISettingsViewModel: ObservableObject {
 
     func refreshClaudeCodeGLMAvailability() {
         ClaudeCodeGLMIntegration.setConfigured(hasStoredZAIKey)
+        recordProviderEvidence()
         compatibleBackendSecretPresence[.glmZAI] = hasStoredZAIKey
         refreshAgentAvailability()
     }
 
     let aiQueriesService: AIQueriesService
     let keyManager: KeyManager
+    let featureSettings: GlobalSettingsStore
     let cursorModelPollingService: CursorACPModelPollingService
     let antigravityRuntimeInstalledProvider: (@MainActor () -> Bool)?
     let antigravityCLIInstalledProvider: (@MainActor () -> Bool)?
@@ -670,10 +686,12 @@ public class APISettingsViewModel: ObservableObject {
         contextBuilderProviderValidationWillBegin: (@MainActor @Sendable () async -> Void)? = nil,
         antigravityRuntimeInstalledProvider: (@MainActor () -> Bool)? = nil,
         antigravityCLIInstalledProvider: (@MainActor () -> Bool)? = nil,
-        devinRuntimeInstalledProvider: (@MainActor () -> Bool)? = nil
+        devinRuntimeInstalledProvider: (@MainActor () -> Bool)? = nil,
+        featureSettings: GlobalSettingsStore = .shared
     ) {
         self.aiQueriesService = aiQueriesService
         self.keyManager = keyManager
+        self.featureSettings = featureSettings
         self.antigravityRuntimeInstalledProvider = antigravityRuntimeInstalledProvider
         self.antigravityCLIInstalledProvider = antigravityCLIInstalledProvider
         self.devinRuntimeInstalledProvider = devinRuntimeInstalledProvider
@@ -684,10 +702,13 @@ public class APISettingsViewModel: ObservableObject {
         self.codexExecutablePreflight = codexExecutablePreflight
         self.storedDataLoadBoundary = storedDataLoadBoundary
         self.contextBuilderProviderValidationWillBegin = contextBuilderProviderValidationWillBegin
+        recordProviderEvidence()
+        appliedProviders = providersOn
         installCLIConnectionObservers()
+        installProviderSwitchObserver()
         if antigravityCLIInstalledProvider != nil || antigravityRuntimeInstalledProvider != nil || devinRuntimeInstalledProvider != nil {
             let standalone = antigravityCLIInstalledProvider?() ?? false
-            let devin = devinRuntimeInstalledProvider?() ?? false
+            let devin = featureSettings.storedFeatureChoice(.devin) != false && devinRuntimeInstalledProvider?() ?? false
             applyCLIAvailability(standalone: standalone, runtime: antigravityRuntimeInstalledProvider?() ?? standalone, devin: devin)
             if standalone || devin { rebuildAvailableModels() }
         }
@@ -941,7 +962,7 @@ extension APISettingsViewModel {
             openAIValid: isOpenAIKeyValid,
             claudeCodeConnected: isClaudeCodeConnected,
             codexConnected: isCodexConnected,
-            cursorConnected: isCursorConnected
+            cursorConnected: contextBuilderProviderIsConnected(.cursor)
         )
     }
 }
@@ -952,6 +973,7 @@ extension APISettingsViewModel {
     }
 
     func isProviderConfigured(for model: AIModel) -> Bool {
+        guard isOn(model.providerType.optionalFeature) else { return false }
         switch model.providerType {
         case .anthropic:
             return isAnthropicKeyValid

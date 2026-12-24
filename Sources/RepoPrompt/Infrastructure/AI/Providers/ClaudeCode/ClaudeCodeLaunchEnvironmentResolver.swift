@@ -1,6 +1,8 @@
 import Foundation
 import RepoPromptAIContracts
 import RepoPromptClaudeProvider
+import RepoPromptDomainRuntime
+import RepoPromptSettingsCore
 
 /// Core facade for GLM/Z.ai Claude-compatible helpers.
 ///
@@ -129,7 +131,8 @@ struct ClaudeCodeLaunchEnvironmentResolver: ClaudeCodeLaunchEnvironmentResolving
         variant: ClaudeCodeRuntimeVariant,
         requestedModel: String?
     ) async throws -> ClaudeCompatiblePluginLaunchEnvironment {
-        try await ClaudeCompatibleProviderRuntimeBridge.resolveLaunchEnvironment(
+        try GlobalSettingsStore.sharedOptionalFeatures().require(variant.agentKind.optionalFeature)
+        return try await ClaudeCompatibleProviderRuntimeBridge.resolveLaunchEnvironment(
             variant: variant,
             requestedModel: requestedModel,
             backendConfigProvider: { backendStore.config(for: $0) },
