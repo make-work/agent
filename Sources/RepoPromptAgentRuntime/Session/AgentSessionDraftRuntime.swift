@@ -327,18 +327,11 @@ package final class AgentSessionDraftRuntime {
               session.items[(index + 1)...].allSatisfy({ $0.kind == .error || context.returnedRows.contains($0.id) }),
               !item.hasNonLocalProvenance
         else { return false }
-        // Joining other messages names the workflow in the text, as a returned queue does.
-        let text = AgentQueuedDraft(text: item.text, tags: [], workflow: item.workflow).reviewText(selecting: nil)
-        if !context.joinsReturnedMessages {
-            // Another window gets its own typed text back, so nothing is lost with the row's workflow.
-            guard item.workflow == nil || context.peer != nil, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return false }
-        }
-        if context.peer == nil, !context.joinsReturnedMessages {
-            guard session.draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-                  session.pendingFileAttachments.isEmpty, session.pendingTaggedFileAttachments.isEmpty,
-                  !session.hasDraftIntake
-            else { return false }
-        }
+        // It goes above any newer draft: a row left here would look sent. Its workflow is named in
+        // the text, as a returned queue does, except a slash skill, which the text already calls.
+        let text = item.workflow?.displayName.hasPrefix("/") == true
+            ? item.text
+            : AgentQueuedDraft(text: item.text, tags: [], workflow: item.workflow).reviewText(selecting: nil)
         guard session.removeItem(at: index) != nil else { return false }
         session.pendingTurnRuntimeAnchors.removeAll { $0.userItemID == userItemID }
         session.isDirty = true

@@ -421,7 +421,7 @@ final class AgentComposerDraftRestorationTests: XCTestCase {
         }
     }
 
-    func testRuntimeRouteRefusalRestoresOnlyLosslessOriginatingUserTurnWithoutUI() {
+    func testRuntimeRouteRefusalRestoresOnlyTheOriginatingUserTurnOnceWithoutUI() {
         let scope = AgentSessionRuntimeStore().makeScope()
         let session = AgentTabSession(tabID: UUID())
         let user = AgentChatItem.user(
@@ -449,37 +449,46 @@ final class AgentComposerDraftRestorationTests: XCTestCase {
         XCTAssertEqual(successor.items.count, 1)
         XCTAssertTrue(successor.draftText.isEmpty)
         XCTAssertTrue(successor.pendingFileAttachments.isEmpty)
-        successor.draftText = "new typing"
-        hooks.restoreRouteRefusedUnsentTurn(successor, user.id, "Do not displace newer typing", .init())
-        XCTAssertEqual(successor.items.count, 1)
-        XCTAssertEqual(successor.draftText, "new typing")
-        XCTAssertTrue(successor.pendingFileAttachments.isEmpty)
-        XCTAssertTrue(successor.pendingTaggedFileAttachments.isEmpty)
+    }
 
-        successor.draftText = ""
-        let newerImage = AgentFileAttachment(source: .url("https://example.invalid/newer.png"), title: "newer")
-        successor.pendingFileAttachments = [newerImage]
-        hooks.restoreRouteRefusedUnsentTurn(successor, user.id, "Do not mix into a newer image", .init())
-        XCTAssertEqual(successor.items, [user])
-        XCTAssertTrue(successor.draftText.isEmpty)
-        XCTAssertEqual(successor.pendingFileAttachments, [newerImage])
-
-        successor.pendingFileAttachments = []
+    /// A refused message left in the history would look sent, so newer input never keeps it there.
+    func testRefusedTurnReturnsAboveNewerInput() {
+        let skill = AgentWorkflowDefinition(customID: UUID(), displayName: "Review", template: "$ARGUMENTS")
+        let unsentImage = AgentFileAttachment(source: .url("https://example.invalid/unsent.png"))
+        let unsentFile = AgentTaggedFileAttachment(relativePath: "unsent.txt", displayName: "unsent.txt")
+        let newerImage = AgentFileAttachment(source: .url("https://example.invalid/newer.png"))
         let newerFile = AgentTaggedFileAttachment(relativePath: "newer.txt", displayName: "newer.txt")
-        successor.pendingTaggedFileAttachments = [newerFile]
-        hooks.restoreRouteRefusedUnsentTurn(successor, user.id, "Do not mix into a newer file", .init())
-        XCTAssertEqual(successor.items, [user])
-        XCTAssertTrue(successor.draftText.isEmpty)
-        XCTAssertEqual(successor.pendingTaggedFileAttachments, [newerFile])
+        for (text, workflow, returned) in [
+            ("unsent", nil, "unsent\n"), ("", nil, ""), ("unsent", skill, "Workflow “Review”\nunsent\n")
+        ] as [(String, AgentWorkflowDefinition?, String)] {
+            for hasNewerInput in [true, false] {
+                let label = "\(returned) newer input: \(hasNewerInput)"
+                let scope = AgentSessionRuntimeStore().makeScope()
+                let session = AgentTabSession(tabID: UUID())
+                let row = AgentChatItem.user(
+                    text, attachments: [unsentImage], taggedFileAttachments: [unsentFile], workflow: workflow
+                )
+                session.items = [row, AgentChatItem(kind: .error, text: "route refused")]
+                scope.replaceSessions([session.tabID: session])
+                if hasNewerInput {
+                    session.draftText = "newer draft"
+                    session.pendingFileAttachments = [newerImage]
+                    session.pendingTaggedFileAttachments = [newerFile]
+                }
+                let intake = hasNewerInput ? session.beginDraftAttachmentIntake() : nil
+                withExtendedLifetime((scope, intake)) {
+                    scope.drafts.makeRunHooks().restoreRouteRefusedUnsentTurn(session, row.id, "Restored", .init())
+                }
 
-        successor.pendingTaggedFileAttachments = []
-        withExtendedLifetime(successor.beginDraftAttachmentIntake()) {
-            hooks.restoreRouteRefusedUnsentTurn(successor, user.id, "Do not join a newer file that is still importing", .init())
+                XCTAssertEqual(session.items.map(\.kind), [.error], label)
+                XCTAssertEqual(
+                    session.draftText,
+                    hasNewerInput ? returned + "newer draft" : returned.trimmingCharacters(in: .newlines), label
+                )
+                XCTAssertEqual(session.pendingFileAttachments, hasNewerInput ? [unsentImage, newerImage] : [unsentImage], label)
+                XCTAssertEqual(session.pendingTaggedFileAttachments, hasNewerInput ? [unsentFile, newerFile] : [unsentFile], label)
+            }
         }
-        XCTAssertEqual(successor.items, [user])
-        XCTAssertTrue(successor.draftText.isEmpty)
-        XCTAssertTrue(successor.pendingFileAttachments.isEmpty)
-        XCTAssertTrue(successor.pendingTaggedFileAttachments.isEmpty)
     }
 
     private func makeViewModel() -> AgentModeViewModel {

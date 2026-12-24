@@ -560,14 +560,9 @@ final class ClaudeIntegratedAgentModeRunner {
                     }
                     // Route refusals happen before any provider write, so the user's message was never
                     // sent. Mirror Codex: withdraw the unsent row and hand it back for a resend. Its files
-                    // stay with the row until then, because the composer may already hold a newer draft.
+                    // stay with the row until then.
                     let refusedUserItemID = queuedDelivery == nil && outcome.kind == .failed && !didSendToProvider
                         && routeRefusalMessage != nil ? rollbackUserItemID : nil
-                    // The terminal commit returns a waiting queue that holds files.
-                    @MainActor func queueHoldsFiles() -> Bool {
-                        session.pendingInstructions.contains { $0.queuedTurn.map { !$0.attachments.isEmpty || !$0.tags.isEmpty } == true }
-                    }
-                    let queueHeldFiles = queueHoldsFiles()
                     let revision = await self.finalize(
                         session: session,
                         runID: runID,
@@ -590,22 +585,14 @@ final class ClaudeIntegratedAgentModeRunner {
                     if let refusedUserItemID {
                         // Every return goes on top of the last, so what waited behind this message goes back first.
                         let waiting = session.pendingClaudeSteeringInstructions
-                        let draftGeneration = session.draftMutationGeneration
-                        let fileCount = session.pendingFileAttachments.count + session.pendingTaggedFileAttachments.count
                         settleOpeningInput()
-                        let steersReachedComposer = session.draftMutationGeneration != draftGeneration
-                            || session.pendingFileAttachments.count + session.pendingTaggedFileAttachments.count != fileCount
                         let stillWaiting = Set(session.pendingClaudeSteeringInstructions.map(\.id))
                         let returned = waiting.filter { !stillWaiting.contains($0.id) }
                         self.hooks.queuedWorkRecovery.restoreRouteRefusedUnsentTurn(
                             session,
                             refusedUserItemID,
                             "\(session.selectedAgent.displayName) did not send because the RepoPrompt MCP route could not be verified. Your message was restored.",
-                            .init(
-                                peer: openingPeer,
-                                returnedRows: Set(returned.compactMap(\.optimisticUserItemID)),
-                                joinsReturnedMessages: steersReachedComposer || (queueHeldFiles && !queueHoldsFiles())
-                            )
+                            .init(peer: openingPeer, returnedRows: Set(returned.compactMap(\.optimisticUserItemID)))
                         )
                     }
                 }

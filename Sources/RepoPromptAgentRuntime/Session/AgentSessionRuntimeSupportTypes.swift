@@ -555,13 +555,10 @@ package struct AgentRefusedOpeningContext {
     package var peer: AgentPeerInputOrigin?
     /// Rows of the messages behind it that have already been returned.
     package var returnedRows: Set<UUID>
-    /// The composer already holds a message from behind it, so this one goes back on top of that.
-    package var joinsReturnedMessages: Bool
 
-    package init(peer: AgentPeerInputOrigin? = nil, returnedRows: Set<UUID> = [], joinsReturnedMessages: Bool = false) {
+    package init(peer: AgentPeerInputOrigin? = nil, returnedRows: Set<UUID> = []) {
         self.peer = peer
         self.returnedRows = returnedRows
-        self.joinsReturnedMessages = joinsReturnedMessages
     }
 }
 
@@ -581,7 +578,7 @@ package struct AgentQueuedWorkRecoveryHooks {
     ) -> [String] = { _, queued in queued.map { $0.draft } }
 
     /// Withdraws a run's initial user row whose send was refused by route verification before
-    /// any provider dispatch, returning it to the window that typed it or to an empty composer (see
+    /// any provider dispatch, returning it to the window that typed it or above this composer's draft (see
     /// `AgentSessionDraftRuntime.restoreRouteRefusedUnsentTurn`). Recovery does not require a composer.
     package var restoreRouteRefusedUnsentTurn: @MainActor (
         _ session: AgentTabSession,
