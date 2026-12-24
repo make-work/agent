@@ -8641,7 +8641,7 @@ import XCTest
                 XCTAssertTrue(original.scope === host.scope)
                 vm.storeDraftText(for: tab.id, draft)
                 let paneTab = UUID(), paneSession = UUID()
-                func paneDraft(in window: WindowState) -> AgentWindowSessionDraft {
+                @MainActor func paneDraft(in window: WindowState) -> AgentWindowSessionDraft {
                     window.agentModeViewModel.ui.sharedSession.draft(
                         workspaceID: workspace.id, tabID: paneTab, sessionID: paneSession
                     )
