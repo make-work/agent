@@ -1520,12 +1520,13 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
         return true
     }
 
-    package func allowsSelfWakeConfiguration() -> Bool {
-        scalarPreferences.agentMode?.allowsSelfWakeConfiguration ?? false
+    package func allowsSelfWakeConfiguration(for identity: MCPFilesystemIdentity = .current) -> Bool {
+        scalarPreferences.agentMode?.allowsSelfWakeConfiguration ?? identity.allowsSelfWakeConfigurationByDefault
     }
 
+    /// Compares with the stored value, so a choice that matches the product default is still saved.
     package func setAllowsSelfWakeConfiguration(_ allowed: Bool) {
-        guard allowsSelfWakeConfiguration() != allowed else { return }
+        guard scalarPreferences.agentMode?.allowsSelfWakeConfiguration != allowed else { return }
         updateAgentModeScalar(commit: true) { $0.allowsSelfWakeConfiguration = allowed }
     }
 
