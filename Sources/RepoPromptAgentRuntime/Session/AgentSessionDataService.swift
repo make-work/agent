@@ -216,7 +216,7 @@ package actor AgentSessionDataService {
         id: UUID,
         to newName: String,
         for workspace: some AgentSessionWorkspaceTarget,
-        isClosed: @MainActor @Sendable () -> Bool
+        isClosed: @Sendable () async -> Bool
     ) async throws {
         let validatedName = AgentSession.validatedName(newName)
         guard !validatedName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
