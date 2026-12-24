@@ -450,6 +450,9 @@ extension AgentModeViewModel {
                     guard let self, sessions[session.tabID] === session else { return }
                     finishWithdrawnComposerSubmission(session: session, attemptID: attemptID)
                 },
+                steerReady: { [weak self] session in
+                    self?.sendReadyMessages(in: session, mayInterrupt: false)
+                },
                 binding: { [weak self] session in
                     guard let self, sessions[session.tabID] === session else { return }
                     updateBindingsFromSession(session)

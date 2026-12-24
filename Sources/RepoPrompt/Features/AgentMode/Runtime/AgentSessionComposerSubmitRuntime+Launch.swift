@@ -139,6 +139,7 @@ extension AgentSessionComposerSubmitRuntime {
             },
             didEnqueue: { turn in
                 let row = turn.publication.item
+                releasedFiles = !row.attachments.isEmpty || !row.taggedFileAttachments.isEmpty
                 if request.consumesPreparedAttachments {
                     if session.userWorkflowSelectionMutationGeneration == request.workflowMutationGeneration {
                         session.selectedWorkflow = nil
@@ -147,7 +148,6 @@ extension AgentSessionComposerSubmitRuntime {
                     let fileIDs = Set(row.taggedFileAttachments.map(\.id))
                     session.pendingFileAttachments.removeAll { imageIDs.contains($0.id) }
                     session.pendingTaggedFileAttachments.removeAll { fileIDs.contains($0.id) }
-                    releasedFiles = !imageIDs.isEmpty || !fileIDs.isEmpty
                 }
                 recordCanonicalInputAcceptance(request, row: row, session: session, host: host, links: links)
                 // A transcript projection can normalize the published row. Dispatch owns
@@ -162,10 +162,6 @@ extension AgentSessionComposerSubmitRuntime {
         host: AgentSessionRuntimeHost, links: AgentSessionLinkExecutionRuntime
     ) {
         let owner = host.scope
-        if let endpoint = links.agentSessionLinkObserverEndpoint(tabID: session.tabID) {
-            session.observerWaitRelease = (session.runID, session.activeRunAttemptID, AgentSessionLinkRuntimeBridge.shared.acceptLocalInput(for: endpoint))
-            links.cancelAgentSessionLinkAutoWake(for: endpoint, reason: .localUserWon)
-        }
         let settings = host.modelRouterSettingsStore
         func defaultAudit(_ enabled: Bool) -> AgentAutomationTurnAudit.Feature {
             .init(configured: enabled, eligible: false, judgmentRequested: false, decision: enabled ? .ineligible : .disabled)
@@ -179,15 +175,25 @@ extension AgentSessionComposerSubmitRuntime {
         ))
         session.clearAgentSessionLinkWaitingOnAfterAcceptedTurn()
         owner.persistence.scheduleSave(for: session)
-        links.wakeInputWaiters(
-            session: session, message: request.steeringMessage,
-            environment: host.canonicalInputEnvironment(for: session), isManaged: false
-        )
+        releaseInputWaits(for: session, message: request.steeringMessage, host: host)
         if session.mcpControlContext != nil, session.runState == .running, !session.isMCPInstructionDispatchInProgress,
            session.selectedAgent != .codexExec, links.inputRouting(for: session, hasImages: false).activeSteering == nil
         {
             owner.mcp.signalMCPInstructionDeliveredFireAndForget(for: session)
         }
+    }
+
+    /// Local input releases an agent blocked in a wait tool, whether it is sent now or waits for an opening.
+    func releaseInputWaits(for session: AgentTabSession, message: String?, host: AgentSessionRuntimeHost) {
+        guard let links = host.scope.linkExecution else { return }
+        if let endpoint = links.agentSessionLinkObserverEndpoint(tabID: session.tabID) {
+            session.observerWaitRelease = (session.runID, session.activeRunAttemptID, AgentSessionLinkRuntimeBridge.shared.acceptLocalInput(for: endpoint))
+            links.cancelAgentSessionLinkAutoWake(for: endpoint, reason: .localUserWon)
+        }
+        links.wakeInputWaiters(
+            session: session, message: message,
+            environment: host.canonicalInputEnvironment(for: session), isManaged: false
+        )
     }
 
     /// The exact command and user input admitted to this publication. The transcript revision
@@ -505,8 +511,9 @@ extension AgentSessionComposerSubmitRuntime {
         // Pending-start Stop has already recovered the input. A late receipt cannot
         // reattach files the user removed after Stop.
         if claim.cancellation.isWithdrawn { return true }
-        let restored = rollbackCanonicalPublication(turn, claim: claim, message: message, releasedFiles: releasedFiles)
         let session = turn.publication.command.writer.session
+        if turn.publication.command.writer.ownsPersistentClaim { session.holdWaitingMessages() }
+        let restored = rollbackCanonicalPublication(turn, claim: claim, message: message, releasedFiles: releasedFiles)
         session.settleLocalComposerOrigin(turn.options.localComposerCandidate, disposition: restored ? .rolledBack : .retained)
         if restored {
             rejectedPresentation?(message)

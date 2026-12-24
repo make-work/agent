@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptACPProviders
 @testable import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptDomainRuntime
@@ -136,5 +137,86 @@ final class AgentTabSessionSubStatesTests: XCTestCase {
         // Skipping a generation (1 -> 3) must fail closed.
         state.bindingTransitionGeneration = 3
         XCTAssertNil(state.remappedReadinessAfterRefusedTransition(previousReadiness))
+    }
+
+    @MainActor
+    func testReadyMessageCheckRunsOncePerBurstAndOnlyWhileActive() async {
+        let session = AgentTabSession(tabID: UUID(), reconcileContextWindow: { _ in })
+        func waiting(_ text: String, _ delivery: AgentQueuedComposerTurn.Delivery) -> AgentRunPendingInstruction {
+            let turn = AgentQueuedComposerTurn(displayText: text, tags: [], workflow: nil, workflowGeneration: 0, delivery: delivery)
+            return .init(providerText: text, localDraftText: text, queuedTurn: turn)
+        }
+        // Tasks on the main actor run in order, so this returns after any check already scheduled.
+        func settle() async {
+            await Task { @MainActor in }.value
+        }
+        var checks = 0
+        session.onSteerWhenReady = { checked in
+            XCTAssertTrue(checked === session)
+            checks += 1
+        }
+
+        session.pendingInstructions = [waiting("idle", .steerWhenReady)]
+        session.noteMonitorObservationInputsChanged()
+        await settle()
+        XCTAssertEqual(checks, 0, "An idle session has nothing to steer")
+
+        session.runState = .running
+        session.runState = .waitingForApproval
+        session.runState = .running
+        session.noteMonitorObservationInputsChanged()
+        XCTAssertEqual(checks, 0, "The check waits for the change to settle")
+        await settle()
+        XCTAssertEqual(checks, 1)
+
+        session.runState = .waitingForApproval
+        session.runState = .completed
+        await settle()
+        XCTAssertEqual(checks, 1, "The run ended before the check")
+
+        session.pendingInstructions = [waiting("later", .afterTurn)]
+        session.runState = .running
+        await settle()
+        XCTAssertEqual(checks, 1, "Messages for the end of the turn need no check")
+
+        session.pendingInstructions = [waiting("first", .afterTurn), waiting("second", .steerWhenReady)]
+        XCTAssertTrue(session.holdWaitingMessages())
+        XCTAssertFalse(session.holdWaitingMessages())
+        XCTAssertEqual(session.pendingInstructions.map { $0.queuedTurn?.delivery }, [.afterTurn, .afterTurn])
+        await settle()
+        XCTAssertEqual(checks, 1, "A held message no longer sends itself")
+    }
+
+    @MainActor
+    func testSteerSlotFollowsLedgerAndRollover() {
+        let session = AgentTabSession(tabID: UUID(), reconcileContextWindow: { _ in })
+        let ownership = session.beginRunAttempt(source: "steer-slot-test")
+        let ledger = AgentACPSteeringAttemptLedger(ownership: ownership, initiallyReady: true)
+        let steer = AgentTabSession.ACPSteeringInstruction(
+            id: UUID(), targetRunID: nil, targetRunAttemptID: ownership.attemptID, providerText: "steer", attachments: [],
+            taggedFileAttachments: [], draftText: "steer", optimisticUserItemID: nil, createdAt: Date()
+        )
+        XCTAssertFalse(session.acpSteerSlotIsTaken)
+        session.acpSteeringAttemptLedger = ledger
+        XCTAssertFalse(session.acpSteerSlotIsTaken)
+
+        let refused = UUID()
+        XCTAssertNotNil(ledger.reserveBatch(batchID: refused, entries: [steer], writeReceipt: .init()))
+        XCTAssertTrue(session.acpSteerSlotIsTaken)
+        ledger.releaseInFlight(batchID: refused)
+        XCTAssertFalse(session.acpSteerSlotIsTaken, "A refused steer frees the slot")
+
+        let sent = UUID()
+        XCTAssertNotNil(ledger.reserveBatch(batchID: sent, entries: [steer], writeReceipt: .init()))
+        ledger.finishPrompt(batchID: sent, confirmedMessages: [])
+        XCTAssertNil(ledger.inFlight)
+        XCTAssertTrue(session.acpSteerSlotIsTaken, "The attempt takes no second steer while its end is pending")
+        ledger.close(ownership: ownership, reason: "completed")
+        XCTAssertFalse(session.acpSteerSlotIsTaken)
+
+        session.pendingInstructions = [.init(
+            providerText: "steer", localDraftText: "steer", acpManagedContext: .init(segments: [steer])
+        )]
+        XCTAssertTrue(session.acpSteerSlotIsTaken, "A rolled-over steer goes before newer input")
     }
 }

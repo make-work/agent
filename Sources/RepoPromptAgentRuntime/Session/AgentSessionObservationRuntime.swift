@@ -155,6 +155,9 @@ package final class AgentSessionObservationRuntime {
             }
             scope.presentation.runStateChanged(session)
         }
+        session.onSteerWhenReady = { [self] session in
+            scope?.presentation.steerWhenReady(session)
+        }
         scope?.appHooks.installSessionStateObservation(session)
     }
 

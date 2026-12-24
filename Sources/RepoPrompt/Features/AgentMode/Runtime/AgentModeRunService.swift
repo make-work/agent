@@ -1066,6 +1066,7 @@ final class AgentModeRunService {
         // A failed write can still have reached Claude. Restore files only for instructions
         // that never crossed that boundary and whose original writer still owns cleanup.
         let unsent = instructions.filter { $0.id != attemptedID && $0.runtimeInputAdmission?.ownsCleanup() != false }
+        if !unsent.isEmpty, session.holdWaitingMessages() { hooks.presentation.requestUIRefresh(session, true) }
         restoreQueuedFiles(session: session, attachments: unsent.flatMap(\.attachments), tags: unsent.flatMap(\.taggedFileAttachments))
         let drafts = unsent
             .map(\.draftText)
@@ -1097,9 +1098,11 @@ final class AgentModeRunService {
         }
     }
 
-    private func restoreLocalFollowUpInputs(_ session: AgentTabSession) -> [String] {
+    private func restoreLocalFollowUpInputs(
+        _ session: AgentTabSession, where included: (AgentRunPendingInstruction) -> Bool = { _ in true }
+    ) -> [String] {
         withdrawRolloverRows(session)
-        return AgentSessionDraftRuntime.restoreLocalFollowUpInputs(session)
+        return AgentSessionDraftRuntime.restoreLocalFollowUpInputs(session, where: included)
     }
 
     private func restoreQueuedFiles(
@@ -1130,13 +1133,14 @@ final class AgentModeRunService {
     ) {
         let claude = session.pendingClaudeSteeringInstructions.filter { $0.runtimeInputAdmission?.ownsCleanup() != false }
         let acp = session.pendingACPSteeringInstructions.filter { $0.managed == nil && $0.runtimeInputAdmission?.ownsCleanup() != false }
+        // Files prepend, so the steers' files go last to end up above the queue's, like their text.
+        let followUps = restoreLocalFollowUpInputs(session)
         restoreQueuedFiles(
             session: session, attachments: claude.flatMap(\.attachments) + acp.flatMap(\.attachments),
             tags: claude.flatMap(\.taggedFileAttachments) + acp.flatMap(\.taggedFileAttachments)
         )
         let drafts = (
-            claude.map(\.draftText) + acp.map(\.draftText)
-                + restoreLocalFollowUpInputs(session)
+            claude.map(\.draftText) + acp.map(\.draftText) + followUps
         )
         .filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
         if !drafts.isEmpty {
@@ -1169,8 +1173,15 @@ final class AgentModeRunService {
         } ?? []
         session.acpSteeringAttemptLedger = nil
 
-        // Preserve the existing relative Stop restoration order: steering drafts first, then
-        // unattempted queued follow-up drafts prepended above them in FIFO order.
+        // Each step prepends, so the last message to be sent goes first: the visible queue, then
+        // steering drafts, then the follow-ups that already have a row, in FIFO order.
+        let queued = restoreLocalFollowUpInputs(session) { $0.queuedTurn != nil }
+            .filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        if !queued.isEmpty {
+            hooks.queuedWorkRecovery.restoreDraftText(
+                session, queued.joined(separator: "\n"), "Restored local queued instructions after Stop", .prependAlways
+            )
+        }
         restoreAllQueuedClaudeSteeringDrafts(tabID: tabID, session: session, strategy: .prependAlways)
         session.pendingClaudeSteeringInstructions.removeAll()
         let allUnwrittenACP = unwrittenInFlightACP + session.pendingACPSteeringInstructions
@@ -1205,7 +1216,7 @@ final class AgentModeRunService {
                 )
             }
         }
-        let localPending = restoreLocalFollowUpInputs(session).filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        let localPending = restoreLocalFollowUpInputs(session, where: { $0.queuedTurn == nil }).filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
         if !localPending.isEmpty {
             hooks.queuedWorkRecovery.restoreDraftText(
                 session, localPending.joined(separator: "\n"),

@@ -284,6 +284,7 @@ extension AgentModeViewModel {
         providerSwitchClaim: AgentComposerSubmitClaim? = nil,
         preparedTaggedInput: String? = nil,
         consumesComposerState: Bool = true,
+        mayStillSend: (@MainActor () -> Bool)? = nil,
         scheduledProviderSwitchSubmission: ((Task<UserTurnSubmissionResult, Never>) -> Void)? = nil,
         waitingInstructionReceipt: ((AgentSessionLinkManagedSteerSink) -> Void)? = nil
     ) -> UserTurnSubmissionResult {
@@ -503,7 +504,7 @@ extension AgentModeViewModel {
                         managedTurn: managedTurn, stopFence: capturedStop, isLocalComposerInput: isLocalComposerInput,
                         remoteInterviewFirst: remoteInterviewFirst,
                         providerSwitchPreparation: preparation, providerSwitchClaim: claim,
-                        preparedTaggedInput: preparedInput, consumesComposerState: consumesComposerState
+                        preparedTaggedInput: preparedInput, consumesComposerState: consumesComposerState, mayStillSend: mayStillSend
                     )
                     if result == .submitted, ownsClaim, isLocalComposerInput { clearComposerDraftIfUnchanged(for: claim) }
                     return result
@@ -512,6 +513,8 @@ extension AgentModeViewModel {
             scheduledProviderSwitchSubmission?(task)
             return .submitted // Existing sync ingress means scheduled; claimed/MCP callers await it.
         }
+        // Nothing suspends between here and choosing the route.
+        guard mayStillSend?() ?? true else { return .blocked(message: Self.staleComposerSubmitTargetMessage) }
         if AgentSessionAttachmentRuntime.refusesFiles(attachmentsToSend, for: session, links: canonicalHost?.scope.linkExecution ?? linkExecutionRuntime) {
             return .blocked(message: AgentSessionAttachmentRuntime.activeSendRefusalMessage)
         }

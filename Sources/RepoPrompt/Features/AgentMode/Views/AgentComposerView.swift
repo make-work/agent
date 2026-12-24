@@ -889,7 +889,6 @@ struct AgentComposerView: View, Equatable {
 
     private var canTriggerQueueButton: Bool {
         props.canQueueWhileRunning
-            && (!hasPendingFileAttachments || props.selectedAgent != .codexExec)
             && (!isInputEmpty || hasPendingAttachments || props.hasSelectedWorkflow)
     }
 
@@ -921,14 +920,14 @@ struct AgentComposerView: View, Equatable {
         let liveText = native?.text ?? localInputText
         setLocalInputText(liveText)
         actions.storeDraft(tabID, liveText, acknowledgedDraftRestorationSequenceByTab[tabID] ?? 0)
-        return queueComposerSnapshot(target, text: liveText, onlyForFollowUp: false)
+        return queueComposerSnapshot(target, text: liveText, delivery: .afterTurn)
     }
 
-    func queueComposerSnapshot(_ target: AgentComposerSubmitTarget, text: String, onlyForFollowUp: Bool) -> Bool {
+    func queueComposerSnapshot(_ target: AgentComposerSubmitTarget, text: String, delivery: AgentQueuedComposerTurn.Delivery) -> Bool {
         let revision = submissionLatch.inputRevision
-        switch actions.queueMessage(target, text, onlyForFollowUp) {
+        switch actions.queueMessage(target, text, delivery) {
         case .queued:
-            if onlyForFollowUp { displayedPresence(for: target.tabID)?.setHere(true) }
+            if delivery == .steerWhenReady { displayedPresence(for: target.tabID)?.setHere(true) }
             if currentTabID == target.tabID, submissionLatch.inputRevision == revision {
                 setLocalInputText("", isExternalUpdate: true)
                 resetTextFieldTrigger = true

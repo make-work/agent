@@ -58,6 +58,7 @@ package final class AgentSessionPresentationRuntime {
         package var prepareTerminal: ((AgentTabSession) -> Void)?
         package var composerClaim: ((AgentTabSession) -> Void)?
         package var composerStartWithdrawal: ((AgentTabSession, UUID) -> Void)?
+        package var steerReady: ((AgentTabSession) -> Void)?
         package var binding: ((AgentTabSession) -> Void)?
         package var interaction: ((AgentTabSession) -> Void)?
         package var elapsedTime: ((AgentTabSession) -> Void)?
@@ -92,6 +93,7 @@ package final class AgentSessionPresentationRuntime {
             prepareTerminal: ((AgentTabSession) -> Void)? = nil,
             composerClaim: ((AgentTabSession) -> Void)? = nil,
             composerStartWithdrawal: ((AgentTabSession, UUID) -> Void)? = nil,
+            steerReady: ((AgentTabSession) -> Void)? = nil,
             binding: ((AgentTabSession) -> Void)? = nil,
             interaction: ((AgentTabSession) -> Void)? = nil,
             elapsedTime: ((AgentTabSession) -> Void)? = nil,
@@ -125,6 +127,7 @@ package final class AgentSessionPresentationRuntime {
             self.prepareTerminal = prepareTerminal
             self.composerClaim = composerClaim
             self.composerStartWithdrawal = composerStartWithdrawal
+            self.steerReady = steerReady
             self.binding = binding
             self.interaction = interaction
             self.elapsedTime = elapsedTime
@@ -292,6 +295,10 @@ package final class AgentSessionPresentationRuntime {
 
     package func composerStartWithdrawn(_ session: AgentTabSession, attemptID: UUID) {
         sink(for: session)?.composerStartWithdrawal?(session, attemptID)
+    }
+
+    package func steerWhenReady(_ session: AgentTabSession) {
+        sink(for: session)?.steerReady?(session)
     }
 
     package func composerClaimChanged(_ session: AgentTabSession) {
