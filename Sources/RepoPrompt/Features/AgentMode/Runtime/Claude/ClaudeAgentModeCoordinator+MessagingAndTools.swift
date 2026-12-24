@@ -73,7 +73,8 @@ extension ClaudeAgentModeCoordinator {
         intent: ClaudeNativeSessionIntent,
         allowsCatalogRouteControllerRecovery: Bool,
         cooperativeSteering: CooperativeSteeringContext? = nil,
-        steeringBecameCooperative: (@MainActor () -> Void)? = nil,
+        interruptingSteer: AgentTabSession.ClaudeSteeringInstruction? = nil,
+        steerDidYield: (@MainActor () -> Void)? = nil,
         autoEffortSelection: AutoEffortTurnSelection? = nil,
         providerControlCommand: AgentProviderControlCommand? = nil,
         selfCompactDispatchID: AgentSelfCompactionDispatchID? = nil,
@@ -99,7 +100,7 @@ extension ClaudeAgentModeCoordinator {
         let announcing = providerLaunchInput?.dispatchFence?.isOperatorAnnouncement == true
         let auditTurnID = announcing ? nil : session.pendingTurnRuntimeAnchors.first?.userItemID
         var handler = toolHandler(for: session)
-        if !isCooperativeSteering {
+        if !isCooperativeSteering, interruptingSteer == nil {
             handler.resetTurnState(for: session)
         }
 
@@ -179,7 +180,7 @@ extension ClaudeAgentModeCoordinator {
                     intent: intent,
                     controller: controller,
                     handler: handler,
-                    yieldsToCooperativeSteering: steeringBecameCooperative != nil
+                    steering: interruptingSteer
                 )
             }
             guard turnIsClear else {
@@ -188,8 +189,10 @@ extension ClaudeAgentModeCoordinator {
                 else {
                     return .superseded
                 }
-                if let steeringBecameCooperative, session.supportsClaudeCooperativeSteeringForCurrentController {
-                    steeringBecameCooperative()
+                if let interruptingSteer, session.supportsClaudeCooperativeSteeringForCurrentController
+                    || hasApproval(newerThan: interruptingSteer, session: session)
+                {
+                    steerDidYield?()
                     return .superseded
                 }
                 return recordSendFailure(
@@ -203,6 +206,8 @@ extension ClaudeAgentModeCoordinator {
             else {
                 return .superseded
             }
+            // A steer that yields leaves the turn running, so its tools stay tracked until here.
+            if interruptingSteer != nil { handler.resetTurnState(for: session) }
             return nil
         }
 
@@ -1076,12 +1081,19 @@ extension ClaudeAgentModeCoordinator {
         return isCurrent()
     }
 
+    /// Whether an approval the sender had not seen is waiting, on screen or still in the event stream.
+    private func hasApproval(newerThan steering: AgentTabSession.ClaudeSteeringInstruction?, session: AgentTabSession) -> Bool {
+        guard let seen = steering?.approvalsWhenQueued else { return false }
+        let arriving = controllerListeners[session.tabID]?.pendingApprovalIDs ?? []
+        return !seen.isSuperset(of: session.pendingApprovals.map(\.requestID) + arriving.map(AgentApprovalRequestID.claudeControl))
+    }
+
     private func interruptClaudeTurnIfNeeded(
         session: AgentTabSession,
         intent: ClaudeNativeSessionIntent,
         controller: any NativeAgentRuntimeControlling,
         handler: ClaudeAgentToolTrackingHandler,
-        yieldsToCooperativeSteering: Bool
+        steering: AgentTabSession.ClaudeSteeringInstruction?
     ) async -> Bool {
         let listener = controllerListeners[session.tabID]
         let installation = listener?.installationWitness
@@ -1115,12 +1127,14 @@ extension ClaudeAgentModeCoordinator {
 
         // Claude reports support only once its turn has begun, so ask it again before cancelling
         // anything: its report may still be waiting in the event stream.
-        if yieldsToCooperativeSteering, await controller.supportsCooperativeSteering {
+        if steering != nil, await controller.supportsCooperativeSteering {
             if ownsInterrupt() {
                 session.claudeCooperativeSteeringControllerID = ObjectIdentifier(controller as AnyObject)
             }
             return false
         }
+        // A message must never cancel an approval that appeared after it was typed.
+        guard !hasApproval(newerThan: steering, session: session) else { return false }
 
         guard await Self.cancelApprovalsForInterrupt(
             session: session,
@@ -1128,7 +1142,7 @@ extension ClaudeAgentModeCoordinator {
             isCurrent: ownsInterrupt,
             changed: { hostCapabilities.requestUIRefresh(session, true) },
             cancel: { await controller.respondToPermissionRequest(id: $0, decision: .cancel) }
-        ) else { return false }
+        ), !hasApproval(newerThan: steering, session: session) else { return false }
         let interruptOutcome = await controller.interruptTurn(reason: "interrupt")
         switch interruptOutcome {
         case .acknowledged, .noTurnInFlight:

@@ -655,7 +655,8 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
 
     private func syncPendingApproval() {
         let head = pendingApprovals.first
-        guard pendingApproval != head else { return }
+        // A held steer can be waiting for one that is not at the front.
+        guard pendingApproval != head else { return noteMonitorObservationInputsChanged() }
         pendingApproval = head
     }
 
@@ -985,6 +986,8 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
         /// The Claude runner attempt this steering message was queued against.
         package let targetRunAttemptID: UUID?
         package fileprivate(set) var deliveryMode: ClaudeSteeringDeliveryMode
+        /// Approvals on screen when this was typed: the only ones it may cancel. Nil sets no limit.
+        package var approvalsWhenQueued: Set<AgentApprovalRequestID>?
         /// The text we actually send to the provider (may include workflow wrapping, etc.)
         package let providerText: String
         package let attachments: [AgentFileAttachment]

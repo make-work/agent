@@ -531,6 +531,7 @@ final class AgentSessionRunStartRuntime {
             runtimeInputAdmission: inputAdmission
         )
         steering.peerOrigin = session.peerOrigin(ofRow: userItem.id)
+        steering.approvalsWhenQueued = Set(session.pendingApprovals.map(\.requestID))
         session.pendingClaudeSteeringInstructions.append(steering)
         session.settleLocalComposerOrigin(localComposerCandidate, disposition: .retained)
         accepted?()

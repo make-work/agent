@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 import RepoPromptACPProviders
 import RepoPromptAgentProviderContracts
@@ -956,7 +957,7 @@ final class AgentModeRunService {
                 let cooperativeSteering = ClaudeAgentModeCoordinator.CooperativeSteeringContext(steering, attemptID: runAttemptID)
                 steeringDebugLog("[AgentRunSteeringWake] Claude flush sending native \(cooperativeSteering != nil ? "cooperative" : "interrupt") id=\(steering.id) tab=\(tabID) runID=\(runID) attempt=\(runAttemptID)")
                 var inputWasAttempted = false
-                var becameCooperative = false
+                var didYield = false
                 let sendOutcome = await dependencies.claudeCoordinator.sendClaudeNativeMessage(
                     session: session,
                     text: augmentedSteeringText.text,
@@ -966,7 +967,8 @@ final class AgentModeRunService {
                     // here would strand the runner, so steering fails closed if the route is lost.
                     allowsCatalogRouteControllerRecovery: false,
                     cooperativeSteering: cooperativeSteering,
-                    steeringBecameCooperative: cooperativeSteering == nil ? { becameCooperative = true } : nil,
+                    interruptingSteer: cooperativeSteering == nil ? steering : nil,
+                    steerDidYield: { didYield = true },
                     inputAttemptChanged: { inputWasAttempted = $0 },
                     providerLaunchInput: augmentedSteeringText.providerLaunchInput,
                     inputResourcesAreCurrent: {
@@ -988,13 +990,22 @@ final class AgentModeRunService {
                     }
                     self.restoreClaudeSteeringDrafts([steering], session: session, strategy: .prependAlways)
                 }
-                // Nothing was interrupted or written. Put it back first; the next pass sends it cooperatively.
-                if becameCooperative, ownsFlush(),
+                // Nothing was interrupted or written. Put it back first; the next pass sends it, cooperatively
+                // if Claude now supports that, otherwise once every approval newer than it is settled.
+                if didYield, ownsFlush(),
                    isCurrentClaudeSteeringAttempt(session: session, runID: runID, runAttemptID: runAttemptID)
                 {
                     session.pendingClaudeSteeringInstructions.insert(steering, at: 0)
                     if let dequeuedUserInputTokens {
                         session.pendingNonCodexUserInputTokenQueue.insert(dequeuedUserInputTokens, at: 0)
+                    }
+                    while ownsFlush(), isCurrentClaudeSteeringAttempt(session: session, runID: runID, runAttemptID: runAttemptID),
+                          !session.supportsClaudeCooperativeSteeringForCurrentController,
+                          session.pendingApprovals.contains(where: { steering.approvalsWhenQueued?.contains($0.requestID) == false })
+                    {
+                        for await _ in session.monitorReadinessChangePublisher.values {
+                            break
+                        }
                     }
                     continue
                 }
