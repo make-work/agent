@@ -631,6 +631,8 @@ final class AppDeepLinkRouter {
             }
             // The tab switch starts in this same turn, so the previous chat's composer gets no input in between.
             raise(window)
+            vm.tabIDsOpeningFromLink.insert(tabID)
+            defer { vm.tabIDsOpeningFromLink.remove(tabID) }
             if window.promptManager.activeComposeTabID != tabID {
                 await window.promptManager.switchComposeTab(tabID, trace: trace)
             }
@@ -780,6 +782,10 @@ final class AppDeepLinkRouter {
               AgentSessionCarrierResolver.capture(windows: open, sessionIDs: [sessionID], includeRuntimeOwners: true)
               .agrees(sessionID: sessionID, workspaceID: workspaceID),
               !AgentSessionDeletionRegistry.shared.isDeletionInProgress(sessionID: sessionID) else { return nil }
+        if vm.preparedSessionRuntimes?.hasPreparedRuntime(sessionID) == true {
+            // The live chat must belong to this tab. Otherwise the slower routes check its saved file.
+            return AgentWindowSessionProjection.canPresent(vm, tabID: tabID, expectedSessionID: sessionID) ? (window, tabID) : nil
+        }
         if let session = vm.sessions[tabID] {
             // Only the slower routes retry an interrupted load.
             guard session.activeAgentSessionID == sessionID, !session.hasLoadedPersistedState, !session.bindingTransitionInProgress,

@@ -888,6 +888,15 @@ extension AgentModeViewModel {
             #if DEBUG
                 logPerform(outcome: "error", error: error)
             #endif
+        case let .payload(payload) where tabIDsOpeningFromLink.contains(session.tabID)
+            && (payload.persistedSession.composeTabID ?? session.tabID != session.tabID
+                || payload.persistedSession.workspaceID ?? workspace.id != workspace.id):
+            // The saved chat belongs to another tab or project. Refuse it before applying any content.
+            guard AgentSessionHydrationRuntime.settleTerminal(hydration, reason: .loadFailed) else { return }
+            settlePersistedLoadAttempt(attempt, exit: .loadFailed)
+            #if DEBUG
+                logPerform(outcome: "linkedTabMismatch")
+            #endif
         case let .payload(payload):
             guard !session.hasLoadedPersistedState else {
                 Self.logCodexDebug("[AgentModeVM][PersistedLoad] skip already loaded tab=\(session.tabID)")

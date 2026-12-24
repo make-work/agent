@@ -1217,8 +1217,9 @@ import XCTest
             let saved = ComposeTabState(name: "Saved", activeAgentSessionID: UUID())
             let missing = ComposeTabState(name: "Missing", activeAgentSessionID: UUID())
             let shared = ComposeTabState(name: "Open in two windows", activeAgentSessionID: UUID())
+            let conflicting = ComposeTabState(name: "Names another tab's chat", activeAgentSessionID: UUID())
             var workspace = Fixture.model(id: Fixture.requestedID, name: "Unloaded chats")
-            workspace.composeTabs = [selected, saved, missing, shared]
+            workspace.composeTabs = [selected, saved, missing, shared, conflicting]
             workspace.activeComposeTabID = selected.id
             try await Fixture.run(seeds: [Fixture.model(id: Fixture.defaultID, name: "Default", isSystem: true), workspace]) { f in
                 let window = f.makeWindow()
@@ -1227,9 +1228,10 @@ import XCTest
                 await manager.awaitInitialized()
                 try await f.awaitCaughtUpWithCatalogBaseline(window)
                 let model = try XCTUnwrap(manager.workspace(withID: workspace.id))
-                for tab in [selected, saved, shared] {
+                for tab in [selected, saved, shared, conflicting] {
                     _ = try await AgentSessionDataService.shared.saveAgentSession(AgentSession(
-                        id: XCTUnwrap(tab.activeAgentSessionID), workspaceID: model.id, composeTabID: tab.id, name: tab.name,
+                        id: XCTUnwrap(tab.activeAgentSessionID), workspaceID: model.id,
+                        composeTabID: tab.id == conflicting.id ? shared.id : tab.id, name: tab.name,
                         items: [AgentChatItemPersist(from: .user("Saved message", sequenceIndex: 0))]
                     ), for: model)
                 }
@@ -1303,6 +1305,17 @@ import XCTest
                 XCTAssertEqual(manager.pendingWorkspaceSwitchBlockedNotice?.title, "Couldn\u{2019}t Open Chat")
                 manager.setPendingWorkspaceSwitchBlockedNotice(nil)
 
+                fronts = native.fronts
+                try await open(conflicting)
+                XCTAssertEqual(native.fronts, fronts + 1)
+                XCTAssertEqual(window.promptManager.activeComposeTabID, conflicting.id)
+                XCTAssertEqual(manager.pendingWorkspaceSwitchBlockedNotice?.title, "Couldn\u{2019}t Open Chat")
+                XCTAssertEqual(vm.sessions[conflicting.id]?.items.count, 0, "A chat saved for another tab must not be applied here")
+                XCTAssertNotEqual(vm.sessions[conflicting.id]?.permitsBoundOperationAndSave, true)
+                XCTAssertTrue(vm.activeTranscriptPresentation.visibleRows.isEmpty)
+                XCTAssertTrue(vm.activeTranscriptPresentation.workingRows.isEmpty)
+                manager.setPendingWorkspaceSwitchBlockedNotice(nil)
+
                 // With two matching windows, a workspace link still picks one by its usual rules.
                 guard !namesTab else { return }
                 let second = f.makeWindow()
@@ -1316,7 +1329,7 @@ import XCTest
                 fronts = native.fronts
                 try await open(shared)
                 XCTAssertEqual(native.fronts, fronts, "A link that fits two windows must not pick one")
-                XCTAssertEqual(window.promptManager.activeComposeTabID, missing.id)
+                XCTAssertEqual(window.promptManager.activeComposeTabID, conflicting.id)
                 XCTAssertNil(manager.pendingWorkspaceSwitchBlockedNotice)
             }
         }
