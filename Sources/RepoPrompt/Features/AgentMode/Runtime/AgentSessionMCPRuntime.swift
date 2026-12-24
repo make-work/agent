@@ -641,6 +641,11 @@ final class AgentSessionMCPRuntime {
         canonicalTerminalState: AgentSessionRunState?, canonicalProviderRunID: UUID?,
         canonicalFailureReason: AgentRunMCPSnapshot.FailureReason?, mayClearStaleMasks: Bool
     ) -> AgentRunMCPSnapshot {
+        // Every output of a running chat can ask for a snapshot, so its preview may trail by one
+        // refresh. Any other snapshot reports the current transcript.
+        if canonicalTerminalState == nil, session.runState != .running {
+            scope?.observation.catchUpDerivedTranscriptIfNeeded(for: session, reason: .liveMutation)
+        }
         let interaction = canonicalTerminalState == nil ? mcpPendingInteraction(for: session) : nil
         let status: AgentRunMCPSnapshot.Status = {
             if let canonicalTerminalState {

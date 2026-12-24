@@ -147,6 +147,7 @@ extension AgentModeViewModel {
         guard mcpResidentTargetIsCurrent(target), target.session.permitsBoundOperationAndSave else {
             throw MCPError.invalidParams("Live status is not ready for this session binding. Retry agent_run.poll.")
         }
+        runtimeSessionStore.observation.catchUpDerivedTranscriptIfNeeded(for: target.session, reason: .liveMutation)
         return Self.mcpResidentStatusSnapshot(
             target.session, sessionID: target.endpoint.sessionID,
             title: workspaceManager?.composeTabName(with: target.session.tabID) ?? "Agent Session"
@@ -155,6 +156,7 @@ extension AgentModeViewModel {
 
     /// Sanitized value-only snapshot. The exact owner is authorized by the calling surface;
     /// source text and protected interaction payloads are never projected here.
+    /// Callers catch up first, because an idle chat's status comes from its last turn.
     static func mcpResidentStatusSnapshot(_ session: AgentTabSession, sessionID: UUID, title: String) -> AgentRunMCPSnapshot {
         let state = Self.statusProjection(for: session).status
         let status: AgentRunMCPSnapshot.Status = if state == .awaitingUser {

@@ -1339,7 +1339,8 @@ extension AgentModeViewModel {
         runtimeSessionStore.observation.catchUpDerivedTranscriptIfNeeded(
             for: session, reason: reason,
             validateProjectionIntegrity: validateProjectionIntegrity,
-            publishPresentation: publishActivePresentation
+            publishPresentation: publishActivePresentation,
+            keepsAppliedWhileRebuilding: !validateProjectionIntegrity
         )
     }
 

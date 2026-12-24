@@ -158,21 +158,134 @@
             f.session.appendItem(.user("Question"))
             await settle(f.session)
             let shown = f.session.transcript
+            func updateScreen() {
+                XCTAssertFalse(f.scope.observation.catchUpDerivedTranscriptIfNeeded(
+                    for: f.session, reason: .liveMutation, keepsAppliedWhileRebuilding: true
+                ))
+                XCTAssertEqual(f.gate.mainThreadBuilds, 0, "A screen update must not build")
+                XCTAssertEqual(f.session.transcript, shown)
+            }
 
             let started = f.gate.holdNextBuild()
             f.session.appendItem(.assistant("Answer"))
+            updateScreen() // The rebuild is scheduled, but has not taken its first step.
             await fulfillment(of: [started], timeout: 10)
-            XCTAssertFalse(f.scope.observation.catchUpDerivedTranscriptIfNeeded(for: f.session, reason: .liveMutation))
-            XCTAssertEqual(f.gate.mainThreadBuilds, 0, "A screen update must not build")
-            XCTAssertEqual(f.session.transcript, shown)
-
-            XCTAssertTrue(f.scope.observation.catchUpDerivedTranscriptIfNeeded(
-                for: f.session, reason: .liveMutation, validateProjectionIntegrity: true
-            ), "Opening the chat still builds at once")
-            XCTAssertEqual(f.gate.mainThreadBuilds, 1)
-            XCTAssertNotEqual(f.session.transcript, shown)
+            updateScreen()
             f.gate.release()
             await settle(f.session)
+            XCTAssertNotEqual(f.session.transcript, shown)
+        }
+
+        /// Handing over a chat and starting a routine check-in both need its finished last turn.
+        func testOtherReadersDuringRebuildGetTheCurrentTranscript() async throws {
+            let f = makeFixture()
+            f.session.hasLoadedPersistedState = true
+            f.session.appendItem(.user("Question"))
+            await settle(f.session)
+
+            let started = f.gate.holdNextBuild()
+            let answer = AgentChatItem.assistant("Answer")
+            f.session.appendItem(answer)
+            f.session.runState = .completed
+            await fulfillment(of: [started], timeout: 10)
+            let rebuild = try XCTUnwrap(f.session.derivedTranscriptRefreshTask)
+            XCTAssertFalse(AgentTranscriptIO.isValidHandoffExportCutoffRowID(answer.id, in: f.session.transcript))
+
+            XCTAssertTrue(f.scope.observation.catchUpDerivedTranscriptIfNeeded(for: f.session, reason: .liveMutation))
+            XCTAssertTrue(AgentTranscriptIO.isValidHandoffExportCutoffRowID(answer.id, in: f.session.transcript))
+            let owner = f.session.beginRunAttempt(source: "test-check-in")
+            XCTAssertNotNil(f.session.quietLedger.baseline(owner: owner), "The check-in can be hidden")
+
+            let current = f.session.transcript
+            f.gate.release()
+            await rebuild.value
+            XCTAssertEqual(f.session.transcript, current, "The late result is ignored")
+        }
+
+        func testSavingTheVisibleChatDuringRebuildReplacesIt() async throws {
+            let f = makeFixture()
+            let request = AgentChatItem.user("Question")
+            let answer = AgentChatItem.assistant("Answer")
+            f.session.appendItem(request)
+            await settle(f.session)
+            let buildsBefore = f.gate.backgroundBuilds
+
+            let started = f.gate.holdNextBuild()
+            f.session.appendItem(answer)
+            await fulfillment(of: [started], timeout: 10)
+            let rebuild = try XCTUnwrap(f.session.derivedTranscriptRefreshTask)
+            var publications = 0
+            let save = AgentSessionTranscriptRefreshRuntime.prepareSave(
+                for: f.session, isActiveOwnedForSave: true,
+                perfRecorder: NoopAgentModePerfRecorder(), diagnosticPresentationID: "none",
+                didRefreshDerivedState: { _ in publications += 1 }
+            )
+            XCTAssertNil(f.session.derivedTranscriptRefreshTask)
+            XCTAssertEqual(publications, 1, "The save publishes in place of the rebuild")
+
+            f.gate.release()
+            await rebuild.value
+            XCTAssertNil(f.session.derivedTranscriptRefreshTask, "The late result must not start another rebuild")
+            XCTAssertEqual(f.gate.backgroundBuilds, buildsBefore + 1)
+            append([request, answer], to: f.twin)
+            rebuildDirectly(f.twin)
+            XCTAssertEqual(save.snapshot.transcript, f.twin.transcript)
+            assertMatchesTwin(f)
+        }
+
+        func testSecondDroppedResultInARowRebuildsDirectly() async {
+            let f = makeFixture()
+            let request = AgentChatItem.user("Question")
+            let output = AgentChatItem.assistant("Answer")
+            for chat in [f.session, f.twin] {
+                startRun(chat)
+                chat.appendItem(request)
+            }
+            await settle(f.session)
+            let buildsBefore = f.gate.backgroundBuilds
+
+            let started = f.gate.holdNextBuild()
+            f.session.appendItem(output)
+            await fulfillment(of: [started], timeout: 10)
+            f.session.runState = .waitingForUser
+            let retried = f.gate.holdNextBuild()
+            f.gate.release()
+            await fulfillment(of: [retried], timeout: 10)
+            f.session.runState = .running
+            f.gate.release()
+            await settle(f.session)
+            XCTAssertEqual(f.gate.backgroundBuilds, buildsBefore + 2)
+            XCTAssertEqual(f.gate.mainThreadBuilds, 1, "Steady changes cannot postpone the transcript forever")
+
+            f.twin.appendItem(output)
+            rebuildDirectly(f.twin)
+            assertMatchesTwin(f)
+        }
+
+        /// The copied change covers two turns, but the newer output only the last one. The first
+        /// turn's tool result must still be trimmed.
+        func testNewerOutputAfterAUserMessageOnlyPostponesTrimming() async {
+            let f = makeFixture()
+            let items = [AgentChatItem.user("Question")] + toolItems(0) + [.assistant("Answer"), .user("Next question")]
+            let newer = AgentChatItem.assistant("Next answer")
+            startRun(f.session)
+            startRun(f.twin)
+
+            let started = f.gate.holdNextBuild()
+            append(items, to: f.session)
+            func toolResult(_ chat: AgentTabSession) -> String? {
+                chat.items.first { $0.kind == .toolResult }?.toolResultJSON
+            }
+            let resultBefore = toolResult(f.session)
+            await fulfillment(of: [started], timeout: 10)
+            f.session.appendItem(newer)
+            f.gate.release()
+            await settle(f.session)
+
+            append(items + [newer], to: f.twin)
+            rebuildDirectly(f.twin)
+            XCTAssertNotEqual(toolResult(f.twin), resultBefore, "precondition: the direct rebuild trims the result")
+            assertMatchesTwin(f)
         }
 
         func testTurnEndingDuringRebuildSavesEverythingAndIgnoresTheLateResult() async throws {

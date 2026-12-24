@@ -120,7 +120,7 @@ package final class AgentSessionObservationRuntime {
         var changes: AgentPendingSourceItemsMutationSummary?
     }
 
-    /// One entry per chat whose transcript is being rebuilt, or is about to be rebuilt again.
+    /// One entry per chat whose transcript is being built in the background.
     private var runningRebuilds: [ObjectIdentifier: RunningRebuild] = [:]
 
     package init(scope: AgentSessionRuntimeStore.Scope) {
@@ -213,12 +213,16 @@ package final class AgentSessionObservationRuntime {
         }
     }
 
+    /// Makes the transcript current before it returns. Only screen updates may set
+    /// `keepsAppliedWhileRebuilding`: they show the last applied transcript while a rebuild is on
+    /// its way, and applying its result publishes the new one.
     @discardableResult
     package func catchUpDerivedTranscriptIfNeeded(
         for session: AgentTabSession,
         reason: AgentDerivedTranscriptRefreshReason,
         validateProjectionIntegrity: Bool = false,
-        publishPresentation: Bool = true
+        publishPresentation: Bool = true,
+        keepsAppliedWhileRebuilding: Bool = false
     ) -> Bool {
         guard canSynchronizeDerivedTranscript(for: session) else { return false }
         guard !session.items.isEmpty || !session.transcript.turns.isEmpty else { return false }
@@ -226,18 +230,11 @@ package final class AgentSessionObservationRuntime {
         let canReuse = AgentSessionTranscriptRefreshRuntime.canReuseDerivedTranscriptForSave(for: session, projectionProtection: protection)
         let projectionLooksStale = validateProjectionIntegrity && canReuse && derivedTranscriptProjectionLooksStale(for: session)
         guard !canReuse || projectionLooksStale else { return false }
-        // Opening a chat checks integrity and ending a turn does not publish. Both need the result
-        // now. Other screen updates keep the last applied transcript while a rebuild is running;
-        // applying its result publishes the new one.
-        let needsResultNow = validateProjectionIntegrity || !publishPresentation
-        if !needsResultNow, session.derivedTranscriptRefreshTask != nil,
-           runningRebuilds[ObjectIdentifier(session)] != nil
+        if keepsAppliedWhileRebuilding, session.derivedTranscriptRefreshTask != nil,
+           !session.pendingDerivedTranscriptRefreshUsesLiveOutputDelay
         {
             return false
         }
-        session.derivedTranscriptRefreshGeneration &+= 1
-        session.derivedTranscriptRefreshTask?.cancel()
-        session.derivedTranscriptRefreshTask = nil
         let scheduledReason = session.pendingDerivedTranscriptRefreshReason ?? reason
         session.pendingDerivedTranscriptRefreshReason = nil
         AgentSessionTranscriptRefreshRuntime.refreshDerivedTranscriptState(for: session, reason: scheduledReason)
@@ -278,26 +275,7 @@ package final class AgentSessionObservationRuntime {
               !session.items.isEmpty || !session.transcript.turns.isEmpty,
               !scope.presentation.isActivelyPresenting(session),
               scope.presentation.hasTranscriptObserver(for: session) else { return }
-        session.pendingDerivedTranscriptRefreshReason = .liveMutation
-        session.derivedTranscriptRefreshGeneration &+= 1
-        let scheduledGeneration = session.derivedTranscriptRefreshGeneration
-        session.derivedTranscriptRefreshTask?.cancel()
-        session.pendingDerivedTranscriptRefreshUsesLiveOutputDelay = false
-        session.derivedTranscriptRefreshTask = Task { [self, scope, session] in
-            defer {
-                if session.derivedTranscriptRefreshGeneration == scheduledGeneration {
-                    session.derivedTranscriptRefreshTask = nil
-                }
-            }
-            guard !Task.isCancelled else { return }
-            guard scope.sessions[session.tabID] === session, !scope.hasReleasedWriterClaims else { return }
-            guard session.derivedTranscriptRefreshGeneration == scheduledGeneration else { return }
-            guard !session.terminalCommitInProgress, session.derivedTranscriptSyncState == nil else { return }
-            let scheduledReason = session.pendingDerivedTranscriptRefreshReason ?? .liveMutation
-            session.pendingDerivedTranscriptRefreshReason = nil
-            session.derivedTranscriptRefreshTask = nil
-            refreshDerivedTranscriptState(for: session, reason: scheduledReason)
-        }
+        startRefreshTask(for: session, owner: scope, delayed: false)
     }
 
     private func scheduleDerivedTranscriptRefresh(
@@ -377,7 +355,7 @@ package final class AgentSessionObservationRuntime {
     }
 
     /// Only coalesce background updates behind a delay while the current provider run is streaming.
-    /// Idle consumers such as routine check-ins should not wait for a completed turn.
+    /// A completed turn is refreshed without a delay; readers that need it at once catch up first.
     private func delaysForBackground(_ session: AgentTabSession, owner: AgentSessionRuntimeStore.Scope) -> Bool {
         session.runState == .running
             && session.activeRunOwnership.map { session.isCurrentRunAttemptForCurrentBinding($0) } == true
@@ -388,7 +366,8 @@ package final class AgentSessionObservationRuntime {
     private func startRefreshTask(
         for session: AgentTabSession,
         owner: AgentSessionRuntimeStore.Scope,
-        delayed: Bool
+        delayed: Bool,
+        isRetry: Bool = false
     ) {
         session.pendingDerivedTranscriptRefreshReason = .liveMutation
         session.derivedTranscriptRefreshGeneration &+= 1
@@ -404,7 +383,7 @@ package final class AgentSessionObservationRuntime {
             if delayed {
                 try? await Task.sleep(nanoseconds: 200_000_000)
             }
-            await rebuildInBackground(session, owner: owner, generation: generation)
+            await rebuildInBackground(session, owner: owner, generation: generation, isRetry: isRetry)
         }
     }
 
@@ -413,7 +392,8 @@ package final class AgentSessionObservationRuntime {
     private func rebuildInBackground(
         _ session: AgentTabSession,
         owner: AgentSessionRuntimeStore.Scope,
-        generation: UInt64
+        generation: UInt64,
+        isRetry: Bool
     ) async {
         typealias Refresh = AgentSessionTranscriptRefreshRuntime
         let key = ObjectIdentifier(session)
@@ -424,44 +404,42 @@ package final class AgentSessionObservationRuntime {
         func finish(_ build: Task<Refresh.RebuildOutput, Never>) {
             if runningRebuilds[key]?.build == build { runningRebuilds[key] = nil }
         }
+        guard isCurrent() else { return }
+        session.pendingDerivedTranscriptRefreshUsesLiveOutputDelay = false
         // A replaced rebuild cannot stop early. Wait for it, so that a chat never has two.
         if let replaced = runningRebuilds[key]?.build {
             _ = await replaced.value
             finish(replaced)
+            guard isCurrent() else { return }
         }
-        guard isCurrent() else { return }
-        session.pendingDerivedTranscriptRefreshUsesLiveOutputDelay = false
         let input = Refresh.copyRebuildInput(for: session, reason: .liveMutation)
         let build = Task.detached(priority: .userInitiated) { Refresh.buildTranscript(from: input) }
         runningRebuilds[key] = RunningRebuild(build: build)
         let output = await build.value
-        guard isCurrent() else {
-            finish(build)
-            return
-        }
-
         let changes = runningRebuilds[key]?.changes
+        finish(build)
+        guard isCurrent() else { return }
         session.derivedTranscriptRefreshTask = nil
         guard Refresh.canApplyRebuild(from: input, newerOutput: changes, to: session) else {
             // Drop the result. A structural change makes the next rebuild a full one.
             session.pendingSourceItemsMutationSummary = .adding(.structural, to: session.pendingSourceItemsMutationSummary)
-            startRefreshTask(for: session, owner: owner, delayed: false)
+            if isRetry {
+                // Steady scrolling, for example, could make every background result late.
+                refreshDerivedTranscriptState(for: session, reason: .liveMutation)
+            } else {
+                startRefreshTask(for: session, owner: owner, delayed: false, isRetry: true)
+            }
             return
         }
         if changes != nil, output.movesTurnsOutOfFullDetail {
             // Those turns' items must be trimmed in the same step, which newer output prevents.
             // Rebuild directly, because steady output could make every background result late.
-            finish(build)
             refreshDerivedTranscriptState(for: session, reason: .liveMutation)
             return
         }
         Refresh.applyRebuild(output, from: input, newerOutput: changes, to: session)
         if changes != nil {
-            let delayed = delaysForBackground(session, owner: owner)
-            if delayed { finish(build) }
-            startRefreshTask(for: session, owner: owner, delayed: delayed)
-        } else {
-            finish(build)
+            startRefreshTask(for: session, owner: owner, delayed: delaysForBackground(session, owner: owner))
         }
         owner.presentation.derivedTranscriptChanged(session)
     }

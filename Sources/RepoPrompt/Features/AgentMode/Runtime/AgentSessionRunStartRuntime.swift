@@ -465,6 +465,10 @@ final class AgentSessionRunStartRuntime {
             return refuseClaudeStart()
         }
         AgentSessionProviderInputRuntime.recordTaggedFileFailures(taggedFileFailures, session: session, scope: owner)
+        if directStartOptions.periodicWakeID != nil || directStartOptions.laneUpdateWakeID != nil {
+            // Hiding a quiet check-in needs the finished turn before it as the baseline.
+            owner.observation.catchUpDerivedTranscriptIfNeeded(for: session, reason: .liveMutation)
+        }
         candidateTransferred = true
         claudeEventsTransferred = true
         let wasActiveBeforeStart = session.runState.isActive

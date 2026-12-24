@@ -109,6 +109,12 @@ package enum AgentSessionTranscriptRefreshRuntime {
                 sourceItems: workingItemsSnapshot,
                 to: session
             )
+            // This build covers what a scheduled or running refresh would, so publish it in its place.
+            let replacesRefresh = session.derivedTranscriptRefreshTask != nil
+            retireScheduledRefresh(for: session)
+            session.pendingSourceItemsMutationSummary = nil
+            session.pendingDerivedTranscriptRefreshReason = nil
+            if replacesRefresh { didRefreshDerivedState(session) }
             builtPresentation = appliedPresentation
             persistableSnapshot = AgentPersistableTranscriptSnapshot(
                 transcript: appliedPresentation.transcript,
@@ -190,9 +196,14 @@ package enum AgentSessionTranscriptRefreshRuntime {
         session.derivedTranscriptSyncState = AgentSessionTranscriptRuntime.syncState(for: session, projectionProtection: projectionProtection)
     }
 
+    private static func retireScheduledRefresh(for session: AgentTabSession) {
+        session.derivedTranscriptRefreshGeneration &+= 1
+        session.derivedTranscriptRefreshTask?.cancel()
+        session.derivedTranscriptRefreshTask = nil
+    }
+
     /// Everything one rebuild reads, copied on the main actor.
-    /// The unchecked conformance is safe because every stored value is an immutable copy.
-    struct RebuildInput: @unchecked Sendable {
+    struct RebuildInput: Sendable {
         let tabID: UUID
         let reason: AgentDerivedTranscriptRefreshReason
         let items: [AgentChatItem]
@@ -219,8 +230,7 @@ package enum AgentSessionTranscriptRefreshRuntime {
         let signpost: EditFlowPerf.IntervalState
     }
 
-    /// Immutable, like its input.
-    struct RebuildOutput: @unchecked Sendable {
+    struct RebuildOutput: Sendable {
         let presentation: AgentBuiltTranscriptPresentation
         let fullDetailTurnEnvelopeChanged: Bool
         let containsExcludedLegacyItems: Bool
@@ -235,9 +245,7 @@ package enum AgentSessionTranscriptRefreshRuntime {
         for session: AgentTabSession,
         reason: AgentDerivedTranscriptRefreshReason = .manualRefresh
     ) {
-        session.derivedTranscriptRefreshGeneration &+= 1
-        session.derivedTranscriptRefreshTask?.cancel()
-        session.derivedTranscriptRefreshTask = nil
+        retireScheduledRefresh(for: session)
         let input = copyRebuildInput(for: session, reason: reason)
         applyRebuild(buildTranscript(from: input), from: input, newerOutput: nil, to: session)
     }
@@ -577,8 +585,9 @@ package enum AgentSessionTranscriptRefreshRuntime {
         guard let newerOutput else { return true }
         // Turn caches do not record quiet certificates, so an old result could keep hiding a row
         // that has since lost its certificate.
+        let firstChanged = newerOutput.earliestChangedIndex
         return session.items.count >= input.items.count
-            && zip(input.items, session.items).dropFirst(newerOutput.earliestChangedIndex)
+            && zip(input.items.dropFirst(firstChanged), session.items.dropFirst(firstChanged))
             .allSatisfy { $0.quietCheckInWakeID == $1.quietCheckInWakeID }
     }
 
@@ -594,11 +603,14 @@ package enum AgentSessionTranscriptRefreshRuntime {
         let fullDetailTurnEnvelopeChanged = output.fullDetailTurnEnvelopeChanged
         let containsExcludedLegacyItems = output.containsExcludedLegacyItems
         var remainingChanges = newerOutput
-        if builtPresentation.sanitizedActivityCount > 0,
-           let covered = pendingMutationSummary, covered.allowsIncrementalFinalTurnRebuild
-        {
+        if builtPresentation.sanitizedActivityCount > 0 {
             // Newer output postpones trimming these tool results, so the next rebuild visits them again.
-            remainingChanges?.merge(.metadataRange(covered.earliestChangedIndex ... covered.latestChangedIndex))
+            let visited: ClosedRange<Int> = if let covered = pendingMutationSummary, covered.allowsIncrementalFinalTurnRebuild {
+                covered.earliestChangedIndex ... covered.latestChangedIndex
+            } else {
+                0 ... max(0, workingItemsSnapshot.count - 1)
+            }
+            remainingChanges?.merge(.metadataRange(visited))
         }
         session.pendingSourceItemsMutationSummary = remainingChanges
         session.pendingDerivedTranscriptRefreshReason = remainingChanges == nil ? nil : .liveMutation

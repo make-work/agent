@@ -128,6 +128,7 @@ extension AgentModeViewModel {
         for session: TabSession,
         upToItemID: UUID?
     ) -> AgentTranscript? {
+        runtimeSessionStore.observation.catchUpDerivedTranscriptIfNeeded(for: session, reason: .liveMutation)
         let hasStructuredTranscript = !session.transcript.turns.isEmpty
 
         if let upToItemID {

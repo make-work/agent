@@ -372,6 +372,7 @@ extension AgentRunMCPToolService {
             hasOutboundLinks: hasLinks,
             props: writer.scope.presentation.monitorProps(for: endpoint)
         )
+        writer.scope.observation.catchUpDerivedTranscriptIfNeeded(for: session, reason: .liveMutation)
         let snapshot = AgentModeViewModel.mcpResidentStatusSnapshot(
             session,
             sessionID: sessionID,
@@ -486,6 +487,7 @@ extension AgentRunMCPToolService {
             guard isCurrent() else {
                 throw MCPError.invalidParams(AgentModeViewModel.mcpResidentUnconfirmedError)
             }
+            writer.scope.observation.catchUpDerivedTranscriptIfNeeded(for: session, reason: .liveMutation)
             let snapshot = AgentModeViewModel.mcpResidentStatusSnapshot(
                 session,
                 sessionID: sessionID,
