@@ -124,8 +124,8 @@ package final class AgentSessionDraftRuntime {
                     && session.persistentSessionBindingIdentity == fence.binding
             },
             takeLocalDrafts: { [self] in takeLocalDrafts($1, for: $0) },
-            restoreRouteRefusedUnsentTurn: { [self] session, userItemID, message in
-                _ = restoreRouteRefusedUnsentTurn(session: session, userItemID: userItemID, message: message)
+            restoreRouteRefusedUnsentTurn: { [self] session, userItemID, message, context in
+                _ = restoreRouteRefusedUnsentTurn(session: session, userItemID: userItemID, message: message, context: context)
             }
         )
     }
@@ -316,7 +316,9 @@ package final class AgentSessionDraftRuntime {
 
     /// A recycled tab ID cannot redirect the originating runner's refusal into a successor.
     @discardableResult
-    package func restoreRouteRefusedUnsentTurn(session: AgentTabSession, userItemID: UUID, message: String) -> Bool {
+    package func restoreRouteRefusedUnsentTurn(
+        session: AgentTabSession, userItemID: UUID, message: String, context: AgentRefusedOpeningContext = .init()
+    ) -> Bool {
         guard let scope, scope.sessions[session.tabID] === session,
               let index = session.items.firstIndex(where: { $0.id == userItemID })
         else { return false }
@@ -324,11 +326,14 @@ package final class AgentSessionDraftRuntime {
         guard item.kind == .user,
               session.items[(index + 1)...].allSatisfy({ $0.kind == .error }),
               !item.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-              item.workflow == nil, !item.hasNonLocalProvenance,
-              session.draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-              session.pendingFileAttachments.isEmpty, session.pendingTaggedFileAttachments.isEmpty,
-              !session.hasDraftIntake
+              item.workflow == nil, !item.hasNonLocalProvenance
         else { return false }
+        if context.peer == nil {
+            guard session.draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                  session.pendingFileAttachments.isEmpty, session.pendingTaggedFileAttachments.isEmpty,
+                  !session.hasDraftIntake
+            else { return false }
+        }
         guard session.removeItem(at: index) != nil else { return false }
         session.pendingTurnRuntimeAnchors.removeAll { $0.userItemID == userItemID }
         session.isDirty = true
@@ -337,7 +342,9 @@ package final class AgentSessionDraftRuntime {
         ) {
             scope.presentation.bindingChanged(session)
         }
-        restore(tabID: session.tabID, text: item.text, message: message, strategy: .prependAlways)
+        for text in takeLocalDrafts([(draft: item.text, peer: context.peer)], for: session) {
+            restore(tabID: session.tabID, text: text, message: message, strategy: .prependAlways)
+        }
         scope.presentation.requestUIRefresh(for: session, urgent: true)
         scope.persistence.scheduleSave(for: session)
         return true

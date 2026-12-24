@@ -5409,6 +5409,58 @@ final class AgentSessionLinkNativeAndHeadlessPromptAdapterTests: XCTestCase {
         #endif
     }
 
+    #if DEBUG
+        /// A linked Claude chat whose route never arrives.
+        private func makeUnroutedClaudeFixture(waitSeconds: TimeInterval) async throws -> (Fixture, MonitorFakeNativeController) {
+            let controller = MonitorFakeNativeController()
+            let policies = MonitorRunPolicyInstallRecorder()
+            let fixture = try await makeFixture(
+                agent: .claudeCode, claudeController: controller, connectionPolicyInstaller: policies.installer
+            )
+            fixture.inventory.publish(revision: 1, targetCount: 1)
+            let viewModel = fixture.viewModel
+            let tabID = fixture.tabID
+            let endpoint = try XCTUnwrap(viewModel.linkExecutionRuntime.agentSessionLinkObserverEndpoint(tabID: tabID))
+            let clientName = try XCTUnwrap(AgentProviderKind.claudeCode.mcpClientNameHint)
+            addTeardownBlock { @MainActor in
+                await viewModel.cancelAgentRun(tabID: tabID)
+                for runID in Set(policies.installedRunIDs) {
+                    await ServerNetworkManager.shared.revokeClientConnectionPolicy(
+                        for: clientName, windowID: endpoint.windowID, runID: runID
+                    )
+                }
+            }
+            viewModel.test_claudeCoordinator.test_setProviderInputRouteWaitBudget(perWaitSeconds: waitSeconds, totalSeconds: waitSeconds)
+            viewModel.test_agentSessionLinkAuthoritativeRunCatalogRouteToken = { _, _, _ in nil }
+            return (fixture, controller)
+        }
+    #endif
+
+    func testRefusedFirstMessageReturnsToTheWindowThatTypedIt() async throws {
+        #if DEBUG
+            let (fixture, controller) = try await makeUnroutedClaudeFixture(waitSeconds: 0.1)
+            let viewModel = fixture.viewModel
+            let session = fixture.session
+            viewModel.storeDraftText(for: fixture.tabID, "this window's draft")
+            let window = StubPeerComposerInput("typed elsewhere")
+            let target = try XCTUnwrap(viewModel.makeComposerSubmitTarget(tabID: fixture.tabID, session: session))
+            let result = await viewModel.submitUserTurnCreatingSessionIfNeeded(
+                text: window.text, target: target, draftOrigin: .peerWindow, peerInput: window
+            )
+            XCTAssertEqual(result, .submitted)
+
+            try await AsyncTestWait.waitUntil("the refused message to return", timeout: 10) { window.returned > 0 }
+            await session.agentTask?.value
+            let sent = await controller.sentCount
+            XCTAssertEqual(sent, 0)
+            XCTAssertEqual(window.returned, 1)
+            XCTAssertEqual(viewModel.draftRuntime.text(for: fixture.tabID), "this window's draft")
+            XCTAssertFalse(session.items.contains { $0.kind == .user && $0.text == window.text }, "a resend leaves no duplicate")
+        #else
+            throw XCTSkip("Route authority seams require DEBUG helpers.")
+        #endif
+    }
+
     private func assertClaudeNativeLostRouteRecovery(
         readiness: [Bool],
         finalRoutePresence: [Bool]

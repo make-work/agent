@@ -552,6 +552,16 @@ package struct AgentRunPresentationHooks {
 /// Recovery of queued, undelivered user work when a run settles before
 /// delivery (restoring queued steering text back into the host composer).
 ///
+/// Where a run's refused first message came from.
+package struct AgentRefusedOpeningContext {
+    /// The other window that typed it, if any.
+    package var peer: AgentPeerInputOrigin?
+
+    package init(peer: AgentPeerInputOrigin? = nil) {
+        self.peer = peer
+    }
+}
+
 /// Authority: queued-work recovery projection.
 package struct AgentQueuedWorkRecoveryHooks {
     package let restoreDraftText: (_ session: AgentTabSession, _ text: String, _ message: String, _ strategy: AgentDraftRestorationStrategy) -> Void
@@ -565,13 +575,14 @@ package struct AgentQueuedWorkRecoveryHooks {
     ) -> [String] = { _, queued in queued.map { $0.draft } }
 
     /// Withdraws a run's initial user row whose send was refused by route verification before
-    /// any provider dispatch, restoring its text and files to an empty composer (see
+    /// any provider dispatch, returning it to the window that typed it or to an empty composer (see
     /// `AgentSessionDraftRuntime.restoreRouteRefusedUnsentTurn`). Recovery does not require a composer.
     package var restoreRouteRefusedUnsentTurn: @MainActor (
         _ session: AgentTabSession,
         _ userItemID: UUID,
-        _ message: String
-    ) -> Void = { _, _, _ in }
+        _ message: String,
+        _ context: AgentRefusedOpeningContext
+    ) -> Void = { _, _, _, _ in }
 
     package init(
         restoreDraftText: @escaping (_ session: AgentTabSession, _ text: String, _ message: String, _ strategy: AgentDraftRestorationStrategy) -> Void,
@@ -584,8 +595,9 @@ package struct AgentQueuedWorkRecoveryHooks {
         restoreRouteRefusedUnsentTurn: @escaping @MainActor (
             _ session: AgentTabSession,
             _ userItemID: UUID,
-            _ message: String
-        ) -> Void = { _, _, _ in }
+            _ message: String,
+            _ context: AgentRefusedOpeningContext
+        ) -> Void = { _, _, _, _ in }
     ) {
         self.restoreDraftText = restoreDraftText
         self.isCurrentSessionBinding = isCurrentSessionBinding

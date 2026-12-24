@@ -411,25 +411,25 @@ final class AgentComposerDraftRestorationTests: XCTestCase {
         session.items = [user, AgentChatItem(kind: .error, text: "route refused")]
         scope.replaceSessions([session.tabID: session])
         let hooks = scope.drafts.makeRunHooks()
-        hooks.restoreRouteRefusedUnsentTurn(session, user.id, "Restored")
+        hooks.restoreRouteRefusedUnsentTurn(session, user.id, "Restored", .init())
         XCTAssertEqual(session.draftText, "unsent")
         XCTAssertEqual(session.pendingFileAttachments, user.attachments)
         XCTAssertEqual(session.pendingTaggedFileAttachments, user.taggedFileAttachments)
         XCTAssertEqual(session.items.map(\.kind), [.error])
         XCTAssertTrue(session.isDirty)
-        hooks.restoreRouteRefusedUnsentTurn(session, user.id, "Duplicate refusal")
+        hooks.restoreRouteRefusedUnsentTurn(session, user.id, "Duplicate refusal", .init())
         XCTAssertEqual(session.draftText, "unsent")
         XCTAssertEqual(scope.drafts.ledger.tabs[session.tabID]?.storedDraftSequence, 1)
 
         let successor = AgentTabSession(tabID: session.tabID)
         successor.items = [user]
         scope.replaceSessions([successor.tabID: successor])
-        hooks.restoreRouteRefusedUnsentTurn(session, user.id, "Stale refusal")
+        hooks.restoreRouteRefusedUnsentTurn(session, user.id, "Stale refusal", .init())
         XCTAssertEqual(successor.items.count, 1)
         XCTAssertTrue(successor.draftText.isEmpty)
         XCTAssertTrue(successor.pendingFileAttachments.isEmpty)
         successor.draftText = "new typing"
-        hooks.restoreRouteRefusedUnsentTurn(successor, user.id, "Do not displace newer typing")
+        hooks.restoreRouteRefusedUnsentTurn(successor, user.id, "Do not displace newer typing", .init())
         XCTAssertEqual(successor.items.count, 1)
         XCTAssertEqual(successor.draftText, "new typing")
         XCTAssertTrue(successor.pendingFileAttachments.isEmpty)
@@ -438,7 +438,7 @@ final class AgentComposerDraftRestorationTests: XCTestCase {
         successor.draftText = ""
         let newerImage = AgentFileAttachment(source: .url("https://example.invalid/newer.png"), title: "newer")
         successor.pendingFileAttachments = [newerImage]
-        hooks.restoreRouteRefusedUnsentTurn(successor, user.id, "Do not mix into a newer image")
+        hooks.restoreRouteRefusedUnsentTurn(successor, user.id, "Do not mix into a newer image", .init())
         XCTAssertEqual(successor.items, [user])
         XCTAssertTrue(successor.draftText.isEmpty)
         XCTAssertEqual(successor.pendingFileAttachments, [newerImage])
@@ -446,14 +446,14 @@ final class AgentComposerDraftRestorationTests: XCTestCase {
         successor.pendingFileAttachments = []
         let newerFile = AgentTaggedFileAttachment(relativePath: "newer.txt", displayName: "newer.txt")
         successor.pendingTaggedFileAttachments = [newerFile]
-        hooks.restoreRouteRefusedUnsentTurn(successor, user.id, "Do not mix into a newer file")
+        hooks.restoreRouteRefusedUnsentTurn(successor, user.id, "Do not mix into a newer file", .init())
         XCTAssertEqual(successor.items, [user])
         XCTAssertTrue(successor.draftText.isEmpty)
         XCTAssertEqual(successor.pendingTaggedFileAttachments, [newerFile])
 
         successor.pendingTaggedFileAttachments = []
         withExtendedLifetime(successor.beginDraftAttachmentIntake()) {
-            hooks.restoreRouteRefusedUnsentTurn(successor, user.id, "Do not join a newer file that is still importing")
+            hooks.restoreRouteRefusedUnsentTurn(successor, user.id, "Do not join a newer file that is still importing", .init())
         }
         XCTAssertEqual(successor.items, [user])
         XCTAssertTrue(successor.draftText.isEmpty)

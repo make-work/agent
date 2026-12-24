@@ -204,6 +204,8 @@ final class ClaudeIntegratedAgentModeRunner {
             }
         }
         guard stopFence?.permitsStart(of: session) ?? true else { return }
+        // The send that typed this message releases its claim once the run is under way.
+        let openingPeer = initialUserItemID.flatMap { session.peerOrigin(ofRow: $0) }
         guard !session.pendingHandoff.awaitsLocalClaudeOverflowInput || localComposerCandidate != nil else {
             startOutcome?.recordStartFailure(message: "The fresh Claude conversation is waiting for local composer input.")
             return
@@ -585,7 +587,8 @@ final class ClaudeIntegratedAgentModeRunner {
                         self.hooks.queuedWorkRecovery.restoreRouteRefusedUnsentTurn(
                             session,
                             refusedUserItemID,
-                            "\(session.selectedAgent.displayName) did not send because the RepoPrompt MCP route could not be verified. Your message was restored."
+                            "\(session.selectedAgent.displayName) did not send because the RepoPrompt MCP route could not be verified. Your message was restored.",
+                            .init(peer: openingPeer)
                         )
                     }
                 }
