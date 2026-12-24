@@ -555,6 +555,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         applyRuntimeSessionMutation {
             runtimeSessionStore.installSession(session)
         }
+        draftRuntime.takeUnsentText(for: session)
     }
 
     func removeRuntimeSession(tabID: UUID) {

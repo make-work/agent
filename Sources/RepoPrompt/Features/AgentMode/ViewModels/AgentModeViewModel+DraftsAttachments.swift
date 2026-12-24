@@ -76,6 +76,21 @@ extension AgentModeViewModel {
         }
     }
 
+    /// Keeps this workspace's unsent text and shows what was saved.
+    func openUnsentText(for owner: SessionIndexOwner) {
+        guard sessionIndexStore.isOwnerCurrent(owner) else { return }
+        _ = persistenceRuntime
+        draftRuntime.openUnsentText(
+            in: owner.workspaceID,
+            workflow: { [workflowStore] id in workflowStore.allWorkflows.first { $0.id == id } },
+            locate: { @MainActor [weak scope = runtimeSessionStore] in
+                guard let composition = scope?.persistence.composition, !composition.isSuppressed(), let id = owner.workspaceID,
+                      let workspace = await composition.readWorkspace(withID: id), !workspace.isEphemeral else { return nil }
+                return WorkspaceSessionLocation(workspace, root: AgentSessionDataService.defaultWorkspaceRootURL())
+            }
+        )
+    }
+
     func publishDraftRestoration(_ event: AgentComposerDraftRestorationEvent) {
         draftRestorationEvent = event
         syncComposerUIState()

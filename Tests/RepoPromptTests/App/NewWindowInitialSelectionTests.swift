@@ -8682,6 +8682,29 @@ import XCTest
             }
         }
 
+        /// Text can return after a force-quit only if both files hold the chat it was typed in.
+        func testNewSessionSavesItsUnsentTextAndItsTab() async throws {
+            let tab = ComposeTabState(name: "Saved chat", activeAgentSessionID: UUID())
+            try await Fixture.run(seeds: aardvarkSeeds(tabs: [tab])) { fixture in
+                let window = fixture.makeWindow()
+                let workspace = try await openAardvark(in: window, fixture: fixture, savingSessionsFor: [tab])
+                let agent = window.agentModeViewModel
+                await agent.openNewAgentComposer()
+                let draftID = try XCTUnwrap(agent.currentTabID)
+                XCTAssertNotEqual(draftID, tab.id)
+                agent.storeDraftText(for: draftID, "Never sent")
+                await AgentUnsentTextStore.shared.flushAll()
+                await window.workspaceManager.debugDrainScheduledSaves()
+
+                let document = try XCTUnwrap(window.workspaceManager.workspace(withID: workspace.id)?.registeredDocumentURL)
+                let saved = try JSONDecoder().decode(WorkspaceModel.self, from: Data(contentsOf: document))
+                XCTAssertTrue(saved.composeTabs.contains { $0.id == draftID && $0.isForegroundAgentDraft })
+                let texts = document.deletingLastPathComponent().appendingPathComponent(AgentUnsentTextStore.filename)
+                let unsent = try JSONDecoder().decode([String: AgentQueuedDraft].self, from: Data(contentsOf: texts))
+                XCTAssertEqual(unsent[draftID.uuidString]?.text, "Never sent")
+            }
+        }
+
         /// With two detached hosts and an unloaded active tab, no host has a better claim to the new
         /// window. It must open on its own host and leave both existing writers alone.
         func testOpeningWindowOverTwoDetachedHostsAndUnloadedTabKeepsOneWriterPerSession() async throws {
