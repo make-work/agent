@@ -7265,6 +7265,22 @@ import XCTest
             }
         }
 
+        // MARK: Accepted roots
+
+        func testFullReconciliationNormalizesAcceptedRootsOnce() async throws {
+            var row = Fixture.model(id: UUID(), name: "Rooted")
+            row.repoPaths = ["/fixture/first", "/fixture/second"]
+            try await Fixture.run(seeds: [Fixture.model(id: Fixture.defaultID, name: "Default", isSystem: true), row]) { f in
+                let manager = f.makeManager()
+                let snapshot = await f.runtime.workspaceStore.snapshot()
+                let models = try f.decoded(snapshot)
+                let normalizations = manager.test_rootManifestCount
+                XCTAssertNotNil(manager.applyDomainWorkspaceCatalog(snapshot, projection: .full(models), preferredActiveWorkspaceID: nil, rootMapPolicy: .snapshotMetadata).receipt)
+                XCTAssertEqual(manager.test_rootManifestCount - normalizations, models.count, "Normalize each workspace's folders once")
+                XCTAssertEqual(manager.rootTargets[row.id]?.manifest.orderedPaths, row.repoPaths)
+            }
+        }
+
         // MARK: Stamp-only invalidation
 
         func testStampOnlyCompleteReconciliationKeepsManagerAuthorityAndSubjectDelivery() async throws {
@@ -7282,7 +7298,9 @@ import XCTest
                 defer { changes.cancel()
                     subject.cancel()
                 }
+                let comparisons = WorkspaceChooserPublication.test_rowComparisonCount
                 let receipt = try XCTUnwrap(manager.applyDomainWorkspaceCatalog(snapshot, projection: .metadata(baselineGeneration: manager.domainCatalogReconciliationGeneration), preferredActiveWorkspaceID: nil, rootMapPolicy: .snapshotMetadata).receipt)
+                XCTAssertEqual(WorkspaceChooserPublication.test_rowComparisonCount - comparisons, 1, "A new stamp must not compare every row twice")
                 XCTAssertEqual(invalidations, 0)
                 XCTAssertEqual(emitted, [manager.workspaceChooserPresentation])
                 XCTAssertNotEqual(initial, manager.workspaceChooserPresentation)

@@ -710,6 +710,78 @@ final class MainWindowSceneHostTests: XCTestCase {
         XCTAssertTrue(scene.host.isAgentDetailDeferred)
     }
 
+    #if DEBUG
+        func testUnrelatedWorkspacePublishLeavesSidebarAloneAndActiveWorkspaceChangesReachIt() async throws {
+            let previousOverride = AgentModePerfDiagnostics.debugProcessOverrideEnabled
+            AgentModePerfDiagnostics.setDebugProcessOverrideEnabled(true)
+            defer { AgentModePerfDiagnostics.setDebugProcessOverrideEnabled(previousOverride) }
+            let scene = try agentDetailScene(in: manager())
+            let state = scene.state
+            let workspaces = state.workspaceManager
+            let tab = ComposeTabState(name: "Chat")
+            // Same label, so only the ID tells the two workspaces apart.
+            let first = WorkspaceModel(name: "Same", repoPaths: [], composeTabs: [tab], activeComposeTabID: tab.id)
+            let second = WorkspaceModel(name: "Same", repoPaths: [], composeTabs: [tab], activeComposeTabID: tab.id)
+            await seedAgentDetailWorkspace(first, in: state)
+            workspaces.workspaces.append(second)
+            let view = NSHostingView(rootView: AgentModeView(
+                windowState: state, agentModeVM: state.agentModeViewModel, promptManager: state.promptManager
+            )
+            .environmentObject(state)
+            .environment(\.agentModePerfRecorder, AppAgentModePerfRecorder())
+            .agentDetailPresentation(in: scene.host))
+            scene.window.contentView = view
+            defer { scene.window.contentView = nil }
+
+            func sidebarBodies() -> Int {
+                let counters = AgentModePerfDiagnostics.debugStateSnapshot(lineLimit: 1)["counters"] as? [String: Int]
+                return counters?["ui.body.agentSessionsSidebar"] ?? 0
+            }
+            func settle() async {
+                for _ in 0 ..< 5 {
+                    let rendered = expectation(description: "Run loop turn rendered")
+                    RunLoop.main.perform {
+                        MainActor.assumeIsolated {
+                            view.layoutSubtreeIfNeeded()
+                            rendered.fulfill()
+                        }
+                    }
+                    await fulfillment(of: [rendered], timeout: 2)
+                }
+            }
+            func assertReachesSidebar(_ change: String, _ apply: () -> Void) async throws {
+                await settle()
+                let before = sidebarBodies()
+                apply()
+                try await AsyncTestWait.waitUntil("\(change) reaches the sidebar") {
+                    view.layoutSubtreeIfNeeded()
+                    return sidebarBodies() > before
+                }
+            }
+
+            try await AsyncTestWait.waitUntil("Sidebar mounted") {
+                view.layoutSubtreeIfNeeded()
+                return sidebarBodies() > 0 && state.agentModeViewModel.isAgentModeActive
+            }
+            await settle()
+
+            var publishes = 0
+            let observation = workspaces.objectWillChange.sink { publishes += 1 }
+            defer { observation.cancel() }
+            let before = sidebarBodies()
+            for _ in 0 ..< 4 {
+                workspaces.activePresetIsDirty.toggle()
+                await settle()
+            }
+            XCTAssertEqual(publishes, 4)
+            XCTAssertEqual(sidebarBodies(), before, "An unrelated workspace publish must not rebuild the sidebar")
+
+            try await assertReachesSidebar("Switching workspace") { workspaces.setActiveWorkspaceID(second.id) }
+            try await assertReachesSidebar("Closing the workspace") { workspaces.setActiveWorkspaceID(nil) }
+            try await assertReachesSidebar("Opening a workspace") { workspaces.setActiveWorkspaceID(first.id) }
+        }
+    #endif
+
     func testWindowContentViewEagerlyRestoresMinimizedScenesWithMCPDisabled() async {
         // Exercise both an entirely minimized launch and a minimized sibling of a visible window.
         for visible in [0, 1] {

@@ -718,7 +718,7 @@ extension WorkspaceManagerViewModel {
         )
         for workspaceID in decodedWorkspaceIDs {
             if let canonical = canonicalRootStateByWorkspaceID[workspaceID] {
-                acceptRootReconciliationTarget(workspaceID: workspaceID, repoPaths: canonical.repoPaths)
+                acceptRootReconciliationTarget(workspaceID: workspaceID, manifest: canonical.manifest)
                 if previousCanonicalManifests[workspaceID] != canonical.manifest {
                     requestRootReconciliation(workspaceID: workspaceID)
                 }
