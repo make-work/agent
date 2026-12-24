@@ -2714,6 +2714,17 @@ final class AgentSavedSessionRuntimeLoadingTests: XCTestCase {
         }
     }
 
+    func testSaveTargetTreatsOnlyAJSONBooleanAsTemporary() throws {
+        for (flag, isTemporary) in [("true", true), ("false", false), ("1", false)] {
+            let document = try DomainWorkspaceDocument.decode(
+                documentBytes: Data(#"{"id":"\#(UUID())","name":"Project","ephemeralFlag":\#(flag)}"#.utf8),
+                fileURL: URL(fileURLWithPath: "/tmp/Project/workspace.json")
+            )
+            XCTAssertEqual(try WorkspaceModel.sessionWorkspace(from: document).isEphemeral, isTemporary, flag)
+            XCTAssertEqual(AgentSessionWorkspaceDescriptor(document: document)?.isEphemeral, isTemporary, flag)
+        }
+    }
+
     #if DEBUG
         func testSavedHostSavesWithoutDecodingTheProjectDocument() async throws {
             let fixture = Fixture()
