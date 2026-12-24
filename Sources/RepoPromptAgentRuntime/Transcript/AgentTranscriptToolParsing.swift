@@ -349,30 +349,33 @@ package enum BashToolResultParser {
 
     private final class Cache {
         private let lock = NSLock()
-        private var metadataByRaw: [String: CacheEntry<Metadata>] = [:]
+        /// Keyed by digest because hashing a long result as a `String` costs more than parsing it.
+        /// A digest also keeps no copy of the text, so the limit can cover several long transcripts.
+        private var metadataByDigest: [SHA256Digest: Metadata] = [:]
+        #if DEBUG
+            private var metadataParses = 0
+            var metadataParseCount: Int {
+                lock.withLock { metadataParses }
+            }
+        #endif
         private var parsedByKey: [ParsedCacheKey: CacheEntry<ParsedResult>] = [:]
 
         func metadata(raw: String, compute: () -> Metadata) -> Metadata {
-            lock.lock()
-            if let cached = metadataByRaw[raw] {
-                lock.unlock()
-                switch cached {
-                case let .value(value):
-                    return value
-                case .missing:
-                    return compute()
-                }
-            }
-            lock.unlock()
-
+            var raw = raw
+            let digest = raw.withUTF8 { SHA256.hash(data: UnsafeRawBufferPointer($0)) }
+            if let cached = lock.withLock({ metadataByDigest[digest] }) { return cached }
             let value = compute()
-
-            lock.lock()
-            if metadataByRaw.count > 255 {
-                metadataByRaw.removeAll(keepingCapacity: true)
+            lock.withLock {
+                #if DEBUG
+                    metadataParses += 1
+                #endif
+                // Captured words come from command output and can be as long as the scanned text.
+                guard (value.statusWord?.utf8.count ?? 0) + (value.processID?.utf8.count ?? 0) <= 256 else { return }
+                if metadataByDigest.count >= 4096 {
+                    metadataByDigest.removeAll(keepingCapacity: true)
+                }
+                metadataByDigest[digest] = value
             }
-            metadataByRaw[raw] = .value(value)
-            lock.unlock()
             return value
         }
 
@@ -449,24 +452,18 @@ package enum BashToolResultParser {
     )
     private static let livenessScanCharacterLimit = 32768
 
-    package static func parseMetadata(raw: String?) -> Metadata {
-        parseMetadata(raw: raw, context: nil)
-    }
+    #if DEBUG
+        package static var metadataParseCountForTesting: Int {
+            cache.metadataParseCount
+        }
+    #endif
 
-    package static func parseMetadata(raw: String?, context: AgentToolResultProcessingContext?) -> Metadata {
-        let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        guard !trimmed.isEmpty else {
+    package static func parseMetadata(raw: String?) -> Metadata {
+        guard let raw, !raw.isEmpty else {
             return Metadata(isRunning: false, statusWord: nil, exitCode: nil, processID: nil, isSummaryOnly: false)
         }
-        if let context {
-            return context.bashMetadata(raw: trimmed) {
-                cache.metadata(raw: trimmed) {
-                    parseLivenessMetadata(raw: trimmed)
-                }
-            }
-        }
-        return cache.metadata(raw: trimmed) {
-            parseLivenessMetadata(raw: trimmed)
+        return cache.metadata(raw: raw) {
+            parseLivenessMetadata(raw: raw)
         }
     }
 
@@ -1006,7 +1003,6 @@ package final class AgentToolResultProcessingContext: @unchecked Sendable {
     private var jsonObjectByRaw: [String: JSONCacheValue] = [:]
     private var toolExecutionByItemID: [UUID: AgentTranscriptToolExecution] = [:]
     private var missingToolExecutionItemIDs: Set<UUID> = []
-    private var bashMetadataByRaw: [String: BashToolResultParser.Metadata] = [:]
     private struct ToolNameFacts {
         let normalized: String?
         let pathSignal: String?
@@ -1014,7 +1010,7 @@ package final class AgentToolResultProcessingContext: @unchecked Sendable {
 
     private var toolNameFactsByRaw: [String: ToolNameFacts] = [:]
     /// When false, item-ID-keyed execution lookups always miss and stores are dropped.
-    /// Content-addressed caches (JSON parses, bash metadata) are unaffected. Used by
+    /// The content-addressed JSON cache is unaffected. Used by
     /// passes that must not let one activity's execution be reused for another activity
     /// that happens to share its item ID.
     private let cachesToolExecutions: Bool
@@ -1152,32 +1148,6 @@ package final class AgentToolResultProcessingContext: @unchecked Sendable {
         missingToolExecutionItemIDs.insert(itemID)
         toolExecutionByItemID.removeValue(forKey: itemID)
         lock.unlock()
-    }
-
-    package func bashMetadata(raw: String?, compute: () -> BashToolResultParser.Metadata) -> BashToolResultParser.Metadata {
-        let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        guard !trimmed.isEmpty else { return compute() }
-        lock.lock()
-        if let cached = bashMetadataByRaw[trimmed] {
-            #if DEBUG || EDIT_FLOW_PERF
-                metrics.bashMetadataCacheHitCount += 1
-            #endif
-            lock.unlock()
-            return cached
-        }
-        #if DEBUG || EDIT_FLOW_PERF
-            metrics.bashMetadataCacheMissCount += 1
-        #endif
-        lock.unlock()
-
-        let value = compute()
-        lock.lock()
-        if bashMetadataByRaw.count > 255 {
-            bashMetadataByRaw.removeAll(keepingCapacity: true)
-        }
-        bashMetadataByRaw[trimmed] = value
-        lock.unlock()
-        return value
     }
 
     package func recordRegexCapture() {

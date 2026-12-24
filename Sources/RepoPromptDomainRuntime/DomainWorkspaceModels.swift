@@ -774,7 +774,11 @@ private enum DomainWorkspaceDocumentDecoder {
             isHiddenInMenus: object["isHiddenInMenus"] as? Bool ?? false,
             consolidatedIntoWorkspaceID: (object["consolidatedIntoWorkspaceID"] as? String)
                 .flatMap(UUID.init(uuidString:)),
-            isEphemeral: object["ephemeralFlag"] as? Bool ?? false,
+            // This decides where chats are saved, so match the app's strict decoder: `as? Bool`
+            // would also accept a numeric 1.
+            isEphemeral: (object["ephemeralFlag"] as? NSNumber).map {
+                CFGetTypeID($0) == CFBooleanGetTypeID() && $0.boolValue
+            } ?? false,
             isSavedWorkspace: object["isSavedWorkspace"] as? Bool,
             activeContextID: (object["activeComposeTabID"] as? String).flatMap(UUID.init(uuidString:)),
             contexts: contexts,

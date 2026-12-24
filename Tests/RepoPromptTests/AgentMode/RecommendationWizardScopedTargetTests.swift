@@ -100,10 +100,13 @@ final class RecommendationWizardScopedTargetTests: XCTestCase {
         NotificationCenter.default.post(name: .recommendationsShouldRefresh, object: nil)
         fixture.store.setWorkspaceAgentModelsInheritanceMode(workspaceID: workspace.id, mode: .useWorkspaceOverrides)
         XCTAssertEqual(wizard.target?.scope, .workspace(workspace.id))
+        XCTAssertFalse(wizard.canApplyRecommendations, "A hidden window waits to compute its new target")
         let afterSwitch = results
         visible.send(true)
         wizard.flushPassiveRefresh()
-        XCTAssertEqual(results, afterSwitch)
+        XCTAssertEqual(results, afterSwitch + 1)
+        XCTAssertTrue(wizard.canApplyRecommendations)
+        XCTAssertEqual(wizard.currentStep, .intro)
     }
 
     func testHiddenOverrideKeepsActionsForUnrelatedGlobalEditAndRunsWorkspaceCreationRefresh() throws {
