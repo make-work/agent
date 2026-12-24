@@ -172,7 +172,7 @@ enum AgentSharedSessionRouter {
 }
 
 extension AgentSessionCarrierResolver.RuntimeOwner {
-    /// Entry shared by Command Center and sibling windows. The existing composer
+    /// Entry for sibling windows. The existing composer
     /// transaction performs admission and owns the claim through acknowledgement.
     func submitHumanTurn(
         _ text: String, draftOrigin: AgentComposerSubmitAttempt.DraftOrigin, peerInput: (any AgentPeerComposerInput)? = nil

@@ -2855,10 +2855,10 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
                 XCTAssertEqual(notifiedTargetIDs, [siblingID], "The presenter notification must observe the updated cache")
             }
             XCTAssertEqual(agent.monitorPillPropsByEndpoint[endpoint]?.outbound.map(\.targetSessionID), [siblingID])
-            let hud = AgentNavigationHUDSnapshotBuilder.currentWindowSnapshot(windowState: window)
-            let hudItem = try XCTUnwrap(hud.items.first { $0.tabID == tab.id })
-            XCTAssertEqual(hudItem.windowID, window.windowID)
-            XCTAssertEqual(hudItem.overseenSessionCount, 1, "Role lookup must use the independent host route")
+            let items = AgentNavigationHUDSnapshotBuilder.currentWindowItems(windowState: window)
+            let item = try XCTUnwrap(items.first { $0.tabID == tab.id })
+            XCTAssertEqual(item.windowID, window.windowID)
+            XCTAssertEqual(item.overseenSessionCount, 1, "Role lookup must use the independent host route")
             executor.test_agentSessionLinkHasActiveOutboundLink = { await bridge.hasActiveOutboundLink(observerEndpoint: $0) }
             outboundLink = (bridge, endpoint)
             do {
@@ -3944,7 +3944,7 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
     /// Debug builds also discover links through open windows, which release builds do not, so a link
     /// kept alive only by a window would pass here and break in release. This therefore proves the open
     /// window offers neither session, leaving retained hosts as the audit's only source, and checks
-    /// `savedHostStatusSamples`, which reads that host-only list in every build.
+    /// that the remaining candidates belong to the detached host.
     ///
     /// The link must come from launch restoration: only restored entries carry the endpoints that the
     /// coordinator audits. A second window is needed too, because reconciliation skips the audit when
@@ -4004,12 +4004,12 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
         XCTAssertTrue(manager.agentSessionLinkDiscoveryStates().allSatisfy(\.isComplete), "The audit needs a described window")
         let windowCandidates = survivor.agentModeViewModel.agentSessionLinkCandidates(isWindowClosing: false, includeLocation: false)
         XCTAssertTrue(linkedIDs.isDisjoint(with: windowCandidates.map(\.sessionID)), "An open window would mask a release-only loss")
-        let hostSamples = manager.savedHostStatusSamples().filter { linkedIDs.contains($0.candidate.sessionID) }
-        XCTAssertEqual(hostSamples.count, 2)
-        XCTAssertEqual(Set(hostSamples.map(\.candidate.sessionID)), linkedIDs)
-        XCTAssertTrue(hostSamples.contains { $0.candidate.domainEndpoint == observer }, "The close must keep the granted endpoint")
-        XCTAssertTrue(hostSamples.allSatisfy { $0.ownerIdentity == ObjectIdentifier(host) })
-        XCTAssertTrue(manager.independentLinkRuntime(for: observer) === host.scope.linkExecution)
+        let hostCandidates = manager.agentSessionLinkCandidates(includeLocation: false).filter { linkedIDs.contains($0.sessionID) }
+        XCTAssertEqual(hostCandidates.count, 2)
+        XCTAssertEqual(Set(hostCandidates.map(\.sessionID)), linkedIDs)
+        XCTAssertTrue(hostCandidates.contains { $0.domainEndpoint == observer }, "The close must keep the granted endpoint")
+        let hostExecution = try XCTUnwrap(host.scope.linkExecution)
+        XCTAssertTrue(hostCandidates.allSatisfy { manager.independentLinkRuntime(for: $0.domainEndpoint) === hostExecution })
 
         bridge.noteTopologyMayHaveChanged()
         await bridge.test_settleLaunchReconciliation()

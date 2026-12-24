@@ -14,7 +14,6 @@ extension KeyboardShortcuts.Name {
 
     // Application commands: preserve the defaults formerly owned by native menus.
     static let newWorkspaceWindow = Self("newWorkspaceWindow", default: .init(.n, modifiers: [.command]))
-    static let showCommandCenter = Self("showCommandCenter")
     static let showAppSettings = Self("showAppSettings", default: .init(.comma, modifiers: [.command]))
     static let closeAppWindow = Self("closeAppWindow", default: .init(.w, modifiers: [.command, .shift]))
     static let checkForUpdates = Self("checkForUpdates", default: .init(.u, modifiers: [.command, .option]))
@@ -99,10 +98,6 @@ extension KeyboardShortcuts.Name {
     /// Toggle Context Composer.
     /// The raw key remains stable so existing custom bindings continue to resolve.
     static let toggleContextComposer = Self("toggleComposeInspector", default: .init(.p, modifiers: [.command]))
-    /// Show the current-window Agent navigation HUD.
-    static let showCurrentWindowAgentNavigationHUD = Self("showCurrentWindowAgentNavigationHUD", default: .init(.k, modifiers: [.command]))
-    /// Show the all-active/recent Agents navigation HUD.
-    static let showAllAgentsNavigationHUD = Self("showAllAgentsNavigationHUD", default: .init(.k, modifiers: [.command, .shift]))
     /// Cycle to the previous root Agent session row.
     static let previousParentAgentSession = Self("previousParentAgentSession", default: .init(.leftBracket, modifiers: [.command, .option]))
     /// Cycle to the next root Agent session row.

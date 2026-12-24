@@ -196,14 +196,6 @@ struct RepoPromptSwiftUIApp: App {
                     .environmentObject(versionManager)
             }
         }
-
-        Window("Command Center", id: "command-center") {
-            CommandCenterSceneRootView(fontScale: fontScale)
-        }
-        .handlesExternalEvents(matching: [])
-        .defaultSize(width: 1050, height: 700)
-        // WindowMenuCommands supplies the remappable menu entry.
-        .commandsRemoved()
     }
 }
 
@@ -245,18 +237,6 @@ private struct CloseWindowCommands: Commands {
                 NSApplication.shared.keyWindow?.performClose(nil)
             }
         }
-    }
-}
-
-private struct CommandCenterSceneRootView: View {
-    @ObservedObject var fontScale: FontScaleManager
-
-    var body: some View {
-        CommandCenterRootView()
-            .background { WindowAccessor { $0?.isRestorable = false } }
-            .environmentObject(fontScale)
-            .environment(\.font, fontScale.preset.font)
-            .handlesExternalEvents(preferring: [], allowing: [])
     }
 }
 

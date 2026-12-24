@@ -95,14 +95,4 @@ extension Notification.Name {
     /// Toggle the Agent session sidebar for the focused window.
     /// `userInfo["windowID"]` should be the target window ID.
     static let toggleRepoPromptNavigationSidebar = Notification.Name("toggleRepoPromptNavigationSidebar")
-
-    /// Show the Agent navigation HUD for the target window.
-    /// userInfo: ["windowID": Int, "mode": AgentNavigationHUDMode.rawValue]
-    static let showAgentNavigationHUD = Notification.Name("showAgentNavigationHUD")
-
-    /// Select a numbered result in the Agent navigation HUD for the target window.
-    /// `handledRequest` is a synchronous mutable acknowledgement used by global
-    /// ⌘1–⌘9 handlers before they fall through to regular compose-tab switching.
-    /// userInfo: ["windowID": Int, "resultIndex": Int, "handledRequest": AgentNavigationHUDHandledRequest]
-    static let selectAgentNavigationHUDResult = Notification.Name("selectAgentNavigationHUDResult")
 }

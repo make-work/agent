@@ -1171,32 +1171,22 @@ import XCTest
             XCTAssertTrue(shared.writer.agentModeViewModel.sessions[shared.tab] === original)
         }
 
-        func testCommandCenterReadsUniqueWriterWithAgreeingWorkspaceReplicas() async throws {
+        func testCensusPresentsUniqueWriterWithAgreeingWorkspaceReplicas() async throws {
             let fixture = try await DurableAgentAdmissionFixture.make()
             trackCleanup { await fixture.cleanup() }
             let shared = try await presentSharedAgentTab(in: fixture)
-            let row = CommandCenterSessionRow(
-                sessionID: shared.session, workspaceID: fixture.workspaceID, tabID: shared.tab,
-                name: "Saved conversation", provider: nil, attention: .saved, detail: nil,
-                provenance: .saved(recordedAt: Date())
-            )
             let census = AgentSessionCarrierResolver.capture(
                 windows: WindowStatesManager.shared.allWindows, sessionIDs: [shared.session], includeRuntimeOwners: true
             )
             XCTAssertTrue(census.replicatedSessionIDs.contains(shared.session))
             XCTAssertFalse(census.ambiguousSessionIDs.contains(shared.session))
-            let owner = try XCTUnwrap(CommandCenterSubmissionHost.owner(row.id))
+            let owner = try XCTUnwrap(census.presenter(sessionID: shared.session, workspaceID: fixture.workspaceID, tabID: shared.tab))
             XCTAssertTrue(owner.location.window === shared.writer)
-            XCTAssertNil(CommandCenterSubmissionHost.owner(.init(workspaceID: UUID(), sessionID: shared.session)))
-            let result = await CommandCenterConversationHost.load(
-                row, isEnabled: { true }, workspaceStore: fixture.runtime.workspaceStore
-            )
-            guard case let .ready(source) = result else { return XCTFail("Expected the live session") }
-            XCTAssertEqual(source.snapshot(20)?.windowID, shared.writer.windowID)
+            XCTAssertNil(census.presenter(sessionID: shared.session, workspaceID: UUID()))
             fixture.window.beginClose()
-            XCTAssertTrue(source.isCurrent())
+            XCTAssertTrue(SessionAdminWindows.isCurrent(owner))
             shared.writer.beginClose()
-            XCTAssertFalse(source.isCurrent())
+            XCTAssertFalse(SessionAdminWindows.isCurrent(owner))
         }
 
         func testOpeningWorkspaceWithInactivePeerChatKeepsOtherTabWritable() async throws {

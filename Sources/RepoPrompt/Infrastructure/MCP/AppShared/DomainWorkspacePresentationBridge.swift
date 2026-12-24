@@ -178,9 +178,6 @@ struct DomainWorkspaceAuthorityClient {
         }
     }
 
-    static let openFolderPanelTitle = "Open Folder"
-    static let openFolderPanelMessage = "Choose a folder to open. If it matches an existing workspace root, that workspace will reopen."
-
     /// Explicit "open matching workspace, or create one if none matches" authority command.
     /// Replaces `PersistentFolderWorkspaceResolver.resolve(...)` with zero duplicate consolidation.
     @MainActor
@@ -313,32 +310,6 @@ struct DomainWorkspaceAuthorityClient {
             outcome: outcome,
             snapshot: outcomeWorkspace
         )
-    }
-
-    @MainActor
-    static func openMatchingOrCreateFolderWorkspace(folderURL: URL) async throws -> FolderWorkspaceResolution {
-        let runtime = AppDomainRuntimeComposition.shared.runtime
-        let client = DomainWorkspaceAuthorityClient(
-            store: runtime.workspaceStore,
-            windowID: 0,
-            metadataPathPolicy: runtime.configuration.metadataPathPolicy
-        )
-        let root = runtime.configuration.workspaceStorageDirectory
-        let resolution = try await client.openMatchingOrCreateFolderWorkspace(
-            folderURL: folderURL.standardizedFileURL,
-            fileURL: {
-                ($0.customStoragePath ?? root.appendingPathComponent($0.id.uuidString, isDirectory: true))
-                    .appendingPathComponent("workspace.json")
-            }
-        )
-        if resolution.provenance == .created {
-            NotificationCenter.default.post(
-                name: .workspaceDidCreate,
-                object: nil,
-                userInfo: ["workspaceID": resolution.workspace.id]
-            )
-        }
-        return resolution
     }
 
     enum AgentFolderResolution: Equatable {

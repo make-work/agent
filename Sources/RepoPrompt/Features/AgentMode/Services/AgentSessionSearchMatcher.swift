@@ -2,7 +2,7 @@ import Foundation
 import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 
-/// Shared, pure Agent-session search primitives used by the sidebar and Cmd-K HUD.
+/// Shared, pure Agent-session search primitives used by the sidebar.
 ///
 /// The matcher is intentionally string-in / score-out: callers decide how to map
 /// their view models into fields and how to present matches. This keeps the

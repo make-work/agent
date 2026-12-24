@@ -774,41 +774,6 @@ extension AgentModeChatDetailView {
         }
     }
 
-    var emptyStateTips: [AgentTipItem] {
-        [
-            AgentTipItem(
-                icon: "bolt.fill",
-                iconColor: .blue,
-                title: "Use workflows to structure the next step",
-                description: "Choose one before you send your message to get a more focused, multi-step result."
-            ),
-            AgentTipItem(
-                icon: "bubble.left.and.text.bubble.right",
-                iconColor: .purple,
-                title: "\"Ask the oracle\" for a second opinion",
-                description: "Tell the agent to ask the oracle when you want a plan, review, or fresh perspective from a separate model."
-            ),
-            AgentTipItem(
-                icon: "brain",
-                iconColor: .green,
-                title: "The oracle follows the agent's reading context",
-                description: "Files the agent reads are auto-selected, so the oracle stays up to date when you ask for a review or plan."
-            ),
-            AgentTipItem(
-                icon: "person.2.fill",
-                iconColor: .orange,
-                title: "Delegate work with sub-agents",
-                description: "Say \"use explore agent\" to research the codebase, or \"use engineer agent\" to build out a concrete set of changes in a separate session."
-            ),
-            AgentTipItem(
-                icon: "gearshape.fill",
-                iconColor: .indigo,
-                title: "Let the agent tweak app settings",
-                description: "Ask for changes like \"change the oracle model\" or \"switch to dark mode\" — the agent can update RepoPrompt's settings without leaving the chat."
-            )
-        ]
-    }
-
     var restoringPaneView: some View {
         VStack(spacing: 10) {
             ProgressView()
@@ -906,9 +871,6 @@ extension AgentModeChatDetailView {
                 )
             }
             .frame(maxWidth: 620)
-
-            AgentRotatingTipsView(tips: emptyStateTips)
-                .frame(maxWidth: 460)
         }
         .frame(maxWidth: .infinity)
         .padding(.vertical, 24)

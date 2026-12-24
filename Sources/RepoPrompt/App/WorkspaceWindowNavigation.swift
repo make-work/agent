@@ -1,6 +1,6 @@
 import Foundation
 
-/// Serialize focus-or-open decisions across URL and Command Center entry points.
+/// Serialize focus-or-open decisions across URL entry points.
 /// Each waiter rechecks the live destination after the preceding switch. Explicit
 /// window creation and saved window instances are independent of navigation.
 @MainActor

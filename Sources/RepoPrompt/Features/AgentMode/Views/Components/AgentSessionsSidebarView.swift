@@ -24,8 +24,8 @@ enum AgentSidebarCreatorNavigation {
         let candidates = WindowStatesManager.shared.allWindows
             .filter { !$0.isClosing }
             .flatMap { window -> [AgentSessionDeepLinkRoute] in
-                AgentNavigationHUDSnapshotBuilder.currentWindowSnapshot(windowState: window)
-                    .items.compactMap { item in
+                AgentNavigationHUDSnapshotBuilder.currentWindowItems(windowState: window)
+                    .compactMap { item in
                         guard item.sessionID == creatorSessionID else { return nil }
                         return AgentSessionDeepLinkRoute(
                             windowID: item.windowID,

@@ -21,7 +21,6 @@ enum KeyboardShortcutCatalog {
             blurb: "Clear or change New Workspace Window to free ⌘N for New Agent chat or New Agent session tab.",
             bindings: [
                 .init(id: "new-window", title: "New workspace window", detail: nil, name: .newWorkspaceWindow),
-                .init(id: "command-center", title: "Command Center", detail: nil, name: .showCommandCenter),
                 .init(id: "settings", title: "Settings", detail: nil, name: .showAppSettings),
                 .init(id: "close-window", title: "Close window", detail: nil, name: .closeAppWindow),
                 .init(id: "updates", title: "Check for updates / install available update", detail: nil, name: .checkForUpdates)
@@ -60,8 +59,6 @@ enum KeyboardShortcutCatalog {
                     detail: "Show or hide the Context Composer",
                     name: .toggleContextComposer
                 ),
-                .init(id: "agent-nav-current", title: "Show Agent Session Switcher", detail: "Jump between Agent sessions in the focused window.", name: .showCurrentWindowAgentNavigationHUD),
-                .init(id: "agent-nav-all", title: "Search all Agent sessions", detail: "Jump to active or recent Agent sessions across windows.", name: .showAllAgentsNavigationHUD),
                 .init(
                     id: "agent-next-attention",
                     title: "Next session needing attention",
@@ -236,9 +233,7 @@ struct KeyboardShortcutsSettingsView: View {
 
                     SettingSection(title: section.title, description: section.blurb) {
                         VStack(alignment: .leading, spacing: 10) {
-                            ForEach(section.bindings.filter {
-                                $0.name != .showCommandCenter || globalSettings.experimentalCommandCenter()
-                            }) { binding in
+                            ForEach(section.bindings) { binding in
                                 ShortcutPreferenceRow(
                                     title: binding.title,
                                     subtitle: binding.detail,
