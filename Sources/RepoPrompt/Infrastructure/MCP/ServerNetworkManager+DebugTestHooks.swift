@@ -785,10 +785,6 @@ import SwiftUI
             debugBeforeSessionLinkCatalogRevalidationForTesting = hook
         }
 
-        func debugSetAfterLiveSelfNoopGrantReadForTesting(_ hook: (@Sendable () async -> Void)?) {
-            debugAfterLiveSelfNoopGrantReadForTesting = hook
-        }
-
         func debugSetBetweenRunCatalogOfferInputSamplesForTesting(_ hook: (@Sendable () async -> Void)?) {
             debugBetweenRunCatalogOfferInputSamplesForTesting = hook
         }

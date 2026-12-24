@@ -934,7 +934,6 @@ actor ServerNetworkManager: MCPServerConnectionHost {
         var debugAnyActiveSessionLinkEndpointsForTesting: Set<DomainAgentSessionLinkEndpointIdentity>?
         var debugOutboundSessionLinkEndpointsForTesting: Set<DomainAgentSessionLinkEndpointIdentity>?
         var debugBeforeSessionLinkCatalogRevalidationForTesting: (@Sendable () async -> Void)?
-        var debugAfterLiveSelfNoopGrantReadForTesting: (@Sendable () async -> Void)?
         var debugBetweenRunCatalogOfferInputSamplesForTesting: (@Sendable () async -> Void)?
     #endif
 
@@ -1151,7 +1150,7 @@ actor ServerNetworkManager: MCPServerConnectionHost {
     }
 
     enum RunCatalogObservationOrigin: Equatable {
-        case completeList, deferredSelfNoop, invalidation, syntheticDebug, retirement
+        case completeList, invalidation, syntheticDebug, retirement
     }
 
     var deferredTransports: [UUID: DeferredTransport] = [:]
@@ -1187,9 +1186,6 @@ actor ServerNetworkManager: MCPServerConnectionHost {
         let expectedSurface: Data?
         let returnedSurface: Data?
         let returnedCatalog: [String: [MCP.Tool]]?
-        var deferredSelfNoop: MCP.Tool?
-        var selfNoopFence: SelfNoopOfferFence?
-        var upgradedFromDeferredRevision: UInt64?
         let offerInputs: MCPRunCatalogOfferInputs?
         let offerExpiresAt: Date?
         let projectionRevision: UInt64
@@ -1220,9 +1216,6 @@ actor ServerNetworkManager: MCPServerConnectionHost {
                 expectedSurface: expectedSurface,
                 returnedSurface: returnedSurface,
                 returnedCatalog: returnedCatalog,
-                deferredSelfNoop: deferredSelfNoop,
-                selfNoopFence: selfNoopFence,
-                upgradedFromDeferredRevision: upgradedFromDeferredRevision,
                 offerInputs: offerInputs,
                 offerExpiresAt: offerExpiresAt
             )

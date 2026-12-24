@@ -1101,24 +1101,21 @@ extension ServerNetworkManager {
     func liveSessionLinkGrantSnapshot(
         connectionID: UUID,
         modelOnly: Bool = false,
-        startup: MCPStartupCatalog? = nil,
-        sessionScopedAdvertisementClock: Bool = false
+        startup: MCPStartupCatalog? = nil
     ) async -> LiveSessionLinkGrantSnapshot? {
         #if DEBUG
             return await AgentSessionLinkCatalogReadScope.isRoleLookupTaskLocal.withValue(true) {
                 await readLiveSessionLinkGrantSnapshot(
                     connectionID: connectionID,
                     modelOnly: modelOnly,
-                    startup: startup,
-                    sessionScopedAdvertisementClock: sessionScopedAdvertisementClock
+                    startup: startup
                 )
             }
         #else
             return await readLiveSessionLinkGrantSnapshot(
                 connectionID: connectionID,
                 modelOnly: modelOnly,
-                startup: startup,
-                sessionScopedAdvertisementClock: sessionScopedAdvertisementClock
+                startup: startup
             )
         #endif
     }
@@ -1131,8 +1128,7 @@ extension ServerNetworkManager {
     private func readLiveSessionLinkGrantSnapshot(
         connectionID: UUID,
         modelOnly: Bool,
-        startup: MCPStartupCatalog?,
-        sessionScopedAdvertisementClock: Bool
+        startup: MCPStartupCatalog?
     ) async -> LiveSessionLinkGrantSnapshot? {
         let advertisementRevision = Self.catalogAdvertisementRevision
         guard let incarnation = runCatalogSocketIncarnation(for: connectionID),
@@ -1149,7 +1145,6 @@ extension ServerNetworkManager {
             return await authoritativeRunCatalogRouteToken(runID: runID, windowID: runState.windowID, tabID: tabID)
         }
         guard let routeToken = await currentRoute(), routeToken.connectionID == connectionID else { return nil }
-        let sessionAdvertisementRevision = Self.sessionCatalogAdvertisementRevision(for: routeToken.observerEndpoint.sessionID)
         // The bridge's predicates only forward to this exact canonical authority.
         // Read revisions, live route flags, and derived surface in ONE atomic actor turn so
         // synchronous readiness loss can never split `hasActiveCommunication` from `derivedSurface`.
@@ -1225,10 +1220,7 @@ extension ServerNetworkManager {
         if startup == nil, await AgentSessionLinkRuntimeBridge.shared.overseerBootstrapState(for: routeToken.observerEndpoint) != roles.bootstrapState {
             return nil
         }
-        let advertisementClockMatches = sessionScopedAdvertisementClock
-            ? Self.sessionCatalogAdvertisementRevision(for: routeToken.observerEndpoint.sessionID) == sessionAdvertisementRevision
-            : Self.catalogAdvertisementRevision == advertisementRevision
-        guard authoritySnapshotMatches, advertisementClockMatches,
+        guard authoritySnapshotMatches, Self.catalogAdvertisementRevision == advertisementRevision,
               runCatalogSocketIsCurrent(incarnation), runIDByConnectionID[connectionID] == runID,
               runPolicyStateByRunID[runID]?.admissionRevision == runState.admissionRevision,
               pendingPolicyApplicationIDByRunID[runID] == nil, pendingPolicyApplicationIDByConnectionID[connectionID] == nil,

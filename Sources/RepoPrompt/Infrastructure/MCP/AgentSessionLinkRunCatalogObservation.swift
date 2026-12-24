@@ -13,34 +13,6 @@ import RepoPromptMCPServer
 
 // Exact server-owned route identity that a returned MCP catalog was observed against.
 
-/// A later list can commit before its MainActor delivery. Invalidate its predecessor
-/// synchronously on the server; a handoff cannot outlive either consent sample.
-final class SelfNoopOfferFence: @unchecked Sendable, Equatable {
-    private let lock = NSLock()
-    private var expiry: Date?
-
-    init(expiry: Date?) {
-        self.expiry = expiry
-    }
-
-    static func == (lhs: SelfNoopOfferFence, rhs: SelfNoopOfferFence) -> Bool {
-        lhs === rhs
-    }
-
-    func shorten(to date: Date?) {
-        guard let date else { return }
-        lock.withLock { expiry = min(expiry ?? date, date) }
-    }
-
-    var expiresAt: Date? {
-        lock.withLock { expiry }
-    }
-
-    func live(at date: Date) -> Bool {
-        expiresAt.map { date < $0 } ?? true
-    }
-}
-
 /// MainActor projection of the server's latest exact catalog observation for one run.
 struct AgentSessionLinkRunCatalogProjection: Equatable {
     let runID: UUID
@@ -57,14 +29,6 @@ struct AgentSessionLinkRunCatalogProjection: Equatable {
     /// Preserve all values and duplicates in this same immutable slot; no support cache or registry.
     /// Evidence only, separate from repair fingerprints; cleared on invalidation/overlap/teardown.
     let returnedCatalog: [String: [MCP.Tool]]?
-    let selfNoopFence: SelfNoopOfferFence?
-    let upgradedFromDeferredRevision: UInt64?
-    private let deferredSelfNoop: MCP.Tool?
-    var returnedSelfNoop: [MCP.Tool]? {
-        if let returnedCatalog { return returnedCatalog[MCPWindowToolName.selfNoop] ?? [] }
-        return deferredSelfNoop.map { [$0] }
-    }
-
     let offerInputs: MCPRunCatalogOfferInputs?
     let offerExpiresAt: Date?
 
@@ -78,9 +42,6 @@ struct AgentSessionLinkRunCatalogProjection: Equatable {
         expectedSurface: Data? = nil,
         returnedSurface: Data? = nil,
         returnedCatalog: [String: [MCP.Tool]]? = nil,
-        deferredSelfNoop: MCP.Tool? = nil,
-        selfNoopFence: SelfNoopOfferFence? = nil,
-        upgradedFromDeferredRevision: UInt64? = nil,
         offerInputs: MCPRunCatalogOfferInputs? = nil,
         offerExpiresAt: Date? = nil
     ) {
@@ -93,32 +54,18 @@ struct AgentSessionLinkRunCatalogProjection: Equatable {
         self.expectedSurface = expectedSurface
         self.returnedSurface = returnedSurface
         self.returnedCatalog = returnedCatalog
-        self.deferredSelfNoop = deferredSelfNoop
-        self.selfNoopFence = selfNoopFence
-        self.upgradedFromDeferredRevision = upgradedFromDeferredRevision
         self.offerInputs = offerInputs
         self.offerExpiresAt = offerExpiresAt
-    }
-
-    /// Positive definition evidence, not a role, dispatch grant or attempt authorization.
-    /// The server query qualifies the latest revision and exact live route before using it.
-    func containsReturnedTool(_ definition: MCP.Tool) -> Bool {
-        let matches = definition.name == MCPWindowToolName.selfNoop ? returnedSelfNoop : returnedCatalog?[definition.name]
-        return matches == [definition]
     }
 
     /// Mirror-side necessary condition only; the server also revalidates all input revisions and
     /// current route authorization. The actual offer's original generation is never rewritten.
     var hasUnchangedOffer: Bool {
-        hasUnchangedOffer(at: Date())
-    }
-
-    func hasUnchangedOffer(at date: Date) -> Bool {
         guard let sessionID = routeToken?.observerEndpoint.sessionID,
               let offerInputs
         else { return false }
         return offerInputs.sessionAdvertisementRevision == ServerNetworkManager.sessionCatalogAdvertisementRevision(for: sessionID)
-            && (offerExpiresAt.map { date < $0 } ?? true)
+            && (offerExpiresAt.map { Date() < $0 } ?? true)
     }
 
     var isReady: Bool {
