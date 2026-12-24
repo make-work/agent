@@ -972,8 +972,10 @@ extension ACPAgentSessionController {
             }
             // Return after an approval is a deliberate interrupt, and takes older waiting messages with it.
             // Nothing may suspend between this check and the cancel below, or an approval could land unseen.
+            // A request left unanswered by an earlier turn stays stored, and must not hold this one.
             if state == .promptRunning, let newestMessageSentAt,
-               !pendingPermissionRequests.isEmpty || lastPermissionAnsweredAt.map({ $0 >= newestMessageSentAt }) == true
+               pendingPermissionRequests.values.contains(where: { $0.promptTurnID == promptTurnID })
+               || lastPermissionAnsweredAt.map({ $0 >= newestMessageSentAt }) == true
             {
                 log("ACP steering interrupt held for a tool approval turn=\(promptTurnID)")
                 return .heldForApproval

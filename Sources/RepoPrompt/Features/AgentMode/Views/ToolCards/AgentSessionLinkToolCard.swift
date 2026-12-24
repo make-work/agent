@@ -187,7 +187,7 @@ struct AgentSessionLinkCardPresentation: Equatable {
             "target_not_idle", "target_busy", "target_awaiting_interaction", "target_stopped",
             "target_loading", "target_restore_unavailable", "target_creation_incomplete",
             "target_subscription_read_only", "link_revoked", "endpoint_invalidated",
-            "steer_unavailable", "steer_not_accepted", "steer_image_unreadable", "steer_unconfirmed",
+            "steer_unavailable", "steer_not_accepted", "steer_unconfirmed",
             "idempotency_conflict", "send_already_in_progress", "compaction_in_progress",
             "delivery_ledger_full", "delivery_ledger_exhausted",
             "persistence_failed", "persistence_indeterminate",

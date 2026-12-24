@@ -276,6 +276,7 @@ package actor ACPAgentSessionController {
         let rpcID: JSONRPCID
         let options: [PermissionOption]
         let request: AgentApprovalRequest
+        let promptTurnID: UUID?
     }
 
     struct RequestResponse {

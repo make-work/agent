@@ -267,9 +267,6 @@ package enum AgentSessionLinkSendFailure: String, Equatable, Error {
     case steerUnavailable = "steer_unavailable"
     /// RepoPrompt withdrew the managed `steer` before any provider accepted it. Nothing was delivered.
     case steerNotAccepted = "steer_not_accepted"
-    /// The steer would have repeated a running prompt whose image can no longer be read. Nothing was
-    /// delivered, and the running turn continues.
-    case steerImageUnreadable = "steer_image_unreadable"
     /// RepoPrompt could not learn whether the provider accepted the managed `steer`. The attributed
     /// row may still be in flight, so the key is spent and the target must be read before retrying.
     case steerUnconfirmed = "steer_unconfirmed"
@@ -340,7 +337,7 @@ package enum AgentSessionLinkSendFailure: String, Equatable, Error {
     package var isRetryable: Bool {
         switch self {
         case .targetLoading, .targetNotIdle, .persistenceFailed, .targetAwaitingInteraction,
-             .targetBusy, .steerUnavailable, .steerNotAccepted, .steerImageUnreadable, .noProviderSession:
+             .targetBusy, .steerUnavailable, .steerNotAccepted, .noProviderSession:
             true
         case .endpointInvalidated, .endpointHost, .endpointProbeHost, .endpointSession, .endpointObserver,
              .endpointTarget, .endpointWindow, .endpointClaim, .endpointWorkspace,
@@ -420,10 +417,6 @@ package enum AgentSessionLinkSendFailure: String, Equatable, Error {
         case .steerNotAccepted:
             "The provider did not accept the steer, and RepoPrompt withdrew it. Nothing was "
                 + "delivered; the same idempotency_key may be retried."
-        case .steerImageUnreadable:
-            "An image in the running prompt, or in a message sent with this steer, can no longer be read "
-                + "from disk. Nothing was delivered and the turn is still running. Steering works again "
-                + "once that turn ends; retry then with the same idempotency_key."
         case .steerUnconfirmed:
             "RepoPrompt could not confirm whether the provider accepted the steer. This "
                 + "idempotency_key is spent. Read the session before steering again."

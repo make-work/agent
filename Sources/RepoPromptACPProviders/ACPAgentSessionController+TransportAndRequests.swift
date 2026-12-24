@@ -797,7 +797,8 @@ extension ACPAgentSessionController {
         pendingPermissionRequests[id.storageKey] = PendingPermissionRequest(
             rpcID: id,
             options: options,
-            request: request
+            request: request,
+            promptTurnID: activePromptTurnID
         )
         permissionStorageKeyByApprovalID[approvalID] = id.storageKey
         emit(.approvalRequested(request))

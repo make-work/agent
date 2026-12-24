@@ -552,7 +552,7 @@ enum AgentSessionLinkResponseRenderer {
              .targetLoading, .targetRestoreUnavailable, .targetCreationIncomplete, .targetSubscriptionReadOnly,
              .targetNotIdle, .shuttingDown, .notSupported,
              .noProviderSession, .managementRevoked, .targetAwaitingInteraction, .targetBusy, .targetStopped,
-             .steerUnavailable, .steerNotAccepted, .steerImageUnreadable, .steerUnconfirmed,
+             .steerUnavailable, .steerNotAccepted, .steerUnconfirmed,
              .providerSwitchUnconfirmed, .providerHandoverDoesNotFit, .providerHandoverNeedsReview,
              .turnBudgetExhausted, .turnBudgetUnavailable:
             failure.message
