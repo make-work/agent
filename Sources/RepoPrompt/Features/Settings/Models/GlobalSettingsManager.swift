@@ -622,19 +622,6 @@ extension GlobalSettingsStore {
         return normalized
     }
 
-    /// Updates the global provider filter. Passing all providers clears the override.
-    func setGlobalRecommendationProviderFilter(_ providers: Set<RecommendationProviderKind>, commit: Bool = true) {
-        let globalDefaultsBeforeMutation = globalDefaults
-        if providers == Set(RecommendationProviderKind.allCases) {
-            globalDefaults.recommendationProviderFilterRaw = nil
-        } else {
-            globalDefaults.recommendationProviderFilterRaw = RecommendationProviderKind.allCases
-                .filter { providers.contains($0) }
-                .map(\.rawValue)
-        }
-        persistGlobalDefaultsChange(before: globalDefaultsBeforeMutation, commit: commit)
-    }
-
     func normalizeDisabledOpenAIServiceTierVariants() {
         normalizeDisabledOpenAIServiceTierVariants(normalizeModelRaw: AIModel.rawValueWithoutOpenAIServiceTier)
     }
