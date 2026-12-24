@@ -2116,6 +2116,16 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
             || !codexHookGateCoalescedContinuations.isEmpty
     }
 
+    /// The current attempt's own send holds the gate until its turn starts, which is not pending work.
+    /// A review, a discovery, a waiting caller or another attempt's hold still is.
+    package var hasCodexHookGateWorkBesidesOwnDispatch: Bool {
+        let isOwnHold = activeRunAttemptID != nil && codexHookGateOrigin?.runAttemptID == activeRunAttemptID
+        return hasPendingCodexHookReviewWait
+            || codexHookGateAttemptToken != nil
+            || !codexHookGateCoalescedContinuations.isEmpty
+            || (codexHookGateDispatchOwnerToken != nil && !isOwnHold)
+    }
+
     package func finishCodexHookGateOwnerDispatch(
         token: UUID,
         succeeded: Bool
@@ -2213,10 +2223,6 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
     #if DEBUG
         package var test_beforeQuietMetadataSeal: (() -> Void)?
         package var test_observeQuietSealEligibility: ((Bool) -> Void)?
-        package var test_flushQuietToolObservations: (@MainActor () async -> Bool)?
-        package var test_quietToolObservationsAreComplete: @MainActor () -> Bool = { true }
-        package var test_quietDeclarationMembership: ((AIStreamResult) -> Bool)?
-        package var test_codexQuietDeclarationMembership: ((CodexMCPToolIdentity) -> Bool)?
         /// Actual member validation/write visits; excludes source-boundary lookup and array CoW.
         package var test_quietMetadataVisitedItems = 0
     #endif

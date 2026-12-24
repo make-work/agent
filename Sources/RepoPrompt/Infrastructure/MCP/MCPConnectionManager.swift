@@ -922,7 +922,7 @@ actor ServerNetworkManager: MCPServerConnectionHost {
     struct ToolEventObserver: @unchecked Sendable {
         let onCalled: @Sendable (_ invocationID: UUID, _ toolName: String, _ args: [String: Value]?) async -> Void
         let onCompleted: (@Sendable (_ invocationID: UUID, _ toolName: String, _ args: [String: Value]?, _ resultJSON: String, _ isError: Bool) async -> Void)?
-        var onRawHostRequest: (@Sendable (AgentHostRawToolRequestKind) -> Void)?
+        var onRawHostRequest: (@Sendable () -> Void)?
         let deliveryBarrier = ToolEventObserverDeliveryBarrier()
     }
 

@@ -333,7 +333,6 @@ package enum MCPDomainToolCatalog {
             operations: ["context", "compact"],
             normalization: .trimmedLowercased
         )),
-        .init(name: MCPWindowToolName.selfNoop, scope: .window, capability: .agentSessionLinkControl, admissionClass: .control),
         .init(name: MCPWindowToolName.selfConfigureWake, scope: .window, capability: .agentSessionLinkControl, admissionClass: .control),
         .init(name: MCPWindowToolName.shareThoughts, scope: .window, capability: .agentReasoningControl, admissionClass: .control),
         .init(name: MCPWindowToolName.setStatus, scope: .window, capability: .statusPublication, admissionClass: .control),

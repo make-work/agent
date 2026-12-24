@@ -5,7 +5,7 @@ import RepoPromptAIContracts
 import RepoPromptDomainRuntime
 import RepoPromptInstrumentation
 
-private let quietWakeLogger = Logger(subsystem: "com.repoprompt.agents", category: "AntigravityQuietWake")
+private let quietWakeLogger = Logger(subsystem: "com.repoprompt.agents", category: "QuietWake")
 
 @MainActor
 package extension AgentTabSession {
@@ -140,8 +140,7 @@ package extension AgentTabSession {
         kind: AgentRunLivenessSignalKind,
         stage: AgentRunLifecycleStage,
         retryIntent: AgentRunRetryIntent = .none,
-        timestampUptimeNanoseconds: UInt64 = DispatchTime.now().uptimeNanoseconds,
-        quietDeclarationRepresentation: Bool = false
+        timestampUptimeNanoseconds: UInt64 = DispatchTime.now().uptimeNanoseconds
     ) -> AgentRunProgressAcceptance {
         let result = runLifecycle.recordProgress(
             ownership: ownership,
@@ -150,7 +149,7 @@ package extension AgentTabSession {
             retryIntent: retryIntent,
             timestampUptimeNanoseconds: timestampUptimeNanoseconds
         )
-        noteQuietProgress(result, kind: kind, stage: stage, retryIntent: retryIntent, quietDeclarationRepresentation: quietDeclarationRepresentation)
+        noteQuietProgress(result, kind: kind, stage: stage, retryIntent: retryIntent)
         recordRunProgressDiagnostic(result, kind: kind, stage: stage)
         return result
     }
@@ -194,13 +193,11 @@ package extension AgentTabSession {
         _ acceptance: AgentRunProgressAcceptance,
         kind: AgentRunLivenessSignalKind,
         stage: AgentRunLifecycleStage,
-        retryIntent: AgentRunRetryIntent,
-        quietDeclarationRepresentation: Bool = false
+        retryIntent: AgentRunRetryIntent
     ) {
         guard case let .accepted(snapshot) = acceptance,
               isCurrentRunAttemptForCurrentBinding(snapshot.ownership)
         else { return }
-        if quietDeclarationRepresentation, kind == .toolActivity, stage == .running, retryIntent == .none { return }
         if kind == .toolActivity || kind == .interaction || stage == .waitingForInteraction
             || stage == .retrying || stage == .cancelling || retryIntent != .none
         {
@@ -214,49 +211,34 @@ package extension AgentTabSession {
         quietLedger.noteOccurrence(owner: owner, reason: .taskInput)
     }
 
-    /// Correlation owners call before a heuristic join can acquire an apparently exact UUID.
-    /// Uses the existing irreversible attempt veto; diagnostic attribution is not authority.
-    func noteUncertainToolCorrelation() {
-        guard let owner = activeRunOwnership, isCurrentRunAttemptForCurrentBinding(owner) else { return }
-        quietLedger.noteOccurrence(owner: owner, reason: .correlation)
+    /// Any tool request that reached the host for this run is work, including refused and unknown
+    /// tools. It counts against the attempt that is current when it arrives.
+    func noteHostToolRequest(runID: UUID) {
+        guard let owner = activeRunOwnership, isCurrentRunAttemptForCurrentBinding(owner, expectedRunID: runID) else { return }
+        quietLedger.noteOccurrence(owner: owner, reason: .hostRequest)
     }
 
     var hasOwnPendingQuietInteraction: Bool {
+        hasPendingQuietRequest || hasActiveCodexHookGateOperation
+    }
+
+    /// The check a send makes while it still holds its own hook gate.
+    var hasPendingQuietInteractionBeforeDispatch: Bool {
+        hasPendingQuietRequest || hasCodexHookGateWorkBesidesOwnDispatch
+    }
+
+    private var hasPendingQuietRequest: Bool {
         let snapshot = AgentSessionLinkDeliveryReadiness.snapshot(
             session: self, endpointMatchesGrant: true, isClosing: false
         )
         return snapshot.hasWaitingPrompt || snapshot.hasPendingAskUser || snapshot.hasPendingUserInputRequest
             || snapshot.hasPendingApproval || snapshot.hasPendingPermissionsRequest
             || snapshot.hasPendingMCPElicitationRequest || snapshot.hasPendingApplyEditsReview
-            || snapshot.hasPendingWorktreeMergeReview || hasActiveCodexHookGateOperation
+            || snapshot.hasPendingWorktreeMergeReview
     }
 
     func noteAcceptedStream(_ result: AIStreamResult, owner: AgentRunOwnership) {
         guard isCurrentRunAttemptForCurrentBinding(owner) else { return }
-        if quietLedger.provider(owner: owner) == .antigravity {
-            quietLedger.noteAcceptedStream(result, owner: owner)
-            return
-        }
-        if result.type == "content" || result.type == "final_content" {
-            quietLedger.noteDeclarationAssistantText(owner: owner, text: result.text ?? "")
-        }
-        if result.type == "tool_call" || result.type == "tool_result",
-           selectedAgent == .claudeCode,
-           RepoPromptToolNameResolver.canonicalRepoPromptToolName(result.toolName) == MCPWindowToolName.selfNoop,
-           result.toolInvocationID != nil,
-           AgentRunQuietLedger.isValidCorrelationString(result.claudeToolUseID),
-           // The Claude translator intentionally leaves host-owned error verdicts nil. The
-           // exact successful host result remains mandatory at the terminal association fence.
-           result.type == "tool_call" || result.toolIsError != true,
-           quietLedger.routineWakeID(owner: owner) != nil
-        {
-            // The normal tracker must still resolve the exact host/native join before terminal.
-            return
-        }
-        #if DEBUG
-            if result.type == "tool_call" || result.type == "tool_result",
-               test_quietDeclarationMembership?(result) == true { return }
-        #endif
         quietLedger.noteAcceptedStream(result, owner: owner)
     }
 
@@ -308,8 +290,8 @@ package extension AgentTabSession {
                 rangeIsComplete: start != nil, rows: rows
             )
         }
-        if let summary = quietLedger.acpSealSummary(owner: owner, normal: normal, successor: hasSuccessor, stampAttempted: stampAttempted) {
-            quietWakeLogger.notice("Antigravity quiet seal \(summary, privacy: .public)")
+        if let summary = quietLedger.sealSummary(owner: owner, normal: normal, successor: hasSuccessor, stampAttempted: stampAttempted) {
+            quietWakeLogger.notice("Quiet seal \(summary, privacy: .public)")
         }
         quietDisplayMaskDidChange(since: maskRevision)
     }

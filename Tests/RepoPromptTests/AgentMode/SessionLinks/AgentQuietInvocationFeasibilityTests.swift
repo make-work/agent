@@ -17,40 +17,30 @@
             let session = harness.makeSession(agent: agent)
             session.installRunID(UUID())
             session.runState = .running
-            let owner = session.beginRunAttempt(source: "W0-invocation-feasibility")
+            let owner = session.beginRunAttempt(source: "tool-pairing")
             if routine { session.quietLedger.markRoutineWake(owner: owner, wakeID: UUID()) }
             return (harness, session, owner)
         }
 
-        func testClaudeNilIDSignatureAndNameJoinsVetoBeforeUUIDAssignmentAndStayOrdinaryAfterExactResult() throws {
+        func testClaudeNilIDSignatureAndNameJoinsAdoptTheHostIDInOneRow() throws {
             for argsJSON in [#"{"path":"a"}"#, #"{"path":"other"}"#] {
-                let (harness, session, owner) = fixture()
+                let (harness, session, _) = fixture()
                 _ = harness
                 let handler = ClaudeAgentToolTrackingHandler()
                 handler.handleClaudeProviderRepoPromptToolCall(invocationID: nil, toolName: "mcp__\(MCPIntegrationHelper.repoPromptMCPServerName)__read_file", argsJSON: argsJSON, session: session)
                 let rowID = try XCTUnwrap(session.items.first?.id)
-                XCTAssertNotNil(session.quietLedger.candidateStartKey(owner: owner), "Unjoined representation is provisional only in this W0 injection")
                 let hostID = UUID()
-                var sawAssignment = false
-                session.onSourceItemsChanged = { observed, _ in
-                    if observed.items.first?.toolInvocationID == hostID {
-                        sawAssignment = true
-                        XCTAssertNil(observed.quietLedger.candidateStartKey(owner: owner), "Veto must precede publishing a borrowed host UUID")
-                    }
-                }
                 handler.handleTrackerToolCall(invocationID: hostID, toolName: "read_file", args: ["path": .string("a")], session: session)
-                XCTAssertTrue(sawAssignment)
                 handler.handleTrackerToolResult(invocationID: hostID, toolName: "read_file", args: nil, resultJSON: #"{"result":"done"}"#, isError: false, session: session)
                 XCTAssertEqual(session.items.map(\.id), [rowID])
-                XCTAssertEqual(session.items.first?.toolInvocationID, hostID, "UUID equality at seal would incorrectly approve this heuristic join")
+                XCTAssertEqual(session.items.first?.toolInvocationID, hostID)
                 XCTAssertEqual(session.items.first?.kind, .toolResult)
-                XCTAssertNil(session.quietLedger.candidateStartKey(owner: owner), "Later exact merge cannot erase provenance loss")
             }
         }
 
-        func testClaudeProviderFirstAndTrackerFirstDifferentIdentityJoinsAreIrreversible() {
+        func testClaudeProviderFirstAndTrackerFirstDifferentIdentitiesShareTheProviderRow() {
             for providerFirst in [true, false] {
-                let (harness, session, owner) = fixture()
+                let (harness, session, _) = fixture()
                 _ = harness
                 let handler = ClaudeAgentToolTrackingHandler()
                 let hostID = UUID()
@@ -60,20 +50,15 @@
                 }
                 if providerFirst { provider() }
                 handler.handleTrackerToolCall(invocationID: hostID, toolName: "read_file", args: ["path": .string("a")], session: session)
-                if !providerFirst {
-                    XCTAssertNotNil(session.quietLedger.candidateStartKey(owner: owner))
-                    provider()
-                }
-                XCTAssertNil(session.quietLedger.candidateStartKey(owner: owner))
+                if !providerFirst { provider() }
                 handler.handleTrackerToolResult(invocationID: hostID, toolName: "read_file", args: nil, resultJSON: "{}", isError: false, session: session)
                 XCTAssertEqual(session.items.count, 1)
                 XCTAssertEqual(session.items.first?.toolInvocationID, providerID, "Signature mapping is not a host identity join")
-                XCTAssertNil(session.quietLedger.candidateStartKey(owner: owner))
             }
         }
 
-        func testClaudeAmbiguousNilIDRepresentationsCannotQualifyAfterCanonicalDeduplication() {
-            let (harness, session, owner) = fixture()
+        func testClaudeAmbiguousNilIDRepresentationsKeepSeparateRows() {
+            let (harness, session, _) = fixture()
             _ = harness
             let handler = ClaudeAgentToolTrackingHandler()
             // Separate provider slots can already exist before the tracker callback arrives.
@@ -81,12 +66,11 @@
                 session.appendItem(.toolCall(name: "read_file", argsJSON: "{}", sequenceIndex: session.nextSequenceIndex))
             }
             handler.handleTrackerToolCall(invocationID: UUID(), toolName: "read_file", args: [:], session: session)
-            XCTAssertNil(session.quietLedger.candidateStartKey(owner: owner))
             XCTAssertEqual(session.items.count, 2)
         }
 
         func testClaudeTrackerOnlyHostIdentityIsPreservedByExactCompletion() throws {
-            let (harness, session, owner) = fixture()
+            let (harness, session, _) = fixture()
             _ = harness
             let handler = ClaudeAgentToolTrackingHandler()
             let hostID = UUID()
@@ -94,7 +78,6 @@
             handler.handleTrackerToolResult(invocationID: hostID, toolName: "read_file", args: nil, resultJSON: "{}", isError: false, session: session)
             XCTAssertEqual(session.items.count, 1)
             XCTAssertEqual(session.items.first?.toolInvocationID, hostID)
-            XCTAssertNotNil(session.quietLedger.candidateStartKey(owner: owner), "Only this injected tracker-only correlation has positive host identity")
             let canonical = try XCTUnwrap(AgentTranscriptToolNormalizer.toolExecution(for: session.items[0]))
             XCTAssertEqual(canonical.invocationID, hostID)
         }
@@ -122,7 +105,7 @@
             }
         }
 
-        func testCodexHostIdentitySurvivesNativeEchoWhileOrdinaryToolLivenessStillVetoes() async {
+        func testCodexHostIdentitySurvivesNativeEchoWhoseIngressStillVetoes() async {
             for exact in [true, false] {
                 let (harness, session, owner) = fixture(.codexExec)
                 let coordinator = harness.host.test_codexCoordinator
@@ -131,28 +114,24 @@
                 coordinator.testSimulateRepoPromptToolResult(invocationID: hostID, toolName: "read_file", args: [:], resultJSON: "{}", isError: false, session: session)
                 XCTAssertEqual(session.items.count, 1)
                 XCTAssertEqual(session.items.first?.toolInvocationID, hostID)
-                XCTAssertEqual(session.quietLedger.candidateStartKey(owner: owner) != nil, exact)
+                XCTAssertNotNil(session.quietLedger.candidateStartKey(owner: owner), "Row tracking alone does not decide quiet status")
                 // Actual native event ingress suppresses explicit host-tool echoes, not their IDs.
                 await coordinator.test_handleCodexNativeEvent(.toolCall(name: "mcp__\(MCPIntegrationHelper.repoPromptMCPServerName)__read_file", invocationID: UUID(), argsJSON: "{}"), session: session)
                 XCTAssertEqual(session.items.count, 1)
                 XCTAssertEqual(session.items.first?.toolInvocationID, hostID)
-                XCTAssertNil(session.quietLedger.candidateStartKey(owner: owner), "This ordinary tool still records liveness and vetoes at native ingress; no declaration exemption was installed")
+                XCTAssertNil(session.quietLedger.candidateStartKey(owner: owner), "A native tool event vetoes even when its row is suppressed")
             }
         }
 
-        func testACPTrackerIdentityAndProviderFallbackDoNotExpandUnsupportedPolicy() {
+        func testACPTrackerAndProviderObservationsShareOneRowWithoutWideningSupport() {
             let (harness, session, owner) = fixture(.devin)
             let runner = ACPIntegratedAgentModeRunner(hooks: harness.hooks, terminalCommitBarrier: AgentRunTerminalCommitBarrier(), toolTrackingHooks: .noOp)
             XCTAssertFalse(AgentSessionLinkPrompts.supportsQuietCheckIn(.devin))
             XCTAssertNil(session.quietLedger.candidateStartKey(owner: owner))
-            session.quietLedger = AgentRunQuietLedger()
-            session.quietLedger.begin(owner: owner, startKey: session.nextSequenceIndex, provider: .codexExec)
-            session.quietLedger.markRoutineWake(owner: owner, wakeID: UUID())
             let hostID = UUID()
             runner.testHandleTrackerToolCall(invocationID: hostID, toolName: "read_file", args: [:], session: session)
             runner.testHandleTrackerToolResult(invocationID: hostID, toolName: "read_file", args: nil, resultJSON: "{}", isError: false, session: session)
             XCTAssertEqual(session.items.first?.toolInvocationID, hostID)
-            XCTAssertNotNil(session.quietLedger.candidateStartKey(owner: owner), "W0-only injected eligibility isolates exact versus heuristic ACP correlation")
             let event = AgentToolStreamEvent.toolCall(.init(toolName: "mcp__\(MCPIntegrationHelper.repoPromptMCPServerName)__read_file", invocationID: UUID(), argsJSON: "{}"))
             XCTAssertTrue(runner.handleToolStreamEvent(event, session: session))
             XCTAssertEqual(session.items.count, 1)

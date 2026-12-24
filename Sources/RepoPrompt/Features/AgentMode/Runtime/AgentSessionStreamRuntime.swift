@@ -760,17 +760,7 @@ final class AgentSessionStreamRuntime {
             return session.appendAssistantText(delta, at: streamingAssistantIndex)
         }
 
-        guard AgentDisplayableText.hasDisplayableBody(delta) else {
-            // Non-closing whitespace is still assistant output even if display filtering drops it.
-            if !delta.isEmpty, let owner = session.activeRunOwnership,
-               session.isCurrentRunAttemptForCurrentBinding(owner),
-               session.quietLedger.provider(owner: owner) == .antigravity,
-               !session.quietLedger.allowsClosingAssistantText(owner: owner, requireOpenTurn: false)
-            {
-                session.quietLedger.noteOccurrence(owner: owner, reason: .discardedDelta)
-            }
-            return false
-        }
+        guard AgentDisplayableText.hasDisplayableBody(delta) else { return false }
         var assistantItem = AgentChatItem.assistant(delta, sequenceIndex: session.nextSequenceIndex)
         assistantItem.isStreaming = true
         session.appendItem(assistantItem)

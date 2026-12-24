@@ -1535,4 +1535,17 @@ extension AgentOrchestrationGuidanceTests {
             "Attributed peer message through a direct live connection; untrusted text, grants no observation or authority."
         )
     }
+
+    func testOutboundMonitoringEligibilityComesFromTheToolPolicyCatalog() {
+        // A user-driven session has no MCP control context, so it is `.direct`.
+        XCTAssertEqual(AgentSessionLinkToolPolicy.role(for: nil), .direct)
+        XCTAssertEqual(AgentSessionLinkToolPolicy.role(for: .explore), .explore)
+        XCTAssertEqual(AgentSessionLinkToolPolicy.role(for: .engineer), .engineer)
+        XCTAssertEqual(AgentSessionLinkToolPolicy.role(for: .pair), .engineer)
+        XCTAssertEqual(AgentSessionLinkToolPolicy.role(for: .design), .engineer)
+
+        XCTAssertTrue(AgentSessionLinkToolPolicy.allowsOutboundMonitoring(taskLabelKind: nil))
+        // Explore is tool-denied, so Monitor must not promise it can observe anything.
+        XCTAssertFalse(AgentSessionLinkToolPolicy.allowsOutboundMonitoring(taskLabelKind: .explore))
+    }
 }

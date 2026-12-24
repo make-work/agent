@@ -87,6 +87,35 @@ enum AgentToolStreamEvent {
     }
 }
 
+// MARK: - Quiet Check-in Terminal Checks
+
+extension AgentRunTerminalSessionBinding {
+    /// A quiet check-in makes no tool call. Only this run's own registered tracker can show that:
+    /// first drain its queue, then require it to still be registered and empty when the turn seals.
+    @MainActor
+    mutating func requireNoToolActivity(
+        session: AgentTabSession, owner: AgentRunOwnership, runID: UUID?,
+        tracker: @escaping @MainActor () -> AgentToolTrackingController?,
+        hostIsDrained: @escaping @MainActor (UUID) -> Bool
+    ) {
+        let currentTracker: @MainActor () -> AgentToolTrackingController? = { [weak session] in
+            guard let session, let runID, session.isCurrentRunAttemptForCurrentBinding(owner, expectedRunID: runID),
+                  session.quietLedger.candidateStartKey(owner: owner) != nil else { return nil }
+            guard hostIsDrained(runID), let tracker = tracker(), tracker.isTracking(runID: runID, attemptID: owner.attemptID) else {
+                session.quietLedger.noteOccurrence(owner: owner, reason: .drain)
+                return nil
+            }
+            return tracker
+        }
+        hooks.flushQuietToolObservations = {
+            guard let tracker = currentTracker() else { return false }
+            await tracker.waitForPendingEventDeliveries()
+            return true
+        }
+        hooks.quietToolObservationsAreComplete = { currentTracker()?.eventDeliveriesAreDrained == true }
+    }
+}
+
 // MARK: - Tool Tracking Hooks
 
 /// Runtime-owned transcript, usage and persistence operations used by provider tool handlers.

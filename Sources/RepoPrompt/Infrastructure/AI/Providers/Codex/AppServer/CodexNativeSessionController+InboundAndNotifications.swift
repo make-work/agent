@@ -1,5 +1,6 @@
 import Foundation
 import OSLog
+import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptCodexProvider
 import RepoPromptDomainRuntime
@@ -559,11 +560,18 @@ extension CodexNativeSessionController {
         // Ordinary decoding owns positively recognized metadata. Unknown/malformed packets
         // still fall through to negative evidence; a method namespace is never sufficient.
         let livenessActivity = Self.parseLivenessActivity(method: notification.method, params: params)
-        if let representedMCPToolEvent, case let .result(_, _, _, _, isError, _) = representedMCPToolEvent, isError != false {
-            // A failed or indeterminate mirror remains evidence even if its successful item
-            // was already rendered and the unchanged lifecycle deduplication drops this update.
-            await emitUnrepresentedActivity(method: notification.method, params: params)
-        } else if representedMCPToolEvent == nil, livenessActivity?.kind != .protocolMetadata,
+        if let representedMCPToolEvent {
+            // A failed or indeterminate mirror remains evidence even if its successful item was
+            // already rendered. So does any tool call the completed-item check below drops: that ID
+            // can belong to an assistant message.
+            let failed = if case let .result(_, _, _, _, isError, _) = representedMCPToolEvent { isError != false } else { false }
+            let isDropped = Self.canonicalItem(from: params)
+                .flatMap { Self.canonicalItemScope(from: params, item: $0) }
+                .map(completedCanonicalItemScopes.contains) == true
+            if failed || isDropped {
+                await emitUnrepresentedActivity(method: notification.method, params: params)
+            }
+        } else if livenessActivity?.kind != .protocolMetadata,
                   hasUnrepresentedActivity(method: notification.method, params: params)
         {
             await emitUnrepresentedActivity(method: notification.method, params: params)
@@ -687,7 +695,10 @@ extension CodexNativeSessionController {
                 await emitUnrepresentedActivity(method: notification.method, params: params)
                 break
             }
-            guard !completedCanonicalItemScopes.contains(scope) else { break }
+            guard !completedCanonicalItemScopes.contains(scope) else {
+                await emitDroppedAssistantText(delta, method: notification.method, params: params)
+                break
+            }
             var state = assistantEmittedTextByTurnID[scope.turnID]
                 ?? AssistantEmittedTextState(itemID: scope.itemID, text: "")
             if state.itemID != scope.itemID {
@@ -709,6 +720,7 @@ extension CodexNativeSessionController {
                    itemID: legacyItemID
                ))
             {
+                await emitDroppedAssistantText(Self.assistantMessageText(from: params), method: notification.method, params: params)
                 break
             }
             if legacyItemID == nil,
@@ -743,6 +755,7 @@ extension CodexNativeSessionController {
                             Self.logger.warning(
                                 "assistant complete-message mismatch turnID=\(turnID, privacy: .public) itemScoped=\(state.itemID != nil) emittedUTF8Length=\(emittedUTF8.count) completeUTF8Length=\(completeUTF8.count) action=ignored_non_prefix"
                             )
+                            await emitDroppedAssistantText(message, method: notification.method, params: params)
                             break
                         }
                         let suffix = String(decoding: completeUTF8.dropFirst(emittedUTF8.count), as: UTF8.self)
@@ -818,9 +831,13 @@ extension CodexNativeSessionController {
             if method == "item/completed", let item, let scope {
                 switch typeRaw {
                 case "agentmessage", "agent_message":
-                    guard markCanonicalItemCompleted(scope) else { return }
-                    markCanonicalAssistantCompletion(turnID: scope.turnID)
                     let text = stringValue(from: item, keys: ["text", "message"]) ?? ""
+                    guard markCanonicalItemCompleted(scope) else {
+                        await emitDroppedAssistantText(text, method: notification.method, params: params)
+                        return
+                    }
+                    markCanonicalAssistantCompletion(turnID: scope.turnID)
+                    assistantEmittedTextByTurnID[scope.turnID] = AssistantEmittedTextState(itemID: scope.itemID, text: text)
                     await emit(.assistantCompleted(.init(scope: scope, text: text)))
                     return
                 case "reasoning":
@@ -1067,6 +1084,17 @@ extension CodexNativeSessionController {
         }
     }
 
+    /// Text that never reaches the transcript must not let a check-in close quietly. A repeat of
+    /// the closing token itself is harmless.
+    private func emitDroppedAssistantText(_ text: String?, method: String, params: [String: Any]) async {
+        guard let text, Self.isOrdinaryText(text) else { return }
+        await emitUnrepresentedActivity(method: method, params: params)
+    }
+
+    private static func isOrdinaryText(_ text: String) -> Bool {
+        AgentQuietCheckInMode.matchedTokenBytes(0, appending: text) != 0 && !AgentQuietCheckInMode.isExactToken(text)
+    }
+
     func emitUnrepresentedActivity(method: String, params: [String: Any]) async {
         await emit(.livenessActivity(.init(
             kind: .warning, method: method,
@@ -1087,8 +1115,10 @@ extension CodexNativeSessionController {
             }
             switch type {
             case "agentmessage", "agent_message":
-                // Required on both lifecycle phases. Rendering fallbacks cannot prove silence.
-                return !(item["text"] is String)
+                // Required on both lifecycle phases. Rendering fallbacks cannot prove silence, and
+                // text on the started item is never rendered.
+                guard let text = item["text"] as? String else { return true }
+                return Self.isItemLifecycleStartedMethod(method) && Self.isOrdinaryText(text)
             case "reasoning":
                 // Absent arrays default to empty; present arrays must contain only strings.
                 return ["summary", "content"].contains { key in
@@ -1136,8 +1166,11 @@ extension CodexNativeSessionController {
             // Valid successful events reach typed activity. Preserve malformed or failed evidence
             // here as well, before completed-scope and tool-result deduplication can discard it.
             guard let event = parseRawMCPToolLifecycleEvent(method: method, params: params) else { return true }
-            if case let .result(_, _, _, _, isError, _) = event { return isError != false }
-            return false
+            if case let .result(_, _, _, _, isError, _) = event, isError != false { return true }
+            guard let turnID = Self.notificationTurnID(from: params),
+                  let itemID = (params["msg"] as? [String: Any]).flatMap({ stringValue(from: $0, keys: ["call_id", "callId", "id"]) })
+            else { return false }
+            return completedCanonicalItemScopes.contains(.init(turnID: turnID, itemID: itemID))
         case "turn/started", "codex/event/turn_started",
              "codex/event/task_complete", "item/agentMessage/delta",
              "item/reasoning/summaryTextDelta", "item/reasoning/textDelta",
@@ -1180,10 +1213,15 @@ extension CodexNativeSessionController {
                 }
             case "assistant":
                 // Core emits canonical completion before recording this raw model-output mirror.
-                // Its exact existing scope, not its text, proves the final replacement is represented.
-                return !completedCanonicalItemScopes.contains(scope) || !content.allSatisfy {
+                // The mirror is represented only when it repeats that completed text. Whitespace
+                // around the closing token may differ, as it may in the reply itself.
+                guard completedCanonicalItemScopes.contains(scope), content.allSatisfy({
                     ["input_text", "output_text"].contains($0["type"] as? String ?? "") && $0["text"] is String
-                }
+                }), let completed = assistantEmittedTextByTurnID[scope.turnID], completed.itemID == scope.itemID
+                else { return true }
+                let text = content.compactMap { $0["text"] as? String }.joined()
+                return !completed.text.utf8.elementsEqual(text.utf8)
+                    && !(AgentQuietCheckInMode.isExactToken(completed.text) && AgentQuietCheckInMode.isExactToken(text))
             default: return true
             }
         case "reasoning":

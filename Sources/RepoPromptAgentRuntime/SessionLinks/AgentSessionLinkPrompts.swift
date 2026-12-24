@@ -39,16 +39,8 @@ package enum AgentSessionLinkPrompts {
     }
 
     package static func routineQuietWakeInstruction(for provider: AgentSessionLinkPromptProviderContext) -> String {
-        switch provider {
-        case .antigravity:
-            "This replaces earlier routine wake instructions. If no action or reply is needed, call self_noop once, then reply briefly."
-        case .claudeCode:
-            "Nothing needed? Call self_noop, then reply briefly."
-        case .codexExec:
-            "Nothing needed? Call self_noop."
-        default:
-            ""
-        }
+        guard supportsQuietCheckIn(provider) else { return "" }
+        return "Nothing needed? Reply only \(AgentQuietCheckInMode.token), without tools."
     }
 
     /// Hard cap on the baseline supplement, before the separate optional-input markup delta and

@@ -1035,16 +1035,10 @@ extension ACPIntegratedAgentModeRunner {
         var binding = hooks.bindTerminalSession(session)
         let classifiesQuiet = admitted && ownsInput() && session.quietLedger.candidateStartKey(owner: ownership) != nil
         if classifiesQuiet, let tracker, let controller {
-            let hasIndexedResult: @MainActor () -> Bool = {
-                guard let row = session.quietLedger.acpRow(owner: ownership), let native = row.native,
-                      let index = session.indexedToolItemIndices(invocationID: native).last else { return false }
-                return session.items[index].id == row.id && session.items[index].kind == .toolResult
-            }
             binding.hooks.flushQuietToolObservations = {
                 guard ownsInput() else { return false }
                 await tracker.waitForPendingEventDeliveries()
-                // The row must already be terminal before generic pending-card repair runs.
-                return ownsInput() && hasIndexedResult()
+                return ownsInput()
             }
             binding.hooks.quietToolObservationsAreComplete = { [weak self, weak session] in
                 guard let self, let session, ownsInput() else { return false }
@@ -1056,7 +1050,7 @@ extension ACPIntegratedAgentModeRunner {
                     session.quietLedger.noteOccurrence(owner: ownership, reason: .inventory)
                     return false
                 }
-                return hasIndexedResult()
+                return true
             }
         }
         await terminalCommitBarrier.commit(.init(

@@ -104,8 +104,6 @@ package struct AgentSessionLinkAutoWakeAttempt {
     /// Stored rather than re-derived because every later gate evaluates the *same* basis the
     /// reservation was made under, and a manual basis has no queue state that could recover it.
     package var admissionBasis: AgentSessionLinkWakeAdmissionDecision.Basis
-    /// Original idle-route candidacy, not catalog proof. Can upgrade only before acquisition.
-    package var routineQuietCandidate = false
     /// Only retries of this physical wake may disregard its own interval stamp.
     package var acquiredInterval: (stamp: AgentSessionLinkOversightWakeDispatch, priorDeadline: ContinuousClock.Instant?)?
     /// Acquisition freezes status and attention. Overlapping handoffs add only released messages

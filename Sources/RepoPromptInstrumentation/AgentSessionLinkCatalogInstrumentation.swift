@@ -22,10 +22,6 @@ package enum AgentSessionLinkQuietReleaseOutcome: String {
     case aborted, unqualified, withdrawn, omitted, instructed
 }
 
-package enum AgentSessionLinkReturnedDefinition: String {
-    case unknown, absent, exact, ambiguous, different
-}
-
 /// The sink receives only identifiers, bounded generations, and closed presence/outcome values.
 /// Hashing and local logging remain the app adapter's responsibility.
 package enum AgentSessionLinkCatalogEvent {
@@ -50,7 +46,7 @@ package enum AgentSessionLinkCatalogEvent {
     )
     case repairTransition(runID: UUID?, tabID: UUID, outcome: AgentSessionLinkCatalogOutcome)
     case toolCallReceived(runID: UUID?, tabID: UUID?, connectionID: UUID)
-    case quietQualification(periodic: Bool, definition: AgentSessionLinkReturnedDefinition, outcome: AgentSessionLinkQuietReleaseOutcome)
+    case quietQualification(periodic: Bool, outcome: AgentSessionLinkQuietReleaseOutcome)
 }
 
 package protocol AgentSessionLinkCatalogEventSink: Sendable {

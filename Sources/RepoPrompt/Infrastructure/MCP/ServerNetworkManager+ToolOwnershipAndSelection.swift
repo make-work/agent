@@ -1054,7 +1054,7 @@ extension ServerNetworkManager {
         let routeToken: AgentSessionLinkRunCatalogRouteToken
         /// Catalog reachability only (observation or peer communication). Confers no outbound authority.
         let hasAnyActiveLink: Bool
-        /// Kept separate for observer prompt/catalog readiness, `self_noop`, and outbound operations.
+        /// Kept separate for observer prompt/catalog readiness and outbound operations.
         let hasActiveOutboundLink: Bool
         /// Active bidirectional peer communication reachability.
         var hasActiveCommunication = false
@@ -1075,9 +1075,6 @@ extension ServerNetworkManager {
             var grants: Set<String> = []
             if hasAnyActiveLink || hasActivatedOverseer {
                 grants.insert(MCPWindowToolName.agentSessionLink)
-            }
-            if hasActiveOutboundLink {
-                grants.insert(MCPWindowToolName.selfNoop)
             }
             if canListBecomeOverseer {
                 grants.insert(MCPWindowToolName.becomeOverseer)
@@ -1216,8 +1213,7 @@ extension ServerNetworkManager {
                 && revalidatedAuthority.hasActiveCommunication == authoritySnapshot.hasActiveCommunication
         } else if authoritySnapshot.derivedSurface == .full, revalidatedAuthority.derivedSurface == .full {
             // Outbound Manage already exposes the complete `.full` catalog surface; a concurrent
-            // peer-communication readiness recovery/suspension does not alter catalog advertisement
-            // or `self_noop` eligibility.
+            // peer-communication readiness recovery/suspension does not alter catalog advertisement.
             revalidatedAuthority.outboundLinkSetRevision == authoritySnapshot.outboundLinkSetRevision
                 && revalidatedAuthority.inboundLinkSetRevision == authoritySnapshot.inboundLinkSetRevision
                 && revalidatedAuthority.hasObservationLink == authoritySnapshot.hasObservationLink

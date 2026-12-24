@@ -6465,8 +6465,6 @@ actor MonitorStubCodexAuthRecovery: CodexManagedAuthRecovering {
 }
 
 extension AgentSessionLinkCodexPromptAdapterTests {
-    /// These producer-lifetime units keep the fake route's actual missing-definition claim
-    /// ordinary. Registered W2/W3 tests own advertised-tool/native association integration.
     private func seedCodexMarkerLifetimeBaseline(_ fixture: Fixture) {
         XCTAssertNil(fixture.session.activeRunOwnership)
         fixture.session.runState = .completed
@@ -6475,49 +6473,31 @@ extension AgentSessionLinkCodexPromptAdapterTests {
         fixture.viewModel.refreshDerivedTranscriptState(for: fixture.session, publishActivePresentation: false)
     }
 
-    private func beginCodexMarkerLifetimeOwner(_ fixture: Fixture, wakeID: UUID, source: String) throws -> AgentRunOwnership {
+    /// Opens the attempt only. The real send proves the invitation and acquires the wake.
+    private func beginCodexQuietOwner(_ fixture: Fixture, wakeID: UUID, source: String) throws -> AgentRunOwnership {
         XCTAssertNil(fixture.session.activeRunOwnership)
         let claim = try XCTUnwrap(fixture.viewModel.linkExecutionRuntime.agentSessionLinkPromptClaim(for: fixture.session, dispatchID: .autoWake(wakeID: wakeID)))
-        XCTAssertFalse(claim.routineQuietCheckIn, "The existing fake publisher does not establish returned self_noop evidence")
-        XCTAssertFalse(claim.fragment.contains("Nothing needed? Call self_noop"))
-        // Isolate routine origin at the typed owner. Acquire before begin so the missing-proof
-        // transport claim cannot be mistaken for a newly qualified production quiet dispatch.
-        XCTAssertTrue(fixture.viewModel.linkExecutionRuntime.agentSessionLinkAcquirePhysicalDispatch(for: fixture.session, dispatchID: claim.dispatchID))
+        XCTAssertTrue(claim.routineQuietCheckIn)
+        XCTAssertNil(fixture.session.oversight.pendingAutoWake?.quietMarkerProducerLifetime)
         let owner = fixture.session.beginRunAttempt(source: source)
         XCTAssertNotNil(fixture.session.quietLedger.baseline(owner: owner))
-        fixture.session.quietLedger.recordPhysicalDispatch(
-            owner: owner, wakeID: wakeID, routineQuietCheckIn: true, alreadyAcquired: false,
-            sourceRevision: fixture.session.sourceItemsRevision
-        )
-        var attempt = try XCTUnwrap(fixture.session.oversight.pendingAutoWake)
-        XCTAssertEqual(attempt.wakeID, wakeID)
-        XCTAssertNil(attempt.quietMarkerProducerLifetime)
-        attempt.quietMarkerProducerLifetime = try AgentQuietMarkerProducerLifetime(
-            wakeID: wakeID, binding: XCTUnwrap(fixture.session.currentRestorationBindingToken), session: fixture.session
-        )
-        fixture.session.oversight.pendingAutoWake = attempt
         return owner
     }
 
-    private func sealCodexMarkerLifetimeDeclaration(_ fixture: Fixture, owner: AgentRunOwnership, wakeID: UUID) throws {
-        let endpoint = try AgentSessionLinkEndpointTestSupport.endpoint(fixture.viewModel, tabID: fixture.tabID)
-        let runID = try XCTUnwrap(fixture.session.runID)
-        let hostInvocationID = UUID()
-        XCTAssertEqual(fixture.session.quietLedger.declarationBodyEntryCardinality(owner: owner), 0)
-        XCTAssertTrue(fixture.session.quietLedger.enterDeclarationBody(owner: owner, hostInvocationID: hostInvocationID))
-        XCTAssertTrue(fixture.session.quietLedger.acceptDeclarationBody(
-            owner: owner, hostInvocationID: hostInvocationID, wakeID: wakeID,
-            origin: .init(endpoint: endpoint, runID: runID, runAttemptID: owner.attemptID),
-            currentEndpoint: endpoint, currentRunID: runID
-        ))
-        // The direct-owner fixture has no tracker to complete a pending toolCall row.
-        fixture.session.appendItem(.init(
-            kind: .toolResult, text: "{\"result\":\"done\"}", toolName: "self_noop", toolInvocationID: hostInvocationID,
-            toolArgsJSON: "{}", toolResultJSON: "{\"result\":\"done\"}", toolIsError: false,
-            sequenceIndex: fixture.session.nextSequenceIndex
-        ))
+    private func settleCodexQuietReply(_ fixture: Fixture, owner: AgentRunOwnership, wakeID: UUID) {
+        XCTAssertEqual(fixture.session.quietLedger.routineWakeID(owner: owner), wakeID)
+        let reply = AgentChatItem.assistant(AgentQuietCheckInMode.token, sequenceIndex: fixture.session.nextSequenceIndex)
+        fixture.session.noteAcceptedStream(.init(type: "content", text: reply.text), owner: owner)
+        fixture.session.appendItem(reply)
         fixture.session.sealQuietCheckIn(owner: owner, terminalState: .completed, normal: true, hasSuccessor: false)
-        XCTAssertEqual(fixture.session.items.first(where: { $0.toolInvocationID == hostInvocationID })?.quietCheckInWakeID, wakeID)
+        XCTAssertEqual(fixture.session.items.first(where: { $0.id == reply.id })?.quietCheckInWakeID, wakeID)
+    }
+
+    /// A replay on another attempt keeps the update and loses only the closing-reply line.
+    private func withoutQuietInvitation(_ text: String) -> String {
+        let line = "\n" + AgentSessionLinkPrompts.routineQuietWakeInstruction(for: .codexExec)
+        XCTAssertTrue(text.contains(line))
+        return text.replacingOccurrences(of: line, with: "")
     }
 
     func testSuspendedNativeProducerRetainsPendingMarkerThroughClearUntilItsOwnAcceptanceOrFailure() async throws {
@@ -6533,10 +6513,10 @@ extension AgentSessionLinkCodexPromptAdapterTests {
             seedCodexMarkerLifetimeBaseline(fixture)
             let wakeID = try prepareAutoWake(fixture)
             let claim = try XCTUnwrap(fixture.viewModel.linkExecutionRuntime.agentSessionLinkPromptClaim(for: fixture.session, dispatchID: .autoWake(wakeID: wakeID)))
-            XCTAssertFalse(claim.routineQuietCheckIn)
+            XCTAssertTrue(claim.routineQuietCheckIn)
             let binding = fixture.session.currentRestorationBindingToken
             let before = try XCTUnwrap(fixture.session.quietLedger.facts)
-            let owner = try beginCodexMarkerLifetimeOwner(fixture, wakeID: wakeID, source: "test.native.suspended")
+            let owner = try beginCodexQuietOwner(fixture, wakeID: wakeID, source: "test.native.suspended")
             let gate = CatalogAuthorityGate()
             fixture.controller.setStartGate(gate, fail: fails)
             addTeardownBlock { await gate.open() }
@@ -6544,8 +6524,8 @@ extension AgentSessionLinkCodexPromptAdapterTests {
                 await fixture.coordinator.test_sendCodexNativeMessage(session: fixture.session, ownership: fixture.session.activeRunOwnership ?? fixture.session.beginRunAttempt(source: "test.codex.send"), text: "", attachments: [])
             }
             await gate.waitUntilEntered()
-            // Typed body/canonical execution precedes the real Tab seal and clear, while acceptance is suspended.
-            try sealCodexMarkerLifetimeDeclaration(fixture, owner: owner, wakeID: wakeID)
+            // The reply settles and the chat is cleared while acceptance is still suspended.
+            settleCodexQuietReply(fixture, owner: owner, wakeID: wakeID)
             XCTAssertEqual(fixture.session.quietLedger.facts, .init(settledThrough: before.settledThrough + 1, ordinaryThrough: before.ordinaryThrough))
             XCTAssertTrue(fixture.session.endRunAttempt(ifCurrent: owner, source: "test.native.sealed"))
             fixture.session.runState = .completed
@@ -6572,6 +6552,71 @@ extension AgentSessionLinkCodexPromptAdapterTests {
 }
 
 extension AgentSessionLinkCodexPromptAdapterTests {
+    /// The first send on a Codex connection holds the hook gate until its turn starts. Only another
+    /// caller waiting on that gate is pending work.
+    func testPeriodicKeepAliveKeepsItsInvitationOnFirstAndReconnectedCodexStarts() async throws {
+        for anotherCallerWaits in [false, true] {
+            var configure: ((MonitorFakeCodexController) -> Void)?
+            let fixture = try makeFixture(configureReplacement: { configure?($0) })
+            let session = fixture.session
+            let runtime = fixture.viewModel.linkExecutionRuntime
+            await fixture.inventory.publishCodex(revision: 1, targetCount: 1)
+            fixture.viewModel.agentSessionLinkPeriodicObserverIsLive = { _ in true }
+            session.oversight.periodicIdleWakeEnabled = true
+            seedCodexMarkerLifetimeBaseline(fixture)
+            let endpoint = try XCTUnwrap(runtime.agentSessionLinkObserverEndpoint(tabID: fixture.tabID))
+            for start in 1 ... 2 {
+                let label = "start=\(start) waits=\(anotherCallerWaits)"
+                let preparation = TestReleaseFence(name: "Codex periodic turn preparation")
+                addTeardownBlock { preparation.release() }
+                if start == 1 {
+                    fixture.controller.setTurnPermissionPreparationGate(preparation)
+                } else {
+                    configure = { $0.setTurnPermissionPreparationGate(preparation) }
+                    await fixture.coordinator.shutdownCodexSession(session)
+                }
+                let attempt = AgentSessionLinkAutoWakeAttempt(
+                    wakeID: UUID(), observerEndpoint: endpoint, queueEpoch: nil, queueRevision: 0,
+                    wakeFingerprint: nil, admissionBasis: .periodic, attemptedFingerprint: nil,
+                    physicalOutcome: .notAttempted, phase: .scheduled, task: nil, stopFence: .init(session: session)
+                )
+                session.oversight.pendingAutoWake = attempt
+                let wake = Task { @MainActor in await runtime.agentSessionLinkRunPeriodicAttempt(attempt, session: session) }
+                guard await preparation.waitUntilEntered() else { return }
+                XCTAssertNotNil(session.codexHookGateDispatchOwnerToken, label)
+                XCTAssertTrue(session.hasOwnPendingQuietInteraction, "The terminal check still counts the hold: \(label)")
+                XCTAssertFalse(session.hasPendingQuietInteractionBeforeDispatch, label)
+                let origin = session.codexHookGateOrigin
+                session.codexHookGateOrigin = nil
+                XCTAssertTrue(session.hasPendingQuietInteractionBeforeDispatch, "A hold this attempt does not own is pending: \(label)")
+                session.codexHookGateOrigin = origin
+                var waiter: Task<Void, Error>?
+                if anotherCallerWaits {
+                    let controller = try XCTUnwrap(session.codexController)
+                    waiter = Task { @MainActor in
+                        try await fixture.coordinator.test_gateFirstTurnForProjectHooks(session: session, controller: controller)
+                    }
+                    try await AsyncTestWait.waitUntil("another caller joined the gate") {
+                        !session.codexHookGateCoalescedContinuations.isEmpty
+                    }
+                }
+                preparation.release()
+                await wake.value
+                try await waiter?.value
+                XCTAssertEqual(fixture.startedTurns.count, start, label)
+                let input = try XCTUnwrap(fixture.startedTurns.last)
+                XCTAssertTrue(input.contains(AgentSessionLinkExecutionRuntime.periodicWakeMessage), label)
+                XCTAssertEqual(input.contains(AgentSessionLinkPrompts.routineQuietWakeInstruction(for: .codexExec)), !anotherCallerWaits, label)
+                let owner = try XCTUnwrap(session.activeRunOwnership)
+                XCTAssertEqual(session.quietLedger.routineWakeID(owner: owner), anotherCallerWaits ? nil : attempt.wakeID, label)
+                XCTAssertEqual(session.quietLedger.hasOrdinaryOccurrence(owner: owner), anotherCallerWaits, label)
+                XCTAssertNil(session.codexHookGateDispatchOwnerToken, label)
+                XCTAssertTrue(session.endRunAttempt(ifCurrent: owner, source: "test.periodic.end"), label)
+                session.runState = .completed
+            }
+        }
+    }
+
     func testFailedNewOwnerNativeReplayCannotRetireSuspendedOriginalQuietMarkerProducer() async throws {
         let fixture = try makeFixture()
         await fixture.inventory.publishCodex(revision: 1, targetCount: 1)
@@ -6584,8 +6629,8 @@ extension AgentSessionLinkCodexPromptAdapterTests {
         seedCodexMarkerLifetimeBaseline(fixture)
         let wakeID = try prepareAutoWake(fixture)
         let claim = try XCTUnwrap(fixture.viewModel.linkExecutionRuntime.agentSessionLinkPromptClaim(for: fixture.session, dispatchID: .autoWake(wakeID: wakeID)))
-        XCTAssertFalse(claim.routineQuietCheckIn)
-        let owner = try beginCodexMarkerLifetimeOwner(fixture, wakeID: wakeID, source: "test.original.quiet")
+        XCTAssertTrue(claim.routineQuietCheckIn)
+        let owner = try beginCodexQuietOwner(fixture, wakeID: wakeID, source: "test.original.quiet")
         let originalGate = CatalogAuthorityGate()
         fixture.controller.setStartGate(originalGate, fail: false)
         addTeardownBlock { await originalGate.open() }
@@ -6593,7 +6638,7 @@ extension AgentSessionLinkCodexPromptAdapterTests {
             await fixture.coordinator.test_sendCodexNativeMessage(session: fixture.session, ownership: fixture.session.activeRunOwnership ?? fixture.session.beginRunAttempt(source: "test.codex.send"), text: "", attachments: [])
         }
         await originalGate.waitUntilEntered()
-        try sealCodexMarkerLifetimeDeclaration(fixture, owner: owner, wakeID: wakeID)
+        settleCodexQuietReply(fixture, owner: owner, wakeID: wakeID)
         XCTAssertTrue(fixture.session.endRunAttempt(ifCurrent: owner, source: "test.original.quiet.sealed"))
         fixture.session.runState = .completed
         XCTAssertTrue(fixture.session.quietLedger.hiddenSourceIDs.contains(wakeID))
@@ -6606,7 +6651,7 @@ extension AgentSessionLinkCodexPromptAdapterTests {
         // effective-ID substitution reuses the dispatching wake; this is NOT managed auth replay.
         _ = await fixture.coordinator.test_sendCodexNativeMessage(session: fixture.session, ownership: fixture.session.activeRunOwnership ?? fixture.session.beginRunAttempt(source: "test.codex.send"), text: "successor", attachments: [])
         XCTAssertEqual(fixture.startedTurns.count, 3, "seed and both racing physical calls must actually be reached")
-        XCTAssertTrue(try XCTUnwrap(fixture.startedTurns.last).contains(claim.fragment))
+        XCTAssertTrue(try XCTUnwrap(fixture.startedTurns.last).contains(withoutQuietInvitation(claim.fragment)))
         XCTAssertNil(fixture.session.quietLedger.candidateStartKey(owner: successor), "new-owner replay is ordinary")
         XCTAssertTrue(fixture.session.quietLedger.hiddenSourceIDs.contains(wakeID), "replay completion must not prune the still-suspended original producer")
         await originalGate.open()
@@ -6627,8 +6672,8 @@ extension AgentSessionLinkCodexPromptAdapterTests {
         seedCodexMarkerLifetimeBaseline(fixture)
         let wakeID = try prepareAutoWake(fixture)
         let claim = try XCTUnwrap(fixture.viewModel.linkExecutionRuntime.agentSessionLinkPromptClaim(for: fixture.session, dispatchID: .autoWake(wakeID: wakeID)))
-        XCTAssertFalse(claim.routineQuietCheckIn)
-        let owner = try beginCodexMarkerLifetimeOwner(fixture, wakeID: wakeID, source: "test.original")
+        XCTAssertTrue(claim.routineQuietCheckIn)
+        let owner = try beginCodexQuietOwner(fixture, wakeID: wakeID, source: "test.original")
         let originalGate = CatalogAuthorityGate()
         fixture.controller.setStartGate(originalGate, fail: true)
         addTeardownBlock { await originalGate.open() }
@@ -6636,7 +6681,7 @@ extension AgentSessionLinkCodexPromptAdapterTests {
             await fixture.coordinator.test_sendCodexNativeMessage(session: fixture.session, ownership: fixture.session.activeRunOwnership ?? fixture.session.beginRunAttempt(source: "test.codex.send"), text: "", attachments: [])
         }
         await originalGate.waitUntilEntered()
-        try sealCodexMarkerLifetimeDeclaration(fixture, owner: owner, wakeID: wakeID)
+        settleCodexQuietReply(fixture, owner: owner, wakeID: wakeID)
         XCTAssertTrue(fixture.session.endRunAttempt(ifCurrent: owner, source: "test.original.sealed"))
         fixture.session.runState = .completed
         let successor = fixture.session.beginRunAttempt(source: "test.other.producer")
@@ -6648,7 +6693,7 @@ extension AgentSessionLinkCodexPromptAdapterTests {
         }
         await otherGate.waitUntilEntered()
         XCTAssertEqual(fixture.startedTurns.count, 3)
-        XCTAssertTrue(try XCTUnwrap(fixture.startedTurns.last).contains(claim.fragment))
+        XCTAssertTrue(try XCTUnwrap(fixture.startedTurns.last).contains(withoutQuietInvitation(claim.fragment)))
         XCTAssertNil(fixture.session.quietLedger.candidateStartKey(owner: successor))
         await originalGate.open()
         _ = await original.value
@@ -6679,8 +6724,8 @@ extension AgentSessionLinkCodexPromptAdapterTests {
                 seedCodexMarkerLifetimeBaseline(fixture)
                 let wakeID = try prepareAutoWake(fixture)
                 let originalClaim = try XCTUnwrap(fixture.viewModel.linkExecutionRuntime.agentSessionLinkPromptClaim(for: fixture.session, dispatchID: .autoWake(wakeID: wakeID)))
-                XCTAssertFalse(originalClaim.routineQuietCheckIn)
-                let owner = try beginCodexMarkerLifetimeOwner(fixture, wakeID: wakeID, source: "test.quiet.original")
+                XCTAssertTrue(originalClaim.routineQuietCheckIn)
+                let owner = try beginCodexQuietOwner(fixture, wakeID: wakeID, source: "test.quiet.original")
                 let originalGate = CatalogAuthorityGate()
                 fixture.controller.setStartGate(originalGate, fail: true)
                 addTeardownBlock { await originalGate.open() }
@@ -6690,7 +6735,7 @@ extension AgentSessionLinkCodexPromptAdapterTests {
                 await originalGate.waitUntilEntered()
                 weak var cohort = fixture.session.oversight.pendingAutoWake?.quietMarkerProducerLifetime
                 XCTAssertNotNil(cohort)
-                try sealCodexMarkerLifetimeDeclaration(fixture, owner: owner, wakeID: wakeID)
+                settleCodexQuietReply(fixture, owner: owner, wakeID: wakeID)
                 XCTAssertTrue(fixture.session.endRunAttempt(ifCurrent: owner, source: "test.quiet.sealed"))
                 fixture.session.runState = .completed
                 if losesPendingClaim {
@@ -6785,7 +6830,7 @@ extension AgentSessionLinkCodexPromptAdapterTests {
         // A new wake is parked behind recovery, not adopted by the accepted-baseline replay.
         let wakeID = try prepareAutoWake(fixture)
         let claim = try XCTUnwrap(fixture.viewModel.linkExecutionRuntime.agentSessionLinkPromptClaim(for: fixture.session, dispatchID: .autoWake(wakeID: wakeID)))
-        XCTAssertFalse(claim.routineQuietCheckIn)
+        XCTAssertTrue(claim.routineQuietCheckIn)
         fixture.session.oversight.pendingAutoWake?.phase = .awaitingSettlement
         let replayOwner = fixture.session.beginRunAttempt(source: "test.auth.ordinary.replay")
         fixture.session.runState = .running
@@ -6809,19 +6854,19 @@ extension AgentSessionLinkCodexPromptAdapterTests {
         fixture.session.runState = .completed
         XCTAssertEqual(fixture.session.oversight.pendingAutoWake?.wakeID, wakeID, "the wake is still owed after replay")
 
-        // Its own typed declaration/physical producer, not auth replay, owns the marker lifetime.
+        // Its own physical producer, not auth replay, owns the marker lifetime.
         seedCodexMarkerLifetimeBaseline(fixture)
         fixture.session.oversight.pendingAutoWake?.phase = .preparingDispatch
         let wakeGate = CatalogAuthorityGate()
         replacement.setStartGate(wakeGate, fail: false)
         addTeardownBlock { await wakeGate.open() }
-        let owner = try beginCodexMarkerLifetimeOwner(fixture, wakeID: wakeID, source: "test.auth.fresh-wake")
+        let owner = try beginCodexQuietOwner(fixture, wakeID: wakeID, source: "test.auth.fresh-wake")
         let producer = Task { @MainActor in
             await fixture.coordinator.test_sendCodexNativeMessage(session: fixture.session, ownership: fixture.session.activeRunOwnership ?? fixture.session.beginRunAttempt(source: "test.codex.send"), text: "", attachments: [])
         }
         try await wakeGate.waitUntilEntered(timeout: 3)
         XCTAssertEqual(replacement.startedTurns, [acceptedText, AgentSessionLinkPromptComposer.decorated("", with: claim)])
-        try sealCodexMarkerLifetimeDeclaration(fixture, owner: owner, wakeID: wakeID)
+        settleCodexQuietReply(fixture, owner: owner, wakeID: wakeID)
         XCTAssertTrue(fixture.session.endRunAttempt(ifCurrent: owner, source: "test.auth.fresh-wake.sealed"))
         fixture.session.runState = .completed
         weak var cohort = fixture.session.oversight.pendingAutoWake?.quietMarkerProducerLifetime
@@ -6963,8 +7008,8 @@ extension AgentSessionLinkCodexPromptAdapterTests {
         seedCodexMarkerLifetimeBaseline(fixture)
         let wakeID = try prepareAutoWake(fixture)
         let claim = try XCTUnwrap(fixture.viewModel.linkExecutionRuntime.agentSessionLinkPromptClaim(for: fixture.session, dispatchID: .autoWake(wakeID: wakeID)))
-        XCTAssertFalse(claim.routineQuietCheckIn)
-        let owner = try beginCodexMarkerLifetimeOwner(fixture, wakeID: wakeID, source: "test.fallback.original")
+        XCTAssertTrue(claim.routineQuietCheckIn)
+        let owner = try beginCodexQuietOwner(fixture, wakeID: wakeID, source: "test.fallback.original")
         let originalGate = CatalogAuthorityGate()
         fixture.controller.setStartGate(originalGate, fail: true)
         addTeardownBlock { await originalGate.open() }
@@ -6972,7 +7017,7 @@ extension AgentSessionLinkCodexPromptAdapterTests {
             await fixture.coordinator.test_sendCodexNativeMessage(session: fixture.session, ownership: fixture.session.activeRunOwnership ?? fixture.session.beginRunAttempt(source: "test.codex.send"), text: "", attachments: [])
         }
         await originalGate.waitUntilEntered()
-        try sealCodexMarkerLifetimeDeclaration(fixture, owner: owner, wakeID: wakeID)
+        settleCodexQuietReply(fixture, owner: owner, wakeID: wakeID)
         XCTAssertTrue(fixture.session.endRunAttempt(ifCurrent: owner, source: "test.fallback.quiet.end"))
         fixture.session.runState = .completed
         let successor = fixture.session.beginRunAttempt(source: "test.fallback.successor")
@@ -7001,7 +7046,7 @@ extension AgentSessionLinkCodexPromptAdapterTests {
         try await AsyncTestWait.waitUntil("the queued head reaches its actual physical start") {
             await MainActor.run { fixture.startedTurns.count == 3 }
         }
-        XCTAssertEqual(fixture.startedTurns.last, AgentSessionLinkPromptComposer.decorated("physical fallback", with: claim))
+        XCTAssertEqual(fixture.startedTurns.last, withoutQuietInvitation(AgentSessionLinkPromptComposer.decorated("physical fallback", with: claim)))
         XCTAssertNil(fixture.session.quietLedger.candidateStartKey(owner: successor))
         weak var cohort = fixture.session.oversight.pendingAutoWake?.quietMarkerProducerLifetime
         await originalGate.open()

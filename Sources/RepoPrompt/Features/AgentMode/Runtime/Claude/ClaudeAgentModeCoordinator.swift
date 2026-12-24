@@ -631,29 +631,16 @@ final class ClaudeAgentModeCoordinator {
                 return listener.deferFollowUps(session.pendingInstructions, after: revision.commitID)
             }
         }
-        #if DEBUG
-            if session.test_flushQuietToolObservations != nil { return binding }
-        #endif
-        binding.hooks.flushQuietToolObservations = { [weak self, weak session] in
-            guard let self, let session, session.isCurrentRunAttemptForCurrentBinding(owner, expectedRunID: runID),
-                  session.quietLedger.acceptedDeclarationInvocationID(owner: owner) != nil,
-                  !hasActiveMCPTools(runID),
-                  !ServerNetworkManager.shared.hasPendingToolCardObservations(windowID: windowID, runID: runID),
-                  let handler = toolHandlerByTabID[session.tabID] else { return false }
-            // Returned MCP calls may have enqueued their first host callback without delivering it.
-            // Drain that existing FIFO before requiring its exact native/host join at the second cut.
-            await handler.waitForPendingEventDeliveries()
-            return true
-        }
-        binding.hooks.quietToolObservationsAreComplete = { [weak self, weak session] in
-            guard let self, let session, session.isCurrentRunAttemptForCurrentBinding(owner, expectedRunID: runID),
-                  let id = session.quietLedger.acceptedDeclarationInvocationID(owner: owner),
-                  !hasActiveMCPTools(runID),
-                  !ServerNetworkManager.shared.hasPendingToolCardObservations(windowID: windowID, runID: runID),
-                  let handler = toolHandlerByTabID[session.tabID] else { return false }
-            return handler.hasCompleteExactAssociation(hostInvocationID: id, owner: owner, session: session)
-                && session.quietLedger.declarationMaySeal(owner: owner, canonicalInvocations: [id])
-        }
+        let tabID = session.tabID
+        binding.requireNoToolActivity(
+            session: session, owner: owner, runID: runID,
+            tracker: { [weak self] in self?.toolHandlerByTabID[tabID]?.trackingController },
+            hostIsDrained: { [weak self] runID in
+                guard let self else { return false }
+                return !hasActiveMCPTools(runID)
+                    && !ServerNetworkManager.shared.hasPendingToolCardObservations(windowID: windowID, runID: runID)
+            }
+        )
         return binding
     }
 

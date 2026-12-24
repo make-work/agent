@@ -102,7 +102,7 @@ final class ACPAgentSessionControllerHostTests: XCTestCase {
     }
 
     #if DEBUG
-        static func observationController(dropNormalizedEvents: Bool) throws -> ACPAgentSessionController {
+        private func observationController(dropNormalizedEvents: Bool) throws -> ACPAgentSessionController {
             let provider: any ACPAgentProvider = if dropNormalizedEvents {
                 FixtureProvider(providerID: .antigravity, script: "/dev/null", observations: "/dev/null")
             } else {
@@ -111,7 +111,7 @@ final class ACPAgentSessionControllerHostTests: XCTestCase {
                     prepareSessionHome: { URL(fileURLWithPath: "/dev/null") },
                     toolNames: ACPToolNameResolution(
                         isRepoPromptServerIdentifier: { $0 == "RepoPromptCE" },
-                        canonicalRepoPromptToolName: { $0 == "mcp__RepoPromptCE__self_noop" ? "self_noop" : nil },
+                        canonicalRepoPromptToolName: { $0 == "mcp__RepoPromptCE__read_file" ? "read_file" : nil },
                         isRepoPromptToolNameWithServerPrefix: { $0.hasPrefix("mcp__RepoPromptCE__") }
                     )
                 )
@@ -121,6 +121,166 @@ final class ACPAgentSessionControllerHostTests: XCTestCase {
                 resumeSessionID: nil, attachments: [], taskLabelKind: nil
             )
             return try ACPAgentSessionController(provider: provider, runRequest: request, host: RecordingHost())
+        }
+
+        /// Synthetic protocol frames, not a qualification of an installed provider version.
+        private func observe(
+            _ updates: [[String: Any]], session: String? = "current", replay: Bool = false,
+            active: Bool = true, drop: Bool = false
+        ) async throws -> (rows: [AIStreamResult], inventory: ACPAgentSessionController.ToolInventory) {
+            let controller = try observationController(dropNormalizedEvents: drop)
+            let packets = updates.map { update -> (String, [String: Any]) in
+                var params: [String: Any] = ["update": update]
+                params["sessionId"] = session
+                return ("session/update", params)
+            }
+            let events = await controller.test_replayQuietNotifications(packets, sessionID: "current", loadReplay: replay, activePrompt: active)
+            return (events.compactMap { event in
+                guard case let .stream(result) = event else { return nil }
+                return result
+            }, controller.antigravityToolInventory)
+        }
+
+        private var toolCall: [String: Any] {
+            ["sessionUpdate": "tool_call", "toolCallId": "one", "name": "mcp_RepoPromptCE_read_file", "status": "in_progress"]
+        }
+
+        private func toolUpdate(_ status: String, id: String = "one") -> [String: Any] {
+            ["sessionUpdate": "tool_call_update", "toolCallId": id, "status": status]
+        }
+
+        /// A sparse update can normalize to nothing, so the evidence comes from the raw frame.
+        func testEveryRawAntigravityToolUpdateIsReportedEvenWhenNoRowSurvives() async throws {
+            let updates: [[String: Any]] = [
+                toolCall, toolUpdate("pending"), toolUpdate("future_status"), ["sessionUpdate": "tool_call_update"],
+                ["sessionUpdate": "usage_update", "toolCallId": "hidden"], toolUpdate("completed")
+            ]
+            for drop in [false, true] {
+                let (rows, _) = try await observe(updates, drop: drop)
+                XCTAssertEqual(rows.compactMap(\.antigravityQuietEvidence), Array(repeating: .rejectedTool, count: updates.count))
+                XCTAssertTrue(rows.filter { $0.antigravityQuietEvidence != nil }.allSatisfy { $0.type == "event" && $0.text == nil && $0.toolInvocationID == nil })
+                XCTAssertEqual(rows.contains { $0.type == "tool_call" }, !drop)
+            }
+        }
+
+        func testAntigravityTelemetryStaysNeutralWithNewFieldsButUnknownUpdatesDoNot() async throws {
+            let meta: [String: Any] = ["antigravity": ["future": 1]]
+            let text: [String: Any] = ["type": "text", "text": "[rp:noop]", "_meta": meta]
+            let neutral: [[String: Any]] = [
+                ["sessionUpdate": "usage_update", "used": 7, "size": 100, "_meta": meta, "future": true],
+                ["sessionUpdate": "usage_update", "used": 7, "size": 100, "cost": ["amount": 0.5, "currency": "USD"]],
+                ["sessionUpdate": "usage_update", "used": 7, "size": 100, "cost": NSNull(), "error": NSNull()],
+                ["sessionUpdate": "session_info_update", "title": "Title", "future": ["nested": 1]],
+                ["sessionUpdate": "available_commands_update", "availableCommands": [["name": "a"]], "future": 1],
+                ["sessionUpdate": "agent_thought_chunk", "content": text, "_meta": meta],
+                ["sessionUpdate": "agent_message_chunk", "content": text, "messageId": "m", "_meta": meta]
+            ]
+            let quiet = try await observe(neutral)
+            XCTAssertTrue(quiet.rows.compactMap(\.antigravityQuietEvidence).allSatisfy { $0 == .sessionInfo })
+            XCTAssertEqual(quiet.rows.filter { $0.type == "content" }.map(\.text), ["[rp:noop]"])
+            let rejected: [[String: Any]] = [
+                ["sessionUpdate": "future_update"], ["sessionUpdate": 7], ["sessionUpdate": "plan", "entries": [String]()],
+                ["sessionUpdate": "usage_update", "used": 1, "content": ["type": "text", "text": "Work done"]],
+                ["sessionUpdate": "usage_update", "used": 1, "future": [["note": "Work done"]]],
+                ["sessionUpdate": "usage_update", "used": 1, "future": ["sessionUpdate": "Work done"]],
+                ["sessionUpdate": "usage_update", "used": 1, "error": ["code": 500]],
+                ["sessionUpdate": "usage_update", "used": "1"], ["sessionUpdate": "usage_update", "used": 1, "size": true],
+                ["sessionUpdate": "usage_update", "used": 1, "cost": "free"], ["sessionUpdate": "usage_update"],
+                ["sessionUpdate": "usage_update", "used": 1, "cost": ["amount": 1, "currency": "USD", "message": "Work done"]],
+                ["sessionUpdate": "session_info_update", "title": 7],
+                ["sessionUpdate": "session_info_update", "title": "Title", "message": "Work done"],
+                ["sessionUpdate": "available_commands_update", "availableCommands": "none"],
+                ["sessionUpdate": "available_commands_update", "availableCommands": [[String: Any]](), "error": true],
+                ["sessionUpdate": "config_option_update", "configOptions": [[String: Any]](), "content": "Work done"],
+                ["sessionUpdate": "agent_message_chunk", "content": text, "future": 1],
+                ["sessionUpdate": "agent_message_chunk", "content": ["type": "image", "data": ""]]
+            ]
+            for update in rejected {
+                let (rows, _) = try await observe([update])
+                XCTAssertEqual(rows.compactMap(\.antigravityQuietEvidence), [.rejectedUpdate], "\(update)")
+            }
+        }
+
+        /// Normalization drops these lists whole, so each entry has to be plain telemetry.
+        func testAntigravityCommandAndConfigEntriesCannotHideTextOrErrors() async throws {
+            func commands(_ entry: [String: Any]) -> [String: Any] {
+                ["sessionUpdate": "available_commands_update", "availableCommands": [["name": "a"], entry]]
+            }
+            func config(_ fields: [String: Any]) -> [String: Any] {
+                let option: [String: Any] = [
+                    "id": "model", "name": "Model", "category": "model", "type": "select", "currentValue": "m",
+                    "options": [["value": "m", "name": "M"]]
+                ]
+                return ["sessionUpdate": "config_option_update", "configOptions": [option.merging(fields) { _, new in new }]]
+            }
+            let error: [String: Any] = ["code": 500]
+            let neutral = [
+                commands(["name": "b", "description": "B", "input": ["hint": "path"], "future": 1, "_meta": ["note": "x"]]),
+                commands(["name": "b", "input": NSNull()]),
+                config(["future": ["nested": true]]),
+                config(["type": "boolean", "currentValue": true, "options": NSNull()]),
+                config(["options": [["group": "g", "name": "G", "options": [["value": "m", "name": "M", "description": "M"]]]]])
+            ]
+            let quiet = try await observe(neutral)
+            XCTAssertTrue(quiet.rows.isEmpty, "\(quiet.rows)")
+            let rejected = [
+                commands(["name": 7, "error": error]), commands(["name": 7]), commands([:]),
+                commands(["name": "b", "error": error]), commands(["name": "b", "message": "Work done"]),
+                commands(["name": "b", "description": 7]), commands(["name": "b", "input": "path"]),
+                commands(["name": "b", "input": ["hint": 7]]),
+                commands(["name": "b", "isError": true]), commands(["name": "b", "future": ["toolCall": [String: Any]()]]),
+                commands(["name": "b", "input": ["hint": "path", "rawInput": [String: Any]()]]),
+                config(["options": [["value": "m", "toolCall": [String: Any]()]]]),
+                config(["currentValue": true]), config(["type": "boolean", "currentValue": "yes"]),
+                config(["type": "boolean", "currentValue": NSNumber(value: 1)]), config(["type": "future"]),
+                commands(["name": "b", "input": ["hint": "path", "error": error]]),
+                commands(["name": "b", "sessionUpdate": "Work done"]),
+                config(["id": 7]), config(["error": error]), config(["message": "Work done"]),
+                config(["name": 7]), config(["currentValue": ["text": "Work done"]]), config(["options": "m"]),
+                config(["options": [["value": "m", "error": error]]]), config(["options": [["name": "M"]]]),
+                config(["options": [["group": "g", "options": [["value": "m", "text": "Work done"]]]]])
+            ]
+            for update in rejected {
+                let (rows, _) = try await observe([update])
+                XCTAssertEqual(rows.compactMap(\.antigravityQuietEvidence), [.rejectedUpdate], "\(update)")
+            }
+        }
+
+        func testAntigravityLoadReplayTracksToolsByExactIDWithoutLiveEvidence() async throws {
+            var call = toolCall
+            call["toolCallId"] = "é"
+            for (id, balanced) in [("é", true), ("e\u{301}", false)] {
+                let replay = try await observe([call, toolUpdate("completed", id: id)], replay: true)
+                XCTAssertTrue(replay.rows.isEmpty)
+                XCTAssertEqual(replay.inventory, balanced ? .empty : .open)
+            }
+            let malformed = try await observe([call, ["sessionUpdate": "tool_call_update", "status": "completed"]], replay: true)
+            XCTAssertTrue(malformed.rows.isEmpty)
+            XCTAssertEqual(malformed.inventory, .uncertain)
+        }
+
+        func testAntigravityUpdatesFromForeignOrMissingSessionsAreReportedOnlyDuringAPrompt() async throws {
+            let usage: [String: Any] = ["sessionUpdate": "usage_update", "used": 7, "size": 100]
+            for session: String? in ["other", nil] {
+                let observed = try await observe([toolCall, usage], session: session)
+                XCTAssertEqual(observed.rows.compactMap(\.antigravityQuietEvidence), [.rejectedTool, .rejectedUpdate])
+            }
+            let inactive = try await observe([toolCall], active: false)
+            XCTAssertTrue(inactive.rows.compactMap(\.antigravityQuietEvidence).isEmpty)
+            XCTAssertEqual(inactive.inventory, .open)
+        }
+
+        func testDroppedAntigravityMessageIsReportedWithoutDuplicatingDeliveredText() async throws {
+            let messages: [[String: Any]] = [
+                ["sessionUpdate": "agent_message_chunk", "content": ""],
+                ["sessionUpdate": "agent_message_chunk", "content": ["type": "text", "text": " \n"]],
+                ["sessionUpdate": "agent_message_chunk", "content": [["type": "text", "text": ""], ["type": "text", "text": "\u{200B}"]]]
+            ]
+            let dropped = try await observe(messages, drop: true)
+            XCTAssertEqual(dropped.rows.compactMap(\.antigravityQuietEvidence), [.rejectedUpdate, .rejectedUpdate])
+            let delivered = try await observe(messages)
+            XCTAssertEqual(delivered.rows.map(\.text), [" \n", "\u{200B}"])
+            XCTAssertTrue(delivered.rows.compactMap(\.antigravityQuietEvidence).isEmpty)
         }
     #endif
 
@@ -475,7 +635,11 @@ final class ACPAgentSessionControllerHostTests: XCTestCase {
                 XCTAssertFalse(lateReceipt.mayHaveBeenWritten)
             }
             await controller.shutdown()
-            let captured = await events.value
+            // Text-less events carry quiet check-in evidence, not transcript rows.
+            let captured = await events.value.filter {
+                if case let .stream(result) = $0 { return result.type != "event" }
+                return true
+            }
             let timerID = ACPRuntimeEventParsing.stableInvocationUUID(rawValue: "timer")
             guard case let .stream(start)? = captured.first else { return XCTFail("Expected the timer start") }
             XCTAssertEqual(start.type, "tool_call")
@@ -529,7 +693,8 @@ final class ACPAgentSessionControllerHostTests: XCTestCase {
             let events = await controller.test_replayQuietNotifications(packets, sessionID: "current", loadReplay: false)
             await controller.shutdown()
             let results: [AIStreamResult] = events.compactMap {
-                guard case let .stream(result) = $0 else { return nil }
+                // Quiet check-in evidence precedes each row and is covered separately.
+                guard case let .stream(result) = $0, result.type != "event" else { return nil }
                 return result
             }
             if results.contains(where: { $0.type == "error" }) {

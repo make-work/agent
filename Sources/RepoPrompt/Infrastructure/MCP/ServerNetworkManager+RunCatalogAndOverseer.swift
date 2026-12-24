@@ -408,7 +408,7 @@ extension ServerNetworkManager {
               runCatalogSocketIsCurrent(incarnation) else { return .init(needsRelist: false) }
         let runID = initialRouteToken?.runID ?? runIDByConnectionID[connectionID]
         let synthetic = capturedIncarnation == nil
-        let actualSelfNoop = returnedCatalog?[MCPWindowToolName.selfNoop]
+        let actualSelfNoop = returnedCatalog.map { $0[MCPWindowToolName.selfNoop] ?? [] }
         let completionWatermark = catalogStartWatermark
         guard let runID, runIDByConnectionID[connectionID] == runID,
               synthetic || initialRouteToken?.runID == runID
@@ -425,7 +425,7 @@ extension ServerNetworkManager {
             await debugAfterExpectedCatalogSurfaceForTesting?()
         #endif
         // Check authority after shaping. MainActor publication can lag an unlink, and
-        // activation keeps the same oversight fingerprint even when self_noop disappears.
+        // activation keeps the same oversight fingerprint even when a listed tool disappears.
         let currentOfferInputs: MCPRunCatalogOfferInputs? = if let route = finalSnapshot?.routeToken {
             await runCatalogOfferInputs(route: route)
         } else {

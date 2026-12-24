@@ -613,14 +613,6 @@ extension MCPServerViewModel {
                 await resolveAgentSessionLinkObserverEndpoint(route: routeResources, metadata: metadata, targetWindow: targetWindow)
             },
             captureCallOrigin: { AgentSelfMCPCallOrigin.current },
-            enterNoop: { window, origin, invocationID, argumentsAreEmpty in
-                window.agentModeViewModel.enterSelfNoopBody(
-                    origin: origin, invocationID: invocationID, argumentsAreEmpty: argumentsAreEmpty
-                )
-            },
-            acceptNoop: { window, origin, endpoint, invocationID in
-                window.agentModeViewModel.acceptSelfNoopBody(origin: origin, endpoint: endpoint, invocationID: invocationID)
-            },
             readSelf: { window, endpoint, origin in
                 window.agentModeViewModel.linkExecutionRuntime.agentSelfContextSnapshot(endpoint: endpoint, origin: origin)
             },
@@ -795,15 +787,7 @@ extension MCPServerViewModel {
                 return try await becomeOverseerToolService(route: routeResources).execute(args: args)
             },
             executeAgentSelf: { [weak self] args in
-                guard let self else {
-                    if MCPInvocationContextBridge.current?.toolName == MCPWindowToolName.selfNoop {
-                        throw ServerNetworkManager.ToolDispatchAdmissionError.windowTerminal
-                    }
-                    throw MCPError.internalError("Window deallocated while executing self_compact")
-                }
-                if MCPInvocationContextBridge.current?.toolName == MCPWindowToolName.selfNoop {
-                    return try await agentSelfToolService(route: routeResources).executeNoop(args: args)
-                }
+                guard let self else { throw MCPError.internalError("Window deallocated while executing self_compact") }
                 if MCPInvocationContextBridge.current?.toolName == MCPWindowToolName.selfConfigureWake {
                     return try await agentSelfToolService(route: routeResources).configureWake(args: args)
                 }
