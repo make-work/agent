@@ -1612,10 +1612,6 @@ extension PromptViewModel {
         isDirty = true
     }
 
-    func resetPlanningPromptToDefault() {
-        customPlanningPrompt = architectPrompt.content
-    }
-
     // MARK: - Utility
 
     @MainActor

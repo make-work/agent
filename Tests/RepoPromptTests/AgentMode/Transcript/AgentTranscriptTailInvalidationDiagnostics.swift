@@ -798,7 +798,7 @@
                         workspaceID: fixture.state.workspaceManager.activeWorkspaceID, tabID: fixture.tabID,
                         suppressAskUserTranscriptUI: false, activeContextBuilderCallID: nil, activeContextBuilderResultID: nil,
                         rawToolResultPayload: payload, rawToolResultPayloadRenderRevision: revision, cancelRunID: run.activeRunID,
-                        runInteraction: run, runtimeFooter: nil, autoExpandEnabled: true,
+                        runtimeFooter: nil, autoExpandEnabled: true,
                         liveBashExecution: nil, isRecentAssistant: false, approvalVisible: false
                     ),
                     agentModeVM: vm,
@@ -814,15 +814,8 @@
             XCTAssertNotEqual(original, row(item: item, run: run, payload: "new raw result", revision: 1))
             XCTAssertNotEqual(original, row(item: fixture.source[5], run: run))
             var changedRun = run
-            changedRun.selectedModelRaw = "changed-model"
+            changedRun.activeRunID = UUID()
             XCTAssertNotEqual(original, row(item: item, run: changedRun))
-            XCTAssertEqual(row(item: item, run: changedRun).handoffConfig.defaultModelRaw, "changed-model")
-            let config = original.handoffConfig
-            XCTAssertEqual(config.itemID, item.id)
-            XCTAssertEqual(config.windowID, fixture.state.windowID)
-            let payload = await config.buildPayloadForClipboard()
-            XCTAssertTrue(payload.contains("Turn 0 rich request"))
-            XCTAssertFalse(payload.contains("Turn 1 rich request"), "The handoff callback must retain the exact row cutoff")
             let opaque = AgentTranscriptRow(
                 inputs: original.inputs,
                 agentModeVM: vm,

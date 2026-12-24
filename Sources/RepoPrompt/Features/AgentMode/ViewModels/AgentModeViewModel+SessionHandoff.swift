@@ -23,16 +23,6 @@ import SwiftUI
 extension AgentModeViewModel {
     // MARK: - Session Handoff
 
-    /// Whether the current tab has enough transcript to be worth handing off.
-    var canForkCurrentSession: Bool {
-        guard let tabID = currentTabID,
-              let session = sessions[tabID] else { return false }
-        if session.transcript.turns.contains(where: { $0.request != nil }) {
-            return true
-        }
-        return session.items.contains(where: { $0.kind == .user || $0.kind == .assistant || $0.kind == .assistantInline })
-    }
-
     /// Build the handoff payload string for a given item cutoff (used for clipboard copy and handoff).
     @MainActor
     func buildHandoffPayload(upToItemID: UUID?) async -> String {

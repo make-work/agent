@@ -39,21 +39,3 @@ enum AgentProviderSettingsMenuAction {
         }
     }
 }
-
-struct AgentProviderSettingsMenuSection: View {
-    let availableAgents: [AgentProviderKind]
-    let windowID: Int
-
-    var body: some View {
-        if AgentProviderSettingsMenuAction.shouldShow(availableAgents: availableAgents) {
-            if !availableAgents.isEmpty {
-                Divider()
-            }
-            Button {
-                AgentProviderSettingsMenuAction.open(windowID: windowID)
-            } label: {
-                Label(AgentProviderSettingsMenuAction.title, systemImage: AgentProviderSettingsMenuAction.imageSystemName)
-            }
-        }
-    }
-}

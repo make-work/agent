@@ -8,7 +8,6 @@ import SwiftUI
 
 extension EnvironmentValues {
     @Entry var isAgentDetailDeferred = false
-    @Entry var handoffOmittedImageCount: Binding<Int> = .constant(0)
 }
 
 /// Agent Mode view - a chat-style interface for long-running agent interactions
@@ -26,7 +25,6 @@ struct AgentModeView: View {
     @StateObject private var navigationController: AgentModeNavigationController
     @StateObject private var rootsSidebarStore: AgentWorkspaceRootsSidebarStore
     @ObservedObject private var fontScale = FontScaleManager.shared
-    @State private var omittedHandoffImageCount = 0
 
     private var currentTabID: UUID? {
         promptManager.activeComposeTabID
@@ -72,15 +70,6 @@ struct AgentModeView: View {
     var body: some View {
         content
             .environment(\.agentSessionLinkPresentationVM, agentModeVM)
-            .environment(\.handoffOmittedImageCount, $omittedHandoffImageCount)
-            .alert("Handoff completed", isPresented: Binding(
-                get: { omittedHandoffImageCount > 0 },
-                set: { if !$0 { omittedHandoffImageCount = 0 } }
-            )) {
-                Button("OK", role: .cancel) { omittedHandoffImageCount = 0 }
-            } message: {
-                Text("\(omittedHandoffImageCount) unavailable image(s) could not be copied. The new chat is ready; conversation history is unchanged.")
-            }
     }
 
     private var content: some View {
@@ -100,7 +89,6 @@ struct AgentModeView: View {
                     agentModeVM: agentModeVM,
                     sidebarUI: agentModeVM.ui.sessionSidebar,
                     promptManager: promptManager,
-                    apiSettingsVM: windowState.apiSettingsViewModel,
                     currentTabID: currentTabID,
                     onManageWorkspaces: {
                         NotificationCenter.default.post(

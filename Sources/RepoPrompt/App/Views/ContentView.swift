@@ -1,5 +1,3 @@
-import Combine
-import RepoPromptSettingsCore
 import SwiftUI
 
 // MARK: - ContentView
@@ -13,14 +11,8 @@ struct ContentView: View {
     /// Sheet for naming a brand-new preset
     @State private var showCreatePresetSheet = false
 
-    // Stable state for toolbar popovers so they survive toolbar re-evaluation
-    @State private var showMCPServerPopover = false
     @State private var showMCPStatusSheet = false
-    @State private var showRecommendationsPopover = false
     @State private var showWorkspaceSwitchOverlay = false
-
-    /// Recommendation wizard view model (lazy initialized)
-    @State private var recommendationWizardViewModel: RecommendationWizardViewModel?
 
     /// Initialize with a single WindowState,
     /// then build a ContentViewModel from it.
@@ -35,35 +27,13 @@ struct ContentView: View {
             showWorkspaceSwitchOverlay: $showWorkspaceSwitchOverlay
         )
         .toolbar {
-            ContentViewToolbarContent(
-                windowState: viewModel.state,
-                recommendationWizardViewModel: recommendationWizardViewModel,
-                showRecommendationsPopover: $showRecommendationsPopover,
-                showMCPServerPopover: $showMCPServerPopover
-            )
+            ContentViewToolbarContent(windowState: viewModel.state)
         }
         .onAppear {
             showWorkspaceSwitchOverlay = viewModel.workspaceManager.isWorkspaceSwitchOverlayVisible
 
             // Evaluate initial route (workspace entry vs main) and auto-onboarding
             viewModel.evaluateInitialRouteIfNeeded()
-
-            // Initialize recommendation wizard view model
-            if recommendationWizardViewModel == nil {
-                let engine = AutoRecommendationEngine(
-                    settingsStore: GlobalSettingsStore.shared,
-                    profileSettingsManager: GlobalSettingsStore.shared,
-                    apiSettingsViewModel: viewModel.apiSettingsViewModel
-                )
-                recommendationWizardViewModel = RecommendationWizardViewModel(
-                    engine: engine,
-                    settingsStore: GlobalSettingsStore.shared,
-                    workspaceManager: viewModel.workspaceManager,
-                    windowID: viewModel.state.windowID,
-                    presentationVisibility: viewModel.state.$isPresentationVisible.eraseToAnyPublisher(),
-                    isPopoverPresented: { [popover = $showRecommendationsPopover] in popover.wrappedValue }
-                )
-            }
         }
         .onReceive(
             NotificationCenter.default.publisher(
@@ -80,22 +50,16 @@ struct ContentView: View {
             viewModel: viewModel,
             showWorkspaceSetup: $showWorkspaceSetup,
             showCreatePresetSheet: $showCreatePresetSheet,
-            showMCPStatusSheet: $showMCPStatusSheet,
-            recommendationWizardViewModel: recommendationWizardViewModel
+            showMCPStatusSheet: $showMCPStatusSheet
         ))
         .modifier(ContentViewNotificationHandler(
             windowState: viewModel.state,
             onShowWizard: { viewModel.presentSetupGuide() },
-            onShowMCPPopover: { showMCPServerPopover = true },
             onShowCreatePresetSheet: { showCreatePresetSheet = true },
             onShowMCPStatusSheet: {
                 if !viewModel.isMCPApprovalPresentedHere {
                     showMCPStatusSheet = true
                 }
-            },
-            onShowRecommendationWizard: {
-                recommendationWizardViewModel?.refresh(navigation: .resetToIntro)
-                showRecommendationsPopover = true
             },
             onAppWillRestartForUpdate: { closeAllSheets() }
         ))

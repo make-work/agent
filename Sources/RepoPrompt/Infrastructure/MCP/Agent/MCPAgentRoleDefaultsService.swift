@@ -86,7 +86,7 @@ final class AgentModelsProfileRoleDefaultsStore: MCPAgentRoleDefaultsStoring {
 // MARK: - MCP Agent Role Defaults Service
 
 /// Centralized resolution and persistence for MCP agent role defaults.
-/// Used by the recommendation wizard, settings UI, and MCP runtime.
+/// Used by the recommendation engine, settings UI, and MCP runtime.
 @MainActor
 enum MCPAgentRoleDefaultsService {
     // MARK: - Resolution Result
@@ -284,8 +284,7 @@ enum MCPAgentRoleDefaultsService {
     // MARK: - Mutations
 
     /// Set a user-selected override for a role. An explicit selection is always
-    /// persisted; revert a role to the (recommendation-tracking) default via
-    /// `clearOverride` / `clearAllOverrides`.
+    /// persisted.
     @discardableResult
     static func setSelection(
         _ selection: AgentModelCatalog.NormalizedAgentSelection,
@@ -300,58 +299,10 @@ enum MCPAgentRoleDefaultsService {
         // An explicit role pick is a durable choice. Do NOT erase it just because it
         // currently equals a transient, availability-dependent recommendation — doing so
         // dropped the override and the role silently drifted to a different model after
-        // restart or availability change. Reverting to the recommended default stays an
-        // explicit action via clearOverride / clearAllOverrides.
+        // restart or availability change.
         overrides[role.rawValue] = selectionID.rawValue
         settingsStore.updateMCPAgentRoleOverrides(overrides, scope: scope, commit: true)
         return true
-    }
-
-    /// Clear one role's override.
-    static func clearOverride(
-        for role: AgentModelCatalog.TaskLabelKind,
-        scope: AgentModelsEditingScope,
-        settingsStore: (any MCPAgentRoleDefaultsStoring)? = nil
-    ) {
-        let settingsStore = settingsStore ?? GlobalSettingsStore.shared
-        var overrides = settingsStore.mcpAgentRoleOverrides(scope: scope) ?? [:]
-        overrides.removeValue(forKey: role.rawValue)
-        settingsStore.updateMCPAgentRoleOverrides(overrides.isEmpty ? nil : overrides, scope: scope, commit: true)
-    }
-
-    /// Clear all role overrides (revert to recommended defaults).
-    static func clearAllOverrides(
-        scope: AgentModelsEditingScope,
-        settingsStore: (any MCPAgentRoleDefaultsStoring)? = nil
-    ) {
-        let settingsStore = settingsStore ?? GlobalSettingsStore.shared
-        settingsStore.updateMCPAgentRoleOverrides(nil, scope: scope, commit: true)
-    }
-
-    /// Write a role pin atomically with its displayed model choice.
-    ///
-    /// `displayed` is the selection the surface is showing. Persisting it as the override
-    /// together with the pin is what keeps the pin eligible: a pin written against a merely
-    /// recommended (not overridden) model would be dropped by profile normalization the moment
-    /// it is saved. `selections == nil` clears only the pin, and only when the stored bucket
-    /// belongs to `displayed` — it never writes the override, so re-picking the already-checked
-    /// "Default" cannot make a recommendation-tracking role durable, nor delete a pin retained
-    /// for a different model.
-    static func setModelParameter(
-        _ selections: [ACPModelParameterSelection]?,
-        for role: AgentModelCatalog.TaskLabelKind,
-        displayed: AgentModelCatalog.NormalizedAgentSelection,
-        scope: AgentModelsEditingScope
-    ) {
-        GlobalSettingsStore.shared.setAgentModelsRoleModelParameter(
-            selections,
-            roleRawValue: role.rawValue,
-            displayedSelectionID: AgentModelSelectionID(
-                agentRaw: displayed.agent.rawValue,
-                modelRaw: displayed.modelRaw
-            ),
-            scope: scope
-        )
     }
 
     // MARK: - Private

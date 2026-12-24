@@ -5,15 +5,6 @@ import XCTest
 
 @MainActor
 final class WorkspaceCodemapUIPresentationTests: XCTestCase {
-    func testCurrentMarkerRequiresRenderablePresentationIdentity() throws {
-        let file = makeFileViewModel(name: "Marker.swift")
-        let entry = try makePresentationEntry(file: file)
-
-        XCTAssertFalse(PromptFileEntry(file: file, codemap: nil, ranges: nil).isCodemap)
-        XCTAssertTrue(PromptFileEntry(file: file, codemap: entry, ranges: nil).isCodemap)
-        XCTAssertEqual(entry.fileID, file.id)
-    }
-
     func testPreviewPayloadUsesImmutableLogicalPathAndText() throws {
         let file = makeFileViewModel(name: "Preview.swift")
         let entry = try makePresentationEntry(file: file)

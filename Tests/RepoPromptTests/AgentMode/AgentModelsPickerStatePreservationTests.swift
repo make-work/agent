@@ -34,12 +34,19 @@ final class AgentModelsPickerStatePreservationTests: XCTestCase {
         }
 
         _ = NSApplication.shared // Establish AppKit's action dispatcher; do not launch a visible app.
-        let view = AgentModelsPopoverView(promptViewModel: window.prompt, apiSettingsVM: window.api, windowID: -574)
-        let menu = NSMenu.stableMenu(from: view.contextBuilderAgentModelMenuItems())
+        let settings = AgentModelsSettingsViewModel(
+            apiSettingsVM: window.api,
+            workspaceID: workspaceID,
+            settingsManager: window.settings,
+            settingsStore: store
+        )
+        XCTAssertEqual(settings.editingScope, .workspace(workspaceID))
+        let menu = NSMenu.stableMenu(from: settings.contextBuilderAgentModelMenuItems(windowID: -574))
         let codexMenu = try XCTUnwrap(menu.items.first { $0.title == AgentProviderKind.codexExec.displayName }?.submenu)
-        let option = try XCTUnwrap(window.prompt.contextBuilderModelOptions(for: .codexExec).first {
-            $0.rawValue == AgentModel.gpt56SolHigh.rawValue
-        })
+        let option = try XCTUnwrap(
+            AgentModelCatalog.options(for: .codexExec, availability: settings.availability, surface: .contextBuilder)
+                .first { $0.rawValue == AgentModel.gpt56SolHigh.rawValue }
+        )
         let item = try XCTUnwrap(actionItem(titled: option.displayName, in: codexMenu))
         let owner = try XCTUnwrap(item.menu)
         XCTAssertTrue(item.isEnabled)
@@ -48,6 +55,7 @@ final class AgentModelsPickerStatePreservationTests: XCTestCase {
 
         XCTAssertEqual(broadEvents, 0, "A picker action is not a recommendation application.")
         XCTAssertGreaterThan(scopedEvents, 0)
+        XCTAssertEqual(settings.selectedContextBuilderModelRaw, option.rawValue)
         try assertOverlays(window, workspaceID: workspaceID, equal: dirty)
         XCTAssertEqual(window.prompt.contextBuilderAgentModelRaw, option.rawValue)
         XCTAssertTrue(store.reloadFromDisk(), "Verify the actual saved profile, not only its in-memory projection.")

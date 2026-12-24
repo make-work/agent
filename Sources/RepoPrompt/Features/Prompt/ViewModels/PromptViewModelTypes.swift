@@ -221,14 +221,6 @@ extension PromptViewModel {
         case unavailable(AIModel)
     }
 
-    struct ChatPromptEntriesCacheKey: Hashable {
-        let codeMapUsage: CodeMapUsage
-        let selectionVersion: UInt64
-        let slicesVersion: UInt64
-        let autoCodemapVersion: UInt64
-        let codemapAuthorityVersion: UInt64
-    }
-
     struct ChatPresetTokenBaselineKey: Equatable {
         let id: UUID
         let mode: ChatPresetMode

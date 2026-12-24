@@ -35,7 +35,7 @@ enum SettingKeys {
     static let showTooltips = "showTooltips"
 
     /// Whether the MCP Oracle UI exposes the Model Presets affordance.
-    /// Referenced by ChatSettingsView, MCPSettingsView, and the inline MCP toggle.
+    /// Referenced by MCPSettingsView.
     static let mcpShowModelPresets = "mcpShowModelPresets"
 
     /// App-wide UI font scale preset body size.
@@ -64,7 +64,6 @@ enum AgentModelsSettingsNotification {
     static let scopeKey = "scope"
     static let workspaceIDKey = "workspaceID"
     static let sourceWorkspaceIDKey = "sourceWorkspaceID"
-    static let deliveredStoreKey = "agentModelsSettingsDeliveredStore"
 
     enum Scope: String {
         case global
@@ -621,19 +620,6 @@ extension GlobalSettingsStore {
             return Set(RecommendationProviderKind.allCases)
         }
         return normalized
-    }
-
-    /// Updates the global provider filter. Passing all providers clears the override.
-    func setGlobalRecommendationProviderFilter(_ providers: Set<RecommendationProviderKind>, commit: Bool = true) {
-        let globalDefaultsBeforeMutation = globalDefaults
-        if providers == Set(RecommendationProviderKind.allCases) {
-            globalDefaults.recommendationProviderFilterRaw = nil
-        } else {
-            globalDefaults.recommendationProviderFilterRaw = RecommendationProviderKind.allCases
-                .filter { providers.contains($0) }
-                .map(\.rawValue)
-        }
-        persistGlobalDefaultsChange(before: globalDefaultsBeforeMutation, commit: commit)
     }
 
     func normalizeDisabledOpenAIServiceTierVariants() {

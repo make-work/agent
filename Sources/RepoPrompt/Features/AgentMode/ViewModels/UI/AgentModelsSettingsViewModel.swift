@@ -1015,12 +1015,9 @@ final class AgentModelsSettingsViewModel: ObservableObject {
 
     private func observeNotifications() {
         notificationCenter.publisher(for: .recommendationsShouldRefresh)
-            .map { _ in RecommendationEditTrace.atPost() }
             .receive(on: DispatchQueue.main)
-            .sink { [weak self] trace in
-                guard let self else { return }
-                refresh()
-                trace?.recordResult()
+            .sink { [weak self] _ in
+                self?.refresh()
             }
             .store(in: &cancellables)
 
@@ -1033,15 +1030,14 @@ final class AgentModelsSettingsViewModel: ObservableObject {
             .store(in: &cancellables)
 
         notificationCenter.publisher(for: .agentModelsSettingsDidChange)
-            .map { ($0, RecommendationEditTrace.atPost()) }
             .receive(on: DispatchQueue.main)
-            .sink { [weak self] notification, trace in
-                self?.handleAgentModelsSettingsDidChange(notification, trace: trace)
+            .sink { [weak self] notification in
+                self?.handleAgentModelsSettingsDidChange(notification)
             }
             .store(in: &cancellables)
     }
 
-    private func handleAgentModelsSettingsDidChange(_ notification: Notification, trace: RecommendationEditTrace?) {
+    private func handleAgentModelsSettingsDidChange(_ notification: Notification) {
         let scopeRaw = notification.userInfo?[AgentModelsSettingsNotification.scopeKey] as? String
         let workspaceID = notification.userInfo?[AgentModelsSettingsNotification.workspaceIDKey] as? UUID
         if scopeRaw == AgentModelsSettingsNotification.Scope.workspace.rawValue,
@@ -1051,7 +1047,6 @@ final class AgentModelsSettingsViewModel: ObservableObject {
         }
         reloadScopedState()
         refresh()
-        trace?.recordResult()
     }
 
     private func reloadScopedState() {
@@ -1114,13 +1109,6 @@ final class AgentModelsSettingsViewModel: ObservableObject {
         contextBuilderWriteIntent: ContextBuilderSettingsWriteIntent = .preserveExistingOwnership,
         _ mutation: (inout AgentModelsSettingsProfile) -> Void
     ) -> Bool {
-        let trace = RecommendationEditTrace()
-        let previous = RecommendationEditTrace.current
-        RecommendationEditTrace.current = trace
-        defer {
-            RecommendationEditTrace.current = previous
-            trace.finishSetter()
-        }
         let live = Self.liveScopedState(
             settingsManager: settingsManager,
             workspaceID: workspaceID
@@ -1144,37 +1132,24 @@ final class AgentModelsSettingsViewModel: ObservableObject {
             )
             reloadScopedState()
             refresh()
-            trace.recordResult()
             return false
         }
 
         var profile = live.profile
         mutation(&profile)
 
-        // A store without the application bridge still needs the queued refresh as a fallback.
-        let store = settingsManager.globalSettingsStore
-        let expected = AgentModelsSettingsNotification.userInfo(scope: liveScope) as NSDictionary
-        var deliveredStore: ObjectIdentifier?
-        let delivery = notificationCenter.publisher(for: .agentModelsSettingsDidChange).sink { notice in
-            guard notice.object as? GlobalSettingsStore === store,
-                  let info = notice.userInfo, expected.isEqual(to: info)
-            else { return }
-            deliveredStore = ObjectIdentifier(store)
-        }
         switch liveScope {
         case .global:
-            guard store.setGlobalAgentModelsProfileWithDeferredSave(
+            guard settingsManager.globalSettingsStore.setGlobalAgentModelsProfileWithDeferredSave(
                 profile,
                 contextBuilderWriteIntent: contextBuilderWriteIntent
             ) else { return false }
         case let .workspace(workspaceID):
             settingsManager.setWorkspaceAgentModelsProfile(workspaceID: workspaceID, profile: profile)
         }
-        delivery.cancel()
         reloadScopedState()
         refresh()
-        trace.recordResult()
-        postShouldRefresh(reason: reason, scope: liveScope, trace: trace, deliveredStore: deliveredStore)
+        postShouldRefresh(reason: reason, scope: liveScope)
         return true
     }
 
@@ -1183,7 +1158,7 @@ final class AgentModelsSettingsViewModel: ObservableObject {
     /// The closure receives the *live* dictionary rather than a replacement built from the cache.
     /// A wholesale stale replacement did not merely drop a key: profile coherence discards any
     /// effort pin whose role override disappears, so an unrelated role menu click could silently
-    /// erase a pin written by the role-defaults popover.
+    /// erase a pin written elsewhere.
     @discardableResult
     private func updateRoleDefaultOverrides(_ edit: (inout [String: String]) -> Void) -> Bool {
         let committed = updateSelectedProfile(reason: "agent_models.role_defaults") { profile in
@@ -1207,23 +1182,16 @@ final class AgentModelsSettingsViewModel: ObservableObject {
         }
     }
 
-    private func postShouldRefresh(
-        reason: String, scope: AgentModelsEditingScope, trace: RecommendationEditTrace? = nil,
-        deliveredStore: ObjectIdentifier? = nil
-    ) {
+    private func postShouldRefresh(reason: String, scope: AgentModelsEditingScope) {
         // A workspace switch before delivery must not redirect the accepted edit.
         let sourceWorkspaceID = workspaceID
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
-            let previous = RecommendationEditTrace.current
-            RecommendationEditTrace.current = trace
-            defer { RecommendationEditTrace.current = previous }
             var userInfo = AgentModelsSettingsNotification.userInfo(
                 scope: scope,
                 sourceWorkspaceID: sourceWorkspaceID
             )
             userInfo["reason"] = reason
-            userInfo[AgentModelsSettingsNotification.deliveredStoreKey] = deliveredStore
             notificationCenter.post(
                 name: .recommendationsShouldRefresh,
                 object: nil,

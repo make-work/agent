@@ -18,7 +18,6 @@ struct AgentMessageBubble: View {
     let suppressAskUserTranscriptUI: Bool
     let contextBuilderContext: ContextBuilderCardContext?
     let promptManager: PromptViewModel?
-    var handoffConfig: AgentHandoffConfig?
     let rawToolResultPayload: String?
     let rawToolResultPayloadRenderRevision: Int
     let showRunScopedToolCancel: Bool
@@ -47,7 +46,6 @@ struct AgentMessageBubble: View {
         suppressAskUserTranscriptUI: Bool = false,
         contextBuilderContext: ContextBuilderCardContext? = nil,
         promptManager: PromptViewModel? = nil,
-        handoffConfig: AgentHandoffConfig? = nil,
         rawToolResultPayload: String? = nil,
         rawToolResultPayloadRenderRevision: Int = 0,
         showRunScopedToolCancel: Bool = false,
@@ -66,7 +64,6 @@ struct AgentMessageBubble: View {
         self.suppressAskUserTranscriptUI = suppressAskUserTranscriptUI
         self.contextBuilderContext = contextBuilderContext
         self.promptManager = promptManager
-        self.handoffConfig = handoffConfig
         self.rawToolResultPayload = rawToolResultPayload
         self.rawToolResultPayloadRenderRevision = rawToolResultPayloadRenderRevision
         self.showRunScopedToolCancel = showRunScopedToolCancel
@@ -224,7 +221,7 @@ struct AgentMessageBubble: View {
                 .background(BubbleColors.lightBlue)
                 .cornerRadius(20)
 
-                MessageFooterStrip(text: displayText, timestamp: item.timestamp, isTrailing: true, handoffConfig: handoffConfig, hasHandoffButton: handoffConfig != nil)
+                MessageFooterStrip(text: displayText, timestamp: item.timestamp, isTrailing: true)
             }
         }
     }
@@ -335,8 +332,6 @@ struct AgentMessageBubble: View {
                     text: item.text,
                     timestamp: item.timestamp,
                     isTrailing: false,
-                    handoffConfig: handoffConfig,
-                    hasHandoffButton: handoffConfig != nil,
                     runtimeFooter: runtimeFooter
                 )
             }
@@ -782,8 +777,7 @@ struct AgentMessageBubble: View {
                 MessageFooterStrip(
                     text: item.text,
                     timestamp: item.timestamp,
-                    isTrailing: false,
-                    hasHandoffButton: false
+                    isTrailing: false
                 )
             }
 

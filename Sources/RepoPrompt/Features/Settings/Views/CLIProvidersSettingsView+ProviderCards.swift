@@ -447,10 +447,6 @@ extension CLIProvidersSettingsView {
                                 .fontWeight(.semibold)
                             codexAccountSummary(account)
                         }
-
-                        Divider()
-                        // Account-scoped plan usage. Distinct from per-session context usage.
-                        ProviderUsageQuotaSection(provider: .codex)
                     }
 
                     HStack(spacing: 8) {
@@ -771,8 +767,6 @@ extension CLIProvidersSettingsView {
                         .font(.caption)
                         .foregroundColor(.secondary)
                 }
-
-                ProviderUsageQuotaSection(provider: .antigravity)
             }
         }
     }

@@ -138,7 +138,7 @@ struct AgentOnboardingWizardView: View {
                 case .mcpSetup:
                     MCPSetupStepView(viewModel: viewModel, windowID: windowID)
                 case .providers:
-                    ProvidersStepView(viewModel: viewModel, windowID: windowID)
+                    ProvidersStepView(viewModel: viewModel)
                 case .completion:
                     CompletionStepView(
                         viewModel: viewModel,
@@ -962,7 +962,7 @@ private struct MCPSetupStepView: View {
                         .foregroundColor(.secondary)
 
                     Button(action: {
-                        viewModel.openMCPServerPopover(windowID: windowID)
+                        viewModel.openMCPSettings(windowID: windowID)
                     }) {
                         HStack(spacing: 4) {
                             Image(systemName: "server.rack")
@@ -1040,40 +1040,9 @@ private struct MCPAdvantageRow: View {
 
 private struct ProvidersStepView: View {
     @ObservedObject var viewModel: AgentOnboardingWizardViewModel
-    let windowID: Int?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 20) {
-            // Recommendations banner at top
-            HStack(spacing: 10) {
-                Image(systemName: "lightbulb.fill")
-                    .foregroundColor(.yellow)
-                Text("Once your providers are configured, run the Setup Wizard to auto-configure models in the app.")
-                    .foregroundColor(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-
-                Spacer()
-
-                Button(action: {
-                    var userInfo: [String: Any] = [:]
-                    if let id = windowID { userInfo["windowID"] = id }
-                    NotificationCenter.default.post(name: .showRecommendationWizard, object: nil, userInfo: userInfo)
-                }) {
-                    HStack(spacing: 4) {
-                        Image(systemName: "lightbulb")
-                            .foregroundColor(.yellow)
-                        Text("Setup Wizard")
-                    }
-                }
-                .buttonStyle(CustomButtonStyle())
-            }
-            .padding(14)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(
-                RoundedRectangle(cornerRadius: 12)
-                    .fill(Color.yellow.opacity(0.06))
-            )
-
             Text("Connect your CLI tools below — each one uses your existing provider account or local runtime. These providers power Agent Mode and Context Builder workflows.")
                 .foregroundColor(.secondary)
                 .fixedSize(horizontal: false, vertical: true)

@@ -46,11 +46,6 @@ struct AgentModeSessionsSidebarView: View {
     let agentModeVM: AgentModeViewModel
     @ObservedObject var sidebarUI: AgentSessionSidebarUIStore
     @ObservedObject var promptManager: PromptViewModel
-    /// Plain `let` — this view only forwards the reference into the workspace
-    /// roots section; it does not read any published state. Observing would
-    /// invalidate the entire sessions sidebar on unrelated API settings
-    /// changes (model lists, connection state, etc.).
-    let apiSettingsVM: APISettingsViewModel
     let currentTabID: UUID?
     let onManageWorkspaces: () -> Void
     let onNewSession: () -> Void
@@ -93,8 +88,6 @@ struct AgentModeSessionsSidebarView: View {
             // Always-visible workspace roots section at bottom
             AgentWorkspaceRootsSectionView(
                 rootsStore: rootsStore,
-                promptManager: promptManager,
-                apiSettingsVM: apiSettingsVM,
                 onManageWorkspaces: onManageWorkspaces,
                 worktreeIndicatorsByLogicalRootPath: worktreeIndicatorsByLogicalRootPath,
                 worktreeMergeAttentionsByLogicalRootPath: worktreeMergeAttentionsByLogicalRootPath,

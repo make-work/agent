@@ -449,7 +449,6 @@ struct DomainWorkspaceAuthorityClient {
         guard outcome.isSuccessfulDomainMutation, outcome.workspace?.document.workspaceID == workspace.id else {
             return canDispatch() ? .unavailable : .ineligible
         }
-        NotificationCenter.default.post(name: .workspaceDidCreate, object: nil, userInfo: ["workspaceID": workspace.id])
         return .resolved(workspace.id)
     }
 

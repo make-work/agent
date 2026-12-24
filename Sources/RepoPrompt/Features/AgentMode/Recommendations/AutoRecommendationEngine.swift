@@ -27,11 +27,6 @@ final class AutoRecommendationEngine {
     private let profileSettingsManager: any SettingsManaging
     private(set) weak var apiSettingsViewModel: APISettingsViewModel?
 
-    // MARK: - Constants
-
-    /// How long before wizard completion expires (3 days).
-    private let completionRecencyInterval: TimeInterval = 3 * 24 * 60 * 60
-
     // MARK: - Initialization
 
     init(
@@ -336,7 +331,7 @@ final class AutoRecommendationEngine {
         Self.contextBuilderRecommendation(status: status)
     }
 
-    /// Shared Context Builder recommendation ranking used by both the wizard and startup restore.
+    /// Shared Context Builder recommendation ranking used by Agent Models settings and startup restore.
     /// Keeping this pure prevents startup fallback behavior from drifting from the recommendation UI.
     static func contextBuilderRecommendation(
         status: ProviderStatusSnapshot
@@ -372,7 +367,7 @@ final class AutoRecommendationEngine {
     }
 
     /// Restores a usable saved Context Builder agent, using its catalog default when the saved model is absent or blank.
-    /// Invalid nonempty models or unavailable agents fall back through the same recommendation ranking as the wizard.
+    /// Invalid nonempty models or unavailable agents fall back through the same recommendation ranking as Agent Models settings.
     static func resolveContextBuilderSelection(
         persistedAgentRaw: String?,
         persistedModelRaw: String?,
@@ -775,7 +770,7 @@ final class AutoRecommendationEngine {
             settingsStore.setMCPTemporarilyDisablePresets(true)
         }
 
-        // Note: Notification is posted by the caller (wizard) after all recommendations are applied
+        // Note: Notification is posted by the caller after all recommendations are applied
     }
 
     // MARK: - Scoped Profile Helpers
@@ -808,39 +803,6 @@ final class AutoRecommendationEngine {
         }
     }
 
-    // MARK: - Auto-Apply for New Workspaces
-
-    /// Auto-applies recommended defaults when global settings are not yet configured.
-    /// Since Context Builder agent/model are now GLOBAL (not per-workspace), this checks global settings.
-    /// Returns true if any mutations were applied.
-    @discardableResult
-    func autoApplyRecommendationsIfEligible(for workspaceID: UUID) -> Bool {
-        // Check GLOBAL settings for whether user has already configured Context Builder agent
-        // If global is already configured, don't auto-apply
-        if settingsStore.hasUserSetGlobalContextBuilderAgentDefaults {
-            return false
-        }
-
-        // Compute recommendations
-        let identity = AgentModelsOperationIdentity(sourceWorkspaceID: workspaceID, scope: .global)
-        let recs = computeRecommendations(for: identity)
-        var didApply = false
-
-        // Apply Context Builder recommendation if global not already configured
-        if let cbRec = recs.contextBuilder,
-           !cbRec.alreadySatisfied
-        {
-            applyContextBuilderRecommendation(
-                cbRec,
-                identity: identity,
-                contextBuilderWriteIntent: .automaticSeed
-            )
-            didApply = true
-        }
-
-        return didApply
-    }
-
     // MARK: - Mute Management
 
     /// Check if a recommendation is muted for this workspace.
@@ -849,47 +811,6 @@ final class AutoRecommendationEngine {
         return settings.mutedRecommendationIDs?.contains(kind.rawValue) ?? false
     }
 
-    /// Mute a recommendation for this workspace.
-    func mute(_ kind: RecommendationKind, workspaceID: UUID) {
-        var settings = settingsStore.chatSettings(for: workspaceID)
-        var set = settings.mutedRecommendationIDs ?? []
-        set.insert(kind.rawValue)
-        settings.mutedRecommendationIDs = set
-        settingsStore.updateChatSettings(settings, commit: true)
-    }
-
-    /// Unmute a recommendation for this workspace.
-    func unmute(_ kind: RecommendationKind, workspaceID: UUID) {
-        var settings = settingsStore.chatSettings(for: workspaceID)
-        settings.mutedRecommendationIDs?.remove(kind.rawValue)
-        settingsStore.updateChatSettings(settings, commit: true)
-    }
-
-    /// Clear wizard dismissals and recent-completion state for this workspace.
-    func resetWizardState(workspaceID: UUID) {
-        var settings = settingsStore.chatSettings(for: workspaceID)
-        settings.mutedRecommendationIDs = nil
-        settings.lastRecommendationWizardCompletedAt = nil
-        settingsStore.updateChatSettings(settings, commit: true)
-    }
-
-    // MARK: - Completion Tracking
-
-    /// Check if wizard was completed recently for this workspace.
-    func hasCompletedRecently(workspaceID: UUID) -> Bool {
-        let settings = settingsStore.chatSettings(for: workspaceID)
-        guard let last = settings.lastRecommendationWizardCompletedAt else { return false }
-        return Date().timeIntervalSince(last) < completionRecencyInterval
-    }
-
-    /// Mark wizard as completed for this workspace.
-    func markWizardCompleted(workspaceID: UUID) {
-        var settings = settingsStore.chatSettings(for: workspaceID)
-        settings.lastRecommendationWizardCompletedAt = Date()
-        settingsStore.updateChatSettings(settings, commit: true)
-    }
-
-    /// Filter out muted recommendations from a set.
     /// Mark muted recommendations with their isMuted flag (instead of filtering them out).
     func applyMutedFlags(_ set: RecommendationSet, workspaceID: UUID) -> RecommendationSet {
         var result = set
@@ -986,24 +907,6 @@ final class AutoRecommendationEngine {
 
         return chatModelSelection(currentCompose, satisfiesRecommended: recommendedModel)
             && chatModelSelection(currentPlanning, satisfiesRecommended: recommendedModel)
-    }
-
-    /// Infer which chat backend is currently configured based on the stored model string.
-    /// Returns nil if the current model doesn't match any of the available options.
-    /// Prefers planningModel (MCP default) over preferredComposeModel for inference.
-    func inferCurrentChatBackend(
-        from rec: ChatModelRecommendation,
-        scope: AgentModelsEditingScope = .global
-    ) -> ChatBackendKind? {
-        let profile = profile(for: scope)
-        let currentModel = profile.planningModelRaw ?? profile.preferredComposeModelRaw
-
-        guard let current = currentModel, !current.isEmpty else { return nil }
-
-        return rec.availableOptions.first(where: { option in
-            guard let modelString = option.modelString else { return false }
-            return chatModelSelection(current, satisfiesRecommended: modelString)
-        })?.kind
     }
 
     /// Check if context builder is already configured to match the recommendation

@@ -6,9 +6,7 @@ import SwiftUI
 
 struct APISettingsView: View {
     @ObservedObject var viewModel: APISettingsViewModel
-    let windowID: Int
     var onAPIKeyUpdated: (() -> Void)?
-    var closeAction: (() -> Void)?
 
     @StateObject private var secureStorageRepairViewModel = SecureStorageRepairViewModel()
     @State private var showSecureStorageRepair = false
@@ -34,10 +32,6 @@ struct APISettingsView: View {
         fontScale.preset
     }
 
-    private var hasAnyValidAPIKey: Bool {
-        viewModel.isAnthropicKeyValid || viewModel.isOpenAIKeyValid || viewModel.isGeminiKeyValid
-    }
-
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 24) {
@@ -56,15 +50,6 @@ struct APISettingsView: View {
                     SecureStorageRepairBanner {
                         showSecureStorageRepair = true
                     }
-                }
-
-                // Recommendation banner (shows when API keys are configured)
-                if hasAnyValidAPIKey {
-                    RecommendationSetupBanner(
-                        windowID: windowID,
-                        message: "API keys configured. Check recommendations to optimize your setup.",
-                        closeAction: closeAction
-                    )
                 }
 
                 // Anthropic

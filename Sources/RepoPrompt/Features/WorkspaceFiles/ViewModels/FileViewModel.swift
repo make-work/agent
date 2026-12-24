@@ -1322,7 +1322,6 @@ class FileViewModel: ObservableObject, Identifiable, FileSystemItemViewModel, Eq
 }
 
 extension FileViewModel {
-    typealias SliceSegment = WorkspaceSliceSegment
     typealias SliceAssembly = WorkspaceSliceAssembly
 
     func assembleContent(for ranges: [LineRange]?) async -> SliceAssembly? {
