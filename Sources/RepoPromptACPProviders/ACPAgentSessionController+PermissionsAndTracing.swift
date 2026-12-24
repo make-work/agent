@@ -471,7 +471,7 @@ extension ACPAgentSessionController {
                 return "Invalid system prompt."
             case .messageCreationFailed:
                 return "Failed to create provider message."
-            case let .invalidResponse(detail), let .invalidConfiguration(detail):
+            case let .invalidResponse(detail), let .invalidConfiguration(detail), let .providerDisabled(detail):
                 return detail
             case let .apiError(source), let .unknown(source):
                 return source.map(displayText) ?? String(describing: providerError)
