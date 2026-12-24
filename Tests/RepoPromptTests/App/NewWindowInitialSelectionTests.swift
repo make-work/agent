@@ -5642,7 +5642,7 @@ import XCTest
 
         func testWindowsShareOneSavedReadPerFileVersion() async throws {
             try await Fixture.run { f in
-                let managers = (0 ..< 3).map { _ in f.makeManager() }
+                let managers = (0 ..< 48).map { _ in f.makeManager() }
                 let (dirty, target) = try await prepareRestoreClassificationRace(f, manager: managers[0], initiallyPending: false)
                 managers[0].activeWorkspace = managers[0].workspace(withID: Fixture.defaultID)
                 let record = try XCTUnwrap(dirty.workspaces.first { $0.document.workspaceID == target.id })
