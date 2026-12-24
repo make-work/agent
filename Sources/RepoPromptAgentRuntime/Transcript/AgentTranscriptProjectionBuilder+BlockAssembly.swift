@@ -1385,7 +1385,6 @@ package enum AgentTranscriptAnalyticsBuilder {
             observedReadFiles: previousSnapshot.observedReadFiles,
             latestWorkspaceContextItem: previousSnapshot.latestWorkspaceContextItem,
             latestManageSelectionItem: previousSnapshot.latestManageSelectionItem,
-            latestContextBuilderItem: previousSnapshot.latestContextBuilderItem,
             selectedAgent: selectedAgent,
             transcriptCharacterCount: unchangedPrefixCharacterCount + turnCharacterCount(currentFinal)
         )
@@ -1395,7 +1394,6 @@ package enum AgentTranscriptAnalyticsBuilder {
         var observedReadFiles = Set<String>()
         var latestWorkspaceContextItem: AgentChatItem?
         var latestManageSelectionItem: AgentChatItem?
-        var latestContextBuilderItem: AgentChatItem?
         var transcriptCharacterCount = 0
 
         for turn in transcript.turns {
@@ -1428,8 +1426,6 @@ package enum AgentTranscriptAnalyticsBuilder {
                         latestWorkspaceContextItem = latestToolResult(latestWorkspaceContextItem, row)
                     case "manage_selection":
                         latestManageSelectionItem = latestToolResult(latestManageSelectionItem, row)
-                    case "context_builder":
-                        latestContextBuilderItem = latestToolResult(latestContextBuilderItem, row)
                     case "read_file":
                         if let dto = ToolJSON.decodeResult(ReadFileDisplayPathReply.self, from: row.toolResultJSON),
                            let path = dto.displayPath?.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -1448,7 +1444,6 @@ package enum AgentTranscriptAnalyticsBuilder {
             observedReadFiles: observedReadFiles,
             latestWorkspaceContextItem: latestWorkspaceContextItem,
             latestManageSelectionItem: latestManageSelectionItem,
-            latestContextBuilderItem: latestContextBuilderItem,
             selectedAgent: selectedAgent,
             transcriptCharacterCount: transcriptCharacterCount
         )

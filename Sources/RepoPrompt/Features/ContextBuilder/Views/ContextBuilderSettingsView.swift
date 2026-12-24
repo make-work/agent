@@ -7,13 +7,11 @@ import SwiftUI
 ///
 /// Agent/model choice is owned by the Agent Models page and is intentionally
 /// absent here to avoid the "which picker wins?" duplication. This page keeps
-/// Context Builder-specific knobs: shared token budgets, prompt enhancement,
-/// question timeout, UI-run-only toggles (clarifying questions, follow-up
-/// analysis, custom prompts), and the MCP-run-only clarifying-questions
-/// toggle.
+/// Context Builder-specific knobs: token budgets, prompt enhancement, question
+/// timeout, custom instructions, and the clarifying-questions toggle.
 ///
 /// SEARCH-HELPER: Context Builder, token budget, enhancement mode, question
-/// timeout, clarifying questions, follow-up analysis, custom prompts
+/// timeout, clarifying questions, custom instructions
 ///
 /// Related:
 /// - Agent Models (owns CB agent/model): /RepoPrompt/Views/Settings/AgentModelsSettingsView.swift
@@ -40,7 +38,7 @@ struct ContextBuilderSettingsView: View {
         List {
             overviewSection
             sharedSettingsSection
-            uiRunsSection
+            customInstructionsSection
             mcpRunsSection
         }
     }
@@ -50,7 +48,7 @@ struct ContextBuilderSettingsView: View {
     private var overviewSection: some View {
         Section {
             VStack(alignment: .leading, spacing: 10) {
-                Text("Context Builder explores your codebase and generates an optimized prompt. It can be invoked from the UI or via the MCP tool.")
+                Text("Context Builder explores your codebase and generates an optimized prompt. Agents run it through the MCP tool.")
                     .font(fontPreset.font)
                     .foregroundColor(.secondary)
 
@@ -179,7 +177,7 @@ struct ContextBuilderSettingsView: View {
 
                 Divider()
 
-                // Question Timeout (canonical home — applies to UI + MCP clarifying questions and ask_user).
+                // Question Timeout (canonical home — applies to clarifying questions and ask_user).
                 VStack(alignment: .leading, spacing: 6) {
                     Text("Question Timeout")
                         .font(fontPreset.font)
@@ -220,61 +218,14 @@ struct ContextBuilderSettingsView: View {
         }
     }
 
-    // MARK: - UI Runs Section
+    // MARK: - Custom Instructions Section
 
-    private var uiRunsSection: some View {
+    private var customInstructionsSection: some View {
         Section {
-            VStack(alignment: .leading, spacing: 16) {
-                Text("When you click \"Run\" in the Context Builder panel.")
-                    .font(fontPreset.captionFont)
-                    .foregroundColor(.secondary)
-
-                Toggle(
-                    isOn: Binding(
-                        get: { contextBuilderVM.allowUIClarifyingQuestions },
-                        set: { contextBuilderVM.allowUIClarifyingQuestions = $0 }
-                    )
-                ) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Allow Clarifying Questions")
-                            .font(fontPreset.font)
-                        Text("Agent can ask questions (\(formattedQuestionTimeout) timeout)")
-                            .font(fontPreset.captionFont)
-                            .foregroundColor(.secondary)
-                    }
-                }
-                .toggleStyle(.switch)
-
-                Divider()
-
-                Toggle(
-                    isOn: Binding(
-                        get: { contextBuilderVM.followUpAnalysisEnabled },
-                        set: { contextBuilderVM.followUpAnalysisEnabled = $0 }
-                    )
-                ) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Follow-up Analysis")
-                            .font(fontPreset.font)
-                        Text("Automatically run this tab’s selected plan, review, or question after Context Builder completes")
-                            .font(fontPreset.captionFont)
-                            .foregroundColor(.secondary)
-                    }
-                }
-                .toggleStyle(.switch)
-
-                Divider()
-
-                // Custom Prompts for Context Builder
-                customPromptsSection
-            }
+            customInstructionsContent
         } header: {
-            HStack(spacing: 6) {
-                Image(systemName: "hand.tap.fill")
-                    .font(.caption)
-                Text("UI Runs")
-                    .font(fontPreset.headlineFont)
-            }
+            Text("Custom Instructions")
+                .font(fontPreset.headlineFont)
         }
         .sheet(isPresented: $showPromptsOverlay) {
             ContextBuilderPromptsOverlay(
@@ -285,18 +236,12 @@ struct ContextBuilderSettingsView: View {
         }
     }
 
-    // MARK: - Custom Prompts Section
-
-    private var customPromptsSection: some View {
+    private var customInstructionsContent: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Custom Instructions")
-                        .font(fontPreset.font)
-                    Text("Manage prompts that can be selected per-tab in Context Builder.")
-                        .font(fontPreset.captionFont)
-                        .foregroundColor(.secondary)
-                }
+                Text("Pinned instructions are added to new sessions and used by Context Builder")
+                    .font(fontPreset.captionFont)
+                    .foregroundColor(.secondary)
 
                 Spacer()
 
@@ -332,10 +277,6 @@ struct ContextBuilderSettingsView: View {
                 .background(Color.orange.opacity(0.05))
                 .cornerRadius(6)
             }
-
-            Text("Select which prompts to use from the Context Builder panel.")
-                .font(fontPreset.captionFont)
-                .foregroundColor(.secondary)
         }
     }
 

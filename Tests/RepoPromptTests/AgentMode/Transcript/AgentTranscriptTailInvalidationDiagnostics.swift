@@ -1189,7 +1189,7 @@
                 }
                 parent = AnyView(AgentModeChatDetailView(
                     agentModeVM: vm, transcriptUI: store, runInteractionUI: vm.ui.runInteraction,
-                    statusPillsUI: vm.ui.statusPills, openContextDrawerFiles: {},
+                    statusPillsUI: vm.ui.statusPills,
                     contextBuilderAgentVM: state.contextBuilderAgentViewModel, isContextBuilderQuestionPresented: false,
                     oracleViewModel: state.oracleViewModel, promptManager: state.promptManager,
                     workspaceSearchService: state.workspaceSearchService, selectionCoordinator: state.selectionCoordinator,

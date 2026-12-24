@@ -430,7 +430,7 @@ the card does not roll back the accepted value or create a second recovery path.
 
 ## Context Builder behavior
 
-The seven controls shown in Settings → Context Builder use one app-wide scalar group:
+Context Builder behavior uses one app-wide scalar group:
 
 ```text
 scalarPreferences.contextBuilder.contextTokenBudget
@@ -441,6 +441,8 @@ scalarPreferences.contextBuilder.allowUIClarifyingQuestions
 scalarPreferences.contextBuilder.allowMCPClarifyingQuestions
 scalarPreferences.contextBuilder.followUpAnalysisEnabled
 ```
+
+Settings → Context Builder shows five of these fields. `allowUIClarifyingQuestions` and `followUpAnalysisEnabled` have no control and no effect on a run; they are still decoded and preserved so existing documents round-trip.
 
 `GlobalSettingsStore.contextBuilderBehaviorSettings()` resolves a complete non-optional `ContextBuilderBehaviorSettings` value through `ContextBuilderDefaults`; the whole-snapshot setter preserves sibling scalar groups and publishes through the store. Every window reads this same authority. Workspace and tab changes do not change these values, and Context Builder behavior does not use Agent Models workspace inheritance.
 
@@ -455,9 +457,9 @@ When the scalar group is absent, load and reload migrate legacy workspace fields
 
 The legacy nested tab key `discover.autoGeneratePlan` is ignored on decode and disappears when that tab is re-encoded. Context Builder instructions, selected prompt IDs, and follow-up type remain tab-specific. Global behavior is never mirrored back into workspace or tab documents.
 
-UI and MCP runs resolve an immutable `ContextBuilderRunBehavior` alongside the run’s prompt and selection snapshot before asynchronous provider work. UI runs use Context Budget when Follow-up Analysis is disabled and Analysis Budget plus the captured tab-selected follow-up (plan, review, or question) when enabled. MCP runs with `response_type` omitted or set to `clarify` use Context Budget; `plan`, `question`, and `review` use Analysis Budget independently of Follow-up Analysis. MCP inactive-target safety disables clarifying questions while retaining the global budgets, enhancement mode, and timeout. Later Settings edits or disk reloads affect future runs only.
+Context Builder runs start only through MCP. Each run resolves an immutable `ContextBuilderRunBehavior` alongside its prompt and selection snapshot before asynchronous provider work. Runs with `response_type` omitted or set to `clarify` use Context Budget; `plan`, `question`, and `review` use Analysis Budget. Inactive-target safety disables clarifying questions while retaining the global budgets, enhancement mode, and timeout. Later Settings edits or disk reloads affect future runs only.
 
-Context Builder `ask_user` calls without an explicit timeout use the Question Timeout captured for that run. Question Timeout is also the live app-wide default for Agent Mode `ask_user`; Agent Mode reads the current global value rather than a Context Builder run snapshot. The seven behavioral controls are managed in the UI and are not exposed through the MCP `app_settings` catalog.
+Context Builder `ask_user` calls without an explicit timeout use the Question Timeout captured for that run. Question Timeout is also the live app-wide default for Agent Mode `ask_user`; Agent Mode reads the current global value rather than a Context Builder run snapshot. The behavioral controls are managed in the UI and are not exposed through the MCP `app_settings` catalog.
 
 ## Agent Models profiles
 

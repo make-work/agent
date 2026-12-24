@@ -18,15 +18,4 @@ extension WorkspaceSelectedFilesDiagnostics {
             [:]
         #endif
     }
-
-    static func requestFields(_ request: AgentSelectedFilesModelRequest) -> [String: String] {
-        #if DEBUG
-            var fields = sourceFields(request.source)
-            fields["filePathDisplay"] = String(describing: request.filePathDisplay)
-            fields["codeMapUsage"] = String(describing: request.codeMapUsage)
-            return fields
-        #else
-            [:]
-        #endif
-    }
 }
