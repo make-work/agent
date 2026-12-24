@@ -1234,6 +1234,8 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         }
     #endif
     weak var preparedSessionRuntimes: (any PreparedAgentSessionRuntimeRegistry)?
+    /// Tabs a link is opening. Their saved chat must name the same tab before any of it is shown.
+    var tabIDsOpeningFromLink: Set<UUID> = []
     var providerSwitchExactOwnerProbe: (@MainActor (TabSession) -> Bool)?
     let windowCloseState = WindowCloseState()
     static let uiRefreshCoalesceDelayNanos: UInt64 = 75_000_000
