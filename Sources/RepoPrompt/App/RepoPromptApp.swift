@@ -93,8 +93,6 @@ struct RepoPromptSwiftUIApp: App {
         // Start decoding the canonical MCP tool catalog early, off the main thread.
         MCPCanonicalToolSchemaCache.startPreparing()
 
-        SentryTelemetryBootstrap.start()
-
         AgentSessionDataServiceAppIntegration.installHooks()
         AgentSessionDataService.shared.installRestorePerfRecorder(AppWorkspaceRestorePerfRecorder())
         AgentSessionDataService.shared.installPerfRecorder(AppAgentModePerfRecorder())
@@ -109,7 +107,6 @@ struct RepoPromptSwiftUIApp: App {
             flushStdout: true
         )
         Task.detached {
-            SentryTelemetryBootstrap.addBreadcrumb(.appLifecycle, action: .appInitialized)
             ProcessDebugLogging.log(
                 prefix: "MCPStartup",
                 "RepoPromptApp.init start task running",
@@ -121,7 +118,6 @@ struct RepoPromptSwiftUIApp: App {
                 await ServerNetworkManager.shared.installExecutionDiagnosticsSink(AppMCPToolExecutionEventSink())
                 await ServerNetworkManager.shared.installPhaseRecorderFactory(AppMCPToolExecutionHandlerPhaseRecorderFactory())
                 try await ServerController.shared.startServer()
-                SentryTelemetryBootstrap.addBreadcrumb(.mcpBootstrap, action: .mcpServerStarted)
             } catch {
                 ProcessDebugLogging.log(
                     prefix: "MCPStartup",

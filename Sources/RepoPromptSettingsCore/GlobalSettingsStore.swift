@@ -170,7 +170,6 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
     private static let defaultSelectedFilesSortMethodRaw = "nameAscending"
     private static let defaultFileEditFormatRaw = "Diff"
     private static let defaultComplexEditStrategyRaw = "Sequential split"
-    package static let telemetryEnabledDefaultsKey = "telemetry.enabled"
     private static let settingsWriteDiagnosticsLimit = 80
 
     private var settingsWriteDiagnostics: [GlobalSettingsWriteDiagnostic] = []
@@ -1678,21 +1677,6 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
         }
     }
 
-    package func telemetryEnabled() -> Bool {
-        if let mirrored = defaults.object(forKey: Self.telemetryEnabledDefaultsKey) as? Bool {
-            return mirrored
-        }
-        return scalarPreferences.telemetry?.enabled ?? Self.defaultTelemetryEnabled
-    }
-
-    package func telemetryAppHangReportsEnabled() -> Bool {
-        scalarPreferences.telemetry?.appHangReportsEnabled ?? false
-    }
-
-    package func telemetryPerformanceTracingEnabled() -> Bool {
-        scalarPreferences.telemetry?.performanceTracingEnabled ?? false
-    }
-
     package func modelResponsesOverrides() -> [String: Bool] {
         scalarPreferences.modelOverrides?.responsesOverrides ?? [:]
     }
@@ -1886,17 +1870,6 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
         }
         if commit {
             save()
-        }
-    }
-
-    package func updateTelemetryScalar(
-        commit: Bool,
-        _ mutation: (inout GlobalScalarPreferences.TelemetrySettings) -> Void
-    ) {
-        updateScalarPreferences(commit: commit) { preferences in
-            var settings = preferences.telemetry ?? GlobalScalarPreferences.TelemetrySettings()
-            mutation(&settings)
-            preferences.telemetry = settings
         }
     }
 
@@ -2442,24 +2415,8 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
         let oldWorkspaceSettings = agentModelsSettingsByWorkspaceID
         let fileStore = beginSynchronousPersistence()
         let fileExists = FileManager.default.fileExists(atPath: fileStore.fileURL.path)
-        var loadedExistingDocument: GlobalSettingsDocument?
-        var shouldSyncTelemetryMirror = false
-        if !fileExists {
-            defaults.removeObject(forKey: Self.telemetryEnabledDefaultsKey)
-        } else {
-            do {
-                loadedExistingDocument = try fileStore.load()
-                shouldSyncTelemetryMirror = true
-            } catch GlobalSettingsFileStore.GlobalSettingsFileStoreError.unsupportedFutureSchema,
-                GlobalSettingsFileStore.GlobalSettingsFileStoreError.incompatibleSchema
-            {
-                if defaults.object(forKey: Self.telemetryEnabledDefaultsKey) == nil {
-                    defaults.set(false, forKey: Self.telemetryEnabledDefaultsKey)
-                }
-            } catch {
-                defaults.set(false, forKey: Self.telemetryEnabledDefaultsKey)
-            }
-        }
+        // A failed load records why saving is blocked; the fallback then supplies provisional defaults.
+        let loadedExistingDocument = fileExists ? (try? fileStore.load()) : nil
         let document = loadedExistingDocument ?? fileStore.loadOrCreateDefault()
         let blockReason = fileStore.blockReason
         let needsSchemaVersionUpgrade = document.requiredSchemaVersion > document.schemaVersion
@@ -2475,9 +2432,6 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
         scalarPreferences = migratedContextBuilderState.scalarPreferences
         let seededFileSystemDefaults = Self.seedFileSystemGlobalIgnoreDefaults(in: &scalarPreferences)
         let disabledInvalidSync = disableInvalidLoadedAgentModelsSyncState()
-        if shouldSyncTelemetryMirror {
-            syncTelemetryMirrorFromLoadedSettings(scalarPreferences)
-        }
         setCodeMapsGloballyDisabledValue(globalDefaults.codeMapsGloballyDisabled ?? false)
         setNonGitCodeMapsEnabledValue(globalDefaults.nonGitCodeMapsEnabled ?? false)
         persistenceBlockReason = blockReason
@@ -2607,7 +2561,6 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
             scalarPreferences = migratedContextBuilderState.scalarPreferences
             let seededFileSystemDefaults = Self.seedFileSystemGlobalIgnoreDefaults(in: &scalarPreferences)
             let disabledInvalidSync = disableInvalidLoadedAgentModelsSyncState()
-            syncTelemetryMirrorFromLoadedSettings(scalarPreferences)
             setCodeMapsGloballyDisabledValue(globalDefaults.codeMapsGloballyDisabled ?? false)
             setNonGitCodeMapsEnabledValue(globalDefaults.nonGitCodeMapsEnabled ?? false)
             persistenceBlockReason = blockReason
@@ -2899,22 +2852,6 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
         let trimmed = reason?.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let trimmed, !trimmed.isEmpty else { return nil }
         return "\(trimmed).snap_to_planning"
-    }
-
-    private func syncTelemetryMirrorFromLoadedSettings(_ preferences: GlobalScalarPreferences) {
-        if let enabled = preferences.telemetry?.enabled {
-            defaults.set(enabled, forKey: Self.telemetryEnabledDefaultsKey)
-        } else {
-            defaults.removeObject(forKey: Self.telemetryEnabledDefaultsKey)
-        }
-    }
-
-    private static var defaultTelemetryEnabled: Bool {
-        #if REPOPROMPT_SENTRY_ENABLED
-            true
-        #else
-            false
-        #endif
     }
 
     private func makeDocument() -> GlobalSettingsDocument {
