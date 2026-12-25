@@ -1,12 +1,8 @@
-import Dispatch
+import Darwin
 import Foundation
 import Logging
-import MCP
-import RepoPromptDomainRuntime
 import RepoPromptMCPCore
-import RepoPromptShared
 import ServiceLifecycle
-import SystemPackage
 
 // MARK: - Entry Point
 
@@ -21,6 +17,11 @@ let mode = parseCLIMode()
 
 if case .missingCommand = mode {
     reportMissingCommand()
+    exit(2)
+}
+
+if case let .invalidArguments(message) = mode {
+    fputs("\(message)\n", stderr)
     exit(2)
 }
 
@@ -43,19 +44,9 @@ if case let .policyAdministration(arguments) = mode {
     await exit(RuntimePolicyAdministration.run(arguments: arguments))
 }
 
-if DirectHeadlessChildBridge.isRequested() {
-    do {
-        try await DirectHeadlessChildBridge.run()
-        exit(MCPCLIExitCode.ok.rawValue)
-    } catch {
-        fputs("RepoPrompt MCP private child bridge: \(error)\n", stderr)
-        exit(MCPCLIExitCode.connectionFailed.rawValue)
-    }
-}
-
 if case .proxy = mode {
-    // Proxy/direct MCP mode is for a host-owned pipe or socket. Keep the ordinary terminal
-    // help behavior independent of the selected backend, including an explicit `auto` path.
+    // Proxy MCP mode is for a host-owned pipe or socket. Keep the ordinary terminal
+    // help behavior independent of the selected backend.
     // Do not use a positive-timeout stdin probe here: hosts may send initialize later.
     let stdinIsTTY = isatty(STDIN_FILENO) != 0
     let stdoutIsTTY = isatty(STDOUT_FILENO) != 0
@@ -76,22 +67,6 @@ if case .proxy = mode {
         fputs(usage, stderr)
         exit(0)
     }
-}
-
-let resolvedBackend: MCPResolvedBackend? = if case let .proxy(requestedBackend) = mode {
-    MCPBackendSelection.resolve(requested: requestedBackend)
-} else {
-    nil
-}
-
-if let resolvedBackend {
-    log.debug(
-        "Selected MCP backend before initialize",
-        metadata: [
-            "requested": "\(String(describing: mode))",
-            "selected": "\(resolvedBackend.rawValue)"
-        ]
-    )
 }
 
 // Exec mode is a bounded one-shot command runner. Run it directly instead of
@@ -123,25 +98,12 @@ if case let .exec(options) = mode {
     }
 }
 
-if resolvedBackend == .headless {
-    do {
-        try await DirectHeadlessMCPService(logger: log).run()
-        exit(MCPCLIExitCode.ok.rawValue)
-    } catch {
-        fputs("RepoPrompt MCP headless: \(error)\n", stderr)
-        exit(MCPCLIExitCode.unknownError.rawValue)
-    }
-}
-
 /// Create appropriate service based on mode
 let service: any Service
 switch mode {
 case .proxy:
-    guard resolvedBackend == .app else {
-        fatalError("Headless direct service exits before app service composition")
-    }
     service = MCPService()
-case .exec, .missingCommand, .policyAdministration, .agentsMapSend, .externalClientSend, .operatorPresence:
+case .exec, .missingCommand, .invalidArguments, .policyAdministration, .agentsMapSend, .externalClientSend, .operatorPresence:
     fatalError("Dedicated commands exit before service composition")
 }
 

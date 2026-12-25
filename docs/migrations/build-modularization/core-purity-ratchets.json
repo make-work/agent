@@ -36,9 +36,6 @@
     "RepoPromptInstrumentation": {
       "main_actor": 2
     },
-    "RepoPromptMCPCore": {
-      "userdefaults_standard": 1
-    },
     "RepoPromptMCPServer": {
       "dispatch_semaphore": 7
     },

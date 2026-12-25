@@ -69,26 +69,14 @@ if find "$runtime_sources" "${direct_sources[@]}" -type f \( -iname '*tool*manif
   exit 1
 fi
 
-if ! grep -q 'MCPStdioServerTransport' "$direct_core/DirectHeadlessMCPService.swift"; then
-  echo "error: headless backend must use its terminal-aware bounded stdio transport" >&2
-  exit 1
-fi
-
-if grep -E -q '(^|[^[:alnum:]_])StdioTransport\(' "$direct_core/DirectHeadlessMCPService.swift"; then
-  echo "error: headless backend must not install the SDK stdio dispatcher" >&2
+if find "${direct_sources[@]}" -type f -name 'DirectHeadless*.swift' -print -quit | grep -q .; then
+  echo "error: retired DirectHeadless backend sources must not return to MCP CLI targets" >&2
   exit 1
 fi
 
 canonical_workspace_service="$runtime_sources/MCPDomainCanonicalWorkspaceService.swift"
-direct_workspace_adapter="$direct_core/DirectHeadlessWorkspaceBackends.swift"
-if [[ ! -f "$canonical_workspace_service" ]] \
-  || ! grep -q 'MCPDomainCanonicalWorkspaceService' "$direct_workspace_adapter"; then
-  echo "error: direct workspace tools must adapt the canonical domain workspace service" >&2
-  exit 1
-fi
-
-if grep -E -n 'String\(contentsOf|FileManager\.default\.enumerator|NSRegularExpression' "$direct_workspace_adapter"; then
-  echo "error: direct workspace adapter must not duplicate canonical read/search/tree implementations" >&2
+if [[ ! -f "$canonical_workspace_service" ]]; then
+  echo "error: missing canonical domain workspace service: $canonical_workspace_service" >&2
   exit 1
 fi
 
