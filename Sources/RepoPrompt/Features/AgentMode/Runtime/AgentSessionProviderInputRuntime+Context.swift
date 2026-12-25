@@ -92,7 +92,7 @@ extension AgentSessionProviderInputRuntime {
         ignoresPendingHandoff: Bool,
         skipsSlashExpansion: Bool,
         isCurrent: @MainActor () -> Bool,
-        onTaggedFileFailures: ([ExplicitFileFailure]) -> Void = { _ in }
+        onTaggedFileFailures: TaggedFileFailuresHandler = { _ in }
     ) async rethrows -> String {
         guard isCurrent() else { return text }
         // Canonical capture supplies both skill roots and rendered context. Legacy callers

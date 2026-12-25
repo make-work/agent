@@ -16,7 +16,7 @@ extension AgentSessionProviderInputRuntime {
         var providerLaunchInput: AgentProviderLaunchInput?
     }
 
-    struct ExplicitFileFailure: Equatable {
+    struct ExplicitFileFailure: Equatable, Sendable {
         let attachment: AgentTaggedFileAttachment
         let reason: String
 
@@ -26,7 +26,7 @@ extension AgentSessionProviderInputRuntime {
     }
 
     /// Immutable input preparation. Reading files has no composer or transcript side effects.
-    struct TaggedFileAugmentation {
+    struct TaggedFileAugmentation: Sendable {
         let text: String
         let includedPaths: [String]
         let failures: [ExplicitFileFailure]

@@ -3711,3 +3711,246 @@ final class AgentProviderResponseCommandTests: XCTestCase {
         }
     }
 }
+
+final class AgentSessionInteractionsOffMainTests: XCTestCase {
+    private struct OffMainOutcome: Sendable {
+        let answer: [String]
+        let descriptorKind: AgentPendingInteractionKind?
+        let snapshotSessionName: String?
+        let strictModeDefaultedClosed: Bool
+        let extractedTaggedPaths: [String]
+    }
+
+    @MainActor
+    private static func makeBoundSession(
+        in scope: AgentSessionRuntimeStore.Scope,
+        workspaceID: UUID = UUID(),
+        sessionID: UUID = UUID(),
+        parentSessionID: UUID? = nil
+    ) -> AgentTabSession {
+        let session = AgentTabSession(tabID: UUID())
+        session.parentSessionID = parentSessionID
+        session.installPersistentSessionBinding(.init(tabID: session.tabID, sessionID: sessionID, workspaceID: workspaceID))
+        session.recordRestorationAuthoritative(.persistedPayloadApplied)
+        scope.replaceSessions(scope.sessions.merging([session.tabID: session]) { _, new in new })
+        return session
+    }
+
+    @MainActor
+    func testValueSuppliedFactsDriveInteractionsMCPAndPromptProtectionWithoutViewModel() async throws {
+        let store = AgentSessionRuntimeStore()
+        let scope = store.makeScope()
+        let workspaceID = UUID()
+        let parentID = UUID()
+        let sessionID = UUID()
+        let session = Self.makeBoundSession(
+            in: scope, workspaceID: workspaceID, sessionID: sessionID, parentSessionID: parentID
+        )
+        let interactions = scope.interactions(routeID: 71, approvalStore: ApplyEditsApprovalStore())
+
+        // Value-backed strict-mode reader takes effect without GlobalSettingsStore and fails closed on unknown workspace.
+        interactions.codexHookApprovalStrictModeReader = { $0 == workspaceID ? false : true }
+        XCTAssertFalse(interactions.isCodexHookApprovalStrictModeEnabled(for: session))
+        XCTAssertTrue(interactions.isCodexHookApprovalStrictModeEnabled(for: AgentTabSession(tabID: UUID())))
+
+        let hookReview = AgentCodexHookReviewRequest(
+            tabID: session.tabID, runAttemptID: nil, runID: nil,
+            executionCWD: "/tmp/repo", hooks: [], phase: .reviewRequired, gateGeneration: 1
+        )
+        session.pendingCodexHookReview = hookReview
+        let permissiveHook = try XCTUnwrap(scope.mcp.mcpPendingInteraction(for: session))
+        XCTAssertEqual(permissiveHook.kind, .hookApproval)
+        XCTAssertTrue(permissiveHook.options.contains { $0.label == "continue_without_hooks" })
+
+        interactions.codexHookApprovalStrictModeReader = { _ in true }
+        let strictHook = try XCTUnwrap(scope.mcp.mcpPendingInteraction(for: session))
+        XCTAssertFalse(strictHook.options.contains { $0.label == "continue_without_hooks" })
+        session.pendingCodexHookReview = nil
+
+        // Resident ownership check runs without AgentModeViewModel.
+        let residentSession = Self.makeBoundSession(in: scope, workspaceID: workspaceID)
+        XCTAssertTrue(AgentSessionMCPRuntime.ControlActivationOwnership.resident.matches(residentSession))
+        XCTAssertFalse(AgentSessionMCPRuntime.ControlActivationOwnership.resident.matches(session))
+
+        // Value-backed provisional claim set gates settledSession(for:) without a VM closure.
+        let writer = try scope.admit(session: session).writer
+        let claimKey = AgentSessionMCPRuntime.ProvisionalClaimKey(workspaceID: workspaceID, sessionID: sessionID)
+        scope.mcp.activeWorkspaceProvisionalClaims.insert(claimKey)
+        XCTAssertNil(scope.mcp.settledSession(for: writer))
+        scope.mcp.activeWorkspaceProvisionalClaims.remove(claimKey)
+        XCTAssertIdentical(scope.mcp.settledSession(for: writer), session)
+
+        // Value-backed metadata supplies session name and parent worktree flag for MCP snapshots.
+        let activationID = UUID()
+        let registration = await AgentRunSessionStore.register(sessionID: sessionID)
+        addTeardownBlock { await AgentRunSessionStore.cleanup(registration: registration) }
+        guard case let .accepted(epoch) = await AgentRunSessionStore.beginEpoch(
+            registration: registration, activationID: activationID, expectedCurrentEpoch: nil, transitionKind: .initial
+        ) else {
+            return XCTFail("Expected initial epoch")
+        }
+        session.mcpControlContext = AgentMCPControlContext(
+            sessionID: sessionID, activationID: activationID,
+            writerIdentity: writer.identity, registration: registration,
+            currentEpoch: epoch, preparedEpoch: nil, pendingEpochTransition: nil,
+            originatingConnectionID: nil,
+            interactionTransport: .mcp(sessionID: sessionID, originatingConnectionID: nil),
+            suppressUserNotifications: true, forceAutoEditEnabled: false,
+            autoEditEnabledBeforeOverride: false, taskLabelKind: .pair, autoEditOverride: nil
+        )
+        scope.mcp.snapshotMetadata = .init(
+            sessionNamesBySessionID: [sessionID: "Value Snapshot Chat"],
+            parentWorktreeBoundBySessionID: [parentID: true]
+        )
+        let snapshot = try XCTUnwrap(scope.mcp.mcpSnapshot(for: session))
+        XCTAssertEqual(snapshot.sessionName, "Value Snapshot Chat")
+        XCTAssertEqual(snapshot.parentIsWorktreeBound, true)
+    }
+
+    @MainActor
+    func testApprovalCardsAndPromptProtectionInvariantsStayIntact() {
+        let scope = AgentSessionRuntimeStore().makeScope()
+        let session = Self.makeBoundSession(in: scope)
+        let interactions = scope.interactions(routeID: 72, approvalStore: ApplyEditsApprovalStore())
+
+        // Byte-exact command preservation and ACP one-time allow withholding.
+        let acpApproval = AgentApprovalRequest(
+            requestID: .acp("perm-1"),
+            method: "session/request_permission",
+            kind: .commandExecution,
+            threadID: "t",
+            turnID: "turn",
+            itemID: "item",
+            command: "  git status --short  ",
+            overseerOneTimeAllowAvailable: false
+        )
+        session.enqueuePendingApproval(acpApproval)
+        let descriptor = AgentPendingInteractionDescriptor.make(from: session)
+        XCTAssertEqual(descriptor?.kind, .approval)
+        XCTAssertEqual(descriptor?.command, "  git status --short  ")
+
+        let inspection = interactions.pendingInteraction(for: session)
+        XCTAssertNil(inspection.manualOnlyReason)
+        XCTAssertFalse(inspection.interaction?.options.contains { $0.label == "accept" } == true)
+        XCTAssertTrue(AgentSessionInteractionRuntime.resolutionWidensAuthority(.approval(request: acpApproval, decision: .acceptForSession)))
+        XCTAssertFalse(AgentSessionInteractionRuntime.resolutionWidensAuthority(.approval(request: acpApproval, decision: .decline)))
+
+        // Hook review outranks approval cards and stays manual-only for overseers.
+        session.pendingCodexHookReview = AgentCodexHookReviewRequest(
+            tabID: session.tabID, runAttemptID: nil, runID: nil,
+            executionCWD: "/tmp/repo", hooks: [], phase: .reviewRequired, gateGeneration: 1
+        )
+        XCTAssertEqual(AgentPendingInteractionDescriptor.make(from: session)?.kind, .hookReview)
+        XCTAssertEqual(interactions.pendingInteraction(for: session).manualOnlyReason, .hookApproval)
+    }
+
+    /// Blocked-main readiness check for W2-D. Skipped until W4 switches session runtimes
+    /// from `@MainActor` to `@AgentSessionActor` (opt in on the W4 trial build via
+    /// `RPCE_RUN_OFF_MAIN_SESSION_TESTS=1`).
+    func testInteractionsMCPAndProviderInputCompleteWithMainThreadBlocked() async throws {
+        try XCTSkipUnless(
+            ProcessInfo.processInfo.environment["RPCE_RUN_OFF_MAIN_SESSION_TESTS"] == "1",
+            "Skipped until W4 switches session runtimes from @MainActor to @AgentSessionActor"
+        )
+
+        let releaseMain = DispatchSemaphore(value: 0)
+        defer { releaseMain.signal() }
+
+        await withCheckedContinuation { (entered: CheckedContinuation<Void, Never>) in
+            DispatchQueue.main.async {
+                entered.resume()
+                _ = releaseMain.wait(timeout: .now() + 5)
+            }
+        }
+
+        let outcome = try await Task.detached {
+            try await Self.runOffMainInteractionScenario()
+        }.value
+
+        XCTAssertEqual(outcome.answer, ["Sources/RepoPrompt"])
+        XCTAssertEqual(outcome.descriptorKind, .approval)
+        XCTAssertEqual(outcome.snapshotSessionName, "Off-main MCP chat")
+        XCTAssertTrue(outcome.strictModeDefaultedClosed)
+        XCTAssertEqual(outcome.extractedTaggedPaths, ["Sources/App.swift"])
+    }
+
+    @MainActor
+    private static func runOffMainInteractionScenario() async throws -> OffMainOutcome {
+        let store = AgentSessionRuntimeStore()
+        let scope = store.makeScope()
+        let workspaceID = UUID()
+        let sessionID = UUID()
+        let session = makeBoundSession(in: scope, workspaceID: workspaceID, sessionID: sessionID)
+        let interactions = scope.interactions(routeID: 73, approvalStore: ApplyEditsApprovalStore())
+        interactions.codexHookApprovalStrictModeReader = { _ in true }
+        let strictModeDefaultedClosed = interactions.isCodexHookApprovalStrictModeEnabled(for: session)
+
+        let command = try scope.admit(session: session)
+        let interaction = AgentAskUserInteraction(
+            title: "Off-main question",
+            timeoutSeconds: 30,
+            questions: [AgentAskUserQuestion(id: "scope", question: "Which folder?", allowsCustom: true)]
+        )
+        let questionTask = Task {
+            try await interactions.askUser(command: command, interaction: interaction)
+        }
+        while session.pendingAskUser?.interaction.id != interaction.id {
+            await Task.yield()
+        }
+        let submitted = try interactions.submitAskUserResponse(
+            command: command,
+            interactionID: interaction.id,
+            draftsByQuestionID: ["scope": AgentAskUserDraft(customResponse: "Sources/RepoPrompt")]
+        )
+        XCTAssertTrue(submitted)
+        let response = try await questionTask.value
+
+        let approval = AgentApprovalRequest(
+            requestID: .claudeControl("req-off-main"),
+            method: "permission",
+            kind: .commandExecution,
+            threadID: "t",
+            turnID: "turn",
+            itemID: "item",
+            command: "git status"
+        )
+        session.enqueuePendingApproval(approval)
+        let descriptorKind = AgentPendingInteractionDescriptor.make(from: session)?.kind
+        session.clearPendingApprovals()
+
+        let activationID = UUID()
+        let registration = await AgentRunSessionStore.register(sessionID: sessionID)
+        let snapshotName: String?
+        do {
+            guard case let .accepted(epoch) = await AgentRunSessionStore.beginEpoch(
+                registration: registration, activationID: activationID, expectedCurrentEpoch: nil, transitionKind: .initial
+            ) else {
+                throw NSError(domain: "AgentSessionInteractionsOffMainTests", code: 1)
+            }
+            session.mcpControlContext = AgentMCPControlContext(
+                sessionID: sessionID, activationID: activationID,
+                writerIdentity: command.writer.identity, registration: registration,
+                currentEpoch: epoch, preparedEpoch: nil, pendingEpochTransition: nil,
+                originatingConnectionID: nil,
+                interactionTransport: .mcp(sessionID: sessionID, originatingConnectionID: nil),
+                suppressUserNotifications: true, forceAutoEditEnabled: false,
+                autoEditEnabledBeforeOverride: false, taskLabelKind: .pair, autoEditOverride: nil
+            )
+            scope.mcp.snapshotMetadata = .init(sessionNamesByTabID: [session.tabID: "Off-main MCP chat"])
+            snapshotName = scope.mcp.mcpSnapshot(for: session)?.sessionName
+            await AgentRunSessionStore.cleanup(registration: registration)
+        } catch {
+            await AgentRunSessionStore.cleanup(registration: registration)
+            throw error
+        }
+
+        let taggedPaths = AgentSessionProviderInputRuntime.extractTaggedPaths(from: "Inspect @Sources/App.swift")
+        return OffMainOutcome(
+            answer: response.answersByQuestionID["scope"]?.answers ?? [],
+            descriptorKind: descriptorKind,
+            snapshotSessionName: snapshotName,
+            strictModeDefaultedClosed: strictModeDefaultedClosed,
+            extractedTaggedPaths: taggedPaths
+        )
+    }
+}
