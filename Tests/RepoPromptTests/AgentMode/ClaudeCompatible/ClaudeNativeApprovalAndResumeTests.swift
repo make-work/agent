@@ -3342,6 +3342,46 @@ final class ClaudeNativeProviderTurnLifecycleTests: XCTestCase {
         await h.host.claudeCoordinator.shutdownClaudeSession(session)
     }
 
+    func testProcessExitReturnsAWaitingSteerOnceWithItsFiles() async throws {
+        for cooperative in [false, true] {
+            let (h, session, controller, _) = try await startCooperativeSpyRun(cooperative: cooperative)
+            let route = try SteerRoute(host: h.host, tabID: session.tabID)
+            try await assertProcessExitReturnsAWaitingSteer(h, session, controller, route)
+        }
+        // A turn the process began by itself ends on a path that also retires its controller.
+        let (h, session, controller, _, route) = try await unroutedSteerFixture()
+        try await assertProcessExitReturnsAWaitingSteer(h, session, controller, route)
+    }
+
+    private func assertProcessExitReturnsAWaitingSteer(
+        _ h: AgentSessionLinkRunnerHarness, _ session: AgentTabSession,
+        _ controller: MonitorFakeNativeController, _ route: SteerRoute
+    ) async throws {
+        let turnID = try XCTUnwrap(session.claudeExpectedTurnIDs.first)
+        let sentBefore = await controller.sentCount
+        let held = AgentFileAttachment(source: .url("https://example.invalid/held.png"))
+        XCTAssertTrue(queueProductionClaudeSteer("waiting steer", in: session, harness: h, files: [held]))
+        await until("the steer waits for its route") { route.checks >= 3 }
+        let flush = try XCTUnwrap(session.claudeSteeringFlushTask)
+        session.draftText = "newer typing"
+
+        // What a dead process reports: the error, its failed turn, then the end of its events.
+        await controller.exitProcess()
+        await controller.emit(.error("Claude process exited unexpectedly."))
+        await controller.emit(.turnCompleted(turnID: turnID, status: .failed))
+        await controller.shutdown()
+        await until("the run fails") { session.runState == .failed && session.agentTask == nil }
+        await flush.task.value
+
+        XCTAssertEqual(session.draftText, "waiting steer\nnewer typing")
+        XCTAssertEqual(session.pendingFileAttachments, [held])
+        XCTAssertTrue(session.pendingClaudeSteeringInstructions.isEmpty, "the next start has nothing left to send")
+        XCTAssertNil(session.claudeSteeringFlushTask)
+        let sentAfter = await controller.sentCount
+        XCTAssertEqual(sentAfter, sentBefore)
+        await h.host.claudeCoordinator.shutdownClaudeSession(session)
+    }
+
     func testSteerWhoseRouteNeverArrivesIsReturnedOnceWithItsFiles() async throws {
         let (h, session, controller, service, route) = try await unroutedSteerFixture()
         h.host.claudeCoordinator.test_setProviderInputRouteWaitBudget(perWaitSeconds: 0.3, totalSeconds: 0.3)
@@ -4956,6 +4996,10 @@ final class ClaudeNativeProviderTurnLifecycleTests: XCTestCase {
         await until("aggregate outcome settles as failed") { session.runState == .failed && session.agentTask == nil }
 
         XCTAssertEqual(session.lastTerminalCommitRevision?.terminalState, .failed)
+        let sent = await controller.sentMessages
+        XCTAssertEqual(sent.count { $0.contains("coop B") }, 1)
+        XCTAssertEqual(session.draftText, "", "a delivered steer is not also returned")
+        XCTAssertTrue(session.pendingClaudeSteeringInstructions.isEmpty)
         await h.host.claudeCoordinator.shutdownClaudeSession(session)
     }
 
