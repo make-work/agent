@@ -51,7 +51,6 @@ extension CodexAgentModeCoordinator {
         attachmentReservationID: UUID? = nil,
         policyAlreadyInstalled: Bool = false,
         terminalizeRejectedSend: Bool = true,
-        autoEffortSelection: AutoEffortTurnSelection? = nil,
         selfCompactDispatchID: AgentSelfCompactionDispatchID? = nil,
         inputResourcesAreCurrent: @escaping @MainActor () -> Bool = { true },
         file: StaticString = #filePath,
@@ -71,7 +70,7 @@ extension CodexAgentModeCoordinator {
             session: session, writerReceipt: receipt, ownership: ownership, text: text,
             attachments: attachments, fallbackContext: fallbackContext, stopFence: stopFence,
             attachmentReservationID: attachmentReservationID, policyAlreadyInstalled: policyAlreadyInstalled,
-            terminalizeRejectedSend: terminalizeRejectedSend, autoEffortSelection: autoEffortSelection,
+            terminalizeRejectedSend: terminalizeRejectedSend,
             selfCompactDispatchID: selfCompactDispatchID,
             inputResourcesAreCurrent: inputResourcesAreCurrent
         )
@@ -113,7 +112,6 @@ extension ClaudeAgentModeCoordinator {
         attachments: [AgentFileAttachment],
         intent: ClaudeNativeSessionIntent,
         allowsCatalogRouteControllerRecovery: Bool,
-        autoEffortSelection: AutoEffortTurnSelection? = nil,
         providerControlCommand: AgentProviderControlCommand? = nil,
         selfCompactDispatchID: AgentSelfCompactionDispatchID? = nil,
         reinstallRunRoutingPolicy: (@MainActor () async -> Bool)? = nil,
@@ -126,7 +124,7 @@ extension ClaudeAgentModeCoordinator {
         return await sendClaudeNativeMessage(
             session: session, text: text, attachments: attachments, intent: intent,
             allowsCatalogRouteControllerRecovery: allowsCatalogRouteControllerRecovery,
-            autoEffortSelection: autoEffortSelection, providerControlCommand: providerControlCommand,
+            providerControlCommand: providerControlCommand,
             selfCompactDispatchID: selfCompactDispatchID, reinstallRunRoutingPolicy: reinstallRunRoutingPolicy,
             inputAttemptChanged: inputAttemptChanged,
             providerLaunchInput: providerLaunchInput

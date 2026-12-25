@@ -2704,7 +2704,7 @@ final class AgentRunMCPToolServiceSteerResumeTests: XCTestCase {
                 try await beforeHeartbeatOperation?()
                 return try await operation()
             },
-            startRun: { _, _, _, _, _, _, _, _, _, _, _, _, _ in
+            startRun: { _, _, _, _, _, _, _, _, _, _, _ in
                 throw MCPError.internalError("startRun should not be used by steer resume tests")
             }
         )
@@ -3220,7 +3220,7 @@ final class AgentRunStartBudgetTests: XCTestCase {
             resolveSpawnSourceTabID: { _ in fixture.session.tabID },
             resolveSpawnParentSessionID: { _, _ in fixture.sessionID },
             withHeartbeat: { _, _, _, _, operation in try await operation() },
-            startRun: { target, _, _, vm, agent, model, effort, _, _, _, _, _, expiry in
+            startRun: { target, _, _, vm, agent, model, _, _, _, _, expiry in
                 let id = try XCTUnwrap(target.sessionID)
                 calls.append(id)
                 try await vm.mcpActivateControlContext(
@@ -3228,7 +3228,7 @@ final class AgentRunStartBudgetTests: XCTestCase {
                     taskLabelKind: .explore, startPending: true, creationHandle: target.creationHandle
                 )
                 try expiry?.recordActivation(sessionID: id, tabID: target.tabID)
-                try await vm.mcpConfigureSession(tabID: target.tabID, agentRaw: agent, modelRaw: model, reasoningEffortRaw: effort, creationHandle: target.creationHandle)
+                try await vm.mcpConfigureSession(tabID: target.tabID, agentRaw: agent, modelRaw: model, reasoningEffortRaw: nil, creationHandle: target.creationHandle)
                 let held = calls.count == heldChild
                 if held { stage.fulfill()
                     await gate.hold()
@@ -3328,12 +3328,12 @@ final class AgentRunStartBudgetTests: XCTestCase {
             resolveSpawnParentSourceTabID: { _ in nil },
             resolveSpawnParentSessionID: { _, _ in nil },
             withHeartbeat: { _, _, _, _, operation in try await operation() },
-            startRun: { target, message, metadata, vm, agent, model, effort, label, workflow, parent, source, preserve, expiry in
+            startRun: { target, message, metadata, vm, agent, model, label, workflow, parent, source, expiry in
                 try await AgentExternalMCPRunStarter.startPreservingCallerBinding(
                     target: target, message: message, metadata: metadata, agentModeVM: vm,
-                    agentRaw: agent, modelRaw: model, reasoningEffortRaw: effort,
+                    agentRaw: agent, modelRaw: model,
                     taskLabelKind: label, workflow: workflow, expectedParentSessionID: parent,
-                    oracleReviewSource: source, preserveRoutedInitialEffort: preserve,
+                    oracleReviewSource: source,
                     dispatchInstruction: { _, _, _, _, _ in .startedRun }, startExpiry: expiry
                 )
             }

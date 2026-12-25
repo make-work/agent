@@ -369,7 +369,7 @@ final class AgentComposerQueueTests: XCTestCase {
                 props: props, placeholderText: "Send a message...",
                 actions: .make(vm: vm, subject: .tab(tab), composerUI: vm.ui.composer, windowID: 1),
                 promptManager: nil, workspaceSearchService: nil, selectionCoordinator: nil,
-                windowID: 1, currentTabID: tab, subject: .tab(tab), repromptStore: vm.repromptUIStore,
+                windowID: 1, currentTabID: tab, subject: .tab(tab),
                 pendingSubmissionStore: vm.ui.composer, resetTextFieldTrigger: $reset,
                 composerBottomInset: .constant(0), transcriptBottomClearance: .constant(0),
                 bubbleTopOverflow: .constant(0), isFocused: _focused

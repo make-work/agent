@@ -7424,7 +7424,7 @@ extension AgentSessionLinkCodexPromptAdapterTests {
         let queueID = UUID()
         session.codexFallbackQueue.append(.init(
             id: queueID, providerText: "queued ordinary successor", attachments: [], taggedFileAttachments: [],
-            model: nil, reasoningEffort: nil, serviceTier: nil, autoEffortApplied: false,
+            model: nil, reasoningEffort: nil, serviceTier: nil,
             attachmentReservationID: nil, optimisticUserItemID: nil, draftText: "queued ordinary successor",
             origin: .manual, fallbackReason: .activeWithoutAuthoritativeIdentity,
             originThreadID: reference.conversationID, originControllerInstanceID: ObjectIdentifier(fixture.controller),
@@ -7482,7 +7482,7 @@ extension AgentSessionLinkCodexPromptAdapterTests {
         let queueID = UUID()
         session.codexFallbackQueue.append(.init(
             id: queueID, providerText: queuedText, attachments: [], taggedFileAttachments: [taggedFile],
-            model: nil, reasoningEffort: nil, serviceTier: nil, autoEffortApplied: false,
+            model: nil, reasoningEffort: nil, serviceTier: nil,
             attachmentReservationID: nil, optimisticUserItemID: optimisticItem.id, draftText: queuedText,
             origin: .manual, fallbackReason: .activeWithoutAuthoritativeIdentity,
             originThreadID: reference.conversationID, originControllerInstanceID: ObjectIdentifier(fixture.controller),

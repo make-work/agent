@@ -550,23 +550,20 @@ final class ClaudeDiscoveredModelTests: XCTestCase {
         }
     }
 
-    func testDiscoveryChangesNoDefaultRoleOrRoutedModel() throws {
-        func choices() throws -> [String] {
+    func testDiscoveryChangesNoDefaultOrRoleModel() {
+        func choices() -> [String] {
             let roles = AgentModelCatalog.taskLabels.map {
                 AgentModelCatalog.resolveTaskLabelKind($0.kind, availability: availability)?.modelRaw ?? "none"
             }
-            let routed = try AgentTaskRoutingCandidateBuilder()
-                .build(allowedProviders: [.claudeCode], availability: availability)
-                .map(\.target.modelRaw)
             return [
                 AgentModelCatalog.defaultModelRaw(for: .claudeCode, availability: availability),
                 AgentModelCatalog.normalizeSelection(agentRaw: "claudeCode", modelRaw: nil, availability: availability).modelRaw,
                 AgentModelCatalog.normalizeSelection(agentRaw: "claudeCode", modelRaw: "not-a-model", availability: availability).modelRaw
-            ] + roles + routed
+            ] + roles
         }
-        let before = try bind(emptyStore()) { try choices() }
+        let before = bind(emptyStore()) { choices() }
         XCTAssertEqual(before.first, "opus")
-        XCTAssertEqual(try bind(populatedStore()) { try choices() }, before)
+        XCTAssertEqual(bind(populatedStore()) { choices() }, before)
         bind(populatedStore()) {
             XCTAssertFalse(AgentModelCatalog.options(for: .claudeCode, availability: availability).contains(where: \.isProviderDefault))
         }
