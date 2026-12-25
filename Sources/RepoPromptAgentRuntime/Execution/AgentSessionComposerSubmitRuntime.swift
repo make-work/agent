@@ -72,7 +72,7 @@ package struct AgentSessionComposerSubmitClaim {
 
     /// Only a local composer send records its selection, so other claims always pass.
     package func keepsModelSelection(of session: AgentTabSession) -> Bool {
-        cancellation.modelAtSend.map { $0 == AgentComposerModelSelection(session) } ?? true
+        cancellation.modelAtSend.map { $0 == session.composerModelSelection } ?? true
     }
 
     package func ownsInput(to session: AgentTabSession) -> Bool {
@@ -83,27 +83,31 @@ package struct AgentSessionComposerSubmitClaim {
 
 /// The agent, model and effort the composer showed when the user pressed send.
 package struct AgentComposerModelSelection: Equatable {
-    private let agent: AgentProviderKind
-    private let modelRaw: String
-    private let reasoningEffortRaw: String?
-    private let claudeEffortRaw: String?
-    private let acpModelParameters: [ACPModelParameterSelection]
+    fileprivate let agent: AgentProviderKind
+    fileprivate let modelRaw: String
+    fileprivate let reasoningEffortRaw: String?
+    fileprivate let claudeEffortRaw: String?
+    fileprivate let acpModelParameters: [ACPModelParameterSelection]
+}
 
-    @MainActor package init(_ session: AgentTabSession) {
-        agent = session.selectedAgent
-        modelRaw = session.selectedModelRaw
-        reasoningEffortRaw = session.selectedReasoningEffortRaw
-        claudeEffortRaw = session.selectedClaudeEffortRaw
-        acpModelParameters = session.acpModelParameterSelections
+package extension AgentTabSession {
+    var composerModelSelection: AgentComposerModelSelection {
+        AgentComposerModelSelection(
+            agent: selectedAgent,
+            modelRaw: selectedModelRaw,
+            reasoningEffortRaw: selectedReasoningEffortRaw,
+            claudeEffortRaw: selectedClaudeEffortRaw,
+            acpModelParameters: acpModelParameterSelections
+        )
     }
 
     /// Changing the agent or model resets the Claude effort, so the effort goes last.
-    @MainActor package func apply(to session: AgentTabSession) {
-        session.selectedAgent = agent
-        session.selectedModelRaw = modelRaw
-        session.selectedReasoningEffortRaw = reasoningEffortRaw
-        session.acpModelParameterSelections = acpModelParameters
-        session.selectedClaudeEffortRaw = claudeEffortRaw
+    func apply(_ selection: AgentComposerModelSelection) {
+        selectedAgent = selection.agent
+        selectedModelRaw = selection.modelRaw
+        selectedReasoningEffortRaw = selection.reasoningEffortRaw
+        acpModelParameterSelections = selection.acpModelParameters
+        selectedClaudeEffortRaw = selection.claudeEffortRaw
     }
 }
 

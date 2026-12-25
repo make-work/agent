@@ -59,12 +59,6 @@ typed save can occur. Save, compatible import, recovery,
 and default creation all use this content-derived minimum. Lineage is still stamped on
 every CE write, and future-schema and unlineaged preservation guards remain unchanged.
 
-## Auto Workflow enablement
-
-`scalarPreferences.agentMode.autoWorkflowEnabled` is an optional, additive boolean: absent means off, enabling writes `true`, and disabling removes the key. Both Agent Decisions and the workflow dropdown call the same synchronous `GlobalSettingsStore` setter/save path, so intent is durable immediately and restored by a fresh store after app relaunch. No separate UserDefaults mirror or per-session matched flag is used, and no schema bump is required.
-
-Auto Workflow shares `modelRouter.selectedBackendRawValue` but has its own runtime-only revision. Loading/reloading changed enablement or shared-backend selection advances that revision and updates decision-service demand independently of Model Router enablement. Unknown settings fields retain the existing raw-preserving save behavior. Relaunch regression coverage lives in `AutoWorkflowSettingsPersistenceTests` alongside the Auto Effort settings tests.
-
 ## False-v4 normalization
 
 One development path stamped baseline-only CE documents with schema v4. On load,
@@ -359,31 +353,15 @@ conflict without writer attribution. Do not copy private live history into publi
 fixtures/artifacts. This requires fresh lifecycle approval and coordination with
 other tracks, not an unapproved stress sequence against production.
 
-## Model Router settings
+## Settings kept for removed features
 
-The optional app-global router policy lives at:
+Model routing, automatic effort and workflow choice, usage balancing and message rewriting no longer exist. Their saved values do, so that nothing a user saved is lost and an older app can still read the document:
 
-```text
-scalarPreferences.modelRouter.enabled
-scalarPreferences.modelRouter.selectedBackendRawValue
-scalarPreferences.modelRouter.candidateRoleRawValues
-scalarPreferences.modelRouter.allowedProviderRawValues
-scalarPreferences.modelRouter.primaryProviderRawValue
-scalarPreferences.modelRouter.subagentProviderRawValue
-scalarPreferences.modelRouter.customInstructions
-```
+- `scalarPreferences.modelRouter` and `scalarPreferences.modelRoutingProfiles`
+- `scalarPreferences.agentMode.autoEffortEnabled`, `autoEffortBackendRawValue` and `autoWorkflowEnabled`
+- the `agentReprompt*` fields in `scalarPreferences.modelSelection` and in each workspace profile
 
-The base group is a schema-v9 feature fence. Its absence leaves the document's minimum schema unchanged; any presence requires v9 so older typed writers reject the document instead of silently dropping router consent. A nonnil primary provider, subagent provider, or custom guidance field requires v10. Clearing all three returns the content-derived minimum to v9. The group stores no API keys or backend secrets. Unknown nonblank backend, role, and provider raws are preserved during sibling edits and ignored by current runtime validation. An unknown backend is never replaced by the first registered backend.
-
-Missing values resolve disabled. Production materializes Jev only for an absent Router service raw value before initial demand reconciliation; blank/unknown raw values are preserved and unavailable, not normalized into a different service. Provider scope fields are optional preferences: an available selected provider narrows that scope's candidates to it, while an unavailable selection falls back to the other connected providers. The legacy candidate-role and allowed-provider arrays remain for schema/rollback preservation but no longer authorize the provider-catalog frontier. Custom guidance is trimmed on supported writes, removed when empty, and bounded to 1,000 characters and 4,096 UTF-8 bytes. `GlobalSettingsStore.modelRouterSettingsRevision` is process-local and changes only after an actual in-memory Router mutation. Future/foreign blocking, compatible import, raw unknown-field preservation, and rollback rules remain those of the owning global settings document.
-
-## Independent Auto Effort service selection
-
-The existing `scalarPreferences.agentMode.autoEffortEnabled` flag remains a separate, default-off user intent. The optional `scalarPreferences.agentMode.autoEffortBackendRawValue` is an **independent exact decision-service selection**. An absent field resolves to Jev in memory for existing users without writing or raising the document schema. An explicit known, blank, or unknown raw value is preserved through unrelated edits; blank/unknown values resolve unavailable and never silently select Jev or the Router's service. Writing the explicit field requires schema v12, so an older v11 writer rejects the document rather than silently reinterpreting a non-Jev selection. For its service selection, Auto Effort persists only the raw value; its revision is process-local, held in memory, and advances only on actual enablement/selection/install changes. Removing a decision-service credential does not clear this flag or selection; the feature keeps manual effort until its selected service is usable.
-
-## Legacy routing-profile settings
-
-`scalarPreferences.modelRoutingProfiles.remoteUpdatesDisabled` and `lastCheckAt` are deprecated, inert optional fields retained for schema-v12 Codable and rollback compatibility. The content-derived schema fence still requires v12 whenever either value is present. Current code has no active manager reader/writer for them: it does not materialize, update, clear, or migrate them. Unrelated settings edits preserve both values and continue to write a schema-v12-compatible document, allowing an older v12-aware app to read them after rollback. These fields do not control any current profile behavior; bundled routing profiles are the only source. See [model routing](model-routing.md) and the [bundled profile publication boundary](routing-profile-publication.md).
+The typed document still decodes and encodes these fields, their schema fences still apply, and edits to other settings copy them through. No code reads them to change behavior, and nothing writes, clears or migrates them.
 
 ## Agent Mode Handoff instructions
 

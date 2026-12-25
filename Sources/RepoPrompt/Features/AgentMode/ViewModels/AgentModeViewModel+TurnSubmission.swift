@@ -461,7 +461,7 @@ extension AgentModeViewModel {
         if session.selectedAgent.usesClaudeTooling {
             _ = (claim.canonicalHost?.claudeCoordinator ?? claudeCoordinator).currentClaudeEffortLevel(for: session)
         }
-        return AgentComposerModelSelection(session)
+        return session.composerModelSelection
     }
 
     @discardableResult
@@ -490,7 +490,7 @@ extension AgentModeViewModel {
         let initialStartLocation: InitialStartLocation
 
         init(session: TabSession) {
-            model = AgentComposerModelSelection(session)
+            model = session.composerModelSelection
             autoEditEnabled = session.autoEditEnabled
             selectedWorkflow = session.selectedWorkflow
             attachments = session.pendingFileAttachments
@@ -500,7 +500,7 @@ extension AgentModeViewModel {
 
         func matches(_ session: TabSession?) -> Bool {
             guard let session else { return false }
-            return model == AgentComposerModelSelection(session)
+            return model == session.composerModelSelection
                 && autoEditEnabled == session.autoEditEnabled
                 && selectedWorkflow == session.selectedWorkflow
                 && attachments == session.pendingFileAttachments
@@ -509,7 +509,7 @@ extension AgentModeViewModel {
         }
 
         func applySessionSettings(to session: TabSession) {
-            model.apply(to: session)
+            session.apply(model)
             session.autoEditEnabled = autoEditEnabled
         }
     }

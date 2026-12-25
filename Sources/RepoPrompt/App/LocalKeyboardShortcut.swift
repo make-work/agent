@@ -38,20 +38,6 @@ enum LocalKeyboardShortcut {
     private static func normalizedKeyCode(_ keyCode: Int) -> Int {
         keyCode == kVK_ANSI_KeypadEnter ? kVK_Return : keyCode
     }
-
-    /// SwiftUI equivalent of the current, enabled assignment, for `.keyboardShortcut(_:)` on local buttons.
-    @MainActor
-    static func swiftUIShortcut(for name: KeyboardShortcuts.Name) -> SwiftUI.KeyboardShortcut? {
-        guard isEnabled, let shortcut = KeyboardShortcuts.getShortcut(for: name),
-              let character = shortcut.nsMenuItemKeyEquivalent?.first
-        else { return nil }
-        var modifiers: SwiftUI.EventModifiers = []
-        if shortcut.modifiers.contains(.command) { modifiers.insert(.command) }
-        if shortcut.modifiers.contains(.option) { modifiers.insert(.option) }
-        if shortcut.modifiers.contains(.control) { modifiers.insert(.control) }
-        if shortcut.modifiers.contains(.shift) { modifiers.insert(.shift) }
-        return SwiftUI.KeyboardShortcut(KeyEquivalent(character), modifiers: modifiers)
-    }
 }
 
 /// Limit shortcut remap updates to the hint instead of invalidating the editor.
@@ -69,16 +55,5 @@ private struct LocalShortcutTooltip: ViewModifier {
 extension View {
     func localShortcutTooltip(_ title: String, for name: KeyboardShortcuts.Name) -> some View {
         modifier(LocalShortcutTooltip(title: title, name: name))
-    }
-
-    /// Applies the current assignment of a local binding; no shortcut when cleared.
-    /// Callers re-render on `KeyboardShortcutBindingDisplay` changes so remaps take effect live.
-    @ViewBuilder
-    func localKeyboardShortcut(_ name: KeyboardShortcuts.Name) -> some View {
-        if let shortcut = LocalKeyboardShortcut.swiftUIShortcut(for: name) {
-            keyboardShortcut(shortcut)
-        } else {
-            self
-        }
     }
 }

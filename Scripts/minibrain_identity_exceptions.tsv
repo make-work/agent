@@ -125,20 +125,6 @@ quota	Sources/RepoPromptProviderQuota/Adapters/ClaudeAccountUsageMapper.swift	1	
 quota	Sources/RepoPromptProviderQuota/Adapters/ClaudeAccountUsageMapper.swift	1	ProviderQuotaBucketID(rawValue:	rpce.claude.limit.
 quota	Sources/RepoPromptProviderQuota/Adapters/ClaudeCLIUsageRecord.swift	1	package static let flag =	--rpce-claude-usage-collector
 quota	Sources/RepoPromptProviderQuota/ProviderQuotaModels.swift	1	ProviderQuotaBucketID(rawValue:	rpce.synthesized.default
-routing-contract	Sources/RepoPrompt/Features/AgentMode/Routing/Backends/OpenAIDecisions/OpenAIDecisionsRouterCredentialService.swift	1	static let routingPolicyVersion =	openai-decisions-gpt-6-luna-rpce-v2
-routing-contract	Sources/RepoPrompt/Features/AgentMode/Routing/ModelRouterDecisionPolicy.swift	1	DecisionPolicyIdentity(id:	rpce.model-router
-routing-contract	Sources/RepoPromptAgentRuntime/Decisions/DecisionModels.swift	1	package static let currentContractVersion =	rpce.finite-choice.v1
-routing-contract	Sources/RepoPromptAgentRuntime/Routing/AutoEffortDecisionPolicy.swift	1	DecisionPolicyIdentity(id:	rpce.auto-effort
-routing-contract	Sources/RepoPromptAgentRuntime/Routing/AutoWorkflowDecisionPolicy.swift	1	DecisionPolicyIdentity(id:	rpce.auto-workflow
-routing-contract	Sources/RepoPromptAgentRuntime/Routing/JevRoutingResponseInterpreter.swift	1	package static let routingPolicyVersion =	jev-1.13.0-rpce-session-routing-v7-bounded-excerpt
-routing-contract	Sources/RepoPromptAgentRuntime/Routing/Profiles/BundledRoutingProfiles.swift	1	Data(	rpce.bundled-routing-profiles.2026-12-22.1
-routing-contract	Sources/RepoPromptAgentRuntime/Routing/Profiles/BundledRoutingProfiles.swift	1	Data(	rpce.capability-first-frontier.v3-evidence-2026-10-26.1
-routing-contract	Sources/RepoPromptAgentRuntime/Routing/Profiles/BundledRoutingProfiles.swift	1	Data(	rpce.model-routing-evidence.2026-12-22.1
-routing-contract	Sources/RepoPromptAgentRuntime/Routing/Profiles/RoutingModelProfileResolver.swift	1	document?.evidenceVersion ??	rpce.model-routing-evidence.unavailable
-routing-contract	Sources/RepoPromptAgentRuntime/Routing/Profiles/RoutingModelProfileResolver.swift	1	document?.profileVersion ??	rpce.routing-profiles.unavailable
-routing-contract	Sources/RepoPromptAgentRuntime/Routing/Profiles/RoutingModelProfileResolver.swift	1	document?.rubricVersion ??	rpce.routing-rubric.unavailable
-routing-contract	Sources/RepoPromptAgentRuntime/Routing/Profiles/RoutingModelProfileResolver.swift	2	.init(version:	rpce.generic-effort.v1
-routing-contract	Sources/RepoPromptAgentRuntime/Routing/Profiles/RoutingModelProfileResolver.swift	4	.init(version:	rpce.generic-routing.v1
 scratch	Sources/RepoPrompt/Infrastructure/AI/Providers/Antigravity/AntigravityACPAgentProviderAppAdapters.swift	1	.appendingPathComponent(	RepoPromptAntigravity-
 scratch	Sources/RepoPrompt/Infrastructure/AI/Providers/Antigravity/AntigravityCLIUsageSource.swift	1	FileManager.default.temporaryDirectory.appendingPathComponent(	RPCE-AgyUsage-
 scratch	Sources/RepoPrompt/Infrastructure/AI/Providers/Devin/DevinIntegrationConfiguration.swift	1	private static let directoryPrefix =	RepoPromptDevinACP-

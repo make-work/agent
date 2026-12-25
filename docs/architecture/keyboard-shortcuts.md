@@ -45,26 +45,23 @@ Clear or reassign **Application → New workspace window**, then record Cmd-N fo
 | Reopen stashed session | ⌘W stashes the session, but restoring it required the Archived sessions list. |
 | Sessions needing attention | Unseen completed/failed/waiting badges had no keyboard navigation. |
 | Text size | Increase/decrease existed; reset to Normal did not. |
-| Re-prompt keys | ⌘↩ (rewrite again) and ⇧⌘O (send original) were fixed in code. Now configurable composer-local bindings. |
 | Deferred | Fork-from-message needs a message and destination chosen in its popover; model/effort pickers and the attachment picker are view-local menus; scroll-to-latest needs the transcript's scroll proxy. Each needs a view-owned trigger before it can get a binding. |
 
 ### Newly assigned workflow defaults
 
 | Action | Default | Rationale |
 | --- | --- | --- |
-| Stop current run | Cmd-period | The macOS stop/cancel convention (Xcode, Terminal, sheets). With nothing to stop, the default key is forwarded as `cancelOperation:`. For a focused text view this goes through `doCommand(by:)`, so delegate Escape handling such as Re-prompt cancel/revert still runs. A remapped key gets no fallback. |
+| Stop current run | Cmd-period | The macOS stop/cancel convention (Xcode, Terminal, sheets). With nothing to stop, the default key is forwarded as `cancelOperation:`. For a focused text view this goes through `doCommand(by:)`. A remapped key gets no fallback. |
 | Focus message composer | Cmd-L | Focuses the primary input field, as in browsers. No standard text-system binding. |
 | Reopen last stashed session | Shift-Cmd-T | Browser "reopen closed tab"; pairs with Cmd-W, which stashes. |
 | Next session needing attention | Shift-Cmd-A | Slack-style "all unreads". Walks unpaged, uncollapsed sidebar order, wrapping. |
 | Reset font size | Cmd-0 | macOS "Actual Size". |
-| Re-prompt draft again | Cmd-Return | Unchanged former fixed key. |
-| Send original (Re-prompt) | Shift-Cmd-O | Unchanged former fixed key. |
 
-The workflow defaults use `sessionAction`, so they yield to saved assignments on upgrade like the 2026-10-26 session defaults. The two Re-prompt keys keep their defaults unconditionally because they are not new behavior.
+The workflow defaults use `sessionAction`, so they yield to saved assignments on upgrade like the 2026-10-26 session defaults.
 
 ### Composer-local bindings
 
-`LocalKeyboardShortcut` names are catalog rows like any other, but they are never Carbon hot keys. A hot key consumes its key everywhere in the app and cannot pass it back, which would break Cmd-Return in every other field. The pinned library registers a hot key whenever an assignment is saved, including first-launch defaults, even with no handler. The coordinator therefore drops local names twice. A synchronous, main-thread `UserDefaults` observer runs before AppKit can deliver another key event. `updateRegistrationContext` (before its handler guard) then re-enables any application or window command that shares those keys. The composer matches the current assignment in `AttachmentAwareTextView` (`commandReturnMatcher`, in both `performKeyEquivalent` and `keyDown` for bindings without Command, and gating the `insertNewline:` fallback). The Re-prompt strip applies it with `.localKeyboardShortcut(_:)`. Labels and tooltips read `KeyboardShortcutBindingDisplay`, so a remap or clear takes effect immediately. Local bindings honor the master switch. Their hints disappear when it is off. A global binding on the same key wins, which the Settings blurb states. Send original remains a window-scoped SwiftUI button shortcut while the Re-prompt strip is visible, as the fixed key was.
+`LocalKeyboardShortcut` names are catalog rows like any other, but they are never Carbon hot keys. A hot key consumes its key everywhere in the app and cannot pass it back, which would break Return combinations in every other field. The pinned library registers a hot key whenever an assignment is saved, including first-launch defaults, even with no handler. The coordinator therefore drops local names twice. A synchronous, main-thread `UserDefaults` observer runs before AppKit can deliver another key event. `updateRegistrationContext` (before its handler guard) then re-enables any application or window command that shares those keys. The composer matches the current assignment in `AttachmentAwareTextView` (`queueReturnMatcher`). Labels and tooltips read `KeyboardShortcutBindingDisplay`, so a remap or clear takes effect immediately. Local bindings honor the master switch. Their hints disappear when it is off. A global binding on the same key wins, which the Settings blurb states.
 
 ### Remaining fixed keys
 
@@ -105,4 +102,4 @@ Live UI checks should exercise:
 - Sheet/auxiliary-window gating.
 - Cmd-N after closing all main windows.
 - Cmd-period with and without an active run.
-- Cmd-Return in non-composer fields after remapping Re-prompt. Standard OS menu/responder commands remain outside the global catalog; verify those independently when changing window-command composition.
+- Standard OS menu/responder commands remain outside the global catalog; verify those independently when changing window-command composition.
