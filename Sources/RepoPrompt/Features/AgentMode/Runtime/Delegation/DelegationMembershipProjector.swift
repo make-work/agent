@@ -502,21 +502,26 @@ struct SpawnProvenanceDelegationMembershipProjector: DelegationMembershipProject
 }
 
 /// Display names for delegation cards and the "Active delegations" list. Presentation only.
-@MainActor
 enum DelegationDisplayNames {
     static func sessionTitle(_ sessionID: UUID) -> String? {
-        for window in WindowStatesManager.shared.allWindows {
-            if let name = window.agentModeViewModel.sessionIndex[sessionID]?.name, !name.isEmpty { return name }
+        guard Thread.isMainThread else { return nil }
+        return MainActor.assumeIsolated {
+            for window in WindowStatesManager.shared.allWindows {
+                if let name = window.agentModeViewModel.sessionIndex[sessionID]?.name, !name.isEmpty { return name }
+            }
+            return nil
         }
-        return nil
     }
 
     static func workspaceName(_ workspaceID: UUID) -> String? {
-        for window in WindowStatesManager.shared.allWindows {
-            if let workspace = window.workspaceManager.workspaces.first(where: { $0.id == workspaceID }) {
-                return workspace.name
+        guard Thread.isMainThread else { return nil }
+        return MainActor.assumeIsolated {
+            for window in WindowStatesManager.shared.allWindows {
+                if let workspace = window.workspaceManager.workspaces.first(where: { $0.id == workspaceID }) {
+                    return workspace.name
+                }
             }
+            return nil
         }
-        return nil
     }
 }

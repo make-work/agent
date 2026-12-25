@@ -62,7 +62,7 @@ struct SessionAdminHandlerContext {
     /// Requires the operation to be permitted to reach `sessionID`, else the uniform denial.
     func requireMember(_ sessionID: UUID, of batch: AgentSessionAdministrationAuthorizedBatch) throws {
         guard permitsMember(sessionID, ofChainFrom: batch.scope) else {
-            throw AgentSessionTargetOperationGuard.denialError(sessionID: sessionID)
+            throw W25SessionAdminValues.denialError(sessionID: sessionID)
         }
     }
 

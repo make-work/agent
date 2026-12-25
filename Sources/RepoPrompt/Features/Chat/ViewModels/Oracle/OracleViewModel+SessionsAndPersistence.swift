@@ -63,7 +63,7 @@ extension OracleViewModel {
             return
         }
 
-        OracleBackgroundInvocationRegistry.shared.removeSettledSingles(chatID: session.id)
+        await OracleBackgroundInvocationRegistry.shared.removeSettledSingles(chatID: session.id)
         // 2) Remove from in-memory list with animation on the main actor
         #if DEBUG
             await workspaceChatSessionDeletionBeforeCommitForTesting?(session.id)
@@ -136,7 +136,7 @@ extension OracleViewModel {
             return
         }
         setSessionOperationError(nil)
-        OracleBackgroundInvocationRegistry.shared.removeSettledWorkspace(activeWS.id)
+        await OracleBackgroundInvocationRegistry.shared.removeSettledWorkspace(activeWS.id)
 
         // 3) An obsolete deletion must not clear a successor workspace/root's runtime state.
         guard invalidateDeletedSnapshot.isCurrent(), isActiveChatWorkspace(activeWS) else { return }
@@ -581,26 +581,34 @@ extension OracleViewModel {
         let resolvedTabID = tabID ?? promptViewModel.activeComposeTabID
 
         // If there's already a blank session with that name, just switch to it
-        if reuseBlankSession, let existingIndex = sessions.firstIndex(where: {
-            $0.name == name &&
-                $0.effectiveMessageCount == 0 &&
-                $0.composeTabID == resolvedTabID &&
-                $0.agentModeSessionID == agentModeSessionID &&
-                $0.agentModeRunID == agentModeRunID &&
-                OracleBackgroundInvocationRegistry.shared.singleReservation(chatID: $0.id) == nil
-        }) {
-            let existingID = sessions[existingIndex].id
-            if setActiveForTab, let resolvedTabID {
-                workspaceManager.setActiveChatSessionID(existingID, forTabID: resolvedTabID)
+        if reuseBlankSession {
+            var reusableIndex: Int?
+            for (idx, candidate) in sessions.enumerated()
+                where candidate.name == name
+                && candidate.effectiveMessageCount == 0
+                && candidate.composeTabID == resolvedTabID
+                && candidate.agentModeSessionID == agentModeSessionID
+                && candidate.agentModeRunID == agentModeRunID
+            {
+                if await OracleBackgroundInvocationRegistry.shared.singleReservation(chatID: candidate.id) == nil {
+                    reusableIndex = idx
+                    break
+                }
             }
-            if activateInUI {
-                currentSessionID = existingID
-                setDisplayedSession(existingID)
-                promptViewModel.selectedPromptIDsForChat.removeAll()
-                promptViewModel.updateSelectedInstructions()
-                unloadNonCurrentSessions()
+            if let existingIndex = reusableIndex {
+                let existingID = sessions[existingIndex].id
+                if setActiveForTab, let resolvedTabID {
+                    workspaceManager.setActiveChatSessionID(existingID, forTabID: resolvedTabID)
+                }
+                if activateInUI {
+                    currentSessionID = existingID
+                    setDisplayedSession(existingID)
+                    promptViewModel.selectedPromptIDsForChat.removeAll()
+                    promptViewModel.updateSelectedInstructions()
+                    unloadNonCurrentSessions()
+                }
+                return existingID
             }
-            return existingID
         }
 
         // Attempt saving the existing session if we have unsaved messages

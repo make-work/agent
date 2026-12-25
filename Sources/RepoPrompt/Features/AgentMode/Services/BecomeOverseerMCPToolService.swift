@@ -18,7 +18,7 @@ struct BecomeOverseerMCPToolService {
 
     /// Transport-owned proof adapted to the bridge's synchronous, network-independent commit fence.
     struct ActivationCommitFence {
-        let commitIfCurrent: @MainActor (_ commit: () -> Bool) -> Bool
+        let commitIfCurrent: @MainActor (_ commit: () -> Bool) async -> Bool
         let invalidate: @Sendable () -> Void
     }
 
@@ -26,7 +26,7 @@ struct BecomeOverseerMCPToolService {
     let resolveObserverEndpoint: (MCPRequestMetadata) async -> DomainAgentSessionLinkEndpointIdentity?
     /// Refusal text only: the routed endpoint without the availability check. Never admits activation.
     var resolveRoutedEndpointForRefusal: (MCPRequestMetadata) async -> DomainAgentSessionLinkEndpointIdentity? = { _ in nil }
-    var isEnabled: AgentDispatchCondition = { ToolAvailabilityStore.shared.isEnabled(MCPWindowToolName.agentSessionLink) }
+    var isEnabled: AgentDispatchCondition = { AgentSessionLinkRuntimeBridge.shared.communicationToolEnabled() }
     var bridge: AgentSessionLinkRuntimeBridge = .shared
     var prepareActivationCommit: (
         ToolInvocationContext?, DomainAgentSessionLinkEndpointIdentity
@@ -34,9 +34,11 @@ struct BecomeOverseerMCPToolService {
         // Install family observation synchronously before the first network qualification hop.
         // This same proof remains unarmed until the issuer independently verifies and registers it.
         guard let invocation,
-              let observedProof = MCPBecomeOverseerActivationProof.prepareObservingFamily(
-                  invocation: invocation, endpoint: endpoint
-              )
+              let observedProof = await MainActor.run(body: {
+                  MCPBecomeOverseerActivationProof.prepareObservingFamily(
+                      invocation: invocation, endpoint: endpoint
+                  )
+              })
         else { return nil }
         let issued = await withTaskCancellationHandler {
             await ServerNetworkManager.shared.issueBecomeOverseerActivationProof(
@@ -48,7 +50,11 @@ struct BecomeOverseerMCPToolService {
         guard let proof = issued else { return nil }
         return ActivationCommitFence(
             commitIfCurrent: { commit in
-                proof.commitIfCurrent(invocation: invocation, endpoint: endpoint, commit)
+                let committedProof = await MainActor.run {
+                    proof.commitIfCurrent(invocation: invocation, endpoint: endpoint) { true }
+                }
+                guard committedProof else { return false }
+                return commit()
             },
             invalidate: { proof.invalidate() }
         )

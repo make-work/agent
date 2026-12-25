@@ -73,12 +73,40 @@ final class AgentSessionLinkExecutionRuntime {
         self.routeID = routeID
         self.commands = commands
         catalogDiagnosticsSink = diagnostics
-        automaticWakePauseObservation = GlobalSettingsStore.shared.automaticWakePauseChanges.sink { [weak self] paused in
-            self?.agentSessionLinkAutomaticWakePauseDidChange(paused)
-        }
-        automaticLinkTurnLimitObservation = GlobalSettingsStore.shared.automaticLinkTurnLimitChanges.sink { [weak self] limit in
-            guard let self else { return }
-            AgentSessionLinkTurnBudgetWiring.handleTurnBudgetLimitChanged(runtime: self, newLimit: limit)
+        if Thread.isMainThread {
+            let pauseChanges = MainActor.assumeIsolated { GlobalSettingsStore.shared.automaticWakePauseChanges }
+            automaticWakePauseObservation = pauseChanges.sink { [weak self] paused in
+                self?.agentSessionLinkAutomaticWakePauseDidChange(paused)
+            }
+            let limitChanges = MainActor.assumeIsolated { GlobalSettingsStore.shared.automaticLinkTurnLimitChanges }
+            automaticLinkTurnLimitObservation = limitChanges.sink { [weak self] limit in
+                guard let self else { return }
+                AgentSessionLinkTurnBudgetWiring.handleTurnBudgetLimitChanged(runtime: self, newLimit: limit)
+            }
+        } else {
+            Task { [weak self] in
+                let (pauseID, limitID) = await MainActor.run { () -> (UUID, UUID) in
+                    let pauseSub = GlobalSettingsStore.shared.automaticWakePauseChanges.sink { [weak self] paused in
+                        Task { @MainActor [weak self] in
+                            self?.agentSessionLinkAutomaticWakePauseDidChange(paused)
+                        }
+                    }
+                    let limitSub = GlobalSettingsStore.shared.automaticLinkTurnLimitChanges.sink { [weak self] limit in
+                        Task { @MainActor [weak self] in
+                            guard let self else { return }
+                            AgentSessionLinkTurnBudgetWiring.handleTurnBudgetLimitChanged(runtime: self, newLimit: limit)
+                        }
+                    }
+                    return (W25MainActorCancellables.retain(pauseSub), W25MainActorCancellables.retain(limitSub))
+                }
+                guard let self else {
+                    W25MainActorCancellables.cancel(pauseID)
+                    W25MainActorCancellables.cancel(limitID)
+                    return
+                }
+                self.automaticWakePauseObservation = AnyCancellable { W25MainActorCancellables.cancel(pauseID) }
+                self.automaticLinkTurnLimitObservation = AnyCancellable { W25MainActorCancellables.cancel(limitID) }
+            }
         }
     }
 
@@ -179,7 +207,18 @@ final class AgentSessionLinkExecutionRuntime {
               let session = scope.sessions[endpoint.tabID],
               scope.presentation.storeMonitorProjection(props, for: endpoint)
         else { return }
-        operatorPresenceOwner()?.outboundLinksChanged(props, endpoint: endpoint)
+        if let customOwner = customOperatorPresenceOwner {
+            let coordinator = customOwner()
+            if Thread.isMainThread {
+                MainActor.assumeIsolated { coordinator?.outboundLinksChanged(props, endpoint: endpoint) }
+            } else {
+                Task { await MainActor.run { coordinator?.outboundLinksChanged(props, endpoint: endpoint) } }
+            }
+        } else if Thread.isMainThread {
+            MainActor.assumeIsolated { WindowStatesManager.shared.operatorPresenceIndex.outboundLinksChanged(props, endpoint: endpoint) }
+        } else {
+            Task { await MainActor.run { WindowStatesManager.shared.operatorPresenceIndex.outboundLinksChanged(props, endpoint: endpoint) } }
+        }
         scope.presentation.oversightProjectionChanged(session)
     }
 

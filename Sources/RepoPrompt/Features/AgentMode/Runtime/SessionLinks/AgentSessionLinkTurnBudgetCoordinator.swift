@@ -73,14 +73,36 @@ final class AgentSessionLinkTurnBudgetCoordinator {
         self.settings = resolvedSettings
         let initialBacking: any AgentSessionLinkTurnBudgetBacking = backing ?? InMemoryAgentSessionLinkTurnBudgetBacking()
         writer = AgentSessionLinkTurnBudgetWriter(backing: initialBacking)
-        let initialLimit = resolvedSettings.automaticLinkTurnLimit()
+        let initialLimit = resolvedSettings.sessionSettings().automaticLinkTurnLimit
         previousEffectiveLimit = initialLimit
         cachedEffectiveLimitLock = OSAllocatedUnfairLock(initialState: initialLimit)
-        settingsCancellable = resolvedSettings.automaticLinkTurnLimitChanges.sink { [weak self] newLimit in
-            guard let self else { return }
-            cachedEffectiveLimitLock.withLock { $0 = newLimit }
-            Task { @MainActor [weak self] in
-                self?.handlePolicyChanged(newLimit: newLimit)
+        if Thread.isMainThread {
+            settingsCancellable = MainActor.assumeIsolated {
+                resolvedSettings.automaticLinkTurnLimitChanges.sink { [weak self] newLimit in
+                    guard let self else { return }
+                    cachedEffectiveLimitLock.withLock { $0 = newLimit }
+                    Task { @MainActor [weak self] in
+                        self?.handlePolicyChanged(newLimit: newLimit)
+                    }
+                }
+            }
+        } else {
+            Task { [weak self] in
+                let tokenID = await MainActor.run { () -> UUID in
+                    let sub = resolvedSettings.automaticLinkTurnLimitChanges.sink { [weak self] newLimit in
+                        guard let self else { return }
+                        cachedEffectiveLimitLock.withLock { $0 = newLimit }
+                        Task { @MainActor [weak self] in
+                            self?.handlePolicyChanged(newLimit: newLimit)
+                        }
+                    }
+                    return W25MainActorCancellables.retain(sub)
+                }
+                guard let self else {
+                    W25MainActorCancellables.cancel(tokenID)
+                    return
+                }
+                self.settingsCancellable = AnyCancellable { W25MainActorCancellables.cancel(tokenID) }
             }
         }
     }
@@ -88,7 +110,9 @@ final class AgentSessionLinkTurnBudgetCoordinator {
     func bind(bridge: AgentSessionLinkRuntimeBridge) {
         self.bridge = bridge
         AgentSessionLinkTurnBudgetLocalResetSink.setHandler { [weak self] sessionID, token in
-            self?.handleLocalComposerSettled(sessionID: sessionID, token: token)
+            Task { @MainActor [weak self] in
+                self?.handleLocalComposerSettled(sessionID: sessionID, token: token)
+            }
         }
     }
 
@@ -136,7 +160,7 @@ final class AgentSessionLinkTurnBudgetCoordinator {
     }
 
     func effectiveLimit() -> Int {
-        let limit = settings.automaticLinkTurnLimit()
+        let limit = settings.sessionSettings().automaticLinkTurnLimit
         cachedEffectiveLimitLock.withLock { $0 = limit }
         return limit
     }
@@ -612,7 +636,7 @@ final class AgentSessionLinkTurnBudgetCoordinator {
             loadedPairs.removeAll()
             consumedLocalResetTokens.removeAll()
             storageUnavailableDiagnostic = nil
-            previousEffectiveLimit = settings.automaticLinkTurnLimit()
+            previousEffectiveLimit = settings.sessionSettings().automaticLinkTurnLimit
         }
 
         func test_seedCachedUsage(_ record: OverseerTurnUsageRecord) {

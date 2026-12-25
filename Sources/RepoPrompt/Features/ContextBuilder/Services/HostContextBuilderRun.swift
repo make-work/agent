@@ -1,5 +1,6 @@
 import Foundation
 import MCP
+import os
 import RepoPromptAgentProviderContracts
 import RepoPromptAIContracts
 import RepoPromptDomainRuntime
@@ -27,7 +28,12 @@ class HostContextBuilderRun {
     let authority: ContextBuilderResolvedRunAuthority
     let gitArtifactAdvertisements = MCPGitArtifactAdvertisementRegistry()
     var tab: ComposeTabState
-    private(set) var closedDiscovery = false
+    private nonisolated let discoveryClosedMirror = OSAllocatedUnfairLock(initialState: false)
+    private(set) var closedDiscovery = false {
+        didSet {
+            discoveryClosedMirror.withLock { $0 = closedDiscovery }
+        }
+    }
     private(set) var admittedConnectionID: UUID?
     private(set) var detachedConnectionID: UUID?
     private(set) var routeSession: MCPRunRouteSession?
@@ -58,8 +64,25 @@ class HostContextBuilderRun {
         !Task.isCancelled && route.contextBuilderRuns[id] === self && originIsCurrent()
     }
 
+    private nonisolated var isDiscoveryOpenSnapshot: Bool {
+        if Thread.isMainThread {
+            return MainActor.assumeIsolated { current && !closedDiscovery }
+        }
+        return !Task.isCancelled && route.contextBuilderRuns[id] === self && !discoveryClosedMirror.withLock { $0 }
+    }
+
     func accepts(_ connectionID: UUID) -> Bool {
-        route.discoveryRun(.init(connectionID: connectionID, clientName: nil, windowID: route.identity.routeID)) === self
+        let metadata = MCPRequestMetadata(connectionID: connectionID, clientName: nil, windowID: route.identity.routeID)
+        guard !route.contextBuilderRuns.isEmpty,
+              let connection = try? route.fileReadConnection(metadata: metadata),
+              connection.runID == id,
+              route.contextBuilderRuns[id] === self,
+              let policyID,
+              policyID == connection.policyID,
+              route.fileReadConnectionIsCurrent(connection),
+              admits(connection.connectionID)
+        else { return false }
+        return true
     }
 
     /// Whether this connection is the one that collects context for the run.
@@ -115,18 +138,30 @@ class HostContextBuilderRun {
 }
 
 extension HostContextBuilderRun {
+    private struct ProviderSnapshotTransfer: @unchecked Sendable {
+        let snapshot: MCPTabContextSnapshot
+    }
+
     /// Admits the helper's connection with `snapshot` for as long as the run collects context.
     func providerContextSource(
         _ snapshot: @escaping @MainActor () -> MCPTabContextSnapshot
     ) -> MCPHostRouteResources.ProviderContextSource {
-        { [weak self] runID, tabID in
-            guard let self, runID == id, tabID == tab.id, current, !closedDiscovery else { return nil }
+        let expectedID = id
+        let expectedTabID = tab.id
+        return { [weak self] runID, tabID in
+            guard let self, runID == expectedID, tabID == expectedTabID, self.isDiscoveryOpenSnapshot else { return nil }
             return { [weak self] in
-                guard let self, current, !closedDiscovery, await (try? requireCurrent()) != nil else { return nil }
+                guard let self else { return nil }
+                let allowed = await MainActor.run { self.current && !self.closedDiscovery }
+                guard allowed, await (try? self.requireCurrent()) != nil else { return nil }
+                let transfer = await MainActor.run { ProviderSnapshotTransfer(snapshot: snapshot()) }
                 return .init(
-                    snapshot: snapshot(),
-                    isCurrent: { self.current && !self.closedDiscovery },
-                    validateCarrier: { await (try? self.requireCurrent()) != nil && self.current && !self.closedDiscovery }
+                    snapshot: transfer.snapshot,
+                    isCurrent: { self.isDiscoveryOpenSnapshot },
+                    validateCarrier: {
+                        guard await (try? self.requireCurrent()) != nil else { return false }
+                        return await MainActor.run { self.current && !self.closedDiscovery }
+                    }
                 )
             }
         }
@@ -141,7 +176,8 @@ extension HostContextBuilderRun {
             modelString: authority.modelRaw == AgentModel.defaultModel.rawValue ? nil : authority.modelRaw,
             workspacePath: authority.configuration.providerWorkspacePath,
             modelParameterSelections: authority.modelParameterSelections,
-            discoveryRegistration: receipt, replacementRegistration: replacement
+            discoveryRegistration: receipt,
+            replacementRegistration: { try await replacement() }
         )
     }
 

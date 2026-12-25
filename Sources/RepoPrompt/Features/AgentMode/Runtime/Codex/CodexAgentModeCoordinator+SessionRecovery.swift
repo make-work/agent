@@ -279,7 +279,7 @@ extension CodexAgentModeCoordinator {
         runID: UUID,
         taskLabelKind: AgentModelCatalog.TaskLabelKind? = nil,
         allowsAgentExternalControlTools: Bool = false,
-        routingStateOwner: (@MainActor @Sendable () -> Bool)? = nil,
+        routingStateOwner: (@Sendable () -> Bool)? = nil,
         reusingController: (any CodexSessionControlling)? = nil
     ) -> MCPBootstrapLease? {
         guard shouldManageCodexTooling else { return nil }
@@ -293,12 +293,13 @@ extension CodexAgentModeCoordinator {
             taskLabelKind: taskLabelKind,
             allowsAgentExternalControlTools: allowsAgentExternalControlTools
         )
+        let routingStateOwnerCheck = routingStateOwner
         return MCPBootstrapLease(
             spec: leaseSpec,
             perfRecorder: perfRecorder,
             mcpServerEnabler: mcpServerEnabler,
             policyInstaller: MCPBootstrapLease.agentModePolicyInstaller(connectionPolicyInstaller),
-            routingStateOwner: routingStateOwner,
+            routingStateOwner: routingStateOwnerCheck == nil ? nil : { routingStateOwnerCheck?() ?? true },
             routingOwner: routingOwner,
             originatingContextSource: originatingContextSource,
             processRegistrationProvider: { await (reusingController as? CodexNativeSessionController)?.routingProcessRegistration() }

@@ -177,7 +177,7 @@ final class SessionAdminWorktreeHandler: AgentSessionAdministrationOperationHand
         case .adminWorktreeInventory: try await inventory(batch)
         case .adminMergePreview: try await mergePreview(batch)
         case .adminMergeApply: try await mergeApply(batch)
-        default: throw SessionAdminMCPToolService.notImplemented(batch.request.operation.rawValue)
+        default: throw W25SessionAdminValues.notImplemented(batch.request.operation.rawValue)
         }
         guard case var .object(reply) = value else { return value }
         reply["ownership_continuity_save_state"] = .string(ownership.saveState)
@@ -215,7 +215,7 @@ final class SessionAdminWorktreeHandler: AgentSessionAdministrationOperationHand
             records, creator: caller, operation: .adminWorktreeCreate, scopes: context.scopes, projector: context.projector
         )
         if let denial = evaluation.denial {
-            let refusal = try SessionAdminMCPToolService.deniedValue(denial, sessionID: nil)
+            let refusal = try W25SessionAdminValues.deniedValue(denial, sessionID: nil)
             guard var fields = refusal.objectValue else { return refusal }
             fields["subreason"] = fields["guardrail"] ?? .string("usage_evidence_unavailable")
             return .object(SessionAdminReply.diagnostic(

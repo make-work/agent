@@ -79,7 +79,7 @@ extension AgentSessionLinkRuntimeBridge {
     func enableOverseerFromToolbar(
         endpoint: DomainAgentSessionLinkEndpointIdentity,
         expected: AgentSessionOverseerBootstrapState,
-        isEnabled: @MainActor () -> Bool = { ToolAvailabilityStore.shared.isEnabled(MCPWindowToolName.agentSessionLink) }
+        isEnabled: @MainActor () -> Bool = { AgentSessionLinkRuntimeBridge.shared.communicationToolEnabled() }
     ) async -> Bool {
         guard !isFrozenForTermination, !Task.isCancelled, isEnabled(), let host,
               host.agentSessionLinkBootstrapState(for: endpoint) == expected,
@@ -99,7 +99,7 @@ extension AgentSessionLinkRuntimeBridge {
         endpoint: DomainAgentSessionLinkEndpointIdentity,
         isEnabled: @escaping @MainActor () -> Bool,
         revalidateRoute: @MainActor () async -> Bool,
-        commitIfCurrent: @MainActor (_ commit: () -> Bool) -> Bool,
+        commitIfCurrent: @MainActor (_ commit: () -> Bool) async -> Bool,
         continuingTargetedRequest: Bool = false
     ) async -> AgentProviderKind? {
         guard !isFrozenForTermination, !Task.isCancelled, isEnabled(), let host,
@@ -115,7 +115,7 @@ extension AgentSessionLinkRuntimeBridge {
         // committed after the sample is an independently ordered inbound/outbound relationship;
         // activation plus inbound is supported. This is not physical cross-actor atomicity.
         if !continuingTargetedRequest, await authority.hasLaneQualifyingLink(endpoint: endpoint) { return nil }
-        guard commitIfCurrent({
+        guard await commitIfCurrent({
             guard !isFrozenForTermination, !Task.isCancelled, isEnabled(), self.host === host,
                   host.agentSessionLinkBootstrapState(for: endpoint) == initial
             else { return false }
@@ -454,7 +454,11 @@ extension AgentSessionLinkRuntimeBridge {
             AgentSessionLaneModelRefusalDiagnostic.record(stage: .preAllocationRevalidation, reason: .admission(error))
             return .refused(.modelUnavailable)
         } catch { return .refused(.modelUnavailable) }
-        let workflow = request.workflowReference?.resolved()
+        let workflow: AgentWorkflowDefinition? = if let workflowReference = request.workflowReference {
+            await MainActor.run { workflowReference.resolved() }
+        } else {
+            nil
+        }
         if request.workflowReference != nil, workflow == nil { return .refused(.workflowUnavailable) }
         do {
             creation = try await host.agentSessionLinkCreateLane(

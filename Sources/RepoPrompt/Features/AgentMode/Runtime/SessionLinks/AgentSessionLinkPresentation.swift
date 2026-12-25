@@ -135,16 +135,48 @@ final class AgentSessionLinkPresentation: ObservableObject {
     private(set) var sidebarOversightSnapshot: SidebarOversightSnapshot
     private var sidebarObserverIndex: SidebarObserverIndex?
 
-    init(
+    nonisolated init(
         scopeSnapshot: ScopeSnapshot = ScopeSnapshot(),
         confirmationSnapshot: ConfirmationSnapshot = ConfirmationSnapshot(),
         linkSnapshot: LinkSnapshot = LinkSnapshot(),
         sidebarOversightSnapshot: SidebarOversightSnapshot = SidebarOversightSnapshot()
     ) {
-        self.scopeSnapshot = scopeSnapshot
-        self.confirmationSnapshot = confirmationSnapshot
-        self.linkSnapshot = linkSnapshot
+        _scopeSnapshot = Published(initialValue: scopeSnapshot)
+        _confirmationSnapshot = Published(initialValue: confirmationSnapshot)
+        _linkSnapshot = Published(initialValue: linkSnapshot)
         self.sidebarOversightSnapshot = sidebarOversightSnapshot
+    }
+
+    nonisolated func apply(scopeSnapshot: ScopeSnapshot) {
+        if Thread.isMainThread {
+            MainActor.assumeIsolated { update(scopeSnapshot: scopeSnapshot) }
+        } else {
+            Task { await MainActor.run { self.update(scopeSnapshot: scopeSnapshot) } }
+        }
+    }
+
+    nonisolated func apply(confirmationSnapshot: ConfirmationSnapshot) {
+        if Thread.isMainThread {
+            MainActor.assumeIsolated { update(confirmationSnapshot: confirmationSnapshot) }
+        } else {
+            Task { await MainActor.run { self.update(confirmationSnapshot: confirmationSnapshot) } }
+        }
+    }
+
+    nonisolated func apply(linkSnapshot: LinkSnapshot) {
+        if Thread.isMainThread {
+            MainActor.assumeIsolated { update(linkSnapshot: linkSnapshot) }
+        } else {
+            Task { await MainActor.run { self.update(linkSnapshot: linkSnapshot) } }
+        }
+    }
+
+    nonisolated func apply(sidebarOversightSnapshot: SidebarOversightSnapshot) {
+        if Thread.isMainThread {
+            MainActor.assumeIsolated { update(sidebarOversightSnapshot: sidebarOversightSnapshot) }
+        } else {
+            Task { await MainActor.run { self.update(sidebarOversightSnapshot: sidebarOversightSnapshot) } }
+        }
     }
 
     func update(scopeSnapshot: ScopeSnapshot) {
@@ -363,7 +395,7 @@ extension AgentSessionLinkRuntimeBridge {
     }
 
     func publishLinkPresentation() {
-        presentation.update(linkSnapshot: AgentSessionLinkPresentation.LinkSnapshot(
+        presentation.apply(linkSnapshot: AgentSessionLinkPresentation.LinkSnapshot(
             persistencePresentation: persistencePresentation,
             creatorNames: creatorNames.snapshot,
             isFrozenForTermination: isFrozenForTermination
@@ -388,7 +420,7 @@ extension AgentSessionLinkRuntimeBridge {
             snapshot.laneProvenanceByEndpoint.removeAll()
             snapshot.laneCreatorLabelsByEndpoint.removeAll()
         }
-        presentation.update(sidebarOversightSnapshot: snapshot)
+        presentation.apply(sidebarOversightSnapshot: snapshot)
     }
 
     func publishSidebarOversightPresentation(
@@ -470,6 +502,6 @@ extension AgentSessionLinkRuntimeBridge {
         #else
             snapshot.isMenuCatalogUnavailable = false
         #endif
-        presentation.update(sidebarOversightSnapshot: snapshot)
+        presentation.apply(sidebarOversightSnapshot: snapshot)
     }
 }

@@ -153,7 +153,7 @@ extension AgentSessionHandoffRuntime {
             bindings.permissionProfileForMCPActivation(isSubagent: true, provider: agent.providerBindingID)
         }
         var policies = [(session.permissionProfile, host.permissionProfile(for: session, switchingTo: agent))]
-        if !AgentModeViewModel.isMCPResidentAppOwned(session) {
+        if !AgentSessionMCPRuntime.isMCPResidentAppOwned(session) {
             // MCP control can end, or resume on a later steer, and swap which policy applies. Neither
             // moment asks again, so the switch must be safe under both.
             policies += [(.userConfigured, .userConfigured), (subagentProfile(session.selectedAgent), subagentProfile(agent))]

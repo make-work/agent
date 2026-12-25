@@ -23,9 +23,11 @@ private final class DetachedNotificationRelay: Sendable {
         let shouldPost = state.withLock { !$0.isCleared }
         guard shouldPost else { return }
         let coordinator = suppliedCoordinator
-        Task { @MainActor in
-            let target = coordinator ?? NotificationService.shared.agentNotifications
-            target.postTurnOutcome(outcome, for: snapshot)
+        Task {
+            await MainActor.run {
+                let target = coordinator ?? NotificationService.shared.agentNotifications
+                target.postTurnOutcome(outcome, for: snapshot)
+            }
         }
     }
 
@@ -58,7 +60,7 @@ private final class DetachedNotificationRelay: Sendable {
     private func scheduleFlush() {
         let coordinator = suppliedCoordinator
         let projectionID = projectionID
-        Task { @MainActor [self] in
+        Task { [self] in
             while let states = state.withLock({ state -> [AgentAttentionState]? in
                 guard let next = state.pendingStates else {
                     state.hasScheduledFlush = false
@@ -67,8 +69,10 @@ private final class DetachedNotificationRelay: Sendable {
                 state.pendingStates = nil
                 return next
             }) {
-                let target = coordinator ?? NotificationService.shared.agentNotifications
-                target.updateDetachedScope(projectionID, states: states)
+                await MainActor.run {
+                    let target = coordinator ?? NotificationService.shared.agentNotifications
+                    target.updateDetachedScope(projectionID, states: states)
+                }
             }
         }
     }

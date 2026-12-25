@@ -130,7 +130,7 @@ final class SessionAdminRestructureHandler: AgentSessionAdministrationOperationH
             if let missing = context.scopes.authorization.linkCeilingMissingCapability(
                 minted: host.mintedLinkCapabilities, scope: batch.scope
             ) {
-                return try SessionAdminMCPToolService.deniedValue(.capabilityMissing(missing), sessionID: nil)
+                return try W25SessionAdminValues.deniedValue(.capabilityMissing(missing), sessionID: nil)
             }
             return nil
         case .adminUnlink:
@@ -147,7 +147,7 @@ final class SessionAdminRestructureHandler: AgentSessionAdministrationOperationH
             let destination = try destination(of: batch, required: false)
             // Adoption stamps a scope onto the adoptees; the engine picks one consistent with placement.
             guard adoptionStamp(batch, destination: destination) != nil else {
-                throw AgentSessionTargetOperationGuard.denialError(sessionID: destination)
+                throw W25SessionAdminValues.denialError(sessionID: destination)
             }
             return try adoptRefusal(batch, destination: destination)
         case .adminAttenuate:
@@ -176,7 +176,7 @@ final class SessionAdminRestructureHandler: AgentSessionAdministrationOperationH
         case .adminAttenuate:
             try attenuate(batch)
         default:
-            throw SessionAdminMCPToolService.notImplemented(batch.request.operation.rawValue)
+            throw W25SessionAdminValues.notImplemented(batch.request.operation.rawValue)
         }
     }
 
@@ -321,7 +321,7 @@ final class SessionAdminRestructureHandler: AgentSessionAdministrationOperationH
         case .unresolved?:
             SessionAdminReply.placementRefusal(.unresolved, sessionID: sessionID)
         case let .exceeded(denial)?:
-            try SessionAdminMCPToolService.deniedValue(denial, sessionID: sessionID)
+            try W25SessionAdminValues.deniedValue(denial, sessionID: sessionID)
         }
     }
 
@@ -398,7 +398,7 @@ final class SessionAdminRestructureHandler: AgentSessionAdministrationOperationH
         guard let denial = context.scopes.authorization.adoptionQuotaDenial(
             scope: batch.scope, moved: moved, projector: context.projector
         ) else { return nil }
-        return try SessionAdminMCPToolService.deniedValue(denial, sessionID: nil)
+        return try W25SessionAdminValues.deniedValue(denial, sessionID: nil)
     }
 
     /// The scope an adoption stamps (`OverseerAuthorizationEngine.adoptionStampScope`).
@@ -419,7 +419,7 @@ final class SessionAdminRestructureHandler: AgentSessionAdministrationOperationH
     private func adopt(_ batch: AgentSessionAdministrationAuthorizedBatch) async throws -> Value {
         let destination = try destination(of: batch, required: false)
         guard let stamp = adoptionStamp(batch, destination: destination) else {
-            throw AgentSessionTargetOperationGuard.denialError(sessionID: destination)
+            throw W25SessionAdminValues.denialError(sessionID: destination)
         }
         return try await applyPlacement(
             batch, destination: destination, stampScope: stamp.id, op: "adopt",
@@ -579,7 +579,7 @@ final class SessionAdminRestructureHandler: AgentSessionAdministrationOperationH
         let capabilities: Set<DomainDelegationScopeCapability> = if batch.request.arguments["capabilities"] == nil {
             parent.capabilities
         } else {
-            try SessionAdminMCPToolService.parseCapabilities(
+            try W25SessionAdminValues.parseCapabilities(
                 batch.request.arguments["capabilities"], kind: .tree(rootSessionID: grantee)
             )
         }
@@ -604,18 +604,18 @@ final class SessionAdminRestructureHandler: AgentSessionAdministrationOperationH
         case let .success(record):
             return .object([
                 "result": .string("attenuated"),
-                "scope": SessionAdminMCPToolService.scopeValue(record, now: now()),
+                "scope": W25SessionAdminValues.scopeValue(record, now: now()),
                 "changed_count": .int(1)
             ])
         case let .failure(denial) where denial.publicCode != nil:
-            return try SessionAdminMCPToolService.deniedValue(denial, sessionID: grantee)
+            return try W25SessionAdminValues.deniedValue(denial, sessionID: grantee)
         case let .failure(denial):
             switch denial {
             case .attenuationWidensCapabilities, .attenuationLoosensGuardrails, .capabilitiesEmpty,
                  .capabilityNotPermittedForKind, .guardrailsMalformed, .expiryInPast:
                 return .object(["result": .string("invalid_request"), "code": .string(denial.diagnosticLabel)])
             default:
-                throw AgentSessionTargetOperationGuard.denialError(sessionID: grantee)
+                throw W25SessionAdminValues.denialError(sessionID: grantee)
             }
         }
     }
@@ -627,7 +627,7 @@ final class SessionAdminRestructureHandler: AgentSessionAdministrationOperationH
         parent: DomainDelegationScopeGuardrails,
         now: Date
     ) throws -> DomainDelegationScopeGuardrails {
-        let (requested, expiresInSeconds) = try SessionAdminMCPToolService.parseGuardrails(raw)
+        let (requested, expiresInSeconds) = try W25SessionAdminValues.parseGuardrails(raw)
         let provided = Set(raw?.objectValue?.keys.map(\.self) ?? [])
         var result = parent
         if provided.contains("max_live_sessions") { result.maxLiveSessions = requested.maxLiveSessions }

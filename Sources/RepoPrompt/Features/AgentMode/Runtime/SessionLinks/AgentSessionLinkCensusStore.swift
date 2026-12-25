@@ -102,8 +102,15 @@ final class AgentSessionLinkCensusStore {
     private var tabs: AgentSessionLinkSubagentCensus.TabMembership?
     private var metadata: [AgentSessionMeta]?
     private(set) var available = false
+    private struct IndexSnapshot: @unchecked Sendable {
+        let ready: Bool
+        let entries: [UUID: AgentSessionIndexEntry]
+    }
+
     private var bindings: Task<Void, Never>?
     private var subscriptions: [AnyCancellable] = []
+    private var cachedIndexSnapshots: [ObjectIdentifier: IndexSnapshot] = [:]
+    private var indexObservationTasks: [Task<Void, Never>] = []
     private(set) var census = AgentSessionLinkSubagentCensus()
     let changed = PassthroughSubject<Set<UUID>, Never>()
 
@@ -122,6 +129,7 @@ final class AgentSessionLinkCensusStore {
 
     deinit {
         bindings?.cancel()
+        indexObservationTasks.forEach { $0.cancel() }
     }
 
     func acceptTabs(_ claims: [DomainProtectedAgentIdentity], revision: UInt64) {
@@ -162,25 +170,73 @@ final class AgentSessionLinkCensusStore {
         var ready = metadata != nil
         var entries: [UUID: AgentSessionIndexEntry] = [:]
         var titles: [UUID: String] = [:]
-        if reconcile { subscriptions.removeAll() }
+        if reconcile {
+            subscriptions.removeAll()
+            indexObservationTasks.forEach { $0.cancel() }
+            indexObservationTasks.removeAll()
+        }
+        var activeIndexIDs: Set<ObjectIdentifier> = []
         for host in runtime.retainedExecutionHosts {
             guard let activation = host.workspaceActivation, activation.key.owner.workspaceID == workspaceID, activation.isCurrent else { continue }
             let index = activation.activations
-            if index.sessionListCacheReadyOwner?.workspaceID == workspaceID, index.ownerValidatedSessionListCacheReady {
-                ready = true
+            let indexID = ObjectIdentifier(index)
+            activeIndexIDs.insert(indexID)
+            if Thread.isMainThread {
+                let snapshot = MainActor.assumeIsolated {
+                    let isReady = index.sessionListCacheReadyOwner?.workspaceID == workspaceID && index.ownerValidatedSessionListCacheReady
+                    let indexEntries = index.sessionIndexOwner?.workspaceID == workspaceID ? index.ownerValidatedSessionIndex : [:]
+                    return IndexSnapshot(ready: isReady, entries: indexEntries)
+                }
+                cachedIndexSnapshots[indexID] = snapshot
+                if reconcile {
+                    let subs: [AnyCancellable] = MainActor.assumeIsolated {
+                        [
+                            index.$sessionIndex.dropFirst().sink { [weak self] _ in
+                                Task { @MainActor [weak self] in self?.rebuild() }
+                            },
+                            index.$sessionListCacheReady.removeDuplicates().dropFirst().sink { [weak self] _ in
+                                Task { @MainActor [weak self] in self?.rebuild() }
+                            }
+                        ]
+                    }
+                    subs.forEach { $0.store(in: &subscriptions) }
+                }
+            } else {
+                let needsObserve = reconcile
+                let workspaceID = workspaceID
+                let task = Task { [weak self, weak index] in
+                    guard let index else { return }
+                    let snapshot = await MainActor.run { () -> IndexSnapshot in
+                        let isReady = index.sessionListCacheReadyOwner?.workspaceID == workspaceID && index.ownerValidatedSessionListCacheReady
+                        let indexEntries = index.sessionIndexOwner?.workspaceID == workspaceID ? index.ownerValidatedSessionIndex : [:]
+                        return IndexSnapshot(ready: isReady, entries: indexEntries)
+                    }
+                    self?.applyCachedIndexSnapshot(snapshot, for: indexID)
+                    if needsObserve {
+                        let tokenIDs = await MainActor.run { () -> [UUID] in
+                            let first = index.$sessionIndex.dropFirst().sink { [weak self] _ in
+                                Task { @MainActor [weak self] in self?.rebuild() }
+                            }
+                            let second = index.$sessionListCacheReady.removeDuplicates().dropFirst().sink { [weak self] _ in
+                                Task { @MainActor [weak self] in self?.rebuild() }
+                            }
+                            return [W25MainActorCancellables.retain(first), W25MainActorCancellables.retain(second)]
+                        }
+                        self?.storeMainIndexSubscriptionTokens(tokenIDs)
+                    }
+                }
+                indexObservationTasks.append(task)
             }
-            if index.sessionIndexOwner?.workspaceID == workspaceID {
-                entries.merge(index.ownerValidatedSessionIndex) { $0.savedAt > $1.savedAt ? $0 : $1 }
+            if let snapshot = cachedIndexSnapshots[indexID] {
+                if snapshot.ready { ready = true }
+                entries.merge(snapshot.entries) { $0.savedAt > $1.savedAt ? $0 : $1 }
             }
             for session in host.scope.sessions.values {
                 guard let id = session.activeAgentSessionID else { continue }
                 titles[id] = activation.oversightTitle(tabID: session.tabID, sessionID: id)
             }
-            if reconcile {
-                observe(index.$sessionIndex)
-                observe(index.$sessionListCacheReady.removeDuplicates())
-            }
         }
+        cachedIndexSnapshots = cachedIndexSnapshots.filter { activeIndexIDs.contains($0.key) }
         if reconcile {
             for session in sessions {
                 session.parentSessionIDDidChangeSignal
@@ -219,6 +275,17 @@ final class AgentSessionLinkCensusStore {
               let parent = census.updateRunning(session.runState.isActive, for: id, activity: session.lastActivityAt)
         else { return }
         changed.send([parent])
+    }
+
+    private func applyCachedIndexSnapshot(_ snapshot: IndexSnapshot, for indexID: ObjectIdentifier) {
+        cachedIndexSnapshots[indexID] = snapshot
+        rebuild()
+    }
+
+    private func storeMainIndexSubscriptionTokens(_ tokenIDs: [UUID]) {
+        for tokenID in tokenIDs {
+            AnyCancellable { W25MainActorCancellables.cancel(tokenID) }.store(in: &subscriptions)
+        }
     }
 
     private func observe<P: Publisher>(_ publisher: P) where P.Failure == Never {

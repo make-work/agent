@@ -108,7 +108,7 @@ final class SessionAdminLifecycleHandler: AgentSessionAdministrationOperationHan
         case .adminFork:
             return try await fork(batch)
         default:
-            throw SessionAdminMCPToolService.notImplemented(batch.request.operation.rawValue)
+            throw W25SessionAdminValues.notImplemented(batch.request.operation.rawValue)
         }
     }
 
@@ -192,7 +192,7 @@ final class SessionAdminLifecycleHandler: AgentSessionAdministrationOperationHan
             creator: caller, operation: .adminFork, scopes: context.scopes, projector: context.projector
         )
         if let denial = evaluation.denial {
-            return try SessionAdminMCPToolService.deniedValue(denial, sessionID: nil)
+            return try W25SessionAdminValues.deniedValue(denial, sessionID: nil)
         }
         // Reserved before the first suspension, right after the guardrail checks, so concurrent forks
         // and spawns cannot overshoot `maxLiveSessions`.

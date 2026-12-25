@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
@@ -155,6 +156,10 @@ final class AgentSessionHostWorkspaceActivation {
 
     private(set) var isReleased = false
     private(set) weak var lifecycleProjectionOwner: AgentWorkspaceSessionIndexStore?
+    private var cachedSettingsReleased = false
+    private var cachedLatestOwner: AgentWorkspaceSessionIndexStore.SessionIndexOwner?
+    private var cachedModelAvailability: AgentModelCatalog.AvailabilityContext = .none
+    private var availabilityCancellableID: UUID?
     private struct HostBinding {
         weak var scope: AgentSessionRuntimeStore.Scope?
         let hostIdentity: ObjectIdentifier
@@ -162,14 +167,44 @@ final class AgentSessionHostWorkspaceActivation {
 
     private var hostBinding: HostBinding?
 
+    deinit {
+        if let availabilityCancellableID {
+            W25MainActorCancellables.cancel(availabilityCancellableID)
+        }
+    }
+
     init(
         windowID: Int, authority: DomainWorkspaceAuthorityClient,
         activations: AgentWorkspaceSessionIndexStore,
         resources: AgentHostWorkspaceResources, settings: APISettingsRuntimeLease,
-        savedTarget: AgentSavedSessionTargetLoader.Target? = nil, retainedChildSessionID: UUID? = nil
+        savedTarget: AgentSavedSessionTargetLoader.Target? = nil, retainedChildSessionID: UUID? = nil,
+        precapturedOwner: AgentWorkspaceSessionIndexStore.SessionIndexOwner? = nil,
+        precapturedSettingsReleased: Bool? = nil,
+        precapturedAvailability: AgentModelCatalog.AvailabilityContext? = nil
     ) throws {
-        guard let owner = activations.latestSessionIndexOwner, owner.workspaceID != nil,
-              !settings.isReleased, resources.contexts != nil,
+        let resolvedOwner: AgentWorkspaceSessionIndexStore.SessionIndexOwner? = if let precapturedOwner {
+            precapturedOwner
+        } else if Thread.isMainThread {
+            MainActor.assumeIsolated { activations.latestSessionIndexOwner }
+        } else {
+            nil
+        }
+        let resolvedSettingsReleased: Bool = if let precapturedSettingsReleased {
+            precapturedSettingsReleased
+        } else if Thread.isMainThread {
+            MainActor.assumeIsolated { settings.isReleased }
+        } else {
+            true
+        }
+        let resolvedAvailability: AgentModelCatalog.AvailabilityContext = if let precapturedAvailability {
+            precapturedAvailability
+        } else if Thread.isMainThread {
+            MainActor.assumeIsolated { settings.settings.agentModeAvailabilityContext }
+        } else {
+            .none
+        }
+        guard let owner = resolvedOwner, owner.workspaceID != nil,
+              !resolvedSettingsReleased, resources.contexts != nil,
               savedTarget.map({ $0.workspace.id == owner.workspaceID }) ?? true
         else { throw AgentHostWorkspaceResources.Failure.authorityUnavailable }
         key = .init(windowID: windowID, owner: owner)
@@ -180,6 +215,52 @@ final class AgentSessionHostWorkspaceActivation {
         self.savedTarget = savedTarget
         self.retainedChildSessionID = retainedChildSessionID
         savedSelection = savedTarget?.tab.selection
+        cachedSettingsReleased = resolvedSettingsReleased
+        cachedLatestOwner = owner
+        cachedModelAvailability = resolvedAvailability
+        let apiSettings = settings.settings
+        Task { [weak self] in
+            let id = await MainActor.run {
+                let cancellable = apiSettings.$agentAvailability.sink { [weak self] availability in
+                    Task { @MainActor [weak self] in
+                        self?.cachedModelAvailability = availability
+                    }
+                }
+                return W25MainActorCancellables.retain(cancellable)
+            }
+            guard let self, !self.isReleased else {
+                W25MainActorCancellables.cancel(id)
+                return
+            }
+            self.availabilityCancellableID = id
+        }
+    }
+
+    var settingsIsReleasedSnapshot: Bool {
+        if Thread.isMainThread {
+            return MainActor.assumeIsolated { settings.isReleased }
+        }
+        return isReleased || cachedSettingsReleased
+    }
+
+    private var latestOwnerSnapshot: AgentWorkspaceSessionIndexStore.SessionIndexOwner? {
+        if Thread.isMainThread {
+            return MainActor.assumeIsolated { activations.latestSessionIndexOwner }
+        }
+        return cachedLatestOwner
+    }
+
+    private func refreshMainActorSnapshots() async {
+        let (released, latestOwner, availability) = await MainActor.run {
+            (
+                settings.isReleased,
+                activations.latestSessionIndexOwner,
+                settings.settings.agentModeAvailabilityContext
+            )
+        }
+        cachedSettingsReleased = released
+        cachedLatestOwner = latestOwner
+        cachedModelAvailability = availability
     }
 
     /// A new chat owns its own activation and settings lease. It borrows its caller's file store
@@ -188,11 +269,14 @@ final class AgentSessionHostWorkspaceActivation {
         _ sessionID: UUID, in workspace: WorkspaceModel, routeID: Int, authority: DomainWorkspaceAuthorityClient,
         resources: AgentHostWorkspaceResources, settings: APISettingsViewModel
     ) async throws -> AgentSessionHostWorkspaceActivation {
-        guard let childSettings = APISettingsRuntimeLease.acquire(from: settings) else {
-            throw AgentHostWorkspaceResources.Failure.authorityUnavailable
+        let (childSettings, index, initialOwner, initialAvailability) = try await MainActor.run {
+            guard let childSettings = APISettingsRuntimeLease.acquire(from: settings) else {
+                throw AgentHostWorkspaceResources.Failure.authorityUnavailable
+            }
+            let index = AgentWorkspaceSessionIndexStore()
+            let owner = index.receiveWorkspaceSwitchNotification(workspace)
+            return (childSettings, index, owner, childSettings.settings.agentModeAvailabilityContext)
         }
-        let index = AgentWorkspaceSessionIndexStore()
-        index.receiveWorkspaceSwitchNotification(workspace)
         let childResources = if let attachment = resources.runtimeAttachment {
             await AgentHostWorkspaceResources.attach(workspaceID: workspace.id, rootPaths: [], registry: attachment.registry, contexts: resources.contexts)
         } else {
@@ -203,11 +287,14 @@ final class AgentSessionHostWorkspaceActivation {
             return try .init(
                 windowID: routeID,
                 authority: .init(store: authority.store, windowID: routeID, metadataPathPolicy: authority.metadataPathPolicy),
-                activations: index, resources: childResources, settings: childSettings, retainedChildSessionID: sessionID
+                activations: index, resources: childResources, settings: childSettings, retainedChildSessionID: sessionID,
+                precapturedOwner: initialOwner,
+                precapturedSettingsReleased: false,
+                precapturedAvailability: initialAvailability
             )
         } catch {
             await childResources.releaseRuntimeAttachment()
-            childSettings.release()
+            await MainActor.run { childSettings.release() }
             throw error
         }
     }
@@ -266,11 +353,13 @@ final class AgentSessionHostWorkspaceActivation {
     func validateExecutionInput(
         lease: AgentHostWorkspaceResources.Lease, command: AgentSessionRuntimeStore.Command
     ) async -> Bool {
+        await refreshMainActorSnapshots()
         // Pinning, focus and other chats' edits leave the start alone. An edit to this chat's
         // input ends it, even when the old bytes were subsequently restored.
         guard isCurrent, command.isCurrent,
               await lease.isCurrent(matchesSnapshot: { self.executionInputMatches($0, $1, command: command) })
         else { return false }
+        await refreshMainActorSnapshots()
         return isCurrent && command.isCurrent && lease.rootsAreCurrent && !Task.isCancelled
     }
 
@@ -278,8 +367,8 @@ final class AgentSessionHostWorkspaceActivation {
     /// bound, this exact host keeps its resources across unrelated presentation changes. Losing
     /// that binding never falls back to a newly selected presenter or host.
     var isCurrent: Bool {
-        guard !isReleased, !settings.isReleased else { return false }
-        guard let binding = hostBinding else { return activations.latestSessionIndexOwner == key.owner }
+        guard !isReleased, !settingsIsReleasedSnapshot else { return false }
+        guard let binding = hostBinding else { return latestOwnerSnapshot == key.owner }
         guard let scope = binding.scope, !scope.hasReleasedWriterClaims,
               let host = scope.executableHost, ObjectIdentifier(host) == binding.hostIdentity,
               host.workspaceActivation === self, host.routeID == authority.windowID, !host.route.isClosing
@@ -288,7 +377,7 @@ final class AgentSessionHostWorkspaceActivation {
     }
 
     var isPresenterCurrent: Bool {
-        isCurrent && activations.latestSessionIndexOwner == key.owner
+        isCurrent && latestOwnerSnapshot == key.owner
     }
 
     /// Called once by composition while the original presenter epoch is still current, before
@@ -308,8 +397,13 @@ final class AgentSessionHostWorkspaceActivation {
     func recordLifecycleProjectionOwner(
         _ presenter: AgentWorkspaceSessionIndexStore, owner: AgentWorkspaceSessionIndexStore.SessionIndexOwner
     ) {
+        let presenterOwnsEpoch: Bool = if Thread.isMainThread {
+            MainActor.assumeIsolated { presenter.isOwnerCurrent(owner) }
+        } else {
+            latestOwnerSnapshot == owner
+        }
         guard isCurrent, savedTarget == nil, owner.workspaceID == key.owner.workspaceID,
-              presenter.isOwnerCurrent(owner) else { return }
+              presenterOwnsEpoch else { return }
         lifecycleProjectionOwner = presenter
     }
 
@@ -546,7 +640,11 @@ final class AgentSessionHostWorkspaceActivation {
     }
 
     var modelAvailability: AgentModelCatalog.AvailabilityContext? {
-        providerSettings?.agentModeAvailabilityContext
+        guard let providerSettings else { return nil }
+        if Thread.isMainThread {
+            return MainActor.assumeIsolated { providerSettings.agentModeAvailabilityContext }
+        }
+        return cachedModelAvailability
     }
 
     var providerSettings: APISettingsViewModel? {
@@ -555,13 +653,14 @@ final class AgentSessionHostWorkspaceActivation {
 
     #if DEBUG
         func test_hasSettingsLease(from owner: APISettingsViewModel) -> Bool {
-            !settings.isReleased && settings.settings === owner
+            !settingsIsReleasedSnapshot && settings.settings === owner
         }
     #endif
 
     func capture(
         command: AgentSessionRuntimeStore.Command, route: MCPHostRouteResources
     ) async throws -> AgentSessionHostStartupResources {
+        await refreshMainActorSnapshots()
         try command.requireCurrent()
         guard case .restored = command.requirement, isCurrent, command.identity.workspaceID == key.owner.workspaceID,
               !route.isClosing, authority.windowID == route.identity.routeID
@@ -570,9 +669,12 @@ final class AgentSessionHostWorkspaceActivation {
         }
         let lease = try await captureLease(command: command, route: route)
         do {
+            await refreshMainActorSnapshots()
             let captured = try AgentSessionHostStartupResources(
                 origin: command, lease: lease, settings: settings, activations: activations,
-                route: route, hostActivation: self
+                route: route, hostActivation: self,
+                precapturedSettingsReleased: cachedSettingsReleased,
+                precapturedAvailability: cachedModelAvailability
             )
             guard captured.carrierSessionID == command.identity.sessionID else {
                 throw AgentHostWorkspaceResources.Failure.contextUnavailable
@@ -590,6 +692,7 @@ final class AgentSessionHostWorkspaceActivation {
     func captureInput(
         command: AgentSessionRuntimeStore.Command, route: MCPHostRouteResources
     ) async throws -> AgentSessionProviderInputRuntime.InitialThreadInput {
+        await refreshMainActorSnapshots()
         let lease = try await captureLease(command: command, route: route)
         let session = command.writer.session
         guard let tab = executionTab(in: lease.snapshot, command: command)
@@ -597,7 +700,7 @@ final class AgentSessionHostWorkspaceActivation {
             throw AgentHostWorkspaceResources.Failure.contextUnavailable
         }
         let bindings = session.worktreeBindings
-        _ = try lease.executionDirectory(for: bindings)
+        _ = try W25LeaseHelpers.executionDirectory(of: lease, for: bindings)
         let current: @MainActor () -> Bool = {
             !Task.isCancelled && command.isCurrent && self.isCurrent && !route.isClosing
                 && lease.rootsAreCurrent && session.worktreeBindings == bindings
@@ -606,7 +709,7 @@ final class AgentSessionHostWorkspaceActivation {
         return .init(workspace: .init(
             store: resources.files,
             lookupSource: .init(activeAgentSessionID: command.identity.sessionID, worktreeBindings: bindings),
-            workspacePaths: lease.projectPaths,
+            workspacePaths: W25LeaseHelpers.projectPaths(of: lease),
             retainedRoots: lease, validation: .captured(isCurrent: current, validate: {
                 guard current(), await self.validateExecutionInput(lease: lease, command: command) else { return false }
                 return current()
@@ -708,6 +811,11 @@ final class AgentSessionHostWorkspaceActivation {
         guard !isReleased else { return }
         hostBinding?.scope?.executableHost?.route.runRouteBindings.withdrawStartupCatalog()
         isReleased = true
+        cachedSettingsReleased = true
+        if let availabilityCancellableID {
+            self.availabilityCancellableID = nil
+            W25MainActorCancellables.cancel(availabilityCancellableID)
+        }
         hostBinding?.scope?.noteBackgroundProjectHostChanged()
         let lease = workspaceLease
         let gitRetentions = advertisedGitRootRetentions
@@ -724,6 +832,6 @@ final class AgentSessionHostWorkspaceActivation {
             let rootIDs = await resources.files.rootRefs().map(\.id)
             await resources.files.unloadRoots(ids: rootIDs)
         }
-        settings.release()
+        await MainActor.run { settings.release() }
     }
 }

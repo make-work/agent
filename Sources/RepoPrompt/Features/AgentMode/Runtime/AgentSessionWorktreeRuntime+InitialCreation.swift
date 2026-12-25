@@ -103,9 +103,12 @@ extension AgentSessionWorktreeRuntime {
             let label = GitWorktreeDisplayLabelHumanizer.seededVisualIdentityLabel(
                 sessionName: sessionName, worktreeName: worktree.name, branch: worktree.branch, isMain: worktree.isMain
             )
-            let identity = try GlobalSettingsStore.shared.ensureWorktreeVisualIdentity(
-                repositoryID: worktree.repository.repositoryID, worktreeID: worktree.worktreeID, label: label
-            )
+            let identity = try await MainActor.run { () throws -> (label: String?, colorHex: String) in
+                let resolved = try GlobalSettingsStore.shared.ensureWorktreeVisualIdentity(
+                    repositoryID: worktree.repository.repositoryID, worktreeID: worktree.worktreeID, label: label
+                )
+                return (resolved.label, resolved.colorHex)
+            }
             let binding = AgentSessionWorktreeBinding(
                 id: UUID().uuidString, worktree: worktree, logicalRootPath: logicalRoot.standardizedFullPath,
                 logicalRootName: logicalRoot.name, visualLabel: identity.label, visualColorHex: identity.colorHex, source: bindingSource
@@ -204,9 +207,12 @@ extension AgentSessionWorktreeRuntime {
                 sessionName: sessionName,
                 worktreeName: worktree.name, branch: worktree.branch, isMain: worktree.isMain
             )
-            let identity = try GlobalSettingsStore.shared.ensureWorktreeVisualIdentity(
-                repositoryID: worktree.repository.repositoryID, worktreeID: worktree.worktreeID, label: label
-            )
+            let identity = try await MainActor.run { () throws -> (label: String?, colorHex: String) in
+                let resolved = try GlobalSettingsStore.shared.ensureWorktreeVisualIdentity(
+                    repositoryID: worktree.repository.repositoryID, worktreeID: worktree.worktreeID, label: label
+                )
+                return (resolved.label, resolved.colorHex)
+            }
             let previous = previousBindings.first { binding in
                 AgentWorktreeRuntimeWorkspaceResolver.standardizedWorkspacePath(binding.logicalRootPath)
                     == AgentWorktreeRuntimeWorkspaceResolver.standardizedWorkspacePath(context.logicalRoot.standardizedFullPath)

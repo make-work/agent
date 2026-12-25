@@ -238,9 +238,8 @@ enum CodexComputerUseWorkflow {
         }
     }
 
-    @MainActor
     static var isEnabled: Bool {
-        GlobalSettingsStore.shared.codexComputerUseEnabled()
+        isEnabled(persistedValue: GlobalSettingsStore.sharedSessionSettings().codexComputerUseEnabledStored)
     }
 
     static func isEnabled(defaults: UserDefaults) -> Bool {
