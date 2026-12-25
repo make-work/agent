@@ -158,6 +158,15 @@ extension AgentModeViewModel {
         )
     }
 
+    func restorationRecoveryNoticeDidChange(
+        for tabID: UUID,
+        notice: AgentSessionRestorationRecoveryNotice?
+    ) {
+        ui.transcript.updateRestorationRecoveryNotice(notice, for: tabID)
+        guard tabID == currentTabID, !isActiveUISyncSuppressed else { return }
+        syncTranscriptUIState()
+    }
+
     func makeTranscriptUISnapshot() -> AgentTranscriptUISnapshot {
         let tabID = currentTabID
         let session = activeSession
@@ -187,7 +196,8 @@ extension AgentModeViewModel {
             fallbackFollowArmingState: session?.transcriptAutoFollowArmingState ?? .armed,
             archivedBlocks: canPresentExistingTranscript ? cached?.result.archivedBlocks ?? session?.archivedTranscriptSnapshot.blocks ?? [] : [],
             panePresentation: AgentTranscriptPanePresentation.resolve(paneInput),
-            paneTarget: paneInput.target
+            paneTarget: paneInput.target,
+            restorationRecoveryNotice: session?.restorationRecoveryNotice
         )
     }
 }

@@ -331,6 +331,9 @@ extension AgentModeViewModel {
         stopCursorModelsSubscription()
         uiRefreshTask?.cancel()
         uiRefreshTask = nil
+        visibleTabSnapshotFetchTask?.cancel()
+        visibleTabSnapshotFetchTask = nil
+        visibleTabSnapshotFetchNeedsRerun = false
         pendingUIRefreshScopesByTabID.removeAll()
         pendingAssistantPresentationByTabID.removeAll()
 
@@ -576,6 +579,9 @@ extension AgentModeViewModel {
             }
             if preservesOrigin, outgoing !== destination { retireEmptyDetachedHost(outgoing) }
             finishDestructiveWorkspaceAdoption(owner)
+            for session in sessions.values {
+                installRestorationRecoveryObserver(on: session)
+            }
             synchronizeRunPresentationAttachments(previous: [:])
             destination.workspaceActivation?.recordLifecycleProjectionOwner(sessionIndexStore, owner: owner)
             completeWorkspaceAdoption(owner)

@@ -80,6 +80,12 @@ extension AgentModeViewModel {
         return .refused(loaded.operationAdmissionFailureMessage ?? unavailable)
     }
 
+    /// Tab-ID recovery entry point decoupled from live `AgentTabSession` references in views.
+    func prepareUnavailableTabClose(tabID: UUID, retry: AgentTranscriptRetryTarget? = nil) async -> AgentUnavailableTabClose? {
+        guard let session = sessions[tabID] else { return nil }
+        return await prepareUnavailableTabClose(for: session, retry: retry)
+    }
+
     /// Only the interactive recovery action may offer an archive instead of removal.
     /// Sidebar deletion and bulk operations still require absence of all Chat history.
     func prepareUnavailableTabClose(for session: TabSession, retry: AgentTranscriptRetryTarget? = nil) async -> AgentUnavailableTabClose? {

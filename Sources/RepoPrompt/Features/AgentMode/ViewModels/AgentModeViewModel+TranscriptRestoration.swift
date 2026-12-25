@@ -174,6 +174,15 @@ extension AgentModeViewModel {
         settlePersistedLoadAttempt(attempt, exit: .sourceRevisionSuperseded)
     }
 
+    /// Named async recovery command decoupled from a live session reference in window UI.
+    @discardableResult
+    func retrySessionInitialSave(tabID: UUID) async -> Bool {
+        guard let session = sessions[tabID],
+              let handle = captureSessionCreationRetry(for: session)
+        else { return false }
+        return await retrySessionInitialSave(handle)
+    }
+
     /// Explicit Retry of an unavailable saved restoration (§4.6). Admits a replacement attempt for
     /// the existing loader atomically; never rebinds, clears, writes, or starts a provider.
     func retryTranscriptRestoration(_ target: AgentTranscriptRetryTarget) -> AgentTranscriptRetryResult {
@@ -959,7 +968,8 @@ extension AgentModeViewModel {
             payload, attempt: hydration, selection: selection,
             codexPolicy: codexCoordinator.selectionPolicy(forModelRaw: selection.modelRaw, includeGlobalFallback: true),
             indexedPlacement: ownerValidatedSessionIndex[payload.sessionID],
-            codex: codexCoordinator, claude: claudeCoordinator
+            codex: codexCoordinator, claude: claudeCoordinator,
+            availableWorkflows: workflowStore.allWorkflows
         )
     }
 

@@ -462,6 +462,23 @@ extension AgentModeViewModel {
         session.oversight.periodicIdleWakeIntervalSeconds = AgentSessionLinkPeriodicWakeInterval.normalized(indexEntry.periodicIdleWakeIntervalSeconds)
     }
 
+    func beginDraftAttachmentIntake(tabID: UUID) -> AnyCancellable? {
+        sessions[tabID]?.beginDraftAttachmentIntake()
+    }
+
+    func installRestorationRecoveryObserver(on session: TabSession) {
+        session.syncRestorationRecoveryNoticeBaseline()
+        ui.transcript.updateRestorationRecoveryNotice(session.restorationRecoveryNotice, for: session.tabID)
+        session.onRestorationRecoveryNoticeChanged = { [weak self] updated in
+            guard let self, sessions[updated.tabID] === updated else { return }
+            restorationRecoveryNoticeDidChange(for: updated.tabID, notice: updated.restorationRecoveryNotice)
+        }
+    }
+
+    func clearRestorationRecoveryObserver(on session: TabSession) {
+        session.onRestorationRecoveryNoticeChanged = nil
+    }
+
     func applyTranscriptAutoFollowArmingState(_ state: AgentTranscriptAutoFollowArmingState, to session: TabSession) {
         guard session.transcriptAutoFollowArmingState != state else { return }
         session.transcriptAutoFollowArmingState = state

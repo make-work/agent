@@ -446,6 +446,20 @@ struct AgentModeChatDetailView: View {
         }
     #endif
 
+    func requestUnavailableTabRemoval(tabID: UUID, retry: AgentTranscriptRetryTarget? = nil) {
+        Task {
+            let target = await agentModeVM.prepareUnavailableTabClose(tabID: tabID, retry: retry)
+            guard agentModeVM.currentTabID == tabID else { return }
+            guard let target else {
+                unavailableRemovalNotice = "Couldn’t verify that this tab can close safely. Check for drafts or active work in Chat and Context Builder, then try again."
+                showsUnavailableRemovalNotice = true
+                return
+            }
+            unavailableRemovalTarget = target
+            showsUnavailableRemovalConfirmation = true
+        }
+    }
+
     func requestUnavailableTabRemoval(_ session: AgentTabSession, retry: AgentTranscriptRetryTarget? = nil) {
         Task {
             let target = await agentModeVM.prepareUnavailableTabClose(for: session, retry: retry)
@@ -484,7 +498,7 @@ struct AgentModeChatDetailView: View {
                 agentModeVM: agentModeVM,
                 transcriptUI: transcriptUI,
                 currentTabID: currentTabID,
-                onRemove: { requestUnavailableTabRemoval($0) }
+                onRemove: { requestUnavailableTabRemoval(tabID: $0) }
             )
             // Main content area with floating input bar
             ZStack(alignment: .bottom) {
@@ -603,7 +617,7 @@ struct AgentModeChatDetailView: View {
             currentTabID: { tabID },
             prepareAttach: { tabID in
                 let attach = agentModeVM.prepareAttachmentIntake(tabID: tabID)
-                let hold = agentModeVM.sessions[tabID]?.beginDraftAttachmentIntake()
+                let hold = agentModeVM.beginDraftAttachmentIntake(tabID: tabID)
                 return { urls, failures in
                     defer { hold?.cancel() }
                     await attach(urls, failures)
@@ -613,43 +627,46 @@ struct AgentModeChatDetailView: View {
     }
 }
 
-/// Keeps the recovery banner slot out of `transcriptUI` streaming invalidations.
+/// Keeps the recovery banner slot out of `transcriptUI` streaming invalidations and decoupled from live sessions.
 private struct AgentSessionRestorationRecoverySlot: View {
     let agentModeVM: AgentModeViewModel
     let transcriptUI: AgentTranscriptUIStore
     let currentTabID: UUID?
-    let onRemove: @MainActor (AgentTabSession) -> Void
-    @State private var isHiddenForQualifiedUnavailablePane = false
+    let onRemove: @MainActor (UUID) -> Void
+    @State private var visibleNotice: AgentSessionRestorationRecoveryNotice?
 
-    private static func hidesBanner(for snapshot: AgentTranscriptUISnapshot, tabID: UUID?) -> Bool {
-        guard snapshot.currentTabID == tabID else { return false }
+    private static func visibleNotice(
+        for snapshot: AgentTranscriptUISnapshot,
+        tabID: UUID?
+    ) -> AgentSessionRestorationRecoveryNotice? {
+        guard let tabID, snapshot.currentTabID == tabID else { return nil }
         if case .unavailable(_, .some) = snapshot.panePresentation {
-            return true
+            return nil
         }
-        return false
+        return snapshot.restorationRecoveryNotice
     }
 
     var body: some View {
         Group {
-            if !isHiddenForQualifiedUnavailablePane,
-               let currentTabID,
-               let session = agentModeVM.sessions[currentTabID]
-            {
+            if let currentTabID, let visibleNotice {
                 AgentSessionRestorationRecoveryView(
-                    session: session, viewModel: agentModeVM, onRemove: { onRemove(session) }
+                    tabID: currentTabID,
+                    notice: visibleNotice,
+                    viewModel: agentModeVM,
+                    onRemove: { onRemove(currentTabID) }
                 )
             }
         }
         .onChange(of: currentTabID, initial: true) { _, tabID in
-            isHiddenForQualifiedUnavailablePane = Self.hidesBanner(for: transcriptUI.snapshot, tabID: tabID)
+            visibleNotice = Self.visibleNotice(for: transcriptUI.snapshot, tabID: tabID)
         }
         .onReceive(
             transcriptUI.$snapshot
-                .map { Self.hidesBanner(for: $0, tabID: currentTabID) }
+                .map { Self.visibleNotice(for: $0, tabID: currentTabID) }
                 .removeDuplicates()
-        ) { hidden in
-            if hidden != isHiddenForQualifiedUnavailablePane {
-                isHiddenForQualifiedUnavailablePane = hidden
+        ) { next in
+            if next != visibleNotice {
+                visibleNotice = next
             }
         }
     }
@@ -1151,58 +1168,54 @@ struct AgentTranscriptPaneView: View {
 
 /// A failed restore must remain visible and recoverable without overwriting its original identity.
 struct AgentSessionRestorationRecoveryView: View {
-    private enum Notice: Equatable {
-        case restoration(message: String, offersClose: Bool)
-        case initialSaveFailed
-        case configurationFailed(message: String)
-    }
-
-    /// Not observed: it changes with every transcript item, and this is almost always empty.
-    let session: AgentTabSession
+    let tabID: UUID
+    private let staticNotice: AgentSessionRestorationRecoveryNotice?
+    private let observesTranscriptStore: Bool
     let viewModel: AgentModeViewModel
     let onRemove: () -> Void
-    @State private var shownNotice: Notice?
+    @State private var observedNotice: AgentSessionRestorationRecoveryNotice?
 
-    private var notice: Notice? {
-        let readiness = session.qualifiedRestorationReadiness
-        switch readiness.terminalFailure {
-        case .missingPayload?:
-            return .restoration(
-                message: "This session's saved conversation is unavailable. Its identity has been preserved.", offersClose: true
-            )
-        case .some:
-            return .restoration(
-                message: "This session could not be restored. Its saved data has not been replaced.", offersClose: false
-            )
-        case nil:
-            break
-        }
-        if readiness.isInterrupted {
-            return .restoration(
-                message: "This session's restoration was interrupted. Its saved data has not been replaced.", offersClose: false
-            )
-        }
-        guard let creation = session.creationState, !session.isSavingInitialConfiguration,
-              session.composerStartCancellation == nil else { return nil }
-        switch creation.phase {
-        case .preparing: return nil
-        case .readyToPersist: return .initialSaveFailed
-        case let .failedBeforeConfiguration(message): return .configurationFailed(message: message)
-        }
+    init(
+        tabID: UUID,
+        notice: AgentSessionRestorationRecoveryNotice?,
+        viewModel: AgentModeViewModel,
+        onRemove: @escaping () -> Void
+    ) {
+        self.tabID = tabID
+        staticNotice = notice
+        observesTranscriptStore = false
+        self.viewModel = viewModel
+        self.onRemove = onRemove
+        _observedNotice = State(initialValue: notice)
+    }
+
+    /// Transitional compatibility initializer for callers still passing a session handle; observes
+    /// `AgentTranscriptUIStore` values rather than `AgentTabSession.objectWillChange`.
+    init(
+        session: AgentTabSession,
+        viewModel: AgentModeViewModel,
+        onRemove: @escaping () -> Void
+    ) {
+        tabID = session.tabID
+        staticNotice = nil
+        observesTranscriptStore = true
+        self.viewModel = viewModel
+        self.onRemove = onRemove
+        _observedNotice = State(initialValue: session.restorationRecoveryNotice)
+    }
+
+    private var displayedNotice: AgentSessionRestorationRecoveryNotice? {
+        observesTranscriptStore ? observedNotice : staticNotice
     }
 
     var body: some View {
-        // Reading this lets a changed notice redraw the view.
-        let _ = shownNotice
-        let current = notice
         VStack(spacing: 0) {
-            switch current {
+            switch displayedNotice {
             case let .restoration(message, offersClose)?:
                 restorationRow(message, offersClose: offersClose)
             case .initialSaveFailed?:
                 recoveryRow("Couldn’t save this chat.", actionTitle: "Retry Saving") {
-                    guard let handle = viewModel.captureSessionCreationRetry(for: session) else { return }
-                    Task { await viewModel.retrySessionInitialSave(handle) }
+                    Task { _ = await viewModel.retrySessionInitialSave(tabID: tabID) }
                 }
             case let .configurationFailed(message)?:
                 recoveryRow(message, actionTitle: "New Session") {
@@ -1212,11 +1225,17 @@ struct AgentSessionRestorationRecoveryView: View {
                 EmptyView()
             }
         }
-        .onChange(of: current, initial: true) { shownNotice = current }
-        // The session signals before it changes, so compare on a later turn.
-        .onReceive(session.objectWillChange.receive(on: DispatchQueue.main)) { _ in
-            let next = notice
-            if next != shownNotice { shownNotice = next }
+        .onReceive(
+            viewModel.ui.transcript.recoveryNoticeChanges
+                .filter { [observesTranscriptStore, tabID] event in
+                    observesTranscriptStore && event.tabID == tabID
+                }
+                .map(\.notice)
+                .removeDuplicates()
+        ) { next in
+            if next != observedNotice {
+                observedNotice = next
+            }
         }
     }
 
@@ -1228,8 +1247,7 @@ struct AgentSessionRestorationRecoveryView: View {
             Spacer(minLength: 8)
             Menu("Recovery") {
                 Button("Retry Loading") {
-                    let expectedSession = session
-                    Task { await viewModel.retrySessionRestoration(tabID: expectedSession.tabID, expectedSession: expectedSession) }
+                    Task { _ = await viewModel.retrySessionRestoration(tabID: tabID) }
                 }
                 if offersClose {
                     Button("Close Tab…", action: onRemove)
