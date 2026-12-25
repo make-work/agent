@@ -2,6 +2,8 @@
     import AppKit
     import Combine
     import Darwin
+    import RepoPromptAgentProviderContracts
+    import RepoPromptAgentRuntime
     @testable import RepoPromptApp
     import RepoPromptCodexProvider
     @testable import RepoPromptDesignSystem
@@ -138,14 +140,15 @@
             }
         }
 
-        func testRemovingSessionClearsOnlyItsDisclosureChoices() {
+        func testRemovingSessionClearsOnlyItsDisclosureChoices() async {
             let vm = AgentModeViewModel(testWindowID: -995, codexControllerFactory: { _, _, _, _, _, _ in
                 preconditionFailure("This test never starts a provider")
             })
+            await vm.test_ensureRuntimeBootstrapped()
             let removedTab = UUID()
             let retainedTab = UUID()
-            _ = vm.session(for: removedTab)
-            _ = vm.session(for: retainedTab)
+            _ = await vm.session(for: removedTab)
+            _ = await vm.session(for: retainedTab)
             let item = UUID()
             let removed = AgentTranscriptDisclosureScope(store: vm.ui.transcript, workspaceID: nil, tabID: removedTab, itemID: item)
             let retained = AgentTranscriptDisclosureScope(store: vm.ui.transcript, workspaceID: nil, tabID: retainedTab, itemID: item)
@@ -357,7 +360,11 @@
             let snapshot = fixture.store.snapshot
             let entries = try XCTUnwrap(snapshot.renderEntries?.entries.count)
             XCTAssertTrue(TranscriptRowStackPolicy.usesExactLayout(rowCount: entries))
-            let toolResults = fixture.state.agentModeViewModel.activeSession?.transcript.allActivities.filter { $0.itemKind == .toolResult } ?? []
+            let vm = fixture.state.agentModeViewModel
+            let toolResults = await AgentSessionActor.run {
+                vm.test_session(for: fixture.tabID)?.transcript.allActivities
+                    .filter { $0.itemKind == .toolResult } ?? []
+            }
             XCTAssertEqual(toolResults.count, 278)
             XCTAssertEqual(Set(toolResults.compactMap { $0.toolExecution?.toolName }), Set(Self.toolNames))
             XCTAssertTrue(toolResults.allSatisfy { $0.toolExecution?.resultJSON?.contains("summary_only") == true })
@@ -908,15 +915,22 @@
             // settled presentation rows. Exercise the same debounce path that exposed the
             // old duplicate-identity fixture, rather than relying on its scheduling timing.
             let vm = fixture.state.agentModeViewModel
-            let session = vm.session(for: fixture.tabID)
-            let binding = try XCTUnwrap(session.currentRestorationBindingToken)
+            let session = await vm.session(for: fixture.tabID)
             let beforeSave = fixture.store.snapshot
-            session.isDirty = true
-            vm.persistenceRuntime.scheduleSave(for: session)
-            let save = try XCTUnwrap(session.saveDebounceTask)
+            let (binding, saveTask) = await AgentSessionActor.run { () -> (AgentSessionRestorationBindingToken?, Task<Void, Never>?) in
+                let binding = session.currentRestorationBindingToken
+                session.isDirty = true
+                vm.test_persistence.scheduleSave(for: session)
+                return (binding, session.saveDebounceTask)
+            }
+            let bindingUnwrapped = try XCTUnwrap(binding)
+            let save = try XCTUnwrap(saveTask)
             await save.value
-            XCTAssertFalse(session.isDirty, "The scheduled save must actually complete")
-            XCTAssertEqual(session.currentRestorationBindingToken, binding)
+            let (isDirtyAfterSave, bindingAfterSave) = await AgentSessionActor.run {
+                (session.isDirty, session.currentRestorationBindingToken)
+            }
+            XCTAssertFalse(isDirtyAfterSave, "The scheduled save must actually complete")
+            XCTAssertEqual(bindingAfterSave, bindingUnwrapped)
             XCTAssertEqual(fixture.store.snapshot, beforeSave, "Saving an existing binding must not republish settled rows")
             var serial = recorder.serial
             var quietSince = ProcessInfo.processInfo.systemUptime
@@ -932,29 +946,35 @@
             XCTAssertEqual(next.presentation.visibleRows.first { $0.id == loginID }?.text, source[47].text)
             // A projected conclusion is non-streaming. Editing it and copying it back
             // into the source would make the next delta start a different row.
-            let tailIndex = try XCTUnwrap(session.items.firstIndex { $0.id == tailID })
-            let tail = session.items[tailIndex]
+            let tailInfo = await AgentSessionActor.run { () -> (Int, AgentChatItem)? in
+                guard let tailIndex = session.items.firstIndex(where: { $0.id == tailID }) else { return nil }
+                return (tailIndex, session.items[tailIndex])
+            }
+            let (tailIndex, tail) = try XCTUnwrap(tailInfo)
             XCTAssertTrue(tail.isStreaming)
             let expectedText = tail.text + " BASH_AND_ERROR_TAIL"
             // Use the same owner for both changes. Updating the UI store alone lets a
             // pending view-model publication overwrite the probe before SwiftUI draws.
-            session.setBashLiveExecution(.init(
-                executionKey: "synthetic-bash",
-                transcriptItemID: bashID,
-                toolName: "bash",
-                invocationID: bash.toolInvocationID,
-                fallbackSignature: "synthetic",
-                processID: nil,
-                command: "printf synthetic",
-                statusWord: "running",
-                exitCode: nil,
-                output: "updated output",
-                isSummaryOnly: false,
-                lastSignalAt: tail.timestamp
-            ))
             recorder.bodies = [:]
             recorder.counts = [:]
-            XCTAssertTrue(session.appendAssistantText(" BASH_AND_ERROR_TAIL", at: tailIndex))
+            let appended = await AgentSessionActor.run { () -> Bool in
+                session.setBashLiveExecution(.init(
+                    executionKey: "synthetic-bash",
+                    transcriptItemID: bashID,
+                    toolName: "bash",
+                    invocationID: bash.toolInvocationID,
+                    fallbackSignature: "synthetic",
+                    processID: nil,
+                    command: "printf synthetic",
+                    statusWord: "running",
+                    exitCode: nil,
+                    output: "updated output",
+                    isSummaryOnly: false,
+                    lastSignalAt: tail.timestamp
+                ))
+                return session.appendAssistantText(" BASH_AND_ERROR_TAIL", at: tailIndex)
+            }
+            XCTAssertTrue(appended)
             vm.refreshDerivedTranscriptState(for: session, reason: .liveMutation, publishActivePresentation: false)
             vm.updateBindingsFromSession(session)
             try await wait(fixture, seconds: 5, gate: "tail and Bash refresh", diagnostics: {
@@ -971,13 +991,18 @@
             XCTAssertEqual(recorder.counts[userID]?["update", default: 0] ?? 0, 0)
 
             // Exercise the normal source mutation, coalescer and VM publication path too.
-            vm.streamRuntime.enqueueAssistantDelta(" NORMAL_VM_DELTA", session: session)
-            vm.streamRuntime.flushPendingAssistantDelta(session)
+            await AgentSessionActor.run {
+                vm.test_stream.enqueueAssistantDelta(" NORMAL_VM_DELTA", session: session)
+                vm.test_stream.flushPendingAssistantDelta(session)
+            }
             try await wait(fixture, seconds: 5, gate: "normal VM delta reaches attached native storage") {
                 recorder.attached(tailID, window: fixture.window).contains { $0.string.contains("NORMAL_VM_DELTA") }
             }
-            XCTAssertEqual(session.items.last?.id, tailID)
-            XCTAssertEqual(session.items.last?.text, expectedText + " NORMAL_VM_DELTA")
+            let (lastItemID, lastItemText) = await AgentSessionActor.run {
+                (session.items.last?.id, session.items.last?.text)
+            }
+            XCTAssertEqual(lastItemID, tailID)
+            XCTAssertEqual(lastItemText, expectedText + " NORMAL_VM_DELTA")
         }
 
         private enum Workload: String {
@@ -1002,14 +1027,14 @@
             var publications = 0
             let subscription = fixture.store.$snapshot.dropFirst().sink { _ in publications += 1 }
             defer { subscription.cancel() }
-            publishSourceItem(changed, in: fixture)
+            await publishSourceItem(changed, in: fixture)
             try await wait(fixture, seconds: 5, gate: "native positive control update and attached storage") {
                 (fixture.recorder.counts[rowID]?["update", default: 0] ?? 0) > before
                     && fixture.recorder.attached(rowID, window: fixture.window).contains { $0.string.contains("CALIBRATED") && !$0.string.contains("CODEMARK") }
             }
             guard publications == 1 else { throw GateFailure(description: "control publications=\(publications), expected 1") }
             let original = try XCTUnwrap(base.presentation.visibleRows.first { $0.id == rowID })
-            publishSourceItem(original, in: fixture)
+            await publishSourceItem(original, in: fixture)
             try await wait(fixture, seconds: 5, gate: "native positive control restoration") {
                 self.hasRichWitness(rowID, in: fixture) && fixture.recorder.attached(rowID, window: fixture.window).allSatisfy { !$0.string.contains("CALIBRATED") }
             }
@@ -1017,11 +1042,15 @@
             print("TAIL_NATIVE_CONTROL passed updates=\((fixture.recorder.counts[rowID]?["update", default: 0] ?? 0) - before) publications=\(publications)")
         }
 
-        private func publishSourceItem(_ item: AgentChatItem, in fixture: Fixture) {
+        private func publishSourceItem(_ item: AgentChatItem, in fixture: Fixture) async {
             let vm = fixture.state.agentModeViewModel
-            let session = vm.session(for: fixture.tabID)
-            guard let index = session.items.firstIndex(where: { $0.id == item.id }) else { return }
-            session.mutateItem(at: index) { $0 = item }
+            let session = await vm.session(for: fixture.tabID)
+            let mutated = await AgentSessionActor.run { () -> Bool in
+                guard let index = session.items.firstIndex(where: { $0.id == item.id }) else { return false }
+                session.mutateItem(at: index) { $0 = item }
+                return true
+            }
+            guard mutated else { return }
             vm.refreshDerivedTranscriptState(for: session, reason: .liveMutation)
             vm.updateBindingsFromSession(session)
         }
@@ -1157,14 +1186,12 @@
             await vm.handleWorkspaceSwitch(workspace)
             vm.test_setCurrentTabIDOverride(tab.id)
             _ = await vm.ensureSessionReady(tabID: tab.id)
-            let session = vm.session(for: tab.id)
-            let installed = try XCTUnwrap(vm.test_installPersistentSessionBinding(sessionID: sessionID, on: session, updateWorkspaceMetadata: true))
+            let session = await vm.session(for: tab.id)
+            let installedBinding = await vm.test_installPersistentSessionBinding(
+                sessionID: sessionID, on: session, updateWorkspaceMetadata: true
+            )
+            let installed = try XCTUnwrap(installedBinding)
             XCTAssertEqual(installed.sessionID, sessionID)
-            XCTAssertEqual(session.activeAgentSessionID, sessionID)
-            session.hasLoadedPersistedState = true
-            session.recordRestorationAuthoritative(.persistedPayloadApplied)
-            session.markCurrentBindingHydrated()
-            session.isTranscriptWindowExpanded = mount != .restored
             var source = sourceItems ?? Self.items(turns: turns)
             if workload == .shortNarration {
                 let index = source.count - 1
@@ -1178,9 +1205,18 @@
                     sequenceIndex: source[index].sequenceIndex - 1
                 ), at: index)
             }
-            session.runState = isRunning ? .running : .completed
-            session.items = source
-            session.nextSequenceIndex = (source.last?.sequenceIndex ?? -1) + 1
+            let finalSource = source
+            let activeSessionID = await AgentSessionActor.run { () -> UUID? in
+                session.hasLoadedPersistedState = true
+                session.recordRestorationAuthoritative(.persistedPayloadApplied)
+                session.markCurrentBindingHydrated()
+                session.isTranscriptWindowExpanded = mount != .restored
+                session.runState = isRunning ? .running : .completed
+                session.items = finalSource
+                session.nextSequenceIndex = (finalSource.last?.sequenceIndex ?? -1) + 1
+                return session.activeAgentSessionID
+            }
+            XCTAssertEqual(activeSessionID, sessionID)
             vm.refreshDerivedTranscriptState(for: session, reason: mount == .restored ? .manualRefresh : .liveMutation)
             vm.updateBindingsFromSession(session)
             guard vm.ui.runInteraction.snapshot.runState == (isRunning ? .running : .completed) else {

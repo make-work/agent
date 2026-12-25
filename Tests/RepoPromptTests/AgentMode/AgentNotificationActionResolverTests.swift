@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 @testable import RepoPromptApp
 import RepoPromptDomainRuntime
@@ -6,7 +7,7 @@ import XCTest
 
 /// Target double backed by real `AgentTabSession`s. Mutators mirror the view model's id-checked
 /// forwards: they only consume the interaction whose id they were given.
-@MainActor
+@AgentSessionActor
 private final class FakeNotificationActionTarget: AgentNotificationActionTarget {
     var sessions: [UUID: AgentTabSession] = [:]
     var mcpControlledTabIDs: Set<UUID> = []
@@ -74,7 +75,7 @@ private final class FakeNotificationActionTarget: AgentNotificationActionTarget 
     }
 }
 
-@MainActor
+@AgentSessionActor
 final class AgentNotificationActionResolverTests: XCTestCase {
     private var target: FakeNotificationActionTarget!
     private var session: AgentTabSession!
@@ -326,7 +327,7 @@ final class AgentNotificationActionResolverTests: XCTestCase {
         let command = try writer.admitCommand().get()
         session.waitingPrompt = "What next?"
         session.runState = .waitingForUser
-        let wait = Task { @MainActor in
+        let wait = Task { @AgentSessionActor in
             try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<UserInstructionResponse, Error>) in
                 session.instructionWait = AgentInstructionWait(id: UUID(), command: command, continuation: continuation)
             }
