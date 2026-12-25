@@ -2,6 +2,8 @@
 
 Each app starts in a separate home folder, runs for 90 seconds, answers its command-line helper and is asked
 to quit. The windows, workspaces, chats, queued messages, prompt text and settings must stay as build 73 left them.
+Two windows start minimised. The app under test opens one of them: first when macOS brings the windows back, and in
+a fourth launch when macOS doesn't and the app does it from its own list.
 """
 import json
 import os
@@ -25,6 +27,10 @@ SECONDS = 90
 WORKSPACES, CHATS, OPEN_TABS = 6, 60, 10
 # The first workspace is open in three windows.
 WINDOWS = [0, 0, 0, 1, 2, 3, 4, 5]
+# Workspaces whose only window starts minimised. Opening one takes it out.
+minimised = {3, 5}
+# What the app under test may change in a saved chat by opening and quitting.
+MAY_CHANGE = {'savedAt', 'agentModel', 'pendingComposerQueueRecovery'}
 SETTINGS = {'ui.show_tooltips': False, 'ui.appearance_mode': 'Dark'}
 
 NEW_ZIP, RESULTS = Path(sys.argv[1]), Path(sys.argv[2])
@@ -37,6 +43,42 @@ ENVIRONMENT = dict(PATH='/usr/bin:/bin:/usr/sbin:/sbin', HOME=str(HOME), CFFIXED
                    USER=os.environ['USER'], LOGNAME=os.environ['USER'], LANG='C', LC_ALL='C')
 REPORTS = [Path.home() / 'Library/Logs/DiagnosticReports', HOME / 'Library/Logs/DiagnosticReports', Path('/Library/Logs/DiagnosticReports')]
 failures = []
+
+# What a person would do or see, without the app's help.
+TOOL = '''
+import AppKit
+import Vision
+let arguments = CommandLine.arguments
+switch arguments[1] {
+case "quit":
+    exit(NSRunningApplication(processIdentifier: pid_t(arguments[2])!)?.terminate() == true ? 0 : 1)
+case "open":
+    let options = NSWorkspace.OpenConfiguration()
+    options.activates = true
+    NSWorkspace.shared.open([URL(string: arguments[3])!], withApplicationAt: URL(fileURLWithPath: arguments[2]), configuration: options) { app, error in
+        if let error { FileHandle.standardError.write(Data("\\(error)".utf8)) }
+        if let app { print(app.processIdentifier) }
+        exit(app == nil ? 1 : 0)
+    }
+    RunLoop.main.run(until: Date(timeIntervalSinceNow: 20))
+    exit(1)
+case "count":
+    let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
+    print(windows.filter { window in
+        let size = window[kCGWindowBounds as String] as? [String: Double] ?? [:]
+        return window[kCGWindowOwnerPID as String] as? Int == Int(arguments[2]) && window[kCGWindowLayer as String] as? Int == 0
+            && size["Width"] ?? 0 > 500 && size["Height"] ?? 0 > 400
+    }.count)
+default:
+    let request = VNRecognizeTextRequest()
+    request.usesLanguageCorrection = false
+    try VNImageRequestHandler(url: URL(fileURLWithPath: arguments[2])).perform([request])
+    for line in request.results ?? [] {
+        print(line.topCandidates(1)[0].string.filter { !$0.isWhitespace }.replacingOccurrences(of: "\\u{D7}", with: "x")
+            .replacingOccurrences(of: "O", with: "0"))
+    }
+}
+'''
 
 
 def check(ok, text):
@@ -97,7 +139,7 @@ def write_profile():
     STATE.mkdir(parents=True, mode=0o700)
     write(STATE / 'profile.json', dict(version=1, transactionID=new_id(), kind='fresh', phase='ready', domain=BUNDLE,
                                        createdAt=time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())))
-    chats, index, prompts = {}, [], {}
+    chats, index, prompts, places = {}, [], {}, []
     for number in range(WORKSPACES):
         name, identifier = f'Example {number}', new_id()
         repository = HOME / f'projects/example-{number}'
@@ -122,6 +164,7 @@ def write_profile():
             if queued:
                 document['pendingComposerQueueRecovery'] = [dict(text=text, attachments=[], tags=[]) for text in queued]
             write(folder / f'AgentSessions/AgentSession-{chat}.json', document)
+            places.append((chat, identifier))
             chats[chat] = dict(name=f'Chat {label} end', texts=[text for _, text in messages] + queued)
             prompt = f'Prompt {label} end' if position % 5 == 0 else ''
             if prompt:
@@ -142,10 +185,11 @@ def write_profile():
         entries.append(dict(windowKind='standard', workspaceID=index[number]['id'], workspaceName=index[number]['name'],
                             isSystemWorkspace=False, isEphemeral=False, primaryRepoPath=str(HOME / f'projects/example-{number}'),
                             lastFocused=order == 0, workspaceInstanceNumber=counts[number],
-                            frame=f'{{{{{20 * order}, {15 * order}}}, {{1100, 700}}}}'))
+                            isMiniaturized=number in minimised,
+                            frame='{{0, 0}, {1100, 700}}' if number in minimised else f'{{{{{20 * order}, {15 * order}}}, {{1100, 700}}}}'))
     write(STATE / 'windowSessions.json', dict(version=5, windows=entries))
     run('defaults', 'write', BUNDLE, 'startupRestorePolicy_v1', 'allSavedWindows', env=ENVIRONMENT)
-    return chats, prompts
+    return chats, prompts, places
 
 
 def make_keychain():
@@ -162,10 +206,11 @@ def make_keychain():
 
 def saved_state(chats):
     """What the app left on disk, by ID, without fields that a version may add."""
-    found = dict(windows=[], workspaces={}, tabs={}, chats={}, unreadable=[])
+    found = dict(windows=[], workspaces={}, tabs={}, chats={}, unreadable=[], documents={})
     session = json.loads((STATE / 'windowSessions.json').read_text())
     for entry in session['windows']:
-        found['windows'].append(f"{entry.get('workspaceName')} #{entry.get('workspaceInstanceNumber')}")
+        found['windows'].append(f"{entry.get('workspaceName')} #{entry.get('workspaceInstanceNumber')}"
+                                + (' minimised' if entry.get('isMiniaturized') else ''))
     found['windows'].sort()
     for path in sorted((STATE / 'Workspaces').glob('Workspace-*/workspace.json')):
         document = json.loads(path.read_text())
@@ -182,6 +227,7 @@ def saved_state(chats):
         except (UnicodeDecodeError, ValueError):
             found['unreadable'].append(path.name)
             continue
+        found['documents'][document['id']] = document
         kept = [line for line in chats.get(document['id'], {}).get('texts', []) if line in text]
         # Reopened queued messages become one draft, joined by line breaks, in both versions.
         queued = '\n'.join(draft['text'] for draft in document.get('pendingComposerQueueRecovery') or [])
@@ -190,7 +236,10 @@ def saved_state(chats):
 
 
 def compare(label, before, after):
-    for part in ('windows', 'workspaces', 'tabs', 'chats', 'unreadable'):
+    changed = {key for chat, old in before['documents'].items() for key in {**old, **after['documents'].get(chat, {})}
+               if old.get(key) != after['documents'].get(chat, {}).get(key)}
+    check(changed <= MAY_CHANGE, f'{label}: changed nothing else in the saved chats (changed {sorted(changed)})')
+    for part in ('workspaces', 'tabs', 'chats', 'unreadable'):
         old, new = before[part], after[part]
         if not check(old == new, f'{label}: saved {part} are as build 73 left them ({len(old)} before, {len(new)} after)'):
             if isinstance(old, dict):
@@ -200,6 +249,22 @@ def compare(label, before, after):
                     print(f'      {key}: {old.get(key)}\n      {" " * len(key)}  {new.get(key)}')
             else:
                 print(f'      {old}\n      {new}')
+
+
+def check_saved(label, state, chats):
+    counts = {}
+    for number in WINDOWS:
+        counts[number] = counts.get(number, 0) + 1
+    expected = sorted(f'Example {number} #{count + 1}' + (' minimised' if number in minimised else '')
+                      for number, total in counts.items() for count in range(total))
+    if not check(state['windows'] == expected, f'{label}: saved {len(expected)} windows, {len(minimised)} minimised'):
+        print(f'      expected {expected}\n      saved    {state["windows"]}')
+    everything = '\n'.join(path.read_text(errors='replace') for path in STATE.rglob('*.json'))
+    queued = [text for chat in chats.values() for text in chat['texts'] if text.startswith('Queued')]
+    wrong = {text: everything.count(text) for text in queued if everything.count(text) != 1}
+    check(not wrong, f'{label}: saved each of the {len(queued)} queued messages once')
+    if wrong:
+        print(f'      {wrong}')
 
 
 # MARK: Running an app
@@ -258,12 +323,49 @@ class Launch:
     def picture(self, name):
         subprocess.run(['screencapture', '-x', str(self.output / f'{name}.png')], check=False)
 
+    def tool(self, *arguments):
+        reply = subprocess.run([str(WORK / 'app-tool'), *map(str, arguments)], text=True, capture_output=True, check=False)
+        return reply.stdout.strip() if reply.returncode == 0 else reply.stderr.strip()
+
+    def check_on_screen(self):
+        asked, shown = time.monotonic(), None
+        while shown != str(len(WINDOWS) - len(minimised)) and time.monotonic() - asked < 10:
+            shown = self.tool('count', self.process.pid)
+            time.sleep(0.5)
+        check(shown == str(len(WINDOWS) - len(minimised)),
+              f'{self.label}: macOS shows {len(WINDOWS) - len(minimised)} windows and keeps {len(minimised)} minimised (shows {shown})')
+
+    def open_window(self, number, chats, tab_chat):
+        """Follows a link to the chat in a minimised window, then reads the screen."""
+        workspace, chat = tab_chat[number]
+        texts = [text.replace(' ', '') for text in chats[chat]['texts']]
+        link = f'minibrain-agent://agent/session?workspace_id={workspace}&session_id={chat}'
+        opened = self.tool('open', self.app, link)
+        check(opened == str(self.process.pid), f'{self.label}: the link reached the running app ({opened})')
+        minimised.discard(number)
+        asked, screen = time.monotonic(), ''
+        while time.monotonic() - asked < 25 and not all(text in screen for text in texts[5:]):
+            time.sleep(1)
+            self.picture('opened-window')
+            screen = self.tool('read', self.output / 'opened-window.png')
+        (self.output / 'opened-window.txt').write_text(screen)
+        check(texts[5] in screen, f'{self.label}: the opened window shows its chat (after {time.monotonic() - asked:.0f}s)')
+        times = [screen.count(text) for text in texts[6:]]
+        check(times == [1, 1], f'{self.label}: its queued messages appear once each (appear {times})')
+
+    def startup_lines(self):
+        """The app's own record of whether macOS already called each window minimised when it arrived."""
+        reply = subprocess.run(['log', 'show', '--style', 'compact', '--last', '5m', '--predicate',
+                                f'processID == {self.process.pid} AND category == "Startup"'], text=True, capture_output=True, check=False)
+        (self.output / 'startup.txt').write_text(reply.stdout + reply.stderr)
+        return [line[line.index('phase='):] for line in reply.stdout.splitlines() if 'phase=windowPresentation' in line]
+
     def quit(self):
         """Asks as the Dock does, and waits. Never signals the app unless it ignores the request."""
         if self.process.poll() is not None:
             return
         asked = time.monotonic()
-        accepted = subprocess.run([str(WORK / 'ask-to-quit'), str(self.process.pid)], check=False).returncode == 0
+        accepted = subprocess.run([str(WORK / 'app-tool'), 'quit', str(self.process.pid)], check=False).returncode == 0
         check(accepted, f'{self.label}: received the request to quit')
         try:
             status = self.process.wait(timeout=45)
@@ -314,11 +416,18 @@ def shown_windows(reply):
     return sorted(windows.values())
 
 
-def visit(label, app, chats, changes_settings=False):
+def visit(label, app, chats, changes_settings=False, macos_restores=True, opens=None, tab_chat=None):
+    run('defaults', 'write', BUNDLE, 'NSQuitAlwaysKeepsWindows', '-bool', str(macos_restores).lower(), env=ENVIRONMENT)
+    remembered = [path for home in (HOME, Path.home()) if (path := home / f'Library/Saved Application State/{BUNDLE}.savedState').exists()]
+    if not macos_restores:
+        for path in remembered:
+            shutil.rmtree(path)
     expected = sorted(f'Example {number}' for number in WINDOWS)
     INSTALLED.parent.mkdir(exist_ok=True)
     app.rename(INSTALLED)
     launch = Launch(label, INSTALLED)
+    starts_minimised = len(minimised)
+    print(f'note  {label}: macOS {"had" if remembered else "had not"} saved its windows{"" if macos_restores else ", now cleared"}')
     try:
         launch.settle(expected)
         if launch.process.poll() is None:
@@ -333,7 +442,11 @@ def visit(label, app, chats, changes_settings=False):
             expected_names = {f'Chat {number}x{position} end' for number in range(WORKSPACES) for position in range(OPEN_TABS)}
             check(names == expected_names, f'{label}: lists the {len(expected_names)} open chats (listed {len(names)})')
             launch.ask('workspaces', 'call manage_workspaces ' + json.dumps(dict(action='list')))
-        launch.picture('screen')
+            launch.picture('screen')
+            launch.check_on_screen()
+            if opens is not None:
+                launch.open_window(opens, chats, tab_chat)
+                launch.check_on_screen()
         while launch.process.poll() is None and launch.elapsed() < SECONDS:
             time.sleep(1)
         check(launch.process.poll() is None, f'{label}: still running after {SECONDS} seconds (status {launch.process.poll()})')
@@ -345,6 +458,20 @@ def visit(label, app, chats, changes_settings=False):
             launch.process.wait()
         launch.finish()
         INSTALLED.rename(app)
+    lines = launch.startup_lines()
+    first = {}
+    for line in lines:
+        fields = dict(part.split('=', 1) for part in line.split() if '=' in part)
+        first.setdefault(fields.get('window'), fields)
+    if lines:
+        early = [fields for fields in first.values() if fields.get('mini') == '1']
+        waited = [fields for fields in early if fields.get('deferred') == '1']
+        print(f'note  {label}: {starts_minimised} windows start minimised; {len(early)} reported in time (mini=1), '
+              f'{len(waited)} left undrawn (deferred=1)')
+        for line in lines:
+            print(f'      {line}')
+    else:
+        print(f'note  {label}: no windowPresentation lines')
     log = (launch.output / 'app.log').read_text(errors='replace')
     check('ensure failed' not in log, f'{label}: accepts the command-line helper already installed')
     return saved_state(chats)
@@ -355,22 +482,25 @@ def main():
     for folder in (HOME / 'Library/Keychains', HOME / 'Library/Preferences', TEMPORARY):
         folder.mkdir(parents=True, mode=0o700)
     WORK.chmod(0o700)
-    source = WORK / 'ask-to-quit.swift'
-    source.write_text('import AppKit\nlet app = NSRunningApplication(processIdentifier: pid_t(CommandLine.arguments[1])!)\n'
-                      'exit(app?.terminate() == true ? 0 : 1)\n')
-    run('swiftc', '-o', WORK / 'ask-to-quit', source)
+    source = WORK / 'app-tool.swift'
+    source.write_text(TOOL)
+    run('swiftc', '-o', WORK / 'app-tool', source)
     old, new = prepare_old(), prepare_new()
-    chats, prompts = write_profile()
+    chats, prompts, places = write_profile()
     make_keychain()
+    tab_chat = {number: next((workspace, chat) for chat, workspace in places if chats[chat]['name'] == f'Chat {number}x0 end')
+                for number in minimised}
     first = visit('1-build-73', old, chats, changes_settings=True)
+    check_saved('1-build-73', first, chats)
     check(len(first['workspaces']) == WORKSPACES and len(first['chats']) == len(chats), '1-build-73: kept every generated workspace and chat')
     check(sum(len(chat[3]) for chat in first['chats'].values()) == sum(len(chat['texts']) for chat in chats.values()),
           '1-build-73: kept every generated message')
     check({tab: value[4] for tab, value in first['tabs'].items() if value[4]} == prompts, '1-build-73: kept every generated prompt')
-    second = visit('2-new-app', new, chats)
-    compare('2-new-app', first, second)
-    third = visit('3-build-73-again', old, chats)
-    compare('3-build-73-again', first, third)
+    for label, app, options in (('2-new-app', new, dict(opens=5)), ('3-build-73-again', old, {}),
+                                ('4-new-app-reopens-windows-itself', new, dict(macos_restores=False, opens=3))):
+        state = visit(label, app, chats, tab_chat=tab_chat, **options)
+        check_saved(label, state, chats)
+        compare(label, first, state)
     print(f'\n{len(failures)} failed')
     for text in failures:
         print(f'  {text}')
