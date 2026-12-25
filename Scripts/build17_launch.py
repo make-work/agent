@@ -4,7 +4,8 @@ Each app starts in this disposable machine's own home folder, from /Applications
 for 90 seconds, answers its command-line helper and is asked to quit. The windows, workspaces, chats, queued messages,
 prompt text and settings must stay as build 73 left them.
 Two windows start minimised. The app under test opens one of them: first when macOS brings the windows back, and in
-a fourth launch when macOS doesn't and the app does it from its own list.
+the last launch when macOS doesn't and the app does it from its own list. macOS gives an app only windows saved by the
+same signer, so our own unsigned package gets them when it follows itself, not when it follows build 73.
 
 Given a release run's files instead of our own unsigned package, it checks and starts the signed app unchanged.
 Build 73 then comes from its disk image.
@@ -237,6 +238,8 @@ def write_profile():
             messages = [(kind, f'{word} {label}x{turn} end') for turn in range(3)
                         for kind, word in (('user', 'Question'), ('assistant', 'Answer'))]
             queued = [f'Queued {label}x{item} end' for item in range(2)] if position % 10 == 0 else []
+            if position == 0 and number in minimised:
+                queued.pop()  # Leaves room to see the unsent text in the message box.
             document = dict(
                 id=chat, serializationVersion=9, workspaceID=identifier, composeTabID=tab, name=f'Chat {label} end', savedAt=seconds(age),
                 items=[dict(id=new_id(), timestamp=seconds(age + 600 - 10 * order), kind=kind, text=text, sequenceIndex=order)
@@ -282,14 +285,20 @@ def add_unsent_texts(chats, tab_chat, state):
     chat has loaded. So the chat's own file shows from outside whether it loaded."""
     for number, (workspace, chat) in tab_chat.items():
         unsent, saved = f'Unsent {number}x0 end', state['chats'][chat]
-        folder = next((STATE / 'Workspaces').glob(f'Workspace-*-{workspace}'))
-        write(folder / 'UnsentText.json', {saved[2]: [dict(text=unsent, attachments=[], tags=[])]})
+        file = next((STATE / 'Workspaces').glob(f'Workspace-*-{workspace}')) / 'UnsentText.json'
+        check(not file.exists(), f'before unsent text: window {number} has none yet')
+        write(file, {saved[2]: [dict(text=unsent, attachments=[], tags=[])]})
         chats[chat]['texts'].append(unsent)
         saved[3].append(unsent)
-        saved[4] += '\n' + unsent
+        saved[4] = sorted([*saved[4], unsent])
 
 
 # MARK: Reading a profile
+
+def saved_lines(document):
+    """Unsent input kept in a chat's file, line by line. Sorted: the order is not what this checks."""
+    return sorted(line for draft in document.get('pendingComposerQueueRecovery') or [] for line in draft['text'].split('\n'))
+
 
 def saved_state(chats):
     """What the app left on disk, by ID, without fields that a version may add."""
@@ -317,7 +326,7 @@ def saved_state(chats):
         found['documents'][document['id']] = document
         kept = [line for line in chats.get(document['id'], {}).get('texts', []) if line in text]
         # Reopened queued messages become one draft, joined by line breaks, in both versions.
-        queued = '\n'.join(draft['text'] for draft in document.get('pendingComposerQueueRecovery') or [])
+        queued = saved_lines(document)
         found['chats'][document['id']] = [document['name'], document.get('workspaceID'), document.get('composeTabID'), kept, queued]
     return found
 
@@ -445,9 +454,9 @@ class Launch:
         for number in sorted(minimised):
             workspace, chat = tab_chat[number]
             file = next((STATE / 'Workspaces').glob(f'Workspace-*-{workspace}/AgentSessions/AgentSession-{chat}.json'))
-            wanted, asked, saved = '\n'.join(chats[chat]['texts'][6:]), time.monotonic(), None
+            wanted, asked, saved = sorted(chats[chat]['texts'][6:]), time.monotonic(), None
             while saved != wanted and time.monotonic() - asked < 20:
-                saved = '\n'.join(draft['text'] for draft in json.loads(file.read_text()).get('pendingComposerQueueRecovery') or [])
+                saved = saved_lines(json.loads(file.read_text()))
                 time.sleep(0.5)
             if not check(saved == wanted, f'{self.label}: the chat in minimised window {number} loaded and its file has its unsent text'):
                 print(f'      expected {wanted!r}\n      saved    {saved!r}')
@@ -528,7 +537,7 @@ def window_names(reply):
     return windows
 
 
-def visit(label, app, chats, first_launch=False, macos_restores=True, opens=None, tab_chat=None, waits=False):
+def visit(label, app, chats, first_launch=False, macos_restores=True, returns=len(WINDOWS), opens=None, tab_chat=None, waits=False):
     expected = sorted(f'Example {number}' for number in WINDOWS)
     app.rename(INSTALLED)
     launch = Launch(label, INSTALLED, [] if macos_restores else ['-ApplePersistenceIgnoreState', 'YES'])
@@ -573,7 +582,7 @@ def visit(label, app, chats, first_launch=False, macos_restores=True, opens=None
         INSTALLED.rename(app)
     print(f'note  {label}: keychain items {keychain_items()}')
     returned = [int(count) for line in launch.startup_lines('sceneIdentity') for count in re.findall(r'decodeSeen=(\d+)', line)][-1:]
-    wanted = 0 if first_launch or not macos_restores else len(WINDOWS)
+    wanted = returns if macos_restores else 0
     check(returned == [wanted], f'{label}: macOS itself brought back {wanted} windows (brought back {returned})')
     lines = launch.startup_lines()
     first = {}
@@ -612,7 +621,7 @@ def main():
     chats, prompts, places = write_profile()
     tab_chat = {number: next((workspace, chat) for chat, workspace in places if chats[chat]['name'] == f'Chat {number}x0 end')
                 for number in minimised}
-    first = visit('1-build-73', old, chats, first_launch=True)
+    first = visit('1-build-73', old, chats, first_launch=True, returns=0)
     check_saved('1-build-73', first, chats)
     check(len(first['workspaces']) == WORKSPACES and len(first['chats']) == len(chats), '1-build-73: kept every generated workspace and chat')
     check(sum(len(chat[3]) for chat in first['chats'].values()) == sum(len(chat['texts']) for chat in chats.values()),
@@ -620,10 +629,16 @@ def main():
     check({tab: value[4] for tab, value in first['tabs'].items() if value[4]} == prompts, '1-build-73: kept every generated prompt')
     # The rehearsal has build 73 on both sides, which draws every window and has no file for unsent text.
     newer = int(plistlib.loads((new / 'Contents/Info.plist').read_bytes())['CFBundleVersion']) > 73
-    if newer:
-        add_unsent_texts(chats, tab_chat, first)
-    for label, app, options in (('2-new-app', new, dict(opens=5, waits=newer)), ('3-build-73-again', old, {}),
-                                ('4-new-app-reopens-windows-itself', new, dict(macos_restores=False, opens=3))):
+    if SIGNED:
+        launches = [('2-new-app', new, dict(opens=5, waits=newer)), ('3-build-73-again', old, {}),
+                    ('4-new-app-reopens-windows-itself', new, dict(macos_restores=False, opens=3))]
+    else:
+        launches = [('2-new-app', new, dict(returns=0)), ('3-new-app-again', new, dict(opens=5, waits=True)),
+                    ('4-build-73-again', old, dict(macos_restores=False)),
+                    ('5-new-app-reopens-windows-itself', new, dict(macos_restores=False, opens=3))]
+    for label, app, options in launches:
+        if options.get('waits'):
+            add_unsent_texts(chats, tab_chat, first)
         state = visit(label, app, chats, tab_chat=tab_chat, **options)
         check_saved(label, state, chats)
         compare(label, first, state)
