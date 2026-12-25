@@ -1223,6 +1223,8 @@ final class AgentSavedSessionRuntimeLoadingTests: XCTestCase {
         let previousAutoStart = preferences.mcpAutoStart()
         preferences.setMCPAutoStart(false, commit: false)
         defer { preferences.setMCPAutoStart(previousAutoStart, commit: false) }
+        preferences.setFeatures([.history: true])
+        defer { preferences.setFeatures([.history: false]) }
         let listener = SavedHostListenerProbe()
         let transport = MCPService(
             controller: ServerController(), hostBootstrapOperation: {},

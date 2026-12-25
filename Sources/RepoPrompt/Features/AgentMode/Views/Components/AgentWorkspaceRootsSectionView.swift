@@ -1,5 +1,6 @@
 import AppKit
 import RepoPromptDesignSystem
+import RepoPromptDomainRuntime
 import RepoPromptFileSystem
 import RepoPromptSettingsCore
 import RepoPromptVCS
@@ -33,6 +34,7 @@ struct AgentWorkspaceRootsSectionView: View {
     @State private var showPermissionsPopover = false
     @State private var showCodemapPopover = false
     @State private var showCodeMapButtons = OptionalToolbarButton.codeMaps.isVisible(in: GlobalSettingsStore.shared.shownOptionalToolbarButtons)
+    @State private var canSwitchBranch = GlobalSettingsStore.sharedOptionalFeatures().isOn(.branchSwitcher)
     @State private var isAddFolderHovered = false
     @ObservedObject private var fontScale = FontScaleManager.shared
     private var fontPreset: FontScalePreset {
@@ -249,6 +251,7 @@ struct AgentWorkspaceRootsSectionView: View {
         .padding(.bottom, panelBottomPadding)
         .onAppear { updateCodeMapButtonVisibility(GlobalSettingsStore.shared.shownOptionalToolbarButtons) }
         .onReceive(GlobalSettingsStore.shared.optionalToolbarButtonChanges, perform: updateCodeMapButtonVisibility)
+        .onReceive(GlobalSettingsStore.shared.optionalFeatureChanges) { canSwitchBranch = $0.isOn(.branchSwitcher) }
         .alert("Error Adding Folder", isPresented: Binding(
             get: { addFolderError != nil },
             set: { if !$0 { addFolderError = nil } }
@@ -866,12 +869,23 @@ struct AgentWorkspaceRootsSectionView: View {
 
     // MARK: - Git Context Capsule
 
+    @ViewBuilder
     private func gitContextCapsule(_ context: GitWorktreeContextSummary, row: AgentWorkspaceRootRow) -> some View {
-        GitContextBranchSwitchCapsule(
-            row: row,
-            context: context,
-            actions: branchSwitchActions
-        )
+        if canSwitchBranch {
+            GitContextBranchSwitchCapsule(
+                row: row,
+                context: context,
+                actions: branchSwitchActions
+            )
+        } else {
+            Text(context.branchDisplayText ?? "unknown branch")
+                .font(fontPreset.swiftUIFont(sizeAtNormal: 9, weight: .medium))
+                .foregroundColor(.secondary)
+                .lineLimit(1)
+                .truncationMode(.middle)
+                .hoverTooltip(context.tooltipText, .top)
+                .accessibilityLabel(context.accessibilityText)
+        }
     }
 
     // MARK: - Worktree Capsule

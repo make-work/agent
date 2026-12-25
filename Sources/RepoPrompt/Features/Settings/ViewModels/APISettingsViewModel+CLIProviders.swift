@@ -299,6 +299,7 @@ extension APISettingsViewModel {
         compatibleBackendStore.saveConfig(config)
         let latest = compatibleBackendStore.config(for: config.id)
         compatibleBackendConfigs[config.id] = latest
+        if !previous.isEnabled, latest.isEnabled { turnOn(.compatibleBackends) }
         let isActive = compatibleBackendIsActive(config.id)
         // Only refresh availability when the material state changed: enable toggle,
         // validity of base URL / slot mapping, or switching between no-model and slot mapping.

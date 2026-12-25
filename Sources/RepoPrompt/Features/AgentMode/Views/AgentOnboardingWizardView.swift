@@ -1,4 +1,5 @@
 import RepoPromptDesignSystem
+import RepoPromptDomainRuntime
 import RepoPromptFileSystem
 import RepoPromptShared
 
@@ -1074,44 +1075,65 @@ private struct ProvidersStepView: View {
                     onTest: { viewModel.testClaudeCode() }
                 )
 
-                CompactProviderRow(
-                    name: "OpenCode",
-                    icon: "terminal",
-                    description: "Headless CLI via MCP — context tools and editing, session management",
-                    isConnected: viewModel.openCodeConnected,
-                    isLoading: viewModel.isLoadingOpenCode,
-                    errorText: viewModel.openCodeError,
-                    setupHint: "Run 'opencode' in terminal",
-                    isRecommended: false,
-                    requiresPro: false,
-                    onTest: { viewModel.testOpenCode() }
-                )
+                if viewModel.installedProviders.contains(.openCode) || viewModel.openCodeConnected {
+                    CompactProviderRow(
+                        name: "OpenCode",
+                        icon: "terminal",
+                        description: "Headless CLI via MCP — context tools and editing, session management",
+                        isConnected: viewModel.openCodeConnected,
+                        isLoading: viewModel.isLoadingOpenCode,
+                        errorText: viewModel.openCodeError,
+                        setupHint: "Run 'opencode' in terminal",
+                        isRecommended: false,
+                        requiresPro: false,
+                        onTest: { viewModel.testOpenCode() }
+                    )
+                }
 
-                CompactProviderRow(
-                    name: "Cursor",
-                    icon: "cursorarrow",
-                    description: "Cursor ACP runtime — Agent Mode, Context Builder, and chat via Cursor CLI",
-                    isConnected: viewModel.cursorConnected,
-                    isLoading: viewModel.isLoadingCursor,
-                    errorText: viewModel.cursorError,
-                    setupHint: "Install Cursor CLI and sign in",
-                    isRecommended: false,
-                    requiresPro: false,
-                    onTest: { viewModel.testCursor() }
-                )
+                if viewModel.installedProviders.contains(.cursor) || viewModel.cursorConnected {
+                    CompactProviderRow(
+                        name: "Cursor",
+                        icon: "cursorarrow",
+                        description: "Cursor ACP runtime — Agent Mode, Context Builder, and chat via Cursor CLI",
+                        isConnected: viewModel.cursorConnected,
+                        isLoading: viewModel.isLoadingCursor,
+                        errorText: viewModel.cursorError,
+                        setupHint: "Install Cursor CLI and sign in",
+                        isRecommended: false,
+                        requiresPro: false,
+                        onTest: { viewModel.testCursor() }
+                    )
+                }
 
-                CompactProviderRow(
-                    name: "Grok Build",
-                    icon: "bolt.circle.fill",
-                    description: "xAI Grok Build ACP runtime — Agent Mode and Context Builder via `grok agent stdio`",
-                    isConnected: viewModel.grokBuildConnected,
-                    isLoading: viewModel.isLoadingGrokBuild,
-                    errorText: viewModel.grokBuildError,
-                    setupHint: "Install Grok Build and run 'grok login'",
-                    isRecommended: false,
-                    requiresPro: false,
-                    onTest: { viewModel.testGrokBuild() }
-                )
+                if viewModel.installedProviders.contains(.grokBuild) || viewModel.grokBuildConnected {
+                    CompactProviderRow(
+                        name: "Grok Build",
+                        icon: "bolt.circle.fill",
+                        description: "xAI Grok Build ACP runtime — Agent Mode and Context Builder via `grok agent stdio`",
+                        isConnected: viewModel.grokBuildConnected,
+                        isLoading: viewModel.isLoadingGrokBuild,
+                        errorText: viewModel.grokBuildError,
+                        setupHint: "Install Grok Build and run 'grok login'",
+                        isRecommended: false,
+                        requiresPro: false,
+                        onTest: { viewModel.testGrokBuild() }
+                    )
+                }
+
+                if viewModel.installedProviders.contains(.devin) {
+                    CompactProviderRow(
+                        name: "Devin",
+                        icon: "terminal",
+                        description: "Devin CLI — Agent Mode with your existing Devin sign-in",
+                        isConnected: viewModel.devinConnected,
+                        isLoading: false,
+                        errorText: nil,
+                        setupHint: "Installed on this Mac",
+                        isRecommended: false,
+                        requiresPro: false,
+                        onTest: { viewModel.connectDevin() }
+                    )
+                }
 
                 CompactProviderRow(
                     name: "Google Antigravity",
@@ -1127,6 +1149,7 @@ private struct ProvidersStepView: View {
                 )
             }
         }
+        .task { await viewModel.findInstalledProviders() }
     }
 }
 
