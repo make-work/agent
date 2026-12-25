@@ -193,6 +193,11 @@ private actor DirectHeadlessFileEditHost: FileEditHost {
         return text
     }
 
+    /// Every write already compares the file with the bytes `readText` saw.
+    func writeTextIfUnchanged(path: String, content: String, expectedOriginalText _: String) async throws {
+        try await writeText(path: path, content: content, overwrite: true)
+    }
+
     func writeText(path: String, content: String, overwrite: Bool) async throws {
         guard path == target.path else {
             throw MCPError.invalidParams("apply_edits host rejected a non-target path")

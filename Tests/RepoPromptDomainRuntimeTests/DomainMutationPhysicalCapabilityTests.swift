@@ -143,6 +143,37 @@ final class DomainMutationPhysicalCapabilityTests: XCTestCase {
         XCTAssertFalse(names.contains { $0.hasPrefix(".rpce-mutation-") })
     }
 
+    func testOnlyOneOfSeveralWritersReplacesTheContentTheyAllRead() async throws {
+        let fixture = try Fixture()
+        defer { fixture.remove() }
+        let target = fixture.parent.appendingPathComponent("shared.txt")
+        let read = Data("read by all".utf8)
+        try read.write(to: target)
+        let capability = try await DomainMutationPhysicalCapability.open(snapshot: DomainMutationPathFence.admit(
+            requestedPaths: [target.path], authorizedRoots: [fixture.root.path]
+        ))
+        let winners = await withTaskGroup(of: String?.self) { group in
+            for writer in 0 ..< 8 {
+                group.addTask {
+                    let text = "writer \(writer)"
+                    do {
+                        try capability.writeFile(
+                            at: target.path, data: Data(text.utf8), overwrite: true,
+                            expectedContentDigest: DomainContentDigest.sha256(read), requireExisting: true
+                        )
+                        return text
+                    } catch {
+                        XCTAssertEqual(error as? DomainMutationPhysicalCapabilityError, .expectedContentChanged(target.path))
+                        return nil
+                    }
+                }
+            }
+            return await group.reduce(into: [String]()) { if let text = $1 { $0.append(text) } }
+        }
+        XCTAssertEqual(winners.count, 1)
+        XCTAssertEqual(try String(contentsOf: target, encoding: .utf8), winners.first)
+    }
+
     func testDescriptorCapabilityDeniesFIFOWithoutBlocking() async throws {
         let fixture = try Fixture()
         defer { fixture.remove() }

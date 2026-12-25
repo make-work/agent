@@ -24,41 +24,6 @@ import RepoPromptRegexCore
 import RepoPromptShared
 import RepoPromptWorkspaceCore
 
-enum ReadFileAutoSelectionCoverageCertificateMissReason: String, CaseIterable, Hashable {
-    case noCertificate = "no_certificate"
-    case uncertifiableBatch = "uncertifiable_batch"
-    case batchMismatch = "batch_mismatch"
-    case forcedAuthoritative = "forced_authoritative"
-    case staleContext = "stale_context"
-    case cancelled
-    case sessionMismatch = "session_mismatch"
-    case bindingStateUnavailable = "binding_state_unavailable"
-    case bindingFingerprintMismatch = "binding_fingerprint_mismatch"
-    case selectionRevisionMismatch = "selection_revision_mismatch"
-    case visibleCatalogGenerationMismatch = "visible_catalog_generation_mismatch"
-    case rootScopeCatalogGenerationMismatch = "root_scope_catalog_generation_mismatch"
-    case rootUnavailable = "root_unavailable"
-    case bindingUnavailable = "binding_unavailable"
-    case persistenceVerificationFailed = "persistence_verification_failed"
-    case coverageMismatch = "coverage_mismatch"
-    case finalRevalidationFailed = "final_revalidation_failed"
-}
-
-struct ReadFileAutoSelectionCoverageCertificate: Equatable {
-    let batchIdentity: MCPReadFileAutoSelectionCoordinator.CoverageIdentity
-    let agentSessionID: UUID
-    let bindingFingerprint: String
-    let selectionRevision: UInt64
-    let rootScope: WorkspaceLookupRootScope
-    let visibleCatalogGeneration: UInt64
-    let rootScopeCatalogGeneration: UInt64
-}
-
-enum ReadFileAutoSelectionCoverageCertificateLookup: Equatable {
-    case hit
-    case miss(ReadFileAutoSelectionCoverageCertificateMissReason)
-}
-
 // MARK: - Selection Debug Logging
 
 #if DEBUG
@@ -266,24 +231,6 @@ final class MCPServerViewModel: ObservableObject {
             let staleCompletions: Int
         }
     #endif
-
-    struct MCPSelectionSlicesMutationResult: Equatable {
-        let invalidPaths: [String]
-        let resolvedMap: [String: String]
-        let snapshot: [UUID: [LineRange]]
-    }
-
-    enum MCPSelectionSliceError: LocalizedError {
-        case workspaceUnavailable
-        case noWorkspaceLoaded
-
-        var errorDescription: String? {
-            switch self {
-            case .workspaceUnavailable: "No active workspace is available."
-            case .noWorkspaceLoaded: "No workspace is currently loaded in this window."
-            }
-        }
-    }
 
     private static let enableSteeringDebugLogging = false
     func steeringDebugLog(_ message: @autoclosure () -> String) {
@@ -729,32 +676,12 @@ final class MCPServerViewModel: ObservableObject {
     @MainActor
     lazy var windowToolCatalogService = makeToolCatalog(route: routeResources)
     private var cancellables: Set<AnyCancellable> = []
-    @MainActor
-    var readFileAutoSelectionCoverageCertificates: [
-        MCPReadFileAutoSelectionCoordinator.ContextKey: ReadFileAutoSelectionCoverageCertificate
-    ] = [:]
-
-    #if DEBUG
-        @MainActor
-        var readFileAutoSelectionForcedAuthoritativeProbeIDsByContext: [
-            MCPReadFileAutoSelectionCoordinator.ContextKey: Set<UUID>
-        ] = [:]
-        @MainActor
-        var readFileAutoSelectionForcedAuthoritativeProbeInstallCount = 0
-    #endif
 
     /// The legacy presentation delegates resource ownership to the same window-free route owner.
     @MainActor
     let routeResources: MCPHostRouteResources
     @MainActor
     let contextBuilderTeardownPublicationCoordinator = ContextBuilderTeardownPublicationCoordinator()
-
-    #if DEBUG
-        @MainActor
-        var readFileAutoSelectionPersistenceWillResolveHandlerForTesting: (() async -> Void)?
-        @MainActor
-        var readFileAutoSelectionFinalRevalidationHandlerForTesting: (() async -> Void)?
-    #endif
 
     let domainRoutingCoordinator: DomainRoutingCoordinator?
     let domainWorkspaceAuthorityClient: DomainWorkspaceAuthorityClient?
@@ -797,7 +724,6 @@ final class MCPServerViewModel: ObservableObject {
 
     @MainActor
     var cancelCurrentTool: (() -> Void)?
-    let applyEditsApprovalStore: ApplyEditsApprovalStore
     // ---------------------------------------------------------------------
 
     // MARK: Initialisation
@@ -823,7 +749,6 @@ final class MCPServerViewModel: ObservableObject {
         domainWorkspaceAuthorityClient: DomainWorkspaceAuthorityClient? = nil,
         domainReadSideEffectCoordinator: DomainReadSideEffectCoordinator? = nil,
         domainReadRuntimeIdentity: DomainRuntimeIdentity? = nil,
-        applyEditsApprovalStore: ApplyEditsApprovalStore = .shared,
         validateInvocation: @escaping MCPToolInvocationValidator = { context, windowID, serverIdentity in
             await ServerNetworkManager.shared.validateToolInvocationContext(
                 context,
@@ -862,7 +787,6 @@ final class MCPServerViewModel: ObservableObject {
             self.domainReadSideEffectCoordinator = DomainReadSideEffectCoordinator(identity: fallbackIdentity)
             domainReadFallbackRuntimeIdentity = fallbackIdentity
         }
-        self.applyEditsApprovalStore = applyEditsApprovalStore
         self.validateInvocation = validateInvocation
         self.routeResources.toolExecutionRuntime.didChange = { [weak self] in self?.recomputeCloseSafetyState() }
 
@@ -1008,19 +932,6 @@ final class MCPServerViewModel: ObservableObject {
     #if DEBUG
         var test_shouldPreserveAgentRunSourceBinding: (@MainActor (UUID, RequestMetadata) async -> Bool)?
         var stageProgressSinkForTesting: MCPAppPhysicalCapabilityAdapters.SendStageProgress?
-        @MainActor
-        var readFileAutoSelectionPredecessorDrainWaiterRegisteredHandlerStorageForTesting: (() -> Void)?
-        struct DebugFileSearchAutoSelectionTrace: Equatable {
-            let contentGroupCount: Int
-            let logicalEntryCount: Int
-            let resolvedPhysicalPathCount: Int
-            let hasCoverageIdentity: Bool
-            let accepted: Bool
-        }
-
-        private(set) var debugFileSearchAutoSelectionTrace: DebugFileSearchAutoSelectionTrace?
-        @MainActor
-        var readFileAutoSelectionMirrorGateForTesting: (() async -> Void)?
     #endif
 
     // MARK: - Encapsulated State Mutators (preserving private(set) boundaries)
@@ -1045,10 +956,6 @@ final class MCPServerViewModel: ObservableObject {
         @MainActor
         func setServiceForTesting(_ service: MCPService) {
             self.service = service
-        }
-
-        func setDebugFileSearchAutoSelectionTrace(_ trace: DebugFileSearchAutoSelectionTrace?) {
-            debugFileSearchAutoSelectionTrace = trace
         }
     #endif
 }

@@ -1148,7 +1148,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         runtimeSessionStore.drafts
     }
 
-    var tabDraftText: [UUID: String] {
+    var tabDraftText: [UUID: AgentQueuedDraft] {
         get { draftRuntime.pendingTabDrafts }
         set { draftRuntime.pendingTabDrafts = newValue }
     }

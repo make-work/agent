@@ -335,7 +335,6 @@ extension AgentModeViewModel {
             removePendingUIRefresh(for: tabID)
             if activeSessionLoadInProgressTabID == tabID { activeSessionLoadInProgressTabID = nil }
             removeRuntimeSession(tabID: tabID)
-            draftRuntime.unsentTextStore.discard(tabID, in: workspaceID)
             removedTabs.insert(tabID)
         }
         if workspaceManager?.activeWorkspaceID == workspaceID || lastKnownWorkspaceSnapshot?.id == workspaceID {
@@ -463,7 +462,7 @@ extension AgentModeViewModel {
                 liveSession: session,
                 reason: reason
             )
-            removeRuntimeSession(tabID: tabID)
+            if sessions[tabID] === session { removeRuntimeSession(tabID: tabID) }
         }
 
         await releaseSessionWorktreeOwnership(sessionID: sessionID)
@@ -473,7 +472,6 @@ extension AgentModeViewModel {
         }
 
         for tabID in clearedComposeTabIDs.union(clearedStashedTabIDs) {
-            if let workspaceID { draftRuntime.unsentTextStore.discard(tabID, in: workspaceID) }
             postAgentSessionBindingDidChange(
                 tabID: tabID,
                 previousSessionID: sessionID,
@@ -509,11 +507,12 @@ extension AgentModeViewModel {
         return result
     }
 
-    /// Delete a session completely (clear chat and close tab)
+    /// Delete a session completely. Its tab closes too, unless `closesTab` says otherwise.
     @discardableResult
     func deleteSession(
         tabID: UUID,
-        workspace: WorkspaceModel
+        workspace: WorkspaceModel,
+        closesTab: ((ComposeTabState) -> Bool)? = nil
     ) async throws -> ProviderConversationCleanupOutcome? {
         #if DEBUG
             let deleteSessionStartMS = perfRecorder.timestampMSIfEnabled()
@@ -523,6 +522,8 @@ extension AgentModeViewModel {
         if let liveSession {
             guard await runtimeSessionStore.interactions(routeID: runtimeHost.routeID, approvalStore: applyEditsApprovalStore).awaitOracleBackgroundDrain(for: liveSession) else { throw CancellationError() }
             guard sessions[tabID] === liveSession, liveSession.activeAgentSessionID == sessionID else { throw CancellationError() }
+            // The user may have typed while that drained.
+            guard !liveSession.holdsUnsentInput else { throw AgentManageMCPToolService.CleanupAuthorityFailure(subreason: "unsent_input") }
         }
         if let sessionID {
             liveSession?.saveDebounceTask?.cancel()
@@ -556,15 +557,27 @@ extension AgentModeViewModel {
         } else {
             removeSessionIndex(forTabID: tabID)
         }
-        tabDraftText.removeValue(forKey: tabID)
-        draftRestorationLedger.remove(tabID: tabID)
-        removeRuntimeSession(tabID: tabID)
-        draftRuntime.unsentTextStore.discard(tabID, in: workspaceID)
-        tabsWithActiveAgentRun.remove(tabID)
-        mcpControlledTabIDs.remove(tabID)
-        sessionIndexStore.removeSortDate(forTabID: tabID)
-        removePendingUIRefresh(for: tabID)
-        await promptManager?.closeComposeTab(tabID)
+        if sessions[tabID] === liveSession {
+            if tabDraftText[tabID] == nil { draftRestorationLedger.remove(tabID: tabID) }
+            removeRuntimeSession(tabID: tabID)
+            tabsWithActiveAgentRun.remove(tabID)
+            mcpControlledTabIDs.remove(tabID)
+            sessionIndexStore.removeSortDate(forTabID: tabID)
+            removePendingUIRefresh(for: tabID)
+        }
+        let keepsTab = closesTab.flatMap { closesTab in
+            workspaceManager?.collectMCPTabContextComposeSnapshot(
+                tabID: tabID, workspaceID: workspaceID, captureActiveUIState: true, flushPendingUISelection: true
+            ).map { !closesTab($0.snapshot) }
+        } ?? false
+        if !keepsTab {
+            _ = await promptManager?.removeComposeTabs(withIDs: [tabID], expandCascade: false, isMutationContextCurrent: { [self] in
+                sessions[tabID] == nil && tabDraftText[tabID] == nil && liveSession?.hasDraftIntake != true
+                    && !draftRuntime.unsentTextStore.hasRecordedInput(for: tabID, in: workspaceID)
+                    && workspaceManager?.activeWorkspaceID == workspaceID
+                    && workspaceManager?.activeAgentSessionID(forTabID: tabID, inWorkspaceID: workspaceID) == sessionID
+            })
+        }
         if let sessionID {
             await finalizeDeletedAgentSessionReferences(
                 sessionID: sessionID,

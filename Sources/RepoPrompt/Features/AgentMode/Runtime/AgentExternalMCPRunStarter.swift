@@ -236,6 +236,8 @@ enum AgentExternalMCPRunStarter {
                 originatingConnectionID: metadata.connectionID,
                 taskLabelKind: taskLabelKind,
                 startPending: true,
+                // A run in a chat that was already there doesn't make it the app's to delete.
+                markSessionAsMCPOriginated: target.origin != .existingSession,
                 creationHandle: target.creationHandle
             )
         } catch {

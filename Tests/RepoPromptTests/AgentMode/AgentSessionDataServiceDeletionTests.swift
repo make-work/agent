@@ -171,6 +171,26 @@ final class AgentSessionDataServiceDeletionTests: XCTestCase {
         }
     }
 
+    func testOwnedSubagentDeletionPreservesPersistedQueue() async throws {
+        let fixture = try makeFixture()
+        defer { try? FileManager.default.removeItem(at: fixture.storageURL) }
+        let owner = UUID()
+        var session = AgentSession(
+            id: fixture.sessionID, workspaceID: fixture.workspace.id, name: "Queued", itemCount: 0,
+            parentSessionID: owner, ownedSubagentOf: owner
+        )
+        session.pendingComposerQueueRecovery = [.init(text: "waiting", tags: [], workflow: nil, queuedID: UUID())]
+        let url = try await fixture.service.saveAgentSession(session, for: fixture.workspace)
+        let result = try await fixture.service.deleteOwnedSubagents(
+            [session.id], ownerID: owner, workspace: fixture.workspace,
+            deadline: .now.advanced(by: .seconds(5)), canUnlink: { _ in true }
+        )
+        XCTAssertEqual(result.skippedActive, 1)
+        XCTAssertTrue(result.deleted.isEmpty)
+        let saved = try await fixture.service.loadAgentSession(from: url)
+        XCTAssertEqual(saved.pendingComposerQueueRecovery?.first?.text, "waiting")
+    }
+
     func testOwnedSubagentFinalCommitRefusalPreservesFileAndIndex() async throws {
         let fixture = try makeFixture()
         defer { try? FileManager.default.removeItem(at: fixture.storageURL) }

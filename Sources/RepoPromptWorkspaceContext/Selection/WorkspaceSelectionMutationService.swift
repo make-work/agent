@@ -25,6 +25,28 @@ package struct StoredSelection: Codable, Equatable, Hashable, Sendable {
         selectedPaths.isEmpty && slices.isEmpty
     }
 
+    /// Adds files a tool just read, by resolved path. A file without ranges was read whole.
+    package func addingRead(files: [String], slices additions: [String: [LineRange]] = [:]) -> StoredSelection {
+        var selected = selectedPaths
+        var slices = slices
+        for path in files {
+            let wasSelected = selected.contains(path)
+            if !wasSelected { selected.append(path) }
+            if let ranges = additions[path] {
+                // A partial read must not reduce an already-selected full file to a slice.
+                if !wasSelected || slices[path] != nil {
+                    slices[path] = SliceRangeMath.normalize((slices[path] ?? []) + ranges)
+                }
+            } else {
+                slices.removeValue(forKey: path)
+            }
+        }
+        return StoredSelection(
+            selectedPaths: selected, manualCodemapPaths: manualCodemapPaths,
+            slices: slices, codemapAutoEnabled: codemapAutoEnabled
+        )
+    }
+
     package init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         try self.init(

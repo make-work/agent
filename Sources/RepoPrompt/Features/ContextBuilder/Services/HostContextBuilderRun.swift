@@ -21,7 +21,9 @@ class HostContextBuilderRun {
     let parentConnectionID: UUID
     let originIsCurrent: @MainActor () -> Bool
     let requireCurrent: @MainActor @Sendable () async throws -> Void
-    var workspaceContext: ContextBuilderWorkspaceContext
+    var reviewGitContext: FrozenPromptGitReviewContext
+    /// The run may only use Git on the folders it was given for a review.
+    private let restrictsGit: Bool
     let authority: ContextBuilderResolvedRunAuthority
     let gitArtifactAdvertisements = MCPGitArtifactAdvertisementRegistry()
     var tab: ComposeTabState
@@ -37,7 +39,7 @@ class HostContextBuilderRun {
         lookup: WorkspaceLookupContext, parentConnectionID: UUID,
         originIsCurrent: @escaping @MainActor () -> Bool,
         requireCurrent: @escaping @MainActor @Sendable () async throws -> Void,
-        workspaceContext: ContextBuilderWorkspaceContext, authority: ContextBuilderResolvedRunAuthority
+        reviewGitContext: FrozenPromptGitReviewContext, restrictsGit: Bool = false, authority: ContextBuilderResolvedRunAuthority
     ) {
         self.copyContext = copyContext
         self.route = route
@@ -47,7 +49,8 @@ class HostContextBuilderRun {
         self.parentConnectionID = parentConnectionID
         self.originIsCurrent = originIsCurrent
         self.requireCurrent = requireCurrent
-        self.workspaceContext = workspaceContext
+        self.reviewGitContext = reviewGitContext
+        self.restrictsGit = restrictsGit
         self.authority = authority
     }
 
@@ -57,6 +60,12 @@ class HostContextBuilderRun {
 
     func accepts(_ connectionID: UUID) -> Bool {
         route.discoveryRun(.init(connectionID: connectionID, clientName: nil, windowID: route.identity.routeID)) === self
+    }
+
+    /// Whether this connection is the one that collects context for the run.
+    func admits(_ connectionID: UUID) -> Bool {
+        current && !closedDiscovery && admittedConnectionID == connectionID && detachedConnectionID == nil
+            && route.runRouteBindings.connectionIDByRunID[id] == connectionID
     }
 
     var toolSupport: MCPRouteToolSupport {
@@ -106,6 +115,36 @@ class HostContextBuilderRun {
 }
 
 extension HostContextBuilderRun {
+    /// Admits the helper's connection with `snapshot` for as long as the run collects context.
+    func providerContextSource(
+        _ snapshot: @escaping @MainActor () -> MCPTabContextSnapshot
+    ) -> MCPHostRouteResources.ProviderContextSource {
+        { [weak self] runID, tabID in
+            guard let self, runID == id, tabID == tab.id, current, !closedDiscovery else { return nil }
+            return { [weak self] in
+                guard let self, current, !closedDiscovery, await (try? requireCurrent()) != nil else { return nil }
+                return .init(
+                    snapshot: snapshot(),
+                    isCurrent: { self.current && !self.closedDiscovery },
+                    validateCarrier: { await (try? self.requireCurrent()) != nil && self.current && !self.closedDiscovery }
+                )
+            }
+        }
+    }
+
+    func makeProvider(
+        _ receipt: MCPRunRoutingCleanupReceipt,
+        replacement: @escaping @MainActor @Sendable () async throws -> MCPRunRoutingCleanupReceipt
+    ) -> HeadlessAgentProvider {
+        AgentRuntimeProviderService.shared.makeProvider(
+            for: authority.agentKind,
+            modelString: authority.modelRaw == AgentModel.defaultModel.rawValue ? nil : authority.modelRaw,
+            workspacePath: authority.configuration.providerWorkspacePath,
+            modelParameterSelections: authority.modelParameterSelections,
+            discoveryRegistration: receipt, replacementRegistration: replacement
+        )
+    }
+
     func perform(
         _ request: MCPContextBuilderRequest,
         destination: OracleExportDestination?, contextSource: @escaping MCPHostRouteResources.ProviderContextSource,
@@ -128,8 +167,8 @@ extension HostContextBuilderRun {
                 responseType: request.responseType?.rawValue,
                 instructions: discoveryInstructions,
                 questionTimeoutSeconds: behavior.questionTimeoutSeconds,
-                restrictsReviewGitToExplicitReadOnly: workspaceContext.reviewTargetResolution.restrictsGitToExplicitReadOnly,
-                reviewRootNames: workspaceContext.reviewGitContext.displayContext.roots.map(\.logicalRootName)
+                restrictsReviewGitToExplicitReadOnly: restrictsGit,
+                reviewRootNames: reviewGitContext.displayContext.roots.map(\.logicalRootName)
             ),
             userMessage: ContextBuilderExecutionService.makeUserMessage(
                 fileTree: tree,

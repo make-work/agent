@@ -146,8 +146,8 @@ enum MCPGitArtifactGrantLookup: Equatable {
 /// Window-lifetime, tab-scoped authority for aliases actually advertised by successful Git replies.
 ///
 /// The registry is intentionally not persisted and provides no enumeration surface to MCP clients.
-@MainActor
-final class MCPGitArtifactAdvertisementRegistry {
+final class MCPGitArtifactAdvertisementRegistry: @unchecked Sendable {
+    private let lock = NSLock()
     private var nextGeneration: UInt64 = 0
     private var grantsByIdentity: [WorkspaceSelectionIdentity: MCPGitArtifactAdvertisementGrant] = [:]
 
@@ -182,6 +182,8 @@ final class MCPGitArtifactAdvertisementRegistry {
             }
         }
 
+        lock.lock()
+        defer { lock.unlock() }
         nextGeneration &+= 1
         if nextGeneration == 0 { nextGeneration = 1 }
         let provenance = MCPGitArtifactAdvertisementProvenance(
@@ -213,6 +215,8 @@ final class MCPGitArtifactAdvertisementRegistry {
             return .rejected(.wrongTab)
         }
 
+        lock.lock()
+        defer { lock.unlock() }
         guard let grant = grantsByIdentity[identity] else {
             return .rejected(classifyForeignAlias(exactAlias, identity: identity))
         }
@@ -248,12 +252,16 @@ final class MCPGitArtifactAdvertisementRegistry {
     }
 
     func isCurrent(_ snapshot: MCPGitArtifactAdvertisementSnapshot) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
         guard let grant = grantsByIdentity[snapshot.identity] else { return false }
         return grant.generation == snapshot.generation
             && grant.provenance == snapshot.provenance
     }
 
     func invalidate(identity: WorkspaceSelectionIdentity, generation: UInt64? = nil) {
+        lock.lock()
+        defer { lock.unlock() }
         guard let generation else {
             grantsByIdentity.removeValue(forKey: identity)
             return
@@ -263,18 +271,20 @@ final class MCPGitArtifactAdvertisementRegistry {
     }
 
     func removeTab(_ identity: WorkspaceSelectionIdentity) {
-        grantsByIdentity.removeValue(forKey: identity)
+        _ = lock.withLock { grantsByIdentity.removeValue(forKey: identity) }
     }
 
     func removeTab(tabID: UUID) {
-        grantsByIdentity = grantsByIdentity.filter { $0.key.tabID != tabID }
+        lock.withLock { grantsByIdentity = grantsByIdentity.filter { $0.key.tabID != tabID } }
     }
 
     func removeWorkspace(_ workspaceID: UUID) {
-        grantsByIdentity = grantsByIdentity.filter { $0.key.workspaceID != workspaceID }
+        lock.withLock { grantsByIdentity = grantsByIdentity.filter { $0.key.workspaceID != workspaceID } }
     }
 
     func retainWorkspaces(_ workspaceIDs: Set<UUID>) {
+        lock.lock()
+        defer { lock.unlock() }
         grantsByIdentity = grantsByIdentity.filter {
             workspaceIDs.contains($0.key.workspaceID)
         }

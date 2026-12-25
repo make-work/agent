@@ -1,7 +1,6 @@
 import Foundation
 
 package enum MCPToolExecutionHandlerPhase: String, Equatable, Sendable {
-    case manageSelectionAutoSelectionDrain = "manage_selection.auto_selection_drain"
     case manageSelectionIngressWait = "manage_selection.ingress_wait"
     case manageSelectionConstruction = "manage_selection.selection_construction"
     case manageSelectionPersistence = "manage_selection.persistence"

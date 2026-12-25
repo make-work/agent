@@ -130,34 +130,14 @@ enum MCPPhysicalContextBuilderToolService {
             invocationID: metadata.invocationID,
             requestID: metadata.requestID
         )
-        let selectionPrerequisite = try await dependencies.files.drainReadFileAutoSelection(
-            targetMetadata,
-            .mirroredSelectionAndMetrics
-        )
-        try Task.checkCancellation()
-        switch selectionPrerequisite {
-        case .completed:
-            break
-        case .cancelled:
-            throw CancellationError()
-        case .deferred:
-            throw MCPContextBuilderSelectionPrerequisiteError.deferred
-        case .invalidated:
-            throw MCPContextBuilderSelectionPrerequisiteError.invalidated
-        }
-        let runAuthority: ContextBuilderResolvedRunAuthority
-        do {
-            runAuthority = try await contextBuilderVM.resolveMCPRunAuthority(
+        let runAuthority = try await ContextBuilderExecutionService.reportingModelErrors {
+            try await contextBuilderVM.resolveMCPRunAuthority(
                 identity: resolvedIdentity,
                 nestedTabContext: tabResolution.nestedTabContext,
                 workspaceContext: workspaceContext,
                 responseType: responseType?.rawValue,
                 oraclePreset: oraclePreset
             )
-        } catch OracleExecutionResolutionError.missingConfiguredOracleModel {
-            throw MCPError.invalidParams(ContextBuilderExecutionService.missingConfiguredOracleModelMessage)
-        } catch let error as OracleExecutionResolutionError {
-            throw MCPError.invalidParams(error.localizedDescription)
         }
 
         try await workspaceContext?.validateStartupAvailability(workspaceManager: targetWindow.workspaceManager)

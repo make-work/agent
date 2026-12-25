@@ -211,6 +211,42 @@ final class WorkspaceSelectionMirrorRecoveryTests: XCTestCase {
         assertFullyReclaimed(coordinator, deadlinesFired: 0)
     }
 
+    func testAToolSelectionIsSavedWithoutWaitingForABusyWindow() async throws {
+        let latest = selection("latest")
+        let busyWindow = SelectionMirrorRecoveryGate()
+        let deadline = ManualSelectionMirrorDeadline()
+        let saved = SelectionMirrorRecoverySignal()
+        let host = SelectionMirrorRecoveryHost(selections: [selection("initial")])
+        host.gatesByAttempt[1] = busyWindow
+        let coordinator = makeCoordinator(host: host, deadline: deadline)
+        let identity = try WorkspaceSelectionIdentity(
+            workspaceID: XCTUnwrap(host.activeWorkspace).id, tabID: host.activeTabID
+        )
+
+        let request = Task { @MainActor in
+            let result = await coordinator.transformSelection(for: identity, source: .mcpTabContext) { _ in latest }
+            saved.signal()
+            return result
+        }
+        guard await saved.waitUntilCount(1), await busyWindow.waitUntilEntered() else {
+            request.cancel()
+            await failWait("the save to finish while the window is busy", gates: [busyWindow], deadline: deadline)
+            return
+        }
+        let result = await request.value
+        XCTAssertEqual(result?.after, latest)
+        XCTAssertEqual(host.composeTab(for: identity)?.selection, latest)
+        XCTAssertNil(host.appliedSelection)
+
+        await busyWindow.release()
+        guard await host.completed.waitUntilCount(1), await waitUntilMirrorWorkIsReclaimed(coordinator) else {
+            await failWait("the window to show the saved selection", gates: [busyWindow], deadline: deadline)
+            return
+        }
+        XCTAssertEqual(host.appliedSelection, latest)
+        assertFullyReclaimed(coordinator, deadlinesFired: 0)
+    }
+
     private func makeCoordinator(
         host: SelectionMirrorRecoveryHost,
         deadline: ManualSelectionMirrorDeadline

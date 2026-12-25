@@ -300,7 +300,7 @@ extension FileSystemError: LocalizedError {
         case .mutationInProgress:
             "A conflicting filesystem mutation is still completing. The operation was not started."
         case .fileContentChanged:
-            "The file changed after review. Retry apply_edits to review the current content."
+            "The file changed after it was read for this edit, so nothing was written. Retry apply_edits on the current content."
         default:
             nil
         }

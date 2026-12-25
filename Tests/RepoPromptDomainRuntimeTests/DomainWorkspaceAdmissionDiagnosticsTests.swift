@@ -1,4 +1,5 @@
 import Foundation
+import os
 @testable import RepoPromptDomainRuntime
 import XCTest
 
@@ -89,6 +90,31 @@ final class DomainWorkspaceAdmissionDiagnosticsTests: XCTestCase {
         )
         XCTAssertEqual(writeAfterMove.errorCode, .stateConflict)
         XCTAssertEqual(try Data(contentsOf: candidate.fileURL), changedOnDisk.documentBytes)
+    }
+
+    /// The write waits for a worker and the file lock after its origin was checked.
+    func testAnOriginThatChangesWhileTheWriteWaitsChangesNothing() async throws {
+        let fixture = try Fixture()
+        defer { fixture.remove() }
+        let authority = fixture.authority()
+        let store = DomainWorkspaceStore(authority: authority)
+        let dirty = try await fixture.makeDirty(authority)
+        let isCurrent = OSAllocatedUnfairLock(initialState: true)
+        let refused = try await store.replaceWorkingContext(
+            document: fixture.document("previous-checkout"), workspaceRevision: dirty.workingRevision, contextRevision: nil,
+            connectionID: UUID(), validatesOrigin: {
+                isCurrent.withLock { $0 = false }
+                return true
+            }, isCurrent: { isCurrent.withLock { $0 } }
+        )
+        XCTAssertEqual(refused.errorCode, .cancelled)
+        let known = await store.canonicalWorkspaceSnapshot(fixture.workspaceID)
+        XCTAssertEqual(known?.revisions, dirty)
+        let restarted = DomainWorkspaceStore(authority: fixture.authority())
+        _ = await restarted.snapshot()
+        let saved = await restarted.canonicalWorkspaceSnapshot(fixture.workspaceID)
+        XCTAssertEqual(saved?.revisions, dirty)
+        XCTAssertNotEqual(saved?.document.metadata.name, "previous-checkout")
     }
 
     #if DEBUG

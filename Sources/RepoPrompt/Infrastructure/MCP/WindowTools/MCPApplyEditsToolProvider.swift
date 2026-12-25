@@ -44,41 +44,35 @@ final class MCPApplyEditsToolProvider: MCPAppToolProviding {
         let tabID: UUID
         let store: WorkspaceFileContextStore
         let lookup: WorkspaceLookupContext
-        let approvalStore: ApplyEditsApprovalStore
-        let approvalScope: ApplyEditsApprovalScope?
-        var selectionCoordinator: WorkspaceSelectionCoordinator?
-        var capturedSelectedPaths: Set<String>?
+        var approvalStore: ApplyEditsApprovalStore = .shared
+        /// Nil when edits need no approval, as for an outside app.
+        var approvalScope: ApplyEditsApprovalScope?
+        var selectedPaths: @Sendable () async -> Set<String> = { [] }
         var requireCurrent: @Sendable () async throws -> Void = {}
+        var mapFileError: (FileManagerError, String?) async -> MCPError = { error, _ in
+            if case let .fileSystemServiceNotFoundWithContext(message) = error { return .invalidParams(message) }
+            return .invalidParams(error.localizedDescription)
+        }
         let selectCreated: (WorkspaceFileRecord?) async -> String?
     }
 
-    private enum Admission {
-        case admitted(ExecutionContext)
-        case refused(MCPMutationRetryableFailure)
-    }
-
     private let runtime: MCPAppToolBinder
-    private typealias Dependencies = (
-        context: MCPAppPhysicalCapabilityAdapters.Context,
-        selection: MCPAppPhysicalCapabilityAdapters.Selection
-    )
+    private let files: MCPAppPhysicalCapabilityAdapters.TabFiles
 
-    private let dependencies: Dependencies
-
-    init(runtime: MCPAppToolBinder, context: MCPAppPhysicalCapabilityAdapters.Context, selection: MCPAppPhysicalCapabilityAdapters.Selection) {
+    init(runtime: MCPAppToolBinder, files: @escaping MCPAppPhysicalCapabilityAdapters.TabFiles) {
         self.runtime = runtime
-        dependencies = (context: context, selection: selection)
+        self.files = files
     }
 
     func buildTools() -> [Tool] {
         [
-            runtime.canonicalTool(name: MCPWindowToolName.applyEdits, freshnessPolicy: .providerManaged) { [self] _, args in
-                try await Self.settled(executeApplyEdits(args: args))
+            runtime.canonicalTool(name: MCPWindowToolName.applyEdits, freshnessPolicy: .providerManaged) { [files] _, args in
+                try await MCPTabFiles.applyEdits(args) { try await files(MCPWindowToolName.applyEdits) }
             }
         ]
     }
 
-    static func resolveMutationTargetAfterFreshness(
+    nonisolated static func resolveMutationTargetAfterFreshness(
         _ input: WorkspaceExactFileInput,
         namespace: WorkspaceExactFileNamespace,
         store: WorkspaceFileContextStore,
@@ -137,53 +131,24 @@ final class MCPApplyEditsToolProvider: MCPAppToolProviding {
         }
     }
 
-    private func executeApplyEdits(args: [String: Value]) async throws -> EditSummary {
-        let dependencies = dependencies
-        return try await Self.execute(args: args, resolve: {
-            let metadata = await dependencies.context.captureRequestMetadata()
-            let (resolved, lookup) = try await dependencies.selection.resolveMutationFileToolContext(metadata, MCPWindowToolName.applyEdits)
-            if let failure = MCPMutationRetryableFailure.unresolvedRouteFailure(for: resolved.snapshot) {
-                return .refused(failure)
-            }
-            let store = try dependencies.context.requirePromptVM().workspaceFileContextStore
-            let purpose: MCPRunPurpose? = if let connectionID = metadata.connectionID {
-                await ServerNetworkManager.shared.runPurpose(for: connectionID)
-            } else { nil }
-            let tabID = try Self.resolveApplyEditsAgentModeTabID(
-                runPurpose: purpose, virtualTabID: resolved.snapshot.tabID, rawTabID: args["_tabID"]?.stringValue,
-                availableTabIDs: Set(dependencies.context.workspaceManager?.activeWorkspace?.composeTabs.map(\.id) ?? [])
-            )
-            let scope = purpose == .agentModeRun ? tabID.map { ApplyEditsApprovalScope(windowID: dependencies.context.windowID, tabID: $0) } : nil
-            return .admitted(.init(
-                metadata: metadata, workspaceID: resolved.snapshot.workspaceID, tabID: resolved.snapshot.tabID,
-                store: store, lookup: lookup, approvalStore: dependencies.context.applyEditsApprovalStore, approvalScope: scope,
-                selectionCoordinator: dependencies.context.selectionCoordinator,
-                selectCreated: { await dependencies.selection.selectCreatedFile($0, resolved, metadata, lookup) }
-            ))
-        }, mapFileError: { await dependencies.context.mapFileManagerErrorToMCP($0, MCPWindowToolName.applyEdits, $1) })
-    }
-
-    static func executeHost(args: [String: Value], context: ExecutionContext) async throws -> Value {
-        try await settled(execute(args: args, resolve: { .admitted(context) }, mapFileError: { error, _ in
-            if case let .fileSystemServiceNotFoundWithContext(message) = error { return MCPError.invalidParams(message) }
-            return MCPError.invalidParams(error.localizedDescription)
-        }))
+    nonisolated static func execute(args: [String: Value], context: () async throws -> ExecutionContext) async throws -> Value {
+        try await settled(summary(args: args, resolve: context))
     }
 
     /// The journal treats a normal return as a completed write. Preserve no-write replies by
     /// explicitly refusing before effects instead of letting settlement replace them with an error.
-    private static func settled(_ summary: EditSummary) throws -> Value {
+    private nonisolated static func settled(_ summary: EditSummary) throws -> Value {
         let reply = try Value(summary)
         let wrote = summary.editsApplied > 0 && (summary.reviewStatus ?? "accepted") == "accepted"
         guard !wrote, MCPDomainMutationCommitContext.controller != nil else { return reply }
         throw DomainMutationRefusedBeforeEffects(MCPError.internalError("apply_edits wrote nothing")) { reply }
     }
 
-    private static func execute(
-        args: [String: Value], resolve: () async throws -> Admission,
-        mapFileError: (FileManagerError, String?) async -> MCPError
+    private nonisolated static func summary(
+        args: [String: Value], resolve: () async throws -> ExecutionContext
     ) async throws -> EditSummary {
         var requestPath: String? = nil
+        var resolvedContext: ExecutionContext?
         do {
             let request = try EditFlowPerf.measure(EditFlowPerf.Stage.ApplyEdits.requestBuild) {
                 try ApplyEditsRequestBuilder().buildFromNormalizedPayload(args)
@@ -193,250 +158,15 @@ final class MCPApplyEditsToolProvider: MCPAppToolProviding {
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             let operationID = suppliedOperationID.flatMap { $0.isEmpty ? nil : $0 } ?? UUID().uuidString
             let context: ExecutionContext
-            switch try await resolve() {
-            case let .admitted(value): context = value
-            case let .refused(failure): return retryableFailureSummary(request: request, failure: failure)
-            }
-            #if DEBUG
-                let metadata = context.metadata
-            #endif
-            let lookupContext = context.lookup
-            let store = context.store
-            try await context.requireCurrent()
-            if let failure = await MCPMutationRetryableFailure.mutationScopeFailure(for: lookupContext, store: store) {
-                return Self.retryableFailureSummary(request: request, failure: failure)
-            }
-            let exactInput: WorkspaceExactFileInput
             do {
-                exactInput = try WorkspaceExactFileInput.parse(request.path)
-            } catch let issue as PathResolutionIssue {
-                throw MCPError.invalidParams(PathResolutionIssueRenderer.message(for: issue))
+                context = try await resolve()
+            } catch let failure as MCPMutationRetryableFailure {
+                return retryableFailureSummary(request: request, failure: failure)
             }
-            let roots = await store.rootRefs(scope: lookupContext.rootScope)
-            let namespace = lookupContext.exactFileNamespace(storeRoots: roots)
-            let resolution: WorkspaceExactExistingFileResolution
-            do {
-                resolution = try await Self.resolveMutationTargetAfterFreshness(
-                    exactInput,
-                    namespace: namespace,
-                    store: store
-                )
-            } catch is WorkspaceAppliedIngressWaitError {
-                return Self.retryableFailureSummary(
-                    request: request,
-                    failure: .workspaceFreshnessUnavailable()
-                )
+            resolvedContext = context
+            return try await MCPDomainMutationCommitContext.checking(context.requireCurrent) {
+                try await edit(request, operationID: operationID, in: context)
             }
-            let effectivePath: String
-            let displayPath: String
-            let target: WorkspaceFileEditHost.Target
-            switch resolution {
-            case let .matched(match):
-                effectivePath = match.file.standardizedFullPath
-                displayPath = match.canonicalPath
-                target = .existing(match.file)
-            case let .issue(issue):
-                throw MCPError.invalidParams(PathResolutionIssueRenderer.message(for: issue))
-            case .directory:
-                throw MCPError.invalidParams("'\(request.path)' is a folder; apply_edits requires a file path.")
-            case .claimedMissing, .noCandidate:
-                if MCPApplyEditsMissingTargetPolicy.requiresExistingFile(exactInput, namespace: namespace) {
-                    throw MCPError.invalidParams(
-                        "File '\(request.path)' does not exist. Explicit root and resolved display-alias paths identify existing files only."
-                    )
-                }
-                effectivePath = lookupContext.translateInputPath(request.path)
-                displayPath = request.path
-                target = .create(path: effectivePath)
-            }
-
-            let mutationRootMappings = await lookupContext.domainMutationPhysicalRootMappings(store: store)
-            let writeReceipt = WorkspaceFileEditHost.WriteReceipt()
-            let host = WorkspaceFileEditHost(
-                store: store,
-                target: target,
-                selectionCoordinator: context.selectionCoordinator,
-                lookupRootScope: lookupContext.rootScope,
-                capturedSelectedPaths: context.capturedSelectedPaths,
-                createPathResolutionPolicy: .canonicalAliasFirst,
-                selectCreatedFiles: false,
-                mutationRootMappings: mutationRootMappings,
-                writeReceipt: writeReceipt,
-                originalReadDeadline: MCPDomainMutationCall.current?.preWriteWaitDeadline
-            )
-            let service = ApplyEditsService(engine: .default, host: host)
-
-            try await context.requireCurrent()
-
-            #if DEBUG
-                let probeRequestIdentity = MCPRequestTimelineContext.current
-                    ?? MCPApplyEditsRebaseProbeRecorder.latestApplyEditsRequestIdentity(
-                        connectionID: metadata.connectionID
-                    )
-                MCPApplyEditsRebaseProbeRecorder.recordApplyEditsInvocation(
-                    connectionID: metadata.connectionID,
-                    workspaceID: context.workspaceID,
-                    tabID: context.tabID,
-                    physicalPath: effectivePath,
-                    requestIdentity: probeRequestIdentity
-                )
-            #endif
-
-            let approvalScope = context.approvalScope
-
-            var shouldRequireApproval = false
-            if let approvalScope {
-                let autoEditEnabled = await context.approvalStore.autoEditEnabled(for: approvalScope)
-                shouldRequireApproval = !autoEditEnabled
-            }
-
-            if shouldRequireApproval, let approvalScope {
-                try Task.checkCancellation()
-                let previewRequest = ApplyEditsRequest(
-                    path: effectivePath,
-                    mode: request.mode,
-                    verbose: true
-                )
-                let preview = try await service.preview(previewRequest)
-                let previewResult = preview.result
-                if previewResult.editsApplied == 0 {
-                    return editSummary(from: previewResult, path: displayPath)
-                }
-                let reviewUnifiedDiff = previewResult.unifiedDiffForToolCard(filePath: displayPath)
-                    ?? "No textual diff available for this apply_edits request."
-
-                try await context.requireCurrent()
-                let decision = await context.approvalStore.requestReview(
-                    scope: approvalScope,
-                    path: displayPath,
-                    unifiedDiff: reviewUnifiedDiff,
-                    timeoutSeconds: MCPTimeoutPolicy.applyEditsApprovalTimeoutSeconds
-                )
-
-                switch decision {
-                case .accept:
-                    try Task.checkCancellation()
-                    try await context.requireCurrent()
-                    try await EditFlowPerf.measure(
-                        EditFlowPerf.Stage.ApplyEdits.hostWrite,
-                        EditFlowPerf.Dimensions(fileBytes: previewResult.updatedText.utf8.count, appliedCount: previewResult.editsApplied)
-                    ) {
-                        try Task.checkCancellation()
-                        if preview.exists {
-                            guard let originalText = preview.originalText else {
-                                throw MCPError.internalError("Existing-file preview did not capture its original content.")
-                            }
-                            try await host.writeTextIfUnchanged(
-                                path: effectivePath,
-                                content: previewResult.updatedText,
-                                expectedOriginalText: originalText
-                            )
-                        } else {
-                            try await host.writeText(
-                                path: effectivePath,
-                                content: previewResult.updatedText,
-                                overwrite: false
-                            )
-                        }
-                    }
-                    let freshness = await postMutationFreshness(
-                        userPath: effectivePath,
-                        rootScope: lookupContext.rootScope, store: store
-                    )
-                    let persistedResult = previewResult.withFileMetadata(created: !preview.exists, overwritten: false)
-                    let selectionWarning = persistedResult.fileCreated
-                        ? await context.selectCreated(writeReceipt.file)
-                        : nil
-                    #if DEBUG
-                        MCPApplyEditsRebaseProbeRecorder.recordApplyEditsOutcome(
-                            connectionID: metadata.connectionID,
-                            workspaceID: context.workspaceID,
-                            tabID: context.tabID,
-                            physicalPath: effectivePath,
-                            requestIdentity: probeRequestIdentity,
-                            editsApplied: persistedResult.editsApplied,
-                            outcome: "success"
-                        )
-                    #endif
-                    return editSummary(
-                        from: persistedResult,
-                        path: displayPath,
-                        reviewStatus: "accepted",
-                        requiresUserApproval: true,
-                        operationID: operationID,
-                        freshness: freshness,
-                        selectionWarning: selectionWarning
-                    )
-                case let .reject(reason):
-                    return editSummary(
-                        from: previewResult,
-                        path: displayPath,
-                        statusOverride: "failed",
-                        noteOverride: "Rejected by user: \(reason)",
-                        reviewStatus: "rejected",
-                        rejectionReason: reason,
-                        requiresUserApproval: true
-                    )
-                case .timeout:
-                    return editSummary(
-                        from: previewResult,
-                        path: displayPath,
-                        statusOverride: "failed",
-                        noteOverride: "Timed out waiting for apply_edits review approval",
-                        reviewStatus: "timeout",
-                        requiresUserApproval: true
-                    )
-                case let .cancelled(reason):
-                    return editSummary(
-                        from: previewResult,
-                        path: displayPath,
-                        statusOverride: "failed",
-                        noteOverride: "Apply edits review was cancelled: \(reason)",
-                        reviewStatus: "cancelled",
-                        rejectionReason: reason,
-                        requiresUserApproval: true
-                    )
-                }
-            }
-
-            let effectiveRequest = ApplyEditsRequest(path: effectivePath, mode: request.mode, verbose: request.verbose)
-            try Task.checkCancellation()
-            try await context.requireCurrent()
-            let result = try await service.run(effectiveRequest)
-            let selectionWarning = result.fileCreated
-                ? await context.selectCreated(writeReceipt.file)
-                : nil
-            let freshness: String?
-            if result.editsApplied > 0 {
-                freshness = await postMutationFreshness(
-                    userPath: effectivePath,
-                    rootScope: lookupContext.rootScope, store: store
-                )
-            } else {
-                freshness = nil
-                EditFlowPerf.event(
-                    EditFlowPerf.Stage.ApplyEdits.flushDeltas,
-                    EditFlowPerf.Dimensions(outcome: "skipped", appliedCount: result.editsApplied)
-                )
-            }
-            #if DEBUG
-                MCPApplyEditsRebaseProbeRecorder.recordApplyEditsOutcome(
-                    connectionID: metadata.connectionID,
-                    workspaceID: context.workspaceID,
-                    tabID: context.tabID,
-                    physicalPath: effectivePath,
-                    requestIdentity: probeRequestIdentity,
-                    editsApplied: result.editsApplied,
-                    outcome: "success"
-                )
-            #endif
-            return editSummary(
-                from: result,
-                path: displayPath,
-                operationID: result.editsApplied > 0 ? operationID : nil,
-                freshness: freshness,
-                selectionWarning: selectionWarning
-            )
         } catch is CancellationError {
             throw CancellationError()
         } catch let error as WorkspaceSeededAuthorityWaitTimeout {
@@ -446,9 +176,12 @@ final class MCPApplyEditsToolProvider: MCPAppToolProviding {
         } catch let error as DomainMutationRefusedBeforeEffects {
             throw error
         } catch let error as FileManagerError {
-            throw await mapFileError(error, requestPath)
+            guard let resolvedContext else { throw MCPError.internalError(error.localizedDescription) }
+            throw await resolvedContext.mapFileError(error, requestPath)
         } catch let error as ApplyEditsError {
             throw Self.mapApplyEditsError(error)
+        } catch FileSystemError.fileContentChanged, DomainMutationPhysicalCapabilityError.expectedContentChanged {
+            throw DomainMutationRefusedBeforeEffects(MCPError.internalError(FileSystemError.fileContentChanged.localizedDescription))
         } catch let error as MCPError {
             throw error
         } catch {
@@ -456,7 +189,250 @@ final class MCPApplyEditsToolProvider: MCPAppToolProviding {
         }
     }
 
-    private static func postMutationFreshness(
+    private nonisolated static func edit(
+        _ request: ApplyEditsRequest, operationID: String, in context: ExecutionContext
+    ) async throws -> EditSummary {
+        #if DEBUG
+            let metadata = context.metadata
+        #endif
+        let lookupContext = context.lookup
+        let store = context.store
+        try await context.requireCurrent()
+        if let failure = await MCPMutationRetryableFailure.mutationScopeFailure(for: lookupContext, store: store) {
+            return Self.retryableFailureSummary(request: request, failure: failure)
+        }
+        let exactInput: WorkspaceExactFileInput
+        do {
+            exactInput = try WorkspaceExactFileInput.parse(request.path)
+        } catch let issue as PathResolutionIssue {
+            throw MCPError.invalidParams(PathResolutionIssueRenderer.message(for: issue))
+        }
+        let roots = await store.rootRefs(scope: lookupContext.rootScope)
+        let namespace = lookupContext.exactFileNamespace(storeRoots: roots)
+        let resolution: WorkspaceExactExistingFileResolution
+        do {
+            resolution = try await Self.resolveMutationTargetAfterFreshness(
+                exactInput,
+                namespace: namespace,
+                store: store
+            )
+        } catch is WorkspaceAppliedIngressWaitError {
+            return Self.retryableFailureSummary(
+                request: request,
+                failure: .workspaceFreshnessUnavailable()
+            )
+        }
+        let effectivePath: String
+        let displayPath: String
+        let target: WorkspaceFileEditHost.Target
+        switch resolution {
+        case let .matched(match):
+            effectivePath = match.file.standardizedFullPath
+            displayPath = match.canonicalPath
+            target = .existing(match.file)
+        case let .issue(issue):
+            throw MCPError.invalidParams(PathResolutionIssueRenderer.message(for: issue))
+        case .directory:
+            throw MCPError.invalidParams("'\(request.path)' is a folder; apply_edits requires a file path.")
+        case .claimedMissing, .noCandidate:
+            if MCPApplyEditsMissingTargetPolicy.requiresExistingFile(exactInput, namespace: namespace) {
+                throw MCPError.invalidParams(
+                    "File '\(request.path)' does not exist. Explicit root and resolved display-alias paths identify existing files only."
+                )
+            }
+            effectivePath = lookupContext.translateInputPath(request.path)
+            displayPath = request.path
+            target = .create(path: effectivePath)
+        }
+
+        let mutationRootMappings = await lookupContext.domainMutationPhysicalRootMappings(store: store)
+        let writeReceipt = WorkspaceFileEditHost.WriteReceipt()
+        let host = WorkspaceFileEditHost(
+            store: store,
+            target: target,
+            lookupRootScope: lookupContext.rootScope,
+            selectedPaths: context.selectedPaths,
+            createPathResolutionPolicy: .canonicalAliasFirst,
+            mutationRootMappings: mutationRootMappings,
+            writeReceipt: writeReceipt,
+            originalReadDeadline: MCPDomainMutationCall.current?.preWriteWaitDeadline
+        )
+        let service = ApplyEditsService(engine: .default, host: host)
+
+        try await context.requireCurrent()
+
+        #if DEBUG
+            let probeRequestIdentity = MCPRequestTimelineContext.current
+                ?? MCPApplyEditsRebaseProbeRecorder.latestApplyEditsRequestIdentity(
+                    connectionID: metadata.connectionID
+                )
+            MCPApplyEditsRebaseProbeRecorder.recordApplyEditsInvocation(
+                connectionID: metadata.connectionID,
+                workspaceID: context.workspaceID,
+                tabID: context.tabID,
+                physicalPath: effectivePath,
+                requestIdentity: probeRequestIdentity
+            )
+        #endif
+
+        let approvalScope = context.approvalScope
+
+        var shouldRequireApproval = false
+        if let approvalScope {
+            let autoEditEnabled = await context.approvalStore.autoEditEnabled(for: approvalScope)
+            shouldRequireApproval = !autoEditEnabled
+        }
+
+        if shouldRequireApproval, let approvalScope {
+            try Task.checkCancellation()
+            let previewRequest = ApplyEditsRequest(
+                path: effectivePath,
+                mode: request.mode,
+                verbose: true
+            )
+            let preview = try await service.preview(previewRequest)
+            let previewResult = preview.result
+            if previewResult.editsApplied == 0 {
+                return editSummary(from: previewResult, path: displayPath)
+            }
+            let reviewUnifiedDiff = previewResult.unifiedDiffForToolCard(filePath: displayPath)
+                ?? "No textual diff available for this apply_edits request."
+
+            try await context.requireCurrent()
+            let decision = await context.approvalStore.requestReview(
+                scope: approvalScope,
+                path: displayPath,
+                unifiedDiff: reviewUnifiedDiff,
+                timeoutSeconds: MCPTimeoutPolicy.applyEditsApprovalTimeoutSeconds
+            )
+
+            switch decision {
+            case .accept:
+                try Task.checkCancellation()
+                try await context.requireCurrent()
+                try await EditFlowPerf.measure(
+                    EditFlowPerf.Stage.ApplyEdits.hostWrite,
+                    EditFlowPerf.Dimensions(fileBytes: previewResult.updatedText.utf8.count, appliedCount: previewResult.editsApplied)
+                ) {
+                    try Task.checkCancellation()
+                    if preview.exists {
+                        guard let originalText = preview.originalText else {
+                            throw MCPError.internalError("Existing-file preview did not capture its original content.")
+                        }
+                        try await host.writeTextIfUnchanged(
+                            path: effectivePath,
+                            content: previewResult.updatedText,
+                            expectedOriginalText: originalText
+                        )
+                    } else {
+                        try await host.writeText(
+                            path: effectivePath,
+                            content: previewResult.updatedText,
+                            overwrite: false
+                        )
+                    }
+                }
+                let freshness = await postMutationFreshness(
+                    userPath: effectivePath,
+                    rootScope: lookupContext.rootScope, store: store
+                )
+                let persistedResult = previewResult.withFileMetadata(created: !preview.exists, overwritten: false)
+                let selectionWarning = persistedResult.fileCreated
+                    ? await context.selectCreated(writeReceipt.file)
+                    : nil
+                #if DEBUG
+                    MCPApplyEditsRebaseProbeRecorder.recordApplyEditsOutcome(
+                        connectionID: metadata.connectionID,
+                        workspaceID: context.workspaceID,
+                        tabID: context.tabID,
+                        physicalPath: effectivePath,
+                        requestIdentity: probeRequestIdentity,
+                        editsApplied: persistedResult.editsApplied,
+                        outcome: "success"
+                    )
+                #endif
+                return editSummary(
+                    from: persistedResult,
+                    path: displayPath,
+                    reviewStatus: "accepted",
+                    requiresUserApproval: true,
+                    operationID: operationID,
+                    freshness: freshness,
+                    selectionWarning: selectionWarning
+                )
+            case let .reject(reason):
+                return editSummary(
+                    from: previewResult,
+                    path: displayPath,
+                    statusOverride: "failed",
+                    noteOverride: "Rejected by user: \(reason)",
+                    reviewStatus: "rejected",
+                    rejectionReason: reason,
+                    requiresUserApproval: true
+                )
+            case .timeout:
+                return editSummary(
+                    from: previewResult,
+                    path: displayPath,
+                    statusOverride: "failed",
+                    noteOverride: "Timed out waiting for apply_edits review approval",
+                    reviewStatus: "timeout",
+                    requiresUserApproval: true
+                )
+            case let .cancelled(reason):
+                return editSummary(
+                    from: previewResult,
+                    path: displayPath,
+                    statusOverride: "failed",
+                    noteOverride: "Apply edits review was cancelled: \(reason)",
+                    reviewStatus: "cancelled",
+                    rejectionReason: reason,
+                    requiresUserApproval: true
+                )
+            }
+        }
+
+        let effectiveRequest = ApplyEditsRequest(path: effectivePath, mode: request.mode, verbose: request.verbose)
+        try Task.checkCancellation()
+        try await context.requireCurrent()
+        let result = try await service.run(effectiveRequest)
+        let selectionWarning = result.fileCreated
+            ? await context.selectCreated(writeReceipt.file)
+            : nil
+        let freshness: String?
+        if result.editsApplied > 0 {
+            freshness = await postMutationFreshness(
+                userPath: effectivePath,
+                rootScope: lookupContext.rootScope, store: store
+            )
+        } else {
+            freshness = nil
+            EditFlowPerf.event(
+                EditFlowPerf.Stage.ApplyEdits.flushDeltas,
+                EditFlowPerf.Dimensions(outcome: "skipped", appliedCount: result.editsApplied)
+            )
+        }
+        #if DEBUG
+            MCPApplyEditsRebaseProbeRecorder.recordApplyEditsOutcome(
+                connectionID: metadata.connectionID,
+                workspaceID: context.workspaceID,
+                tabID: context.tabID,
+                physicalPath: effectivePath,
+                requestIdentity: probeRequestIdentity,
+                editsApplied: result.editsApplied,
+                outcome: "success"
+            )
+        #endif
+        return editSummary(
+            from: result,
+            path: displayPath,
+            operationID: result.editsApplied > 0 ? operationID : nil,
+            freshness: freshness,
+            selectionWarning: selectionWarning
+        )
+    }
+
+    private nonisolated static func postMutationFreshness(
         userPath: String,
         rootScope: WorkspaceLookupRootScope, store: WorkspaceFileContextStore
     ) async -> String {
@@ -474,7 +450,7 @@ final class MCPApplyEditsToolProvider: MCPAppToolProviding {
         }
     }
 
-    private static func retryableFailureSummary(
+    private nonisolated static func retryableFailureSummary(
         request: ApplyEditsRequest,
         failure: MCPMutationRetryableFailure
     ) -> EditSummary {
@@ -503,41 +479,7 @@ final class MCPApplyEditsToolProvider: MCPAppToolProviding {
         )
     }
 
-    private static func resolveApplyEditsAgentModeTabID(
-        runPurpose: MCPRunPurpose?,
-        virtualTabID: UUID?,
-        rawTabID: String?,
-        availableTabIDs: Set<UUID>
-    ) throws -> UUID? {
-        guard runPurpose == .agentModeRun else { return virtualTabID }
-
-        let normalizedRawTabID = normalizedTabIDArgument(rawTabID)
-        if let normalizedRawTabID, UUID(uuidString: normalizedRawTabID) == nil {
-            throw MCPError.invalidParams("Invalid _tabID '\(normalizedRawTabID)'. Expected a UUID.")
-        }
-        let explicitTabID = normalizedRawTabID.flatMap(UUID.init(uuidString:))
-
-        let resolvedTabID = virtualTabID ?? explicitTabID
-        guard let resolvedTabID else {
-            throw MCPError.invalidParams(
-                "RepoPrompt could not route this Agent Mode MCP call to the active run. Retry the tool call once. If it fails again, tell the user the RepoPrompt connection failed and ask them to restart this Agent Mode run."
-            )
-        }
-        let sourceDescription = (virtualTabID != nil && resolvedTabID == virtualTabID)
-            ? "bound tab"
-            : "_tabID '\(resolvedTabID.uuidString)'"
-        guard availableTabIDs.contains(resolvedTabID) else {
-            throw MCPError.invalidParams("Tab not found for \(sourceDescription).")
-        }
-        return resolvedTabID
-    }
-
-    private static func normalizedTabIDArgument(_ rawTabID: String?) -> String? {
-        let trimmed = rawTabID?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        return trimmed.isEmpty ? nil : trimmed
-    }
-
-    private static func editSummary(
+    private nonisolated static func editSummary(
         from result: ApplyEditsResult,
         path: String,
         statusOverride: String? = nil,
@@ -574,7 +516,7 @@ final class MCPApplyEditsToolProvider: MCPAppToolProviding {
         )
     }
 
-    private static func mapApplyEditsError(_ error: ApplyEditsError) -> MCPError {
+    private nonisolated static func mapApplyEditsError(_ error: ApplyEditsError) -> MCPError {
         switch error {
         case let .invalidParams(message):
             MCPError.invalidParams(message)

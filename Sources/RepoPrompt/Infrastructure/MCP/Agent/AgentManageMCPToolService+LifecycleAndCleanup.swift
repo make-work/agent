@@ -31,7 +31,7 @@ extension AgentManageMCPToolService {
             availability: targetWindow.apiSettingsViewModel.agentModeAvailabilityContext,
             workspaceID: workspace.id
         )
-        let resolved = resolvedModelAndEffort(agentRaw: selection.agentRaw, modelRaw: selection.modelRaw, args: args)
+        let resolved = Self.resolvedModelAndEffort(agentRaw: selection.agentRaw, modelRaw: selection.modelRaw, args: args)
         // Scope-only: guardrails of every scope the creator belongs to, and auto-join stamping.
         let spawnAdmission = try DelegationSpawnAdmission.admitOrThrow(creatorSessionID: spawnParentSessionID)
         defer { DelegationSpawnAdmission.finish(spawnAdmission) }
@@ -157,19 +157,7 @@ extension AgentManageMCPToolService {
         }
         agentModeVM.mcpAcceptSessionTarget(target)
         let sessionName = targetWindow.workspaceManager.composeTab(with: target.tabID)?.name ?? "Agent Session"
-        return .object(AgentManageSessionSummary.object(
-            sessionID: session.activeAgentSessionID,
-            name: sessionName,
-            lastModified: session.lastActivityAt,
-            itemCount: session.transcriptProjectionCounts.canonicalVisibleRowCount,
-            agentRaw: session.selectedAgent.rawValue,
-            modelRaw: session.selectedModelRaw,
-            stateRaw: session.runState.rawValue,
-            isLive: true,
-            parentSessionID: session.parentSessionID,
-            isMCPOriginated: session.isMCPOriginated,
-            modelParameterSelections: session.acpModelParameterSelections
-        ))
+        return .object(Self.summary(session, id: session.activeAgentSessionID, name: sessionName, parentSessionID: session.parentSessionID))
     }
 
     func executeResumeSession(args: [String: Value]) async throws -> Value {
@@ -189,7 +177,7 @@ extension AgentManageMCPToolService {
             )
         }
         guard let sessionID = try await agentModeVM.mcpResolveSessionID(reference: sessionReference, workspace: workspace) else {
-            throw MCPError.invalidParams("Session '\(sessionReference)' was not found in the active workspace.")
+            throw Self.notFound(sessionReference)
         }
         try await AgentSessionTargetOperationGuard.require(
             operation: .manageResume,
@@ -205,7 +193,7 @@ extension AgentManageMCPToolService {
             availability: targetWindow.apiSettingsViewModel.agentModeAvailabilityContext,
             workspaceID: workspace.id
         )
-        let resolved = resolvedModelAndEffort(agentRaw: selection.agentRaw, modelRaw: selection.modelRaw, args: args)
+        let resolved = Self.resolvedModelAndEffort(agentRaw: selection.agentRaw, modelRaw: selection.modelRaw, args: args)
         let target = try await agentModeVM.mcpResolveOrCreateSessionTarget(
             tabID: nil,
             sessionID: sessionID,
@@ -281,6 +269,8 @@ extension AgentManageMCPToolService {
                     originatingConnectionID: metadata.connectionID,
                     taskLabelKind: selection.taskLabelKind,
                     startPending: false,
+                    // Apps may delete the chats they made. Reopening a user's chat doesn't make it one.
+                    markSessionAsMCPOriginated: false,
                     requireInactiveRunState: hasExplicitConfigurationChange
                 )
                 try agentModeVM.requireCurrentMCPWorkspaceTarget(
@@ -355,19 +345,7 @@ extension AgentManageMCPToolService {
         }
         agentModeVM.mcpAcceptSessionTarget(target)
         let sessionName = targetWindow.workspaceManager.composeTab(with: target.tabID)?.name ?? "Agent Session"
-        return .object(AgentManageSessionSummary.object(
-            sessionID: sessionID,
-            name: sessionName,
-            lastModified: session.lastActivityAt,
-            itemCount: session.transcriptProjectionCounts.canonicalVisibleRowCount,
-            agentRaw: session.selectedAgent.rawValue,
-            modelRaw: session.selectedModelRaw,
-            stateRaw: session.runState.rawValue,
-            isLive: true,
-            parentSessionID: session.parentSessionID,
-            isMCPOriginated: session.isMCPOriginated,
-            modelParameterSelections: session.acpModelParameterSelections
-        ))
+        return .object(Self.summary(session, id: sessionID, name: sessionName, parentSessionID: session.parentSessionID))
     }
 
     func executeStopSession(args: [String: Value]) async throws -> Value {
@@ -394,37 +372,15 @@ extension AgentManageMCPToolService {
                   let command = try? writer.admitCommand().get(),
                   let session = writer.scope.mcp.settledSession(for: command.writer)
             else {
-                throw MCPError.invalidParams("Session '\(sessionReference)' is not currently live and cannot be stopped.")
+                throw Self.notLive(sessionReference)
             }
-            let wasActive = session.runState.isActive
-            if wasActive {
-                await writer.scope.execution?.cancelRun(
-                    tabID: session.tabID,
-                    session: session,
-                    completion: .terminalPublished,
-                    origin: .explicitStop
-                )
-                await Task.yield()
-            }
-            var summary = AgentManageSessionSummary.object(
-                sessionID: rawUUID,
-                name: AgentMCPCanonicalSessionResolver.displayName(for: writer),
-                lastModified: session.lastActivityAt,
-                itemCount: session.transcriptProjectionCounts.canonicalVisibleRowCount,
-                agentRaw: session.selectedAgent.rawValue,
-                modelRaw: session.selectedModelRaw,
-                stateRaw: session.runState.rawValue,
-                isLive: true,
-                modelParameterSelections: session.acpModelParameterSelections
-            )
-            summary["stop_requested"] = .bool(wasActive)
-            return .object(summary)
+            return await Self.stop(writer, session: session)
         }
         guard let workspace = targetWindow.workspaceManager.activeWorkspace else {
             throw MCPError.invalidParams("No active workspace available for agent_manage.stop_session.")
         }
         guard let sessionID = try await agentModeVM.mcpResolveSessionID(reference: sessionReference, workspace: workspace) else {
-            throw MCPError.invalidParams("Session '\(sessionReference)' was not found in the active workspace.")
+            throw Self.notFound(sessionReference)
         }
         try await AgentSessionTargetOperationGuard.require(
             operation: .manageStop,
@@ -436,7 +392,7 @@ extension AgentManageMCPToolService {
         )
 
         guard let session = try agentModeVM.mcpSettledLiveSessionForStop(sessionID: sessionID) else {
-            throw MCPError.invalidParams("Session '\(sessionReference)' is not currently live and cannot be stopped.")
+            throw Self.notLive(sessionReference)
         }
         let wasActive = session.runState.isActive
         if wasActive {
@@ -445,19 +401,7 @@ extension AgentManageMCPToolService {
         }
 
         let tabName = targetWindow.workspaceManager.composeTab(with: session.tabID)?.name ?? "Agent Session"
-        var summary = AgentManageSessionSummary.object(
-            sessionID: sessionID,
-            name: tabName,
-            lastModified: session.lastActivityAt,
-            itemCount: session.transcriptProjectionCounts.canonicalVisibleRowCount,
-            agentRaw: session.selectedAgent.rawValue,
-            modelRaw: session.selectedModelRaw,
-            stateRaw: session.runState.rawValue,
-            isLive: true,
-            modelParameterSelections: session.acpModelParameterSelections
-        )
-        summary["stop_requested"] = .bool(wasActive)
-        return .object(summary)
+        return Self.stopReply(session, id: sessionID, name: tabName, wasActive: wasActive)
     }
 
     func executeCleanupSessions(args: [String: Value]) async throws -> Value {
@@ -468,38 +412,7 @@ extension AgentManageMCPToolService {
         }
         let agentModeVM = targetWindow.agentModeViewModel
 
-        // Require explicit session IDs
-        guard let sessionIDValues = args["session_ids"]?.arrayValue, !sessionIDValues.isEmpty else {
-            throw MCPError.invalidParams("cleanup_sessions requires a non-empty `session_ids` array of session UUIDs to delete.")
-        }
-        guard sessionIDValues.count <= Self.maxCleanupSessionIDs else {
-            throw MCPError.invalidParams(
-                "cleanup_sessions accepts at most \(Self.maxCleanupSessionIDs) session_ids per call; received \(sessionIDValues.count). Split the request into bounded batches."
-            )
-        }
-        var firstIndexBySessionID: [UUID: Int] = [:]
-        var requestedIDs: [UUID] = []
-        requestedIDs.reserveCapacity(sessionIDValues.count)
-        for (index, value) in sessionIDValues.enumerated() {
-            guard let raw = value.stringValue else {
-                throw MCPError.invalidParams(
-                    "cleanup_sessions session_ids[\(index)] must be a UUID string; received a non-string value."
-                )
-            }
-            guard let sessionID = UUID(uuidString: raw) else {
-                let preview = String(raw.prefix(64)).debugDescription + (raw.count > 64 ? "…" : "")
-                throw MCPError.invalidParams(
-                    "cleanup_sessions session_ids[\(index)] has invalid UUID value \(preview)."
-                )
-            }
-            if let firstIndex = firstIndexBySessionID[sessionID] {
-                throw MCPError.invalidParams(
-                    "cleanup_sessions session_ids[\(index)] duplicates UUID \(sessionID.uuidString) from index \(firstIndex)."
-                )
-            }
-            firstIndexBySessionID[sessionID] = index
-            requestedIDs.append(sessionID)
-        }
+        let requestedIDs = try Self.cleanupSessionIDs(args)
 
         // Collection operations authorize every target before any mutation or data return, so a
         // partially applied cleanup can never leak that one of the requested UUIDs exists.
@@ -781,8 +694,9 @@ extension AgentManageMCPToolService {
             // Bracket injectable deletion dependencies too; duplicate commit cannot reopen a tombstone.
             var deletionAttempt: AgentSessionDeletionRegistry.AttemptToken?
             do {
-                let attempt = try await AgentSessionDurableDeletionReporter
-                    .beginDurableDeletion(sessionID: sessionID, origin: deletionOrigin)
+                let isLoaded = try Self.cleanupWriter(sessionID, workspaceID: workspace.id)?.session.hasLoadedPersistedState == true
+                var persistedSession = isLoaded ? nil : try await cleanupDependencies.loadPersistedSession(sessionID, workspace)
+                let attempt = try await Self.beginCleanup(sessionID, in: workspace, saved: persistedSession, origin: deletionOrigin)
                 deletionAttempt = attempt
                 let openTabID = candidate.tabID.flatMap { tabID -> UUID? in
                     guard targetWindow.workspaceManager.activeWorkspace?.id == workspace.id,
@@ -827,7 +741,7 @@ extension AgentManageMCPToolService {
                         debugOpenDeletedCount += 1
                     #endif
                 } else {
-                    let persistedSession = try await cleanupDependencies.loadPersistedSession(sessionID, workspace)
+                    if isLoaded { persistedSession = try await cleanupDependencies.loadPersistedSession(sessionID, workspace) }
                     try cleanupDependencies.checkCancellation()
                     #if DEBUG
                         let deletePersistedStartMS = perfRecorder.timestampMSIfEnabled()
@@ -916,7 +830,7 @@ extension AgentManageMCPToolService {
                     await AgentSessionDurableDeletionReporter.didFailDurableDeletion(deletionAttempt)
                 }
                 skippedSessions.append([
-                    "session_id": .string(sessionID.uuidString), "reason": .string(failure.subreason)
+                    "session_id": .string(sessionID.uuidString), "name": .string(candidate.name), "reason": .string(failure.subreason)
                 ])
             } catch is AgentSessionDestructiveCommitRefused {
                 if !durableDeletionCommitted, let deletionAttempt {
@@ -1031,7 +945,7 @@ extension AgentManageMCPToolService {
                 "cleanup.sessions.execute",
                 startMS: cleanupStartMS,
                 fields: [
-                    "requested": String(sessionIDValues.count),
+                    "requested": String(requestedIDs.count),
                     "validRequested": String(requestedIDs.count),
                     "deleted": String(deletedSessions.count),
                     "skipped": String(skippedSessions.count),
@@ -1091,7 +1005,7 @@ extension AgentManageMCPToolService {
     ) async throws -> HandoffSessionInfo {
         let normalizedReference = reference.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let referenceUUID = UUID(uuidString: normalizedReference) else {
-            throw MCPError.invalidParams("Session '\(reference)' was not found in the active workspace.")
+            throw Self.notFound(reference)
         }
         let manager = targetWindow.workspaceManager
         func currentWriter() throws -> AgentSessionRuntimeStore.Writer? {
@@ -1170,80 +1084,23 @@ extension AgentManageMCPToolService {
         }
 
         guard let persisted = try await AgentSessionDataService.shared.readSavedConversationProjection(id: referenceUUID, for: workspace) else {
-            throw MCPError.invalidParams("Session '\(reference)' was not found in the active workspace.")
+            throw Self.notFound(reference)
         }
         guard try currentWriter() == nil else {
             throw MCPError.invalidParams("The session became live while loading its saved transcript.")
         }
-        let agentKind = persisted.agentKind.flatMap { AgentProviderKind(rawValue: $0) }
-        let agentName = agentKind?.displayName
-            ?? persisted.agentKind?.trimmingCharacters(in: .whitespacesAndNewlines)
-            ?? "Agent"
-        let modelRaw = persisted.agentModel?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let effectiveModelRaw = modelRaw?.isEmpty == false ? modelRaw! : AgentModel.defaultModel.rawValue
-        let modelName: String = {
-            guard let agentKind else { return modelRaw?.isEmpty == false ? modelRaw! : "unknown model" }
-            return agentModeVM.modelDisplayName(
-                rawModel: effectiveModelRaw,
-                agentKind: agentKind
-            )
-        }()
-        let sourceTabName = persisted.composeTabID.flatMap { manager.modelRoutingTab(workspaceID: workspace.id, tabID: $0)?.name }
-            ?? persisted.name
-        return HandoffSessionInfo(
-            sessionID: persisted.id,
-            parentSessionID: persisted.parentSessionID,
-            name: persisted.name,
-            transcript: persisted.transcript ?? .empty,
-            sourceTabID: nil,
-            sourceTabName: sourceTabName,
-            sourceAgentName: agentName,
-            sourceModelName: modelName,
-            isLive: false
-        )
-    }
-
-    func parseBool(_ value: Value?, name: String, defaultValue: Bool) throws -> Bool {
-        guard let value else { return defaultValue }
-        guard let parsed = AgentMCPToolHelpers.parseBool(value) else {
-            throw MCPError.invalidParams("\(name) must be a boolean value.")
-        }
-        return parsed
-    }
-
-    static func clampedInt(
-        _ value: Value?,
-        name: String,
-        defaultValue: Int,
-        minValue: Int,
-        maxValue: Int
-    ) throws -> Int {
-        guard let value else { return defaultValue }
-        let parsed: Int? = switch value {
-        case let .int(intValue):
-            intValue
-        case let .double(doubleValue):
-            // Reached before target authorization, so a bad literal from any caller must clamp
-            // rather than trap: out-of-`Int`-range JSON numerals decode as `.double`.
-            AgentMCPToolHelpers.saturatingInt(fromDouble: doubleValue)
-        case let .string(stringValue):
-            Int(stringValue.trimmingCharacters(in: .whitespacesAndNewlines))
-        default:
-            nil
-        }
-        guard let parsed else {
-            throw MCPError.invalidParams("\(name) must be an integer.")
-        }
-        return min(max(parsed, minValue), maxValue)
+        return Self.savedChat(
+            persisted, tabName: persisted.composeTabID.flatMap { manager.modelRoutingTab(workspaceID: workspace.id, tabID: $0)?.name }
+        ) { agentModeVM.modelDisplayName(rawModel: $0, agentKind: $1) }
     }
 
     /// Resolves agent, model, and reasoning effort from pre-resolved selection + raw args.
-    func resolvedModelAndEffort(
+    static func resolvedModelAndEffort(
         agentRaw: String?,
         modelRaw: String?,
         args: [String: Value]
     ) -> (agent: String?, model: String?, effort: String?) {
-        let explicitEffort = normalizedString(args["reasoning_effort"])
+        let explicitEffort = AgentMCPToolHelpers.normalizedString(args["reasoning_effort"])
         if let explicitEffort {
             return (agentRaw, modelRaw, explicitEffort)
         }

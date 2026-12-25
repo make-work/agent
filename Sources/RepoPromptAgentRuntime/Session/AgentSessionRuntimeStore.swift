@@ -1,4 +1,5 @@
 import Foundation
+import os
 import RepoPromptDomainRuntime
 import RepoPromptInstrumentation
 
@@ -262,6 +263,7 @@ package final class AgentSessionRuntimeStore {
     // Only index membership. The installed session remains the sole source of run state.
     private var scopeIDsBySessionID: [UUID: Set<UUID>] = [:]
     var writerChanges = WriterChanges()
+    nonisolated let checkouts = OSAllocatedUnfairLock(initialState: [UUID: AgentSessionCheckout]())
 
     /// Only outstanding startup projections, keyed like writer invalidation. Withdraw synchronously,
     /// before the coalesced presentation signal, including when another scope claims this ID.
@@ -565,6 +567,7 @@ package final class AgentSessionRuntimeStore {
             session.withdrawStartupCatalog?()
             session.withdrawStartupCatalog = nil
             session.writerRunStateDidChange = nil
+            session.checkoutDidChange = nil
             session.persistentSessionBindingDidChange = nil
             session.permissionProfileDidChange = nil
             session.workspaceAdoptionPending = { false }
@@ -589,6 +592,10 @@ package final class AgentSessionRuntimeStore {
         session.writerRunStateDidChange = { [weak self, weak session] in
             guard let id = session?.activeAgentSessionID else { return }
             self?.invalidateWriterRunState(sessionID: id)
+        }
+        session.checkoutDidChange = { [weak self, weak session] in
+            guard let id = session?.activeAgentSessionID else { return }
+            self?.publishCheckout(of: id)
         }
         session.persistentSessionBindingDidChange = { [weak self, weak session] discardedRecovery in
             guard let self, let session else { return }

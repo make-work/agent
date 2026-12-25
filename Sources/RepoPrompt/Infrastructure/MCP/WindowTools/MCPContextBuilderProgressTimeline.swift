@@ -10,7 +10,6 @@ enum ContextBuilderMCPProgressPhase: String, CaseIterable {
     case providerStreamActive = "provider_stream_active"
     case routingTimeoutBeforeConnection = "routing_timeout_before_connection"
     case routingTimeoutAfterConnection = "routing_timeout_after_connection"
-    case readFileAutoSelectionFinish = "read_file_auto_selection_finish"
     case tabContextCommit = "tab_context_commit"
     case statePersistence = "state_persistence"
     case childConnectionTermination = "child_connection_termination"
@@ -38,7 +37,6 @@ enum ContextBuilderMCPProgressPhase: String, CaseIterable {
              .routingTimeoutBeforeConnection,
              .routingTimeoutAfterConnection,
              .childConnectionTermination,
-             .readFileAutoSelectionFinish,
              .tabContextCommit,
              .statePersistence,
              .childConnectionTerminationJoin,
@@ -80,8 +78,6 @@ enum ContextBuilderMCPProgressPhase: String, CaseIterable {
             "routing timeout after child connection observation"
         case .childConnectionTermination:
             "child MCP connection termination request"
-        case .readFileAutoSelectionFinish:
-            "read-file auto-selection finish"
         case .tabContextCommit:
             "tab-context commit"
         case .statePersistence:
@@ -127,8 +123,6 @@ enum ContextBuilderMCPProgressPhase: String, CaseIterable {
             nil
         case .childConnectionTermination:
             1
-        case .readFileAutoSelectionFinish:
-            30
         case .tabContextCommit:
             15
         case .statePersistence:

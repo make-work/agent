@@ -753,6 +753,75 @@ final class MCPWorkspaceScopedCursorModelParameterTests: XCTestCase {
         XCTAssertEqual(session.acpModelParameterSelections.map(\.valueRaw), ["medium"])
     }
 
+    /// Apps may delete the chats they made, but not a user's chat they only went on with.
+    func testGoingOnWithAUsersChatDoesNotLetAnAppDeleteIt() async throws {
+        for operation in ["resume_session", "start"] {
+            let fixture = try makeFixture()
+            defer { fixture.cleanup() }
+            let window = try await makeWindow(name: "Going on with a user's chat", root: fixture.root)
+            defer { WindowStatesManager.shared.unregisterWindowState(window) }
+            let viewModel = window.agentModeViewModel
+            let service = makeManageService(window: window)
+            let created = try await service.execute(args: ["op": .string("create_session"), "model_id": .string(cursorModelID)])
+            let sessionID = try XCTUnwrap(created.objectValue?["session_id"]?.stringValue.flatMap(UUID.init(uuidString:)))
+            let target = try await viewModel.mcpResolveOrCreateSessionTarget(
+                tabID: nil, sessionID: sessionID, createIfNeeded: false, sessionName: nil
+            )
+            let session = try XCTUnwrap(viewModel.session(for: target.tabID, createIfNeeded: false))
+            XCTAssertTrue(session.isMCPOriginated)
+            await viewModel.mcpDeactivateControlContext(sessionID: sessionID, cleanupSessionStore: true)
+            session.isMCPOriginated = false
+
+            if operation == "start" {
+                _ = try? await AgentExternalMCPRunStarter.startPreservingCallerBinding(
+                    target: target, message: "Go on", metadata: .init(connectionID: UUID(), clientName: "app", windowID: window.windowID),
+                    agentModeVM: viewModel, agentRaw: nil, modelRaw: nil,
+                    dispatchInstruction: { _, _, _, _, _ in
+                        XCTAssertNotNil(session.mcpControlContext)
+                        XCTAssertFalse(session.isMCPOriginated)
+                        throw MCPError.internalError("Nothing is sent in this test.")
+                    }
+                )
+            } else {
+                _ = try await service.execute(args: ["op": .string(operation), "session_id": .string(sessionID.uuidString)])
+                XCTAssertNotNil(session.mcpControlContext)
+            }
+            await viewModel.mcpDeactivateControlContext(sessionID: sessionID, cleanupSessionStore: true)
+            let reply = try await service.execute(args: [
+                "op": .string("cleanup_sessions"), "session_ids": .array([.string(sessionID.uuidString)])
+            ])
+            let kept = reply.objectValue?["skipped_sessions"]?.arrayValue?.first?.objectValue
+            XCTAssertEqual(kept?["reason"], .string("not_mcp_originated"), "\(operation): \(reply)")
+            XCTAssertTrue(viewModel.session(for: target.tabID, createIfNeeded: false) === session)
+        }
+    }
+
+    func testAFinishedChatWithADraftIsNotDeleted() async throws {
+        let fixture = try makeFixture()
+        defer { fixture.cleanup() }
+        let window = try await makeWindow(name: "Draft in a finished chat", root: fixture.root)
+        defer { WindowStatesManager.shared.unregisterWindowState(window) }
+        let viewModel = window.agentModeViewModel
+        let service = makeManageService(window: window)
+        let created = try await service.execute(args: ["op": .string("create_session"), "model_id": .string(cursorModelID)])
+        let sessionID = try XCTUnwrap(created.objectValue?["session_id"]?.stringValue.flatMap(UUID.init(uuidString:)))
+        let target = try await viewModel.mcpResolveOrCreateSessionTarget(
+            tabID: nil, sessionID: sessionID, createIfNeeded: false, sessionName: nil
+        )
+        let session = try XCTUnwrap(viewModel.session(for: target.tabID, createIfNeeded: false))
+        await viewModel.mcpDeactivateControlContext(sessionID: sessionID, cleanupSessionStore: true)
+        session.draftText = "Not sent yet"
+
+        let reply = try await service.execute(args: [
+            "op": .string("cleanup_sessions"), "session_ids": .array([.string(sessionID.uuidString)])
+        ])
+        let kept = reply.objectValue?["skipped_sessions"]?.arrayValue?.first?.objectValue
+        XCTAssertEqual(kept?["reason"], .string("unsent_input"), "\(reply)")
+        XCTAssertNotNil(kept?["name"]?.stringValue)
+        XCTAssertTrue(viewModel.session(for: target.tabID, createIfNeeded: false) === session)
+        XCTAssertEqual(session.draftText, "Not sent yet")
+    }
+
     func testOwnedDeactivationCannotRemoveSuccessorActivation() async throws {
         let fixture = try makeFixture()
         defer { fixture.cleanup() }

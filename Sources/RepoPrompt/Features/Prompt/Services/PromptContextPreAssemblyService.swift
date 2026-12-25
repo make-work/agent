@@ -18,6 +18,7 @@ struct PromptContextPreAssemblyRequest {
     let onlyIncludeRootsWithSelectedFiles: Bool
     let includeFileTreeLegend: Bool
     let entryResolutionProfile: PathLocateProfile
+    let contentPolicy: PromptContextAccountingContentPolicy
     let selectedGitDiffFolderPolicy: SelectedGitDiffFolderPolicy
     let selectedGitDiffLookupProfile: PathLocateProfile
     /// Compatibility input retained for callers that previously requested hidden local-definition discovery.
@@ -38,6 +39,7 @@ struct PromptContextPreAssemblyRequest {
         onlyIncludeRootsWithSelectedFiles: Bool,
         includeFileTreeLegend: Bool = true,
         entryResolutionProfile: PathLocateProfile = .uiAssisted,
+        contentPolicy: PromptContextAccountingContentPolicy = .loadContent,
         selectedGitDiffFolderPolicy: SelectedGitDiffFolderPolicy,
         selectedGitDiffLookupProfile: PathLocateProfile? = nil,
         includeLocalDefinitionsInFileTree: Bool = false,
@@ -56,6 +58,7 @@ struct PromptContextPreAssemblyRequest {
         self.onlyIncludeRootsWithSelectedFiles = onlyIncludeRootsWithSelectedFiles
         self.includeFileTreeLegend = includeFileTreeLegend
         self.entryResolutionProfile = entryResolutionProfile
+        self.contentPolicy = contentPolicy
         self.selectedGitDiffFolderPolicy = selectedGitDiffFolderPolicy
         self.selectedGitDiffLookupProfile = selectedGitDiffLookupProfile ?? entryResolutionProfile
         self.includeLocalDefinitionsInFileTree = includeLocalDefinitionsInFileTree
@@ -104,12 +107,12 @@ struct PromptContextPreAssemblyResult {
     let roots: [WorkspaceRootRef]
     let logicalRootDisplayNamesByRootID: [UUID: String]
 
-    func displayPath(for entry: ResolvedPromptFileEntry) -> String? {
+    func displayPath(for entry: ResolvedPromptFileEntry, display: FilePathDisplay? = nil) -> String? {
         lookupContext.logicalDisplayPath(
             for: entry.file,
             roots: roots,
             rootDisplayNamesByRootID: logicalRootDisplayNamesByRootID,
-            display: filePathDisplay
+            display: display ?? filePathDisplay
         )
     }
 }
@@ -258,7 +261,8 @@ enum PromptContextPreAssemblyService {
             selection: prepared.ordinarySelection,
             store: request.store,
             rootScope: prepared.ordinaryRootScope,
-            profile: request.entryResolutionProfile
+            profile: request.entryResolutionProfile,
+            contentPolicy: request.contentPolicy
         )
         let fileTreeContent = await resolveFileTreeContent(
             request: request,

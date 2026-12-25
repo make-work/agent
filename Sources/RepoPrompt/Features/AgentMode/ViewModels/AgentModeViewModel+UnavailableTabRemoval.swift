@@ -152,7 +152,7 @@ extension AgentModeViewModel {
               let binding = session.persistentSessionBindingIdentity,
               !OracleBackgroundInvocationRegistry.shared.hasLiveOwner(.init(workspaceID: workspace.id, binding: binding)),
               !session.isDirty, session.items.isEmpty, session.transcript.turns.isEmpty,
-              session.draftText.isEmpty, tabDraftText[tabID, default: ""].isEmpty,
+              session.draftText.isEmpty, tabDraftText[tabID]?.isEmpty != false,
               draftRestorationLedger.tabs[tabID]?.pendingFragments.isEmpty != false,
               session.pendingFileAttachments.isEmpty, session.pendingTaggedFileAttachments.isEmpty,
               session.attachmentsPendingProviderConsumptionCleanup.isEmpty, session.attachmentTurnState == .idle,

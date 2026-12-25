@@ -69,10 +69,7 @@ enum WindowStateCompositionFactory {
             throw AgentHostWorkspaceResources.Failure.authorityUnavailable
         }
         let route = leases.route
-        let authority = DomainWorkspaceAuthorityClient(
-            store: runtime.workspaceStore, windowID: route.identity.routeID,
-            metadataPathPolicy: runtime.configuration.metadataPathPolicy
-        )
+        let authority = route.workspaceAuthority
         let paths = AgentSessionRuntimeHost.makeSessionWorkspaceProviders {
             StandardizedPath.canonicalWorkspaceRootPaths(
                 workspace.isSystemWorkspace ? [] : workspace.repoPaths
@@ -380,8 +377,7 @@ enum WindowStateCompositionFactory {
             routeResources: routeResources,
             domainWorkspaceAuthorityClient: domainWorkspaceClient,
             domainReadSideEffectCoordinator: domainRuntime?.readSideEffectCoordinator,
-            domainReadRuntimeIdentity: domainRuntime?.identity,
-            applyEditsApprovalStore: applyEditsApprovalStore
+            domainReadRuntimeIdentity: domainRuntime?.identity
         )
         let closeCoordinator = WindowCloseCoordinator()
 

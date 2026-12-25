@@ -311,6 +311,10 @@ import XCTest
                     _ = await coordinator.persistSelection(
                         foregroundSelection, for: foregroundIdentity, source: .mcpTabContext
                     )
+                    try await AsyncTestWait.waitUntil("the window shows the foreground selection") {
+                        let mirror = coordinator.selectionMirrorDebugSnapshot()
+                        return mirror.activePhysicalWorkerCount == 0 && mirror.pendingDemandCount == 0
+                    }
                     let foregroundUIPaths = Set(context.window.workspaceFilesViewModel.selectedFiles.map(\.fullPath))
 
                     var latest = try XCTUnwrap(manager.composeTab(for: identity))
@@ -384,10 +388,8 @@ import XCTest
                     let metadata = MCPServerViewModel.RequestMetadata(
                         connectionID: caller.connectionID, clientName: nil, windowID: context.window.windowID
                     )
-                    let (resolved, lookup) = try await server.resolveMutationFileToolContext(
-                        route: server.routeResources,
-                        from: metadata,
-                        toolName: MCPWindowToolName.fileActions
+                    let files = try await server.tabFiles(
+                        route: server.routeResources, metadata: metadata, toolName: MCPWindowToolName.fileActions
                     )
                     let createdPath = context.rootURL.appendingPathComponent("CreatedBeforeRebind.swift")
                     _ = try await context.window.workspaceFileContextStore.createFile(
@@ -396,7 +398,7 @@ import XCTest
                         content: "let durable = true\n"
                     )
                     let record = await context.window.workspaceFileContextStore.lookupFiles(
-                        atPaths: [createdPath.path], rootScope: lookup.rootScope
+                        atPaths: [createdPath.path], rootScope: files.lookup.rootScope
                     )[createdPath.path]
                     let file = try XCTUnwrap(record)
                     let createdTab = await context.window.promptManager.createBackgroundComposeTab(
@@ -420,13 +422,7 @@ import XCTest
                     )
                     let originalSelection = try XCTUnwrap(manager.composeTab(for: originalIdentity)).selection
                     let replacementSelection = try XCTUnwrap(manager.composeTab(for: replacementIdentity)).selection
-                    let warning = await server.selectCreatedFile(
-                        route: server.routeResources,
-                        file,
-                        resolvedContext: resolved,
-                        metadata: metadata,
-                        lookupContext: lookup
-                    )
+                    let warning = await files.selectCreated(file)
                     XCTAssertTrue(try XCTUnwrap(warning).contains("selection was not confirmed"))
                     XCTAssertEqual(try String(contentsOf: createdPath, encoding: .utf8), "let durable = true\n")
                     XCTAssertEqual(try XCTUnwrap(manager.composeTab(for: originalIdentity)).selection, originalSelection)
@@ -444,7 +440,7 @@ import XCTest
             }
         }
 
-        func testBackgroundReadSelectionDoesNotBlockLaterDrainsOrChangeForegroundSelection() async throws {
+        func testReadSelectsBeforeItsReplyWithoutChangingForegroundSelection() async throws {
             try await MCPSharedServerTestLease.shared.withLease { lease in
                 let fixture = try await PersistentMCPTestFixture.make(
                     lease: lease,
@@ -454,7 +450,11 @@ import XCTest
                 let server = context.window.mcpServer
                 let manager = context.window.workspaceManager
                 var endpoint: PersistentMCPTestEndpoint?
+                let secondURL = context.rootURL.appendingPathComponent("ReadThenAdded.swift")
                 do {
+                    _ = try await context.window.workspaceFileContextStore.createFile(
+                        rootID: context.rootID, relativePath: secondURL.lastPathComponent, content: "let second = 2\n"
+                    )
                     try await fixture.registerDomainWorkspace(context)
                     try await Self.activateWorkspace(context)
                     let caller = try await Self.makeBoundEndpoint(label: "background-reader", fixture: fixture)
@@ -471,18 +471,19 @@ import XCTest
                         arguments: ["path": context.fileURL.path]
                     )
                     XCTAssertFalse(read.rawJSON.contains("\"isError\":true"), read.rawJSON)
-                    let metadata = MCPServerViewModel.RequestMetadata(
-                        connectionID: caller.connectionID, clientName: nil, windowID: context.window.windowID
-                    )
-                    let firstDrain = try await server.drainReadFileAutoSelection(route: server.routeResources, metadata: metadata, requirement: .mirroredSelectionAndMetrics)
-                    XCTAssertEqual(firstDrain, .completed)
                     let identity = WorkspaceSelectionIdentity(workspaceID: context.workspaceID, tabID: context.tabID)
-                    XCTAssertTrue(try XCTUnwrap(manager.composeTab(for: identity)).selection.selectedPaths.contains(context.fileURL.path))
+                    XCTAssertEqual(try XCTUnwrap(manager.composeTab(for: identity)).selection.selectedPaths, [context.fileURL.path])
                     let add = try await caller.callTool(
                         name: MCPWindowToolName.manageSelection,
-                        arguments: ["op": "add", "paths": [context.fileURL.path]]
+                        arguments: ["op": "add", "paths": [secondURL.path], "view": "files"]
                     )
                     XCTAssertFalse(add.rawJSON.contains("\"isError\":true"), add.rawJSON)
+                    let selected = Set([context.fileURL.path, secondURL.path])
+                    XCTAssertEqual(try Set(XCTUnwrap(manager.composeTab(for: identity)).selection.selectedPaths), selected)
+                    XCTAssertEqual(
+                        try Set(XCTUnwrap(server.runRouteBindings.tabContextByConnectionID[caller.connectionID]).selection.selectedPaths),
+                        selected
+                    )
                     XCTAssertEqual(manager.activeWorkspace?.activeComposeTabID, foreground.id)
                     XCTAssertEqual(Set(context.window.workspaceFilesViewModel.selectedFiles.map(\.fullPath)), foregroundSelection)
 
@@ -494,109 +495,6 @@ import XCTest
                     try await fixture.assertCleanedUp()
                 } catch {
                     if let endpoint { await Self.cleanupEndpoint(endpoint, manager: fixture.networkManager) }
-                    await fixture.cleanup()
-                    throw error
-                }
-            }
-        }
-
-        func testParkedMirrorConnectionRemovalPreservesSameWindowOwnerAndSelectionMutations() async throws {
-            try await MCPSharedServerTestLease.shared.withLease { lease in
-                let fixture = try await PersistentMCPTestFixture.make(
-                    lease: lease,
-                    domainRuntime: AppDomainRuntimeComposition.shared.runtime
-                )
-                let manager = fixture.networkManager
-                let server = fixture.contextA.window.mcpServer
-                let mirrorGate = MCPExecutionIgnoringCancellationGate()
-                let secondRelativePath = "Sources/RecoverySurvivor.swift"
-                let secondURL = fixture.contextA.rootURL.appendingPathComponent(secondRelativePath)
-                var removedEndpoint: PersistentMCPTestEndpoint?
-                var survivorEndpoint: PersistentMCPTestEndpoint?
-                var firstReadTask: Task<PersistentMCPTestRPCResponse, Error>?
-
-                _ = try await fixture.contextA.window.workspaceFileContextStore.createFile(
-                    rootID: fixture.contextA.rootID,
-                    relativePath: secondRelativePath,
-                    content: SwiftFixtureSource.emptyStruct("RecoverySurvivor")
-                )
-                do {
-                    try await fixture.registerDomainWorkspace(fixture.contextA)
-                    try await Self.activateWorkspace(fixture.contextA)
-                    let first = try await Self.makeBoundEndpoint(
-                        label: "parked-owner",
-                        fixture: fixture
-                    )
-                    removedEndpoint = first
-                    let survivor = try await Self.makeBoundEndpoint(
-                        label: "surviving-owner",
-                        fixture: fixture
-                    )
-                    survivorEndpoint = survivor
-
-                    _ = try await survivor.callTool(
-                        name: MCPWindowToolName.manageSelection,
-                        arguments: ["op": "clear"]
-                    )
-                    server.setReadFileAutoSelectionMirrorGateForTesting {
-                        await mirrorGate.enterAndWait()
-                    }
-                    let activeFirstReadTask = Task {
-                        try await first.callTool(
-                            name: MCPWindowToolName.readFile,
-                            arguments: ["path": fixture.contextA.fileURL.path]
-                        )
-                    }
-                    firstReadTask = activeFirstReadTask
-                    try await mirrorGate.waitUntilEntered(count: 1)
-
-                    let removalTask = Task {
-                        await manager.removeConnection(first.connectionID)
-                    }
-                    await mirrorGate.release()
-                    await removalTask.value
-                    _ = try? await activeFirstReadTask.value
-                    firstReadTask = nil
-                    removedEndpoint = nil
-                    XCTAssertNil(server.runRouteBindings.tabContextByConnectionID[first.connectionID])
-                    XCTAssertEqual(
-                        server.runRouteBindings.tabContextByConnectionID[survivor.connectionID]?.tabID,
-                        fixture.contextA.tabID
-                    )
-
-                    server.setReadFileAutoSelectionMirrorGateForTesting(nil)
-                    let add = try await survivor.callTool(
-                        name: MCPWindowToolName.manageSelection,
-                        arguments: [
-                            "op": "add",
-                            "paths": [secondURL.path],
-                            "view": "files"
-                        ]
-                    )
-                    XCTAssertFalse(add.rawJSON.contains("\"isError\":true"), add.rawJSON)
-                    let get = try await survivor.callTool(
-                        name: MCPWindowToolName.manageSelection,
-                        arguments: ["op": "get", "view": "files"]
-                    )
-                    let text = try Self.toolResultText(get)
-                    XCTAssertTrue(text.contains(fixture.contextA.fileURL.lastPathComponent), text)
-                    XCTAssertTrue(text.contains(secondURL.lastPathComponent), text)
-                    XCTAssertEqual(
-                        Set(server.runRouteBindings.tabContextByConnectionID[survivor.connectionID]?.selection.selectedPaths ?? []),
-                        Set([fixture.contextA.fileURL.path, secondURL.path])
-                    )
-
-                    await Self.cleanupEndpoint(survivor, manager: manager)
-                    survivorEndpoint = nil
-                    await fixture.cleanup()
-                    try await fixture.assertCleanedUp()
-                } catch {
-                    firstReadTask?.cancel()
-                    await mirrorGate.release()
-                    server.setReadFileAutoSelectionMirrorGateForTesting(nil)
-                    if let firstReadTask { _ = try? await firstReadTask.value }
-                    if let removedEndpoint { await Self.cleanupEndpoint(removedEndpoint, manager: manager) }
-                    if let survivorEndpoint { await Self.cleanupEndpoint(survivorEndpoint, manager: manager) }
                     await fixture.cleanup()
                     throw error
                 }

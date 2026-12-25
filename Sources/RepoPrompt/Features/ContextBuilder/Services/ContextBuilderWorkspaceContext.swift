@@ -347,7 +347,7 @@ struct ContextBuilderWorkspaceContext {
             frozenLookupContext: lookupContext,
             contextBuilderReviewTargetResolution: reviewTargetResolution,
             explicitlyBound: source.explicitlyBound,
-            readFileAutoSelectionGeneration: source.readFileAutoSelectionGeneration
+            bindingGeneration: source.bindingGeneration
         )
     }
 }

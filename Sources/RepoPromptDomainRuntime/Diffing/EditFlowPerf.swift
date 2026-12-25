@@ -583,12 +583,6 @@ package enum EditFlowPerf {
             package static let workspaceReadinessValidationGate: StaticString = "EditFlow.Search.WorkspaceReadinessValidationGate"
             package static let providerAutoSelection: StaticString = "EditFlow.Search.ProviderAutoSelection"
             package static let providerValueEncoding: StaticString = "EditFlow.Search.ProviderValueEncoding"
-
-            package enum AutoSelect {
-                package static let shapeEligibility: StaticString = "EditFlow.Search.AutoSelect.ShapeEligibility"
-                package static let agentEligibility: StaticString = "EditFlow.Search.AutoSelect.AgentEligibility"
-                package static let mutation: StaticString = "EditFlow.Search.AutoSelect.Mutation"
-            }
         }
 
         package enum ReadFile {
@@ -617,30 +611,8 @@ package enum EditFlowPerf {
             package static let buildSlice: StaticString = "EditFlow.ReadFile.BuildSlice"
 
             package enum AutoSelect {
-                package static let total: StaticString = "EditFlow.ReadFile.AutoSelect.Total"
-                package static let eligibilityResolution: StaticString = "EditFlow.ReadFile.AutoSelect.EligibilityResolution"
-                package static let selectionProjection: StaticString = "EditFlow.ReadFile.AutoSelect.SelectionProjection"
-                package static let fullFlowTotal: StaticString = "EditFlow.ReadFile.AutoSelect.FullFlowTotal"
-                package static let fullRequestMetadata: StaticString = "EditFlow.ReadFile.AutoSelect.FullRequestMetadata"
-                package static let fullLookupContext: StaticString = "EditFlow.ReadFile.AutoSelect.FullLookupContext"
-                package static let fullSnapshotResolution: StaticString = "EditFlow.ReadFile.AutoSelect.FullSnapshotResolution"
-                package static let structuralAddTotal: StaticString = "EditFlow.ReadFile.AutoSelect.StructuralAddTotal"
                 package static let candidateResolutionTotal: StaticString = "EditFlow.ReadFile.AutoSelect.CandidateResolutionTotal"
                 package static let structuralMerge: StaticString = "EditFlow.ReadFile.AutoSelect.StructuralMerge"
-                package static let autoCodemapRecomputeTotal: StaticString = "EditFlow.ReadFile.AutoSelect.AutoCodemapRecomputeTotal"
-                package static let selectedFileLookup: StaticString = "EditFlow.ReadFile.AutoSelect.SelectedFileLookup"
-                package static let fullSliceClearing: StaticString = "EditFlow.ReadFile.AutoSelect.FullSliceClearing"
-                package static let finalSelectionEquality: StaticString = "EditFlow.ReadFile.AutoSelect.FinalSelectionEquality"
-                package static let persistence: StaticString = "EditFlow.ReadFile.AutoSelect.Persistence"
-                package static let responseEnqueue: StaticString = "EditFlow.ReadFile.AutoSelect.ResponseEnqueue"
-                package static let canonicalQueueWait: StaticString = "EditFlow.ReadFile.AutoSelect.CanonicalQueueWait"
-                package static let canonicalMutation: StaticString = "EditFlow.ReadFile.AutoSelect.CanonicalMutation"
-                package static let canonicalStoredCommit: StaticString = "EditFlow.ReadFile.AutoSelect.CanonicalStoredCommit"
-                package static let mirrorEnqueue: StaticString = "EditFlow.ReadFile.AutoSelect.MirrorEnqueue"
-                package static let mirrorQueueWait: StaticString = "EditFlow.ReadFile.AutoSelect.MirrorQueueWait"
-                package static let mirrorApply: StaticString = "EditFlow.ReadFile.AutoSelect.MirrorApply"
-                package static let drainWait: StaticString = "EditFlow.ReadFile.AutoSelect.DrainWait"
-                package static let sliceFlowTotal: StaticString = "EditFlow.ReadFile.AutoSelect.SliceFlowTotal"
             }
         }
 
@@ -735,12 +707,10 @@ package enum EditFlowPerf {
             package static let preflushBegan: StaticString = "MCP.RunTool.PreflushBegan"
             package static let preflushEnded: StaticString = "MCP.RunTool.PreflushEnded"
             package static let registrationScheduled: StaticString = "MCP.RunTool.RegistrationScheduled"
-            package static let registrationMainActorEntered: StaticString = "MCP.RunTool.RegistrationMainActorEntered"
             package static let registrationEnded: StaticString = "MCP.RunTool.RegistrationEnded"
             package static let providerBegan: StaticString = "MCP.RunTool.ProviderBegan"
             package static let providerEnded: StaticString = "MCP.RunTool.ProviderEnded"
             package static let cleanupScheduled: StaticString = "MCP.RunTool.CleanupScheduled"
-            package static let cleanupMainActorEntered: StaticString = "MCP.RunTool.CleanupMainActorEntered"
             package static let unregister: StaticString = "MCP.RunTool.Unregister"
             package static let idleWaitersResumed: StaticString = "MCP.RunTool.IdleWaitersResumed"
             package static let cleanupEnded: StaticString = "MCP.RunTool.CleanupEnded"
@@ -819,19 +789,6 @@ package enum EditFlowPerf {
             package static let codemapInvalidationStage: StaticString = "WorkspaceIngress.CodemapInvalidationStage"
             package static let rootFlushBegan: StaticString = "WorkspaceIngress.RootFlushBegan"
             package static let rootFlushEnded: StaticString = "WorkspaceIngress.RootFlushEnded"
-        }
-
-        package enum ReadFileAutoSelect {
-            package static let enqueueAccepted: StaticString = "ReadFile.AutoSelect.EnqueueAccepted"
-            package static let enqueueCoalesced: StaticString = "ReadFile.AutoSelect.EnqueueCoalesced"
-            package static let canonicalApplyBegan: StaticString = "ReadFile.AutoSelect.CanonicalApplyBegan"
-            package static let canonicalApplyEnded: StaticString = "ReadFile.AutoSelect.CanonicalApplyEnded"
-            package static let mirrorScheduled: StaticString = "ReadFile.AutoSelect.MirrorScheduled"
-            package static let mirrorCoalesced: StaticString = "ReadFile.AutoSelect.MirrorCoalesced"
-            package static let mirrorApplyBegan: StaticString = "ReadFile.AutoSelect.MirrorApplyBegan"
-            package static let mirrorApplyEnded: StaticString = "ReadFile.AutoSelect.MirrorApplyEnded"
-            package static let drainBegan: StaticString = "ReadFile.AutoSelect.DrainBegan"
-            package static let drainEnded: StaticString = "ReadFile.AutoSelect.DrainEnded"
         }
 
         package enum WorkspaceDurability {

@@ -196,56 +196,17 @@ extension MCPServerViewModel {
     }
 
     @MainActor
-    func readFileAutoSelectionContextKey(
-        connectionID: UUID,
-        context: MCPTabContextSnapshot
-    ) -> MCPReadFileAutoSelectionCoordinator.ContextKey {
-        MCPReadFileAutoSelectionCoordinator.ContextKey(
-            windowID: context.windowID,
-            workspaceID: context.workspaceID,
-            tabID: context.tabID,
-            route: .bound(connectionID: connectionID, runID: context.runID),
-            bindingGeneration: context.readFileAutoSelectionGeneration,
-            routeOwnerIdentity: context.routeOwnerIdentity
-        )
-    }
-
-    @MainActor
-    func activateReadFileAutoSelection(route routeResources: MCPHostRouteResources, _ context: inout MCPTabContextSnapshot) {
-        routeResources.runRouteBindings.nextReadFileAutoSelectionBindingGeneration &+= 1
-        context.readFileAutoSelectionGeneration = routeResources.runRouteBindings.nextReadFileAutoSelectionBindingGeneration
+    func stampBinding(route routeResources: MCPHostRouteResources, _ context: inout MCPTabContextSnapshot) {
+        context.bindingGeneration = routeResources.runRouteBindings.takeBindingGeneration()
         context.routeOwnerIdentity = routeResources.identity.kind == .independent ? ObjectIdentifier(routeResources) : nil
     }
 
     @MainActor
-    func invalidateReadFileAutoSelection(route routeResources: MCPHostRouteResources, connectionID: UUID, context: MCPTabContextSnapshot) {
-        let key = readFileAutoSelectionContextKey(connectionID: connectionID, context: context)
-        evictReadFileAutoSelectionCoverageCertificate(for: key)
-        #if DEBUG
-            readFileAutoSelectionForcedAuthoritativeProbeIDsByContext.removeValue(forKey: key)
-            let serverIdentity = ObjectIdentifier(self)
-            Task {
-                await MCPReadFileAutoSelectionProbeRegistry.shared.cancel(
-                    serverIdentity: serverIdentity,
-                    contextKey: key
-                )
-                await MCPApplyEditsRebaseProbeRegistry.shared.cancel(
-                    serverIdentity: serverIdentity,
-                    contextKey: key
-                )
-            }
-        #endif
-        readFileAutoSelectionCoordinator(route: routeResources).invalidate(context: key)
-    }
-
-    @MainActor
     func releaseBinding(route routeResources: MCPHostRouteResources, connectionID: UUID, preserveConnectionRunIDMapping: Bool = false) {
-        routeResources.runRouteBindings.readFileAutoSelectionHandoverLineageByConnectionID.removeValue(forKey: connectionID)
         fileToolLookupContextCacheByConnectionID.removeValue(forKey: routeResources.connectionKey(connectionID))
         pendingFileToolLookupContextResolutionByConnectionID.removeValue(forKey: routeResources.connectionKey(connectionID))?.task.cancel()
         guard let context = routeResources.runRouteBindings.tabContextByConnectionID.removeValue(forKey: connectionID) else { return }
         routeResources.publishRelease(connectionID: connectionID)
-        invalidateReadFileAutoSelection(route: routeResources, connectionID: connectionID, context: context)
         endMirroringForConnection(route: routeResources, connectionID)
         routeResources.runRouteBindings.presentationWindowByConnection.removeValue(forKey: connectionID)
         let bindings = routeResources.runRouteBindings
@@ -488,11 +449,9 @@ extension MCPServerViewModel {
         }
 
         for connectionID in boundConnections {
-            routeResources.runRouteBindings.readFileAutoSelectionHandoverLineageByConnectionID.removeValue(forKey: connectionID)
             fileToolLookupContextCacheByConnectionID.removeValue(forKey: routeResources.connectionKey(connectionID))
             pendingFileToolLookupContextResolutionByConnectionID.removeValue(forKey: routeResources.connectionKey(connectionID))?.task.cancel()
             guard let context = routeResources.runRouteBindings.tabContextByConnectionID.removeValue(forKey: connectionID) else { continue }
-            invalidateReadFileAutoSelection(route: routeResources, connectionID: connectionID, context: context)
             endMirroringForConnection(route: routeResources, connectionID)
             if let runID = context.runID {
                 cleanupRunIDMapping(route: routeResources, runID: runID, connectionID: connectionID)
@@ -705,7 +664,7 @@ extension MCPServerViewModel {
             releaseBinding(route: routeResources, connectionID: connectionID)
         }
 
-        activateReadFileAutoSelection(route: routeResources, &context)
+        stampBinding(route: routeResources, &context)
         routeResources.runRouteBindings.tabContextByConnectionID[connectionID] = context
         routeResources.publishBinding(connectionID: connectionID, context: context)
         routeResources.runRouteBindings.presentationWindowByConnection[connectionID] = windowID
@@ -883,18 +842,16 @@ extension MCPServerViewModel {
                 pendingPolicyToken = token
             }
             tabContextLog("installTabContext immediate bind connectionID=\(uuid)")
-            routeResources.runRouteBindings.readFileAutoSelectionHandoverLineageByConnectionID.removeValue(forKey: uuid)
-            if let previous = routeResources.runRouteBindings.tabContextByConnectionID[uuid] {
-                invalidateReadFileAutoSelection(route: routeResources, connectionID: uuid, context: previous)
+            if routeResources.runRouteBindings.tabContextByConnectionID[uuid] != nil {
                 endMirroringForConnection(route: routeResources, uuid)
             }
-            activateReadFileAutoSelection(route: routeResources, &context)
+            stampBinding(route: routeResources, &context)
             routeResources.runRouteBindings.tabContextByConnectionID[uuid] = context
             routeResources.publishBinding(connectionID: uuid, context: context, cleanupReceipt: cleanupReceipt)
             routeResources.runRouteBindings.presentationWindowByConnection[uuid] = context.windowID
             if let runID = context.runID {
-                if let pendingPolicyToken {
-                    routeResources.runRouteBindings.installReadFileAutoSelectionHandoverLineage(for: pendingPolicyToken)
+                if pendingPolicyToken != nil {
+                    // The receipt already installed this run's mapping.
                 } else if deferRunIDReplacementForPendingPolicy {
                     pendingPolicyToken = registerPendingPolicyRunIDMapping(
                         route: routeResources,
@@ -968,17 +925,14 @@ extension MCPServerViewModel {
            let existing = routeResources.runRouteBindings.tabContextByConnectionID[previousConnection]
         {
             if existing.windowID == windowID {
-                routeResources.runRouteBindings.readFileAutoSelectionHandoverLineageByConnectionID.removeValue(forKey: previousConnection)
-                routeResources.runRouteBindings.readFileAutoSelectionHandoverLineageByConnectionID.removeValue(forKey: connectionID)
                 fileToolLookupContextCacheByConnectionID.removeValue(forKey: routeResources.connectionKey(previousConnection))
                 pendingFileToolLookupContextResolutionByConnectionID.removeValue(forKey: routeResources.connectionKey(previousConnection))?.task.cancel()
                 routeResources.runRouteBindings.tabContextByConnectionID.removeValue(forKey: previousConnection)
-                invalidateReadFileAutoSelection(route: routeResources, connectionID: previousConnection, context: existing)
                 endMirroringForConnection(route: routeResources, previousConnection)
                 routeResources.runRouteBindings.connectionIDToRunID.removeValue(forKey: previousConnection)
                 routeResources.runRouteBindings.presentationWindowByConnection.removeValue(forKey: previousConnection)
                 var rebound = existing
-                activateReadFileAutoSelection(route: routeResources, &rebound)
+                stampBinding(route: routeResources, &rebound)
                 routeResources.runRouteBindings.tabContextByConnectionID[connectionID] = rebound
                 routeResources.runRouteBindings.presentationWindowByConnection[connectionID] = rebound.windowID
                 if registerRunMapping {
@@ -1009,8 +963,7 @@ extension MCPServerViewModel {
             return nil
         }
 
-        routeResources.runRouteBindings.readFileAutoSelectionHandoverLineageByConnectionID.removeValue(forKey: connectionID)
-        activateReadFileAutoSelection(route: routeResources, &context)
+        stampBinding(route: routeResources, &context)
         routeResources.runRouteBindings.tabContextByConnectionID[connectionID] = context
         routeResources.publishBinding(connectionID: connectionID, context: context)
         routeResources.runRouteBindings.presentationWindowByConnection[connectionID] = context.windowID
@@ -1171,7 +1124,7 @@ extension MCPServerViewModel {
         merged.frozenFileToolAuthority = context.frozenFileToolAuthority
         merged.frozenLookupContext = context.frozenLookupContext
         merged.contextBuilderReviewTargetResolution = context.contextBuilderReviewTargetResolution
-        merged.readFileAutoSelectionGeneration = context.readFileAutoSelectionGeneration
+        merged.bindingGeneration = context.bindingGeneration
         return merged
     }
 
@@ -1270,9 +1223,7 @@ extension MCPServerViewModel {
         for tabID: UUID,
         workspaceID: UUID?,
         selectionCoordinator: WorkspaceSelectionCoordinator?,
-        mirrorToUIIfActive: Bool = true,
-        expectedCurrentSelection: StoredSelection? = nil,
-        commitAuthorization: WorkspaceSelectionCoordinator.CommitAuthorization? = nil
+        mirrorToUIIfActive: Bool = true
     ) async -> MCPSelectionCoordinatorPersistenceResult {
         guard let workspaceID, let selectionCoordinator else { return .unavailable }
         let identity = WorkspaceSelectionIdentity(workspaceID: workspaceID, tabID: tabID)
@@ -1285,9 +1236,7 @@ extension MCPServerViewModel {
             selection,
             for: identity,
             source: .mcpTabContext,
-            mirrorToUIIfActive: mirrorToUIIfActive,
-            expectedCurrentSelection: expectedCurrentSelection,
-            commitAuthorization: commitAuthorization
+            mirrorToUIIfActive: mirrorToUIIfActive
         )
         return outcome
     }
@@ -1298,18 +1247,14 @@ extension MCPServerViewModel {
         for tabID: UUID,
         workspaceID: UUID?,
         selectionCoordinator: WorkspaceSelectionCoordinator?,
-        mirrorToUIIfActive: Bool = true,
-        expectedCurrentSelection: StoredSelection? = nil,
-        commitAuthorization: WorkspaceSelectionCoordinator.CommitAuthorization? = nil
+        mirrorToUIIfActive: Bool = true
     ) async -> MCPSelectionPersistenceVerification {
         let outcome = await persistMCPSelectionThroughCoordinator(
             selection,
             for: tabID,
             workspaceID: workspaceID,
             selectionCoordinator: selectionCoordinator,
-            mirrorToUIIfActive: mirrorToUIIfActive,
-            expectedCurrentSelection: expectedCurrentSelection,
-            commitAuthorization: commitAuthorization
+            mirrorToUIIfActive: mirrorToUIIfActive
         )
         let canonicalSelection = workspaceID.flatMap { workspaceID in
             selectionCoordinator?
@@ -1400,7 +1345,7 @@ extension MCPServerViewModel {
                   latest.windowID == context.windowID,
                   latest.workspaceID == context.workspaceID,
                   latest.runID == context.runID,
-                  latest.readFileAutoSelectionGeneration == context.readFileAutoSelectionGeneration
+                  latest.bindingGeneration == context.bindingGeneration
         {
             var refreshed = selectionOnlyCommitContext(from: context)
             refreshed.selection = canonicalSelection
@@ -1410,7 +1355,7 @@ extension MCPServerViewModel {
                     tabID: context.tabID
                 ) ?? latest.selectionRevision
             }
-            refreshed.readFileAutoSelectionGeneration = latest.readFileAutoSelectionGeneration
+            refreshed.bindingGeneration = latest.bindingGeneration
             // Preserve the live binding's proof even when the request predates writer capture.
             refreshed.routeOwnerIdentity = latest.routeOwnerIdentity
             refreshed.modelWriterAtBinding = latest.modelWriterAtBinding
@@ -1434,7 +1379,7 @@ extension MCPServerViewModel {
               latest.tabID == persistedContext.tabID,
               latest.windowID == persistedContext.windowID,
               latest.runID == persistedContext.runID,
-              latest.readFileAutoSelectionGeneration == persistedContext.readFileAutoSelectionGeneration
+              latest.bindingGeneration == persistedContext.bindingGeneration
         else { return }
         if let latestWorkspaceID = latest.workspaceID,
            let persistedWorkspaceID = persistedContext.workspaceID,
@@ -1451,30 +1396,5 @@ extension MCPServerViewModel {
             ) ?? latest.selectionRevision
         }
         routeResources.runRouteBindings.tabContextByConnectionID[connectionID] = latest
-    }
-
-    struct ReadFileAutoSelectionAuthoritativeResult: Equatable {
-        let persistedSelection: StoredSelection
-        let canonicalUnchanged: Bool
-        let coordinatorVerified: Bool
-        let selectionRevision: UInt64
-    }
-
-    @MainActor
-    func currentReadFileAutoSelectionTab(
-        route routeResources: MCPHostRouteResources,
-        for contextKey: MCPReadFileAutoSelectionCoordinator.ContextKey
-    ) -> (manager: WorkspaceManagerViewModel, identity: WorkspaceSelectionIdentity, tab: ComposeTabState)? {
-        guard isReadFileAutoSelectionContextCurrent(route: routeResources, contextKey),
-              let manager = workspaceManager,
-              let workspaceID = contextKey.workspaceID,
-              let workspace = manager.workspaces.first(where: { $0.id == workspaceID }),
-              let tab = workspace.composeTabs.first(where: { $0.id == contextKey.tabID })
-        else { return nil }
-        return (
-            manager,
-            WorkspaceSelectionIdentity(workspaceID: workspaceID, tabID: contextKey.tabID),
-            tab
-        )
     }
 }

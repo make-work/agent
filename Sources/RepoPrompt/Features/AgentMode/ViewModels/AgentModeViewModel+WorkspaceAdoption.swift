@@ -479,14 +479,14 @@ extension AgentModeViewModel {
             )
             let clearStateStartMS = restorePerfRecorder.timestampMSIfEnabled()
         #endif
-        func retryDrafts() -> [UUID: String] {
+        func retryDrafts() -> [UUID: AgentQueuedDraft] {
             guard preservesDrafts, let workspace else { return [:] }
             // Only move drafts for tabs still owned by this workspace. Capture after any
             // suspension during preparation so edits made while Retry runs are included.
             let current = workspaceManager?.activeWorkspace ?? workspace
             return Dictionary(uniqueKeysWithValues: current.composeTabs.compactMap { tab in
-                let text = sessions[tab.id]?.draftText ?? tabDraftText[tab.id]
-                return text.map { (tab.id, $0) }
+                let draft = sessions[tab.id].map { AgentQueuedDraft(text: $0.draftText, tags: [], workflow: nil) } ?? tabDraftText[tab.id]
+                return draft.map { (tab.id, $0) }
             })
         }
         if !preservesOrigin {

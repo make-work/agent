@@ -604,12 +604,13 @@ extension WorkspaceManagerViewModel {
 
     /// A committed unlink can outlive its window. Recover only the admitted bindings from the
     /// current canonical document, using the durable Agent carrier journal and its revision CAS.
-    func settleDeletedAgentSessionReferencesInCanonicalWorkspace(
+    /// `closesTab` picks the tabs to close once their chat is gone. At least one tab must stay.
+    nonisolated static func settleDeletedAgentSessionReferencesInCanonicalWorkspace(
         _ sessionIDs: Set<UUID>, expectedTabIDs: [UUID: UUID], workspaceID: UUID,
-        fileURL: URL, connectionID: UUID?
+        fileURL: URL, connectionID: UUID?, authority: DomainWorkspaceAuthorityClient,
+        closesTab: (@Sendable (ComposeTabState) -> Bool)? = nil
     ) async -> Set<UUID> {
         guard !sessionIDs.isEmpty else { return [] }
-        guard let authority = domainWorkspaceAuthorityClient else { return sessionIDs }
         let origin = DomainCommandOrigin.appMCP(connectionID: connectionID)
         func readWorkspace() async -> (DomainWorkspaceSnapshot, WorkspaceModel)? {
             guard let snapshot = await authority.canonicalWorkspaceSnapshot(workspaceID),
@@ -626,6 +627,13 @@ extension WorkspaceManagerViewModel {
             let clearing = Self.clearDeletedAgentSessionReferences(sessionIDs, expectedTabIDs: expectedTabIDs, in: &proposed)
             guard !clearing.isEmpty else {
                 return Self.remainingDeletedAgentSessionReferences(sessionIDs, in: current)
+            }
+            if let closesTab {
+                let cleared = Set(clearing.compactMap { expectedTabIDs[$0] })
+                proposed.composeTabs.removeAll { cleared.contains($0.id) && closesTab($0) }
+                if !proposed.composeTabs.contains(where: { $0.id == proposed.activeComposeTabID }) {
+                    proposed.activeComposeTabID = proposed.composeTabs.first?.id
+                }
             }
             guard let document = try? await WorkspaceFileDecodeCache.shared.documentPreparation.document(for: proposed, fileURL: fileURL)
             else { return sessionIDs }
@@ -655,7 +663,7 @@ extension WorkspaceManagerViewModel {
         return sessionIDs
     }
 
-    private static func clearDeletedAgentSessionReferences(
+    private nonisolated static func clearDeletedAgentSessionReferences(
         _ sessionIDs: Set<UUID>, expectedTabIDs: [UUID: UUID]?, in workspace: inout WorkspaceModel
     ) -> Set<UUID> {
         func matchingSessionID(_ tab: ComposeTabState) -> UUID? {
@@ -682,7 +690,7 @@ extension WorkspaceManagerViewModel {
         return changed
     }
 
-    private static func remainingDeletedAgentSessionReferences(
+    private nonisolated static func remainingDeletedAgentSessionReferences(
         _ sessionIDs: Set<UUID>, in workspace: WorkspaceModel
     ) -> Set<UUID> {
         Set(workspace.composeTabs.compactMap(\.activeAgentSessionID))

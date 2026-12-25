@@ -178,13 +178,15 @@ final class AgentSessionHostWorkspaceActivation {
         savedSelection = savedTarget?.tab.selection
     }
 
-    /// A child owns its own activation and settings lease. It borrows the exact parent's file
-    /// store and authority, not a presenter or the parent's saved-carrier proof.
-    func makeChildActivation(routeID: Int, workspace: WorkspaceModel, childSessionID: UUID) async throws -> AgentSessionHostWorkspaceActivation {
-        guard isCurrent, catalogFileLease?.rootsAreCurrent == true,
-              workspace.id == key.owner.workspaceID, routeID != authority.windowID,
-              let childSettings = APISettingsRuntimeLease.acquire(from: settings.settings)
-        else { throw AgentHostWorkspaceResources.Failure.authorityUnavailable }
+    /// A new chat owns its own activation and settings lease. It borrows its caller's file store
+    /// and authority, not a presenter or the caller's saved-carrier proof.
+    static func forNewChat(
+        _ sessionID: UUID, in workspace: WorkspaceModel, routeID: Int, authority: DomainWorkspaceAuthorityClient,
+        resources: AgentHostWorkspaceResources, settings: APISettingsViewModel
+    ) async throws -> AgentSessionHostWorkspaceActivation {
+        guard let childSettings = APISettingsRuntimeLease.acquire(from: settings) else {
+            throw AgentHostWorkspaceResources.Failure.authorityUnavailable
+        }
         let index = AgentWorkspaceSessionIndexStore()
         index.receiveWorkspaceSwitchNotification(workspace)
         let childResources = if let attachment = resources.runtimeAttachment {
@@ -193,11 +195,11 @@ final class AgentSessionHostWorkspaceActivation {
             resources
         }
         do {
-            guard isCurrent, !Task.isCancelled, childResources.files === resources.files else { throw AgentHostWorkspaceResources.Failure.authorityUnavailable }
+            guard !Task.isCancelled, childResources.files === resources.files else { throw AgentHostWorkspaceResources.Failure.authorityUnavailable }
             return try .init(
                 windowID: routeID,
                 authority: .init(store: authority.store, windowID: routeID, metadataPathPolicy: authority.metadataPathPolicy),
-                activations: index, resources: childResources, settings: childSettings, retainedChildSessionID: childSessionID
+                activations: index, resources: childResources, settings: childSettings, retainedChildSessionID: sessionID
             )
         } catch {
             await childResources.releaseRuntimeAttachment()

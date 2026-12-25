@@ -1155,6 +1155,37 @@ final class AgentSessionTargetOperationAuthorizationTests: XCTestCase {
         }
     }
 
+    func testCleanupSubagentsDeleteKeepsUnsentInput() async throws {
+        let window = try await makeWindow(waitForInitialization: true)
+        defer { WindowStatesManager.shared.unregisterWindowState(window) }
+        let (workspace, ownerID, ownerTab, child, childID) = try await makeLoadedOwnedSubagent(in: window)
+        let service = makeManageService(window: window, callerSessionID: ownerID, sourceTabID: ownerTab)
+        child.draftText = "still writing"
+        let receipt = try await service.execute(args: ["op": .string("cleanup_subagents"), "action": .string("delete")])
+        XCTAssertEqual(receipt.objectValue?["deleted_count"], .int(0))
+        XCTAssertEqual(receipt.objectValue?["skipped_active_count"], .int(1))
+        XCTAssertEqual(window.agentModeViewModel.sessions[child.tabID]?.draftText, "still writing")
+        let saved = try await AgentSessionDataService.shared.loadAgentSession(id: childID, for: workspace)
+        XCTAssertEqual(saved?.ownedSubagentOf, ownerID)
+    }
+
+    func testDeletingParentClosesOnlyItsTab() async throws {
+        let window = try await makeWindow(waitForInitialization: true)
+        defer { WindowStatesManager.shared.unregisterWindowState(window) }
+        let (workspace, ownerID, ownerTab, child, childID) = try await makeLoadedOwnedSubagent(in: window)
+        let vm = window.agentModeViewModel
+        child.parentSessionID = ownerID
+        child.draftText = "keep this"
+        XCTAssertTrue(vm.sessionTreeCascadePlan(composeTabIDs: [ownerTab]).composeTabIDs.contains(child.tabID))
+        _ = try await vm.deleteSession(tabID: ownerTab, workspace: workspace)
+        let tabs = window.promptManager.currentComposeTabs.map(\.id)
+        XCTAssertFalse(tabs.contains(ownerTab))
+        XCTAssertTrue(tabs.contains(child.tabID))
+        XCTAssertEqual(vm.sessions[child.tabID]?.draftText, "keep this")
+        let saved = try await AgentSessionDataService.shared.loadAgentSession(id: childID, for: workspace)
+        XCTAssertEqual(saved?.parentSessionID, ownerID)
+    }
+
     func testCleanupSubagentsPreservesPostTerminalSelfCompaction() async throws {
         let window = try await makeWindow(waitForInitialization: true)
         defer { WindowStatesManager.shared.unregisterWindowState(window) }

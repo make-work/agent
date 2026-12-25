@@ -61,38 +61,14 @@ struct MCPFileReadResources {
     }
 
     private func invoke(tool: String, route: MCPHostRouteResources, args: [String: Value]) async throws -> Value {
-        let readsSelection = (args["type"]?.stringValue ?? "files") == "files"
-            && args["mode"]?.stringValue?.lowercased() == "selected"
-            && (args["max_depth"] == nil || args["max_depth"]?.intValue != nil)
         // Defer reporting routing errors until the shared provider has checked parameters.
         let admission = Result {
             let request = try MCPInvocationContextBridge.require(toolName: tool, expectedWindowID: route.identity.routeID)
             return try route.fileReadConnection(metadata: request.metadata, workspaceID: workspace.snapshot.document.workspaceID)
         }
-        let provider = MCPDomainReadToolProvider(
-            resolveContext: { _, _ in
-                let connection = try admission.get()
-                if readsSelection { try await route.drainFileReadSelection(for: connection) }
-                let handle = try await route.fileReadHandle(for: connection)
-                return DomainReadInvocationContext(handle: handle, connectionID: handle.connectionID)
-            },
-            refreshContext: { handle in
-                guard let coordinator = route.coordinator else { throw MCPFileToolAuthorityFailure.unavailable }
-                return try await coordinator.refreshReadContext(handle)
-            },
-            resolveFailure: { tool, args, error in
-                guard let failure = error as? MCPFileToolAuthorityFailure else { return nil }
-                return try MCPFileToolProvider.authorityFailureValue(toolName: tool, args: args, failure: failure)
-            },
-            backend: .init { tool, invocation, args, effects in
-                try await execute(tool: tool, route: route, connection: admission.get(), invocation: invocation, args: args, effects: effects)
-            },
-            sideEffects: route.readSideEffectCoordinator
-        )
-        guard let binding = provider.binding(named: tool) else {
-            preconditionFailure("Missing canonical read binding for \(tool)")
+        return try await route.performRead(tool, args: args, connection: { try admission.get() }) { tool, invocation, args, effects in
+            try await execute(tool: tool, route: route, connection: admission.get(), invocation: invocation, args: args, effects: effects)
         }
-        return try await binding(args)
     }
 
     private func execute(
@@ -203,24 +179,11 @@ struct MCPFileReadResources {
                 value = try await MCPFileToolProvider.executeContentRead(toolName: tool, args: args, authority: .init(
                     metadata: invocationContext.metadata, lookupContext: lookup, store: store,
                     isRunlessOneShotHint: false, validate: validate,
-                    readFile: { input, start, count, lookup, worktreeScope in
-                        try await MCPWorkspaceFileRead.readStoreFile(
-                            input: input, startLine1Based: start, lineCount: count, lookupContext: lookup, store: store,
-                            worktreeScope: worktreeScope,
-                            workspaceMessage: { await Self.workspaceMessage(store: store, rootScope: lookup.rootScope, path: $0) }
-                        )
-                    }, readArtifact: contentEffects.artifact,
-                    search: { pattern, mode, regex, insensitive, maxPaths, maxMatches, paths, extensions, excludes, context, wholeWord, countOnly, fuzzy, scope in
-                        try await StoreBackedWorkspaceSearch.search(
-                            pattern: pattern, mode: mode, isRegex: regex, caseInsensitive: insensitive,
-                            maxPaths: maxPaths, maxMatches: maxMatches, paths: paths, includeExtensions: extensions,
-                            excludePatterns: excludes, contextLines: context, wholeWord: wholeWord, countOnly: countOnly,
-                            fuzzySpaceMatching: fuzzy, rootScope: scope, store: store, workspaceManager: nil
-                        )
-                    }, selectRead: { reply, path, physical in
+                    readFile: Self.readFile(in: store, messageScope: lookup.rootScope), readArtifact: contentEffects.artifact,
+                    search: Self.search(in: store), selectRead: { @MainActor reply, path, physical in
                         try await validate()
                         selectionReceipt.workspace = try await contentEffects.selectRead(connection, lease.snapshot, .init(validate: validate), lookup, reply, path, physical)
-                    }, selectSearch: { mode, context, reply, paths in
+                    }, selectSearch: { @MainActor mode, context, reply, paths in
                         try await validate()
                         selectionReceipt.workspace = try await contentEffects.selectSearch(connection, lease.snapshot, .init(validate: validate), lookup, mode, context, reply, paths)
                     }
@@ -244,13 +207,13 @@ struct MCPFileReadResources {
 
     private func executeTree(
         args: [String: Value], store: WorkspaceFileContextStore, lookup: WorkspaceLookupContext,
-        selection: StoredSelection, isRootless: Bool, validate: @escaping @MainActor () async throws -> Void
+        selection: StoredSelection, isRootless: Bool, validate: @escaping @Sendable () async throws -> Void
     ) async throws -> Value {
         let display = FilePathDisplay(rawValue: settings.filePathDisplayOptionRaw()) ?? .full
         return try await MCPFileToolProvider.executeDomainRead(args: args, tree: .init(
             store: store, lookupContext: lookup, filePathDisplay: display,
             isGenuinelyRootless: isRootless,
-            validate: validate, drainSelection: nil,
+            validate: validate,
             build: { mode, depth, path, lookup in
                 try await validate()
                 return try await Self.build(
@@ -263,11 +226,11 @@ struct MCPFileReadResources {
 
     /// Shared production builder, also used by the legacy physical adapter. No traversal or
     /// schema is duplicated by the independent route composition.
-    static func build(
+    nonisolated static func build(
         store: WorkspaceFileContextStore, selection logicalSelection: StoredSelection,
         display: FilePathDisplay,
         mode: String, maxDepth: Int?, startPath: String?, lookupContext: WorkspaceLookupContext,
-        workspaceMessage: (@MainActor (String?) async -> String)? = nil
+        workspaceMessage: ((String?) async -> String)? = nil
     ) async throws -> (result: FileTreeResult, rootCount: Int, emptyReason: MCPStoreBackedFileTreeEmptyReason?) {
         let presentationMode: WorkspaceFileTreePresentationMode
         switch mode.lowercased() {
@@ -308,7 +271,36 @@ struct MCPFileReadResources {
         return (FileTreeResult(tree: fileTree.content, usedSelectedMarker: fileTree.content.contains(" *"), wasTruncated: false, note: nil), fileTree.rootCount, nil)
     }
 
-    private static func workspaceMessage(
+    /// `messageScope` decides which folders an error names when the file isn't found.
+    nonisolated static func readFile(
+        in store: WorkspaceFileContextStore, messageScope: WorkspaceLookupRootScope
+    ) -> MCPAppPhysicalCapabilityAdapters.ReadFile {
+        { input, start, count, lookup, worktreeScope in
+            try await MCPWorkspaceFileRead.readStoreFile(
+                input: input, startLine1Based: start, lineCount: count, lookupContext: lookup, store: store,
+                worktreeScope: worktreeScope,
+                workspaceMessage: { await workspaceMessage(store: store, rootScope: messageScope, path: $0) }
+            )
+        }
+    }
+
+    nonisolated static func search(in store: WorkspaceFileContextStore) -> MCPAppPhysicalCapabilityAdapters.WorkspaceSearch {
+        { pattern, mode, regex, insensitive, maxPaths, maxMatches, paths, extensions, excludes, context, wholeWord, countOnly, fuzzy, scope in
+            try await StoreBackedWorkspaceSearch.search(
+                pattern: pattern, mode: mode, isRegex: regex, caseInsensitive: insensitive,
+                maxPaths: maxPaths, maxMatches: maxMatches, paths: paths, includeExtensions: extensions,
+                excludePatterns: excludes, contextLines: context, wholeWord: wholeWord, countOnly: countOnly,
+                fuzzySpaceMatching: fuzzy, rootScope: scope, store: store, workspaceManager: nil
+            )
+        }
+    }
+
+    nonisolated static func fileError(_ error: FileManagerError, path: String?, store: WorkspaceFileContextStore) async -> MCPError {
+        if case let .fileSystemServiceNotFoundWithContext(message) = error { return .invalidParams(message) }
+        return await .invalidParams(workspaceMessage(store: store, rootScope: .visibleWorkspace, path: path))
+    }
+
+    nonisolated static func workspaceMessage(
         store: WorkspaceFileContextStore,
         rootScope: WorkspaceLookupRootScope,
         path: String?
@@ -331,5 +323,42 @@ struct MCPFileReadResources {
             return "The requested path '\(path)' is not inside any loaded folder for this bound workspace. Loaded roots: \(rootsList)."
         }
         return "Loaded roots: \(rootsList)"
+    }
+}
+
+extension MCPHostRouteResources {
+    /// Runs one read tool with the argument checks, routing checks and ordering that every caller
+    /// shares. Argument errors are reported before a missing connection.
+    nonisolated func performRead(
+        _ name: String, args: [String: Value],
+        connectionID: UUID? = nil,
+        connection: @escaping @Sendable () throws -> FileReadConnection?,
+        execute: @escaping MCPDomainReadToolBackend.Execute
+    ) async throws -> Value {
+        let provider = MCPDomainReadToolProvider(
+            resolveContext: { _, _ in
+                guard let connection = try connection() else {
+                    return .init(handle: nil, connectionID: connectionID, refreshesDomainRouting: false)
+                }
+                return try await .init(
+                    handle: self.fileReadHandle(for: connection), connectionID: connection.connectionID,
+                    refreshesDomainRouting: connection.isRegistered
+                )
+            },
+            refreshContext: { handle in
+                guard let coordinator = self.coordinator else { throw MCPFileToolAuthorityFailure.unavailable }
+                return try await coordinator.refreshReadContext(handle)
+            },
+            resolveFailure: { tool, args, error in
+                guard let failure = error as? MCPFileToolAuthorityFailure else { return nil }
+                return try MCPFileToolProvider.authorityFailureValue(toolName: tool, args: args, failure: failure)
+            },
+            backend: .init(execute: execute),
+            sideEffects: readSideEffectCoordinator
+        )
+        guard let binding = provider.binding(named: name) else {
+            preconditionFailure("Missing canonical read binding for \(name)")
+        }
+        return try await binding(args)
     }
 }

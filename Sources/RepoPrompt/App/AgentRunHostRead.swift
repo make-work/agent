@@ -75,9 +75,9 @@ extension AgentRunHostAdmission {
     func beginReadWait(
         for targets: [ReadTarget], timeoutSeconds: TimeInterval, operation: DomainAgentSessionTargetOperation = .runWait
     ) -> AgentRunWaitScopeRegistration? {
-        guard sourceIsCurrent, let parentRunID = connection.runID else { return nil }
+        guard sourceIsCurrent, let parentRunID = agent?.connection.runID else { return nil }
         let byID = Dictionary(uniqueKeysWithValues: targets.map { ($0.sessionID, $0) })
-        return host.route.toolExecutionRuntime.beginAgentRunWaitScope(
+        return route.toolExecutionRuntime.beginAgentRunWaitScope(
             parentRunID: parentRunID, metadata: invocation.metadata, sessionIDs: Set(byID.keys),
             timeoutSeconds: timeoutSeconds, exactPublication: { sessionID in
                 guard let target = byID[sessionID], readTargetIsCurrent(target, operation: operation),
@@ -124,7 +124,7 @@ extension AgentRunHostAdmission {
         }
         guard absent(),
               let lookup = try? await AppSavedAgentSessionExecution.resolve(
-                  sessionID, store: activation.authority.store, workspaceID: workspaceID, isStillAuthorized: absent
+                  sessionID, store: authority.store, workspaceID: workspaceID, isStillAuthorized: absent
               ), lookup.target.workspace.id == workspaceID else { throw denial }
         let target = lookup.target
         let workspace = try await canonicalWorkspace()
@@ -162,15 +162,19 @@ extension AgentRunHostAdmission {
         }
         let operation: DomainAgentSessionTargetOperation = poll ? .runPoll : .runWait
         var liveIDs: [UUID] = []
+        var targets: [ReadTarget] = []
         var expired: [AgentSavedSessionTargetLoader.Target] = []
         for id in sessionIDs {
-            if case .unavailable(.absent) = AgentSessionRuntimeStore.shared.resolveWriter(sessionID: id) {
+            if agent == nil {
+                // An outside app may ask about any run. One that isn't loaded reads as an expired handle.
+                targets += await (try? captureReadTargets([id], operation: operation)) ?? []
+            } else if case .unavailable(.absent) = AgentSessionRuntimeStore.shared.resolveWriter(sessionID: id) {
                 try await expired.append(captureExpiredRead(sessionID: id, operation: operation))
             } else {
                 liveIDs.append(id)
             }
         }
-        let targets = try await captureReadTargets(liveIDs, operation: operation)
+        targets += try await captureReadTargets(liveIDs, operation: operation)
         var residents: [UUID: AgentRunMCPSnapshot] = [:]
         var overseers: [UUID: Value] = [:]
         if poll {
@@ -198,6 +202,7 @@ extension AgentRunHostAdmission {
                 sessionIDs: sessionIDs, read: read, metadata: invocation.metadata, timeoutSeconds: timeout
             )
         }
+        guard agent != nil else { return AgentInspectionPresence.project(value) }
         for target in expired {
             let current = try await captureExpiredRead(sessionID: target.entry.id, operation: operation)
             guard current.tab.id == target.tab.id, current.stashedTabID == target.stashedTabID,
@@ -345,8 +350,20 @@ extension AgentRunHostAdmission {
         let manager = WindowStatesManager.shared
         var holdingPreparation = false
         defer { if holdingPreparation { manager.endPreparedOversightPreparation(sessionID) } }
+        func restore() async throws -> ReadTarget {
+            manager.beginPreparedOversightPreparation(sessionID)
+            holdingPreparation = true
+            let restored = try await loadedWriter(sessionID)
+            let target = try await requireSingleSteerTarget(sessionID)
+            guard target.command.identity == restored.identity else {
+                throw AgentSessionTargetOperationGuard.denialError(sessionID: sessionID)
+            }
+            return target
+        }
         let initial: ReadTarget
         switch AgentSessionRuntimeStore.shared.resolveWriter(sessionID: sessionID) {
+        case let .unique(writer) where agent == nil && !writer.session.hasLoadedPersistedState:
+            initial = try await restore()
         case let .unique(writer):
             do {
                 try AgentSessionTargetOperationGuard.require(
@@ -357,7 +374,8 @@ extension AgentRunHostAdmission {
                     reference: sessionID.uuidString
                 )
             } catch {
-                return try await host.forwardHostAgentRunSteer(args, invocation: invocation)
+                guard let agent else { throw error }
+                return try await agent.host.forwardHostAgentRunSteer(args, invocation: invocation)
             }
             initial = try await requireSingleSteerTarget(sessionID)
             guard initial.command.writer.identity == writer.identity else {
@@ -369,25 +387,13 @@ extension AgentRunHostAdmission {
                 saved = try await captureExpiredRead(sessionID: sessionID, operation: .runSteer)
             } catch {
                 try await requireCurrent()
-                return try await host.forwardHostAgentRunSteer(args, invocation: invocation)
+                guard let agent else {
+                    throw MCPError.invalidParams("Session '\(sessionID.uuidString)' was not found in the active workspace.")
+                }
+                return try await agent.host.forwardHostAgentRunSteer(args, invocation: invocation)
             }
-            manager.beginPreparedOversightPreparation(sessionID)
-            holdingPreparation = true
-            let environment = try captureContinuationProviderEnvironment()
-            let prepared = await manager.prepareSavedOversightTarget(
-                sessionID, providerEnvironment: environment, workspaceID: workspaceID, isStillAuthorized: { sourceIsCurrent }
-            )
-            let restored: AgentSessionRuntimeStore.Writer
-            switch prepared {
-            case let .success(resolvedWriter):
-                restored = resolvedWriter
-            case let .failure(.restorationInterrupted(message)):
-                throw MCPError.invalidParams(message)
-            case let .failure(failure):
-                throw failure
-            }
-            initial = try await requireSingleSteerTarget(sessionID)
-            guard initial.command.identity == restored.identity, initial.command.writer.session.tabID == saved.tab.id,
+            initial = try await restore()
+            guard initial.command.writer.session.tabID == saved.tab.id,
                   initial.command.writer.session.parentSessionID == saved.entry.parentSessionID
             else { throw AgentSessionTargetOperationGuard.denialError(sessionID: sessionID) }
         case .conflicting, .unavailable:
@@ -478,7 +484,7 @@ extension AgentRunHostAdmission {
               let targetHost = scope.executableHost, let interactions = scope.installedInteractions
         else { throw MCPError.invalidParams("The requested agent run is active but is not controlled by this MCP handle.") }
         let context = try await original.runtime.activateControlContext(
-            command: original.command, activationID: UUID(), originatingConnectionID: connection.connectionID,
+            command: original.command, activationID: UUID(), originatingConnectionID: connectionID,
             taskLabelKind: nil, startPending: true, markSessionAsMCPOriginated: false, requireInactiveRunState: true,
             resources: .init(
                 approvalStore: interactions.approvalStore,
@@ -625,8 +631,8 @@ extension AgentRunHostAdmission {
             captureRequestMetadata: { metadata },
             requireTargetWindow: { throw MCPError.invalidRequest("This Agent route has no presenter") },
             resolveRequestedTabID: { _ in nil },
-            resolveSpawnParentSourceTabID: { _ in source.writer.session.tabID },
-            resolveSpawnParentSessionID: { _, _ in source.identity.sessionID },
+            resolveSpawnParentSourceTabID: { _ in agent?.command.writer.session.tabID },
+            resolveSpawnParentSessionID: { _, _ in parentSessionID },
             withHeartbeat: { connectionID, tool, stage, message, operation in
                 try await MCPToolHeartbeat.runProgress(
                     connectionID: connectionID, tool: tool, stage: stage, message: message,
@@ -637,7 +643,7 @@ extension AgentRunHostAdmission {
                 beginReadWait(for: waitTargets.filter { sessionIDs.contains($0.sessionID) }, timeoutSeconds: timeout, operation: waitOperation)
             },
             endAgentRunWait: { token, completion in
-                host.route.toolExecutionRuntime.endAgentRunWaitScope(token, completion: completion)
+                route.toolExecutionRuntime.endAgentRunWaitScope(token, completion: completion)
             },
             startRun: { _, _, _, _, _, _, _, _, _, _, _ in
                 throw MCPError.internalError("The presenter start adapter is not installed on this host")

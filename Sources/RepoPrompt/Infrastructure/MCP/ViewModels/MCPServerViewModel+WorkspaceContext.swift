@@ -137,7 +137,7 @@ extension MCPServerViewModel {
         let prompt = include.contains("prompt") ? context.promptText : ""
 
         // Build copy preset context DTO (shows active vs effective if overridden)
-        let copyPresetContextDTO = buildCopyPresetContextDTO(active: activePreset, effective: effectivePreset)
+        let copyPresetContextDTO = MCPCopyPresets.context(active: activePreset, effective: effectivePreset)
 
         return ToolResultDTOs.PromptContextDTO(
             prompt: prompt,

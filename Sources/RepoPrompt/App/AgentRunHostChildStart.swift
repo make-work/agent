@@ -14,7 +14,7 @@ extension AgentHostSessionCreation {
         didActivate: @escaping @MainActor (AgentMCPControlContext) -> Void
     ) async throws -> AgentExternalMCPRunStarter.StartOutcome {
         try await AgentRunHostStartTransaction.start(
-            host: host, command: command, stopFence: stopFence, expectedParent: { source.source.identity.sessionID },
+            host: host, command: command, creatingSession: true, stopFence: stopFence, expectedParent: { source.parentSessionID },
             from: source, message: message, selection: selection, parameters: parameters, workflow: workflow,
             reviewSource: reviewSource, expiry: expiry, requireTarget: {}, didActivate: didActivate,
             commitConfiguration: { try await self.commitConfiguredCreation() }
@@ -32,7 +32,7 @@ enum AgentRunHostStartTransaction {
     /// Creation and existing targets use the same pending-start owner. The carrier predicate
     /// retains a stricter raw-tab fence for explicitly selected already-bound sessions.
     static func start(
-        host: AgentSessionRuntimeHost, command: AgentSessionRuntimeStore.Command,
+        host: AgentSessionRuntimeHost, command: AgentSessionRuntimeStore.Command, creatingSession: Bool,
         stopFence: AgentRunStartStopFence, expectedParent: @escaping @MainActor () -> UUID?,
         from source: AgentRunHostAdmission, message: String, selection: AgentMCPSelectionResolver.ResolvedSelection,
         parameters: [ACPModelParameterSelection], workflow: AgentWorkflowDefinition?,
@@ -61,7 +61,9 @@ enum AgentRunHostStartTransaction {
             try requireWorkflow(
                 workflow,
                 on: host.effectiveWorkflowRouteToolSupport,
-                sessionPolicy: .init(taskLabelKind: selection.taskLabelKind, isParented: true, isMCPControlled: true)
+                sessionPolicy: .init(
+                    taskLabelKind: selection.taskLabelKind, isParented: (source.parentSessionID ?? expectedParent()) != nil, isMCPControlled: true
+                )
             )
         }
         func requireCarrier() async throws {
@@ -74,8 +76,8 @@ enum AgentRunHostStartTransaction {
         try expiry.throwIfExpired()
         try await requireCarrier()
         let context = try await scope.mcp.activateControlContext(
-            command: command, activationID: UUID(), originatingConnectionID: source.connection.connectionID,
-            taskLabelKind: selection.taskLabelKind, startPending: true, markSessionAsMCPOriginated: true,
+            command: command, activationID: UUID(), originatingConnectionID: source.connectionID,
+            taskLabelKind: selection.taskLabelKind, startPending: true, markSessionAsMCPOriginated: creatingSession,
             requireInactiveRunState: true, resources: .init(
                 approvalStore: interactions.approvalStore, approvalScope: interactions.approvalScope(for: session),
                 providerBindings: host.providerBindingService, perfRecorder: session.perfRecorder
@@ -130,7 +132,7 @@ enum AgentRunHostStartTransaction {
                                 }
                                 try scope.mcp.stageAgentRunOracleReviewSource(
                                     reviewSource, session: session, sessionID: sessionID,
-                                    workspaceID: command.identity.workspaceID, expectedParentSessionID: source.source.identity.sessionID
+                                    workspaceID: command.identity.workspaceID, expectedParentSessionID: source.parentSessionID ?? expectedParent()
                                 )
                             }, dispatchIsCurrent: { (try? requirePendingStart()) != nil }
                         )

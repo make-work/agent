@@ -70,13 +70,12 @@ final class MCPHostRouteResources {
     }
 
     nonisolated let identity: MCPHostRouteIdentity
-    let coordinator: DomainRoutingCoordinator?
-    private let domainRuntime: MCPDomainRuntime
+    nonisolated let coordinator: DomainRoutingCoordinator?
+    private nonisolated let domainRuntime: MCPDomainRuntime
     private let logger = Logger(label: "com.repoprompt.mcp.host-route")
     nonisolated let runRouteBindings: MCPRunRouteBindings
     var contextBuilderRuns: [UUID: any MCPDiscoveryRegistration] = [:]
-    let toolExecutionRuntime = MCPToolExecutionRuntime()
-    var readFileAutoSelectionCoordinator: MCPReadFileAutoSelectionCoordinator?
+    nonisolated let toolExecutionRuntime = MCPToolExecutionRuntime()
     private var ownerLifetime: MCPRunRouteBindings.OwnerLifetime?
     /// What every tool call checks before it runs. Written on the main actor, read from any thread.
     private struct Admission {
@@ -118,7 +117,13 @@ final class MCPHostRouteResources {
         modelEndpointForTab = resolve
     }
 
-    private var connections: [UUID: RetainedConnection] = [:]
+    /// Read from any thread. Only `replaceConnection` writes, on the main actor, so no write is lost.
+    private nonisolated let connectionTable = OSAllocatedUnfairLock(initialState: [UUID: RetainedConnection]())
+
+    private nonisolated var connections: [UUID: RetainedConnection] {
+        get { connectionTable.withLock { $0 } }
+        set { connectionTable.withLock { $0 = newValue } }
+    }
 
     @discardableResult
     private func replaceConnection(_ connectionID: UUID, with retained: RetainedConnection?) -> RetainedConnection? {
@@ -157,26 +162,29 @@ final class MCPHostRouteResources {
     /// Catalog construction alone must not keep a presentation VM alive.
     private var contextCleanupOwner: AnyObject?
 
-    var readSideEffectCoordinator: DomainReadSideEffectCoordinator {
+    nonisolated var readSideEffectCoordinator: DomainReadSideEffectCoordinator {
         domainRuntime.readSideEffectCoordinator
     }
 
-    func fileReadContextIsCurrent(_ original: MCPTabContextSnapshot, connectionID: UUID) -> Bool {
+    nonisolated func fileReadContextIsCurrent(_ original: MCPTabContextSnapshot, connectionID: UUID) -> Bool {
         guard !isClosing, let current = runRouteBindings.tabContextByConnectionID[connectionID] else { return false }
         return current.windowID == original.windowID && current.workspaceID == original.workspaceID
             && current.tabID == original.tabID && current.runID == original.runID
             && current.savedCarrierSessionID == original.savedCarrierSessionID
             && current.runAttemptIDAtBinding == original.runAttemptIDAtBinding
             && current.modelWriterAtBinding == original.modelWriterAtBinding
-            && current.readFileAutoSelectionGeneration == original.readFileAutoSelectionGeneration
+            && current.bindingGeneration == original.bindingGeneration
             && current.routeOwnerIdentity == original.routeOwnerIdentity
             && current.fileToolAuthoritySourceIdentity == original.fileToolAuthoritySourceIdentity
     }
 
-    @MainActor
     struct FileReadConnection {
         let context: DomainContextIdentity
-        fileprivate let registration: DomainConnectionRegistration
+        let connectionID: UUID
+        /// See `bindingID(for:)`.
+        fileprivate let bindingID: UUID
+        /// Nil for a call that brought its own tab.
+        fileprivate let registration: DomainConnectionRegistration?
         fileprivate let policyID: UUID?
         fileprivate let tab: MCPTabContextSnapshot
 
@@ -192,8 +200,9 @@ final class MCPHostRouteResources {
             tab.runAttemptIDAtBinding
         }
 
-        var connectionID: UUID {
-            registration.connectionID
+        /// Whether the app itself is bound to the tab, rather than this one call.
+        var isRegistered: Bool {
+            registration != nil
         }
 
         var writerAtBinding: AgentSessionRuntimeStore.WriterIdentity? {
@@ -206,21 +215,30 @@ final class MCPHostRouteResources {
         }
     }
 
+    /// Where the tab of a call is kept: under its connection or, when the app is bound to no tab,
+    /// under the call itself until it ends.
+    nonisolated func bindingID(for metadata: MCPRequestMetadata) -> UUID? {
+        guard let call = metadata.invocationID, let tab = runRouteBindings.tabContextByConnectionID[call],
+              !tab.explicitlyBound, tab.runID == nil else { return metadata.connectionID }
+        return call
+    }
+
     /// Capture the current connection before selection or domain reads can suspend, and use its
     /// bound tab for the entire invocation. The route's active presentation is irrelevant here.
-    func fileReadConnection(metadata: MCPRequestMetadata, workspaceID expectedWorkspaceID: UUID? = nil) throws -> FileReadConnection {
-        guard !isClosing, let connectionID = metadata.connectionID,
-              let retained = connections[connectionID],
-              let routed = runRouteBindings.tabContextByConnectionID[connectionID],
+    nonisolated func fileReadConnection(metadata: MCPRequestMetadata, workspaceID expectedWorkspaceID: UUID? = nil) throws -> FileReadConnection {
+        guard !isClosing, let connectionID = metadata.connectionID, let bindingID = bindingID(for: metadata),
+              let routed = runRouteBindings.tabContextByConnectionID[bindingID],
               metadata.windowID == identity.routeID,
               routed.windowID == identity.routeID, routed.routeOwnerIdentity == ObjectIdentifier(self),
               let workspaceID = routed.workspaceID, expectedWorkspaceID.map({ $0 == workspaceID }) ?? true,
               runRouteBindings.connectionIDToRunID[connectionID].map({ $0 == routed.runID }) ?? true,
               metadata.tabContextHint.map({ $0.tabID == routed.tabID && ($0.workspaceID == nil || $0.workspaceID == workspaceID) }) ?? true
         else { throw MCPFileToolAuthorityFailure.unavailable }
+        let retained = bindingID == connectionID ? connections[connectionID] : nil
+        guard retained != nil || bindingID != connectionID else { throw MCPFileToolAuthorityFailure.unavailable }
         return FileReadConnection(
-            context: .init(workspaceID: workspaceID, contextID: routed.tabID),
-            registration: retained.registration, policyID: retained.policyID, tab: routed
+            context: .init(workspaceID: workspaceID, contextID: routed.tabID), connectionID: connectionID, bindingID: bindingID,
+            registration: retained?.registration, policyID: retained?.policyID, tab: routed
         )
     }
 
@@ -236,18 +254,44 @@ final class MCPHostRouteResources {
         return registration
     }
 
-    func fileReadConnectionIsCurrent(_ connection: FileReadConnection) -> Bool {
-        let connectionID = connection.registration.connectionID
-        guard let retained = connections[connectionID] else { return false }
-        return retained.registration == connection.registration && retained.policyID == connection.policyID
-            && fileReadContextIsCurrent(connection.tab, connectionID: connectionID)
-            && (runRouteBindings.connectionIDToRunID[connectionID].map { $0 == connection.tab.runID } ?? true)
+    nonisolated func fileReadConnectionIsCurrent(_ connection: FileReadConnection) -> Bool {
+        if let registration = connection.registration {
+            guard let retained = connections[connection.connectionID], retained.registration == registration,
+                  retained.policyID == connection.policyID else { return false }
+        }
+        return fileReadContextIsCurrent(connection.tab, connectionID: connection.bindingID)
+            && (runRouteBindings.connectionIDToRunID[connection.connectionID].map { $0 == connection.tab.runID } ?? true)
     }
 
-    func fileReadHandle(for connection: FileReadConnection) async throws -> DomainReadContextHandle {
+    /// The chat of a bound tab, or its checkout, changed. The client's next calls work there, and
+    /// the calls it had running end.
+    nonisolated func rebind(_ connection: FileReadConnection, to source: AgentWorkspaceLookupContextSource) {
+        runRouteBindings.withStableMappings {
+            guard fileReadConnectionIsCurrent(connection) else { return }
+            var tab = connection.tab
+            tab.activeAgentSessionID = source.activeAgentSessionID
+            tab.worktreeBindingState = source.worktreeBindingState
+            tab.bindingGeneration = runRouteBindings.takeBindingGeneration()
+            runRouteBindings.tabContextByConnectionID[connection.bindingID] = tab
+        }
+    }
+
+    nonisolated func fileReadHandle(for connection: FileReadConnection) async throws -> DomainReadContextHandle {
         guard let coordinator else { throw MCPFileToolAuthorityFailure.unavailable }
         guard fileReadConnectionIsCurrent(connection) else { throw MCPFileToolAuthorityFailure.superseded }
-        let handle = try await coordinator.resolveReadContext(connection: connection.registration)
+        guard let registration = connection.registration else {
+            let runtime = domainRuntime.identity
+            guard let workspace = await domainRuntime.workspaceStore.workspaceSnapshot(connection.context.workspaceID),
+                  let tab = workspace.contexts.first(where: { $0.metadata.identity == connection.context }), tab.health != .removed,
+                  fileReadConnectionIsCurrent(connection) else { throw MCPFileToolAuthorityFailure.superseded }
+            return DomainReadContextHandle(
+                runtimeID: runtime.runtimeID, runtimeGeneration: runtime.lifecycleGeneration,
+                connectionID: connection.bindingID, connectionGeneration: 1, context: connection.context,
+                workspaceRevision: workspace.revisions.workingRevision, contextRevision: tab.revisions.workingRevision,
+                routingRevision: 0, bindingKind: .appPresentation
+            )
+        }
+        let handle = try await coordinator.resolveReadContext(connection: registration)
         guard fileReadConnectionIsCurrent(connection), handle.context == connection.context,
               MCPServerViewModel.domainReadBindingSatisfiesRequestedRun(requestedRunID: connection.tab.runID, resolvedBindingKind: handle.bindingKind)
         else { throw MCPFileToolAuthorityFailure.superseded }
@@ -259,33 +303,16 @@ final class MCPHostRouteResources {
         return handle
     }
 
-    func drainFileReadSelection(for connection: FileReadConnection, requirement: MCPReadFileAutoSelectionCoordinator.DrainRequirement = .canonicalSelection) async throws {
-        let context = connection.tab
-        let connectionID = connection.registration.connectionID
-        let key = MCPReadFileAutoSelectionCoordinator.ContextKey(
-            windowID: context.windowID, workspaceID: context.workspaceID, tabID: context.tabID,
-            route: .bound(connectionID: connectionID, runID: context.runID),
-            bindingGeneration: context.readFileAutoSelectionGeneration, routeOwnerIdentity: context.routeOwnerIdentity
-        )
-        guard let coordinator = readFileAutoSelectionCoordinator else { return }
-        var keys: [MCPReadFileAutoSelectionCoordinator.ContextKey] = []
-        if let lineage = runRouteBindings.readFileAutoSelectionHandoverLineageByConnectionID[connectionID],
-           lineage.successorKey == key, let runID = context.runID,
-           runRouteBindings.connectionIDByRunID[runID] == connectionID,
-           runRouteBindings.connectionIDToRunID[connectionID] == runID
-        {
-            keys = lineage.predecessorKeys
-        }
-        for candidate in keys + [key] {
-            guard fileReadConnectionIsCurrent(connection) else { throw MCPFileToolAuthorityFailure.superseded }
-            try await MCPServerViewModel.requireReadFileAutoSelectionPrerequisite {
-                await coordinator.drain(requirement, for: candidate)
-            }
-        }
-    }
-
     var hasCurrentModelCatalogRoute: Bool {
         !isClosing && catalogHandle != nil && AppDomainRuntimeComposition.shared.hasRecordedRouteResources(self, in: domainRuntime)
+    }
+
+    /// Reads and changes the saved workspaces in this route's name.
+    var workspaceAuthority: DomainWorkspaceAuthorityClient {
+        .init(
+            store: domainRuntime.workspaceStore, windowID: identity.routeID,
+            metadataPathPolicy: domainRuntime.configuration.metadataPathPolicy
+        )
     }
 
     var historyWorkspaceLocations: HistoryWorkspaceLocationResolver {
@@ -518,14 +545,9 @@ final class MCPHostRouteResources {
     private func renewProviderAttempt(connectionID: UUID, attemptID: UUID?) {
         guard var context = runRouteBindings.tabContextByConnectionID[connectionID],
               context.runAttemptIDAtBinding != attemptID else { return }
-        readFileAutoSelectionCoordinator?.invalidate(
-            context: runRouteBindings.readFileAutoSelectionContextKey(connectionID: connectionID, context: context)
-        )
-        runRouteBindings.nextReadFileAutoSelectionBindingGeneration &+= 1
-        context.readFileAutoSelectionGeneration = runRouteBindings.nextReadFileAutoSelectionBindingGeneration
+        context.bindingGeneration = runRouteBindings.takeBindingGeneration()
         context.runAttemptIDAtBinding = attemptID
         runRouteBindings.tabContextByConnectionID[connectionID] = context
-        runRouteBindings.readFileAutoSelectionHandoverLineageByConnectionID.removeValue(forKey: connectionID)
     }
 
     func installProviderContextSource(_ source: @escaping ProviderContextSource) {
@@ -705,7 +727,7 @@ final class MCPHostRouteResources {
         await domainRuntime.workspaceStore.canonicalWorkspaceSnapshots(workspaceIDs)
     }
 
-    var workspaceStorageDirectory: URL {
+    nonisolated var workspaceStorageDirectory: URL {
         domainRuntime.configuration.workspaceStorageDirectory
     }
 

@@ -26,7 +26,8 @@ final class MCPFileToolProvider: MCPAppToolProviding {
         let metadata: MCPRequestMetadata
         let frozen: MCPFrozenFileToolAuthority
         let dependencies: Dependencies
-        let isRunlessOneShotHint: Bool
+        /// The tab and binding the read started on.
+        let tab: MCPResolvedTabContextSnapshot
 
         var lookupContext: WorkspaceLookupContext {
             frozen.lookupContext
@@ -39,12 +40,12 @@ final class MCPFileToolProvider: MCPAppToolProviding {
         let lookupContext: WorkspaceLookupContext
         let store: WorkspaceFileContextStore
         let isRunlessOneShotHint: Bool
-        let validate: @MainActor () async throws -> Void
+        let validate: @Sendable () async throws -> Void
         let readFile: MCPAppPhysicalCapabilityAdapters.ReadFile
         let readArtifact: MCPAppPhysicalCapabilityAdapters.ReadSelectedAuthorizedGitArtifact
         let search: MCPAppPhysicalCapabilityAdapters.WorkspaceSearch
-        let selectRead: @MainActor @Sendable (ToolResultDTOs.ReadFileReply, String, String) async throws -> Void
-        let selectSearch: @MainActor @Sendable (SearchMode, Int, ToolResultDTOs.SearchResultDTO, [String]) async throws -> Void
+        let selectRead: @Sendable (ToolResultDTOs.ReadFileReply, String, String) async throws -> Void
+        let selectSearch: (@Sendable (SearchMode, Int, ToolResultDTOs.SearchResultDTO, [String]) async throws -> Void)?
     }
 
     private func contentAuthority(_ authority: ReadAuthority) throws -> ContentReadAuthority {
@@ -52,16 +53,14 @@ final class MCPFileToolProvider: MCPAppToolProviding {
         return try .init(
             metadata: authority.metadata, lookupContext: authority.lookupContext,
             store: dependencies.context.requirePromptVM().workspaceFileContextStore,
-            isRunlessOneShotHint: authority.isRunlessOneShotHint,
+            isRunlessOneShotHint: authority.tab.isRunlessOneShotHint,
             validate: { try await self.validate(authority) },
             readFile: dependencies.files.readFile,
             readArtifact: dependencies.files.readSelectedAuthorizedGitArtifact,
             search: dependencies.selection.workspaceSearch,
             selectRead: { reply, path, physicalPath in
-                _ = try await dependencies.files.enqueueReadFileAutoSelection(reply, path, physicalPath, authority.metadata, authority.frozen)
-            }, selectSearch: { mode, lines, reply, paths in
-                _ = try await dependencies.files.enqueueFileSearchAutoSelection(mode, lines, reply, paths, authority.metadata, authority.frozen)
-            }
+                try await dependencies.files.selectReadFile(reply, path, physicalPath, authority.metadata, authority.tab, authority.frozen)
+            }, selectSearch: nil
         )
     }
 
@@ -91,13 +90,6 @@ final class MCPFileToolProvider: MCPAppToolProviding {
                     filePathDisplay: (authority.dependencies.context.requirePromptVM()).filePathDisplayOption,
                     isGenuinelyRootless: authority.frozen.rootCatalogSnapshot.isGenuinelyRootless,
                     validate: { try await self.validate(authority) },
-                    drainSelection: {
-                        if !authority.isRunlessOneShotHint {
-                            try await MCPServerViewModel.requireReadFileAutoSelectionPrerequisite {
-                                try await authority.dependencies.files.drainReadFileAutoSelection(authority.metadata, .canonicalSelection)
-                            }
-                        }
-                    },
                     build: authority.dependencies.files.buildStoreBackedFileTreeResult
                 ))
             case MCPWindowToolName.readFile, MCPWindowToolName.search:
@@ -119,27 +111,38 @@ final class MCPFileToolProvider: MCPAppToolProviding {
             guard let frozen = appContext.frozenFileToolAuthority else {
                 throw MCPFileToolAuthorityFailure.unavailable
             }
-            let authority = ReadAuthority(
+            let authority = await ReadAuthority(
                 metadata: appContext.metadata,
                 frozen: frozen,
                 dependencies: appContext.fileToolDependencies,
-                isRunlessOneShotHint: appContext.resolvedTabContext.isRunlessOneShotHint
+                tab: currentBinding(of: appContext.resolvedTabContext, appContext.metadata, appContext.fileToolDependencies)
             )
             try await validate(authority)
             return authority
         }
         let metadata = await dependencies.context.captureRequestMetadata()
-        let route = try await dependencies.context.resolveTabContextSnapshot(
+        let tab = try await dependencies.context.resolveTabContextSnapshot(
             metadata,
             "file_tool_lookup_scope"
         )
         let frozen = try await dependencies.selection.requiredFileToolLookupContext(metadata)
-        return ReadAuthority(
+        return await ReadAuthority(
             metadata: metadata,
             frozen: frozen,
             dependencies: dependencies,
-            isRunlessOneShotHint: route.isRunlessOneShotHint
+            tab: currentBinding(of: tab, metadata, dependencies)
         )
+    }
+
+    /// Resolving the authority can load the tab's checkout, which renews its binding. The read
+    /// starts on the renewed one. A call routed to another tab meanwhile keeps the outdated one.
+    private func currentBinding(
+        of tab: MCPResolvedTabContextSnapshot, _ metadata: MCPRequestMetadata, _ dependencies: Dependencies
+    ) async -> MCPResolvedTabContextSnapshot {
+        guard let latest = try? await dependencies.context.resolveTabContextSnapshot(metadata, "file_tool_lookup_scope"),
+              latest.snapshot.tabID == tab.snapshot.tabID, latest.snapshot.workspaceID == tab.snapshot.workspaceID
+        else { return tab }
+        return latest
     }
 
     private func validate(_ authority: ReadAuthority) async throws {
@@ -207,7 +210,7 @@ final class MCPFileToolProvider: MCPAppToolProviding {
         }
     }
 
-    private static func withActiveWorktreeStartupBenchmarkTag<T>(
+    private nonisolated static func withActiveWorktreeStartupBenchmarkTag<T>(
         lookupContext: WorkspaceLookupContext,
         _ operation: () async throws -> T
     ) async rethrows -> T {
@@ -226,7 +229,9 @@ final class MCPFileToolProvider: MCPAppToolProviding {
 
     private func fileActionsTool() -> Tool {
         runtime.canonicalTool(name: MCPWindowToolName.fileActions, freshnessPolicy: .providerManaged) { [self] _, args in
-            try await MCPFileActionExecution.reply(args: args, perform: dependencies.files.performFileAction)
+            try await MCPTabFiles.performFileAction(args) { [tabFiles = dependencies.files.tabFiles] in
+                try await tabFiles(MCPWindowToolName.fileActions)
+            }
         }
     }
 
@@ -237,12 +242,11 @@ final class MCPFileToolProvider: MCPAppToolProviding {
         let lookupContext: WorkspaceLookupContext
         let filePathDisplay: FilePathDisplay
         let isGenuinelyRootless: Bool
-        let validate: @MainActor () async throws -> Void
-        let drainSelection: (@MainActor () async throws -> Void)?
+        let validate: @Sendable () async throws -> Void
         let build: MCPAppPhysicalCapabilityAdapters.BuildStoreBackedFileTreeResult
     }
 
-    static func executeDomainRead(args: [String: Value], tree authority: FileTreeAuthority) async throws -> Value {
+    nonisolated static func executeDomainRead(args: [String: Value], tree authority: FileTreeAuthority) async throws -> Value {
         do {
             try await authority.validate()
             let result = try await executeGetFileTree(args: args, authority: authority)
@@ -256,7 +260,7 @@ final class MCPFileToolProvider: MCPAppToolProviding {
         }
     }
 
-    private static func executeGetFileTree(
+    private nonisolated static func executeGetFileTree(
         args: [String: Value],
         authority: FileTreeAuthority
     ) async throws -> Value {
@@ -316,9 +320,6 @@ final class MCPFileToolProvider: MCPAppToolProviding {
                 try Task.checkCancellation()
                 await MCPToolExecutionHandlerPhaseContext.report(.getFileTreeIngressWait, transition: .completed)
                 await MCPToolExecutionHandlerPhaseContext.report(.getFileTreeConstruction)
-                if mode.lowercased() == "selected" {
-                    try await authority.drainSelection?()
-                }
                 let worktreeScope = ToolResultDTOs.WorktreeScopeDTO.sessionBound(from: lookupContext.bindingProjection)
                 let resultAndRootCount = try await authority.build(mode, maxDepth, args["path"]?.stringValue, lookupContext)
                 await MCPToolExecutionHandlerPhaseContext.report(.getFileTreeConstruction, transition: .completed)
@@ -342,7 +343,7 @@ final class MCPFileToolProvider: MCPAppToolProviding {
         }
     }
 
-    static func executeContentRead(
+    nonisolated static func executeContentRead(
         toolName: String, args: [String: Value], authority: ContentReadAuthority,
         sideEffects: MCPDomainReadSideEffectEmitter
     ) async throws -> Value {
@@ -356,7 +357,7 @@ final class MCPFileToolProvider: MCPAppToolProviding {
         }
     }
 
-    private static func executeReadFileBody(
+    private nonisolated static func executeReadFileBody(
         args: [String: Value],
         authority: ContentReadAuthority,
         sideEffects: MCPDomainReadSideEffectEmitter
@@ -462,7 +463,7 @@ final class MCPFileToolProvider: MCPAppToolProviding {
         return value
     }
 
-    private static func readFileFreshnessTimeoutDTO(
+    private nonisolated static func readFileFreshnessTimeoutDTO(
         path: String,
         worktreeScope: ToolResultDTOs.WorktreeScopeDTO? = nil
     ) -> ToolResultDTOs.ReadFileReply {
@@ -481,7 +482,7 @@ final class MCPFileToolProvider: MCPAppToolProviding {
         )
     }
 
-    private static func executeFileSearchToolValue(
+    private nonisolated static func executeFileSearchToolValue(
         args: [String: Value],
         authority: ContentReadAuthority,
         sideEffects: MCPDomainReadSideEffectEmitter
@@ -504,7 +505,7 @@ final class MCPFileToolProvider: MCPAppToolProviding {
         return value
     }
 
-    private static func executeFileSearch(
+    private nonisolated static func executeFileSearch(
         args: [String: Value],
         authority: ContentReadAuthority,
         sideEffects: MCPDomainReadSideEffectEmitter
@@ -856,8 +857,8 @@ final class MCPFileToolProvider: MCPAppToolProviding {
             EditFlowPerf.Stage.Search.providerAutoSelection,
             EditFlowPerf.Dimensions(searchMode: mode.rawValue, contextLines: contextLines)
         ) {
-            if !authority.isRunlessOneShotHint {
-                try await sideEffects.submitAndWait(fingerprint: "file_search_auto_selection") { [select = authority.selectSearch] in
+            if let select = authority.selectSearch, !authority.isRunlessOneShotHint {
+                try await sideEffects.submitAndWait(fingerprint: "file_search_auto_selection") {
                     try await select(mode, contextLines, reply, autoSelectionResolvedPhysicalPaths)
                 }
             }
@@ -866,7 +867,7 @@ final class MCPFileToolProvider: MCPAppToolProviding {
         return reply
     }
 
-    static func searchRetryableFailureDTO(
+    nonisolated static func searchRetryableFailureDTO(
         for error: StoreBackedWorkspaceSearchError,
         worktreeScope: ToolResultDTOs.WorktreeScopeDTO? = nil
     ) -> ToolResultDTOs.SearchResultDTO {
@@ -900,7 +901,7 @@ final class MCPFileToolProvider: MCPAppToolProviding {
         )
     }
 
-    static func searchBackpressureDTO(
+    nonisolated static func searchBackpressureDTO(
         for error: StoreBackedWorkspaceSearchAdmissionError,
         worktreeScope: ToolResultDTOs.WorktreeScopeDTO? = nil
     ) -> ToolResultDTOs.SearchResultDTO {

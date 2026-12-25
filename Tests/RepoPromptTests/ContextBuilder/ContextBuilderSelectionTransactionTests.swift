@@ -1467,7 +1467,6 @@ final class ContextBuilderSelectionTransactionTests: XCTestCase {
         XCTAssertEqual(updatedPrompt, "Host-owned prompt")
         XCTAssertEqual(route.runRouteBindings.tabContextByConnectionID[fixture.connectionID]?.promptText, updatedPrompt)
         XCTAssertNil(fixture.boundContext)
-        XCTAssertFalse(server.readFileAutoSelectionCoordinator(route: route) === server.readFileAutoSelectionCoordinator(route: server.routeResources))
         server.removeTabContext(route: route, forConnectionID: fixture.connectionID, clientName: "Cursor", windowID: route.identity.routeID, runID: fixture.runID)
         await route.close()
         XCTAssertNil(route.runRouteBindings.tabContextByConnectionID[fixture.connectionID])

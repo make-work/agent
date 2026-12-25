@@ -908,7 +908,7 @@ final class AgentSessionLinkCancelledAttemptRouteTests: XCTestCase {
             let binding = fixture.session.persistentSessionBindingIdentity
             let sessionCount = fixture.window.agentModeViewModel.sessions.count
             let pendingCount = server.runRouteBindings.pendingPolicyTokenIDByRunID.count
-            let contextGeneration = original.readFileAutoSelectionGeneration
+            let contextGeneration = original.bindingGeneration
             let live = await server.resolveAgentSessionLinkModelObserverEndpoint(route: server.routeResources, metadata: metadata, network: fixture.manager)
             XCTAssertEqual(live, fixture.endpoint)
 
@@ -924,7 +924,7 @@ final class AgentSessionLinkCancelledAttemptRouteTests: XCTestCase {
             XCTAssertEqual(fixture.session.persistentSessionBindingIdentity, binding)
             XCTAssertEqual(fixture.window.agentModeViewModel.sessions.count, sessionCount)
             XCTAssertEqual(server.runRouteBindings.pendingPolicyTokenIDByRunID.count, pendingCount)
-            XCTAssertEqual(server.runRouteBindings.tabContextByConnectionID[fixture.connectionID]?.readFileAutoSelectionGeneration, contextGeneration)
+            XCTAssertEqual(server.runRouteBindings.tabContextByConnectionID[fixture.connectionID]?.bindingGeneration, contextGeneration)
             XCTAssertEqual(server.runRouteBindings.connectionIDToRunID[fixture.connectionID], fixture.runID)
             await fixture.manager.removeConnection(fixture.connectionID)
             let terminal = await server.resolveAgentSessionLinkModelObserverEndpoint(route: server.routeResources, metadata: metadata, network: fixture.manager)

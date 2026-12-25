@@ -79,6 +79,15 @@ final class AgentSessionComposerSubmitRuntimeTests: XCTestCase {
         XCTAssertFalse(session.blocksOwnedSubagentCleanup)
     }
 
+    func testAnAcceptedFollowUpBlocksDeletionUntilItIsSent() {
+        let (scope, session, _) = boundFixture()
+        defer { withExtendedLifetime(scope) {} }
+        XCTAssertFalse(session.blocksOwnedSubagentCleanup)
+        XCTAssertTrue(session.enqueueDirectFollowUp {})
+        XCTAssertFalse(session.runState.isActive)
+        XCTAssertTrue(session.blocksOwnedSubagentCleanup)
+    }
+
     func testLifecycleMutationClaimIsNotAnAdvertisedPendingInput() throws {
         let (scope, session, command) = boundFixture()
         let target = try XCTUnwrap(scope.submissions.programmaticTarget(command))

@@ -53,7 +53,7 @@ extension HostContextBuilderRun {
             tabID: tab.id,
             files: files,
             lookup: lookup,
-            reviewGitContext: workspaceContext.reviewGitContext,
+            reviewGitContext: reviewGitContext,
             include: include,
             display: display
         )

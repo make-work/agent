@@ -13,7 +13,7 @@ import RepoPromptWorkspaceCore
 final class MCPWorktreeToolProvider: MCPAppToolProviding {
     let group: MCPAppToolGroup = .git
 
-    private let runtime: MCPAppToolBinder
+    private let runtime: MCPAppToolBinder?
     typealias Dependencies = (
         execution: MCPAppPhysicalCapabilityAdapters.Execution,
         context: MCPAppPhysicalCapabilityAdapters.Context,
@@ -22,6 +22,8 @@ final class MCPWorktreeToolProvider: MCPAppToolProviding {
 
     private let physical: Dependencies?
     let canonicalCommand: (@MainActor (ToolInvocationContext) -> AgentSessionRuntimeStore.Command?)?
+    /// Set while serving one call of an outside app that is bound to a tab.
+    let tabClient: (tab: MCPBoundTab, resources: MCPTabClientResources)?
 
     func physicalDependencies() throws -> Dependencies {
         guard let physical else { throw MCPError.invalidRequest("This worktree request requires a physical presenter") }
@@ -53,6 +55,7 @@ final class MCPWorktreeToolProvider: MCPAppToolProviding {
         self.runtime = runtime
         physical = (execution: execution, context: context, selection: selection)
         canonicalCommand = nil
+        tabClient = nil
         self.resolveSpawnParentSessionID = resolveSpawnParentSessionID
         self.resolveObserverEndpoint = resolveObserverEndpoint
         self.hasManageGrant = hasManageGrant
@@ -60,9 +63,21 @@ final class MCPWorktreeToolProvider: MCPAppToolProviding {
         self.resolver = resolver
     }
 
-    init(runtime: MCPAppToolBinder, canonicalCommand: @escaping @MainActor (ToolInvocationContext) -> AgentSessionRuntimeStore.Command?) {
-        self.runtime = runtime
+    convenience init(canonicalCommand: @escaping @MainActor (ToolInvocationContext) -> AgentSessionRuntimeStore.Command?) {
+        self.init(canonicalCommand: canonicalCommand, tabClient: nil)
+    }
+
+    convenience init(tab: MCPBoundTab, resources: MCPTabClientResources) {
+        self.init(canonicalCommand: nil, tabClient: (tab, resources))
+    }
+
+    private init(
+        canonicalCommand: (@MainActor (ToolInvocationContext) -> AgentSessionRuntimeStore.Command?)?,
+        tabClient: (tab: MCPBoundTab, resources: MCPTabClientResources)?
+    ) {
+        runtime = nil
         self.canonicalCommand = canonicalCommand
+        self.tabClient = tabClient
         physical = nil
         resolveSpawnParentSessionID = { _, _ in nil }
         resolveObserverEndpoint = { _, _ in nil }
@@ -102,7 +117,8 @@ final class MCPWorktreeToolProvider: MCPAppToolProviding {
     }
 
     func buildTools() -> [Tool] {
-        [
+        guard let runtime else { return [] }
+        return [
             runtime.canonicalTool(name: MCPWindowToolName.manageWorktree, freshnessPolicy: .providerManaged) { [self] invocation, args in
                 try await Value(executeManageWorktree(args: args, invocationContext: invocation.context))
             }
@@ -847,7 +863,6 @@ final class MCPWorktreeToolProvider: MCPAppToolProviding {
 
     private struct BindingRequest {
         let sessionID: UUID
-        let invocation: AgentModeViewModel.WorktreeBindingMutationInvocationIdentity?
         let authority: AgentSessionTargetOperationGuard.WorktreeBindingAuthority
         let admission: AgentSessionWorktreeRuntime.Admission
         /// Call-scoped presentation/continuation adapter, never the writer-selection authority.
@@ -870,6 +885,9 @@ final class MCPWorktreeToolProvider: MCPAppToolProviding {
             return try await resolveHostBindingRequest(
                 explicitSessionID: explicitSessionID, invocationContext: invocationContext, canonicalCommand: canonicalCommand
             )
+        }
+        if let tabClient {
+            return try await resolveTabBindingRequest(explicitSessionID: explicitSessionID, tab: tabClient.tab, resources: tabClient.resources)
         }
         let dependencies = try physicalDependencies()
         let resolved: MCPResolvedTabContextSnapshot? = if explicitSessionID == nil {
@@ -912,26 +930,8 @@ final class MCPWorktreeToolProvider: MCPAppToolProviding {
             .init(revalidate: {})
         }
 
-        let invocation: AgentModeViewModel.WorktreeBindingMutationInvocationIdentity? = if metadata.runPurpose == .agentModeRun,
-                                                                                           MCPClientIdentity.matches(
-                                                                                               metadata.clientName,
-                                                                                               AgentProviderKind.codexMCPClientID
-                                                                                           ),
-                                                                                           let connectionID = metadata.connectionID,
-                                                                                           let invokingSessionID = resolved?.snapshot.activeAgentSessionID,
-                                                                                           let runID = resolved?.snapshot.runID
-        {
-            .init(
-                connectionID: connectionID,
-                sessionID: invokingSessionID,
-                runID: runID,
-                provider: .codexExec
-            )
-        } else {
-            nil
-        }
         guard let capturedAdmission else {
-            throw MCPError.invalidParams("The requested agent session is not currently available.")
+            throw Self.chatUnavailable
         }
         let admission: AgentSessionWorktreeRuntime.Admission
         do {
@@ -939,13 +939,13 @@ final class MCPWorktreeToolProvider: MCPAppToolProviding {
         } catch {
             try await authority.revalidate()
             if case AgentSessionWorktreeRuntime.TransitionError.unavailable = error {
-                throw MCPError.invalidParams("The requested agent session is not currently available.")
+                throw Self.chatUnavailable
             }
             throw error
         }
         try await authority.revalidate()
         try admission.requireCurrent()
-        return BindingRequest(sessionID: sessionID, invocation: invocation, authority: authority, admission: admission, agentModeVM: agentModeVM)
+        return BindingRequest(sessionID: sessionID, authority: authority, admission: admission, agentModeVM: agentModeVM)
     }
 
     private func resolveHostBindingRequest(
@@ -980,7 +980,7 @@ final class MCPWorktreeToolProvider: MCPAppToolProviding {
         try requireOrigin()
         try await authority.revalidate()
         try requireOrigin()
-        guard let target else { throw MCPError.invalidParams("The requested agent session is not currently available.") }
+        guard let target else { throw Self.chatUnavailable }
         let admission: AgentSessionWorktreeRuntime.Admission
         do {
             admission = try await ExecutionAdmission(target).resolve()
@@ -995,13 +995,7 @@ final class MCPWorktreeToolProvider: MCPAppToolProviding {
         }
         try await authority.revalidate()
         try current()
-        let metadata = invocationContext.metadata
-        let invocation: AgentModeViewModel.WorktreeBindingMutationInvocationIdentity? = if let connectionID = metadata.connectionID,
-                                                                                           let runID = origin.writer.session.runID, MCPClientIdentity.matches(metadata.clientName, AgentProviderKind.codexMCPClientID)
-        {
-            .init(connectionID: connectionID, sessionID: originID, runID: runID, provider: .codexExec)
-        } else { nil }
-        return BindingRequest(sessionID: targetID, invocation: invocation, authority: .init(
+        return BindingRequest(sessionID: targetID, authority: .init(
             revalidate: {
                 try await authority.revalidate()
                 try current()
@@ -1010,6 +1004,51 @@ final class MCPWorktreeToolProvider: MCPAppToolProviding {
                 try authority.commit(body)
             }
         ), admission: admission, agentModeVM: nil)
+    }
+
+    /// An outside app may name any open chat of its tab's workspace. Without a name, it means the tab's own.
+    private func resolveTabBindingRequest(
+        explicitSessionID: UUID?, tab: MCPBoundTab, resources: MCPTabClientResources
+    ) async throws -> BindingRequest {
+        guard let sessionID = explicitSessionID ?? tab.lookupSource.activeAgentSessionID else {
+            throw MCPError.invalidParams("session_id is required because current MCP routing does not resolve an active Agent session.")
+        }
+        let captured = Self.openChat(sessionID, of: tab).map(ExecutionAdmission.init)
+        let authority = try await AgentSessionTargetOperationGuard.requireWorktreeBindingAuthority(
+            targetSessionID: sessionID, caller: .administrativePrincipal, resolveObserverEndpoint: { nil },
+            resolveTargetProvenance: { .unknown(targetSessionID: $0) }, hasManageGrant: hasManageGrant
+        )
+        guard let captured else { throw Self.chatUnavailable }
+        let admission: AgentSessionWorktreeRuntime.Admission
+        do {
+            admission = try await captured.resolve()
+        } catch AgentSessionWorktreeRuntime.TransitionError.unavailable {
+            throw Self.chatUnavailable
+        }
+        try await tab.requireCurrent()
+        try admission.requireCurrent()
+        return BindingRequest(sessionID: sessionID, authority: .init(
+            revalidate: {
+                try await authority.revalidate()
+                try await tab.requireCurrent()
+                guard explicitSessionID == nil else { return }
+                guard try await tab.content(resources).chat() == sessionID else { throw MCPFileToolAuthorityFailure.superseded }
+            }, commit: { body in
+                guard tab.holdsTab else { throw MCPFileToolAuthorityFailure.superseded }
+                try authority.commit(body)
+            }
+        ), admission: admission, agentModeVM: nil)
+    }
+
+    static var chatUnavailable: MCPError {
+        .invalidParams("The requested agent session is not currently available.")
+    }
+
+    static func openChat(_ sessionID: UUID, of tab: MCPBoundTab) -> AgentSessionRuntimeStore.Command? {
+        guard case let .unique(writer) = AgentSessionRuntimeStore.shared.resolveWriter(
+            sessionID: sessionID, expectedWorkspaceID: tab.workspaceID
+        ) else { return nil }
+        return try? writer.admitCommand().get()
     }
 
     // MARK: - Repository and worktree resolution
@@ -1061,6 +1100,16 @@ final class MCPWorktreeToolProvider: MCPAppToolProviding {
                 workspaceID: command.identity.workspaceID, declaredRepoPaths: admission.resources.declaredRepoPaths,
                 bindingSource: source, lookupContext: lookup.context, lookupRoots: lookup.roots
             ), allRepos: repos, visibleRoots: lookup.roots, lookupContext: lookup.context, mutationRootMappings: lookup.mappings, validate: validate)
+        }
+        if let (tab, resources) = tabClient {
+            let source = try await tab.source(resources)
+            let roots = await source.files.rootRefs(scope: source.lookup.rootScope)
+            return await DiscoveryContext(metadata: invocationContext.metadata, election: .init(
+                workspaceID: tab.workspaceID, declaredRepoPaths: source.lease.snapshot.document.metadata.repoPaths,
+                bindingSource: tab.lookupSource, lookupContext: source.lookup, lookupRoots: roots
+            ), allRepos: discoverGitRepos(in: roots), visibleRoots: roots, lookupContext: source.lookup,
+            mutationRootMappings: source.lookup.domainMutationPhysicalRootMappings(store: source.files),
+            validate: { try await tab.requireCurrent(source) })
         }
         let dependencies = try physicalDependencies()
         guard let workspaceManager = dependencies.context.workspaceManager,

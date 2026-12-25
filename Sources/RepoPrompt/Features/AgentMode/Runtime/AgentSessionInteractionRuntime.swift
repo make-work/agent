@@ -79,6 +79,7 @@ final class AgentSessionInteractionRuntime {
         let writer: AgentSessionRuntimeStore.WriterIdentity
         let runID: UUID?
         let runAttemptID: UUID?
+        let comesFromItsRun: Bool
     }
 
     var questionWaits: [ObjectIdentifier: QuestionWait] = [:]

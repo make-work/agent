@@ -157,7 +157,7 @@ struct NotificationSettingDescriptor {
 }
 
 extension GlobalSettingsStore {
-    func notificationSetting(_ descriptor: NotificationSettingDescriptor) -> Bool {
+    nonisolated func notificationSetting(_ descriptor: NotificationSettingDescriptor) -> Bool {
         notificationPreferences()[keyPath: descriptor.preference]
     }
 

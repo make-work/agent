@@ -44,6 +44,24 @@ extension MCPServerViewModel {
             "Retry the tool call once. If it fails again, tell the user the RepoPrompt connection failed and ask them to restart this Agent Mode run."
     }
 
+    nonisolated static func tabContextConflictMessage(
+        toolName: String, hint: MCPTabContextHint, bound: MCPTabContextSnapshot
+    ) -> String {
+        var conflicts: [String] = []
+        if hint.tabID != bound.tabID {
+            conflicts.append("context_id hint=\(hint.tabID), bound=\(bound.tabID)")
+        }
+        if let workspaceID = hint.workspaceID, workspaceID != bound.workspaceID {
+            conflicts.append("workspace_id hint=\(workspaceID), bound=\(bound.workspaceID?.uuidString ?? "none")")
+        }
+        if let windowID = hint.windowID, windowID != bound.windowID {
+            conflicts.append("window_id hint=\(windowID), bound=\(bound.windowID)")
+        }
+        return "Explicit tab context hint for \(toolName) conflicts with this connection's authoritative " +
+            "tab-context binding: \(conflicts.joined(separator: "; ")); clear or intentionally rebind " +
+            "the connection before targeting a different tab context."
+    }
+
     static func hint(_ hint: MCPTabContextHint, matches context: MCPTabContextSnapshot) -> Bool {
         guard hint.tabID == context.tabID else { return false }
         if let workspaceID = hint.workspaceID, context.workspaceID != workspaceID { return false }
@@ -74,18 +92,15 @@ extension MCPServerViewModel {
             }
         }
 
-        routeResources.runRouteBindings.readFileAutoSelectionHandoverLineageByConnectionID.removeValue(forKey: previousConnection)
-        routeResources.runRouteBindings.readFileAutoSelectionHandoverLineageByConnectionID.removeValue(forKey: connectionID)
         fileToolLookupContextCacheByConnectionID.removeValue(forKey: routeResources.connectionKey(previousConnection))
         supersedePendingFileToolLookupContextResolution(route: routeResources, connectionID: previousConnection)
         routeResources.runRouteBindings.tabContextByConnectionID.removeValue(forKey: previousConnection)
-        invalidateReadFileAutoSelection(route: routeResources, connectionID: previousConnection, context: existing)
         endMirroringForConnection(route: routeResources, previousConnection)
         routeResources.runRouteBindings.connectionIDToRunID.removeValue(forKey: previousConnection)
         routeResources.runRouteBindings.presentationWindowByConnection.removeValue(forKey: previousConnection)
 
         var rebound = existing
-        activateReadFileAutoSelection(route: routeResources, &rebound)
+        stampBinding(route: routeResources, &rebound)
         routeResources.runRouteBindings.tabContextByConnectionID[connectionID] = rebound
         routeResources.runRouteBindings.presentationWindowByConnection[connectionID] = rebound.windowID
         let mappingOK = registerRunIDMapping(route: routeResources, connectionID: connectionID, runID: runID, windowID: rebound.windowID)
@@ -132,23 +147,7 @@ extension MCPServerViewModel {
                 bound: bound
             ) {
                 if let explicitHint, !Self.hint(explicitHint, matches: bound) {
-                    var conflicts: [String] = []
-                    if explicitHint.tabID != bound.tabID {
-                        conflicts.append("context_id hint=\(explicitHint.tabID), bound=\(bound.tabID)")
-                    }
-                    if let workspaceID = explicitHint.workspaceID, workspaceID != bound.workspaceID {
-                        conflicts.append(
-                            "workspace_id hint=\(workspaceID), bound=\(bound.workspaceID?.uuidString ?? "none")"
-                        )
-                    }
-                    if let windowID = explicitHint.windowID, windowID != bound.windowID {
-                        conflicts.append("window_id hint=\(windowID), bound=\(bound.windowID)")
-                    }
-                    throw MCPError.invalidParams(
-                        "Explicit tab context hint for \(toolName) conflicts with this connection's authoritative " +
-                            "tab-context binding: \(conflicts.joined(separator: "; ")); clear or intentionally rebind " +
-                            "the connection before targeting a different tab context."
-                    )
+                    throw MCPError.invalidParams(Self.tabContextConflictMessage(toolName: toolName, hint: explicitHint, bound: bound))
                 }
                 if let hinted = resolvedWindowID {
                     if let existing = routeResources.runRouteBindings.presentationWindowByConnection[connectionID], existing != hinted {
@@ -713,7 +712,6 @@ extension MCPServerViewModel {
         routingWaitGeneration: UUID? = nil
     ) {
         guard routeResources.runRouteBindings.allowsLegacyCleanup(runID: runID, connectionID: connectionID) else { return }
-        routeResources.runRouteBindings.readFileAutoSelectionHandoverLineageByConnectionID.removeValue(forKey: connectionID)
         if routeResources.runRouteBindings.connectionIDByRunID[runID] == connectionID {
             routeResources.runRouteBindings.connectionIDByRunID.removeValue(forKey: runID)
             routeResources.runRouteBindings.pendingPolicyTokenIDByRunID.removeValue(forKey: runID)
@@ -866,7 +864,6 @@ extension MCPServerViewModel {
         } else {
             inheritDisplacedRunContextIfNeeded(route: routeResources, for: token, clientName: clientName)
         }
-        routeResources.runRouteBindings.installReadFileAutoSelectionHandoverLineage(for: token)
         tabContextLog("registerPendingPolicyRunIDMapping connectionID=\(connectionID) runID=\(runID) windowID=\(windowID)")
         return token
     }
@@ -890,7 +887,7 @@ extension MCPServerViewModel {
         else { return }
 
         var inherited = displacedContext
-        activateReadFileAutoSelection(route: routeResources, &inherited)
+        stampBinding(route: routeResources, &inherited)
         routeResources.runRouteBindings.tabContextByConnectionID[token.connectionID] = inherited
         routeResources.publishBinding(connectionID: token.connectionID, context: inherited)
         if let clientName { recordLastContext(route: routeResources, clientName: clientName, context: inherited) }
@@ -998,9 +995,7 @@ extension MCPServerViewModel {
             connectionID: connectionID,
             context: context
         )
-        invalidateReadFileAutoSelection(route: routeResources, connectionID: connectionID, context: context)
         endMirroringForConnection(route: routeResources, connectionID)
-        routeResources.runRouteBindings.readFileAutoSelectionHandoverLineageByConnectionID.removeValue(forKey: connectionID)
         fileToolLookupContextCacheByConnectionID.removeValue(forKey: routeResources.connectionKey(connectionID))
         pendingFileToolLookupContextResolutionByConnectionID.removeValue(forKey: routeResources.connectionKey(connectionID))?.task.cancel()
         routeResources.runRouteBindings.tabContextByConnectionID.removeValue(forKey: connectionID)
@@ -1051,23 +1046,20 @@ extension MCPServerViewModel {
             )
         }
 
-        let alreadyFinishedAutoSelection: Bool
-        if routeResources.runRouteBindings.tabContextByConnectionID[connectionID]?.runID == expectedRunID {
-            alreadyFinishedAutoSelection = false
-        } else if let detached = routeResources.runRouteBindings.detachedContextBuilderTabContextByRunID[expectedRunID],
+        if routeResources.runRouteBindings.tabContextByConnectionID[connectionID]?.runID != expectedRunID {
+            guard let detached = routeResources.runRouteBindings.detachedContextBuilderTabContextByRunID[expectedRunID],
                   detached.connectionID == connectionID,
                   detached.context.runID == expectedRunID
-        {
+            else {
+                return ContextBuilderTabContextCommitResult(
+                    outcome: .missingFinalContext(runID: expectedRunID, connectionID: connectionID),
+                    committedTab: nil
+                )
+            }
             // Destructively claim the run-owned snapshot and move it into the existing
             // commit implementation without suspending between removal and insertion.
             routeResources.runRouteBindings.detachedContextBuilderTabContextByRunID.removeValue(forKey: expectedRunID)
             routeResources.runRouteBindings.tabContextByConnectionID[connectionID] = detached.context
-            alreadyFinishedAutoSelection = true
-        } else {
-            return ContextBuilderTabContextCommitResult(
-                outcome: .missingFinalContext(runID: expectedRunID, connectionID: connectionID),
-                committedTab: nil
-            )
         }
 
         if var finalContext = routeResources.runRouteBindings.tabContextByConnectionID[connectionID],
@@ -1087,12 +1079,10 @@ extension MCPServerViewModel {
             expectedRunID: expectedRunID,
             isStillCurrent: isStillCurrent,
             progressReporter: progressReporter,
-            deferRunMappingCleanupUntilCaller: deferRunMappingCleanupUntilCaller,
-            readFileAutoSelectionAlreadyFinished: alreadyFinishedAutoSelection
+            deferRunMappingCleanupUntilCaller: deferRunMappingCleanupUntilCaller
         )
 
-        // Peer EOF may have transferred the live context while its auto-selection lane
-        // was finishing. The locally captured commit snapshot remains authoritative;
+        // Peer EOF may have transferred the live context meanwhile. The locally captured commit snapshot remains authoritative;
         // consume any duplicate detached ownership exactly once.
         if routeResources.runRouteBindings.detachedContextBuilderTabContextByRunID[expectedRunID]?.connectionID == connectionID {
             routeResources.runRouteBindings.detachedContextBuilderTabContextByRunID.removeValue(forKey: expectedRunID)
@@ -1131,8 +1121,7 @@ extension MCPServerViewModel {
         expectedRunID: UUID? = nil,
         isStillCurrent: @MainActor () -> Bool = { true },
         progressReporter: ContextBuilderMCPProgressReporter? = nil,
-        deferRunMappingCleanupUntilCaller: Bool = false,
-        readFileAutoSelectionAlreadyFinished: Bool = false
+        deferRunMappingCleanupUntilCaller: Bool = false
     ) async -> Bool {
         await commitAndClearTabContextSnapshot(
             route: routeResources,
@@ -1140,8 +1129,7 @@ extension MCPServerViewModel {
             expectedRunID: expectedRunID,
             isStillCurrent: isStillCurrent,
             progressReporter: progressReporter,
-            deferRunMappingCleanupUntilCaller: deferRunMappingCleanupUntilCaller,
-            readFileAutoSelectionAlreadyFinished: readFileAutoSelectionAlreadyFinished
+            deferRunMappingCleanupUntilCaller: deferRunMappingCleanupUntilCaller
         ) != nil
     }
 
@@ -1152,12 +1140,10 @@ extension MCPServerViewModel {
         expectedRunID: UUID? = nil,
         isStillCurrent: @MainActor () -> Bool = { true },
         progressReporter: ContextBuilderMCPProgressReporter? = nil,
-        deferRunMappingCleanupUntilCaller: Bool = false,
-        readFileAutoSelectionAlreadyFinished: Bool = false
+        deferRunMappingCleanupUntilCaller: Bool = false
     ) async -> CommittedTabWrite? {
         // Capture the authoritative snapshot on the main actor before the first suspension.
-        // Connection cleanup may remove the dictionary entry while draining auto-selection,
-        // but it cannot invalidate this locally owned snapshot.
+        // Connection cleanup may remove the dictionary entry later, but it cannot invalidate this locally owned snapshot.
         guard let commitOwnedContext = routeResources.runRouteBindings.tabContextByConnectionID[connectionID] else { return nil }
 
         // Decide whether we will commit stored UI state for this context.
@@ -1168,29 +1154,10 @@ extension MCPServerViewModel {
             shouldCommit = false
         }
 
-        if shouldCommit, !readFileAutoSelectionAlreadyFinished {
-            let key = readFileAutoSelectionContextKey(connectionID: connectionID, context: commitOwnedContext)
-            await progressReporter?(.readFileAutoSelectionFinish)
-            let finishResult = await readFileAutoSelectionCoordinator(route: routeResources).finish(context: key)
-            evictReadFileAutoSelectionCoverageCertificate(for: key)
-            #if DEBUG
-                readFileAutoSelectionForcedAuthoritativeProbeIDsByContext.removeValue(forKey: key)
-            #endif
-            if finishResult == .cancelled || finishResult == .invalidated {
-                shouldCommit = false
-            }
-            if !isStillCurrent() || Task.isCancelled {
-                shouldCommit = false
-            }
-        } else if !shouldCommit {
-            invalidateReadFileAutoSelection(route: routeResources, connectionID: connectionID, context: commitOwnedContext)
-        }
-
         // Clear the mutable tab snapshot regardless of mismatch so future calls cannot
         // mutate state being committed. Successful Context Builder completion may retain
         // the connection/run routing maps until its independently-owned transport teardown joins.
         endMirroringForConnection(route: routeResources, connectionID)
-        routeResources.runRouteBindings.readFileAutoSelectionHandoverLineageByConnectionID.removeValue(forKey: connectionID)
         fileToolLookupContextCacheByConnectionID.removeValue(forKey: routeResources.connectionKey(connectionID))
         pendingFileToolLookupContextResolutionByConnectionID.removeValue(forKey: routeResources.connectionKey(connectionID))?.task.cancel()
         routeResources.runRouteBindings.tabContextByConnectionID.removeValue(forKey: connectionID)
@@ -1231,47 +1198,6 @@ extension MCPServerViewModel {
         return committedTab
     }
 
-    #if DEBUG
-        @MainActor
-        func readFileAutoSelectionHandoverPredecessorConnectionIDsForTesting(
-            connectionID: UUID
-        ) -> [UUID] {
-            guard let context = routeResources.runRouteBindings.tabContextByConnectionID[connectionID],
-                  let runID = context.runID,
-                  routeResources.runRouteBindings.connectionIDByRunID[runID] == connectionID,
-                  routeResources.runRouteBindings.connectionIDToRunID[connectionID] == runID,
-                  let lineage = runRouteBindings.readFileAutoSelectionHandoverLineageByConnectionID[connectionID],
-                  lineage.successorKey == readFileAutoSelectionContextKey(
-                      connectionID: connectionID,
-                      context: context
-                  )
-            else { return [] }
-            return lineage.predecessorKeys.compactMap { key in
-                guard case let .bound(predecessorConnectionID, _) = key.route else { return nil }
-                return predecessorConnectionID
-            }
-        }
-    #endif
-
-    @MainActor
-    func finishReadFileAutoSelectionForConnectionTeardown(route routeResources: MCPHostRouteResources, connectionID: UUID) async {
-        guard let context = routeResources.runRouteBindings.tabContextByConnectionID[connectionID] else { return }
-        let key = readFileAutoSelectionContextKey(connectionID: connectionID, context: context)
-        _ = await readFileAutoSelectionCoordinator(route: routeResources).finish(context: key)
-        evictReadFileAutoSelectionCoverageCertificate(for: key)
-        #if DEBUG
-            readFileAutoSelectionForcedAuthoritativeProbeIDsByContext.removeValue(forKey: key)
-            await MCPReadFileAutoSelectionProbeRegistry.shared.cancel(
-                serverIdentity: ObjectIdentifier(self),
-                contextKey: key
-            )
-            await MCPApplyEditsRebaseProbeRegistry.shared.cancel(
-                serverIdentity: ObjectIdentifier(self),
-                contextKey: key
-            )
-        #endif
-    }
-
     @MainActor
     func removeTabContext(
         route routeResources: MCPHostRouteResources,
@@ -1282,11 +1208,9 @@ extension MCPServerViewModel {
         removeQueuedPendingContext: Bool = true
     ) {
         if let connectionID {
-            routeResources.runRouteBindings.readFileAutoSelectionHandoverLineageByConnectionID.removeValue(forKey: connectionID)
             if let context = routeResources.runRouteBindings.tabContextByConnectionID[connectionID],
                runID == nil || context.runID == runID
             {
-                invalidateReadFileAutoSelection(route: routeResources, connectionID: connectionID, context: context)
                 endMirroringForConnection(route: routeResources, connectionID)
                 fileToolLookupContextCacheByConnectionID.removeValue(forKey: routeResources.connectionKey(connectionID))
                 pendingFileToolLookupContextResolutionByConnectionID.removeValue(forKey: routeResources.connectionKey(connectionID))?.task.cancel()
@@ -1329,9 +1253,6 @@ extension MCPServerViewModel {
         if let runID, connectionID == nil {
             routeResources.runRouteBindings.detachedContextBuilderTabContextByRunID.removeValue(forKey: runID)
             // This is an explicit cleanup by runID (called when discovery ends)
-            for (boundConnectionID, context) in routeResources.runRouteBindings.tabContextByConnectionID.snapshot where context.runID == runID {
-                routeResources.runRouteBindings.readFileAutoSelectionHandoverLineageByConnectionID.removeValue(forKey: boundConnectionID)
-            }
             if let mappedConnection = routeResources.runRouteBindings.connectionIDByRunID[runID] {
                 routeResources.runRouteBindings.connectionIDToRunID.removeValue(forKey: mappedConnection)
                 routeResources.runRouteBindings.presentationWindowByConnection.removeValue(forKey: mappedConnection)

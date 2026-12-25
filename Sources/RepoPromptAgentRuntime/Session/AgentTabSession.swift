@@ -241,6 +241,11 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
         composerState.hasDraft || hasDraftIntake
     }
 
+    /// Input the user would lose with the chat: typed text, files, or a returned, waiting or outgoing message.
+    package var holdsUnsentInput: Bool {
+        hasLinkedWakeDraft || !composerState.dispatching.isEmpty || !pendingInstructions.isEmpty
+    }
+
     /// Occupancy edges that `monitorReadinessChangePublisher` omits. It carries no draft content.
     package let operatorPresenceOccupancySignal = PassthroughSubject<Void, Never>()
 
@@ -307,6 +312,7 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
     package var commandFactsByItemID: [UUID: AgentCommandItemFacts] = [:]
     package var onSourceItemsChanged: ((AgentTabSession, AgentSourceItemsMutation) -> Void)?
     var writerRunStateDidChange: (() -> Void)?
+    var checkoutDidChange: (() -> Void)?
     var withdrawStartupCatalog: (() -> Void)?
     package var onRunStateChanged: ((AgentTabSession) -> Void)?
     package var onTerminalCommitSettled: ((AgentTabSession) -> Void)?
@@ -562,7 +568,10 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
 
     package var worktreeBindingTransitionOwner: UUID?
     package var worktreeBindingTransitionInProgress: Bool = false {
-        didSet { worktreeBindingTransitionOwner = nil }
+        didSet {
+            worktreeBindingTransitionOwner = nil
+            if oldValue != worktreeBindingTransitionInProgress { checkoutDidChange?() }
+        }
     }
 
     /// Runtime-only: an execution-worktree change this session requested for itself from its own
@@ -870,6 +879,7 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
     /// Persisted logical-root to worktree bindings for this Agent session.
     package var worktreeBindings: [AgentSessionWorktreeBinding] = [] {
         willSet { if newValue != worktreeBindings { withdrawStartupCatalog?() } }
+        didSet { if oldValue != worktreeBindings { checkoutDidChange?() } }
     }
 
     /// Persisted resumable worktree-merge operations for this Agent session.
@@ -2092,7 +2102,7 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
             || pendingSupersedingTurnCompletions > 0 || hasBindingBlockingInteraction
             || !codexFallbackQueue.isEmpty || codexFallbackDispatchInFlight != nil
             || !pendingInstructions.isEmpty || !pendingClaudeSteeringInstructions.isEmpty
-            || !pendingACPSteeringInstructions.isEmpty || isSettlingACPBackgroundCompaction
+            || !pendingACPSteeringInstructions.isEmpty || isSettlingACPBackgroundCompaction || hasDirectFollowUps
     }
 
     package var createdByOverseerSessionID: UUID? {
@@ -2109,6 +2119,7 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
     package var hasLoadedPersistedState: Bool = false {
         didSet {
             if oldValue != hasLoadedPersistedState {
+                checkoutDidChange?()
                 noteMonitorObservationInputsChanged()
                 AgentSessionLinkCandidateReadinessSignal.didChange(sessionID: activeAgentSessionID)
             }

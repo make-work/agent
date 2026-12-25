@@ -250,9 +250,7 @@ enum AppSavedAgentSessionExecution {
         // A saved carrier does not attach a presenter to this physical route. Disposal is
         // requested exactly once, and waits for the transferred execution lease's release.
         await owner.requestTerminalDisposal()
-        let authority = DomainWorkspaceAuthorityClient(
-            store: domain.workspaceStore, windowID: route.identity.routeID, metadataPathPolicy: domain.configuration.metadataPathPolicy
-        )
+        let authority = route.workspaceAuthority
         let canonicalStorage = AgentSessionPersistenceRuntime.CanonicalStorage(workspaceID: workspace.id) { id in
             guard let snapshot = await authority.canonicalWorkspaceSnapshot(id), snapshot.health != .removed else { return nil }
             return AgentSessionWorkspaceDescriptor(document: snapshot.document)

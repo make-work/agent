@@ -28,7 +28,8 @@ private actor MCPRunToolStartGate {
 
 extension MCPToolExecutionRuntime {
     /// Optional projection of the legacy single-tool UI slot. It owns neither execution nor
-    /// cancellation registration; a route without presentation uses the same execution path.
+    /// cancellation registration; a route without presentation uses the same execution path and
+    /// never needs the main actor.
     struct Presentation {
         var began: @MainActor (UUID) -> Void = { _ in }
         var registered: @MainActor (UUID, @escaping () -> Void) -> Void = { _, _ in }
@@ -46,7 +47,8 @@ extension MCPToolExecutionRuntime {
         selfCallOrigin: AgentSelfMCPCallOrigin? = nil,
         lifecycleCorrelation: EditFlowPerf.LifecycleCorrelation? = nil,
         validateInvocation: @escaping MCPToolInvocationValidator,
-        presentation: Presentation = .init(),
+        presentation: Presentation? = nil,
+        isolation _: isolated (any Actor)? = #isolation,
         body: @escaping @Sendable () async throws -> T
     ) async throws -> T {
         let name = invocation.toolName
@@ -66,7 +68,7 @@ extension MCPToolExecutionRuntime {
             correlation: lifecycleCorrelation,
             EditFlowPerf.Dimensions(toolName: name)
         )
-        presentation.began(toolToken)
+        await presentation?.began(toolToken)
 
         let startGate = MCPRunToolStartGate()
         // Do not let the provider begin until registration and final dispatch validation finish.
@@ -112,12 +114,7 @@ extension MCPToolExecutionRuntime {
                 }
             }
         }
-        EditFlowPerf.lifecycleEvent(
-            EditFlowPerf.Lifecycle.MCPRunTool.registrationMainActorEntered,
-            correlation: lifecycleCorrelation,
-            EditFlowPerf.Dimensions(toolName: name)
-        )
-        presentation.registered(toolToken) { task.cancel() }
+        await presentation?.registered(toolToken) { task.cancel() }
         registerToolExecution(
             executionID: toolToken, runID: indexedRunID, owningRunID: owningRunID ?? indexedRunID,
             connectionID: capturedConnectionID,
@@ -129,7 +126,7 @@ extension MCPToolExecutionRuntime {
             task.cancel()
             await startGate.open()
             unregisterToolExecution(executionID: toolToken, countAsEnded: false)
-            presentation.finished(toolToken)
+            await presentation?.finished(toolToken)
             throw ServerNetworkManager.ToolDispatchAdmissionError.windowTerminal
         }
         await startGate.open()
@@ -141,7 +138,7 @@ extension MCPToolExecutionRuntime {
         )
         let cleanupExecution = makeCompletionHandler(
             executionID: toolToken, toolName: name, lifecycleCorrelation: lifecycleCorrelation,
-            didFinish: { presentation.finished(toolToken) }
+            didFinish: presentation.map { presentation in { presentation.finished(toolToken) } }
         )
         let cancellationState = EditFlowPerf.begin(
             EditFlowPerf.Stage.MCPToolCall.runToolTimeoutEnvelope,

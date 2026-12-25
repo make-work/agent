@@ -722,7 +722,7 @@ extension ServerNetworkManager {
     }
 
     @MainActor
-    private static func finishReadFileAutoSelectionAndRemoveTabContext(
+    private static func removeTabContexts(
         connectionID: UUID,
         clientName: String?,
         assignedWindowID: Int?,
@@ -749,12 +749,6 @@ extension ServerNetworkManager {
             cleanupWindowID = nil
         }
 
-        for state in targets {
-            await state.mcpServer.finishReadFileAutoSelectionForConnectionTeardown(
-                route: state.mcpServer.routeResources,
-                connectionID: connectionID
-            )
-        }
         var didDetachContextBuilderContext = false
         if let detachContextBuilderRunID {
             for state in targets {
@@ -996,7 +990,7 @@ extension ServerNetworkManager {
 
         let finalResponseDeliverySnapshot =
             await connections[id]?.responseDeliverySnapshot() ?? responseDeliverySnapshot
-        let didDetachContextBuilderContext = await Self.finishReadFileAutoSelectionAndRemoveTabContext(
+        let didDetachContextBuilderContext = await Self.removeTabContexts(
             connectionID: id,
             clientName: cleanupClientName,
             assignedWindowID: assignedWindowID,

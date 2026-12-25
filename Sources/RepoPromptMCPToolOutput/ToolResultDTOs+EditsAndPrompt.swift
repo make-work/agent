@@ -1024,8 +1024,11 @@ package extension ToolResultDTOs {
         package let export: PromptExportReply?
         package let presetsList: PresetsListReply?
         package let selectedPreset: CopyPresetDescriptorDTO?
+        /// Tells the caller when the text is older than the open editor, or not saved yet.
+        package var note: String?
 
         private enum CodingKeys: String, CodingKey {
+            case note
             case op
             case prompt
             case export
@@ -1067,7 +1070,9 @@ package extension ToolResultDTOs {
     /// Unified prompt-context payload for `workspace_context`
     struct PromptContextDTO: Codable, Equatable {
         package let prompt: String
-        package let selection: SelectedFilesReply?
+        package var selection: SelectedFilesReply?
+        /// Selected paths that no longer exist or may not be used. `manage_selection` lists them; not encoded here.
+        package var unresolvedPaths: [String] = []
         /// When requested, raw content blocks (from selected files)
         package let fileBlocks: [String]?
         /// Optional selected file tree
@@ -1077,11 +1082,13 @@ package extension ToolResultDTOs {
         /// Token stats matching user's copy preset settings
         package let userTokenStats: TokenStats?
         /// Explains why tokenStats and userTokenStats differ
-        package let tokenStatsNote: String?
+        package var tokenStatsNote: String?
         /// Cache freshness and pending refresh state for token fields.
-        package let tokenAccounting: TokenAccountingDTO?
+        package var tokenAccounting: TokenAccountingDTO?
         /// Active and effective copy preset information (when override is used)
-        package let copyPreset: CopyPresetContextDTO?
+        package var copyPreset: CopyPresetContextDTO?
+        /// Set when `prompt` is older than the text in the open editor.
+        package var promptNote: String?
         /// Available copy presets (when include contains "presets")
         package let copyPresets: [CopyPresetListItemDTO]?
         /// Active logical→effective worktree scope for filesystem-derived context.
@@ -1115,6 +1122,7 @@ package extension ToolResultDTOs {
 
         private enum CodingKeys: String, CodingKey {
             case prompt
+            case promptNote = "prompt_note"
             case selection
             case fileBlocks = "file_blocks"
             case fileTree = "file_tree"

@@ -384,7 +384,6 @@ extension AgentModeViewModel {
         _ desiredBindings: [AgentSessionWorktreeBinding],
         forSessionID sessionID: UUID,
         intent: WorktreeBindingTransitionIntent,
-        invocation: WorktreeBindingMutationInvocationIdentity? = nil,
         creationHandle: AgentSessionCreationHandle? = nil,
         startupContext: WorktreeStartupContext? = nil,
         initializationHintsByBindingID: [String: WorkspaceRootMaterializationHint] = [:],

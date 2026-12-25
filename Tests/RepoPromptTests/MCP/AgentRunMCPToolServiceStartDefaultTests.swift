@@ -248,6 +248,46 @@ final class MCPToolIdleWaitTests: XCTestCase {
         XCTAssertEqual(runtime.toolEndedCount(runID: runID), 2)
     }
 
+    /// Calls end on any thread, so the last one can end while the run is only starting to wait.
+    @MainActor
+    func testRuntimeIdleWaitNeverMissesALastCallThatEndsElsewhere() async throws {
+        let runtime = MCPToolExecutionRuntime()
+        let runID = UUID()
+        for _ in 0 ..< 200 {
+            let id = UUID()
+            runtime.registerToolExecution(executionID: id, runID: runID, connectionID: nil, toolName: "held", cancel: {})
+            let ending = Task.detached { runtime.unregisterToolExecution(executionID: id) }
+            try await runtime.awaitNoActiveToolExecutions(runID: runID)
+            await ending.value
+        }
+        XCTAssertEqual(runtime.toolEndedCount(runID: runID), 200)
+        XCTAssertEqual(runtime.activeExecutionCount, 0)
+    }
+
+    /// A call that starts while the run's last one is ending is a new thing to wait for.
+    @MainActor
+    func testRuntimeIdleWaitForALaterCallIsNotReleasedByTheEarlierOne() async throws {
+        let runtime = MCPToolExecutionRuntime()
+        let runID = UUID(), earlier = UUID(), later = UUID()
+        var wait: Task<Bool, Error>?
+        runtime.registerToolExecution(executionID: earlier, runID: runID, connectionID: nil, toolName: "held") {
+            // The earlier call is already gone, and whoever waited for it hasn't been told yet.
+            runtime.registerToolExecution(executionID: later, runID: runID, connectionID: nil, toolName: "held", cancel: {})
+            DispatchQueue.main.sync {
+                wait = Task { @MainActor in
+                    try await runtime.awaitNoActiveToolExecutions(runID: runID)
+                    return runtime.hasActiveToolExecutions(runID: runID)
+                }
+            }
+            DispatchQueue.main.sync {} // The wait has started.
+        }
+        await Task.detached { _ = runtime.cancelToolExecution(executionID: earlier, reason: "test") }.value
+        await Task.yield()
+        runtime.unregisterToolExecution(executionID: later)
+        let wasActive = try await XCTUnwrap(wait).value
+        XCTAssertFalse(wasActive, "The wait ended while the later call was running")
+    }
+
     @MainActor
     func testRuntimeWaitScopesRemainDistinctFromToolExecutionsAndExpireByCapturedTimeout() {
         let runtime = MCPToolExecutionRuntime()

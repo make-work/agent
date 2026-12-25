@@ -250,15 +250,6 @@ class PromptViewModel: ObservableObject {
         return .configured(model)
     }
 
-    func mcpOraclePlanningModelResolution() -> MCPOraclePlanningModelResolution {
-        Self.mcpOraclePlanningModelResolution(
-            rawValue: planningModelName,
-            isModelAvailable: { [weak self] model in
-                self?.mcpOracleIsProviderConfigured(for: model) ?? false
-            }
-        )
-    }
-
     func mcpOracleIsProviderConfigured(for model: AIModel) -> Bool {
         apiSettingsViewModel?.oracleModelIsAvailable(model) ?? false
     }

@@ -8,7 +8,11 @@ extension AgentSessionInteractionRuntime {
     /// Admission/loading belongs to the caller's existing lifecycle authority. Once admitted,
     /// the exact scope and request remain alive until response, timeout or cancellation settles.
     /// Presentation is optional; a delayed cancellation never looks up a successor by tab UUID.
-    func askUser(command: AgentSessionRuntimeStore.Command, interaction: AgentAskUserInteraction) async throws -> AgentAskUserResponse {
+    /// A question that doesn't come from the chat's own run leaves its run state alone, or an idle
+    /// chat would look busy and then running.
+    func askUser(
+        command: AgentSessionRuntimeStore.Command, interaction: AgentAskUserInteraction, comesFromItsRun: Bool = true
+    ) async throws -> AgentAskUserResponse {
         guard command.writer.scope === scope, command.isCurrent else {
             throw MCPError.invalidParams("The Agent session is unavailable for its question.")
         }
@@ -22,7 +26,10 @@ extension AgentSessionInteractionRuntime {
         let deadline = DomainInteractionPresentationContext.deadline
         let identity = ObjectIdentifier(session)
         let waitID = UUID()
-        questionWaits[identity] = QuestionWait(id: waitID, writer: command.identity, runID: session.runID, runAttemptID: session.activeRunAttemptID)
+        questionWaits[identity] = QuestionWait(
+            id: waitID, writer: command.identity, runID: session.runID, runAttemptID: session.activeRunAttemptID,
+            comesFromItsRun: comesFromItsRun
+        )
         defer {
             if questionWaits[identity]?.id == waitID { questionWaits.removeValue(forKey: identity) }
             withExtendedLifetime(owner) {}
@@ -39,7 +46,7 @@ extension AgentSessionInteractionRuntime {
                 session.askUserDeadline = deadline
                 session.askUserContinuation = continuation
                 session.pendingAskUser = AgentAskUserPendingState(interaction: interaction, timeoutStartedAt: startedAt)
-                Self.reconcileInteractiveRunState(session)
+                if comesFromItsRun { Self.reconcileInteractiveRunState(session) }
                 guard questionWaits[identity]?.id == waitID, session.askUserContinuation != nil,
                       session.pendingAskUser?.interaction.id == interaction.id else { return }
                 schedulePendingAskUserTimeout(
@@ -64,9 +71,10 @@ extension AgentSessionInteractionRuntime {
 
     func finishQuestionState(session: AgentTabSession, wait: QuestionWait) {
         // Release the original run's blocker after detachment, but never reconcile a rebound
-        // binding or a later run attempt on the same payload.
+        // binding or a later run attempt on the same payload. A question from elsewhere has no
+        // run; any run that began meanwhile stops waiting for it.
         if session.persistentSessionBindingIdentity == wait.writer.restoration.bindingIdentity,
-           session.runID == wait.runID, session.activeRunAttemptID == wait.runAttemptID
+           !wait.comesFromItsRun || (session.runID == wait.runID && session.activeRunAttemptID == wait.runAttemptID)
         {
             Self.reconcileInteractiveRunState(session)
         }

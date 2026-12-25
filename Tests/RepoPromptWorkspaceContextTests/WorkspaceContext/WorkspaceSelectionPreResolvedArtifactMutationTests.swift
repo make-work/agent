@@ -3,6 +3,29 @@ import RepoPromptFoundation
 import XCTest
 
 final class WorkspaceSelectionPreResolvedArtifactMutationTests: XCTestCase {
+    func testReadAddsRangesWithoutNarrowingAFileSelectedWhole() {
+        let whole = "/workspace/Whole.swift", partial = "/workspace/Partial.swift", new = "/workspace/New.swift"
+        let base = StoredSelection(
+            selectedPaths: [whole, partial],
+            manualCodemapPaths: ["/workspace/Manual.swift"],
+            slices: [partial: [LineRange(start: 1, end: 4)]],
+            codemapAutoEnabled: true
+        )
+        let read = [LineRange(start: 5, end: 9)]
+
+        let ranged = base.addingRead(files: [whole, partial, new], slices: [whole: read, partial: read, new: read])
+        XCTAssertEqual(ranged, StoredSelection(
+            selectedPaths: [whole, partial, new],
+            manualCodemapPaths: ["/workspace/Manual.swift"],
+            slices: [partial: [LineRange(start: 1, end: 9)], new: read],
+            codemapAutoEnabled: true
+        ))
+
+        let full = ranged.addingRead(files: [partial])
+        XCTAssertEqual(full.selectedPaths, [whole, partial, new])
+        XCTAssertEqual(full.slices, [new: read], "Reading a whole file replaces its ranges")
+    }
+
     func testAddPromotesExactIdentityAndPreservesOrdinaryState() {
         let artifact = "/workspace/_git_data/repos/repo/snapshot/MAP.txt"
         let source = "/workspace/Sources/App.swift"

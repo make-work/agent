@@ -733,26 +733,12 @@ extension MCPServerViewModel {
                     return try (oracle, oracle.captureHistoryAdmission(args))
                 }
                 let metadata = invocationContext.metadata
-                try await MCPServerViewModel.requireReadFileAutoSelectionPrerequisite {
-                    try await self.drainReadFileAutoSelection(
-                        route: routeResources,
-                        metadata: metadata,
-                        requirement: .mirroredSelectionAndMetrics
-                    )
-                }
                 return try await oracle.executeAskOracle(args: args, invocationContext: invocationContext, historyTicket: admission)
             },
             executeOracleSend: { [weak self, service = self.service, windowID = routeResources.identity.routeID] args in
                 guard let self else { throw MCPError.internalError("Window deallocated while executing oracle_send") }
                 let invocationContext = try service.captureInvocationContext(toolName: MCPWindowToolName.oracleSend, expectedWindowID: windowID)
                 let metadata = invocationContext.metadata
-                try await MCPServerViewModel.requireReadFileAutoSelectionPrerequisite {
-                    try await self.drainReadFileAutoSelection(
-                        route: routeResources,
-                        metadata: metadata,
-                        requirement: .mirroredSelectionAndMetrics
-                    )
-                }
                 return try await oracleToolService(route: routeResources).executeOracleSend(args: args, invocationContext: invocationContext)
             },
             executeOracleChatLog: { [weak self, service = self.service, windowID = routeResources.identity.routeID] args in
@@ -980,8 +966,6 @@ extension MCPServerViewModel {
             windowID: routeResources.identity.routeID,
             promptVM: promptVM,
             workspaceManager: workspaceManager,
-            selectionCoordinator: selectionCoordinator,
-            applyEditsApprovalStore: applyEditsApprovalStore,
             captureRequestMetadata: { [weak self] in
                 guard let self else { return MCPServerViewModel.RequestMetadata(connectionID: nil, clientName: nil, windowID: nil) }
                 return await captureRequestMetadata()
@@ -1029,10 +1013,6 @@ extension MCPServerViewModel {
             boundTabID: { [weak self] connectionID in
                 guard let self, let connectionID else { return nil }
                 return boundTabID(route: routeResources, forConnection: connectionID)
-            },
-            mapFileManagerErrorToMCP: { [weak self] error, action, path in
-                guard let self else { return MCPError.internalError("Window deallocated while mapping file manager error") }
-                return await mapFileManagerErrorToMCP(error, action: action, path: path)
             },
             ensureGitDataRootLoaded: { [weak self] workspace, workspaceManager in
                 guard let self else {
@@ -1097,12 +1077,6 @@ extension MCPServerViewModel {
                     throw MCPError.internalError("Window deallocated while resolving file-tool authority")
                 }
                 return try await requiredFileToolLookupContext(route: routeResources, from: metadata)
-            },
-            resolveMutationFileToolContext: { [weak self] metadata, toolName in
-                guard let self else {
-                    throw MCPError.internalError("Window deallocated while resolving mutation worktree scope")
-                }
-                return try await resolveMutationFileToolContext(route: routeResources, from: metadata, toolName: toolName)
             },
             stabilizedVirtualSelection: { [weak self] context in
                 guard let self else { return context.selection }
@@ -1192,19 +1166,11 @@ extension MCPServerViewModel {
                 guard let self else { return nil }
                 return await persistResolvedTabContextSnapshot(route: routeResources, resolvedContext, metadata: metadata, mutated: mutated)
             },
-            selectCreatedFile: { [weak self] file, resolvedContext, metadata, lookupContext in
-                guard let self else { return "The file was created, but its selection was not confirmed because the window closed." }
-                return await selectCreatedFile(
-                    route: routeResources,
-                    file,
-                    resolvedContext: resolvedContext,
-                    metadata: metadata,
-                    lookupContext: lookupContext
-                )
-            },
             makeSelectionHintError: { [weak self] paths, operation, lookupContext in
                 guard let self else { return "Window deallocated while resolving selection inputs." }
-                return await makeSelectionHintError(paths: paths, operation: operation, lookupContext: lookupContext)
+                return await MCPSelectionArguments.unmatchedPathsHint(
+                    paths, operation: operation, lookupContext: lookupContext, store: promptVM.workspaceFileContextStore
+                )
             }
         )
     }
@@ -1212,9 +1178,9 @@ extension MCPServerViewModel {
     @MainActor
     func makeWindowToolFileCapabilities(route routeResources: MCPHostRouteResources) -> MCPAppPhysicalCapabilityAdapters.Files {
         MCPAppPhysicalCapabilityAdapters.Files(
-            performFileAction: { [weak self] action, path, content, newPath, ifExists, operationID in
-                guard let self else { throw MCPError.internalError("Window deallocated while performing file action") }
-                return try await performFileAction(route: routeResources, action: action, path: path, content: content, newPath: newPath, ifExists: ifExists, operationID: operationID)
+            tabFiles: { [weak self] toolName in
+                guard let self else { throw MCPError.internalError("Window deallocated during \(toolName)") }
+                return try await tabFiles(route: routeResources, metadata: captureRequestMetadata(), toolName: toolName)
             },
             buildStoreBackedFileTreeResult: { [weak self] mode, maxDepth, startPath, lookupContext in
                 guard let self else { throw MCPError.internalError("Window deallocated while building file tree") }
@@ -1243,30 +1209,15 @@ extension MCPServerViewModel {
                     worktreeScope: worktreeScope
                 )
             },
-            enqueueReadFileAutoSelection: { [weak self] reply, requestedPath, absolutePhysicalPath, metadata, authority in
-                guard let self else { throw MCPError.internalError("Window deallocated while enqueuing read_file auto-selection") }
-                return try await enqueueReadFileAutoSelection(
+            selectReadFile: { [weak self] reply, requestedPath, physicalPath, metadata, tab, authority in
+                guard let self else { throw MCPError.internalError("Window deallocated while selecting the read file") }
+                try await selectReadFile(
                     route: routeResources,
                     reply: reply,
                     requestedPath: requestedPath,
-                    absolutePhysicalPath: absolutePhysicalPath,
+                    physicalPath: physicalPath,
                     metadata: metadata,
-                    authority: authority
-                )
-            },
-            drainReadFileAutoSelection: { [weak self] metadata, requirement in
-                guard let self else { throw MCPError.internalError("Window deallocated while draining read_file auto-selection") }
-                return try await drainReadFileAutoSelection(route: routeResources, metadata: metadata, requirement: requirement)
-            },
-            enqueueFileSearchAutoSelection: { [weak self] mode, contextLines, reply, resolvedPhysicalPaths, metadata, authority in
-                guard let self else { throw MCPError.internalError("Window deallocated while enqueuing file_search auto-selection") }
-                return try await enqueueFileSearchAutoSelection(
-                    route: routeResources,
-                    mode: mode,
-                    contextLines: contextLines,
-                    reply: reply,
-                    resolvedPhysicalPaths: resolvedPhysicalPaths,
-                    metadata: metadata,
+                    tab: tab,
                     authority: authority
                 )
             },
@@ -1280,14 +1231,6 @@ extension MCPServerViewModel {
     @MainActor
     func makeWindowToolPromptCapabilities(route routeResources: MCPHostRouteResources) -> MCPAppPhysicalCapabilityAdapters.Prompt {
         MCPAppPhysicalCapabilityAdapters.Prompt(
-            parseCopyPresetSelector: { [weak self] value in
-                guard let self else { return nil }
-                return parseCopyPresetSelector(from: value)
-            },
-            resolveCopyPreset: { [weak self] selector in
-                guard let self else { return nil }
-                return resolveCopyPreset(from: selector)
-            },
             buildTabWorkspaceContext: { [weak self] context, include, display, copyPresetOverride, presentationActiveContext in
                 guard let self else { throw MCPError.internalError("Window deallocated while building workspace context") }
                 return try await buildTabWorkspaceContext(
@@ -1301,24 +1244,6 @@ extension MCPServerViewModel {
             selectedFilesWithStats: { [weak self] resolvedContext in
                 guard let self else { throw MCPError.internalError("Window deallocated while resolving selected files") }
                 return await selectedFilesWithStats(resolvedContext: resolvedContext)
-            },
-            selectionCollectionsForCurrentTabContext: { [weak self] in
-                guard let self else { throw MCPError.internalError("Window deallocated while resolving selection collections") }
-                return try await selectionCollectionsForCurrentTabContext(route: routeResources)
-            },
-            buildCopyPresetContextDTO: { [weak self] active, effective in
-                guard let self else {
-                    return ToolResultDTOs.CopyPresetContextDTO(active: ToolResultDTOs.CopyPresetDescriptorDTO(id: active.id.uuidString, name: active.name, kind: active.builtInKind?.rawValue, isBuiltIn: active.isBuiltIn), effective: ToolResultDTOs.CopyPresetDescriptorDTO(id: effective.id.uuidString, name: effective.name, kind: effective.builtInKind?.rawValue, isBuiltIn: effective.isBuiltIn), isOverridden: active.id != effective.id)
-                }
-                return buildCopyPresetContextDTO(active: active, effective: effective)
-            },
-            buildCopyPresetsListDTO: { [weak self] in
-                guard let self else { return [] }
-                return buildCopyPresetsListDTO()
-            },
-            copyPresetDescriptorDTO: { [weak self] preset in
-                guard let self else { return ToolResultDTOs.CopyPresetDescriptorDTO(id: preset.id.uuidString, name: preset.name, kind: preset.builtInKind?.rawValue, isBuiltIn: preset.isBuiltIn) }
-                return toDescriptorDTO(preset)
             },
             buildExportSelectedFileInfos: { [weak self] resolvedContext, cfg, selectionOverride, display, lookupContextOverride in
                 guard let self else { throw MCPError.internalError("Window deallocated while building export file info") }
@@ -1529,56 +1454,6 @@ extension MCPServerViewModel {
                 return await resolveAgentSessionLinkObserverEndpoint(route: routeResources, metadata: metadata, targetWindow: targetWindow)
             },
             runRouting: makeRunRouting(route: routeResources)
-        )
-    }
-
-    @MainActor
-    func readFileAutoSelectionCoordinator(route routeResources: MCPHostRouteResources) -> MCPReadFileAutoSelectionCoordinator {
-        if let coordinator = routeResources.readFileAutoSelectionCoordinator { return coordinator }
-        let coordinator = MCPReadFileAutoSelectionCoordinator(
-            isContextCurrent: { [weak self, weak routeResources] key in
-                guard let self, let routeResources else { return false }
-                return isReadFileAutoSelectionContextCurrent(route: routeResources, key)
-            },
-            applyCanonical: { [weak self, weak routeResources] key, batch in
-                guard let self, let routeResources else { return .unchanged }
-                return await applyReadFileAutoSelectionBatch(route: routeResources, batch, for: key)
-            },
-            applyMirror: { [weak self] key in
-                guard let self else { return .invalidated }
-                return await applyReadFileAutoSelectionMirror(for: key)
-            }
-        )
-        routeResources.readFileAutoSelectionCoordinator = coordinator
-        return coordinator
-    }
-
-    @MainActor
-    private func applyReadFileAutoSelectionMirror(
-        for key: MCPReadFileAutoSelectionCoordinator.TabMirrorKey
-    ) async -> WorkspaceSelectionCoordinator.SelectionMirrorOutcome {
-        #if DEBUG
-            await readFileAutoSelectionMirrorGateForTesting?()
-        #endif
-        if let workspaceID = key.workspaceID,
-           let sessionID = workspaceManager?.activeAgentSessionID(
-               forTabID: key.tabID,
-               inWorkspaceID: workspaceID
-           ),
-           agentWorktreeBindingStateProvider?(sessionID, key.tabID).bindings?.isEmpty == false
-        {
-            // Worktree-only paths cannot be represented by the logical base file tree. Refresh
-            // only the header presentation from canonical storage; do not route through file UI.
-            if let selection = workspaceManager?.composeTab(
-                for: WorkspaceSelectionIdentity(workspaceID: workspaceID, tabID: key.tabID)
-            )?.selection {
-                workspaceManager?.updateComposeTabSelectionPresentation(selection, forTabID: key.tabID)
-            }
-            return .converged
-        }
-        guard let workspaceManager, let workspaceID = key.workspaceID else { return .invalidated }
-        return await workspaceManager.applyStoredSelectionMirror(
-            for: WorkspaceSelectionIdentity(workspaceID: workspaceID, tabID: key.tabID)
         )
     }
 

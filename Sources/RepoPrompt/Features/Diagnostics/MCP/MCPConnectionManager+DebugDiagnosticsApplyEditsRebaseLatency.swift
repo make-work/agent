@@ -40,7 +40,7 @@ import RepoPromptWorkspaceCore
         let deadlineMilliseconds: Int
         let windowID: Int
         let serverIdentity: ObjectIdentifier
-        let target: MCPServerViewModel.DebugReadFileAutoSelectionTarget
+        let target: MCPServerViewModel.DebugTabTarget
         let rootScope: WorkspaceLookupRootScope
         let rootID: UUID
         let rootLifetimeID: UUID
@@ -73,7 +73,7 @@ import RepoPromptWorkspaceCore
             deadlineMilliseconds: Int,
             windowID: Int,
             serverIdentity: ObjectIdentifier,
-            target: MCPServerViewModel.DebugReadFileAutoSelectionTarget,
+            target: MCPServerViewModel.DebugTabTarget,
             rootScope: WorkspaceLookupRootScope,
             rootID: UUID,
             rootLifetimeID: UUID,
@@ -531,7 +531,6 @@ import RepoPromptWorkspaceCore
             let createdAt: Date
             let expiryMilliseconds: Int
             let serverIdentity: ObjectIdentifier
-            let contextKey: MCPReadFileAutoSelectionCoordinator.ContextKey
             let state: MCPApplyEditsRebaseProbeState
         }
 
@@ -588,15 +587,6 @@ import RepoPromptWorkspaceCore
             entry.state.increment("probe_cancellations", event: "probe_cancelled")
             MCPApplyEditsRebaseProbeRecorder.unregister(probeID)
             return entry
-        }
-
-        func cancel(serverIdentity: ObjectIdentifier, contextKey: MCPReadFileAutoSelectionCoordinator.ContextKey) async {
-            let probeIDs = entries.values.compactMap { entry in
-                entry.serverIdentity == serverIdentity && entry.contextKey == contextKey ? entry.probeID : nil
-            }
-            for probeID in probeIDs {
-                _ = await cancel(probeID)
-            }
         }
 
         func expireForTesting(_ probeID: UUID) async {
@@ -701,12 +691,12 @@ import RepoPromptWorkspaceCore
                 return debugDiagnosticsError(op: op, code: "invalid_params", message: "Provide either `target_connection_id`, or both `agent_session_id` and `tab_id`.")
             }
 
-            let resolved = await MainActor.run { () -> (WindowState, ObjectIdentifier, [MCPServerViewModel.DebugReadFileAutoSelectionTarget])? in
+            let resolved = await MainActor.run { () -> (WindowState, ObjectIdentifier, [MCPServerViewModel.DebugTabTarget])? in
                 guard let window = WindowStatesManager.shared.allWindows.first(where: { $0.windowID == windowID }) else { return nil }
                 return (
                     window,
                     ObjectIdentifier(window.mcpServer),
-                    window.mcpServer.debugResolveReadFileAutoSelectionTargets(
+                    window.mcpServer.debugResolveTabTargets(
                         targetConnectionID: targetConnectionID,
                         agentSessionID: agentSessionID,
                         tabID: tabID,
@@ -724,9 +714,7 @@ import RepoPromptWorkspaceCore
                     message: resolved.2.isEmpty ? "No current bound Agent route matched." : "Multiple current bound Agent routes matched."
                 )
             }
-            guard let lookupContext = await resolved.0.mcpServer.debugApplyEditsRebaseProbeLookupContext(for: target) else {
-                return debugDiagnosticsError(op: op, code: "missing_lookup_context", message: "The resolved Agent route no longer has a current file lookup context.")
-            }
+            let lookupContext = await resolved.0.mcpServer.debugApplyEditsRebaseProbeLookupContext(for: target)
             let physicalPath = StandardizedPath.absolute(lookupContext.translateInputPath(path))
             let logicalPath = lookupContext.bindingProjection?.projectedLogicalDisplayPath(
                 forPhysicalPath: physicalPath,
@@ -791,7 +779,6 @@ import RepoPromptWorkspaceCore
                 createdAt: createdAt,
                 expiryMilliseconds: expiryMilliseconds,
                 serverIdentity: resolved.1,
-                contextKey: target.contextKey,
                 state: state
             )
             guard await MCPApplyEditsRebaseProbeRegistry.shared.commit(reservation, entry: entry) else {
@@ -846,7 +833,7 @@ import RepoPromptWorkspaceCore
                     break
                 }
                 let routeIsCurrent = await MainActor.run {
-                    let matches = window.mcpServer.debugResolveReadFileAutoSelectionTargets(
+                    let matches = window.mcpServer.debugResolveTabTargets(
                         targetConnectionID: nil,
                         agentSessionID: state.target.agentSessionID,
                         tabID: state.target.tabID,

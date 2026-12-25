@@ -290,6 +290,18 @@ struct DomainWorkspaceAuthorityIssue: Equatable, Identifiable {
         self.diagnostic = diagnostic
     }
 
+    /// Nil while the workspace can be changed.
+    init?(workspaceID: UUID?, operation: String, health: DomainAuthorityHealth, diagnostic: String? = nil) {
+        let kind: Kind
+        switch health {
+        case .writable: return nil
+        case .externalConflict: kind = .externalConflict
+        case .degradedReadOnly: kind = .degradedReadOnly
+        case .removed: kind = .removed
+        }
+        self.init(workspaceID: workspaceID, operation: operation, kind: kind, reason: health.reason, diagnostic: diagnostic)
+    }
+
     var stableCode: String {
         switch kind {
         case .externalConflict: "workspace_external_conflict"

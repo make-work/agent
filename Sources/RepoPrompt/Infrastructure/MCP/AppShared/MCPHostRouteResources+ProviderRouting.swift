@@ -17,11 +17,9 @@ extension MCPHostRouteResources {
         else { return nil }
 
         token.validateProviderCarrier = admitted.validateCarrier
-        runRouteBindings.nextReadFileAutoSelectionBindingGeneration &+= 1
-        context.readFileAutoSelectionGeneration = runRouteBindings.nextReadFileAutoSelectionBindingGeneration
+        context.bindingGeneration = runRouteBindings.takeBindingGeneration()
         context.routeOwnerIdentity = ObjectIdentifier(self)
         runRouteBindings.tabContextByConnectionID[connectionID] = context
-        runRouteBindings.installReadFileAutoSelectionHandoverLineage(for: token)
         publishBinding(connectionID: connectionID, context: context, cleanupReceipt: receipt)
         return .init(token: token, workspaceID: context.workspaceID, tabID: context.tabID)
     }
@@ -50,7 +48,5 @@ extension MCPHostRouteResources {
               context.runID == runID, context.routeOwnerIdentity == ObjectIdentifier(self)
         else { return }
         runRouteBindings.tabContextByConnectionID.removeValue(forKey: connectionID)
-        runRouteBindings.readFileAutoSelectionHandoverLineageByConnectionID.removeValue(forKey: connectionID)
-        readFileAutoSelectionCoordinator?.invalidate(context: runRouteBindings.readFileAutoSelectionContextKey(connectionID: connectionID, context: context))
     }
 }

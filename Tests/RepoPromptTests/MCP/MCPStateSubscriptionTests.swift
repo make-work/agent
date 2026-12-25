@@ -746,7 +746,7 @@ final class MCPStateSubscriptionTests: XCTestCase {
                     _ = try await runtime.workspaceStore.registerReadDocument(DomainWorkspaceAuthorityClient.document(for: successor, fileURL: fixture.documentURL))
                 case "binding":
                     var successor = try XCTUnwrap(fixture.route.runRouteBindings.tabContextByConnectionID[fixture.connectionID])
-                    successor.readFileAutoSelectionGeneration += 1
+                    successor.bindingGeneration += 1
                     fixture.route.runRouteBindings.tabContextByConnectionID[fixture.connectionID] = successor
                     fixture.route.publishBinding(connectionID: fixture.connectionID, context: successor)
                     await fixture.route.settleRoutingPublications()

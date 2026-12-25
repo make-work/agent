@@ -436,11 +436,6 @@
         "symbol": "ToolAvailabilityStore"
       },
       {
-        "path": "Sources/RepoPrompt/Infrastructure/MCP/ViewModels/MCPReadFileAutoSelectionCoordinator.swift",
-        "kind": "class",
-        "symbol": "MCPReadFileAutoSelectionCoordinator"
-      },
-      {
         "path": "Sources/RepoPrompt/Infrastructure/MCP/ViewModels/MCPServerViewModel+SelectionCore.swift",
         "kind": "protocol",
         "symbol": "SelectionSource"

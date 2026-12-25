@@ -13,7 +13,7 @@ extension MCPHostRouteResources {
               context.runID == registration.runID, case .unrecorded = context.modelWriterAtBinding,
               context.routeOwnerIdentity == ObjectIdentifier(self), context.windowID == identity.routeID,
               context.tabID == published.tabID, context.workspaceID == published.workspaceID,
-              context.readFileAutoSelectionGeneration == published.readFileAutoSelectionGeneration
+              context.bindingGeneration == published.bindingGeneration
         else { return }
 
         context.modelWriterAtBinding = .unavailable

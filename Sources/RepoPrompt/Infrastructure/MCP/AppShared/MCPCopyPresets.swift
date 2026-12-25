@@ -2,11 +2,10 @@ import Foundation
 import MCP
 import RepoPromptSettingsCore
 
-// MARK: - Copy Preset MCP Helpers
-
-extension MCPServerViewModel {
+/// Finds and describes copy presets for the `prompt` and `workspace_context` tools.
+enum MCPCopyPresets {
     /// Selector for identifying a copy preset via MCP args
-    struct CopyPresetSelector {
+    struct Selector {
         var id: UUID?
         var kind: CopyPresetKind?
         var name: String?
@@ -14,7 +13,7 @@ extension MCPServerViewModel {
 
     /// Parses a copy_preset arg value into a selector.
     /// Accepts either a string (UUID, kind, or name) or an object with id/kind/name keys.
-    nonisolated func parseCopyPresetSelector(from value: Value?) -> CopyPresetSelector? {
+    static func selector(from value: Value?) -> Selector? {
         guard let value else { return nil }
 
         // Handle string shorthand
@@ -24,24 +23,24 @@ extension MCPServerViewModel {
 
             // Try UUID first
             if let uuid = UUID(uuidString: trimmed) {
-                return CopyPresetSelector(id: uuid, kind: nil, name: nil)
+                return Selector(id: uuid, kind: nil, name: nil)
             }
 
             // Try CopyPresetKind (case-insensitive)
             let lowercased = trimmed.lowercased()
             for kind in CopyPresetKind.allCases {
                 if kind.rawValue.lowercased() == lowercased {
-                    return CopyPresetSelector(id: nil, kind: kind, name: nil)
+                    return Selector(id: nil, kind: kind, name: nil)
                 }
             }
 
             // Fallback to name
-            return CopyPresetSelector(id: nil, kind: nil, name: trimmed)
+            return Selector(id: nil, kind: nil, name: trimmed)
         }
 
         // Handle object
         if case let .object(obj) = value {
-            var selector = CopyPresetSelector()
+            var selector = Selector()
 
             if let idStr = obj["id"]?.stringValue, let uuid = UUID(uuidString: idStr) {
                 selector.id = uuid
@@ -74,22 +73,19 @@ extension MCPServerViewModel {
 
     /// Resolves a preset selector to an actual CopyPreset.
     /// Resolution priority: id → kind → name (case-insensitive).
-    @MainActor
-    func resolveCopyPreset(from selector: CopyPresetSelector) -> CopyPreset? {
-        // Try by ID first
-        if let id = selector.id {
-            return CopyPresetManager.shared.preset(with: id)
+    static func preset(for selector: Selector) async -> CopyPreset? {
+        if selector.id == nil, let kind = selector.kind {
+            return BuiltInCopyPresets.preset(for: kind)
         }
-
-        // Try by kind
-        if let kind = selector.kind {
-            return CopyPresetManager.shared.builtInPreset(for: kind)
+        let presets = await CopyPresetManager.currentPresets()
+        if let id = selector.id {
+            return presets.first { $0.id == id }
         }
 
         // Try by name (case-insensitive)
         if let name = selector.name, !name.isEmpty {
             let lowercased = name.lowercased()
-            return CopyPresetManager.shared.allPresets.first {
+            return presets.first {
                 $0.name.lowercased() == lowercased
             }
         }
@@ -100,8 +96,7 @@ extension MCPServerViewModel {
     // MARK: - DTO Conversion Helpers
 
     /// Converts a CopyPreset to a compact descriptor DTO
-    @MainActor
-    func toDescriptorDTO(_ preset: CopyPreset) -> ToolResultDTOs.CopyPresetDescriptorDTO {
+    static func descriptor(_ preset: CopyPreset) -> ToolResultDTOs.CopyPresetDescriptorDTO {
         ToolResultDTOs.CopyPresetDescriptorDTO(
             id: preset.id.uuidString,
             name: preset.name,
@@ -111,10 +106,9 @@ extension MCPServerViewModel {
     }
 
     /// Converts a CopyPreset to a full list item DTO with all configuration fields
-    @MainActor
-    func toListItemDTO(_ preset: CopyPreset) -> ToolResultDTOs.CopyPresetListItemDTO {
+    static func listItem(_ preset: CopyPreset) -> ToolResultDTOs.CopyPresetListItemDTO {
         ToolResultDTOs.CopyPresetListItemDTO(
-            preset: toDescriptorDTO(preset),
+            preset: descriptor(preset),
             description: preset.description,
             icon: preset.icon,
             includeFiles: preset.includeFiles,
@@ -127,26 +121,40 @@ extension MCPServerViewModel {
     }
 
     /// Builds a CopyPresetContextDTO showing active and effective presets
-    @MainActor
-    func buildCopyPresetContextDTO(
+    static func context(
         active: CopyPreset,
         effective: CopyPreset
     ) -> ToolResultDTOs.CopyPresetContextDTO {
         ToolResultDTOs.CopyPresetContextDTO(
-            active: toDescriptorDTO(active),
-            effective: toDescriptorDTO(effective),
+            active: descriptor(active),
+            effective: descriptor(effective),
             isOverridden: active.id != effective.id
         )
     }
 
     /// Builds the full list of available presets as DTOs
-    @MainActor
-    func buildCopyPresetsListDTO() -> [ToolResultDTOs.CopyPresetListItemDTO] {
-        CopyPresetManager.shared.allPresets.map { toListItemDTO($0) }
+    static func list() async -> [ToolResultDTOs.CopyPresetListItemDTO] {
+        await CopyPresetManager.currentPresets().map { listItem($0) }
     }
 
-    // MARK: - Projection Config
+    /// `copy_preset`: nil when the caller named none.
+    static func named(_ value: Value?) async throws -> CopyPreset? {
+        guard let selector = Self.selector(from: value) else { return nil }
+        guard let preset = await Self.preset(for: selector) else { throw MCPError.invalidParams("copy_preset not found") }
+        return preset
+    }
 
+    /// `select_preset`: the caller must name one.
+    static func required(_ value: Value?) async throws -> CopyPreset {
+        guard let selector = Self.selector(from: value) else {
+            throw MCPError.invalidParams("preset parameter required for select_preset (UUID, kind, or name)")
+        }
+        guard let preset = await Self.preset(for: selector) else { throw MCPError.invalidParams("preset not found") }
+        return preset
+    }
+}
+
+extension MCPServerViewModel {
     /// Configuration for computing selection projection under a copy preset
     struct CopyPresetProjectionConfig {
         let includeFiles: Bool

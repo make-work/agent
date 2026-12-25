@@ -27,402 +27,6 @@ import RepoPromptWorkspaceCore
 
 @MainActor
 extension MCPServerViewModel {
-    @MainActor
-    func applyReadFileAutoSelectionBatch(
-        route routeResources: MCPHostRouteResources,
-        _ batch: MCPReadFileAutoSelectionCoordinator.CanonicalBatch,
-        for key: MCPReadFileAutoSelectionCoordinator.ContextKey
-    ) async -> MCPReadFileAutoSelectionCoordinator.CanonicalApplyResult {
-        let certificateLookup = await lookupReadFileAutoSelectionCoverageCertificate(route: routeResources, batch: batch, for: key)
-        if certificateLookup == .hit {
-            return MCPReadFileAutoSelectionCoordinator.CanonicalApplyResult(
-                mirrorKey: nil,
-                disposition: .semanticNoOp,
-                coverageCertificateOutcome: .hit
-            )
-        }
-        guard case let .miss(missReason) = certificateLookup else { return .unchanged }
-        guard isReadFileAutoSelectionContextCurrent(route: routeResources, key), readFileAutoSelectionContext(route: routeResources, for: key) != nil else {
-            return authoritativeReadFileAutoSelectionResult(
-                changed: false,
-                key: key,
-                missReason: missReason
-            )
-        }
-
-        // Never re-resolve a queued intent against a newer workspace authority.
-        let authoritativeLookupContext = batch.authority.lookupContext
-        let lookupRootScope = authoritativeLookupContext.rootScope
-        let batchIdentity = batch.coverageIdentity
-        let logicalAbsoluteSliceRebaseCandidates = batch.sliceEntries.compactMap { entry -> String? in
-            let standardized = (entry.path as NSString).standardizingPath
-            return standardized.hasPrefix("/") ? standardized : nil
-        }
-        let sliceRebaseCandidates: [String]
-        if let batchIdentity {
-            let physicalPaths = batchIdentity.slices.map(\.path)
-            let projectedLogicalPaths = authoritativeLookupContext.logicalizeSelection(
-                StoredSelection(selectedPaths: physicalPaths)
-            ).selectedPaths
-            sliceRebaseCandidates = logicalAbsoluteSliceRebaseCandidates + projectedLogicalPaths + physicalPaths
-        } else {
-            sliceRebaseCandidates = batch.sliceEntries.map(\.path)
-        }
-        var verifiedCanonicalChange = false
-
-        // A file projection can register its slice-rebase task after the first wait. Each bounded
-        // attempt revalidates path quiescence, the canonical base, and the full persisted result so
-        // no still-running task can certify or overwrite a stale canonical selection.
-        for attempt in 0 ..< 3 {
-            if attempt > 0 { await Task.yield() }
-            guard let fileManager = workspaceManager?.fileManager else { break }
-            let sliceRebaseFence = await fileManager.waitForPendingSliceRebasesAndCaptureFence(
-                affectingCandidatePaths: sliceRebaseCandidates
-            )
-            guard fileManager.isSliceRebaseFenceCurrent(sliceRebaseFence) else { continue }
-            guard !Task.isCancelled,
-                  isReadFileAutoSelectionContextCurrent(route: routeResources, key),
-                  let workspaceID = key.workspaceID,
-                  let manager = workspaceManager,
-                  let initialSelection = manager.composeTab(
-                      for: WorkspaceSelectionIdentity(workspaceID: workspaceID, tabID: key.tabID)
-                  )?.selection
-            else { break }
-            var selection = await readFileAutoSelectionCandidate(
-                route: routeResources,
-                batch: batch,
-                base: initialSelection,
-                lookupRootScope: lookupRootScope
-            )
-            if !MCPReadFileAutoSelectionCoordinator.authoritativeSelection(
-                initialSelection,
-                isPreservedBy: authoritativeLookupContext.logicalizeSelection(selection),
-                automaticCodemapDisposition: batch.automaticCodemapDisposition
-            ) {
-                guard let batchIdentity,
-                      batchIdentity.isCovered(
-                          by: authoritativeLookupContext.physicalizeSelection(initialSelection)
-                      )
-                else { continue }
-                selection = initialSelection
-            }
-            guard !Task.isCancelled,
-                  isReadFileAutoSelectionContextCurrent(route: routeResources, key),
-                  manager.composeTab(
-                      for: WorkspaceSelectionIdentity(workspaceID: workspaceID, tabID: key.tabID)
-                  )?.selection == initialSelection
-            else { continue }
-
-            guard let authoritativeResult = await acceptReadFileAutoSelection(
-                route: routeResources,
-                selection: selection,
-                lookupContext: authoritativeLookupContext,
-                contextKey: key,
-                expectedBaseSelection: initialSelection,
-                automaticCodemapDisposition: batch.automaticCodemapDisposition,
-                authority: batch.authority
-            ) else { continue }
-
-            verifiedCanonicalChange = verifiedCanonicalChange || !authoritativeResult.canonicalUnchanged
-            let minted = await mintReadFileAutoSelectionCoverageCertificate(
-                route: routeResources,
-                batch: batch,
-                authoritativeResult: authoritativeResult,
-                authoritativeLookupContext: authoritativeLookupContext,
-                sliceRebaseFence: sliceRebaseFence,
-                for: key
-            )
-            if minted {
-                return authoritativeReadFileAutoSelectionResult(
-                    changed: verifiedCanonicalChange,
-                    key: key,
-                    missReason: missReason
-                )
-            }
-
-            let finalSelectionRevision = manager.selectionRevisionForMCP(
-                workspaceID: workspaceID,
-                tabID: key.tabID
-            )
-            guard !Task.isCancelled,
-                  isReadFileAutoSelectionContextCurrent(route: routeResources, key),
-                  fileManager.isSliceRebaseFenceCurrent(sliceRebaseFence),
-                  let finalSelection = manager.composeTab(
-                      for: WorkspaceSelectionIdentity(workspaceID: workspaceID, tabID: key.tabID)
-                  )?.selection,
-                  finalSelectionRevision >= authoritativeResult.selectionRevision,
-                  MCPReadFileAutoSelectionCoordinator.authoritativeSelection(
-                      authoritativeResult.persistedSelection,
-                      isPreservedBy: finalSelection
-                  )
-            else { continue }
-            if let batchIdentity,
-               batchIdentity.isCovered(by: authoritativeLookupContext.physicalizeSelection(finalSelection))
-            {
-                let changed = verifiedCanonicalChange || finalSelection != initialSelection
-                return authoritativeReadFileAutoSelectionResult(
-                    changed: changed,
-                    key: key,
-                    missReason: missReason
-                )
-            }
-        }
-
-        evictReadFileAutoSelectionCoverageCertificate(for: key)
-        return authoritativeReadFileAutoSelectionResult(
-            changed: verifiedCanonicalChange,
-            key: key,
-            missReason: missReason
-        )
-    }
-
-    @MainActor
-    func readFileAutoSelectionContext(
-        route routeResources: MCPHostRouteResources,
-        for key: MCPReadFileAutoSelectionCoordinator.ContextKey
-    ) -> TabContextSnapshot? {
-        guard case let .bound(connectionID, _) = key.route else { return nil }
-        return routeResources.runRouteBindings.tabContextByConnectionID[connectionID]
-    }
-
-    func autoSelectedFullFilePaths(route routeResources: MCPHostRouteResources) async -> [String] {
-        let metadata = await captureRequestMetadata()
-        let lookupRootScope = await resolveFileToolLookupContext(route: routeResources, from: metadata).rootScope
-        guard let resolvedContext = try? resolveTabContextSnapshot(
-            route: routeResources,
-            from: metadata,
-            toolName: "autoSelectedFullFilePaths"
-        ) else { return [] }
-        return await autoSelectedFullFilePaths(
-            route: routeResources,
-            selection: resolvedContext.snapshot.selection,
-            lookupRootScope: lookupRootScope
-        )
-    }
-
-    func autoSelectedFullFilePaths(
-        route routeResources: MCPHostRouteResources,
-        selection: StoredSelection,
-        lookupRootScope: WorkspaceLookupRootScope
-    ) async -> [String] {
-        let selectedPaths = StoredSelectionPathNormalization.standardizedPaths(selection.selectedPaths)
-        let slicedPaths = Set(StoredSelectionPathNormalization.standardizedSlices(selection.slices).keys)
-        let resolved = await selectionFindFiles(atPaths: selectedPaths, lookupRootScope: lookupRootScope)
-        var fullPaths: [String] = []
-        for path in selectedPaths {
-            guard !slicedPaths.contains(path), let file = resolved[path] else { continue }
-            await fullPaths.append(prefixedRelativePath(for: file, rootScope: lookupRootScope))
-        }
-        return fullPaths
-    }
-
-    func enqueueFileSearchAutoSelection(
-        route routeResources: MCPHostRouteResources,
-        mode: SearchMode,
-        contextLines: Int,
-        reply: ToolResultDTOs.SearchResultDTO,
-        resolvedPhysicalPaths: [String],
-        metadata: RequestMetadata,
-        authority: FrozenFileToolAuthority
-    ) async throws -> Bool {
-        let shapeEligibility = EditFlowPerf.begin(
-            EditFlowPerf.Stage.Search.AutoSelect.shapeEligibility,
-            EditFlowPerf.Dimensions(searchMode: mode.rawValue, contextLines: contextLines)
-        )
-        guard AutoSliceSelection.shouldSliceFileSearch(mode: mode, contextLines: contextLines) else {
-            EditFlowPerf.end(
-                EditFlowPerf.Stage.Search.AutoSelect.shapeEligibility,
-                shapeEligibility,
-                EditFlowPerf.Dimensions(outcome: "skippedShape", searchMode: mode.rawValue, contextLines: contextLines)
-            )
-            return false
-        }
-        guard !reply.contentMatchGroups.isEmpty else {
-            EditFlowPerf.end(
-                EditFlowPerf.Stage.Search.AutoSelect.shapeEligibility,
-                shapeEligibility,
-                EditFlowPerf.Dimensions(outcome: "skippedEmpty", searchMode: mode.rawValue, contextLines: contextLines)
-            )
-            return false
-        }
-        EditFlowPerf.end(
-            EditFlowPerf.Stage.Search.AutoSelect.shapeEligibility,
-            shapeEligibility,
-            EditFlowPerf.Dimensions(outcome: "eligible", searchMode: mode.rawValue, contextLines: contextLines)
-        )
-
-        let agentEligibility = EditFlowPerf.begin(EditFlowPerf.Stage.Search.AutoSelect.agentEligibility)
-        guard let connectionID = metadata.connectionID else {
-            EditFlowPerf.end(
-                EditFlowPerf.Stage.Search.AutoSelect.agentEligibility,
-                agentEligibility,
-                EditFlowPerf.Dimensions(outcome: "missingConnection")
-            )
-            throw MCPError.invalidParams("file_search auto-selection requires an admitted MCP connection")
-        }
-        let purpose: MCPRunPurpose = if let capturedPurpose = metadata.runPurpose {
-            capturedPurpose
-        } else {
-            await ServerNetworkManager.shared.runPurpose(for: connectionID)
-        }
-        let resolvedContext: ResolvedTabContextSnapshot
-        do {
-            resolvedContext = try resolveTabContextSnapshot(
-                route: routeResources,
-                from: metadata,
-                toolName: "enqueueFileSearchAutoSelection"
-            )
-        } catch {
-            EditFlowPerf.end(
-                EditFlowPerf.Stage.Search.AutoSelect.agentEligibility,
-                agentEligibility,
-                EditFlowPerf.Dimensions(outcome: "invalidContext")
-            )
-            throw error
-        }
-        if resolvedContext.isRunlessOneShotHint {
-            EditFlowPerf.end(
-                EditFlowPerf.Stage.Search.AutoSelect.agentEligibility,
-                agentEligibility,
-                EditFlowPerf.Dimensions(outcome: "oneShotHint")
-            )
-            return false
-        }
-        let shouldApply = AutoSliceSelection.shouldApply(
-            purpose: purpose,
-            hasVirtualContext: true
-        )
-        EditFlowPerf.end(
-            EditFlowPerf.Stage.Search.AutoSelect.agentEligibility,
-            agentEligibility,
-            EditFlowPerf.Dimensions(outcome: shouldApply ? "eligible" : "ineligible")
-        )
-        guard shouldApply else { return false }
-
-        let mutation = EditFlowPerf.begin(EditFlowPerf.Stage.Search.AutoSelect.mutation)
-        let entries = AutoSliceSelection.searchEntries(from: reply.contentMatchGroups).map { entry in
-            WorkspaceSelectionSliceInput(path: entry.path, ranges: entry.ranges)
-        }
-        guard !entries.isEmpty else {
-            EditFlowPerf.end(
-                EditFlowPerf.Stage.Search.AutoSelect.mutation,
-                mutation,
-                EditFlowPerf.Dimensions(outcome: "skippedEmpty")
-            )
-            return false
-        }
-        let intent = MCPReadFileAutoSelectionCoordinator.Intent.slices(
-            entries: entries,
-            automaticCodemapDisposition: .preserve
-        )
-        let coverageIdentity = MCPReadFileAutoSelectionCoordinator.CoverageIdentity(
-            intent: intent,
-            resolvedPaths: resolvedPhysicalPaths
-        )
-        let key = try readFileAutoSelectionContextKey(resolvedContext: resolvedContext, metadata: metadata)
-        let accepted = readFileAutoSelectionCoordinator(route: routeResources).enqueue(
-            intent: intent,
-            authority: authority,
-            coverageIdentity: coverageIdentity,
-            for: key
-        )
-        #if DEBUG
-            setDebugFileSearchAutoSelectionTrace(DebugFileSearchAutoSelectionTrace(
-                contentGroupCount: reply.contentMatchGroups.count,
-                logicalEntryCount: entries.count,
-                resolvedPhysicalPathCount: resolvedPhysicalPaths.count,
-                hasCoverageIdentity: coverageIdentity != nil,
-                accepted: accepted
-            ))
-        #endif
-        EditFlowPerf.end(
-            EditFlowPerf.Stage.Search.AutoSelect.mutation,
-            mutation,
-            EditFlowPerf.Dimensions(outcome: accepted ? "enqueued" : "invalidated")
-        )
-        return accepted
-    }
-
-    private func applySelectionSlices(
-        route routeResources: MCPHostRouteResources,
-        entries: [WorkspaceSelectionSliceInput],
-        mode: SliceMutationMode
-    ) async throws -> MCPSelectionSlicesMutationResult {
-        do {
-            let metadata = await captureRequestMetadata()
-            let lookupContext = await resolveFileToolLookupContext(route: routeResources, from: metadata)
-            let lookupRootScope = lookupContext.rootScope
-            let resolvedContext = try resolveTabContextSnapshot(
-                route: routeResources,
-                from: metadata,
-                toolName: "applySelectionSlices"
-            )
-            return try await applySelectionSlicesVirtual(
-                route: routeResources,
-                resolvedContext: resolvedContext,
-                metadata: metadata,
-                entries: entries,
-                mode: mode,
-                lookupRootScope: lookupRootScope
-            )
-        } catch let sliceError as MCPSelectionSliceError {
-            switch sliceError {
-            case .workspaceUnavailable:
-                throw MCPError.internalError(sliceError.localizedDescription)
-            case .noWorkspaceLoaded:
-                throw MCPError.invalidParams(sliceError.localizedDescription)
-            }
-        } catch let mcpError as MCPError {
-            throw mcpError
-        } catch {
-            throw MCPError.internalError("Failed to update selection slices: \(error.localizedDescription)")
-        }
-    }
-
-    @MainActor
-    func computeSelectionSlicesVirtual(
-        base: StoredSelection,
-        entries: [WorkspaceSelectionSliceInput],
-        mode: SliceMutationMode,
-        lookupRootScope: WorkspaceLookupRootScope = .visibleWorkspace
-    ) async -> (selection: StoredSelection, result: MCPSelectionSlicesMutationResult, mutated: Bool) {
-        await mutateStoredSelectionSlices(
-            base: base,
-            entries: entries,
-            mode: mode,
-            lookupRootScope: lookupRootScope
-        )
-    }
-
-    private func applySelectionSlicesVirtual(
-        route routeResources: MCPHostRouteResources,
-        resolvedContext: ResolvedTabContextSnapshot,
-        metadata: RequestMetadata,
-        entries: [WorkspaceSelectionSliceInput],
-        mode: SliceMutationMode,
-        lookupRootScope: WorkspaceLookupRootScope = .visibleWorkspace
-    ) async throws -> MCPSelectionSlicesMutationResult {
-        var resolvedContext = resolvedContext
-        let computed = await computeSelectionSlicesVirtual(
-            base: resolvedContext.snapshot.selection,
-            entries: entries,
-            mode: mode,
-            lookupRootScope: lookupRootScope
-        )
-        if computed.mutated {
-            resolvedContext.snapshot.selection = computed.selection
-            let verification = await persistResolvedTabContextSnapshot(route: routeResources, resolvedContext, metadata: metadata, mutated: true)
-            _ = try MCPSelectionToolProvider.requireCanonicalSelection(
-                verification,
-                requested: computed.selection,
-                tabID: resolvedContext.snapshot.tabID,
-                operation: "selection slice update",
-                recovery: "Retry the selection slice mutation for the same context_id before continuing."
-            )
-        }
-        return computed.result
-    }
-
     /// Root-aware path helpers (useful for multi-root disambiguation)
     func prefixedRelativePath(
         for file: WorkspaceFileRecord,
@@ -462,42 +66,6 @@ extension MCPServerViewModel {
             cache[rawPath] = result
             return result
         }
-    }
-
-    /// Builds a helpful error message for selection failures, including loaded roots and path hints.
-    func makeSelectionHintError(
-        paths: [String],
-        operation: String,
-        lookupContext: WorkspaceLookupContext = .visibleWorkspace
-    ) async -> String {
-        let trimmed = paths.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
-        let roots = await promptVM.workspaceFileContextStore.rootRefs(scope: lookupContext.rootScope)
-        if roots.isEmpty {
-            return "No workspace is currently loaded in this window. Use the 'manage_workspaces' tool with action: 'list' to see available workspaces, then action: 'switch' to load one."
-        }
-
-        let displayRoots = lookupContext.bindingProjection?.visibleLogicalRootRefs ?? roots
-        let rootSummaries = displayRoots.map { "\($0.name) → \($0.fullPath)" }.joined(separator: "; ")
-
-        var outside: [String] = []
-        for path in trimmed where path.hasPrefix("/") {
-            let standardized = StandardizedPath.absolute(lookupContext.translateInputPath(path))
-            let under = roots.contains {
-                standardized == $0.standardizedFullPath
-                    || StandardizedPath.isDescendant(standardized, of: $0.standardizedFullPath)
-            }
-            if !under { outside.append(path) }
-        }
-
-        var lines: [String] = []
-        lines.append("No provided paths matched any files or folders for '\(operation)'.")
-        lines.append("Loaded roots: \(rootSummaries)")
-        lines.append("Provide either: (a) Root-name + relative path (e.g., 'Root/Sub/Path.swift'), or (b) a full absolute path under a loaded root.")
-        if !outside.isEmpty {
-            let sample = outside.prefix(2).joined(separator: ", ")
-            lines.append("Not under any loaded root: \(sample)")
-        }
-        return lines.joined(separator: " ")
     }
 
     func readSelectedAuthorizedGitArtifact(
@@ -654,45 +222,44 @@ extension MCPServerViewModel {
         )
     }
 
-    /// Performs a file action (create, delete, or move/rename)
-    func performFileAction(
-        route routeResources: MCPHostRouteResources,
-        action: String,
-        path: String,
-        content: String? = nil,
-        newPath: String? = nil,
-        ifExists: String? = nil,
-        operationID: String
-    ) async throws -> MCPFileActionMutationAcknowledgement {
-        try Task.checkCancellation()
-        await MCPToolExecutionHandlerPhaseContext.report(.fileActionsPreMutationChecks)
-        // Enforce workspace presence in multi-window mode
-        try await requireWorkspaceForTool(MCPWindowToolName.fileActions)
-        try Task.checkCancellation()
-        let metadata = await captureRequestMetadata()
-        let (resolvedContext, lookupContext) = try await resolveMutationFileToolContext(
-            route: routeResources,
-            from: metadata,
-            toolName: MCPWindowToolName.fileActions
+    /// Supplies the shared edit and file action tools for a call on this window's route.
+    @MainActor
+    func tabFiles(
+        route routeResources: MCPHostRouteResources, metadata: MCPRequestMetadata, toolName: String
+    ) async throws -> MCPTabFiles {
+        let store = promptVM.workspaceFileContextStore
+        if toolName == MCPWindowToolName.fileActions, await store.rootRefs(scope: .visibleWorkspace).isEmpty {
+            throw await MCPError.invalidParams(workspaceContextMessage())
+        }
+        let (resolved, lookup) = try await resolveMutationFileToolContext(route: routeResources, from: metadata, toolName: toolName)
+        if let failure = MCPMutationRetryableFailure.unresolvedRouteFailure(for: resolved.snapshot) { throw failure }
+        // An Agent run reaches a window by naming it or one of its tabs. Its edits keep their review.
+        var approvalScope: ApplyEditsApprovalScope?
+        if toolName == MCPWindowToolName.applyEdits, let caller = metadata.connectionID,
+           await ServerNetworkManager.shared.runPurpose(for: caller) == .agentModeRun
+        {
+            let tabID = resolved.snapshot.tabID
+            guard workspaceManager?.activeWorkspace?.composeTabs.contains(where: { $0.id == tabID }) == true else {
+                throw MCPError.invalidParams("Tab not found for bound tab.")
+            }
+            approvalScope = ApplyEditsApprovalScope(windowID: routeResources.identity.routeID, tabID: tabID)
+        }
+        let connectionID = fileToolAuthorityConnectionID(metadata: metadata, routed: resolved)
+        return MCPTabFiles(
+            metadata: metadata, workspaceID: resolved.snapshot.workspaceID, tabID: resolved.snapshot.tabID,
+            store: store, lookup: lookup, selectedPaths: { [weak self] in await self?.displayedSelectedPaths() ?? [] },
+            requireCurrent: { try Task.checkCancellation() },
+            changeSelection: { [weak self] change in
+                await self?.commitToolSelection(route: routeResources, for: resolved.snapshot, connectionID: connectionID, change)
+            },
+            approvalScope: approvalScope
         )
-        if let failure = MCPMutationRetryableFailure.unresolvedRouteFailure(
-            for: resolvedContext.snapshot
-        ) {
-            throw failure
-        }
-        return try await fileActionExecution.perform(
-            action: action, path: path, content: content, newPath: newPath, ifExists: ifExists,
-            operationID: operationID, lookupContext: lookupContext
-        ) { change in
-            guard case let .created(file) = change else { return nil }
-            return await self.selectCreatedFile(route: routeResources, file, resolvedContext: resolvedContext, metadata: metadata, lookupContext: lookupContext)
-        }
     }
 
-    private var fileActionExecution: MCPFileActionExecution {
-        .init(store: promptVM.workspaceFileContextStore, selectionCoordinator: selectionCoordinator, mapError: { error, action, path in
-            await self.mapFileManagerErrorToMCP(error, action: action, path: path)
-        })
+    @MainActor
+    private func displayedSelectedPaths() -> Set<String> {
+        let selection = selectionCoordinator?.activeSelectionSnapshot(flushPendingUI: true).selection
+        return Set(StoredSelectionPathNormalization.standardizedPaths(selection?.selectedPaths ?? []))
     }
 
     func resolvedDefaultOracleExportPath(mode: String, chatID: String?, destination: OracleExportDestination) throws -> String {
@@ -725,29 +292,15 @@ extension MCPServerViewModel {
         lookupRootScope: WorkspaceLookupRootScope = .visibleWorkspace,
         mutationRootMappings: [DomainMutationPhysicalRootMapping]
     ) async throws -> WorkspaceFileWriteDestination {
-        let trimmed = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
-        let expandedPath = (trimmed as NSString).expandingTildeInPath
-        let standardizedPath = (expandedPath as NSString).standardizingPath
-        let resolvedPath = expandedPath.hasPrefix("/") ? standardizedPath : trimmed
-
-        if resolvedPath.hasPrefix("/") {
-            let roots = await promptVM.workspaceFileContextStore.rootRefs(scope: lookupRootScope)
-            guard roots.contains(where: { StandardizedPath.isDescendant(resolvedPath, of: $0.standardizedFullPath) }) else {
-                throw MCPError.invalidParams("Protected prompt export outside a loaded workspace root is unsupported.")
-            }
-        }
-
-        let receipt = try await fileActionExecution.writeFile(
-            path: resolvedPath,
-            content: content,
-            overwrite: false,
-            lookupRootScope: lookupRootScope,
-            mutationRootMappings: mutationRootMappings
+        let store = promptVM.workspaceFileContextStore
+        return try await MCPPromptContextToolProvider.writeExport(
+            path: rawPath, content: content,
+            with: MCPFileActionExecution(
+                store: store, selectedPaths: { [weak self] in await self?.displayedSelectedPaths() ?? [] },
+                mapError: { error, _, path in await MCPFileReadResources.fileError(error, path: path, store: store) }
+            ),
+            lookupRootScope: lookupRootScope, mutationRootMappings: mutationRootMappings
         )
-        guard let destination = receipt.destination else {
-            throw MCPError.internalError("Prompt export write completed without a destination receipt.")
-        }
-        return destination
     }
 
     // MARK: - File-tree builder for get_file_tree
@@ -868,40 +421,9 @@ extension MCPServerViewModel {
 
     @MainActor
     func workspaceContextMessage(forOperation op: String? = nil, path: String? = nil) async -> String {
-        let roots = await promptVM.workspaceFileContextStore.rootRefs(scope: .visibleWorkspace)
-        if roots.isEmpty {
-            return "No workspace is currently loaded in this window. Use the 'manage_workspaces' tool with action: 'list' to see available workspaces, then action: 'switch' to load one."
-        }
-
-        if let p = path, !p.isEmpty {
-            let standardized = StandardizedPath.absolute((p as NSString).expandingTildeInPath)
-            let underRoot = roots.contains { standardized == $0.standardizedFullPath || StandardizedPath.isDescendant(standardized, of: $0.standardizedFullPath) }
-            if p.hasPrefix("/"), !underRoot {
-                let rootsList = roots.map { "\($0.name) → \($0.fullPath)" }.joined(separator: "; ")
-                return "The requested path '\(p)' is not inside any loaded folder in this window. Loaded roots: \(rootsList). Use the 'manage_workspaces' tool to switch to a workspace containing this path, or add the folder to the current workspace."
-            }
-        }
-
-        let rootsList = roots.map { "\($0.name) → \($0.fullPath)" }.joined(separator: "; ")
-        return "Loaded roots: \(rootsList)"
-    }
-
-    private func requireWorkspaceForTool(_ toolName: String) async throws {
-        if await promptVM.workspaceFileContextStore.rootRefs(scope: .visibleWorkspace).isEmpty {
-            let msg = await workspaceContextMessage(forOperation: toolName, path: nil)
-            throw MCPError.invalidParams(msg)
-        }
-    }
-
-    @MainActor
-    func mapFileManagerErrorToMCP(_ error: FileManagerError, action: String, path: String?) async -> MCPError {
-        switch error {
-        case let .fileSystemServiceNotFoundWithContext(context):
-            return MCPError.invalidParams(context)
-        default:
-            let ctx = await workspaceContextMessage(forOperation: action, path: path)
-            return MCPError.invalidParams(ctx)
-        }
+        await MCPFileReadResources.workspaceMessage(
+            store: promptVM.workspaceFileContextStore, rootScope: .visibleWorkspace, path: path
+        )
     }
 
     // MARK: - Tab workspace helpers
@@ -916,17 +438,6 @@ extension MCPServerViewModel {
     }
 
     // MARK: - Selection helpers
-
-    func selectionFindFiles(
-        atPaths paths: [String],
-        lookupRootScope: WorkspaceLookupRootScope = .visibleWorkspace
-    ) async -> [String: WorkspaceFileRecord] {
-        await promptVM.workspaceFileContextStore.lookupFiles(
-            atPaths: paths,
-            profile: .mcpSelection,
-            rootScope: lookupRootScope
-        )
-    }
 
     func selectedFiles(route routeResources: MCPHostRouteResources) async throws -> [WorkspaceFileRecord] {
         let selection = try await storedSelectionForCurrentTabContext(route: routeResources)

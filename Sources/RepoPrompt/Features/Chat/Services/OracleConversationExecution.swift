@@ -18,6 +18,8 @@ struct OracleConversationExecution {
     let runtime: OracleHeadlessRuntime
     let files: WorkspaceFileContextStore
     let requireCurrent: @MainActor @Sendable () async throws -> Void
+    /// Set when a finished answer outlives its caller: this then decides whether it may be saved.
+    var requireSavable: (@MainActor @Sendable () async throws -> Void)?
 
     struct Lane {
         var session: ChatSession
@@ -155,10 +157,10 @@ struct OracleConversationExecution {
         return try await execute(prepared, args: args, context: context).fields
     }
 
-    func sendContextBuilder(_ execution: ResolvedOracleExecution, mode: HeadlessMode, context: Context) async throws -> ChatSendReply {
+    func sendContextBuilder(_ execution: ResolvedOracleExecution, mode: HeadlessMode, chatName: String, context: Context) async throws -> ChatSendReply {
         OracleHistoryAdmission.shared.beginTabWork(history.tabID)
         defer { OracleHistoryAdmission.shared.endTabWork(history.tabID) }
-        let args: [String: Value] = ["mode": .string(mode.mcpModeName), "message": .string(context.packaging.promptText), "chat_name": .string("Context Builder")]
+        let args: [String: Value] = ["mode": .string(mode.mcpModeName), "message": .string(context.packaging.promptText), "chat_name": .string(chatName)]
         var prepared = try await resolvePreparation(args, context: context, resolvedExecution: execution)
         guard prepared.group != nil else { return try await execute(prepared, args: args, context: context).reply }
         guard let message = context.packaging.prebuiltAIMessage else { throw ChatToolError.internalError("Missing frozen Context Builder message") }
@@ -470,8 +472,29 @@ struct OracleConversationExecution {
             try await requireCurrent()
         }
         let output = try await runtime.execute(message: prompt, model: lane.model, tabID: queryID, completionPolicy: .providerCompleted, onDelta: onDelta, onProgress: onProgress)
+        guard let requireSavable else {
+            return try await saveAnswer(
+                output, lane: lane, session: session, paths: paths, queryID: queryID, modelName: modelName, ticket: ticket,
+                tolerateFinalSaveFailure: tolerateFinalSaveFailure, requireCurrent: requireCurrent
+            )
+        }
+        let asked = session
+        return try await Task {
+            try await saveAnswer(
+                output, lane: lane, session: asked, paths: paths, queryID: queryID, modelName: modelName, ticket: ticket,
+                tolerateFinalSaveFailure: tolerateFinalSaveFailure, requireCurrent: requireSavable
+            )
+        }.value
+    }
+
+    private func saveAnswer(
+        _ output: OracleHeadlessRuntime.Output, lane: Lane, session: ChatSession, paths: [String], queryID: UUID, modelName: String,
+        ticket: OracleHistoryAdmission.Ticket, tolerateFinalSaveFailure: Bool,
+        requireCurrent: @escaping @MainActor @Sendable () async throws -> Void
+    ) async throws -> StreamedLaneResult {
         await runtime.cleanup(output.providerCleanupHandle, model: lane.model)
         try await requireCurrent()
+        var session = session
         var reply = output.text
         if let name = ChatNameExtractor.extractAndRemove(from: &reply), session.name == "New Chat" {
             session.name = ChatSession.validatedName(name)
@@ -482,7 +505,7 @@ struct OracleConversationExecution {
             id: queryID,
             isUser: false,
             rawText: reply,
-            sequenceIndex: next + 1,
+            sequenceIndex: (session.messages.map(\.sequenceIndex).max() ?? -1) + 1,
             allowedFilePaths: paths,
             promptTokens: output.tokenInfo.promptTokens,
             completionTokens: output.tokenInfo.completionTokens,

@@ -21,152 +21,6 @@ import RepoPromptWorkspaceCore
 @MainActor
 extension MCPServerViewModel {
     @MainActor
-    func acceptReadFileAutoSelection(
-        route routeResources: MCPHostRouteResources,
-        selection: StoredSelection,
-        lookupContext: WorkspaceLookupContext,
-        contextKey: MCPReadFileAutoSelectionCoordinator.ContextKey,
-        expectedBaseSelection: StoredSelection,
-        automaticCodemapDisposition: MCPReadFileAutoSelectionCoordinator.AutomaticCodemapDisposition,
-        authority: MCPFrozenFileToolAuthority
-    ) async -> ReadFileAutoSelectionAuthoritativeResult? {
-        guard isReadFileAutoSelectionContextCurrent(route: routeResources, contextKey) else { return nil }
-
-        #if DEBUG
-            if let handler = readFileAutoSelectionPersistenceWillResolveHandlerForTesting {
-                await handler()
-            }
-        #endif
-        guard isReadFileAutoSelectionContextCurrent(route: routeResources, contextKey),
-              let currentTarget = currentReadFileAutoSelectionTab(route: routeResources, for: contextKey),
-              currentTarget.tab.selection == expectedBaseSelection
-        else { return nil }
-
-        guard let manager = workspaceManager else { return nil }
-        do {
-            try await authority.validate(workspaceManager: manager, store: promptVM.workspaceFileContextStore)
-        } catch { return nil }
-        let commitAuthorization: WorkspaceSelectionCoordinator.CommitAuthorization = { [weak self] commit in
-            guard let self, !Task.isCancelled,
-                  isReadFileAutoSelectionContextCurrent(route: routeResources, contextKey),
-                  let context = readFileAutoSelectionContext(route: routeResources, for: contextKey)
-            else { return false }
-            if context.runID == nil {
-                guard let workspaceID = contextKey.workspaceID,
-                      prospectiveFileToolLookupSourceIsCurrent(
-                          route: routeResources,
-                          tabID: contextKey.tabID,
-                          workspaceID: workspaceID,
-                          expectedSourceIdentity: authority.sourceIdentity
-                      )
-                else { return false }
-            } else if context.fileToolAuthoritySourceIdentity != authority.sourceIdentity {
-                return false
-            }
-            return (try? authority.performIfCurrent(workspaceManager: manager, operation: commit)) == true
-        }
-        guard commitAuthorization({}) else { return nil }
-
-        let logicalSelection = lookupContext.logicalizeSelection(selection)
-        let logicalExpectedBaseSelection = lookupContext.logicalizeSelection(expectedBaseSelection)
-        let expectedBaseForPreservation = StoredSelection(
-            selectedPaths: StoredSelectionPathNormalization.standardizedPaths(logicalExpectedBaseSelection.selectedPaths),
-            manualCodemapPaths: StoredSelectionPathNormalization.standardizedPaths(
-                logicalExpectedBaseSelection.manualCodemapPaths
-            ),
-            slices: StoredSelectionPathNormalization.standardizedSlices(logicalExpectedBaseSelection.slices).mapValues {
-                SliceRangeMath.normalize($0)
-            },
-            codemapAutoEnabled: logicalExpectedBaseSelection.codemapAutoEnabled
-        )
-        let persistedSelection = StoredSelection(
-            selectedPaths: StoredSelectionPathNormalization.standardizedPaths(logicalSelection.selectedPaths),
-            manualCodemapPaths: StoredSelectionPathNormalization.standardizedPaths(
-                logicalSelection.manualCodemapPaths
-            ),
-            slices: StoredSelectionPathNormalization.standardizedSlices(logicalSelection.slices).mapValues {
-                SliceRangeMath.normalize($0)
-            },
-            codemapAutoEnabled: logicalSelection.codemapAutoEnabled
-        )
-        guard MCPReadFileAutoSelectionCoordinator.authoritativeSelection(
-            expectedBaseForPreservation,
-            isPreservedBy: persistedSelection,
-            automaticCodemapDisposition: automaticCodemapDisposition
-        ),
-            let target = currentReadFileAutoSelectionTab(route: routeResources, for: contextKey)
-        else { return nil }
-        let canonicalUnchanged = target.tab.selection == persistedSelection
-        var coordinatorVerified = canonicalUnchanged
-
-        if !canonicalUnchanged {
-            var verification = await EditFlowPerf.measure(EditFlowPerf.Stage.ReadFile.AutoSelect.canonicalStoredCommit) {
-                await Self.persistMCPSelectionAndVerifyThroughCoordinator(
-                    persistedSelection,
-                    for: contextKey.tabID,
-                    workspaceID: contextKey.workspaceID,
-                    selectionCoordinator: selectionCoordinator,
-                    mirrorToUIIfActive: false,
-                    expectedCurrentSelection: expectedBaseSelection,
-                    commitAuthorization: commitAuthorization
-                )
-            }
-            guard let refreshedTarget = currentReadFileAutoSelectionTab(route: routeResources, for: contextKey) else { return nil }
-            if verification.outcome == .unavailable {
-                guard refreshedTarget.tab.selection == expectedBaseSelection else { return nil }
-                var updatedTab = refreshedTarget.tab
-                updatedTab.selection = persistedSelection
-                updatedTab.lastModified = Date()
-                await EditFlowPerf.measure(EditFlowPerf.Stage.ReadFile.AutoSelect.canonicalStoredCommit) {
-                    _ = commitAuthorization {
-                        _ = refreshedTarget.manager.updateComposeTabStoredOnly(
-                            updatedTab,
-                            inWorkspaceID: refreshedTarget.identity.workspaceID
-                        )
-                    }
-                }
-                verification = MCPSelectionPersistenceVerification(
-                    outcome: .unavailable,
-                    expectedSelection: persistedSelection,
-                    canonicalSelection: currentReadFileAutoSelectionTab(route: routeResources, for: contextKey)?.tab.selection
-                )
-            }
-            coordinatorVerified = verification.isVerified
-        }
-
-        guard coordinatorVerified, commitAuthorization({}),
-              let finalTarget = currentReadFileAutoSelectionTab(route: routeResources, for: contextKey),
-              finalTarget.tab.selection == persistedSelection
-        else { return nil }
-        if canonicalUnchanged {
-            finalTarget.manager.updateComposeTabSelectionPresentation(
-                persistedSelection,
-                for: finalTarget.identity
-            )
-        }
-        let selectionRevision = finalTarget.manager.selectionRevisionForMCP(
-            workspaceID: finalTarget.identity.workspaceID,
-            tabID: finalTarget.identity.tabID
-        )
-
-        if case let .bound(connectionID, _) = contextKey.route,
-           var latest = routeResources.runRouteBindings.tabContextByConnectionID[connectionID],
-           latest.readFileAutoSelectionGeneration == contextKey.bindingGeneration
-        {
-            latest.selection = persistedSelection
-            latest.selectionRevision = selectionRevision
-            routeResources.runRouteBindings.tabContextByConnectionID[connectionID] = latest
-        }
-
-        return ReadFileAutoSelectionAuthoritativeResult(
-            persistedSelection: persistedSelection,
-            canonicalUnchanged: canonicalUnchanged,
-            coordinatorVerified: coordinatorVerified,
-            selectionRevision: selectionRevision
-        )
-    }
-
-    @MainActor
     func resolveFileToolLookupRootScope(
         route routeResources: MCPHostRouteResources,
         from metadata: MCPRequestMetadata
@@ -660,7 +514,7 @@ extension MCPServerViewModel {
             workspaceID: resolved.snapshot.workspaceID,
             tabID: resolved.snapshot.tabID,
             runID: resolved.snapshot.runID,
-            bindingGeneration: resolved.snapshot.readFileAutoSelectionGeneration,
+            bindingGeneration: resolved.snapshot.bindingGeneration,
             baseScope: baseScope,
             sourceIdentity: source.identity,
             visibleRootFingerprint: visibleRootFingerprint,
@@ -960,11 +814,10 @@ extension MCPServerViewModel {
         ).identity
         guard currentIdentity != replacementIdentity else { return }
 
-        invalidateReadFileAutoSelection(route: routeResources, connectionID: connectionID, context: context)
         context.frozenFileToolAuthority = nil
         context.activeAgentSessionID = activeAgentSessionID
         context.worktreeBindingState = worktreeBindingState
-        activateReadFileAutoSelection(route: routeResources, &context)
+        stampBinding(route: routeResources, &context)
         fileToolLookupContextCacheByConnectionID.removeValue(forKey: routeResources.connectionKey(connectionID))
         supersedePendingFileToolLookupContextResolution(route: routeResources, connectionID: connectionID)
     }
@@ -988,7 +841,7 @@ extension MCPServerViewModel {
               let agentWorktreeBindingStateResolver
         else { return true }
 
-        let bindingGeneration = snapshot.readFileAutoSelectionGeneration
+        let bindingGeneration = snapshot.bindingGeneration
         let hydratedState = await agentWorktreeBindingStateResolver(sessionID, snapshot.tabID)
         guard fileToolLookupSnapshotIsCurrent(
             route: routeResources,
@@ -1115,7 +968,7 @@ extension MCPServerViewModel {
               fileToolLookupSnapshotMatches(current, snapshot)
         else { return false }
         return expectedBindingGeneration == nil
-            || current.readFileAutoSelectionGeneration == expectedBindingGeneration
+            || current.bindingGeneration == expectedBindingGeneration
     }
 
     @MainActor
@@ -1140,7 +993,7 @@ extension MCPServerViewModel {
             && lhs.windowID == rhs.windowID
             && lhs.workspaceID == rhs.workspaceID
             && lhs.runID == rhs.runID
-            && lhs.readFileAutoSelectionGeneration == rhs.readFileAutoSelectionGeneration
+            && lhs.bindingGeneration == rhs.bindingGeneration
     }
 
     @MainActor

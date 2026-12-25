@@ -46,13 +46,16 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
         return .standard
     }()
 
-    package let defaults: UserDefaults
+    package nonisolated(unsafe) let defaults: UserDefaults
     private let persistence: GlobalSettingsPersistence
     private var pendingProfileSave: (id: UUID, hasPendingStartupMigration: Bool)?
     private var acceptsDeferredProfileSaves = true
     private let invalidAgentModelsProfileAssertion: (String) -> Void
 
-    @Published package private(set) var copySettings: [UUID: CopyGlobalSettings] = [:]
+    @Published package private(set) var copySettings: [UUID: CopyGlobalSettings] = [:] {
+        didSet { valuesLock.withLockUnchecked { $0.copy = copySettings } }
+    }
+
     @Published package private(set) var chatSettings: [UUID: ChatGlobalSettings] = [:]
     @Published package private(set) var agentModelsSettingsByWorkspaceID: [UUID: WorkspaceAgentModelsSettings] = [:]
     /// Non-nil when the on-disk settings file is blocked (unreadable or a newer schema).
@@ -69,7 +72,22 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
 
     @Published package private(set) var sessionDismissedPersistenceBlockReason: GlobalSettingsPersistenceBlockReason?
 
-    package var globalDefaults = GlobalDefaults(discoverAgentRaw: nil, discoverModelsByAgent: nil)
+    /// What every getter that needs no main actor reads. Follows each change in the same turn.
+    package struct Values {
+        package fileprivate(set) var scalars = GlobalScalarPreferences()
+        package fileprivate(set) var defaults = GlobalDefaults()
+        package fileprivate(set) var copy: [UUID: CopyGlobalSettings] = [:]
+    }
+
+    private nonisolated let valuesLock = OSAllocatedUnfairLock(uncheckedState: Values())
+    package nonisolated var values: Values {
+        valuesLock.withLockUnchecked { $0 }
+    }
+
+    package var globalDefaults = GlobalDefaults(discoverAgentRaw: nil, discoverModelsByAgent: nil) {
+        didSet { valuesLock.withLockUnchecked { $0.defaults = globalDefaults } }
+    }
+
     private let automaticWakePauseSubject = PassthroughSubject<Bool, Never>()
     package var automaticWakePauseChanges: AnyPublisher<Bool, Never> {
         automaticWakePauseSubject.eraseToAnyPublisher()
@@ -89,6 +107,7 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
 
     package var scalarPreferences = GlobalScalarPreferences() {
         didSet {
+            valuesLock.withLockUnchecked { $0.scalars = scalarPreferences }
             refreshOptionalFeatures()
             let paused = automaticWakesPaused()
             if paused != (oldValue.agentMode?.automaticWakesPaused ?? false) {
@@ -106,9 +125,9 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
         }
     }
 
-    private static let defaultAppearanceModeRaw = "System"
-    private static let defaultFilePathDisplayOptionRaw = "Full"
-    private static let defaultSelectedFilesSortMethodRaw = "nameAscending"
+    private nonisolated static let defaultAppearanceModeRaw = "System"
+    private nonisolated static let defaultFilePathDisplayOptionRaw = "Full"
+    private nonisolated static let defaultSelectedFilesSortMethodRaw = "nameAscending"
     private static let defaultFileEditFormatRaw = "Diff"
     private static let defaultComplexEditStrategyRaw = "Sequential split"
     private static let settingsWriteDiagnosticsLimit = 80
@@ -267,23 +286,24 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
 
     // MARK: - Scoped Agent Models Settings
 
-    package func globalAgentModelsProfile() -> AgentModelsSettingsProfile {
-        AgentModelsSettingsProfile(
-            planningModelRaw: scalarPreferences.modelSelection?.planningModel,
-            additionalOracleModelRaws: scalarPreferences.modelSelection?.additionalOracleModels ?? [],
-            oracleReconciliationGuidance: scalarPreferences.modelSelection?.oracleReconciliationGuidance,
-            agentRepromptGuidance: scalarPreferences.modelSelection?.agentRepromptGuidance,
-            agentRepromptModelRaw: scalarPreferences.modelSelection?.agentRepromptModelRaw,
-            agentRepromptMode: scalarPreferences.modelSelection?.agentRepromptMode,
-            agentRepromptIncludesRecentChat: scalarPreferences.modelSelection?.agentRepromptIncludesRecentChat,
-            preferredComposeModelRaw: scalarPreferences.modelSelection?.preferredComposeModel,
+    package nonisolated func globalAgentModelsProfile() -> AgentModelsSettingsProfile {
+        let values = values
+        return AgentModelsSettingsProfile(
+            planningModelRaw: values.scalars.modelSelection?.planningModel,
+            additionalOracleModelRaws: values.scalars.modelSelection?.additionalOracleModels ?? [],
+            oracleReconciliationGuidance: values.scalars.modelSelection?.oracleReconciliationGuidance,
+            agentRepromptGuidance: values.scalars.modelSelection?.agentRepromptGuidance,
+            agentRepromptModelRaw: values.scalars.modelSelection?.agentRepromptModelRaw,
+            agentRepromptMode: values.scalars.modelSelection?.agentRepromptMode,
+            agentRepromptIncludesRecentChat: values.scalars.modelSelection?.agentRepromptIncludesRecentChat,
+            preferredComposeModelRaw: values.scalars.modelSelection?.preferredComposeModel,
             syncChatModelWithOracle: resolvedSyncChatModelWithOracleFromCurrentPreferences(),
-            contextBuilderAgentRaw: globalDefaults.discoverAgentRaw,
-            contextBuilderModelsByAgent: globalDefaults.discoverModelsByAgent,
-            mcpAgentRoleOverrides: globalDefaults.mcpAgentRoleOverrides,
+            contextBuilderAgentRaw: values.defaults.discoverAgentRaw,
+            contextBuilderModelsByAgent: values.defaults.discoverModelsByAgent,
+            mcpAgentRoleOverrides: values.defaults.mcpAgentRoleOverrides,
             restrictMCPAgentDiscoveryToRoleLabels: restrictMCPAgentDiscoveryToRoleLabels(),
-            mcpAgentRoleModelParameters: globalDefaults.mcpAgentRoleModelParameters,
-            contextBuilderModelParametersByAgent: globalDefaults.contextBuilderModelParametersByAgent
+            mcpAgentRoleModelParameters: values.defaults.mcpAgentRoleModelParameters,
+            contextBuilderModelParametersByAgent: values.defaults.contextBuilderModelParametersByAgent
         )
     }
 
@@ -340,17 +360,20 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
         agentMode.restrictMCPAgentDiscoveryToRoleLabels = normalized.restrictMCPAgentDiscoveryToRoleLabels
         scalarPreferences.agentMode = agentMode
 
-        globalDefaults.discoverAgentRaw = normalized.contextBuilderAgentRaw
-        globalDefaults.discoverModelsByAgent = normalized.contextBuilderModelsByAgent
-        globalDefaults.mcpAgentRoleOverrides = normalized.mcpAgentRoleOverrides
-        globalDefaults.mcpAgentRoleModelParameters = normalized.mcpAgentRoleModelParameters
-        globalDefaults.contextBuilderModelParametersByAgent = normalized.contextBuilderModelParametersByAgent
+        // One assignment, so a reader on another thread never sees the new agent with the old models.
+        var defaults = globalDefaults
+        defaults.discoverAgentRaw = normalized.contextBuilderAgentRaw
+        defaults.discoverModelsByAgent = normalized.contextBuilderModelsByAgent
+        defaults.mcpAgentRoleOverrides = normalized.mcpAgentRoleOverrides
+        defaults.mcpAgentRoleModelParameters = normalized.mcpAgentRoleModelParameters
+        defaults.contextBuilderModelParametersByAgent = normalized.contextBuilderModelParametersByAgent
         switch contextBuilderWriteIntent {
         case .preserveExistingOwnership:
             break
         case .userInitiated:
-            globalDefaults.didUserSetDiscoverAgentDefaults = true
+            defaults.didUserSetDiscoverAgentDefaults = true
         }
+        globalDefaults = defaults
 
         recordAgentModelsProfileWriteDiagnostic(
             scope: .global,
@@ -598,8 +621,8 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
 
     // MARK: - Scalar Preferences
 
-    package func appearanceModeRaw() -> String {
-        scalarPreferences.ui?.appearanceMode ?? Self.defaultAppearanceModeRaw
+    package nonisolated func appearanceModeRaw() -> String {
+        values.scalars.ui?.appearanceMode ?? Self.defaultAppearanceModeRaw
     }
 
     package func setAppearanceModeRaw(_ raw: String, commit: Bool = true) {
@@ -628,8 +651,8 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
         }
     }
 
-    package func showTooltips() -> Bool {
-        scalarPreferences.ui?.showTooltips ?? true
+    package nonisolated func showTooltips() -> Bool {
+        values.scalars.ui?.showTooltips ?? true
     }
 
     package func setShowTooltips(_ enabled: Bool, commit: Bool = true) {
@@ -663,8 +686,8 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
         updateUIScalar(commit: true) { $0[keyPath: button.preference] = shown }
     }
 
-    package func enableKeyboardShortcuts() -> Bool {
-        scalarPreferences.ui?.enableKeyboardShortcuts ?? true
+    package nonisolated func enableKeyboardShortcuts() -> Bool {
+        values.scalars.ui?.enableKeyboardShortcuts ?? true
     }
 
     package func setEnableKeyboardShortcuts(_ enabled: Bool, commit: Bool = true) {
@@ -713,8 +736,8 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
         }
     }
 
-    package func promptSectionsOrderRaw() -> String {
-        scalarPreferences.promptPackaging?.promptSectionsOrder ?? ""
+    package nonisolated func promptSectionsOrderRaw() -> String {
+        values.scalars.promptPackaging?.promptSectionsOrder ?? ""
     }
 
     package func setPromptSectionsOrderRaw(_ raw: String, commit: Bool = true) {
@@ -723,8 +746,8 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
         }
     }
 
-    package func duplicateUserInstructionsAtTop() -> Bool {
-        scalarPreferences.promptPackaging?.duplicateUserInstructionsAtTop ?? false
+    package nonisolated func duplicateUserInstructionsAtTop() -> Bool {
+        values.scalars.promptPackaging?.duplicateUserInstructionsAtTop ?? false
     }
 
     package func setDuplicateUserInstructionsAtTop(_ enabled: Bool, commit: Bool = true) {
@@ -733,8 +756,8 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
         }
     }
 
-    package func filePathDisplayOptionRaw() -> String {
-        scalarPreferences.promptPackaging?.filePathDisplayOption ?? Self.defaultFilePathDisplayOptionRaw
+    package nonisolated func filePathDisplayOptionRaw() -> String {
+        values.scalars.promptPackaging?.filePathDisplayOption ?? Self.defaultFilePathDisplayOptionRaw
     }
 
     package func setFilePathDisplayOptionRaw(_ raw: String, commit: Bool = true) {
@@ -743,8 +766,8 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
         }
     }
 
-    package func selectedFilesSortMethodRaw() -> String {
-        scalarPreferences.promptPackaging?.selectedFilesSortMethod ?? Self.defaultSelectedFilesSortMethodRaw
+    package nonisolated func selectedFilesSortMethodRaw() -> String {
+        values.scalars.promptPackaging?.selectedFilesSortMethod ?? Self.defaultSelectedFilesSortMethodRaw
     }
 
     package func setSelectedFilesSortMethodRaw(_ raw: String, commit: Bool = true) {
@@ -763,8 +786,8 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
         }
     }
 
-    package func includeDatetimeInUserInstructions() -> Bool {
-        scalarPreferences.promptPackaging?.includeDatetimeInUserInstructions ?? false
+    package nonisolated func includeDatetimeInUserInstructions() -> Bool {
+        values.scalars.promptPackaging?.includeDatetimeInUserInstructions ?? false
     }
 
     package func setIncludeDatetimeInUserInstructions(_ enabled: Bool, commit: Bool = true) {
@@ -773,8 +796,8 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
         }
     }
 
-    package func customPlanningPrompt() -> String {
-        scalarPreferences.promptPackaging?.customPlanningPrompt ?? ""
+    package nonisolated func customPlanningPrompt() -> String {
+        values.scalars.promptPackaging?.customPlanningPrompt ?? ""
     }
 
     package func setCustomPlanningPrompt(_ prompt: String, commit: Bool = true) {
@@ -783,8 +806,8 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
         }
     }
 
-    package func modelTemperature() -> Double {
-        scalarPreferences.promptPackaging?.modelTemperature ?? 0.0
+    package nonisolated func modelTemperature() -> Double {
+        values.scalars.promptPackaging?.modelTemperature ?? 0.0
     }
 
     package func setModelTemperature(_ temperature: Double, commit: Bool = true) {
@@ -793,8 +816,8 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
         }
     }
 
-    package func shouldSetModelTemperature() -> Bool {
-        scalarPreferences.promptPackaging?.setModelTemperature ?? true
+    package nonisolated func shouldSetModelTemperature() -> Bool {
+        values.scalars.promptPackaging?.setModelTemperature ?? true
     }
 
     package func setShouldSetModelTemperature(_ enabled: Bool, commit: Bool = true) {
@@ -813,8 +836,8 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
         }
     }
 
-    package func preferredComposeModelRaw() -> String? {
-        scalarPreferences.modelSelection?.preferredComposeModel
+    package nonisolated func preferredComposeModelRaw() -> String? {
+        values.scalars.modelSelection?.preferredComposeModel
     }
 
     package func setPreferredComposeModelRaw(
@@ -873,8 +896,8 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
         }
     }
 
-    package func planningModelRaw() -> String? {
-        scalarPreferences.modelSelection?.planningModel
+    package nonisolated func planningModelRaw() -> String? {
+        values.scalars.modelSelection?.planningModel
     }
 
     package func setPlanningModelRaw(
@@ -933,8 +956,8 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
         }
     }
 
-    package func additionalOracleModelRaws() -> [String] {
-        scalarPreferences.modelSelection?.additionalOracleModels ?? []
+    package nonisolated func additionalOracleModelRaws() -> [String] {
+        values.scalars.modelSelection?.additionalOracleModels ?? []
     }
 
     package func setAdditionalOracleModelRaws(_ raws: [String], commit: Bool = true) throws {
@@ -946,7 +969,7 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
         postAgentModelsSettingsDidChange(scope: .global)
     }
 
-    package func syncChatModelWithOracle() -> Bool {
+    package nonisolated func syncChatModelWithOracle() -> Bool {
         resolvedSyncChatModelWithOracleFromCurrentPreferences()
     }
 
@@ -1017,8 +1040,8 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
         }
     }
 
-    package func mcpShowModelPresets() -> Bool {
-        scalarPreferences.mcp?.showModelPresets ?? false
+    package nonisolated func mcpShowModelPresets() -> Bool {
+        values.scalars.mcp?.showModelPresets ?? false
     }
 
     package func setMCPShowModelPresets(_ enabled: Bool, commit: Bool = true) {
@@ -1037,8 +1060,8 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
         }
     }
 
-    package func respectGitignore() -> Bool {
-        scalarPreferences.fileSystem?.respectGitignore ?? true
+    package nonisolated func respectGitignore() -> Bool {
+        values.scalars.fileSystem?.respectGitignore ?? true
     }
 
     package func setRespectGitignore(_ enabled: Bool, commit: Bool = true) {
@@ -1047,8 +1070,8 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
         }
     }
 
-    package func respectRepoIgnore() -> Bool {
-        scalarPreferences.fileSystem?.respectRepoIgnore ?? true
+    package nonisolated func respectRepoIgnore() -> Bool {
+        values.scalars.fileSystem?.respectRepoIgnore ?? true
     }
 
     package func setRespectRepoIgnore(_ enabled: Bool, commit: Bool = true) {
@@ -1057,8 +1080,8 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
         }
     }
 
-    package func respectCursorignore() -> Bool {
-        scalarPreferences.fileSystem?.respectCursorignore ?? true
+    package nonisolated func respectCursorignore() -> Bool {
+        values.scalars.fileSystem?.respectCursorignore ?? true
     }
 
     package func setRespectCursorignore(_ enabled: Bool, commit: Bool = true) {
@@ -1067,8 +1090,8 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
         }
     }
 
-    package func globalIgnoreDefaults() -> String {
-        if let stored = scalarPreferences.fileSystem?.globalIgnoreDefaults {
+    package nonisolated func globalIgnoreDefaults() -> String {
+        if let stored = values.scalars.fileSystem?.globalIgnoreDefaults {
             return stored
         }
         return IgnoreSettingsDefaults.canonicalGlobalIgnoreDefaults
@@ -1080,8 +1103,8 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
         }
     }
 
-    package func enableHierarchicalIgnores() -> Bool {
-        scalarPreferences.fileSystem?.enableHierarchicalIgnores ?? true
+    package nonisolated func enableHierarchicalIgnores() -> Bool {
+        values.scalars.fileSystem?.enableHierarchicalIgnores ?? true
     }
 
     package func setEnableHierarchicalIgnores(_ enabled: Bool, commit: Bool = true) {
@@ -1090,8 +1113,8 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
         }
     }
 
-    package func skipSymlinks() -> Bool {
-        scalarPreferences.fileSystem?.skipSymlinks ?? true
+    package nonisolated func skipSymlinks() -> Bool {
+        values.scalars.fileSystem?.skipSymlinks ?? true
     }
 
     package func setSkipSymlinks(_ enabled: Bool, commit: Bool = true) {
@@ -1100,12 +1123,12 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
         }
     }
 
-    package func showEmptyFolders() -> Bool {
-        scalarPreferences.fileSystem?.showEmptyFolders ?? false
+    package nonisolated func showEmptyFolders() -> Bool {
+        values.scalars.fileSystem?.showEmptyFolders ?? false
     }
 
-    package func fileSystemSettingsSnapshot() -> FileSystemSettingsSnapshot {
-        let settings = scalarPreferences.fileSystem
+    package nonisolated func fileSystemSettingsSnapshot() -> FileSystemSettingsSnapshot {
+        let settings = values.scalars.fileSystem
         return FileSystemSettingsSnapshot(
             respectRepoIgnore: settings?.respectRepoIgnore ?? true,
             respectCursorignore: settings?.respectCursorignore ?? true,
@@ -1122,8 +1145,8 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
         }
     }
 
-    package func showBuiltInWorkflowCleanupGuidance() -> Bool {
-        scalarPreferences.agentMode?.showBuiltInWorkflowCleanupGuidance ?? true
+    package nonisolated func showBuiltInWorkflowCleanupGuidance() -> Bool {
+        values.scalars.agentMode?.showBuiltInWorkflowCleanupGuidance ?? true
     }
 
     package func setShowBuiltInWorkflowCleanupGuidance(_ enabled: Bool, commit: Bool = true) {
@@ -1259,9 +1282,9 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
         Set(providerEnvironmentWithheldNames()).subtracting(providerEnvironmentPassthroughNames(for: provider))
     }
 
-    package func subagentDefaultWaitSeconds() -> Int {
+    package nonisolated func subagentDefaultWaitSeconds() -> Int {
         MCPTimeoutPolicy.resolvedSubagentDefaultWaitSeconds(
-            scalarPreferences.agentMode?.subagentDefaultWaitSeconds
+            values.scalars.agentMode?.subagentDefaultWaitSeconds
         )
     }
 
@@ -1350,7 +1373,7 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
     }
 
     #if DEBUG
-        package func claudeRawEventLoggingEnabled() -> Bool {
+        package nonisolated func claudeRawEventLoggingEnabled() -> Bool {
             defaults.bool(forKey: "claudeRawEventLoggingEnabled")
         }
 
@@ -1358,7 +1381,7 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
             defaults.set(enabled, forKey: "claudeRawEventLoggingEnabled")
         }
 
-        package func claudeRawEventLogFilePath() -> String {
+        package nonisolated func claudeRawEventLogFilePath() -> String {
             defaults.string(forKey: "claudeRawEventLogFilePath") ?? ""
         }
 
@@ -1370,7 +1393,7 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
             }
         }
 
-        package func agentModePerfDiagnosticsEnabled() -> Bool {
+        package nonisolated func agentModePerfDiagnosticsEnabled() -> Bool {
             defaults.bool(forKey: "enableAgentModePerfDiagnostics")
         }
 
@@ -1378,7 +1401,7 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
             defaults.set(enabled, forKey: "enableAgentModePerfDiagnostics")
         }
 
-        package func agentModePerfDiagnosticsOSLogEnabled() -> Bool {
+        package nonisolated func agentModePerfDiagnosticsOSLogEnabled() -> Bool {
             defaults.bool(forKey: "emitAgentModePerfDiagnosticsToOSLog")
         }
 
@@ -1388,8 +1411,8 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
 
     #endif
 
-    package func restrictMCPAgentDiscoveryToRoleLabels() -> Bool {
-        scalarPreferences.agentMode?.restrictMCPAgentDiscoveryToRoleLabels ?? false
+    package nonisolated func restrictMCPAgentDiscoveryToRoleLabels() -> Bool {
+        values.scalars.agentMode?.restrictMCPAgentDiscoveryToRoleLabels ?? false
     }
 
     package func setRestrictMCPAgentDiscoveryToRoleLabels(_ enabled: Bool, commit: Bool = true) {
@@ -2423,16 +2446,17 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
         }
     }
 
-    private func resolvedSyncChatModelWithOracleFromCurrentPreferences() -> Bool {
-        let planning = scalarPreferences.modelSelection?.planningModel
-        let compose = scalarPreferences.modelSelection?.preferredComposeModel
-        if let stored = scalarPreferences.modelSelection?.syncChatModelWithOracle {
+    private nonisolated func resolvedSyncChatModelWithOracleFromCurrentPreferences() -> Bool {
+        let selection = values.scalars.modelSelection
+        let planning = selection?.planningModel
+        let compose = selection?.preferredComposeModel
+        if let stored = selection?.syncChatModelWithOracle {
             return stored && Self.isValidSynchronizedModelTuple(planning: planning, compose: compose)
         }
         return Self.isValidSynchronizedModelTuple(planning: planning, compose: compose)
     }
 
-    private static func isValidSynchronizedModelTuple(planning: String?, compose: String?) -> Bool {
+    private nonisolated static func isValidSynchronizedModelTuple(planning: String?, compose: String?) -> Bool {
         guard let planning = trimmedNonEmptyModelRaw(planning),
               let compose = trimmedNonEmptyModelRaw(compose)
         else {
@@ -2441,7 +2465,7 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
         return planning == compose
     }
 
-    private static func trimmedNonEmptyModelRaw(_ raw: String?) -> String? {
+    private nonisolated static func trimmedNonEmptyModelRaw(_ raw: String?) -> String? {
         guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
               !trimmed.isEmpty
         else {

@@ -176,7 +176,6 @@ enum MCPAppPhysicalCapabilityAdapters {
         _ lookupContextOverride: WorkspaceLookupContext?
     ) async throws -> StoredSelection
     typealias BoundTabID = @MainActor @Sendable (_ connectionID: UUID?) -> UUID?
-    typealias MapFileManagerErrorToMCP = @MainActor @Sendable (_ error: FileManagerError, _ action: String, _ path: String?) async -> MCPError
     typealias EnsureGitDataRootLoaded = @MainActor @Sendable (
         _ workspace: WorkspaceModel,
         _ workspaceManager: WorkspaceManagerViewModel
@@ -204,13 +203,6 @@ enum MCPAppPhysicalCapabilityAdapters {
     typealias ParseManageSelectionInputs = @Sendable (_ rawPaths: [String], _ slicesValue: Value?) -> MCPSelectionArguments.Inputs
     typealias ResolveFileToolLookupContext = @MainActor @Sendable (_ metadata: MCPRequestMetadata) async -> WorkspaceLookupContext
     typealias RequiredFileToolLookupContext = @MainActor @Sendable (_ metadata: MCPRequestMetadata) async throws -> MCPFrozenFileToolAuthority
-    typealias ResolveMutationFileToolContext = @MainActor @Sendable (
-        _ metadata: MCPRequestMetadata,
-        _ toolName: String
-    ) async throws -> (
-        resolvedContext: MCPResolvedTabContextSnapshot,
-        lookupContext: WorkspaceLookupContext
-    )
     typealias StabilizedVirtualSelection = @MainActor @Sendable (_ context: MCPTabContextSnapshot) async -> StoredSelection
     typealias BuildCurrentSelectionReply = @MainActor @Sendable (
         _ includeBlocks: Bool,
@@ -259,23 +251,17 @@ enum MCPAppPhysicalCapabilityAdapters {
         _ metadata: MCPRequestMetadata,
         _ mutated: Bool
     ) async -> MCPServerViewModel.MCPSelectionPersistenceVerification?
-    typealias SelectCreatedFile = @MainActor @Sendable (
-        _ file: WorkspaceFileRecord?,
-        _ resolvedContext: MCPResolvedTabContextSnapshot,
-        _ metadata: MCPRequestMetadata,
-        _ lookupContext: WorkspaceLookupContext
-    ) async -> String?
     typealias MakeSelectionHintError = @MainActor @Sendable (_ paths: [String], _ operation: String, _ lookupContext: WorkspaceLookupContext) async -> String
-    typealias PerformFileAction = @MainActor @Sendable (_ action: String, _ path: String, _ content: String?, _ newPath: String?, _ ifExists: String?, _ operationID: String) async throws -> MCPFileActionMutationAcknowledgement
-    typealias BuildStoreBackedFileTreeResult = @MainActor @Sendable (_ mode: String, _ maxDepth: Int?, _ startPath: String?, _ lookupContext: WorkspaceLookupContext) async throws -> (result: FileTreeResult, rootCount: Int, emptyReason: MCPStoreBackedFileTreeEmptyReason?)
-    typealias ReadFile = @MainActor @Sendable (
+    typealias TabFiles = @Sendable (_ toolName: String) async throws -> MCPTabFiles
+    typealias BuildStoreBackedFileTreeResult = @Sendable (_ mode: String, _ maxDepth: Int?, _ startPath: String?, _ lookupContext: WorkspaceLookupContext) async throws -> (result: FileTreeResult, rootCount: Int, emptyReason: MCPStoreBackedFileTreeEmptyReason?)
+    typealias ReadFile = @Sendable (
         _ input: WorkspaceExactFileInput,
         _ startLine1Based: Int?,
         _ lineCount: Int?,
         _ lookupContext: WorkspaceLookupContext,
         _ worktreeScope: ToolResultDTOs.WorktreeScopeDTO?
     ) async throws -> MCPAppFileReadResult
-    typealias ReadSelectedAuthorizedGitArtifact = @MainActor @Sendable (
+    typealias ReadSelectedAuthorizedGitArtifact = @Sendable (
         _ requestedPath: String,
         _ translatedLookupPath: String,
         _ startLine1Based: Int?,
@@ -284,31 +270,17 @@ enum MCPAppPhysicalCapabilityAdapters {
         _ lookupContext: WorkspaceLookupContext,
         _ worktreeScope: ToolResultDTOs.WorktreeScopeDTO?
     ) async throws -> ToolResultDTOs.ReadFileReply?
-    typealias EnqueueReadFileAutoSelection = @MainActor @Sendable (
+    typealias SelectReadFile = @MainActor @Sendable (
         _ reply: ToolResultDTOs.ReadFileReply,
         _ requestedPath: String,
-        _ absolutePhysicalPath: String,
+        _ physicalPath: String,
         _ metadata: MCPRequestMetadata,
+        _ tab: MCPResolvedTabContextSnapshot,
         _ authority: MCPFrozenFileToolAuthority
-    ) async throws -> Bool
-    typealias DrainReadFileAutoSelection = @MainActor @Sendable (_ metadata: MCPRequestMetadata, _ requirement: MCPReadFileAutoSelectionCoordinator.DrainRequirement) async throws -> MCPReadFileAutoSelectionCoordinator.DrainResult
-    typealias EnqueueFileSearchAutoSelection = @MainActor @Sendable (
-        _ mode: SearchMode,
-        _ contextLines: Int,
-        _ reply: ToolResultDTOs.SearchResultDTO,
-        _ resolvedPhysicalPaths: [String],
-        _ metadata: MCPRequestMetadata,
-        _ authority: MCPFrozenFileToolAuthority
-    ) async throws -> Bool
+    ) async throws -> Void
     typealias WorkspaceContextMessage = @MainActor @Sendable (_ operation: String?, _ path: String?) async -> String
-    typealias ParseCopyPresetSelector = @Sendable (_ value: Value?) -> MCPServerViewModel.CopyPresetSelector?
-    typealias ResolveCopyPreset = @MainActor @Sendable (_ selector: MCPServerViewModel.CopyPresetSelector) -> CopyPreset?
     typealias BuildTabWorkspaceContext = @MainActor @Sendable (_ context: MCPTabContextSnapshot, _ include: Set<String>, _ display: FilePathDisplay, _ copyPresetOverride: CopyPreset?, _ presentationActiveContext: Bool) async throws -> ToolResultDTOs.PromptContextDTO
     typealias SelectedFilesWithStats = @MainActor @Sendable (_ resolvedContext: MCPResolvedTabContextSnapshot) async throws -> ToolResultDTOs.SelectedFilesReply
-    typealias SelectionCollectionsForCurrentTabContext = @MainActor @Sendable () async throws -> MCPServerViewModel.SelectionReplyAssembler.SelectionCollections
-    typealias BuildCopyPresetContextDTO = @MainActor @Sendable (_ active: CopyPreset, _ effective: CopyPreset) -> ToolResultDTOs.CopyPresetContextDTO
-    typealias BuildCopyPresetsListDTO = @MainActor @Sendable () -> [ToolResultDTOs.CopyPresetListItemDTO]
-    typealias CopyPresetDescriptorDTO = @MainActor @Sendable (_ preset: CopyPreset) -> ToolResultDTOs.CopyPresetDescriptorDTO
     typealias BuildExportSelectedFileInfos = @MainActor @Sendable (
         _ resolvedContext: MCPResolvedTabContextSnapshot?,
         _ cfg: PromptContextResolved,
@@ -373,8 +345,6 @@ enum MCPAppPhysicalCapabilityAdapters {
         // original server; capability storage must not secretly extend the presentation lifetime.
         weak var promptVM: PromptViewModel?
         weak var workspaceManager: WorkspaceManagerViewModel?
-        weak var selectionCoordinator: WorkspaceSelectionCoordinator?
-        let applyEditsApprovalStore: ApplyEditsApprovalStore
         let captureRequestMetadata: CaptureRequestMetadata
         let resolveImplicitContextBuilderGitTarget: ResolveImplicitContextBuilderGitTarget
         let validateContextBuilderGitArtifactSelection: ValidateContextBuilderGitArtifactSelection
@@ -383,7 +353,6 @@ enum MCPAppPhysicalCapabilityAdapters {
         let selectedRecordsForCurrentTabContext: SelectedRecordsForCurrentTabContext
         let physicalSelectionForCurrentTabContext: PhysicalSelectionForCurrentTabContext
         let boundTabID: BoundTabID
-        let mapFileManagerErrorToMCP: MapFileManagerErrorToMCP
         let ensureGitDataRootLoaded: EnsureGitDataRootLoaded
         let logDebug: DebugLog
         let commitPrimaryGitDiffArtifactsToCurrentTab: CommitPrimaryGitDiffArtifactsToCurrentTab
@@ -404,7 +373,6 @@ enum MCPAppPhysicalCapabilityAdapters {
         let parseManageSelectionInputs: ParseManageSelectionInputs
         let resolveFileToolLookupContext: ResolveFileToolLookupContext
         let requiredFileToolLookupContext: RequiredFileToolLookupContext
-        let resolveMutationFileToolContext: ResolveMutationFileToolContext
         let stabilizedVirtualSelection: StabilizedVirtualSelection
         let freezePromptGitReviewContext: FreezePromptGitReviewContext
         let buildCurrentSelectionReply: BuildCurrentSelectionReply
@@ -414,30 +382,21 @@ enum MCPAppPhysicalCapabilityAdapters {
         let validateManageSelectionArtifactFence: ValidateManageSelectionArtifactFence
         let commitManageSelectionArtifactMutation: CommitManageSelectionArtifactMutation
         let persistResolvedTabContextSnapshot: PersistResolvedTabContextSnapshot
-        let selectCreatedFile: SelectCreatedFile
         let makeSelectionHintError: MakeSelectionHintError
     }
 
     struct Files {
-        let performFileAction: PerformFileAction
+        let tabFiles: TabFiles
         let buildStoreBackedFileTreeResult: BuildStoreBackedFileTreeResult
         let readSelectedAuthorizedGitArtifact: ReadSelectedAuthorizedGitArtifact
         let readFile: ReadFile
-        let enqueueReadFileAutoSelection: EnqueueReadFileAutoSelection
-        let drainReadFileAutoSelection: DrainReadFileAutoSelection
-        let enqueueFileSearchAutoSelection: EnqueueFileSearchAutoSelection
+        let selectReadFile: SelectReadFile
         let workspaceContextMessage: WorkspaceContextMessage
     }
 
     struct Prompt {
-        let parseCopyPresetSelector: ParseCopyPresetSelector
-        let resolveCopyPreset: ResolveCopyPreset
         let buildTabWorkspaceContext: BuildTabWorkspaceContext
         let selectedFilesWithStats: SelectedFilesWithStats
-        let selectionCollectionsForCurrentTabContext: SelectionCollectionsForCurrentTabContext
-        let buildCopyPresetContextDTO: BuildCopyPresetContextDTO
-        let buildCopyPresetsListDTO: BuildCopyPresetsListDTO
-        let copyPresetDescriptorDTO: CopyPresetDescriptorDTO
         let buildExportSelectedFileInfos: BuildExportSelectedFileInfos
         let buildTabClipboardContent: BuildTabClipboardContent
         let writePromptExportFile: WritePromptExportFile

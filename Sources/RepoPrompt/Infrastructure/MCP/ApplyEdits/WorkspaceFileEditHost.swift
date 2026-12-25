@@ -4,8 +4,8 @@ import RepoPromptFoundation
 import RepoPromptWorkspaceContext
 
 struct WorkspaceFileEditHost: FileEditHost {
-    @MainActor
-    final class WriteReceipt {
+    /// One write fills it before its caller reads it.
+    final class WriteReceipt: @unchecked Sendable {
         private(set) var file: WorkspaceFileRecord?
 
         private(set) var destination: WorkspaceFileWriteDestination?
@@ -23,11 +23,9 @@ struct WorkspaceFileEditHost: FileEditHost {
 
     let mutationService: WorkspaceFileMutationService
     let target: Target
-    let selectionCoordinator: WorkspaceSelectionCoordinator?
     let lookupRootScope: WorkspaceLookupRootScope
     let createPathResolutionPolicy: WorkspaceFileCreatePathResolutionPolicy
-    let capturedSelectedPaths: Set<String>?
-    let selectCreatedFiles: Bool
+    let selectedPaths: @Sendable () async -> Set<String>
     let mutationRootMappings: [DomainMutationPhysicalRootMapping]
     let writeReceipt: WriteReceipt?
     /// Bounds only the Git-sync wait of the original-file read, which precedes every write.
@@ -36,22 +34,18 @@ struct WorkspaceFileEditHost: FileEditHost {
     init(
         store: WorkspaceFileContextStore,
         target: Target,
-        selectionCoordinator: WorkspaceSelectionCoordinator? = nil,
         lookupRootScope: WorkspaceLookupRootScope = .visibleWorkspace,
-        capturedSelectedPaths: Set<String>? = nil,
+        selectedPaths: @escaping @Sendable () async -> Set<String> = { [] },
         createPathResolutionPolicy: WorkspaceFileCreatePathResolutionPolicy = .literalPreferredIfStronger,
-        selectCreatedFiles: Bool = true,
         mutationRootMappings: [DomainMutationPhysicalRootMapping] = [],
         writeReceipt: WriteReceipt? = nil,
         originalReadDeadline: MCPDomainAdmissionDeadline? = nil
     ) {
         mutationService = WorkspaceFileMutationService(store: store)
         self.target = target
-        self.selectionCoordinator = selectionCoordinator
         self.lookupRootScope = lookupRootScope
-        self.capturedSelectedPaths = capturedSelectedPaths
+        self.selectedPaths = selectedPaths
         self.createPathResolutionPolicy = createPathResolutionPolicy
-        self.selectCreatedFiles = selectCreatedFiles
         self.mutationRootMappings = mutationRootMappings
         self.writeReceipt = writeReceipt
         self.originalReadDeadline = originalReadDeadline
@@ -110,7 +104,7 @@ struct WorkspaceFileEditHost: FileEditHost {
                 content: content,
                 mutationRootMappings: mutationRootMappings
             )
-            await writeReceipt?.record(result, file: file)
+            writeReceipt?.record(result, file: file)
 
         case let .create(path):
             try Task.checkCancellation()
@@ -119,17 +113,11 @@ struct WorkspaceFileEditHost: FileEditHost {
                 content: content,
                 overwrite: overwrite,
                 rootScope: lookupRootScope,
-                selectedFileFullPaths: (path as NSString).expandingTildeInPath.hasPrefix("/") ? [] : selectedFileFullPaths(),
+                selectedFileFullPaths: (path as NSString).expandingTildeInPath.hasPrefix("/") ? [] : selectedPaths(),
                 pathResolutionPolicy: createPathResolutionPolicy,
                 mutationRootMappings: mutationRootMappings
             )
-            await writeReceipt?.record(writeResult, file: writeResult.materializedFile)
-            if selectCreatedFiles, let selectionCoordinator, let created = writeResult.materializedFile {
-                _ = await selectionCoordinator.addPathsToActiveSelection(
-                    paths: [created.standardizedFullPath],
-                    rootScope: lookupRootScope
-                )
-            }
+            writeReceipt?.record(writeResult, file: writeResult.materializedFile)
         }
     }
 
@@ -153,13 +141,5 @@ struct WorkspaceFileEditHost: FileEditHost {
             call.end(span, outcome)
             throw error
         }
-    }
-
-    @MainActor
-    private func selectedFileFullPaths() -> Set<String> {
-        if let capturedSelectedPaths { return capturedSelectedPaths }
-        guard let selectionCoordinator else { return [] }
-        let snapshot = selectionCoordinator.activeSelectionSnapshot(flushPendingUI: true)
-        return Set(StoredSelectionPathNormalization.standardizedPaths(snapshot.selection.selectedPaths))
     }
 }

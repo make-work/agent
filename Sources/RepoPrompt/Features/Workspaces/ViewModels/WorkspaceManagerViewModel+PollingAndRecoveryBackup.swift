@@ -542,42 +542,6 @@ extension WorkspaceManagerViewModel {
             && domainWorkspaceHealthByID[workspaceID] != health
     }
 
-    private func authorityIssue(
-        workspaceID: UUID?,
-        operation: String,
-        health: DomainAuthorityHealth,
-        diagnostic: String? = nil
-    ) -> DomainWorkspaceAuthorityIssue? {
-        switch health {
-        case .writable:
-            nil
-        case let .externalConflict(reason):
-            DomainWorkspaceAuthorityIssue(
-                workspaceID: workspaceID,
-                operation: operation,
-                kind: .externalConflict,
-                reason: reason,
-                diagnostic: diagnostic
-            )
-        case let .degradedReadOnly(reason):
-            DomainWorkspaceAuthorityIssue(
-                workspaceID: workspaceID,
-                operation: operation,
-                kind: .degradedReadOnly,
-                reason: reason,
-                diagnostic: diagnostic
-            )
-        case .removed:
-            DomainWorkspaceAuthorityIssue(
-                workspaceID: workspaceID,
-                operation: operation,
-                kind: .removed,
-                reason: health.reason,
-                diagnostic: diagnostic
-            )
-        }
-    }
-
     func publishDomainAuthorityIssueIfChanged(_ issue: DomainWorkspaceAuthorityIssue?) {
         let changed = domainWorkspaceAuthorityIssue?.workspaceID != issue?.workspaceID
             || domainWorkspaceAuthorityIssue?.operation != issue?.operation
@@ -606,7 +570,7 @@ extension WorkspaceManagerViewModel {
         guard let activeWorkspaceID,
               let health = domainWorkspaceHealthByID[activeWorkspaceID]
         else { return }
-        if let issue = authorityIssue(
+        if let issue = DomainWorkspaceAuthorityIssue(
             workspaceID: activeWorkspaceID,
             operation: operation,
             health: health
@@ -875,7 +839,7 @@ extension WorkspaceManagerViewModel {
     func reportDomainAuthorityIssue(_ outcome: DomainCommandOutcome, operation: String) {
         let workspaceID = outcome.workspace?.document.workspaceID
         if let workspace = outcome.workspace,
-           let healthIssue = authorityIssue(
+           let healthIssue = DomainWorkspaceAuthorityIssue(
                workspaceID: workspaceID,
                operation: operation,
                health: workspace.health,
@@ -964,7 +928,7 @@ extension WorkspaceManagerViewModel {
     func domainAuthorityAdmissionIssue(for workspaceID: UUID) async -> DomainWorkspaceAuthorityIssue? {
         guard let domainWorkspaceAuthorityClient else { return nil }
         guard let snapshot = await domainWorkspaceAuthorityClient.canonicalWorkspaceSnapshot(workspaceID) else {
-            return authorityIssue(
+            return DomainWorkspaceAuthorityIssue(
                 workspaceID: workspaceID,
                 operation: "agent_admission",
                 health: .removed
@@ -982,7 +946,7 @@ extension WorkspaceManagerViewModel {
                 workspaceID: workspaceID
             )
         }
-        return authorityIssue(
+        return DomainWorkspaceAuthorityIssue(
             workspaceID: workspaceID,
             operation: "agent_admission",
             health: snapshot.health

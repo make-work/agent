@@ -23,6 +23,13 @@ private func controlWriterIdentity(
     return writer.identity
 }
 
+private func checkoutBinding(_ name: String) -> AgentSessionWorktreeBinding {
+    .init(
+        id: name, repositoryID: "repository", repoKey: "repo", logicalRootPath: "/repo", worktreeID: name,
+        worktreeRootPath: "/worktrees/" + name, boundAt: Date(timeIntervalSinceReferenceDate: 0), source: "test"
+    )
+}
+
 @MainActor
 private func waitUntil(
     _ description: String,
@@ -85,6 +92,69 @@ final class AgentSessionRuntimeStoreAndDrainTests: XCTestCase {
         XCTAssertNotEqual(try XCTUnwrap(read()).identity, initial.identity)
         scope.beginRetirement()
         XCTAssertNil(read())
+    }
+
+    func testALoadedChatPublishesEveryChangeOfItsCheckout() {
+        let store = AgentSessionRuntimeStore(deletionStatus: { _ in .live }, reconcileContextWindow: { _ in })
+        let scope = store.makeScope()
+        let tab = UUID(), id = UUID(), workspace = UUID()
+        let session = scope.makeSession(tabID: tab)
+        session.installPersistentSessionBinding(.init(tabID: tab, sessionID: id, workspaceID: workspace))
+        scope.replaceSessions([tab: session])
+        func state() -> AgentSessionWorktreeBindingState { store.checkout(of: id, in: workspace).state }
+        XCTAssertEqual(state(), .unhydrated)
+        session.hasLoadedPersistedState = true
+        XCTAssertEqual(state(), .hydrated([]))
+        XCTAssertEqual(store.checkout(of: id, in: UUID()).state, .unavailable, "The chat belongs to another workspace")
+
+        let before = store.checkout(of: id, in: workspace).generation
+        session.runState = .running
+        XCTAssertEqual(store.checkout(of: id, in: workspace).generation, before, "A run doesn't change the checkout")
+        session.worktreeBindings = [checkoutBinding("feature")]
+        XCTAssertEqual(state(), .hydrated([checkoutBinding("feature")]))
+        session.worktreeBindings = []
+        XCTAssertEqual(state(), .hydrated([]))
+        XCTAssertNotEqual(store.checkout(of: id, in: workspace).generation, before, "Switching away and back is noticed")
+
+        session.worktreeBindingTransitionInProgress = true
+        XCTAssertEqual(state(), .unavailable)
+        session.worktreeBindingTransitionInProgress = false
+        XCTAssertEqual(state(), .hydrated([]))
+
+        let other = store.makeScope()
+        let duplicate = other.makeSession(tabID: UUID())
+        duplicate.installPersistentSessionBinding(.init(tabID: duplicate.tabID, sessionID: id, workspaceID: workspace))
+        other.replaceSessions([duplicate.tabID: duplicate])
+        XCTAssertEqual(state(), .unavailable, "Two owners of one chat")
+        other.replaceSessions([:])
+        XCTAssertEqual(state(), .hydrated([]))
+        scope.replaceSessions([:])
+        XCTAssertEqual(state(), .unhydrated)
+    }
+
+    func testASavedCheckoutIsReadOnceAndNeverReplacesTheLoadedOne() async {
+        let store = AgentSessionRuntimeStore(deletionStatus: { _ in .live }, reconcileContextWindow: { _ in })
+        let workspace = UUID(), saved = UUID(), opened = UUID()
+        let first = await store.loadCheckout(of: saved, in: workspace) { [checkoutBinding("saved")] }
+        XCTAssertEqual(first.state, .hydrated([checkoutBinding("saved")]))
+        let second = await store.loadCheckout(of: saved, in: workspace) { [checkoutBinding("read again")] }
+        XCTAssertEqual(second.state, first.state)
+        XCTAssertEqual(second.generation, first.generation)
+        let missing = await store.loadCheckout(of: UUID(), in: workspace) { nil }
+        XCTAssertEqual(missing.state, .unhydrated, "Without a saved chat, nobody knows where it works")
+
+        let scope = store.makeScope()
+        let session = scope.makeSession(tabID: UUID())
+        session.installPersistentSessionBinding(.init(tabID: session.tabID, sessionID: opened, workspaceID: workspace))
+        let raced = await store.loadCheckout(of: opened, in: workspace) {
+            await MainActor.run {
+                scope.replaceSessions([session.tabID: session])
+                session.worktreeBindings = [checkoutBinding("loaded")]
+                session.hasLoadedPersistedState = true
+            }
+            return [checkoutBinding("old file")]
+        }
+        XCTAssertEqual(raced.state, .hydrated([checkoutBinding("loaded")]))
     }
 
     func testWriterRunStateInvalidatesOnInstallTransitionAndRemoval() async throws {

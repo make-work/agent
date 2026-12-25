@@ -119,6 +119,23 @@ package actor AgentUnsentTextStore {
         Task(priority: .utility) { await synchronize(workspaceID) }
     }
 
+    package nonisolated func hasRecordedInput(for tabID: UUID, in workspaceID: UUID) -> Bool {
+        workspaces.withLockUnchecked { $0[workspaceID]?.tabs[tabID]?.isEmpty == false }
+    }
+
+    /// Whether a tab has input that was never sent. `locate` serves a workspace that no window has opened.
+    package func hasInput(for tabID: UUID, in workspaceID: UUID, locate: @escaping Locate) async throws -> Bool {
+        workspaces.withLockUnchecked { if $0[workspaceID] == nil { $0[workspaceID] = Workspace(locate: locate) } }
+        await synchronize(workspaceID)
+        let known = workspaces.withLockUnchecked { (isRead: $0[workspaceID]?.isRead == true, entries: $0[workspaceID]?.tabs[tabID] ?? []) }
+        if !known.isRead, let folder = locations[workspaceID]?.directory,
+           FileManager.default.fileExists(atPath: folder.appendingPathComponent(Self.filename).path)
+        {
+            throw CocoaError(.fileReadUnknown)
+        }
+        return !known.entries.isEmpty
+    }
+
     /// Before the app quits.
     package func flushAll() async {
         for workspaceID in workspaces.withLockUnchecked({ Array($0.keys) }) {

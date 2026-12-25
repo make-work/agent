@@ -1546,6 +1546,9 @@ final class AgentSavedSessionRuntimeLoadingTests: XCTestCase {
                     }
                     let selected = try await invoke("manage_selection", select)
                     XCTAssertEqual(selected.objectValue?["status"]?.stringValue, "ok")
+                    let selectedFile = try XCTUnwrap(selected.objectValue?["files"]?.arrayValue?.first?.objectValue, "\(selected)")
+                    XCTAssertNil(selectedFile["root_path"], "Nothing in an Agent run reads it, and every call would pay for it")
+                    XCTAssertNil(selectedFile["path_within_root"])
                     let selectedTree = try await invoke("get_file_tree", ["mode": .string("selected")])
                     XCTAssertTrue(selectedTree.objectValue?["tree"]?.stringValue?.contains("Witness.swift") == true, "\(selectedTree)")
                     let linkRuntime = try XCTUnwrap(host.scope.linkExecution)

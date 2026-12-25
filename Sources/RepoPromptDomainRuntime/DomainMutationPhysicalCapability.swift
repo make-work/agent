@@ -62,6 +62,8 @@ package struct DomainMutationTrashTarget: Sendable {
 /// re-resolves the protected target through an absolute pathname during mutation.
 package final class DomainMutationPhysicalCapability: @unchecked Sendable {
     private let lease: DomainMutationPhysicalLease
+    /// Two windows replacing one file must not both pass the content check before either writes.
+    private static let replacing = NSLock()
 
     package static func open(
         snapshot: DomainMutationPathFenceSnapshot
@@ -237,13 +239,15 @@ package final class DomainMutationPhysicalCapability: @unchecked Sendable {
             guard existing.isRegular else {
                 throw DomainMutationPhysicalCapabilityError.notRegularFile(plan.absolutePath)
             }
-            try replaceExistingFile(
-                parent: parent,
-                name: plan.leaf,
-                path: plan.absolutePath,
-                data: data,
-                expectedContentDigest: expectedContentDigest
-            )
+            try Self.replacing.withLock {
+                try replaceExistingFile(
+                    parent: parent,
+                    name: plan.leaf,
+                    path: plan.absolutePath,
+                    data: data,
+                    expectedContentDigest: expectedContentDigest
+                )
+            }
         } else {
             guard !requireExisting else {
                 throw DomainMutationPhysicalCapabilityError.sourceMissing(plan.absolutePath)

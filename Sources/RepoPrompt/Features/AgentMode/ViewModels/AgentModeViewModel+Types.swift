@@ -630,15 +630,6 @@ extension AgentModeViewModel {
         case blocked(String)
     }
 
-    /// Exact routed provider request that initiated an external binding mutation.
-    /// This is transient execution identity, never durable binding authority.
-    struct WorktreeBindingMutationInvocationIdentity: Equatable {
-        let connectionID: UUID
-        let sessionID: UUID
-        let runID: UUID
-        let provider: AgentProviderKind
-    }
-
     typealias WorktreeBindingTransitionIntent = AgentSessionWorktreeRuntime.Intent
 
     /// Internal for cross-file AgentModeViewModel extension access after the mechanical file split.

@@ -95,14 +95,6 @@ final class MCPSelectionToolProvider: MCPAppToolProviding {
         let includeBlocks = view == "content"
         let metadata = invocationContext.metadata
         try Task.checkCancellation()
-        await MCPToolExecutionHandlerPhaseContext.report(.manageSelectionAutoSelectionDrain)
-        let drainRequirement: MCPReadFileAutoSelectionCoordinator.DrainRequirement = op == "get"
-            ? .canonicalSelection
-            : .mirroredSelectionAndMetrics
-        try await MCPServerViewModel.requireReadFileAutoSelectionPrerequisite {
-            try await dependencies.files.drainReadFileAutoSelection(metadata, drainRequirement)
-        }
-        await MCPToolExecutionHandlerPhaseContext.report(.manageSelectionAutoSelectionDrain, transition: .completed)
         try Task.checkCancellation()
         var resolvedContext = try dependencies.context.resolveTabContextSnapshot(metadata, MCPWindowToolName.manageSelection)
         let lookupContext = await dependencies.selection.resolveFileToolLookupContext(metadata)

@@ -10008,8 +10008,9 @@ final class SessionAdminInventoryReadTests: XCTestCase {
                 }
             }
 
-            let childActivation = try await parentActivation.makeChildActivation(
-                routeID: childHost.routeID, workspace: workspace, childSessionID: childID
+            let childActivation = try await AgentSessionHostWorkspaceActivation.forNewChat(
+                childID, in: workspace, routeID: childHost.routeID, authority: parentActivation.authority,
+                resources: XCTUnwrap(parentActivation.workspaceLease).resources, settings: XCTUnwrap(parentActivation.providerSettings)
             )
             let storage = AgentSessionStorageInputs(
                 workspaceID: workspace.id,

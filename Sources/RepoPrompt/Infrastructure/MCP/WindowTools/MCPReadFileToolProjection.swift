@@ -2,14 +2,13 @@ import Foundation
 import RepoPromptMCPToolOutput
 import RepoPromptWorkspaceContext
 
-/// Sendable single-pass read-file slicing and reply projection used by the MainActor provider.
+/// Sendable single-pass read-file slicing and reply projection.
 enum MCPReadFileToolProjection {
     struct PreparedReply {
         let reply: ToolResultDTOs.ReadFileReply
         let returnedLineCount: Int
     }
 
-    @MainActor
     static func makeReply(
         preparedContent: WorkspaceInteractiveReadPreparedContent,
         startLine1Based: Int?,

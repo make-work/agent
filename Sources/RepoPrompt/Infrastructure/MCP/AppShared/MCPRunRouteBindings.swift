@@ -8,8 +8,9 @@ import RepoPromptMCPServer
 /// domain bindings, and the transport's live-connection fence is checked separately.
 /// Runtime hosts can retain this owner without retaining an MCP presentation model.
 ///
-/// The main actor is the only writer. The connection and run mappings are guarded by one lock, so
-/// the network actor can check them from any thread and never sees a half-finished change.
+/// The main actor writes, except that a call can give its own connection's tab a new chat or checkout
+/// (`MCPHostRouteResources.rebind`). One lock guards the connection and run mappings, so any thread
+/// can check them and never sees a half-finished change.
 final class MCPRunRouteBindings: @unchecked Sendable {
     /// Availability of the composition that can retract/publish these mappings. This
     /// is not domain admission: losing it only refuses dispatch. A runtime host owns
@@ -130,12 +131,6 @@ final class MCPRunRouteBindings: @unchecked Sendable {
         let context: MCPTabContextSnapshot
     }
 
-    /// Immutable predecessor lanes retain the exact connection and selection generation.
-    struct ReadFileAutoSelectionHandoverLineage {
-        let successorKey: MCPReadFileAutoSelectionCoordinator.ContextKey
-        let predecessorKeys: [MCPReadFileAutoSelectionCoordinator.ContextKey]
-    }
-
     let tabContextByConnectionID: Mapping<MCPTabContextSnapshot>
     let connectionIDToRunID: Mapping<UUID>
     let connectionIDByRunID: Mapping<UUID>
@@ -143,11 +138,23 @@ final class MCPRunRouteBindings: @unchecked Sendable {
     private let cleanupOwnershipByConnectionID: Mapping<MCPRunRoutingCleanupReceipt.MappingOwnership>
     let presentationWindowByConnection: Mapping<Int>
 
+    private var lastBindingGeneration: UInt64 = 0
+
+    func takeBindingGeneration() -> UInt64 {
+        lock.withLock {
+            lastBindingGeneration &+= 1
+            return lastBindingGeneration
+        }
+    }
+
+    /// Nothing else changes the mappings while `body` compares and replaces them.
+    func withStableMappings(_ body: () -> Void) {
+        lock.withLock(body)
+    }
+
     // Only main-actor code uses the rest.
     @MainActor var pendingRunScopedTabContexts = PendingRunScopedContextStore()
     @MainActor var lastContextByClientAndWindow: [String: [Int: MCPTabContextSnapshot]] = [:]
-    @MainActor var readFileAutoSelectionHandoverLineageByConnectionID: [UUID: ReadFileAutoSelectionHandoverLineage] = [:]
-    @MainActor var nextReadFileAutoSelectionBindingGeneration: UInt64 = 0
     @MainActor var detachedContextBuilderTabContextByRunID: [UUID: DetachedContextBuilderTabContext] = [:]
     @MainActor var pendingPolicyTokenIDByRunID: [UUID: UUID] = [:]
 
@@ -229,20 +236,6 @@ final class MCPRunRouteBindings: @unchecked Sendable {
     func cleanupOwnership(for connectionID: UUID) -> MCPRunRoutingCleanupReceipt.MappingOwnership? {
         cleanupOwnershipByConnectionID[connectionID]
     }
-
-    func readFileAutoSelectionContextKey(
-        connectionID: UUID,
-        context: MCPTabContextSnapshot
-    ) -> MCPReadFileAutoSelectionCoordinator.ContextKey {
-        MCPReadFileAutoSelectionCoordinator.ContextKey(
-            windowID: context.windowID,
-            workspaceID: context.workspaceID,
-            tabID: context.tabID,
-            route: .bound(connectionID: connectionID, runID: context.runID),
-            bindingGeneration: context.readFileAutoSelectionGeneration,
-            routeOwnerIdentity: context.routeOwnerIdentity
-        )
-    }
 }
 
 /// Changes to the mappings, and the main-only bookkeeping that goes with them.
@@ -322,7 +315,6 @@ extension MCPRunRouteBindings {
         for connectionID in connections {
             removingContext(connectionID)
             cleanupOwnershipByConnectionID.removeValue(forKey: connectionID)
-            readFileAutoSelectionHandoverLineageByConnectionID.removeValue(forKey: connectionID)
             if connectionIDByRunID[receipt.runID] == connectionID {
                 connectionIDByRunID.removeValue(forKey: receipt.runID)
                 pendingPolicyTokenIDByRunID.removeValue(forKey: receipt.runID)
@@ -437,58 +429,5 @@ extension MCPRunRouteBindings {
             presentationWindowByConnection.removeValue(forKey: token.connectionID)
         }
         return true
-    }
-
-    func installReadFileAutoSelectionHandoverLineage(
-        for token: PendingPolicyToken
-    ) {
-        guard let successorContext = tabContextByConnectionID[token.connectionID],
-              successorContext.runID == token.runID
-        else {
-            readFileAutoSelectionHandoverLineageByConnectionID.removeValue(forKey: token.connectionID)
-            return
-        }
-        let successorKey = readFileAutoSelectionContextKey(
-            connectionID: token.connectionID,
-            context: successorContext
-        )
-
-        guard let displacedConnectionID = token.displacedConnectionID else {
-            let preservesCurrentSuccessor = token.displacedConnectionRunID == token.runID
-                && connectionIDByRunID[token.runID] == token.connectionID
-                && connectionIDToRunID[token.connectionID] == token.runID
-                && readFileAutoSelectionHandoverLineageByConnectionID[token.connectionID]?.successorKey == successorKey
-            if !preservesCurrentSuccessor {
-                readFileAutoSelectionHandoverLineageByConnectionID.removeValue(forKey: token.connectionID)
-            }
-            return
-        }
-
-        readFileAutoSelectionHandoverLineageByConnectionID.removeValue(forKey: token.connectionID)
-        guard token.displacedConnectionRunID == token.runID,
-              let displacedContext = tabContextByConnectionID[displacedConnectionID],
-              displacedContext.runID == token.runID,
-              successorContext.windowID == displacedContext.windowID,
-              successorContext.workspaceID == displacedContext.workspaceID,
-              successorContext.tabID == displacedContext.tabID
-        else { return }
-
-        let displacedKey = readFileAutoSelectionContextKey(
-            connectionID: displacedConnectionID,
-            context: displacedContext
-        )
-        var predecessorKeys: [MCPReadFileAutoSelectionCoordinator.ContextKey] = []
-        if let inherited = readFileAutoSelectionHandoverLineageByConnectionID[displacedConnectionID],
-           inherited.successorKey == displacedKey
-        {
-            predecessorKeys.append(contentsOf: inherited.predecessorKeys)
-        }
-        if !predecessorKeys.contains(displacedKey) {
-            predecessorKeys.append(displacedKey)
-        }
-        readFileAutoSelectionHandoverLineageByConnectionID[token.connectionID] = .init(
-            successorKey: successorKey,
-            predecessorKeys: predecessorKeys
-        )
     }
 }

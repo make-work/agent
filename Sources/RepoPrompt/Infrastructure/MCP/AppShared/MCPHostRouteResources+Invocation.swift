@@ -12,6 +12,7 @@ extension MCPHostRouteResources {
         validateInvocation: @escaping MCPToolInvocationValidator,
         independentFileReads: Set<String> = [],
         independentHostTools: Set<String> = [],
+        admitTabClient: @escaping @Sendable (ToolInvocationContext, [String: Value]) async throws -> Bool = { _, _ in false },
         captureIndependentOrigin: (@MainActor (ToolInvocationContext) -> AgentSelfMCPCallOrigin?)? = nil,
         captureIndependentWaitInput: (@MainActor (DomainAgentSessionLinkEndpointIdentity) -> DomainAgentSessionLinkWaitInput)? = nil,
         windowExecution: @escaping MCPAppToolBinder.ExecuteTool
@@ -20,17 +21,18 @@ extension MCPHostRouteResources {
             try await invokeBoundTool(
                 service: service, name: name, freshness: freshness, arguments: arguments,
                 validateInvocation: validateInvocation, independentFileReads: independentFileReads,
-                independentHostTools: independentHostTools, captureIndependentOrigin: captureIndependentOrigin,
+                independentHostTools: independentHostTools, admitTabClient: admitTabClient, captureIndependentOrigin: captureIndependentOrigin,
                 captureIndependentWaitInput: captureIndependentWaitInput,
                 windowExecution: windowExecution, implementation: implementation
             )
         }
     }
 
-    private func invokeBoundTool(
+    private nonisolated func invokeBoundTool(
         service: MCPService, name: String, freshness: MCPToolFreshnessPolicy,
         arguments: [String: Value], validateInvocation: @escaping MCPToolInvocationValidator,
         independentFileReads: Set<String>, independentHostTools: Set<String>,
+        admitTabClient: @Sendable (ToolInvocationContext, [String: Value]) async throws -> Bool,
         captureIndependentOrigin: (@MainActor (ToolInvocationContext) -> AgentSelfMCPCallOrigin?)?,
         captureIndependentWaitInput: (@MainActor (DomainAgentSessionLinkEndpointIdentity) -> DomainAgentSessionLinkWaitInput)?,
         windowExecution: @escaping MCPAppToolBinder.ExecuteTool,
@@ -39,35 +41,32 @@ extension MCPHostRouteResources {
         // Capture exactly once, before preparation or provider work can suspend.
         let context = try service.captureInvocationContext(toolName: name, expectedWindowID: identity.routeID)
         if identity.kind == .independent {
-            let discovery = discoveryRun(context.metadata)
-            if let discovery, !discovery.toolSupport.supports(toolName: name) { throw MCPError.invalidRequest("Tool \(name) is unavailable during discovery") }
-            guard discovery?.toolSupport.supports(toolName: name) == true || name == MCPWindowToolName.history || independentFileReads.contains(name) || independentHostTools.contains(name) else {
-                throw MCPError.invalidRequest("Tool \(name) is not supported by the independent Agent session route")
+            let requiresBoundFileContext = independentFileReads.contains(name)
+            let isServed = name == MCPWindowToolName.history || requiresBoundFileContext || independentHostTools.contains(name)
+            defer { releaseTab(of: context) }
+            let isUnboundTabClient = isServed ? try await admitTabClient(context, arguments) : false
+            // An outside app has no run whose facts would need the main actor.
+            let isTabClient = isServed && (isUnboundTabClient || tabClientConnection(context.metadata) != nil)
+            let origin = if isTabClient {
+                invocationOrigin(context, requiresBoundFileContext: requiresBoundFileContext)
+            } else {
+                try await runInvocationOrigin(
+                    context, isServed: isServed, requiresBoundFileContext: requiresBoundFileContext,
+                    captureOrigin: captureIndependentOrigin, captureWaitInput: captureIndependentWaitInput
+                )
             }
             // Only explicitly migrated read capabilities may use route-owned preparation.
             // A future freshness requirement must not be silently bypassed here.
             guard case .providerManaged = freshness else {
                 throw MCPError.internalError("Independent reads require their provider-managed freshness contract")
             }
-            let origin = captureIndependentOrigin?(context)
-            if discovery == nil, captureIndependentOrigin != nil, independentHostTools.contains(name) || independentFileReads.contains(name), origin == nil {
-                throw ServerNetworkManager.ToolDispatchAdmissionError.windowTerminal
-            }
-            // Freeze the observer's input generation at the same synchronous origin snapshot,
-            // matching the physical-window route. Later awaits must not borrow a newer generation.
-            let waitCallOrigin: DomainAgentSessionLinkWaitInput? = if name == MCPWindowToolName.agentSessionLink,
-                                                                      let endpoint = origin?.endpoint
-            {
-                captureIndependentWaitInput?(endpoint)
-            } else {
-                nil
-            }
             return try await executeIndependentReadInvocation(
-                context, requiresBoundFileContext: independentFileReads.contains(name),
-                waitCallOrigin: waitCallOrigin, validateInvocation: validateInvocation
+                context, requiresBoundFileContext: requiresBoundFileContext, origin: origin, validateInvocation: validateInvocation
             ) {
-                try await AgentSelfMCPCallOrigin.currentTaskLocal.withValue(origin) {
-                    try await implementation(.init(toolName: name, windowID: self.identity.routeID, context: context), arguments)
+                try await MCPToolOrigin.$admittedUnboundCallID.withValue(isUnboundTabClient ? context.invocationID : nil) {
+                    try await AgentSelfMCPCallOrigin.currentTaskLocal.withValue(origin.call) {
+                        try await implementation(.init(toolName: name, windowID: self.identity.routeID, context: context), arguments)
+                    }
                 }
             }
         }
@@ -76,34 +75,74 @@ extension MCPHostRouteResources {
         }
     }
 
+    /// Who made a call and what its connection was bound to, taken together before anything suspends.
+    private struct InvocationOrigin {
+        /// The run whose binding the connection had. Independent routes never borrow the selected
+        /// window or a manager fallback to manufacture it.
+        let runID: UUID?
+        let fileContext: MCPTabContextSnapshot?
+        var call: AgentSelfMCPCallOrigin?
+        var waitInput: DomainAgentSessionLinkWaitInput?
+    }
+
+    private nonisolated func invocationOrigin(_ context: ToolInvocationContext, requiresBoundFileContext: Bool) -> InvocationOrigin {
+        guard let connectionID = context.connectionID, let bindingID = bindingID(for: context.metadata) else {
+            return .init(runID: nil, fileContext: nil)
+        }
+        let bound = runRouteBindings.tabContextByConnectionID[bindingID]
+        return .init(
+            runID: runRouteBindings.connectionIDToRunID[connectionID] ?? bound?.runID,
+            fileContext: requiresBoundFileContext ? bound : nil
+        )
+    }
+
+    private func runInvocationOrigin(
+        _ context: ToolInvocationContext, isServed: Bool, requiresBoundFileContext: Bool,
+        captureOrigin: (@MainActor (ToolInvocationContext) -> AgentSelfMCPCallOrigin?)?,
+        captureWaitInput: (@MainActor (DomainAgentSessionLinkEndpointIdentity) -> DomainAgentSessionLinkWaitInput)?
+    ) throws -> InvocationOrigin {
+        let name = context.toolName
+        let discovery = discoveryRun(context.metadata)
+        if let discovery, !discovery.toolSupport.supports(toolName: name) { throw MCPError.invalidRequest("Tool \(name) is unavailable during discovery") }
+        guard discovery != nil || isServed else {
+            throw MCPError.invalidRequest("Tool \(name) is not supported by the independent Agent session route")
+        }
+        var origin = invocationOrigin(context, requiresBoundFileContext: requiresBoundFileContext)
+        origin.call = captureOrigin?(context)
+        if discovery == nil, captureOrigin != nil, name != MCPWindowToolName.history, origin.call == nil,
+           tabClientConnection(context.metadata) == nil
+        {
+            throw ServerNetworkManager.ToolDispatchAdmissionError.windowTerminal
+        }
+        // Freeze the observer's input generation in the same turn, matching the physical-window
+        // route. Later awaits must not borrow a newer generation.
+        if name == MCPWindowToolName.agentSessionLink, let endpoint = origin.call?.endpoint {
+            origin.waitInput = captureWaitInput?(endpoint)
+        }
+        return origin
+    }
+
     /// Pin the original descriptor/catalog proof for the whole invocation. The existing runtime
     /// owns registration, cancellation and completion; a waiter never acquires a successor route.
-    private func executeIndependentReadInvocation(
+    private nonisolated func executeIndependentReadInvocation(
         _ context: ToolInvocationContext,
         requiresBoundFileContext: Bool,
-        waitCallOrigin: DomainAgentSessionLinkWaitInput?,
+        origin: InvocationOrigin,
         validateInvocation: @escaping MCPToolInvocationValidator,
         body: @escaping @Sendable () async throws -> Value
     ) async throws -> Value {
         let network = ServerNetworkManager.shared
-        // Freeze the route's exact run association before the first actor hop. Independent
-        // routes never borrow the selected window or a manager fallback to manufacture it.
         // External control-plane tools never index under the caller's run, so they cannot
         // block that run's steering flush behind their own request, while retaining their
         // `owningRunID` so retiring their originating registration receipt still cancels them.
-        let resolvedRunID = context.connectionID.flatMap {
-            runRouteBindings.connectionIDToRunID[$0] ?? runRouteBindings.tabContextByConnectionID[$0]?.runID
-        }
         let indexedRunID = MCPToolCapabilities.registersRunOwnedToolExecution(toolName: context.toolName)
-            ? resolvedRunID
+            ? origin.runID
             : nil
-        let fileContext = requiresBoundFileContext ? context.connectionID.flatMap {
-            runRouteBindings.tabContextByConnectionID[$0]
-        } : nil
-        let fileContextIsCurrent: @MainActor @Sendable () -> Bool = { [self] in
+        let bindingID = bindingID(for: context.metadata)
+        let fileContextIsCurrent: @Sendable () -> Bool = { [self] in
             guard requiresBoundFileContext else { return true }
-            guard let fileContext, let connectionID = context.connectionID else { return false }
-            return fileReadContextIsCurrent(fileContext, connectionID: connectionID)
+            guard let fileContext = origin.fileContext, let bindingID else { return false }
+            return fileReadContextIsCurrent(fileContext, connectionID: bindingID)
         }
         #if DEBUG || EDIT_FLOW_PERF
             let lifecycleCorrelation = EditFlowPerf.currentLifecycleCorrelation
@@ -119,29 +158,28 @@ extension MCPHostRouteResources {
         let ownerIdentity = ObjectIdentifier(self)
         return try await toolExecutionRuntime.execute(
             .init(toolName: context.toolName, windowID: identity.routeID, context: context),
-            ownerIdentity: ownerIdentity, indexedRunID: indexedRunID, owningRunID: resolvedRunID,
-            waitCallOrigin: waitCallOrigin, lifecycleCorrelation: lifecycleCorrelation,
+            ownerIdentity: ownerIdentity, indexedRunID: indexedRunID, owningRunID: origin.runID,
+            waitCallOrigin: origin.waitInput, lifecycleCorrelation: lifecycleCorrelation,
             validateInvocation: { [self] invocation, routeID, owner in
-                guard await fileContextIsCurrent() else { return false }
+                guard fileContextIsCurrent() else { return false }
                 let valid = await independentReadInvocationIsCurrent(
                     invocation, dispatch: dispatch, routeID: routeID, owner: owner, validateInvocation: validateInvocation
                 )
-                let stillCurrent = await fileContextIsCurrent()
-                return valid && stillCurrent
+                return valid && fileContextIsCurrent()
             }, body: { [self] in
                 let value = try await body()
                 if requiresBoundFileContext {
                     guard await independentReadInvocationIsCurrent(
                         context, dispatch: dispatch, routeID: identity.routeID,
                         owner: ownerIdentity, validateInvocation: validateInvocation
-                    ), await fileContextIsCurrent() else { throw ServerNetworkManager.ToolDispatchAdmissionError.windowTerminal }
+                    ), fileContextIsCurrent() else { throw ServerNetworkManager.ToolDispatchAdmissionError.windowTerminal }
                 }
                 return value
             }
         )
     }
 
-    private func independentReadInvocationIsCurrent(
+    private nonisolated func independentReadInvocationIsCurrent(
         _ invocation: ToolInvocationContext, dispatch: MCPWindowToolDispatchIdentity,
         routeID: Int, owner: ObjectIdentifier, validateInvocation: MCPToolInvocationValidator
     ) async -> Bool {

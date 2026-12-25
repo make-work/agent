@@ -8,11 +8,12 @@ import RepoPromptDomainRuntime
 final class AgentHostSessionCreation {
     enum Kind {
         case child(parentID: UUID)
+        case topLevel
         case oversightLane(creatorID: UUID)
 
         var usesDedicatedHost: Bool {
-            if case .child = self { return true }
-            return false
+            if case .oversightLane = self { return false }
+            return true
         }
 
         @MainActor
@@ -22,6 +23,7 @@ final class AgentHostSessionCreation {
                 session.parentSessionID = parentID
                 // Running into a user-supplied tab establishes lineage, not cleanup ownership.
                 if !bindingExistingTab { session.ownedSubagentOf = parentID }
+            case .topLevel: break
             case let .oversightLane(creatorID): session.createdByOverseerSessionID = creatorID
             }
         }

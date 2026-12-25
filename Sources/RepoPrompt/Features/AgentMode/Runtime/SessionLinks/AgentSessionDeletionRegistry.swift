@@ -177,6 +177,10 @@ final class AgentSessionDeletionRegistry {
         activeAttemptIDsBySession.removeValue(forKey: token.sessionID)
         ServerNetworkManager.catalogAdvertisementDidChange(forSessionID: token.sessionID)
         statesBySession.removeValue(forKey: token.sessionID)
+        if case let .unique(writer) = AgentSessionRuntimeStore.shared.resolveWriter(sessionID: token.sessionID),
+           let text = writer.scope.drafts.pendingTabDrafts[writer.session.tabID]?.text, writer.session.draftText.isEmpty {
+            writer.scope.drafts.write(tabID: writer.session.tabID, text: text)
+        }
         AgentSessionRuntimeStore.shared.invalidateWriterRunState(sessionID: token.sessionID)
         resumeSettlementWaiters(for: token.sessionID)
         #if DEBUG

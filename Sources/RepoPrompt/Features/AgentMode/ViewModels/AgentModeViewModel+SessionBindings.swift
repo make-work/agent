@@ -272,7 +272,9 @@ extension AgentModeViewModel {
             ).rawValue
         }
         if let draft = tabDraftText.removeValue(forKey: tabID) {
-            newSession.draftText = draft
+            newSession.draftText = draft.text
+            newSession.pendingFileAttachments = draft.attachments
+            newSession.pendingTaggedFileAttachments = draft.tags
         }
         return newSession
     }

@@ -26,7 +26,7 @@ extension PromptViewModel {
         )
     }
 
-    static func resolvePromptContext(
+    nonisolated static func resolvePromptContext(
         _ preset: CopyPreset,
         custom: CopyCustomizations?,
         fileTreeOption: FileTreeOption,
@@ -65,7 +65,7 @@ extension PromptViewModel {
 }
 
 extension PromptViewModel {
-    static func mapGitInclusion(
+    nonisolated static func mapGitInclusion(
         custom: GitInclusion?,
         preset: GitInclusion?,
         uiMode: GitDiffInclusionMode,

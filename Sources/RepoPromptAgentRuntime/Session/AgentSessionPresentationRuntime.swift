@@ -35,6 +35,7 @@ package extension AgentSessionRuntimeStore {
     /// Deliver after synchronous replacement/rebinding has finished, including both sides of a conflict.
     func invalidateWriterRunState(sessionID: UUID) {
         withdrawStartupCatalog(sessionID: sessionID)
+        publishCheckout(of: sessionID)
         writerChanges.immediate.send(sessionID)
         let schedule = writerChanges.pending.isEmpty
         writerChanges.pending.insert(sessionID)

@@ -11,7 +11,6 @@ import RepoPromptWorkspaceCore
 /// Stateless app policy shared by the MCP adapters. Adapters keep discovery order, explicit-selector
 /// resolution, leases, and freshness checks; they elect only after resolution asks for a default, then
 /// revalidate their capture before using the selection.
-@MainActor
 struct WorkspaceDefaultGitRepositoryElection {
     /// Immutable copies an adapter captures before discovery awaits. Owns no window, session, or store.
     struct Snapshot {

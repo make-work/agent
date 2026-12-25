@@ -48,22 +48,16 @@ struct MCPPhysicalOracleToolService {
     var requireLiveReply: @MainActor @Sendable () async throws -> Void = {}
 
     func executeOracleUtils(args: [String: Value]) async throws -> Value {
-        let op = (args["op"]?.stringValue ?? "")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .lowercased()
-        guard !op.isEmpty else {
-            throw MCPError.invalidParams("oracle_utils requires an 'op' parameter.")
-        }
-        var forwarded = args
-        forwarded.removeValue(forKey: "op")
-
-        switch op {
-        case "models":
-            return try await executeOracleModelsUtility()
-        case "sessions":
-            return try await executeLiveOracleSessions(args: forwarded)
-        default:
-            throw MCPError.invalidParams("Unsupported oracle_utils op '\(op)'. Use models or sessions.")
+        switch try MCPOracleToolService.parseUtility(args) {
+        case .models:
+            try await promptVM.apiSettingsViewModel?.awaitInitialCLIAvailability()
+            let workspaceID = try requireTargetWindow().workspaceManager.activeWorkspace?.id
+            return .string(MCPOracleToolService.modelsText(
+                planningModelRaw: promptVM.planningModelName, workspaceID: workspaceID,
+                isAvailable: { promptVM.mcpOracleIsProviderConfigured(for: $0) }
+            ))
+        case let .sessions(request):
+            return try await .object(oracleVM.tool_chatList(request))
         }
     }
 
@@ -230,33 +224,7 @@ struct MCPPhysicalOracleToolService {
     // MARK: - oracle_send
 
     func executeOracleSend(args: [String: Value], invocationContext: ToolInvocationContext) async throws -> Value {
-        try MCPOracleToolService.validateOracleArguments(toolName: MCPWindowToolName.oracleSend, args: args)
-        try MCPOracleToolService.validateCommonOracleArgs(args)
-        let attachmentRequests = try OracleAttachmentContract.parseArguments(args)
-        let message = (args["message"]?.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        let modeRaw = args["mode"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? "chat"
-        let exportResponse = try MCPOracleToolService.parseExportResponseFlag(args)
-        let newChat = args["new_chat"]?.boolValue ?? false
-        let chatID = args["chat_id"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let normalizedChatID = (chatID?.isEmpty == false) ? chatID : nil
-        let requestedModelOverride = try MCPOracleToolService.parseOracleModelOverride(args["model"])
-        let additionalOracles = try OracleAdditionalOraclesContract.parseArguments(args)
-        let route: OracleConversationRoute
-        do {
-            route = try OracleConversationRoute.resolve(
-                chatID: normalizedChatID,
-                newChat: newChat,
-                modelOverride: requestedModelOverride,
-                whenMissingChatID: .continueCurrent,
-                additionalOracles: additionalOracles
-            )
-        } catch {
-            throw MCPError.invalidParams(error.localizedDescription)
-        }
-        let continuationChatID: String? = switch route {
-        case .start, .implicitContinuation: nil
-        case let .continuation(chatID): chatID
-        }
+        let request = try MCPOracleToolService.parseSend(args)
 
         let connectionID = invocationContext.connectionID
         let runPurpose: MCPRunPurpose = if let connectionID {
@@ -264,7 +232,7 @@ struct MCPPhysicalOracleToolService {
         } else {
             .unknown
         }
-        let targetWindow: WindowState? = if exportResponse || runPurpose == .agentModeRun {
+        let targetWindow: WindowState? = if request.exportResponse || runPurpose == .agentModeRun {
             try requireTargetWindow()
         } else {
             nil
@@ -273,8 +241,8 @@ struct MCPPhysicalOracleToolService {
         let resolvedContext = try resolveTabContextSnapshot(metadata)
         var tabContext: OracleSendTabContext? = nil
 
-        if runPurpose != .agentModeRun, let continuationChatID {
-            try rebindChatSessionIfNeeded(metadata, continuationChatID)
+        if runPurpose != .agentModeRun, let chatID = request.chatID {
+            try rebindChatSessionIfNeeded(metadata, chatID)
         }
 
         let context = try await requireCurrentTabContext(oracleSendToolName)
@@ -284,15 +252,15 @@ struct MCPPhysicalOracleToolService {
                 from: context,
                 owner: owner,
                 origin: .oracleSend,
-                mode: modeRaw,
-                attachmentRequests: attachmentRequests
+                mode: request.mode,
+                attachmentRequests: request.attachments
             )
         } else {
             tabContext = try await oracleSendTabContext(
                 from: context,
                 origin: .oracleSend,
-                mode: modeRaw,
-                attachmentRequests: attachmentRequests
+                mode: request.mode,
+                attachmentRequests: request.attachments
             )
         }
 
@@ -301,7 +269,7 @@ struct MCPPhysicalOracleToolService {
             tabContext?.toolSettlement = settlement
         }
 
-        let exportDestination: OracleExportDestination? = if exportResponse, let targetWindow {
+        let exportDestination: OracleExportDestination? = if request.exportResponse, let targetWindow {
             try MCPServerViewModel.makeOracleExportDestination(
                 workspace: targetWindow.workspaceManager.activeWorkspace,
                 windowID: targetWindow.windowID,
@@ -314,38 +282,20 @@ struct MCPPhysicalOracleToolService {
 
         await sendStageProgress(connectionID, oracleSendToolName, "starting", "Starting Oracle...")
 
-        var chatArgs = args
-        chatArgs.removeValue(forKey: "export_response")
-        for key in OracleAttachmentContract.redactedArgumentKeys {
-            chatArgs.removeValue(forKey: key)
-        }
-
         let capturedTabContext = tabContext
-        let capturedChatArgs = chatArgs
         var result: [String: Value]
         do {
             result = try await withHeartbeat(
                 connectionID, oracleSendToolName, "waiting", "Waiting for Oracle response..."
-            ) { try await sendChat(capturedChatArgs, promptVM, capturedTabContext) }
+            ) { try await sendChat(request.chatArgs, promptVM, capturedTabContext) }
         } catch OracleGroupClaimError.conflict {
             let caller = try? await backgroundCaller(args: args, invocation: invocationContext, tool: oracleSendToolName)
-            guard let busy = await backgroundBusyAfterClaim(args: chatArgs, caller: caller) else { throw OracleGroupClaimError.conflict }
+            guard let busy = await backgroundBusyAfterClaim(args: request.chatArgs, caller: caller) else { throw OracleGroupClaimError.conflict }
             return busy
         }
 
-        if exportResponse {
-            let groupResult = try MCPOracleToolService.decodeOracleGroupResultForExport(result)
-            let normalizedChatID = args["chat_id"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
-            result = try await MCPOracleToolService.exportSettledOracleResponse(result, export: exportOracleResponse, request: OracleExportRequest(
-                sourceTool: oracleSendToolName,
-                mode: modeRaw,
-                message: message,
-                chatID: result["chat_id"]?.stringValue ?? ((normalizedChatID?.isEmpty == false) ? normalizedChatID : nil),
-                response: result["response"]?.stringValue,
-                groupResult: groupResult,
-                reconciliationGuidance: result["oracle_reconciliation_guidance"]?.stringValue,
-                destination: exportDestination
-            ))
+        if request.exportResponse {
+            result = try await MCPOracleToolService.export(result, of: request, to: exportDestination, with: exportOracleResponse)
         }
 
         await sendStageProgress(connectionID, oracleSendToolName, "complete", "Oracle complete")
@@ -358,139 +308,6 @@ struct MCPPhysicalOracleToolService {
     /// Non-group cancellation retains its request-owned cancellation contract.
     func exportSettledOracleResponse(_ reply: [String: Value], request: OracleExportRequest) async throws -> [String: Value] {
         try await MCPOracleToolService.exportSettledOracleResponse(reply, export: exportOracleResponse, request: request)
-    }
-
-    private func oracleModelAvailabilityGuidance(for model: AIModel) -> String {
-        switch model.providerType {
-        case .claudeCode:
-            if let descriptor = ClaudeCodeAIModelCatalog.compatibleBackendDescriptor(for: model) {
-                return "Configure and enable \(descriptor.groupDisplayName) in Settings."
-            }
-            return "Connect Claude Code in Settings."
-        case .antigravity:
-            return "Sign in with agy and test Google Antigravity in Settings → CLI Providers."
-        default:
-            return "Please check that the \(model.providerType.displayName) API key is configured in Settings."
-        }
-    }
-
-    private func executeOracleModelsUtility() async throws -> Value {
-        try await promptVM.apiSettingsViewModel?.awaitInitialCLIAvailability()
-        let window = try requireTargetWindow()
-        let primaryLabel = OracleRosterContract.displayLabel(laneIndex: 0)
-        let settingsStore = GlobalSettingsStore.shared
-        let exposesPresets = settingsStore.mcpShowModelPresets()
-            && !settingsStore.mcpTemporarilyDisablePresets()
-        let presets = exposesPresets ? ModelPresetsManager.shared.allPresets() : []
-        var lines: [String] = []
-        if presets.isEmpty {
-            do {
-                let model = try defaultCurrentChatModelInfo()
-                lines.append("Available models:\n- \(model.id): \(model.name) — modes: [Chat, Plan, Review] — \(model.description ?? "MCP Oracle Model")")
-            } catch {
-                lines.append("- \(primaryLabel): \(error.localizedDescription)")
-            }
-        } else {
-            lines.append("Available Model Presets (automatic-selection priority order):")
-        }
-        let chatPresets = ChatPresetManager.shared.allPresets
-        for (priority, preset) in presets.enumerated() {
-            lines.append("- \(priority + 1). \(preset.name) (\(preset.id.uuidString))")
-            for (laneIndex, rawModel) in preset.modelStrings.enumerated() {
-                let label = OracleRosterContract.displayLabel(laneIndex: laneIndex)
-                if let model = AIModel.fromModelName(rawModel) {
-                    let availability = promptVM.mcpOracleIsProviderConfigured(for: model)
-                        ? "available"
-                        : "unavailable"
-                    lines.append("  - \(label): \(model.displayName) (\(rawModel)) — \(availability)")
-                } else {
-                    lines.append("  - \(label): \(rawModel) — unknown model")
-                }
-            }
-            var modes: [String] = []
-            if preset.supports(mode: "chat") { modes.append("Chat") }
-            if preset.supports(mode: "plan") { modes.append("Plan") }
-            if preset.supports(mode: "review") { modes.append("Review") }
-            lines.append("  - Modes: [\(modes.joined(separator: ", "))]")
-
-            let mappings: [String] = [("Chat", "chat"), ("Plan", "plan"), ("Review", "review")].compactMap { label, mode in
-                guard let id = preset.chatPresetMappings?.presetID(for: mode) else { return nil }
-                let name = chatPresets.first(where: { $0.id == id })?.name ?? "Missing (\(id.uuidString))"
-                return "\(label) → \(name)"
-            }
-            if !mappings.isEmpty {
-                lines.append("  - Chat Presets: \(mappings.joined(separator: "; "))")
-            }
-            if let description = preset.description, !description.isEmpty {
-                lines.append("  - \(description)")
-            }
-        }
-        let workspaceID = window.workspaceManager.activeWorkspace?.id
-        let profile = settingsStore.effectiveAgentModelsProfile(workspaceID: workspaceID)
-        lines.append("Configured Oracle settings roster (not Model Presets):")
-        if profile.planningModelRaw == nil {
-            lines.append("- \(primaryLabel): not configured")
-        }
-        let roster: [(Int, String)] = profile.planningModelRaw.map { [(0, $0)] } ?? []
-        for (laneIndex, identifier) in roster + profile.additionalOracleModelRaws.enumerated().map({ ($0.offset + 1, $0.element) }) {
-            let availability = AIModel.fromModelName(identifier).map {
-                promptVM.mcpOracleIsProviderConfigured(for: $0) ? "available" : "unavailable"
-            } ?? "unknown model"
-            lines.append("- \(OracleRosterContract.displayLabel(laneIndex: laneIndex)): \(identifier) — \(availability)")
-        }
-        return .string(lines.joined(separator: "\n"))
-    }
-
-    private func defaultCurrentChatModelInfo() throws -> ToolResultDTOs.ModelInfo {
-        let resolution = promptVM.mcpOraclePlanningModelResolution()
-        guard case let .configured(effectiveModel) = resolution else {
-            let message = PromptViewModel.mcpOraclePlanningModelErrorMessage(
-                for: resolution,
-                availabilityGuidance: { model in oracleModelAvailabilityGuidance(for: model) }
-            ) ?? "MCP Oracle model is not configured."
-            throw MCPError.invalidParams(message)
-        }
-        return ToolResultDTOs.ModelInfo(
-            id: "current_chat_model",
-            name: effectiveModel.displayName,
-            description: "MCP Oracle Model",
-            supportedModes: ToolResultDTOs.SupportedModesInfo(chat: true, plan: true, review: true)
-        )
-    }
-
-    private func executeLiveOracleSessions(args: [String: Value]) async throws -> Value {
-        let allowedArgs: Set = ["limit", "scope", "context_id"]
-        let unsupported = args.keys.filter { !$0.hasPrefix("_") && !allowedArgs.contains($0) }.sorted()
-        if !unsupported.isEmpty {
-            throw MCPError.invalidParams(
-                "oracle_utils op='sessions' only accepts limit, scope, and context_id. Unsupported args: \(unsupported.joined(separator: ", "))"
-            )
-        }
-        if let limitValue = args["limit"], limitValue.intValue == nil {
-            throw MCPError.invalidParams("limit must be an integer")
-        }
-        if let contextIDValue = args["context_id"]?.stringValue {
-            let trimmed = contextIDValue.trimmingCharacters(in: .whitespacesAndNewlines)
-            if trimmed.isEmpty {
-                throw MCPError.invalidParams("context_id cannot be empty when provided")
-            }
-            if UUID(uuidString: trimmed) == nil {
-                throw MCPError.invalidParams("context_id must be a valid UUID. Use bind_context op=list to discover context_id values.")
-            }
-        }
-        var listArgs: [String: Value] = [:]
-        if let limit = args["limit"] {
-            listArgs["limit"] = limit
-        }
-        if let scope = args["scope"] {
-            listArgs["scope"] = scope
-        }
-        if let contextID = args["context_id"] {
-            listArgs["tab_id"] = contextID
-        }
-        var result = try await oracleVM.tool_chatList(args: listArgs)
-        result["action"] = .string("list")
-        return .object(result)
     }
 
     private struct AgentOracleOwner {
