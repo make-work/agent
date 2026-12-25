@@ -648,6 +648,100 @@ import RepoPromptSettingsCore
         }
 
         @MainActor
+        func testClosingWindowListedFirstDoesNotHideTheOpenOne() async throws {
+            let closing = try await makeSoleRoutableWindow()
+            let open = try await makeWindow(activeWorkspace: workspace(name: "Open", root: "/tmp/routing-open"))
+            addTeardownBlock { @MainActor in
+                _ = await open.mcpServer.setWindowToolsEnabled(false)
+                await open.tearDown()
+            }
+            WindowStatesManager.shared.allWindows = [closing, open]
+            let enabled = await open.mcpServer.setWindowToolsEnabled(true)
+            XCTAssertTrue(enabled)
+
+            closing.beginClose()
+
+            let inventory = MCPRoutingInventory.shared.snapshot
+            XCTAssertEqual(inventory.windows.first?.windowID, closing.windowID)
+            XCTAssertEqual(inventory.windows.first?.toolsEnabled, true)
+            XCTAssertTrue(inventory.hasSoleScene)
+            XCTAssertEqual(inventory.openToolWindow?.windowID, open.windowID)
+        }
+
+        /// Without a tab a tool works on whatever the window shows, so a switch before it starts must stop it.
+        @MainActor
+        func testCallWithoutATabDoesNotStartAfterItsWindowSwitchedWorkspace() async throws {
+            let window = try await makeSoleRoutableWindow()
+            let manager = ServerNetworkManager.shared
+            let handle = try XCTUnwrap(window.mcpServer.routeResources.catalogHandle)
+            let workspace = try XCTUnwrap(window.workspaceManager.activeWorkspace)
+            let tabID = try XCTUnwrap(workspace.activeComposeTabID ?? workspace.composeTabs.first?.id)
+            let withoutTab = UUID(), withTab = UUID()
+            try window.mcpServer.bindTabForConnection(
+                route: window.mcpServer.routeResources, connectionID: withTab, clientName: "WithTab",
+                tabID: tabID, workspaceID: workspace.id, windowID: window.windowID
+            )
+            func route(_ connectionID: UUID) async throws -> ServerNetworkManager.WindowToolDispatchIdentity {
+                let workspaceID = await manager.visibleWorkspaceUsed(
+                    byConnection: connectionID, windowID: window.windowID, hasTabHint: false
+                )
+                let identity = await manager.captureWindowToolDispatchIdentity(
+                    windowID: window.windowID, catalogRegistrationHandle: handle, workspaceID: workspaceID
+                )
+                return try XCTUnwrap(identity)
+            }
+            func starts(_ connectionID: UUID, _ identity: ServerNetworkManager.WindowToolDispatchIdentity) async -> Bool {
+                (try? await manager.withWindowToolOwnership(
+                    windowID: window.windowID, connectionID: connectionID, toolName: "git",
+                    windowIdentity: identity, recordScope: false
+                ) { true }) ?? false
+            }
+            let unbound = try await route(withoutTab), bound = try await route(withTab)
+            let startsBefore = await starts(withoutTab, unbound)
+            XCTAssertTrue(startsBefore)
+
+            window.workspaceManager.setActiveWorkspaceID(nil)
+
+            let unboundStarts = await starts(withoutTab, unbound)
+            XCTAssertFalse(unboundStarts)
+            let boundStarts = await starts(withTab, bound)
+            XCTAssertTrue(boundStarts, "a bound tab decides the workspace, whatever the window shows")
+            let unboundIsCurrent = await manager.isCurrentWindowToolDispatchIdentity(unbound)
+            XCTAssertTrue(unboundIsCurrent, "a call that already started keeps its result")
+        }
+
+        /// An owned run read while the main thread ends it is either whole or gone, never unowned.
+        @MainActor
+        func testRunEndingDuringALookupIsNeverReturnedWithoutItsOwner() async {
+            let route = MCPHostRouteResources(identity: MCPRouteIdentityAllocator.allocateHost(), coordinator: nil)
+            let bindings = route.runRouteBindings
+            let connectionID = UUID()
+            let finished = OSAllocatedUnfairLock(initialState: false)
+            let reader = Task.detached {
+                var unowned = 0
+                while !finished.withLock({ $0 }) {
+                    if let run = bindings.currentRun(for: connectionID), run.ownership == nil { unowned += 1 }
+                }
+                return unowned
+            }
+            for _ in 0 ..< 5000 {
+                let receipt = MCPRunRoutingCleanupReceipt(
+                    managerIdentity: ObjectIdentifier(route), policyID: UUID(), runID: UUID(), routeID: route.identity.routeID,
+                    routingAuthorityGeneration: 1, routingWaitGeneration: nil, routeOwner: route
+                )
+                _ = bindings.register(
+                    connectionID: connectionID, runID: receipt.runID, windowID: receipt.routeID, cleanupReceipt: receipt
+                )
+                XCTAssertEqual(bindings.currentRun(for: connectionID)?.runID, receipt.runID)
+                bindings.consumeCleanup(receipt)
+                XCTAssertNil(bindings.currentRun(for: connectionID))
+            }
+            finished.withLock { $0 = true }
+            let unowned = await reader.value
+            XCTAssertEqual(unowned, 0)
+        }
+
+        @MainActor
         func testPublishedRoutingFollowsWindowChangesInTheSameTurn() async throws {
             let window = try await makeSoleRoutableWindow()
             func published() -> MCPRoutingInventory.Window? {

@@ -15,19 +15,23 @@ package struct MCPWindowToolDispatchIdentity: Sendable {
     package let serverViewModelIdentity: ObjectIdentifier
     package let catalogRegistrationHandle: MCPDomainToolRegistrationHandle
     package var modelRouteToken: AgentSessionLinkRunCatalogRouteToken?
+    /// What the window showed when the call was routed. Set only when no tab decides the workspace.
+    package var workspaceID: UUID?
 
     package init(
         windowID: Int,
         windowStateIdentity: ObjectIdentifier,
         serverViewModelIdentity: ObjectIdentifier,
         catalogRegistrationHandle: MCPDomainToolRegistrationHandle,
-        modelRouteToken: AgentSessionLinkRunCatalogRouteToken? = nil
+        modelRouteToken: AgentSessionLinkRunCatalogRouteToken? = nil,
+        workspaceID: UUID? = nil
     ) {
         self.windowID = windowID
         self.windowStateIdentity = windowStateIdentity
         self.serverViewModelIdentity = serverViewModelIdentity
         self.catalogRegistrationHandle = catalogRegistrationHandle
         self.modelRouteToken = modelRouteToken
+        self.workspaceID = workspaceID
     }
 }
 

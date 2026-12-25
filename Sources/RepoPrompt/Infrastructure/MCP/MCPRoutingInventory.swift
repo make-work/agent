@@ -75,6 +75,12 @@ final class MCPRoutingInventory: Sendable {
             !isComplete || sceneCount > 1
         }
 
+        /// The window to use when the caller named none and only one is open. A closing window keeps
+        /// its tools on for a moment and can still be listed first.
+        var openToolWindow: Window? {
+            windows.first { $0.toolsEnabled && !$0.isClosing }
+        }
+
         func window(withID id: Int) -> Window? {
             windows.first { $0.windowID == id }
         }
