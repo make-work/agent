@@ -1103,7 +1103,7 @@ extension AgentTranscriptProjectionBuilder {
 
     static func latestNarrationText(from rows: [AgentChatItem]) -> String? {
         let latestAssistantText = rows.reversed().first(where: {
-            $0.hasDisplayableAssistantBody
+            $0.hasDisplayableAssistantBody && !AgentQuietCheckInMode.isExactToken($0.text)
         })?.text.trimmingCharacters(in: .whitespacesAndNewlines)
         if let latestAssistantText {
             return latestAssistantText
