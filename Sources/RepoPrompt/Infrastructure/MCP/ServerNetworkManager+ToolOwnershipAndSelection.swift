@@ -1201,9 +1201,8 @@ extension ServerNetworkManager {
         #endif
     }
 
-    @MainActor
-    static func runCatalogScopeOfferExpiry(grantedTo sessionID: UUID) -> Date? {
-        AgentSessionLinkRuntimeBridge.shared.delegationScopes.catalogOfferExpiresAt(grantedTo: sessionID)
+    static func runCatalogScopeOfferExpiry(grantedTo sessionID: UUID) async -> Date? {
+        await AgentSessionLinkRuntimeBridge.shared.delegationScopes.catalogOfferExpiresAt(grantedTo: sessionID)
     }
 
     private func readLiveSessionLinkGrantSnapshot(

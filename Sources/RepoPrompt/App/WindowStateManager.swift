@@ -637,13 +637,18 @@ class WindowStatesManager: ObservableObject {
         let store = AgentSessionOversightIntentStore.production(mode: mode, restorePerfRecorder: AppWorkspaceRestorePerfRecorder())
         // Delegation scopes share the oversight persistence mode: suppressed launches touch no file.
         let scopeStore = DelegationScopeStore.production(mode: mode)
-        if mode != .suppressed {
-            let directory = OverseerContinuityRepository.production().databaseURL.deletingLastPathComponent()
-            AgentSessionLinkRuntimeBridge.shared.installActivityRecorder(
-                AgentSessionLinkActivityRecorder(databaseURL: directory.appendingPathComponent("link-activity.sqlite"))
-            )
+        let activityRecorder: AgentSessionLinkActivityRecorder? = if mode != .suppressed {
+            {
+                let directory = OverseerContinuityRepository.production().databaseURL.deletingLastPathComponent()
+                return AgentSessionLinkActivityRecorder(databaseURL: directory.appendingPathComponent("link-activity.sqlite"))
+            }()
+        } else {
+            nil
         }
         Task { @MainActor in
+            if let activityRecorder {
+                await AgentSessionLinkRuntimeBridge.shared.installActivityRecorder(activityRecorder)
+            }
             await AgentSessionLinkRuntimeBridge.shared.bootstrapContinuity(scopeStore: scopeStore, intentStore: store)
             await AgentSessionLinkRuntimeBridge.shared.worktreeOwnership.bootstrapProduction(mode: mode)
         }

@@ -12,15 +12,18 @@ struct MCPCatalogRoleInputs {
     let holdsLiveScope: Bool
     let canConfigureOwnWake: Bool
 
-    @MainActor
-    init(endpoint: DomainAgentSessionLinkEndpointIdentity, runID: UUID) {
-        let bridge = AgentSessionLinkRuntimeBridge.shared
-        bootstrapState = bridge.overseerBootstrapState(for: endpoint)
-        transientRefusal = bridge.overseerBootstrapRefusal(for: endpoint)?.isPermanent == false
-        oversightEnabled = ToolAvailabilityStore.shared.isEnabled(MCPWindowToolName.agentSessionLink)
-        globalOverseer = OverseerAuthorizationEngine.current.listsFullOversightSurface
-        holdsLiveScope = bridge.delegationScopes.hasLiveScopeForCatalog(grantedTo: endpoint.sessionID)
-        canConfigureOwnWake = WindowStatesManager.canListSelfConfigureWake(for: endpoint, runID: runID)
+    init(endpoint: DomainAgentSessionLinkEndpointIdentity, runID: UUID, disabledTools: Set<String>? = nil) async {
+        let disabled = if let disabledTools {
+            disabledTools
+        } else {
+            await ToolAvailability.disabledTools()
+        }
+        bootstrapState = await AgentSessionLinkRuntimeBridge.shared.overseerBootstrapState(for: endpoint)
+        transientRefusal = await AgentSessionLinkRuntimeBridge.shared.overseerBootstrapRefusal(for: endpoint)?.isPermanent == false
+        oversightEnabled = !disabled.contains(MCPWindowToolName.agentSessionLink)
+        globalOverseer = await OverseerAuthorizationEngine.current.listsFullOversightSurface
+        holdsLiveScope = await AgentSessionLinkRuntimeBridge.shared.delegationScopes.hasLiveScopeForCatalog(grantedTo: endpoint.sessionID)
+        canConfigureOwnWake = await WindowStatesManager.canListSelfConfigureWake(for: endpoint, runID: runID)
     }
 }
 
@@ -43,13 +46,12 @@ final class MCPStartupCatalog {
     let handle: MCPDomainToolRegistrationHandle
     let generation: UInt64
 
-    @MainActor
     init?(
         socket: ServerNetworkManager.RunCatalogSocketIncarnation, receipt: MCPRunRoutingCleanupReceipt,
         admissionRevision: UUID, context: MCPTabContextSnapshot,
         endpoint: DomainAgentSessionLinkEndpointIdentity, support: MCPRouteToolSupport,
         handle: MCPDomainToolRegistrationHandle, generation: UInt64
-    ) {
+    ) async {
         guard let binding = ServerNetworkManager.DeferredTransport.Binding(context), let ownerID = context.routeOwnerIdentity else { return nil }
         self.binding = binding
         self.ownerID = ownerID
@@ -65,9 +67,10 @@ final class MCPStartupCatalog {
         self.handle = handle
         self.generation = generation
         advertisementRevision = ServerNetworkManager.catalogAdvertisementRevision
-        disabled = ToolAvailabilityStore.shared.effectiveDisabledTools
-        scopeExpiry = ServerNetworkManager.runCatalogScopeOfferExpiry(grantedTo: endpoint.sessionID)
-        roles = MCPCatalogRoleInputs(endpoint: endpoint, runID: receipt.runID)
+        let disabled = await ToolAvailability.disabledTools()
+        self.disabled = disabled
+        scopeExpiry = await ServerNetworkManager.runCatalogScopeOfferExpiry(grantedTo: endpoint.sessionID)
+        roles = await MCPCatalogRoleInputs(endpoint: endpoint, runID: receipt.runID, disabledTools: disabled)
     }
 
     func matches(_ bindings: MCPRunRouteBindings, connectionID: UUID) -> Bool {
@@ -89,7 +92,7 @@ final class MCPStartupCatalog {
 }
 
 extension MCPHostRouteResources {
-    func publishStartupCatalog(receipt: MCPRunRoutingCleanupReceipt, socket: ServerNetworkManager.RunCatalogSocketIncarnation, admissionRevision: UUID) {
+    func publishStartupCatalog(receipt: MCPRunRoutingCleanupReceipt, socket: ServerNetworkManager.RunCatalogSocketIncarnation, admissionRevision: UUID) async {
         guard identity.kind == .independent, receipt.providerContextResolver != nil,
               let handle = catalogHandle, let support = catalogRouteToolSupport,
               let descriptor, !descriptor.isClosing,
@@ -97,10 +100,13 @@ extension MCPHostRouteResources {
               let endpoint = registeredModelObserverEndpoint(
                   registration: receipt, connectionID: socket.connectionID, workspaceID: workspaceID, tabID: context.tabID
               ),
-              let sample = MCPStartupCatalog(
+              let sample = await MCPStartupCatalog(
                   socket: socket, receipt: receipt, admissionRevision: admissionRevision, context: context,
                   endpoint: endpoint, support: support, handle: handle, generation: descriptor.generation
               )
+        else { return }
+        guard !isClosing, receipt.routeOwner === self, !receipt.isConsumed,
+              sample.matches(runRouteBindings, connectionID: socket.connectionID)
         else { return }
         AgentSessionRuntimeStore.shared.observeStartupWriter(sessionID: endpoint.sessionID) { [weak runRouteBindings, weak sample] in
             guard let sample else { return }

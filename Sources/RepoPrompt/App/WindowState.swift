@@ -430,7 +430,10 @@ class WindowState: ObservableObject {
         guard !isClosing else { return }
         let manager = windowStatesManager ?? WindowStatesManager.shared
         if !manager.isTerminating, preservingOversightIntent {
-            AgentSessionLinkRuntimeBridge.shared.noteOversightWindowClosing(windowID: windowID)
+            let closingWindowID = windowID
+            Task {
+                await AgentSessionLinkRuntimeBridge.shared.noteOversightWindowClosing(windowID: closingWindowID)
+            }
         }
         isClosing = true
         // Runs a waiting refresh while this window still has its sessions.

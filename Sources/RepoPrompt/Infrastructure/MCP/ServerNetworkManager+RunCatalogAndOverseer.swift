@@ -748,9 +748,7 @@ extension ServerNetworkManager {
         #if DEBUG
             await debugSuspendRunCatalogPublicationBeforeMainActorIfRequested()
         #endif
-        await MainActor.run {
-            WindowStatesManager.shared.agentSessionLinkPublishRunCatalogProjection(projection)
-        }
+        await WindowStatesManager.shared.agentSessionLinkPublishRunCatalogProjection(projection)
         guard runCatalogObservationByRunID[runID]?.projectionRevision == projection.projectionRevision else {
             return
         }
@@ -1027,13 +1025,13 @@ extension ServerNetworkManager {
             }
         }
         if !windowCandidates.isEmpty {
-            let matchingWindows = await MainActor.run {
-                windowCandidates.filter { recipient in
-                    WindowStatesManager.shared.window(withID: recipient.routeID)?
-                        .agentModeViewModel.sessions[recipient.tabID]?.activeAgentSessionID == sessionID
-                }
+            let candidateKeys = windowCandidates.map { (routeID: $0.routeID, tabID: $0.tabID) }
+            let matchedFlags = await WindowStatesManager.shared.agentSessionLinkMatchWindowRelistCandidates(
+                candidateKeys, sessionID: sessionID
+            )
+            for (recipient, matched) in zip(windowCandidates, matchedFlags) where matched {
+                matching.append(recipient)
             }
-            matching.append(contentsOf: matchingWindows)
         }
         for recipient in matching {
             let connectionID = recipient.connectionID
@@ -1542,25 +1540,19 @@ extension ServerNetworkManager {
         runID: UUID, windowID: Int, tabID: UUID, workspaceID: UUID?,
         registration: MCPRunRoutingCleanupReceipt?
     ) async -> RunCatalogEndpointProjection? {
-        await MainActor.run {
-            if let registration, let owner = registration.routeOwner {
-                guard let workspaceID, let connectionID = owner.runRouteBindings.connectionID(forRunID: runID),
-                      let endpoint = owner.registeredModelObserverEndpoint(
-                          registration: registration, connectionID: connectionID, workspaceID: workspaceID, tabID: tabID
-                      )
-                else { return nil }
-                return .init(connectionID: connectionID, endpoint: endpoint)
-            }
-            guard let window = WindowStatesManager.shared.window(withID: windowID),
-                  let connectionID = window.mcpServer.runRouteBindings.connectionID(forRunID: runID),
-                  window.mcpServer.runRouteBindings.hasCurrentMapping(
-                      runID: runID, connectionID: connectionID, expectedTabID: tabID
-                  ),
-                  let endpoint = window.agentModeViewModel.linkExecutionRuntime.agentSessionLinkObserverEndpoint(tabID: tabID),
-                  endpoint.windowID == windowID
+        if let registration, let owner = registration.routeOwner {
+            guard let workspaceID,
+                  let connectionID = await owner.runRouteBindings.connectionID(forRunID: runID),
+                  let endpoint = await owner.registeredModelObserverEndpoint(
+                      registration: registration, connectionID: connectionID, workspaceID: workspaceID, tabID: tabID
+                  )
             else { return nil }
             return .init(connectionID: connectionID, endpoint: endpoint)
         }
+        guard let fallback = await WindowStatesManager.shared.agentSessionLinkLegacyRunCatalogEndpoint(
+            runID: runID, windowID: windowID, tabID: tabID
+        ) else { return nil }
+        return .init(connectionID: fallback.connectionID, endpoint: fallback.endpoint)
     }
 
     func overseerWorkspaceOpenRouteToken(

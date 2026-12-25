@@ -14,7 +14,7 @@ struct AgentSessionLinkPairEditorRequest: Identifiable, Equatable {
 /// Cancel closes the sheet without changing any live or persisted link state.
 struct AgentSessionLinkPairEditorSheet: View {
     let request: AgentSessionLinkPairEditorRequest
-    var bridge: AgentSessionLinkRuntimeBridge = .shared
+    var bridge: AgentSessionLinkRuntimeBridge?
     let onDismiss: () -> Void
 
     @State private var snapshot: AgentSessionLinkPairEditorSnapshot?
