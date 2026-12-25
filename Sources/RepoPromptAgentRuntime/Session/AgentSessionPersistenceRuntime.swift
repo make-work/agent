@@ -267,7 +267,7 @@ package final class AgentSessionPersistenceRuntime {
             else { return false }
         }
         guard let session = sessions[token.tabID] else { return false }
-        return token.permitsWrite(of: session, creationHandle: creationHandle)
+        return token.matches(session, creationHandle: creationHandle, beforeWrite: true)
     }
 
     private func requestFreshSaveForCurrentOwner(

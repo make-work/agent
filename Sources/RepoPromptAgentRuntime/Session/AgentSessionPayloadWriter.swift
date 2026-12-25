@@ -40,27 +40,19 @@ package struct AgentSessionSaveCommitToken: Equatable {
         self.allowsNewerContent = allowsNewerContent
     }
 
-    /// Whether the snapshot may be written. Only `matches` may mark the chat as saved.
+    /// Only a match after the write may mark the chat as saved, so only `beforeWrite` can skip the content.
     @MainActor
-    package func permitsWrite(of session: AgentTabSession, creationHandle: AgentSessionCreationHandle? = nil) -> Bool {
-        allowsNewerContent ? ownershipMatches(session, creationHandle: creationHandle) : matches(session, creationHandle: creationHandle)
-    }
-
-    @MainActor
-    package func matches(_ session: AgentTabSession, creationHandle: AgentSessionCreationHandle? = nil) -> Bool {
-        session.sourceItemsRevision == sourceItemsRevision
-            && session.persistenceMutationGeneration == persistenceMutationGeneration
-            && session.saveRequestGeneration == saveRequestGeneration
-            && ownershipMatches(session, creationHandle: creationHandle)
-    }
-
-    @MainActor
-    private func ownershipMatches(_ session: AgentTabSession, creationHandle: AgentSessionCreationHandle?) -> Bool {
+    package func matches(
+        _ session: AgentTabSession, creationHandle: AgentSessionCreationHandle? = nil, beforeWrite: Bool = false
+    ) -> Bool {
         ObjectIdentifier(session) == sessionIdentity
             && session.tabID == tabID
             && session.persistentSessionBindingIdentity == binding
             && session.bindingTransitionGeneration == bindingTransitionGeneration
             && !session.bindingTransitionInProgress
+            && (beforeWrite && allowsNewerContent || session.sourceItemsRevision == sourceItemsRevision
+                && session.persistenceMutationGeneration == persistenceMutationGeneration
+                && session.saveRequestGeneration == saveRequestGeneration)
             // A transient refusal of new operations does not revoke an admitted writer's IO.
             // Binding/revision/claim/storage fences still qualify this exact originating save.
             && (session.qualifiedRestorationReadiness.permitsBoundOperationAndSave || creationHandle.map { session.creationHandleIsCurrent($0) } == true)
@@ -112,10 +104,10 @@ package enum AgentSessionPayloadWriter {
               ).standardizedFileURL.path,
               token.binding == writer.binding,
               writer.isCurrent,
-              token.permitsWrite(of: writer.session, creationHandle: creationHandle)
+              token.matches(writer.session, creationHandle: creationHandle, beforeWrite: true)
         else { return .rejectedBeforeWrite }
         guard await storageIsCurrent(), writer.isCurrent,
-              token.permitsWrite(of: writer.session, creationHandle: creationHandle)
+              token.matches(writer.session, creationHandle: creationHandle, beforeWrite: true)
         else { return .rejectedBeforeWrite }
 
         observingPhase?(.writeMayHaveCommitted)
