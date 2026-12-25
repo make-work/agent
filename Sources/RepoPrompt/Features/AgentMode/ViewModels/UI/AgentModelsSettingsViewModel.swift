@@ -232,11 +232,7 @@ final class AgentModelsSettingsViewModel: ObservableObject {
     }
 
     var selectedContextBuilderTitle: String {
-        guard let selection = selectedContextBuilderSelection else {
-            return apiSettingsVM.isContextBuilderProviderValidationComplete ? "Select an agent" : "Checking connected agents…"
-        }
-        let model = AgentModelCatalog.displayName(for: selection.modelRaw, agentKind: selection.agent, availability: availability)
-        return "\(selection.agent.displayName) · \(model)"
+        apiSettingsVM.contextBuilderTitle(for: profileSnapshot)
     }
 
     var roleDefaultsResolutions: [MCPAgentRoleDefaultsService.RoleDefaultResolution] {

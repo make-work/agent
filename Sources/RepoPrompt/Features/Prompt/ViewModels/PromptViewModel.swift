@@ -381,12 +381,9 @@ class PromptViewModel: ObservableObject {
         set { selectContextBuilderAgentModel(rawModel: newValue.rawValue) }
     }
 
-    var contextBuilderAgentModelDisplayName: String {
-        AgentModelCatalog.displayName(
-            for: contextBuilderAgentModelRaw,
-            agentKind: contextBuilderAgent,
-            availability: agentAvailabilityContext
-        )
+    /// Names what a run uses, not `contextBuilderAgent`, which keeps its last value when nothing can run.
+    var contextBuilderTitle: String {
+        apiSettingsViewModel?.contextBuilderTitle(for: currentAgentModelsProfile()) ?? "None available"
     }
 
     var agentAvailabilityContext: AgentModelCatalog.AvailabilityContext {

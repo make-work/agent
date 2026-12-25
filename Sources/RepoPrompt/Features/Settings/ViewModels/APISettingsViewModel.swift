@@ -457,6 +457,13 @@ public class APISettingsViewModel: ObservableObject {
         return ContextBuilderSelectionResolver.resolve(profile, availability: contextBuilderRestorationAvailabilityContext)
     }
 
+    func contextBuilderTitle(for profile: AgentModelsSettingsProfile) -> String {
+        guard isContextBuilderProviderValidationComplete else { return "Checking connected agents" }
+        guard let selection = contextBuilderSelection(for: profile) else { return "None available" }
+        let model = AgentModelCatalog.displayName(for: selection.modelRaw, agentKind: selection.agent, availability: agentModeAvailabilityContext)
+        return "\(selection.agent.displayName) · \(model)"
+    }
+
     func isVerifiedContextBuilderProvider(_ provider: AgentProviderKind) -> Bool {
         contextBuilderVerifiedCLIProviders.contains(provider)
     }

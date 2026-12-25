@@ -286,13 +286,20 @@ final class AgentModelDefaultsTests: XCTestCase {
     }
 
     /// Project text goes to the provider that runs, so Settings must name that one.
-    func testSettingsShowTheContextBuilderProviderThatRunsForAnUnconfiguredProfile() throws {
+    func testSettingsShowOnlyTheContextBuilderProviderThatRunsForAnUnconfiguredProfile() throws {
         let fixture = try makeFixture()
         defer { fixture.apiSettings.prepareForWindowClose() }
         fixture.apiSettings.isClaudeCodeConnected = true
         fixture.apiSettings.isCodexConnected = true
         fixture.apiSettings.isCursorConnected = false
         fixture.apiSettings.isGrokBuildConnected = false
+        let prompt = PromptViewModel(
+            fileManager: WorkspaceFilesViewModel(), apiSettingsViewModel: fixture.apiSettings, windowID: -1933,
+            settingsManager: WindowSettingsManager(windowID: -1933, store: fixture.store), refreshAvailableModelsOnInit: false
+        )
+        defer { prompt.cancelInitialModelRefreshForWindowClose() }
+        XCTAssertEqual(prompt.contextBuilderTitle, "Checking connected agents")
+
         fixture.apiSettings.test_completeContextBuilderProviderValidation(verifiedProviders: [.claudeCode, .codexExec])
         let settings = AgentModelsSettingsViewModel(
             apiSettingsVM: fixture.apiSettings,
@@ -302,12 +309,25 @@ final class AgentModelDefaultsTests: XCTestCase {
         )
         XCTAssertNil(settings.profileSnapshot.contextBuilderAgentRaw)
 
-        let used = try XCTUnwrap(ContextBuilderExecutionService.discoverySelection(
-            availability: fixture.apiSettings.contextBuilderRestorationAvailabilityContext,
-            workspaceID: nil,
-            settingsManager: fixture.store
-        ))
+        func selectionForRun() -> AgentModelCatalog.NormalizedAgentSelection? {
+            ContextBuilderExecutionService.discoverySelection(
+                availability: fixture.apiSettings.contextBuilderRestorationAvailabilityContext,
+                workspaceID: nil,
+                settingsManager: fixture.store
+            )
+        }
+        let used = try XCTUnwrap(selectionForRun())
         XCTAssertEqual(settings.selectedContextBuilderSelection, used)
+        XCTAssertEqual(prompt.contextBuilderTitle, settings.selectedContextBuilderTitle)
+        XCTAssertTrue(prompt.contextBuilderTitle.hasPrefix(used.agent.displayName), prompt.contextBuilderTitle)
+
+        // Once the last provider is gone a run is refused, so no summary may keep naming one.
+        fixture.apiSettings.isClaudeCodeConnected = false
+        fixture.apiSettings.isCodexConnected = false
+        XCTAssertNil(selectionForRun())
+        XCTAssertNil(settings.selectedContextBuilderSelection)
+        XCTAssertEqual(settings.selectedContextBuilderTitle, "None available")
+        XCTAssertEqual(prompt.contextBuilderTitle, "None available")
     }
 
     /// Clearing a saved Claude model uses Claude's catalog default without persisting it,

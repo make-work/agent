@@ -206,7 +206,7 @@ struct AgentModeGeneralSettingsView: View {
             linkRow(
                 icon: "sparkles",
                 title: "Context Builder Agent",
-                detail: "Curates Oracle's file selection. Explores your codebase and aggregates the most relevant files so Oracle can reason efficiently when producing plans. Currently: \(promptVM.contextBuilderAgent.displayName) · \(promptVM.contextBuilderAgentModelDisplayName).",
+                detail: "Curates Oracle's file selection. Explores your codebase and aggregates the most relevant files so Oracle can reason efficiently when producing plans. Currently: \(promptVM.contextBuilderTitle).",
                 tab: .agentModels
             )
 
