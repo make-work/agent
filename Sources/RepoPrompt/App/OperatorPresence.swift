@@ -546,7 +546,7 @@ final class OperatorPresenceCoordinator: ObservableObject {
     private func schedule(_ record: Record) {
         let previous = record.deadline
         record.deadline = preferences.inactivityMinutes.map { record.lastActivity.advanced(by: .seconds($0 * 60)) }
-        listed.withLock { [id = record.sessionID, deadline = record.deadline] listed -> Void in listed[id]?.deadline = deadline }
+        listed.withLock { [id = record.sessionID, deadline = record.deadline] in $0[id]?.deadline = deadline }
         guard let deadline = record.deadline else {
             record.timer?.cancel()
             (record.timer, record.occupancy) = (nil, nil)
