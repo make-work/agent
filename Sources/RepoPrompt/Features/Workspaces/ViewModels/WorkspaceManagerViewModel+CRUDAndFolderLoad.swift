@@ -1050,6 +1050,10 @@ extension WorkspaceManagerViewModel {
         guard isHydrationGenerationCurrent(hydrationGeneration, workspaceID: workspace.id) else { return }
         let pathsToLoad = Self.loadableRepoPaths(for: workspace)
         let rootLoadRequests = uniqueWorkspaceRootLoadRequests(for: pathsToLoad)
+        await fileManager.workspaceFileContextStore.setRootOrder(
+            Self.loadableRepoPaths(for: self.workspace(withID: workspace.id) ?? workspace)
+        )
+        guard isHydrationGenerationCurrent(hydrationGeneration, workspaceID: workspace.id) else { return }
         let maxConcurrentLoads = Self.boundedWorkspaceRootLoadLimit(forRootCount: rootLoadRequests.count)
         var loadedRootCount = 0
         var failures: [WorkspaceRootLoadFailure] = []
@@ -1114,8 +1118,6 @@ extension WorkspaceManagerViewModel {
         #endif
         let reorderChanged: Bool
         do {
-            fileManager.beginRootShellProjectionChangeBatch()
-            defer { fileManager.endRootShellProjectionChangeBatch() }
             for result in hydrationResults.sorted(by: { $0.request.rootIndex < $1.request.rootIndex }) {
                 if result.wasCancelled {
                     continue

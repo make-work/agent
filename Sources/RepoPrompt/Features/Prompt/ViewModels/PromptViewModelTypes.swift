@@ -8,22 +8,6 @@ import RepoPromptVCS
 import RepoPromptWorkspaceContext
 import SwiftUI
 
-enum GitArtifactPublishError: LocalizedError {
-    case noActiveWorkspace
-    case noGitRepository
-    case noDiffModeSelected
-    case noFilesSelected
-
-    var errorDescription: String? {
-        switch self {
-        case .noActiveWorkspace: "No active workspace"
-        case .noGitRepository: "No git repository found"
-        case .noDiffModeSelected: "No diff mode selected"
-        case .noFilesSelected: "No changed files selected"
-        }
-    }
-}
-
 @MainActor
 enum FilesTabSelection: Equatable {
     case followDefault
@@ -247,13 +231,6 @@ extension PromptViewModel {
         let isUserEdited: Bool
     }
 
-    struct RootTokenBaselineKey: Equatable {
-        let id: UUID
-        let fullPath: String
-        let name: String
-        let isSystemRoot: Bool
-    }
-
     struct ChatContextTokenBaselineCacheKey: Equatable {
         let workspaceID: UUID?
         let selectedChatPresetID: UUID?
@@ -273,7 +250,7 @@ extension PromptViewModel {
         let hasManualChatPromptSelection: Bool
         let storedPrompts: [StoredPromptTokenBaselineKey]
         let hierarchyGenerationSignature: UInt64
-        let rootOrder: [RootTokenBaselineKey]
+        let rootOrder: [WorkspaceRootRecord]
         let selectionVersion: UInt64
         let slicesVersion: UInt64
         let fileSystemDeltaVersion: UInt64

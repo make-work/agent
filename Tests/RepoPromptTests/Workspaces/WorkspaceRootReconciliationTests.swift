@@ -198,7 +198,7 @@ import XCTest
                 XCTAssertNil(deleted)
                 let model = try XCTUnwrap(fixture.manager.workspace(withID: fixture.workspace.id), "Presentation deletion must still be held")
                 let roots = await fixture.files.workspaceFileContextStore.roots()
-                let shells = fixture.files.visibleRootShellProjections
+                let shells = fixture.files.visibleRootFolders
                 let attempts = fixture.manager.rootReconciliationStateForTesting.attemptStarts
                 do {
                     _ = try await fixture.manager.readyPrimaryRootSnapshot(workspaceID: model.id, expectedRepoPaths: model.repoPaths)
@@ -226,7 +226,7 @@ import XCTest
                 }
                 let afterRoots = await fixture.files.workspaceFileContextStore.roots()
                 XCTAssertEqual(afterRoots, roots)
-                XCTAssertEqual(fixture.files.visibleRootShellProjections, shells)
+                XCTAssertEqual(fixture.files.visibleRootFolders, shells)
                 XCTAssertEqual(fixture.manager.rootReconciliationStateForTesting.attemptStarts, attempts)
             }
         }
@@ -307,7 +307,7 @@ import XCTest
                 try await fixture.perform("window close joins scoped gate without manual release") { await fixture.manager.awaitRootReconciliationShutdown() }
                 XCTAssertNil(fixture.manager.rootReconciliationStateForTesting.attemptID)
                 XCTAssertEqual(fixture.manager.rootReconciliationStateForTesting.waiterCount, 0)
-                XCTAssertEqual(fixture.files.visibleRootShellProjections.map(\.fullPath), [fixture.rootPaths[0]])
+                XCTAssertEqual(fixture.files.visibleRootFolders.map(\.fullPath), [fixture.rootPaths[0]])
             }
         }
 
@@ -379,7 +379,7 @@ import XCTest
                 XCTAssertEqual(restoration.finalOutcome?.disposition, .applied)
                 try await fixture.settle()
                 try await fixture.perform("obsolete removal consumer settles while worker still held") { await remove.value }
-                XCTAssertEqual(fixture.files.visibleRootShellProjections.map(\.fullPath), fixture.rootPaths)
+                XCTAssertEqual(fixture.files.visibleRootFolders.map(\.fullPath), fixture.rootPaths)
                 gate.release()
                 let ticket = try XCTUnwrap(fixture.manager.currentRootReconciliationTicketForTesting)
                 _ = try await fixture.perform("restored canonical attempt completes") { try await fixture.manager.awaitRootReconciliationCompletion(ticket: ticket) }
@@ -458,7 +458,7 @@ import XCTest
                 XCTAssertGreaterThanOrEqual(start.duration(to: .now), .seconds(1.8))
                 XCTAssertLessThan(start.duration(to: .now), .seconds(3))
                 XCTAssertFalse(addFinished, "Active root actions do not inherit admission's two-second deadline")
-                XCTAssertEqual(fixture.files.visibleRootShellProjections.map(\.fullPath), [fixture.rootPaths[0]])
+                XCTAssertEqual(fixture.files.visibleRootFolders.map(\.fullPath), [fixture.rootPaths[0]])
                 fixture.manager.clearRootPreloadGateForTesting()
                 try await fixture.perform("active add completion after gate release") { await add.value }
                 let checkpoint = try await fixture.perform("DEBUG canonical saved-byte checkpoint") {
@@ -861,7 +861,7 @@ import XCTest
                 }
                 XCTAssertEqual(ready.roots.map(\.standardizedFullPath), [fixture.rootPaths[0]])
                 XCTAssertEqual(ready.roots.map(\.id), before.primaryRoots.filter { $0.standardizedFullPath == fixture.rootPaths[0] }.map(\.id))
-                XCTAssertEqual(fixture.files.visibleRootShellProjections.map(\.fullPath), [fixture.rootPaths[0]])
+                XCTAssertEqual(fixture.files.visibleRootFolders.map(\.fullPath), [fixture.rootPaths[0]])
                 try await fixture.manager.validatePrimaryRootSnapshot(ready)
             }
         }
@@ -887,7 +887,7 @@ import XCTest
                 )
                 let installed = await store.roots()
                 XCTAssertTrue(installed.contains { $0.id == unwanted.id && $0.kind == .primaryWorkspace })
-                XCTAssertFalse(fixture.files.visibleRootShellProjections.contains { $0.fullPath == unwantedPath })
+                XCTAssertFalse(fixture.files.visibleRootFolders.contains { $0.fullPath == unwantedPath })
 
                 let outcome: Result<WorkspacePrimaryRootSnapshot, Error>
                 do { outcome = try await .success(self.attempt(fixture, paths: desired)) }
@@ -944,7 +944,7 @@ import XCTest
                 let roots = await store.roots()
                 XCTAssertFalse(roots.contains { $0.id == unwanted.id })
                 XCTAssertEqual(Set(roots.filter { $0.kind == .primaryWorkspace }.map(\.id)), Set(desiredIDs))
-                XCTAssertEqual(fixture.files.visibleRootShellProjections.map(\.fullPath), desired)
+                XCTAssertEqual(fixture.files.visibleRootFolders.map(\.fullPath), desired)
                 try await fixture.manager.validatePrimaryRootSnapshot(ready)
             }
         }
@@ -970,7 +970,7 @@ import XCTest
                 let afterStale = await store.roots()
                 XCTAssertTrue(afterStale.contains { $0.id == replaced.id }, "A same-path replacement is never unloaded for the observed lifetime")
                 XCTAssertFalse(afterStale.contains { $0.id == observed.id })
-                XCTAssertEqual(fixture.files.visibleRootShellProjections.map(\.fullPath), desired)
+                XCTAssertEqual(fixture.files.visibleRootFolders.map(\.fullPath), desired)
                 // A fresh attempt observes the replacement as its own unwanted lifetime and converges.
                 let ready = try await self.attempt(fixture, paths: desired)
                 XCTAssertEqual(ready.roots.map(\.id), before.readinessObservation.requestedRoots.map(\.id))
@@ -1025,7 +1025,7 @@ import XCTest
                 }
                 try await fixture.awaitGateEvent(loadEntered)
                 loading.cancel()
-                XCTAssertFalse(fixture.files.rootShellProjections.contains { $0.fullPath == unwantedPath })
+                XCTAssertFalse(fixture.files.rootFolders.contains { $0.fullPath == unwantedPath })
                 hold.gate.release()
                 try await fixture.awaitGateEvent(teardownsSettled)
                 try await fixture.awaitGateEvent(loadDone)
@@ -1035,7 +1035,7 @@ import XCTest
                 let current = await store.rootRecords(forRootFolderPaths: [unwantedPath])
                 let reloaded = try XCTUnwrap(current.first)
                 XCTAssertNotEqual(reloaded.id, unwanted.id)
-                XCTAssertEqual(fixture.files.rootShellProjections.filter { $0.fullPath == unwantedPath }.map(\.id), [reloaded.id])
+                XCTAssertEqual(fixture.files.rootFolders.filter { $0.fullPath == unwantedPath }.map(\.id), [reloaded.id])
                 let roots = await store.roots()
                 XCTAssertFalse(roots.contains { $0.id == unwanted.id })
             }
@@ -1075,8 +1075,8 @@ import XCTest
                 XCTAssertEqual(settledOutcome, .superseded)
                 XCTAssertEqual(fixture.files.snapshotSelection(), selected)
                 XCTAssertEqual(fixture.files.selectedFiles.map(\.fullPath), [replacedPath + "/README.md"])
-                XCTAssertEqual(fixture.files.visibleRootShellProjections.map(\.fullPath), fixture.rootPaths)
-                XCTAssertEqual(fixture.files.visibleRootShellProjections.last?.id, replacementID)
+                XCTAssertEqual(fixture.files.visibleRootFolders.map(\.fullPath), fixture.rootPaths)
+                XCTAssertEqual(fixture.files.visibleRootFolders.last?.id, replacementID)
                 let roots = await store.roots()
                 XCTAssertTrue(roots.contains { $0.id == replacementID })
                 XCTAssertFalse(roots.contains { $0.id == stale.id })
@@ -1120,7 +1120,7 @@ import XCTest
                     try await fixture.manager.awaitRootReconciliationCompletion(ticket: later)
                 }
                 XCTAssertEqual(ready.roots.map(\.id), [retainedID])
-                XCTAssertEqual(fixture.files.visibleRootShellProjections.map(\.fullPath), [fixture.rootPaths[0]])
+                XCTAssertEqual(fixture.files.visibleRootFolders.map(\.fullPath), [fixture.rootPaths[0]])
                 XCTAssertEqual(hold.rootIDs, [unwanted.id, removedID])
                 let roots = await store.roots()
                 XCTAssertFalse(roots.contains { $0.id == unwanted.id || $0.id == removedID })
@@ -1136,12 +1136,12 @@ import XCTest
                 // Detach only B's UI shell: its Store lifetime and ID stay desired and actor-only.
                 let detached = await fixture.files.detachRootShell(forRootPath: desired[1], unloadStoreRoot: false)
                 XCTAssertTrue(detached)
-                XCTAssertEqual(fixture.files.visibleRootShellProjections.map(\.fullPath), [desired[0]])
+                XCTAssertEqual(fixture.files.visibleRootFolders.map(\.fullPath), [desired[0]])
                 let unwanted = try await self.installActorOnlyRoot(fixture, path: fixture.rootPaths[2])
                 let ready = try await self.attempt(fixture, paths: desired)
                 XCTAssertEqual(ready.roots.map(\.id), desiredIDs)
-                XCTAssertEqual(fixture.files.visibleRootShellProjections.map(\.fullPath), desired)
-                XCTAssertEqual(fixture.files.visibleRootShellProjections.map(\.id), desiredIDs)
+                XCTAssertEqual(fixture.files.visibleRootFolders.map(\.fullPath), desired)
+                XCTAssertEqual(fixture.files.visibleRootFolders.map(\.id), desiredIDs)
                 let roots = await store.roots()
                 XCTAssertFalse(roots.contains { $0.id == unwanted.id })
                 try await fixture.manager.validatePrimaryRootSnapshot(ready)
@@ -1167,8 +1167,8 @@ import XCTest
                 XCTAssertFalse(roots.contains { $0.id == unwanted.id })
                 XCTAssertTrue(roots.contains { $0.id == system.id && $0.kind == system.kind })
                 XCTAssertTrue(roots.contains { $0.id == session.id && $0.kind == .sessionWorktree })
-                XCTAssertEqual(fixture.files.rootShellProjections.filter { $0.fullPath == systemPath }.map(\.id), [system.id])
-                XCTAssertEqual(fixture.files.visibleRootShellProjections.map(\.fullPath), desired)
+                XCTAssertEqual(fixture.files.rootFolders.filter { $0.fullPath == systemPath }.map(\.id), [system.id])
+                XCTAssertEqual(fixture.files.visibleRootFolders.map(\.fullPath), desired)
                 // Fixture shutdown unloads through shells, so release the actor-only session root here.
                 let sessionRef = await store.exactRootRef(path: sessionPath, kind: .sessionWorktree)
                 let sessionRoot = try XCTUnwrap(sessionRef)
@@ -1206,12 +1206,12 @@ import XCTest
                 try await fixture.awaitGateEvent(loadDone)
                 await store.setRootLoadWillStartHandler(nil)
                 XCTAssertNil(loadError, "The successor's load token must survive the stale teardown")
-                let successor = try XCTUnwrap(fixture.files.visibleRootShellProjections.first { $0.fullPath == reloadedPath })
+                let successor = try XCTUnwrap(fixture.files.visibleRootFolders.first { $0.fullPath == reloadedPath })
                 XCTAssertNotEqual(successor.id, stale.id)
                 let roots = await store.roots()
                 XCTAssertEqual(
                     Set(roots.filter { $0.kind == .primaryWorkspace }.map(\.id)),
-                    Set(fixture.files.visibleRootShellProjections.map(\.id)),
+                    Set(fixture.files.visibleRootFolders.map(\.id)),
                     "No primary root may be stranded without a shell"
                 )
             }
@@ -1265,7 +1265,7 @@ import XCTest
                 try await fixture.awaitGateEvent(loadDone)
                 XCTAssertEqual(outcome, .unloaded)
                 XCTAssertTrue(loadError is CancellationError, "A load that waited across workspace unload must not attach afterwards")
-                XCTAssertFalse(fixture.files.rootShellProjections.contains { $0.fullPath == unwantedPath })
+                XCTAssertFalse(fixture.files.rootFolders.contains { $0.fullPath == unwantedPath })
                 let roots = await store.roots()
                 XCTAssertFalse(roots.contains { $0.standardizedFullPath == unwantedPath })
             }
@@ -1386,7 +1386,7 @@ import XCTest
                 skipSymlinks: fixture.files.skipSymlinks,
                 enableHierarchicalIgnores: fixture.files.enableHierarchicalIgnores
             )
-            XCTAssertFalse(fixture.files.rootShellProjections.contains { $0.fullPath == path })
+            XCTAssertFalse(fixture.files.rootFolders.contains { $0.fullPath == path })
             return root
         }
 
@@ -1404,7 +1404,7 @@ import XCTest
                     try await self.expectFailure(.invalidConfiguration) {
                         _ = try await self.attempt(fixture, paths: [fixture.rootPaths[1], invalid])
                     }
-                    XCTAssertEqual(fixture.files.visibleRootShellProjections.map(\.fullPath), before.shellPaths)
+                    XCTAssertEqual(fixture.files.visibleRootFolders.map(\.fullPath), before.shellPaths)
                     XCTAssertEqual(fixture.files.snapshotSelection(), before.selection)
                     let roots = await fixture.files.workspaceFileContextStore.roots()
                     XCTAssertEqual(Set(roots.map(\.id)), Set(before.primaryRoots.map(\.id)))
@@ -1417,7 +1417,7 @@ import XCTest
                 let afterWrongKind = await fixture.files.workspaceFileContextStore.roots()
                 XCTAssertEqual(Set(afterWrongKind), Set(beforeWrongKind))
                 XCTAssertEqual(fixture.files.snapshotSelection(), before.selection)
-                XCTAssertEqual(fixture.files.visibleRootShellProjections.map(\.fullPath), [fixture.rootPaths[0]])
+                XCTAssertEqual(fixture.files.visibleRootFolders.map(\.fullPath), [fixture.rootPaths[0]])
             }
         }
 
@@ -1578,7 +1578,7 @@ import XCTest
                     try await fixture.awaitGateEvent(joinFinished)
                     XCTAssertEqual(settlements, 1)
                     XCTAssertNil(fixture.manager.rootReconciliationStateForTesting.attemptID)
-                    XCTAssertEqual(fixture.files.visibleRootShellProjections.map(\.fullPath), fixture.rootPaths)
+                    XCTAssertEqual(fixture.files.visibleRootFolders.map(\.fullPath), fixture.rootPaths)
                 }
             }
         }
@@ -1779,7 +1779,7 @@ import XCTest
                 await fixture.manager.awaitRootReconciliationShutdown()
                 await store.setRootUnloadDidDetachHandler(nil)
                 XCTAssertNil(fixture.manager.rootReconciliationStateForTesting.attemptID)
-                XCTAssertEqual(fixture.files.visibleRootShellProjections.map(\.fullPath), [fixture.rootPaths[0]])
+                XCTAssertEqual(fixture.files.visibleRootFolders.map(\.fullPath), [fixture.rootPaths[0]])
                 let final = await store.roots()
                 XCTAssertEqual(final.map(\.standardizedFullPath), [fixture.rootPaths[0]])
             }
@@ -1878,7 +1878,7 @@ import XCTest
 
                 let activeID = fixture.manager.activeWorkspaceID
                 let rootsBeforeLateResult = await fixture.files.workspaceFileContextStore.roots()
-                let shellsBeforeLateResult = fixture.files.visibleRootShellProjections
+                let shellsBeforeLateResult = fixture.files.visibleRootFolders
                 XCTAssertLessThanOrEqual(
                     fixture.manager.rootReconciliationStateForTesting.outstandingProbes,
                     2
@@ -1900,7 +1900,7 @@ import XCTest
                     rootsBeforeLateResult.filter { !$0.isSystemRoot },
                     "The retired probe must not republish primary roots; the new workspace may finish installing system roots"
                 )
-                XCTAssertEqual(fixture.files.visibleRootShellProjections, shellsBeforeLateResult)
+                XCTAssertEqual(fixture.files.visibleRootFolders, shellsBeforeLateResult)
                 XCTAssertEqual(fixture.manager.rootReconciliationStateForTesting.waiterCount, 0)
                 XCTAssertLessThanOrEqual(
                     fixture.manager.rootReconciliationStateForTesting.outstandingProbes,
@@ -1940,7 +1940,7 @@ import XCTest
                 let original = try await self.attempt(fixture, paths: fixture.rootPaths)
                 let reordered = try await self.attempt(fixture, paths: [" " + fixture.rootPaths[1] + "\n", fixture.rootPaths[0], fixture.rootPaths[1]])
                 XCTAssertEqual(reordered.roots.map(\.id), [original.roots[1].id, original.roots[0].id])
-                XCTAssertEqual(fixture.files.visibleRootShellProjections.map(\.fullPath), [fixture.rootPaths[1], fixture.rootPaths[0]])
+                XCTAssertEqual(fixture.files.visibleRootFolders.map(\.fullPath), [fixture.rootPaths[1], fixture.rootPaths[0]])
                 await fixture.files.unloadRootFolderPath(fixture.rootPaths[1])
                 // Deliberate canonical-only setup, not a readiness boundary: the worker must use
                 // the real loadFolder attachment path and preserve this actor-owned ID.
@@ -1951,10 +1951,10 @@ import XCTest
                     skipSymlinks: fixture.files.skipSymlinks,
                     enableHierarchicalIgnores: fixture.files.enableHierarchicalIgnores
                 )
-                XCTAssertFalse(fixture.files.visibleRootShellProjections.contains { $0.fullPath == fixture.rootPaths[1] })
+                XCTAssertFalse(fixture.files.visibleRootFolders.contains { $0.fullPath == fixture.rootPaths[1] })
                 let attached = try await self.attempt(fixture, paths: fixture.rootPaths)
                 XCTAssertEqual(attached.roots[1].id, canonical.id)
-                XCTAssertEqual(fixture.files.visibleRootShellProjections.map(\.fullPath), fixture.rootPaths)
+                XCTAssertEqual(fixture.files.visibleRootFolders.map(\.fullPath), fixture.rootPaths)
             }
         }
 

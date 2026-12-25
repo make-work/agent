@@ -21,7 +21,6 @@ extension WorkspaceManagerViewModel {
     private func updateWorkspaceState(
         _ workspace: inout WorkspaceModel,
         with state: (
-            expandedFolders: [String],
             selection: StoredSelection,
             promptText: String,
             promptIDs: [UUID]
@@ -91,7 +90,7 @@ extension WorkspaceManagerViewModel {
             workspace.composeTabs[tabIndex] = snapshot
             updateWorkspaceState(
                 &workspace,
-                with: (snapshot.expandedFolders, snapshot.selection, snapshot.promptText, snapshot.selectedMetaPromptIDs)
+                with: (snapshot.selection, snapshot.promptText, snapshot.selectedMetaPromptIDs)
             )
             if workspaces[index].composeTabs[tabIndex].activeAgentSessionID == snapshot.activeAgentSessionID,
                workspaces[index].composeTabs[tabIndex].id == snapshot.id

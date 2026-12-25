@@ -1484,7 +1484,7 @@ import XCTest
             }
         }
 
-        func testUnchangedPollCapturePreservesExpansionOrderTimestampsAndCanonicalRevision() async throws {
+        func testCaptureCarriesSavedExpandedFoldersThroughWhateverTheTreeHolds() async throws {
             try await withProjectionSaveFixture { fixture in
                 let manager = fixture.manager
                 let folders = ["First", "Second"].map { name in
@@ -1498,16 +1498,16 @@ import XCTest
                 folders.forEach { manager.fileManager.addRootFolder($0) }
                 _ = try await self.establishActiveCaptureBaseline(fixture)
                 let index = try XCTUnwrap(manager.workspaces.firstIndex { $0.id == fixture.workspace.id })
-                let liveOrder = manager.fileManager.snapshotExpandedFolderFullPaths()
-                XCTAssertEqual(liveOrder.count, 2)
-                manager.workspaces[index].composeTabs[0].expandedFolders = Array(liveOrder.reversed())
-                // A queued equal UI observation must not turn Set ordering into a content edit.
+                // One saved folder is loaded in the tree and one is not. Neither may be dropped.
+                let saved = [folders[1].standardizedFullPath, "/not-loaded/Sources"]
+                manager.workspaces[index].composeTabs[0].expandedFolders = saved
                 manager.publishActiveComposeTabSnapshot()
                 manager.markWorkspaceDirty(workspaceID: fixture.workspace.id)
-                let reorderSave = await manager.pollAndSaveStateWithOutcomeAsync()
-                XCTAssertTrue(reorderSave.acceptedForLifecycleAdmission, "\(reorderSave)")
+                let folderSave = await manager.pollAndSaveStateWithOutcomeAsync()
+                XCTAssertTrue(folderSave.acceptedForLifecycleAdmission, "\(folderSave)")
                 let baseline = try XCTUnwrap(manager.workspace(withID: fixture.workspace.id))
-                XCTAssertNotEqual(baseline.composeTabs[0].expandedFolders, liveOrder)
+                XCTAssertEqual(baseline.composeTabs[0].expandedFolders, saved)
+                XCTAssertEqual(manager.expandedFoldersSnapshotForNewTab(workspaceIndex: index), saved)
                 let beforeValue = await fixture.runtime.workspaceStore.canonicalWorkspaceSnapshot(baseline.id)
                 let before = try XCTUnwrap(beforeValue)
                 XCTAssertNil(before.revisions.dirtyRevision)
@@ -1529,20 +1529,12 @@ import XCTest
                 XCTAssertFalse(manager.debugHasUnsavedWorkingPublication(baseline.id))
                 try await self.assertCanonicalAndDiskRemain(before, in: fixture)
 
-                // Membership changes remain real content, even though ordering-only changes do not.
-                folders[0].isExpanded = false
-                let changed = await manager.pollAndSaveStateWithOutcomeAsync()
-                XCTAssertTrue(changed.acceptedForLifecycleAdmission, "\(changed)")
-                let afterValue = await fixture.runtime.workspaceStore.canonicalWorkspaceSnapshot(baseline.id)
-                let after = try XCTUnwrap(afterValue)
-                let canonical = try JSONDecoder().decode(WorkspaceModel.self, from: after.document.documentBytes)
-                XCTAssertEqual(Set(canonical.composeTabs[0].expandedFolders), Set([folders[1].standardizedFullPath]))
-                XCTAssertGreaterThan(canonical.composeTabs[0].lastModified, baseline.composeTabs[0].lastModified)
-                XCTAssertGreaterThan(canonical.dateModified, baseline.dateModified)
-                XCTAssertGreaterThan(after.revisions.workingRevision, before.revisions.workingRevision)
-                XCTAssertNil(after.revisions.dirtyRevision)
-                XCTAssertEqual(manager.workspaceSaveDiagnosticsForTesting(workspaceID: baseline.id).capturePublicationCount, 1)
-                try await self.assertCanonicalAndDiskRemain(after, in: fixture)
+                // An emptied tree, as during a switch or unload, changes nothing that is saved.
+                folders.forEach { $0.isExpanded = false }
+                manager.markWorkspaceDirty(workspaceID: baseline.id)
+                await manager.debugPerformPollTimerSave()
+                XCTAssertEqual(manager.workspace(withID: baseline.id), baseline)
+                try await self.assertCanonicalAndDiskRemain(before, in: fixture)
             }
         }
 

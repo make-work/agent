@@ -182,6 +182,10 @@ package actor WorkspaceFileContextStore {
     var managedOnlyFileIDs = Set<UUID>()
     var managedOnlyFolderIDs = Set<UUID>()
     var rootLoadOrder: [UUID] = []
+    /// Position of each folder in the workspace, by exact standardized path.
+    var shownRootOrder: [String: Int] = [:]
+    /// Changed only by `publishShownRoots()`. The subject does its own locking.
+    nonisolated(unsafe) let shownRootsSubject = ShownRootsSubject([])
     var unloadingRootPaths: Set<String> = []
     var unloadWaitersByRootPath: [String: [UUID: CheckedContinuation<Void, Error>]] = [:]
     var rootLoadFlightsByPath: [String: RootLoadFlight] = [:]

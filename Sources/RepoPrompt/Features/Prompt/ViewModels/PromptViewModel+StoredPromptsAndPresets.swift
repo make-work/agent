@@ -10,91 +10,6 @@ import RepoPromptWorkspaceContext
 import SwiftUI
 
 extension PromptViewModel {
-    // MARK: - Git Diff Artifact Publishing
-
-    /// Publishes git diff artifacts to _git_data/ based on current UI settings.
-    /// Always creates a fresh snapshot tagged with the current tab ID.
-    /// - Parameters:
-    ///   - inclusionMode: Which files to include (selected or all)
-    ///   - vsBranch: Optional branch to compare against (defaults to gitViewModel.selectedDiffBranch)
-    ///   - publishMode: How detailed the artifacts should be (.quick, .standard, .deep)
-    /// - Returns: The snapshot manifest
-    @MainActor
-    func publishGitDiffArtifacts(
-        inclusionMode: GitDiffInclusionMode,
-        vsBranch: String? = nil,
-        publishMode: GitDiffPublishMode = .standard,
-        contextLines: Int = 3,
-        detectRenames: Bool = true
-    ) async throws -> GitDiffSnapshotManifest {
-        // Validate prerequisites
-        guard let workspace = workspaceManager?.activeWorkspace else {
-            throw GitArtifactPublishError.noActiveWorkspace
-        }
-        guard let gitRootPath = gitViewModel.gitRootPath else {
-            throw GitArtifactPublishError.noGitRepository
-        }
-        guard inclusionMode != .none else {
-            throw GitArtifactPublishError.noDiffModeSelected
-        }
-
-        let repoURL = URL(fileURLWithPath: gitRootPath)
-        let effectiveBranch = vsBranch ?? gitViewModel.selectedDiffBranch
-        let compareSpec: GitDiffCompareSpec = effectiveBranch.caseInsensitiveCompare("HEAD") == .orderedSame
-            ? .uncommitted(base: effectiveBranch)
-            : .uncommittedMergeBase(base: effectiveBranch)
-
-        // Determine scope and selected paths
-        let scope: GitDiffScope
-        let selectedAbsolutePaths: [String]
-
-        switch inclusionMode {
-        case .none:
-            throw GitArtifactPublishError.noDiffModeSelected
-        case .all:
-            scope = .all
-            selectedAbsolutePaths = []
-        case .selectedFiles:
-            scope = .selected
-            selectedAbsolutePaths = gitViewModel.selectedChangedAbsolutePathsForGitArtifacts()
-            guard !selectedAbsolutePaths.isEmpty else {
-                throw GitArtifactPublishError.noFilesSelected
-            }
-        }
-
-        // Get workspace directory for storing artifacts
-        guard let workspaceManager else {
-            throw GitArtifactPublishError.noActiveWorkspace
-        }
-        let workspaceDirectory = workspaceManager.workspaceDirectory(for: workspace)
-        let compareDisplay = compareSpec.displayString
-
-        // Publish the artifacts
-        let result = try await GitDiffSnapshotPublisher.shared.publish(
-            workspaceDirectory: workspaceDirectory,
-            repoURL: repoURL,
-            mode: publishMode,
-            compareSpec: compareSpec,
-            compareDisplay: compareDisplay,
-            compareInput: effectiveBranch,
-            scope: scope,
-            selectedAbsolutePaths: selectedAbsolutePaths,
-            contextLines: contextLines,
-            detectRenames: detectRenames,
-            snapshotIDOverride: nil,
-            tabID: activeComposeTabID
-        )
-
-        // Ensure _git_data is visible and refreshed
-        _ = try await fileManager.ensureGitDataRootLoaded(
-            workspace: workspace,
-            workspaceManager: workspaceManager
-        )
-        await fileManager.flushPendingDeltas(aggressive: true)
-
-        return result
-    }
-
     // MARK: - Computed Properties for Token Counting (Legacy Support)
 
     var tokenCount: String {
@@ -251,32 +166,6 @@ extension PromptViewModel {
             gitInclusion: resolved.gitInclusion,
             duplicateUserInstructionsAtTop: duplicateUserInstructionsAtTop
         )
-    }
-
-    func gatherFileContents() async -> [(FileViewModel, String)] {
-        await withTaskGroup(of: (FileViewModel, String)?.self) { group in
-            // Capture selected files on main thread
-            let selectedFiles = await MainActor.run { self.fileManager.selectedFiles }
-
-            // Load file contents concurrently
-            for file in selectedFiles where file.isChecked {
-                group.addTask {
-                    if let content = await file.latestContent {
-                        return (file, "File: \(file.name)\n\(content)")
-                    }
-                    return nil
-                }
-            }
-
-            // Gather results
-            var contents: [(FileViewModel, String)] = []
-            for await result in group {
-                if let result {
-                    contents.append(result)
-                }
-            }
-            return contents
-        }
     }
 
     func estimateTokens(for text: String) -> Int {
@@ -1334,16 +1223,8 @@ extension PromptViewModel {
         return packaged.message
     }
 
-    func getSystemPrompt() -> String {
-        if fileManager.visibleRootFolders.isEmpty {
-            return "You are a helpful assistant operating in an app called Repo Prompt designed by the talented programmer Eric Provencher. His twitter handle is (@pvncher). The app works best if the user selects a folder. Chat with the user and answer any questions they may have to the best of your knowledge. Format responses in Markdown. You may include one chat-name tag on its own line near the top: <chatName=\"Unique name describing user request\"/>"
-        }
-
-        return "You are a helpful assistant operating in an app called Repo Prompt designed by the talented programmer Eric Provencher. His twitter handle is (@pvncher). Chat with the user and answer any questions they may have to the best of your knowledge. Format responses in Markdown. If file changes are needed, describe them in prose or Markdown code blocks rather than machine-readable edit blocks. You may include one chat-name tag on its own line near the top: <chatName=\"Unique name describing user request\"/>"
-    }
-
     func getChatPrompt() -> String {
-        Self.chatPrompt(hasRoots: !fileManager.visibleRootFolders.isEmpty)
+        Self.chatPrompt(hasRoots: !workspaceFileContextStore.shownRoots.isEmpty)
     }
 
     static func chatPrompt(hasRoots: Bool) -> String {
@@ -1368,14 +1249,6 @@ extension PromptViewModel {
 
         <chatName=\"Brief description of chat topic\"/>
         """
-    }
-
-    func getSystemPrompt(for model: AIModel) -> String {
-        if fileManager.visibleRootFolders.isEmpty {
-            return "You are a helpful assistant operating in an app called Repo Prompt designed by the talented programmer Eric Provencher. His twitter handle is (@pvncher). The app works best if the user selects a folder. Chat with the user and answer any questions they may have to the best of your knowledge. Format responses in Markdown. You may include one chat-name tag on its own line near the top: <chatName=\\\"Unique name describing user request\\\"/>"
-        }
-
-        return "You are a helpful assistant operating in an app called Repo Prompt designed by the talented programmer Eric Provencher. His twitter handle is (@pvncher). Chat with the user and answer any questions they may have to the best of your knowledge. Format responses in Markdown. If file changes are needed, describe them in prose or Markdown code blocks rather than machine-readable edit blocks. You may include one chat-name tag on its own line near the top: <chatName=\\\"Unique name describing user request\\\"/>"
     }
 
     // MARK: - Model and Settings Management

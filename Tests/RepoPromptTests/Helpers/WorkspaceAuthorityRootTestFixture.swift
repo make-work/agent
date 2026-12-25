@@ -463,7 +463,7 @@ import XCTest
             let savedBefore = await runtime.workspaceStore.savedStateForTesting(workspace.id)
             let savedState = try XCTUnwrap(savedBefore)
             let model = try XCTUnwrap(manager.workspace(withID: workspace.id))
-            let shells = files.visibleRootShellProjections
+            let shells = files.visibleRootFolders
             let ticket = manager.currentRootReconciliationTicketForTesting
             let selection = files.snapshotSelection()
             let notifications = rootNotificationCount
@@ -484,7 +484,7 @@ import XCTest
             // Debounced in-memory observers can advance the dirty-tracking version while
             // this cross-actor read is suspended, without changing the model or authority.
             // No-op actions bracket their own version on the main actor instead.
-            if shells != files.visibleRootShellProjections {
+            if shells != files.visibleRootFolders {
                 changed.append("visible shells")
             }
             if ticket != manager.currentRootReconciliationTicketForTesting {

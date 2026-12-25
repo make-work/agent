@@ -1394,7 +1394,7 @@ final class ManageWorktreeSessionAuthorityTests: XCTestCase {
                 let actor = await actorRootPaths()
                 XCTAssertEqual(actor, [beta, gamma, alpha].map(standardized), "actor install order", file: file, line: line)
                 XCTAssertEqual(
-                    driver.files.visibleRootShellProjections.map(\.fullPath).map { ($0 as NSString).standardizingPath },
+                    driver.files.visibleRootFolders.map(\.fullPath).map { ($0 as NSString).standardizingPath },
                     roots.map(standardized), "shell order", file: file, line: line
                 )
                 XCTAssertEqual(

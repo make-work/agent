@@ -221,7 +221,7 @@ class WorkspaceFilesViewModel: ObservableObject {
         registerExpansionTracking(for: folder)
         // Mark snapshot cache as dirty
         invalidateStaticSnapshot(forRootFullPath: folder.standardizedFullPath)
-        publishRootShellProjectionsChanged()
+        publishRootFoldersChanged()
     }
 
     @MainActor
@@ -247,7 +247,7 @@ class WorkspaceFilesViewModel: ObservableObject {
         if rootFolders.isEmpty {
             allFoldersUnloadedPublisher.send(())
         }
-        publishRootShellProjectionsChanged()
+        publishRootFoldersChanged()
     }
 
     @MainActor
@@ -300,41 +300,10 @@ class WorkspaceFilesViewModel: ObservableObject {
     var enableHierarchicalIgnores: Bool = true
 
     var onRootFoldersChanged: (() -> Void)?
-    private let rootShellProjectionsChangedSubject = PassthroughSubject<Void, Never>()
-    private var rootShellProjectionChangeBatchDepth = 0
-    private var hasPendingRootShellProjectionChange = false
-
-    var rootShellProjectionsChangedPublisher: AnyPublisher<Void, Never> {
-        rootShellProjectionsChangedSubject.eraseToAnyPublisher()
-    }
-
-    @MainActor
-    func beginRootShellProjectionChangeBatch() {
-        rootShellProjectionChangeBatchDepth += 1
-    }
-
-    @MainActor
-    func endRootShellProjectionChangeBatch() {
-        guard rootShellProjectionChangeBatchDepth > 0 else { return }
-        rootShellProjectionChangeBatchDepth -= 1
-        guard rootShellProjectionChangeBatchDepth == 0, hasPendingRootShellProjectionChange else { return }
-        hasPendingRootShellProjectionChange = false
-        publishRootShellProjectionsChanged()
-    }
 
     @MainActor
     func publishRootFoldersChanged() {
         onRootFoldersChanged?()
-    }
-
-    @MainActor
-    func publishRootShellProjectionsChanged() {
-        if rootShellProjectionChangeBatchDepth > 0 {
-            hasPendingRootShellProjectionChange = true
-            return
-        }
-        publishRootFoldersChanged()
-        rootShellProjectionsChangedSubject.send(())
     }
 
     @Published var selectedFileIDs: Set<UUID> = []
@@ -343,7 +312,16 @@ class WorkspaceFilesViewModel: ObservableObject {
     var pendingSelectionRemoves = [FileViewModel]()
     @Published var folderBeingAdded: FolderViewModel?
 
-    private(set) var workspaceFileContextStore: WorkspaceFileContextStore
+    @Published private(set) var workspaceFileContextStore: WorkspaceFileContextStore
+
+    /// The shown roots of whichever store the window is bound to. Values can arrive on any thread.
+    var shownRootsPublisher: AnyPublisher<[WorkspaceRootRecord], Never> {
+        $workspaceFileContextStore
+            .map(\.shownRootsPublisher)
+            .switchToLatest()
+            .eraseToAnyPublisher()
+    }
+
     private(set) var runtimeViewportID: DomainWorkspaceViewportID?
 
     @discardableResult

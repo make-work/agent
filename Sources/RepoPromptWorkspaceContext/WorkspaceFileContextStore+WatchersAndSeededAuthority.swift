@@ -19,6 +19,44 @@ extension WorkspaceFileContextStore {
         rootLoadOrder.compactMap { rootStatesByID[$0]?.root }
     }
 
+    /// The workspace's own folders that are loaded and in use, in workspace order.
+    /// Reads the last published value from any thread, without waiting for the store.
+    package nonisolated var shownRoots: [WorkspaceRootRecord] {
+        shownRootsSubject.value
+    }
+
+    /// Sends the current value on subscribing, then one value per change to the folders.
+    package nonisolated var shownRootsPublisher: AnyPublisher<[WorkspaceRootRecord], Never> {
+        shownRootsSubject.eraseToAnyPublisher()
+    }
+
+    /// Folders missing from `paths` follow the listed ones, in the order they were loaded.
+    package func setRootOrder(_ paths: [String]) {
+        shownRootOrder = Dictionary(
+            paths.enumerated().map { (StandardizedPath.absolute($1), $0) },
+            uniquingKeysWith: { first, _ in first }
+        )
+        publishShownRoots()
+    }
+
+    /// Call after a root is taken into use, given up or removed. A root is shown once a window has
+    /// attached it or a session holds it, so a root that is still loading never appears.
+    func publishShownRoots() {
+        let shown = rootLoadOrder.enumerated().compactMap { offset, rootID -> (position: (Int, Int), root: WorkspaceRootRecord)? in
+            guard let state = rootStatesByID[rootID], state.root.kind == .primaryWorkspace else { return nil }
+            let lifetime = RetainedRootLifetime(rootID: rootID, lifetimeID: state.lifetimeID)
+            let isInUse = rootRetentionCounts[lifetime, default: 0] > 0
+                || (rootPresentations[lifetime]?.attachmentGeneration ?? 0) > 0
+            guard isInUse, !deferredRootUnloads.contains(lifetime) else { return nil }
+            return ((shownRootOrder[state.root.standardizedFullPath] ?? .max, offset), state.root)
+        }
+        .sorted { $0.position < $1.position }
+        .map(\.root)
+        if shown != shownRootsSubject.value {
+            shownRootsSubject.send(shown)
+        }
+    }
+
     package func rootRecords(forRootFolderPaths rootFolderPaths: [String], includeSystemRoots: Bool = true) -> [WorkspaceRootRecord] {
         let standardizedRootPaths = Set(rootFolderPaths.map { ($0 as NSString).standardizingPath })
         guard !standardizedRootPaths.isEmpty else { return [] }

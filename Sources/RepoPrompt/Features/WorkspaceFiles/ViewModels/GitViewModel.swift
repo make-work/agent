@@ -1,32 +1,20 @@
-import AppKit
 import Combine
 import Foundation
 import RepoPromptFileSystem
 import RepoPromptFoundation
 import RepoPromptSettingsCore
 import RepoPromptVCS
+import RepoPromptWorkspaceContext
 import RepoPromptWorkspaceCore
 import SwiftUI
 
 @MainActor
 final class GitViewModel: ObservableObject {
-    @Published var selectedRootFolder: FolderViewModel?
-    @Published var unstagedFiles: [VCSUncommittedFile] = [] {
-        didSet {
-            updateUnstagedFileSearchIndex()
-        }
-    }
-
-    @Published var currentBranch: String?
-    @Published var errorMessage: String?
-    @Published var availableRootFolders: [FolderViewModel] = []
+    @Published var selectedRootFolder: WorkspaceRootRecord?
+    @Published var unstagedFiles: [VCSUncommittedFile] = []
+    @Published var availableRootFolders: [WorkspaceRootRecord] = []
     @Published private var gitEnabledStatus: [String: Bool] = [:] // fullPath -> isGitRepo
     @Published private(set) var gitWorktreeContextsByRootPath: [String: GitWorktreeContextSummary] = [:]
-    @Published private(set) var fileSelectionStates: [String: Bool] = [:] { // relativePath -> isSelected
-        didSet {
-            assert(Thread.isMainThread, "fileSelectionStates mutated off main thread")
-        }
-    }
 
     var gitWorktreeContextChanges: AnyPublisher<Void, Never> {
         $gitWorktreeContextsByRootPath
@@ -60,32 +48,7 @@ final class GitViewModel: ObservableObject {
         }
     }
 
-    /// Thread-safe publisher for external observers of fileSelectionStates.
-    /// Always delivers values on the main run loop to prevent data races from background subscribers.
-    var fileSelectionStatesPublisher: AnyPublisher<[String: Bool], Never> {
-        $fileSelectionStates
-            .receive(on: RunLoop.main)
-            .eraseToAnyPublisher()
-    }
-
-    @Published var isPopoverVisible = false {
-        didSet {
-            if isPopoverVisible, !oldValue { resetGitContextRefreshBackoff() }
-        }
-    }
-
-    @Published var availableBranches: [VCSBranch] = []
-    @Published var availableRemoteBranches: [VCSBranch] = []
-    @Published var availableTags: [VCSTag] = []
     @Published var selectedDiffBranch: String = "HEAD"
-    @Published var fileSearchText: String = ""
-    @Published var isFilteringPaused: Bool = false
-
-    @Published var totalAdditions: Int = 0
-    @Published var totalDeletions: Int = 0
-    @Published var commitDelta: (ahead: Int, behind: Int)? = nil
-    @Published var isBulkSelectionRunning: Bool = false
-    @Published var isLoadingStatus: Bool = false
 
     // Persistent setting for git diff inclusion mode
     @Published var gitDiffInclusionMode: GitDiffInclusionMode = .none
@@ -97,7 +60,6 @@ final class GitViewModel: ObservableObject {
 
     private var cancellables = Set<AnyCancellable>()
     private weak var fileManager: WorkspaceFilesViewModel?
-    private var searchDebounceTask: Task<Void, Never>?
     private var rootUpdateTask: Task<Void, Never>?
     private var rootUpdateGeneration: Int = 0
     private var lastVisibleRootPaths: [String] = []
@@ -110,24 +72,8 @@ final class GitViewModel: ObservableObject {
     private var isRefreshingGitContexts = false
     private var isPreparingForWindowClose = false
     private var pendingWindowCloseTasks: [Task<Void, Never>] = []
-    #if DEBUG
-        private var testWindowCloseTask: Task<Void, Never>?
-    #endif
 
-    private var resolvedStateTask: Task<Void, Never>?
-    private var resolvedStateGeneration: Int = 0
-    private var latestStatusGeneration: Int = 0
-    private var latestStatusRootPath: String?
     private var currentGitRootPath: String?
-
-    private var unstagedFileSearchIndex: [(file: VCSUncommittedFile, pathKey: String)] = []
-    private var selectedChangedAbsolutePaths: Set<String> = []
-
-    // Cache for git diffs to avoid regenerating for token counting
-    private var cachedDiff: String?
-    private var cachedDiffMode: GitDiffInclusionMode?
-    private var cachedDiffBranch: String?
-    private var cachedSelectedFiles: Set<String> = []
 
     init(
         fileManager: WorkspaceFilesViewModel? = nil,
@@ -148,7 +94,6 @@ final class GitViewModel: ObservableObject {
 
         setupActorSubscription()
         setupModeObservers()
-        setupFileManagerObservers(fileManager)
     }
 
     private func setupActorSubscription() {
@@ -167,18 +112,7 @@ final class GitViewModel: ObservableObject {
             guard selected.fullPath == snapshot.rootPath else { return }
         }
 
-        let filesChanged = snapshot.unstagedFiles != unstagedFiles
-
-        // Map snapshot fields to @Published UI state
         unstagedFiles = snapshot.unstagedFiles
-        currentBranch = snapshot.currentBranch
-        errorMessage = snapshot.errorMessage
-        totalAdditions = snapshot.totalAdditions
-        totalDeletions = snapshot.totalDeletions
-        commitDelta = snapshot.commitDelta
-        availableBranches = snapshot.availableBranches
-        availableRemoteBranches = snapshot.availableRemoteBranches
-        availableTags = snapshot.availableTags
         currentGitRootPath = snapshot.gitRootPath
         if !snapshot.rootPath.isEmpty {
             let contextKey = if selectedRootFolder?.fullPath == snapshot.rootPath {
@@ -188,134 +122,7 @@ final class GitViewModel: ObservableObject {
             }
             setGitWorktreeContext(snapshot.gitWorktreeContext, forStandardizedRootPath: contextKey)
         }
-        latestStatusGeneration = snapshot.generation
-        latestStatusRootPath = snapshot.rootPath
-
-        reconcileSelectedDiffBranchIfInvalid()
-
-        if filesChanged {
-            invalidateDiffCache()
-        }
-        scheduleResolvedStateRebuild(for: snapshot)
-    }
-
-    private struct ResolvedStateInput {
-        let baseRootPath: String
-        let unstagedRelativePaths: [String]
-        let selectedAbsolutePaths: [String]
-    }
-
-    private struct ResolvedStateOutput {
-        let fileSelectionStates: [String: Bool]
-        let changedAbsolutePaths: Set<String>
-        let selectedAbsolutePaths: Set<String>
-    }
-
-    private func scheduleResolvedStateRebuild(for snapshot: GitStatusActor.GitStatusSnapshot) {
-        let baseRootPath = snapshot.gitRootPath ?? selectedRootFolder?.fullPath
-        scheduleResolvedStateRebuild(
-            baseRootPath: baseRootPath,
-            unstagedRelativePaths: snapshot.unstagedFiles.map(\.path),
-            selectedRootPath: selectedRootFolder?.fullPath,
-            generation: snapshot.generation,
-            rootPath: snapshot.rootPath
-        )
-    }
-
-    @discardableResult
-    private func supersedeResolvedStateRebuild() -> Int {
-        resolvedStateGeneration &+= 1
-        resolvedStateTask?.cancel()
-        return resolvedStateGeneration
-    }
-
-    private func scheduleResolvedStateRebuild(
-        baseRootPath: String?,
-        unstagedRelativePaths: [String],
-        selectedRootPath: String?,
-        generation: Int,
-        rootPath: String?
-    ) {
-        let rebuildGeneration = supersedeResolvedStateRebuild()
-
-        guard let fileManager, let baseRootPath else {
-            fileSelectionStates = [:]
-            selectedChangedAbsolutePaths = []
-            return
-        }
-
-        let selectedAbsPaths = fileManager.selectedFiles.map(\.fullPath)
-        let input = ResolvedStateInput(
-            baseRootPath: baseRootPath,
-            unstagedRelativePaths: unstagedRelativePaths,
-            selectedAbsolutePaths: selectedAbsPaths
-        )
-
-        resolvedStateTask = Task.detached(
-            priority: .userInitiated
-        ) { [input, generation, rebuildGeneration, rootPath, selectedRootPath] in
-            if Task.isCancelled {
-                return
-            }
-            let output = Self.buildResolvedState(input: input)
-            if Task.isCancelled {
-                return
-            }
-
-            await MainActor.run { [weak self] in
-                guard !Task.isCancelled else { return }
-                self?.publishResolvedState(
-                    output,
-                    statusGeneration: generation,
-                    rebuildGeneration: rebuildGeneration,
-                    rootPath: rootPath,
-                    selectedRootPath: selectedRootPath
-                )
-            }
-        }
-    }
-
-    private func publishResolvedState(
-        _ output: ResolvedStateOutput,
-        statusGeneration: Int,
-        rebuildGeneration: Int,
-        rootPath: String?,
-        selectedRootPath: String?
-    ) {
-        guard rebuildGeneration == resolvedStateGeneration else { return }
-        guard statusGeneration == latestStatusGeneration else { return }
-        if let rootPath {
-            guard rootPath == latestStatusRootPath else { return }
-        }
-        if let selectedRootPath {
-            guard selectedRootPath == selectedRootFolder?.fullPath else { return }
-        }
-
-        fileSelectionStates = output.fileSelectionStates
-        reconcileTrackedSelectedChangedPaths(
-            changedAbsolutePaths: output.changedAbsolutePaths,
-            selectedAbsolutePaths: output.selectedAbsolutePaths
-        )
-    }
-
-    private nonisolated static func buildResolvedState(input: ResolvedStateInput) -> ResolvedStateOutput {
-        let selectedAbsolutePaths = Set(input.selectedAbsolutePaths.map { normalizeForComparison($0) })
-        var states: [String: Bool] = [:]
-        var changedAbsolutePaths = Set<String>()
-        states.reserveCapacity(input.unstagedRelativePaths.count)
-        changedAbsolutePaths.reserveCapacity(input.unstagedRelativePaths.count)
-
-        for relativePath in input.unstagedRelativePaths {
-            let absolutePath = normalizedAbsolutePath(for: relativePath, baseRootPath: input.baseRootPath)
-            changedAbsolutePaths.insert(absolutePath)
-            states[relativePath] = selectedAbsolutePaths.contains(absolutePath)
-        }
-
-        return ResolvedStateOutput(
-            fileSelectionStates: states,
-            changedAbsolutePaths: changedAbsolutePaths,
-            selectedAbsolutePaths: selectedAbsolutePaths
-        )
+        reconcileSelectedDiffBranchIfInvalid(against: snapshot)
     }
 
     private func setupModeObservers() {
@@ -325,7 +132,6 @@ final class GitViewModel: ObservableObject {
             .sink { [weak self] newValue in
                 guard let self else { return }
                 gitDiffInclusionModeStorage = newValue.rawValue
-                invalidateDiffCache()
 
                 // Don't clear UI state when switching to .none - changes should remain visible
                 // Only the diff inclusion in prompts is affected by the mode
@@ -352,55 +158,14 @@ final class GitViewModel: ObservableObject {
             .dropFirst()
             .sink { [weak self] newBranch in
                 guard let self else { return }
-                invalidateDiffCache()
-
                 Task { [statusActor = self.statusActor] in
-                    await self.pauseFilteringTemporarily()
                     await statusActor.setSelectedDiffBranch(newBranch)
                 }
             }
             .store(in: &cancellables)
     }
 
-    private func setupFileManagerObservers(_ fileManager: WorkspaceFilesViewModel?) {
-        guard let fileManager else { return }
-
-        fileManager.$selectedFiles
-            .dropFirst()
-            .sink { [weak self] selectedFiles in
-                guard let self else { return }
-                supersedeResolvedStateRebuild()
-                reconcileTrackedSelectedChangedPaths(selectedFiles: selectedFiles)
-            }
-            .store(in: &cancellables)
-
-        // Observe file manager selection changes only when popover is visible
-        fileManager.$selectedFiles
-            .combineLatest($isPopoverVisible)
-            .receive(on: RunLoop.main)
-            .filter { _, isVisible in isVisible }
-            .removeDuplicates { prev, current in
-                prev.0.map(\.fullPath).sorted() == current.0.map(\.fullPath).sorted()
-            }
-            .debounce(for: .milliseconds(100), scheduler: RunLoop.main)
-            .sink { [weak self] _, _ in
-                self?.updateFileSelectionStates()
-            }
-            .store(in: &cancellables)
-    }
-
-    func setFileManager(_ fileManager: WorkspaceFilesViewModel) {
-        self.fileManager = fileManager
-        setupFileManagerObservers(fileManager)
-    }
-
-    private func updateUnstagedFileSearchIndex() {
-        unstagedFileSearchIndex = unstagedFiles.map { file in
-            (file: file, pathKey: file.path.lowercased())
-        }
-    }
-
-    func updateRootFolders(_ rootFolders: [FolderViewModel]) {
+    func updateRootFolders(_ rootFolders: [WorkspaceRootRecord]) {
         guard !isPreparingForWindowClose else { return }
         availableRootFolders = rootFolders
 
@@ -458,7 +223,7 @@ final class GitViewModel: ObservableObject {
         }
     }
 
-    private static func standardizedPathByRootPath(for rootFolders: [FolderViewModel]) -> [String: String] {
+    private static func standardizedPathByRootPath(for rootFolders: [WorkspaceRootRecord]) -> [String: String] {
         Dictionary(uniqueKeysWithValues: rootFolders.map {
             ($0.fullPath, CheckoutPathIdentity.canonicalPathOrOriginal($0.standardizedFullPath))
         })
@@ -529,27 +294,17 @@ final class GitViewModel: ObservableObject {
         guard !isPreparingForWindowClose else { return }
         isPreparingForWindowClose = true
 
-        var tasks = [
+        let tasks = [
             statusStreamTask,
-            searchDebounceTask,
             rootUpdateTask,
-            gitContextRefreshTask,
-            resolvedStateTask
+            gitContextRefreshTask
         ].compactMap(\.self)
-        #if DEBUG
-            if let testWindowCloseTask {
-                tasks.append(testWindowCloseTask)
-                self.testWindowCloseTask = nil
-            }
-        #endif
         tasks.forEach { $0.cancel() }
         pendingWindowCloseTasks = tasks
 
         statusStreamTask = nil
-        searchDebounceTask = nil
         rootUpdateTask = nil
         gitContextRefreshTask = nil
-        resolvedStateTask = nil
     }
 
     func shutdownForWindowClose() async {
@@ -579,55 +334,9 @@ final class GitViewModel: ObservableObject {
             gitContextRefreshTask != nil
         }
 
-        var test_gitContextRefreshTask: Task<Void, Never>? {
-            gitContextRefreshTask
-        }
-
         var test_pendingWindowCloseTaskCount: Int {
             pendingWindowCloseTasks.count
         }
-
-        func test_installGitContextRefreshTask(_ task: Task<Void, Never>) {
-            precondition(testWindowCloseTask == nil)
-            testWindowCloseTask = task
-        }
-
-        var test_trackedSelectedChangedAbsolutePaths: Set<String> {
-            selectedChangedAbsolutePaths
-        }
-
-        var test_resolvedStateGeneration: Int {
-            resolvedStateGeneration
-        }
-
-        func test_publishSelectedChangedProjection(
-            changedAbsolutePaths: Set<String>,
-            selectedAbsolutePaths: Set<String>,
-            rebuildGeneration: Int
-        ) {
-            publishResolvedState(
-                ResolvedStateOutput(
-                    fileSelectionStates: [:],
-                    changedAbsolutePaths: changedAbsolutePaths,
-                    selectedAbsolutePaths: selectedAbsolutePaths
-                ),
-                statusGeneration: latestStatusGeneration,
-                rebuildGeneration: rebuildGeneration,
-                rootPath: latestStatusRootPath,
-                selectedRootPath: selectedRootFolder?.fullPath
-            )
-        }
-
-        func test_applyStatusSnapshot(_ snapshot: GitStatusActor.GitStatusSnapshot) async {
-            apply(snapshot)
-            await resolvedStateTask?.value
-        }
-
-        func test_rebuildSelectionProjection() async {
-            updateFileSelectionStates()
-            await resolvedStateTask?.value
-        }
-
     #endif
 
     private struct PeriodicGitContextRefreshRequest {
@@ -666,7 +375,7 @@ final class GitViewModel: ObservableObject {
         )
         // Activity during a suspended refresh must not be undone by its old completion.
         guard request.activityGeneration == gitContextRefreshActivityGeneration else { return }
-        if changed || isPopoverVisible {
+        if changed {
             resetGitContextRefreshBackoff()
         } else {
             // Keep external worktree discovery bounded while suppressing idle Git processes.
@@ -675,47 +384,6 @@ final class GitViewModel: ObservableObject {
             let doubled = gitContextRefreshDelayNanoseconds.multipliedReportingOverflow(by: 2)
             gitContextRefreshDelayNanoseconds = doubled.overflow ? maximum : min(doubled.partialValue, maximum)
         }
-    }
-
-    // MARK: - Fetch API (delegates to actor)
-
-    func fetchUnstagedFiles(showLoading: Bool = true) async {
-        guard selectedRootFolder != nil else {
-            unstagedFiles = []
-            errorMessage = "No root folder selected"
-            return
-        }
-        let trigger: GitStatusActor.Trigger = showLoading ? .explicitRefresh : .popoverOpen
-        await fetchUnstagedFiles(trigger: trigger)
-    }
-
-    func fetchUnstagedFiles(trigger: GitStatusActor.Trigger) async {
-        if trigger == .explicitRefresh || trigger == .popoverOpen { resetGitContextRefreshBackoff() }
-        guard selectedRootFolder != nil else {
-            unstagedFiles = []
-            errorMessage = "No root folder selected"
-            totalAdditions = 0
-            totalDeletions = 0
-            commitDelta = nil
-            return
-        }
-
-        // Show loading indicator for user-initiated fetches (not background polls)
-        let showLoading = trigger != .backgroundPoll
-        if showLoading {
-            isLoadingStatus = true
-        }
-
-        // Delegate to actor - snapshot will arrive via statusStream
-        await statusActor.refresh(trigger: trigger)
-
-        if showLoading {
-            isLoadingStatus = false
-        }
-    }
-
-    func refresh() async {
-        await fetchUnstagedFiles(trigger: .explicitRefresh)
     }
 
     func loadGitBranchSwitchOptions(forRootPath rootPath: String) async throws -> GitBranchSwitchOptions {
@@ -740,214 +408,21 @@ final class GitViewModel: ObservableObject {
         return result
     }
 
-    var hasValidRepository: Bool {
-        selectedRootFolder != nil && errorMessage?.contains("Not a git repository") != true
-    }
-
-    /// Whether git features are active (mode is not .none)
-    private var isGitActive: Bool {
-        gitDiffInclusionMode != .none
-    }
-
     /// Returns only folders that are git repositories
-    var gitEnabledRootFolders: [FolderViewModel] {
+    var gitEnabledRootFolders: [WorkspaceRootRecord] {
         availableRootFolders.filter { folder in
             gitEnabledStatus[folder.fullPath] ?? false
         }
     }
 
-    var filteredUnstagedFiles: [VCSUncommittedFile] {
-        guard !fileSearchText.isEmpty, !isFilteringPaused else {
-            return unstagedFiles
-        }
-
-        let needle = fileSearchText.lowercased()
-        return unstagedFileSearchIndex.compactMap { entry in
-            entry.pathKey.contains(needle) ? entry.file : nil
-        }
-    }
-
-    func clearFileSearch() {
-        searchDebounceTask?.cancel()
-        fileSearchText = ""
-        isFilteringPaused = false
-    }
-
-    private func pauseFilteringTemporarily() async {
-        isFilteringPaused = true
-
-        searchDebounceTask?.cancel()
-        searchDebounceTask = Task { [weak self] in
-            try? await Task.sleep(nanoseconds: 500_000_000)
-            guard !Task.isCancelled else { return }
-            await MainActor.run {
-                self?.isFilteringPaused = false
-            }
-        }
-    }
-
-    var statusText: String {
-        if selectedRootFolder == nil {
-            "No folders"
-        } else if errorMessage?.contains("Not a git repository") == true {
-            "No git"
-        } else if unstagedFiles.isEmpty {
-            "Clean"
-        } else {
-            "\(unstagedFiles.count) unstaged"
-        }
-    }
-
-    // MARK: - File Selection
-
-    func addFileToSelection(_ relativePath: String) async {
-        guard let fileManager else { return }
-
-        let resolvedPath = getResolvedPath(for: relativePath)
-        fileManager.selectPath(resolvedPath, kind: nil)
-
-        selectedChangedAbsolutePaths.insert(resolvedPath)
-        fileSelectionStates[relativePath] = true
-
-        if gitDiffInclusionMode == .selectedFiles {
-            invalidateDiffCache()
-        }
-    }
-
-    func removeFileFromSelection(_ relativePath: String) async {
-        guard let fileManager else { return }
-
-        let resolvedPath = getResolvedPath(for: relativePath)
-        fileManager.deselectPath(resolvedPath, kind: nil)
-
-        selectedChangedAbsolutePaths.remove(resolvedPath)
-        fileSelectionStates[relativePath] = false
-
-        if gitDiffInclusionMode == .selectedFiles {
-            invalidateDiffCache()
-        }
-    }
-
-    func isFileSelected(_ relativePath: String) -> Bool {
-        fileSelectionStates[relativePath] ?? false
-    }
-
-    var hasCurrentSelectedChangedFiles: Bool {
-        !selectedChangedPaths().absolute.isEmpty
-    }
-
-    var hasTrackedSelectedChangedFiles: Bool {
-        !selectedChangedAbsolutePaths.isEmpty || hasCurrentSelectedChangedFiles
-    }
-
-    private func updateFileSelectionStates() {
-        let baseRootPath = currentGitRootPath ?? selectedRootFolder?.fullPath
-        scheduleResolvedStateRebuild(
-            baseRootPath: baseRootPath,
-            unstagedRelativePaths: unstagedFiles.map(\.path),
-            selectedRootPath: selectedRootFolder?.fullPath,
-            generation: latestStatusGeneration,
-            rootPath: latestStatusRootPath
-        )
-    }
-
-    func refreshSelectionStatesIfNeeded() {
-        guard isGitActive, isPopoverVisible else { return }
-        updateFileSelectionStates()
-    }
-
-    private func reconcileTrackedSelectedChangedPaths(
-        changedAbsolutePaths: Set<String>,
-        selectedAbsolutePaths: Set<String>
-    ) {
-        selectedChangedAbsolutePaths = changedAbsolutePaths.intersection(selectedAbsolutePaths)
-    }
-
-    private func reconcileTrackedSelectedChangedPaths(selectedFiles: [FileViewModel]) {
-        let changedAbsolutePaths = Set(unstagedFiles.map { getResolvedPath(for: $0.path) })
-        let selectedAbsolutePaths = Set(selectedFiles.map { Self.normalizeForComparison($0.fullPath) })
-        reconcileTrackedSelectedChangedPaths(
-            changedAbsolutePaths: changedAbsolutePaths,
-            selectedAbsolutePaths: selectedAbsolutePaths
-        )
-    }
-
-    private func syncTrackedSelectedChangedPathsFromCurrentSnapshot() {
-        reconcileTrackedSelectedChangedPaths(selectedFiles: fileManager?.selectedFiles ?? [])
-    }
-
-    // MARK: - Public accessors for artifact publishing
-
-    /// Returns the current git root path if available.
-    var gitRootPath: String? {
-        currentGitRootPath
-    }
-
-    /// Returns the absolute paths of selected changed files for git artifact generation.
-    func selectedChangedAbsolutePathsForGitArtifacts() -> [String] {
-        selectedChangedPaths().absolute
-    }
-
-    private func selectedChangedPaths() -> (relative: [String], absolute: [String]) {
-        if let fileManager {
-            let selectedAbs = Set(fileManager.selectedFiles.map { Self.normalizeForComparison($0.fullPath) })
-            guard !selectedAbs.isEmpty else { return ([], []) }
-            var relative: [String] = []
-            var absolute: [String] = []
-            relative.reserveCapacity(unstagedFiles.count)
-            absolute.reserveCapacity(unstagedFiles.count)
-
-            for file in unstagedFiles {
-                let resolved = getResolvedPath(for: file.path)
-                if selectedAbs.contains(resolved) {
-                    relative.append(file.path)
-                    absolute.append(resolved)
-                }
-            }
-
-            guard !relative.isEmpty else { return ([], []) }
-            return (Array(Set(relative)).sorted(), Array(Set(absolute)).sorted())
-        }
-
-        let relative = unstagedFiles
-            .filter { isFileSelected($0.path) }
-            .map(\.path)
-        guard !relative.isEmpty else { return ([], []) }
-        let absolute = relative.map { getResolvedPath(for: $0) }
-        return (Array(Set(relative)).sorted(), Array(Set(absolute)).sorted())
+    private func selectedChangedPaths() -> [String] {
+        guard let fileManager else { return [] }
+        let selected = Set(fileManager.selectedFiles.map { Self.normalizeForComparison($0.fullPath) })
+        guard !selected.isEmpty else { return [] }
+        return selected.intersection(unstagedFiles.map { getResolvedPath(for: $0.path) }).sorted()
     }
 
     // MARK: - Diff Operations (delegate to actor)
-
-    func copySelectedDiff() async -> Bool {
-        guard let diff = await getDiffUsing(inclusionMode: .selectedFiles) else {
-            return false
-        }
-
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(diff, forType: .string)
-        return true
-    }
-
-    func copyAllDiff() async -> Bool {
-        guard let diff = await getDiffUsing(inclusionMode: .all) else {
-            return false
-        }
-
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(diff, forType: .string)
-        return true
-    }
-
-    func copyDiffToClipboard() async -> Bool {
-        guard let diff = await getSelectedFilesDiff(forceFresh: true) else {
-            return false
-        }
-
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(diff, forType: .string)
-        return true
-    }
 
     func getDiffUsing(inclusionMode mode: GitDiffInclusionMode, vs branch: String? = nil, forceRefreshStatus: Bool = false) async -> String? {
         guard mode != .none else { return nil }
@@ -961,9 +436,8 @@ final class GitViewModel: ObservableObject {
         case .all:
             selectedAbs = []
         case .selectedFiles:
-            let selection = selectedChangedPaths()
-            guard !selection.absolute.isEmpty else { return nil }
-            selectedAbs = selection.absolute
+            selectedAbs = selectedChangedPaths()
+            guard !selectedAbs.isEmpty else { return nil }
         }
 
         return await statusActor.generateDiff(
@@ -975,59 +449,11 @@ final class GitViewModel: ObservableObject {
         )
     }
 
-    func getDiffForAbsolutePaths(_ absolutePaths: [String], vs branch: String? = nil, forceRefreshStatus: Bool = false) async -> String? {
-        guard !absolutePaths.isEmpty else { return nil }
-        guard let rootPath = selectedRootFolder?.fullPath else { return nil }
-        let effectiveBranch = branch ?? selectedDiffBranch
-        let normalized = Array(Set(absolutePaths.map { ($0 as NSString).standardizingPath })).sorted()
-        return await statusActor.generateDiff(
-            rootPath: rootPath,
-            inclusionMode: .selectedFiles,
-            selectedAbsolutePaths: normalized,
-            vsBranch: effectiveBranch,
-            forceRefreshSnapshot: forceRefreshStatus
-        )
-    }
-
-    /// Clears all git-related UI state without performing any git operations.
-    private func resetGitState() {
-        resetGitContextRefreshBackoff()
-        rootUpdateTask?.cancel()
-        unstagedFiles = []
-        fileSelectionStates = [:]
-        selectedChangedAbsolutePaths.removeAll()
-        supersedeResolvedStateRebuild()
-        latestStatusGeneration = 0
-        latestStatusRootPath = nil
-        currentGitRootPath = nil
-        setGitWorktreeContextsByRootPath([:])
-        lastVisibleRootPaths = []
-        lastVisibleRootRawPaths = []
-        gitContextRefreshTask?.cancel()
-        gitContextRefreshTask = nil
-        isRefreshingGitContexts = false
-        availableBranches = []
-        availableRemoteBranches = []
-        availableTags = []
-        totalAdditions = 0
-        totalDeletions = 0
-        commitDelta = nil
-        currentBranch = nil
-        selectedDiffBranch = "HEAD"
-        errorMessage = nil
-        invalidateDiffCache()
-    }
-
     deinit {
         statusStreamTask?.cancel()
-        searchDebounceTask?.cancel()
         rootUpdateTask?.cancel()
         gitContextRefreshTask?.cancel()
-        resolvedStateTask?.cancel()
         pendingWindowCloseTasks.forEach { $0.cancel() }
-        #if DEBUG
-            testWindowCloseTask?.cancel()
-        #endif
     }
 
     private func getResolvedPath(for relativePath: String) -> String {
@@ -1036,126 +462,11 @@ final class GitViewModel: ObservableObject {
         return Self.normalizedAbsolutePath(for: relativePath, baseRootPath: basePath)
     }
 
-    private func reconcileSelectedDiffBranchIfInvalid() {
+    private func reconcileSelectedDiffBranchIfInvalid(against snapshot: GitStatusActor.GitStatusSnapshot) {
         guard selectedDiffBranch != "HEAD" else { return }
-        guard !availableBranches.isEmpty || !availableRemoteBranches.isEmpty || !availableTags.isEmpty else { return }
-
-        let branchNames = Set(availableBranches.map(\.name))
-        let remoteBranchNames = Set(availableRemoteBranches.map(\.name))
-        let tagNames = Set(availableTags.map(\.name))
-        if !branchNames.contains(selectedDiffBranch),
-           !remoteBranchNames.contains(selectedDiffBranch),
-           !tagNames.contains(selectedDiffBranch)
-        {
+        let names = (snapshot.availableBranches + snapshot.availableRemoteBranches).map(\.name) + snapshot.availableTags.map(\.name)
+        if !names.isEmpty, !names.contains(selectedDiffBranch) {
             selectedDiffBranch = "HEAD"
-        }
-    }
-
-    // MARK: - Bulk Selection Operations
-
-    func addAllUnstagedToFileManager() async {
-        guard let fileManager else { return }
-
-        let resolvedPaths = unstagedFiles.map { file in
-            getResolvedPath(for: file.path)
-        }
-
-        await fileManager.selectFiles(withPaths: resolvedPaths, allowEmpty: false, clear: false)
-
-        selectedChangedAbsolutePaths.formUnion(Set(resolvedPaths))
-        updateFileSelectionStates()
-
-        if gitDiffInclusionMode == .selectedFiles {
-            invalidateDiffCache()
-        }
-    }
-
-    func addFilteredUnstagedToFileManager() async {
-        guard let fileManager else { return }
-        isBulkSelectionRunning = true
-        defer { isBulkSelectionRunning = false }
-
-        let resolvedPaths = filteredUnstagedFiles.map { getResolvedPath(for: $0.path) }
-        guard !resolvedPaths.isEmpty else { return }
-
-        await fileManager.selectFiles(withPaths: resolvedPaths, allowEmpty: false, clear: false)
-
-        selectedChangedAbsolutePaths.formUnion(Set(resolvedPaths))
-        updateFileSelectionStates()
-        if gitDiffInclusionMode == .selectedFiles {
-            invalidateDiffCache()
-        }
-    }
-
-    func replaceFileManagerSelectionWithAllUnstaged() async {
-        guard let fileManager else { return }
-
-        let resolvedPaths = unstagedFiles.map { file in
-            getResolvedPath(for: file.path)
-        }
-
-        await fileManager.selectFiles(withPaths: resolvedPaths, allowEmpty: false, clear: true)
-
-        selectedChangedAbsolutePaths = Set(resolvedPaths)
-        updateFileSelectionStates()
-
-        if gitDiffInclusionMode == .selectedFiles {
-            invalidateDiffCache()
-        }
-    }
-
-    func removeAllUnstagedFromFileManager() async {
-        guard let fileManager else { return }
-        isBulkSelectionRunning = true
-        defer { isBulkSelectionRunning = false }
-
-        let resolved = unstagedFiles.map { getResolvedPath(for: $0.path) }
-        await fileManager.deselectFiles(withPaths: resolved)
-
-        selectedChangedAbsolutePaths.subtract(Set(resolved))
-        updateFileSelectionStates()
-        if gitDiffInclusionMode == .selectedFiles {
-            invalidateDiffCache()
-        }
-    }
-
-    func removeFilteredUnstagedFromFileManager() async {
-        guard let fileManager else { return }
-        isBulkSelectionRunning = true
-        defer { isBulkSelectionRunning = false }
-
-        let resolved = filteredUnstagedFiles.map { getResolvedPath(for: $0.path) }
-        guard !resolved.isEmpty else { return }
-
-        await fileManager.deselectFiles(withPaths: resolved)
-
-        selectedChangedAbsolutePaths.subtract(Set(resolved))
-        updateFileSelectionStates()
-        if gitDiffInclusionMode == .selectedFiles {
-            invalidateDiffCache()
-        }
-    }
-
-    func clearSelectedChangedFilesFromFileManager() async {
-        syncTrackedSelectedChangedPathsFromCurrentSnapshot()
-        let resolved = selectedChangedAbsolutePaths.sorted()
-
-        selectedChangedAbsolutePaths.removeAll()
-        fileSelectionStates = fileSelectionStates.mapValues { _ in false }
-        guard let fileManager, !resolved.isEmpty else {
-            if gitDiffInclusionMode == .selectedFiles {
-                invalidateDiffCache()
-            }
-            return
-        }
-
-        isBulkSelectionRunning = true
-        defer { isBulkSelectionRunning = false }
-
-        await fileManager.deselectFiles(withPaths: resolved)
-        updateFileSelectionStates()
-        if gitDiffInclusionMode == .selectedFiles {
-            invalidateDiffCache()
         }
     }
 
@@ -1191,80 +502,5 @@ final class GitViewModel: ObservableObject {
             return true
         }
         return false
-    }
-
-    // MARK: - Diff Caching
-
-    private func invalidateDiffCache() {
-        cachedDiff = nil
-        cachedDiffMode = nil
-        cachedDiffBranch = nil
-        cachedSelectedFiles = []
-    }
-
-    func getSelectedFilesDiff(vs branch: String? = nil, forceFresh: Bool = false) async -> String? {
-        guard isGitActive else { return nil }
-        guard let rootPath = selectedRootFolder?.fullPath else { return nil }
-
-        let effectiveBranch = branch ?? selectedDiffBranch
-        if forceFresh {
-            invalidateDiffCache()
-        }
-
-        // Check cache (unless forceFresh)
-        if !forceFresh,
-           let cached = cachedDiff,
-           cachedDiffMode == gitDiffInclusionMode,
-           cachedDiffBranch == effectiveBranch
-        {
-            if gitDiffInclusionMode == .selectedFiles {
-                let currentSelectedFiles = Set(selectedChangedPaths().relative)
-                if currentSelectedFiles == cachedSelectedFiles {
-                    return cached
-                }
-            } else {
-                return cached
-            }
-        }
-
-        // Generate new diff via actor
-        let selectedAbs: [String]
-        let paths: [String]
-
-        switch gitDiffInclusionMode {
-        case .none:
-            return nil
-        case .selectedFiles:
-            let selection = selectedChangedPaths()
-            paths = selection.relative
-            guard !paths.isEmpty else { return nil }
-            selectedAbs = selection.absolute
-        case .all:
-            paths = unstagedFiles.map(\.path)
-            guard !paths.isEmpty else { return nil }
-            selectedAbs = []
-        }
-
-        let diff = await statusActor.generateDiff(
-            rootPath: rootPath,
-            inclusionMode: gitDiffInclusionMode,
-            selectedAbsolutePaths: selectedAbs,
-            vsBranch: effectiveBranch,
-            forceRefreshSnapshot: forceFresh
-        )
-
-        // Cache result
-        if let diff {
-            cachedDiff = diff
-            cachedDiffMode = gitDiffInclusionMode
-            cachedDiffBranch = effectiveBranch
-            if gitDiffInclusionMode == .selectedFiles {
-                cachedSelectedFiles = Set(paths)
-            } else {
-                cachedSelectedFiles = []
-            }
-        }
-
-        return diff
     }
 }

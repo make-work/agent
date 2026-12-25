@@ -301,7 +301,7 @@ import XCTest
                 try await fixture.awaitGateEvent(proposalEntered)
                 proposalGate.release()
                 try await fixture.awaitGateEvent(entered)
-                XCTAssertEqual(fixture.files.visibleRootShellProjections.map(\.fullPath), fixture.rootPaths)
+                XCTAssertEqual(fixture.files.visibleRootFolders.map(\.fullPath), fixture.rootPaths)
                 let envelope = try XCTUnwrap(captured)
                 XCTAssertEqual(envelope.conflictRecoveryPolicy, .failClosed)
                 let client = DomainWorkspaceAuthorityClient(store: fixture.runtime.workspaceStore, windowID: -945)
@@ -349,7 +349,7 @@ import XCTest
                 try await fixture.awaitGateEvent(entered)
                 let remove = fixture.startOwnedTask { await fixture.manager.removeActiveWorkspaceRoot(path: fixture.rootPaths[1]) }
                 try await fixture.awaitGateEvent(addDone)
-                XCTAssertEqual(fixture.files.visibleRootShellProjections.map(\.fullPath), [fixture.rootPaths[0]])
+                XCTAssertEqual(fixture.files.visibleRootFolders.map(\.fullPath), [fixture.rootPaths[0]])
                 gate.release()
                 try await fixture.perform("superseding removal finishes") { await remove.value }
                 let after = try await fixture.capturePassive()
@@ -494,7 +494,7 @@ import XCTest
                     done.fulfill()
                 }
                 try await fixture.awaitGateEvent(entered)
-                XCTAssertEqual(fixture.files.visibleRootShellProjections.map(\.fullPath), fixture.rootPaths, "Unaccepted order must not bypass the shared flight")
+                XCTAssertEqual(fixture.files.visibleRootFolders.map(\.fullPath), fixture.rootPaths, "Unaccepted order must not bypass the shared flight")
                 XCTAssertEqual(fixture.manager.debugRepoPathBaselineForWorkspace(fixture.workspace.id), fixture.rootPaths)
                 let envelope = try XCTUnwrap(captured)
                 XCTAssertEqual(envelope.conflictRecoveryPolicy, .failClosed)
@@ -648,7 +648,7 @@ import XCTest
                 publicationObserver.cancel()
                 XCTAssertTrue(metadataPublications.allSatisfy { $0 == [fixture.rootPaths[0]] }, "Full projection must overlay before publishing, not publish canonical then repair it")
                 XCTAssertEqual(fixture.manager.debugRepoPathBaselineForWorkspace(fixture.workspace.id), Array(fixture.rootPaths.prefix(2)))
-                XCTAssertEqual(fixture.files.visibleRootShellProjections.map(\.fullPath), Array(fixture.rootPaths.prefix(2)))
+                XCTAssertEqual(fixture.files.visibleRootFolders.map(\.fullPath), Array(fixture.rootPaths.prefix(2)))
                 fixture.startOwnedTask {
                     do { try await fixture.manager.addFolder(URL(fileURLWithPath: fixture.rootPaths[2]), to: fixture.workspace) }
                     catch { XCTFail("Newest proposal failed: \(error)") }
@@ -675,7 +675,7 @@ import XCTest
                 XCTAssertEqual(before.primaryRoots.map(\.standardizedFullPath), fixture.rootPaths)
                 await assertAdmission(fixture, capture: before)
                 // Same producer value as AgentWorkspaceRootsSidebarStore.removeRoot(rowID:).
-                let shell = try XCTUnwrap(fixture.files.visibleRootShellProjections.first {
+                let shell = try XCTUnwrap(fixture.files.visibleRootFolders.first {
                     $0.fullPath == fixture.rootPaths[1]
                 })
                 XCTAssertNotEqual(before.model.repoPaths[1], shell.fullPath)
@@ -695,7 +695,7 @@ import XCTest
                 let before = try await fixture.capturePassive()
                 assertPassiveConvergence(before, paths: fixture.rootPaths)
                 await assertAdmission(fixture, capture: before)
-                let shell = try XCTUnwrap(fixture.files.visibleRootShellProjections.first {
+                let shell = try XCTUnwrap(fixture.files.visibleRootFolders.first {
                     $0.fullPath == fixture.rootPaths[1]
                 })
                 try await fixture.perform("ordinary visible-shell removal returned") {
@@ -836,7 +836,7 @@ import XCTest
                 XCTAssertEqual(fixture.manager.workspace(withID: fixture.workspace.id)?.repoPaths, [fixture.rootPaths[0]])
                 let disk = try JSONDecoder().decode(WorkspaceModel.self, from: Data(contentsOf: fixture.workspaceURL))
                 XCTAssertEqual(disk.repoPaths, [fixture.rootPaths[0]], "Final removal does not persist empty configuration")
-                XCTAssertTrue(fixture.files.visibleRootShellProjections.isEmpty)
+                XCTAssertTrue(fixture.files.visibleRootFolders.isEmpty)
             }
         }
 
