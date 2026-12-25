@@ -13,6 +13,277 @@ package protocol CodexHookApprovalSettingsProviding {
     func codexHookApprovalStrictModeEnabled(workspaceID: UUID?) -> Bool
 }
 
+// MARK: - Any-Thread Agent Session Settings Snapshot
+
+/// Immutable, any-thread snapshot of all global settings consumed by agent sessions,
+/// providers, and link runtimes. Updated synchronously under lock whenever `GlobalSettingsStore`
+/// loads or mutates backing preferences.
+// swiftformat:disable:next redundantSendable
+package struct AgentSessionSettingsSnapshot: Equatable, Sendable {
+    // swiftformat:disable:next redundantSendable
+    package struct WorktreeVisualIdentitySnapshot: Equatable, Sendable {
+        package let label: String?
+        package let colorHex: String
+        package let iconName: String
+        package let markerStyleRaw: String
+        package let updatedAt: Date?
+
+        package init(_ identity: WorktreeVisualIdentity) {
+            label = identity.label
+            colorHex = identity.colorHex
+            iconName = identity.iconName
+            markerStyleRaw = identity.markerStyle.rawValue
+            updatedAt = identity.updatedAt
+        }
+
+        package var identity: WorktreeVisualIdentity {
+            WorktreeVisualIdentity(
+                label: label,
+                colorHex: colorHex,
+                iconName: iconName,
+                markerStyle: WorktreeVisualMarkerStyle(rawValue: markerStyleRaw) ?? WorktreeVisualIdentity.defaultMarkerStyle,
+                updatedAt: updatedAt
+            )
+        }
+    }
+
+    // swiftformat:disable:next redundantSendable
+    package struct ModelParameterPinSnapshot: Equatable, Sendable {
+        package let providerIDRaw: String
+        package let baseModelRaw: String
+        package let kindRaw: String
+        package let configID: String
+        package let valueRaw: String
+
+        package init(_ selection: ACPModelParameterSelection) {
+            providerIDRaw = selection.providerID.rawValue
+            baseModelRaw = selection.baseModelRaw
+            kindRaw = selection.kind.rawValue
+            configID = selection.configID
+            valueRaw = selection.valueRaw
+        }
+
+        package var selection: ACPModelParameterSelection? {
+            guard let providerID = ACPProviderID(rawValue: providerIDRaw),
+                  let kind = ACPModelParameterKind(rawValue: kindRaw)
+            else { return nil }
+            return ACPModelParameterSelection(
+                providerID: providerID,
+                baseModelRaw: baseModelRaw,
+                kind: kind,
+                configID: configID,
+                valueRaw: valueRaw
+            )
+        }
+    }
+
+    // swiftformat:disable:next redundantSendable
+    package struct WorkspaceAgentModelsSnapshot: Equatable, Sendable {
+        package let restrictMCPAgentDiscoveryToRoleLabels: Bool
+        package let mcpAgentRoleOverrides: [String: String]?
+        package let mcpAgentRoleModelParameters: [String: [ModelParameterPinSnapshot]]?
+
+        package init(
+            restrictMCPAgentDiscoveryToRoleLabels: Bool,
+            mcpAgentRoleOverrides: [String: String]?,
+            mcpAgentRoleModelParameters: [String: [ModelParameterPinSnapshot]]?
+        ) {
+            self.restrictMCPAgentDiscoveryToRoleLabels = restrictMCPAgentDiscoveryToRoleLabels
+            self.mcpAgentRoleOverrides = mcpAgentRoleOverrides
+            self.mcpAgentRoleModelParameters = mcpAgentRoleModelParameters
+        }
+    }
+
+    /// Stored raw optional Codex booleans (`nil` defers to preference defaults and environment flags).
+    package let codexGoalSupportEnabledStored: Bool?
+    package let codexComputerUseEnabledStored: Bool?
+    package let codexReasoningSummariesEnabledStored: Bool?
+    package let codexMemoriesEnabledStored: Bool?
+    package let codexAppsEnabledStored: Bool?
+    package let codexPluginsEnabledStored: Bool?
+    package let codexMCPElicitationEnabledStored: Bool?
+    package let codexToolSuggestionsEnabledStored: Bool?
+
+    package let showBuiltInWorkflowCleanupGuidance: Bool
+    package let codexHookApprovalStrictModeEnabled: Bool
+    package let codexHookApprovalStrictModeWorkspaceOverrides: [String: Bool]
+    package let claudeWakeCompactionThresholdPercent: Int
+    package let automaticWakesPaused: Bool
+    package let automaticLinkTurnLimit: Int
+    package let allowsSelfWakeConfigurationStored: Bool?
+    package let providerEnvironmentWithheldNames: [String]
+    package let providerEnvironmentPassthroughNames: [String: [String]]
+    package let subagentDefaultWaitSeconds: Int
+    package let agentSessionHandoffInstructions: String
+    package let providerConversationCleanupActionRaw: String?
+    package let suppressOversightLinkConfirmation: Bool
+    package let restrictMCPAgentDiscoveryToRoleLabels: Bool
+    package let globalMCPAgentRoleOverrides: [String: String]?
+    package let globalMCPAgentRoleModelParameters: [String: [ModelParameterPinSnapshot]]?
+    package let workspaceAgentModelsOverrides: [UUID: WorkspaceAgentModelsSnapshot]
+    package let contextBuilderQuestionTimeoutSeconds: TimeInterval
+    package let worktreeVisualIdentitiesByRepositoryID: [String: [String: WorktreeVisualIdentitySnapshot]]
+    package let optionalFeatures: OptionalFeatureSnapshot
+
+    package init(
+        codexGoalSupportEnabledStored: Bool? = nil,
+        codexComputerUseEnabledStored: Bool? = nil,
+        codexReasoningSummariesEnabledStored: Bool? = nil,
+        codexMemoriesEnabledStored: Bool? = nil,
+        codexAppsEnabledStored: Bool? = nil,
+        codexPluginsEnabledStored: Bool? = nil,
+        codexMCPElicitationEnabledStored: Bool? = nil,
+        codexToolSuggestionsEnabledStored: Bool? = nil,
+        showBuiltInWorkflowCleanupGuidance: Bool = true,
+        codexHookApprovalStrictModeEnabled: Bool = false,
+        codexHookApprovalStrictModeWorkspaceOverrides: [String: Bool] = [:],
+        claudeWakeCompactionThresholdPercent: Int = 80,
+        automaticWakesPaused: Bool = false,
+        automaticLinkTurnLimit: Int = 0,
+        allowsSelfWakeConfigurationStored: Bool? = nil,
+        providerEnvironmentWithheldNames: [String] = [],
+        providerEnvironmentPassthroughNames: [String: [String]] = [:],
+        subagentDefaultWaitSeconds: Int = MCPTimeoutPolicy.resolvedSubagentDefaultWaitSeconds(nil),
+        agentSessionHandoffInstructions: String = "",
+        providerConversationCleanupActionRaw: String? = nil,
+        suppressOversightLinkConfirmation: Bool = false,
+        restrictMCPAgentDiscoveryToRoleLabels: Bool = false,
+        globalMCPAgentRoleOverrides: [String: String]? = nil,
+        globalMCPAgentRoleModelParameters: [String: [ModelParameterPinSnapshot]]? = nil,
+        workspaceAgentModelsOverrides: [UUID: WorkspaceAgentModelsSnapshot] = [:],
+        contextBuilderQuestionTimeoutSeconds: TimeInterval = ContextBuilderDefaults.questionTimeoutSeconds,
+        worktreeVisualIdentitiesByRepositoryID: [String: [String: WorktreeVisualIdentitySnapshot]] = [:],
+        optionalFeatures: OptionalFeatureSnapshot = OptionalFeatureSnapshot()
+    ) {
+        self.codexGoalSupportEnabledStored = codexGoalSupportEnabledStored
+        self.codexComputerUseEnabledStored = codexComputerUseEnabledStored
+        self.codexReasoningSummariesEnabledStored = codexReasoningSummariesEnabledStored
+        self.codexMemoriesEnabledStored = codexMemoriesEnabledStored
+        self.codexAppsEnabledStored = codexAppsEnabledStored
+        self.codexPluginsEnabledStored = codexPluginsEnabledStored
+        self.codexMCPElicitationEnabledStored = codexMCPElicitationEnabledStored
+        self.codexToolSuggestionsEnabledStored = codexToolSuggestionsEnabledStored
+        self.showBuiltInWorkflowCleanupGuidance = showBuiltInWorkflowCleanupGuidance
+        self.codexHookApprovalStrictModeEnabled = codexHookApprovalStrictModeEnabled
+        self.codexHookApprovalStrictModeWorkspaceOverrides = codexHookApprovalStrictModeWorkspaceOverrides
+        self.claudeWakeCompactionThresholdPercent = claudeWakeCompactionThresholdPercent
+        self.automaticWakesPaused = automaticWakesPaused
+        self.automaticLinkTurnLimit = automaticLinkTurnLimit
+        self.allowsSelfWakeConfigurationStored = allowsSelfWakeConfigurationStored
+        self.providerEnvironmentWithheldNames = providerEnvironmentWithheldNames
+        self.providerEnvironmentPassthroughNames = providerEnvironmentPassthroughNames
+        self.subagentDefaultWaitSeconds = subagentDefaultWaitSeconds
+        self.agentSessionHandoffInstructions = agentSessionHandoffInstructions
+        self.providerConversationCleanupActionRaw = providerConversationCleanupActionRaw
+        self.suppressOversightLinkConfirmation = suppressOversightLinkConfirmation
+        self.restrictMCPAgentDiscoveryToRoleLabels = restrictMCPAgentDiscoveryToRoleLabels
+        self.globalMCPAgentRoleOverrides = globalMCPAgentRoleOverrides
+        self.globalMCPAgentRoleModelParameters = globalMCPAgentRoleModelParameters
+        self.workspaceAgentModelsOverrides = workspaceAgentModelsOverrides
+        self.contextBuilderQuestionTimeoutSeconds = contextBuilderQuestionTimeoutSeconds
+        self.worktreeVisualIdentitiesByRepositoryID = worktreeVisualIdentitiesByRepositoryID
+        self.optionalFeatures = optionalFeatures
+    }
+
+    package func codexHookApprovalStrictModeWorkspaceOverride(workspaceID: UUID) -> Bool? {
+        codexHookApprovalStrictModeWorkspaceOverrides[workspaceID.uuidString]
+    }
+
+    package func codexHookApprovalStrictModeEnabled(workspaceID: UUID?) -> Bool {
+        if let workspaceID, let override = codexHookApprovalStrictModeWorkspaceOverride(workspaceID: workspaceID) {
+            return override
+        }
+        return codexHookApprovalStrictModeEnabled
+    }
+
+    package func allowsSelfWakeConfiguration(for identity: MCPFilesystemIdentity = .current) -> Bool {
+        allowsSelfWakeConfigurationStored ?? identity.allowsSelfWakeConfigurationByDefault
+    }
+
+    package func providerEnvironmentPassthroughNames(for provider: String) -> [String] {
+        providerEnvironmentPassthroughNames[provider] ?? []
+    }
+
+    package func providerEnvironmentRemovedNames(for provider: String) -> Set<String> {
+        Set(providerEnvironmentWithheldNames).subtracting(providerEnvironmentPassthroughNames(for: provider))
+    }
+
+    package func restrictMCPAgentDiscoveryToRoleLabels(workspaceID: UUID?) -> Bool {
+        if let workspaceID, let override = workspaceAgentModelsOverrides[workspaceID] {
+            return override.restrictMCPAgentDiscoveryToRoleLabels
+        }
+        return restrictMCPAgentDiscoveryToRoleLabels
+    }
+
+    package func mcpAgentRoleOverrides(workspaceID: UUID?) -> [String: String]? {
+        if let workspaceID, let override = workspaceAgentModelsOverrides[workspaceID] {
+            return override.mcpAgentRoleOverrides
+        }
+        return globalMCPAgentRoleOverrides
+    }
+
+    package func mcpAgentRoleModelParameters(workspaceID: UUID?) -> [String: [ACPModelParameterSelection]]? {
+        let pins: [String: [ModelParameterPinSnapshot]]? =
+            if let workspaceID, let override = workspaceAgentModelsOverrides[workspaceID] {
+                override.mcpAgentRoleModelParameters
+            } else {
+                globalMCPAgentRoleModelParameters
+            }
+        guard let pins else { return nil }
+        let decoded = pins.compactMapValues { bucket -> [ACPModelParameterSelection]? in
+            let selections = bucket.compactMap(\.selection)
+            return selections.isEmpty ? nil : selections
+        }
+        return decoded.isEmpty ? nil : decoded
+    }
+
+    package func worktreeVisualIdentity(repositoryID: String, worktreeID: String) -> WorktreeVisualIdentity? {
+        let normalizedRepo = Self.normalizedWorktreeIdentityKey(repositoryID)
+        let normalizedWorktree = Self.normalizedWorktreeIdentityKey(worktreeID)
+        guard !normalizedRepo.isEmpty, !normalizedWorktree.isEmpty else { return nil }
+        return worktreeVisualIdentitiesByRepositoryID[normalizedRepo]?[normalizedWorktree]?.identity
+    }
+
+    package func resolvedWorktreeVisualIdentity(
+        repositoryID: String,
+        worktreeID: String,
+        fallbackLabel: String? = nil,
+        fallbackIconName: String? = nil,
+        fallbackMarkerStyle: WorktreeVisualMarkerStyle? = nil
+    ) -> WorktreeVisualIdentity {
+        worktreeVisualIdentity(repositoryID: repositoryID, worktreeID: worktreeID)
+            ?? WorktreeVisualIdentity(
+                label: Self.normalizedWorktreeOptionalValue(fallbackLabel),
+                colorHex: Self.deterministicWorktreeColorHex(repositoryID: repositoryID, worktreeID: worktreeID),
+                iconName: Self.normalizedWorktreeOptionalValue(fallbackIconName) ?? WorktreeVisualIdentity.defaultIconName,
+                markerStyle: fallbackMarkerStyle ?? WorktreeVisualIdentity.defaultMarkerStyle,
+                updatedAt: nil
+            )
+    }
+
+    fileprivate static func normalizedWorktreeIdentityKey(_ value: String) -> String {
+        value.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    fileprivate static func normalizedWorktreeOptionalValue(_ value: String?) -> String? {
+        guard let value else { return nil }
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
+    fileprivate static func deterministicWorktreeColorHex(repositoryID: String, worktreeID: String) -> String {
+        let palette = [
+            "#2563EB", "#7C3AED", "#DB2777", "#DC2626", "#EA580C", "#CA8A04",
+            "#16A34A", "#059669", "#0891B2", "#4F46E5", "#9333EA", "#C026D3"
+        ]
+        let seed = "\(repositoryID)\u{0}\(worktreeID)"
+        let hash = seed.unicodeScalars.reduce(UInt64(14_695_981_039_346_656_037)) { result, scalar in
+            (result ^ UInt64(scalar.value)).multipliedReportingOverflow(by: 1_099_511_628_211).partialValue
+        }
+        return palette[Int(hash % UInt64(palette.count))]
+    }
+}
+
 // MARK: - Global Settings Store (Persistent)
 
 /// This is the single source of truth for workspace default settings.
@@ -22,7 +293,10 @@ package protocol CodexHookApprovalSettingsProviding {
 @MainActor
 package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsProviding {
     package static let shared: GlobalSettingsStore = {
-        let store = GlobalSettingsStore(optionalFeaturesLock: sharedOptionalFeaturesLock)
+        let store = GlobalSettingsStore(
+            optionalFeaturesLock: sharedOptionalFeaturesLock,
+            sessionSettingsLock: sharedSessionSettingsLock
+        )
         if SettingsProcessEnvironment.isUnitTestProcess {
             // A test process always has a new profile, but most suites expect every provider.
             store.setFeatures(Dictionary(uniqueKeysWithValues: OptionalFeature.allCases.filter(\.isProvider).map { ($0, true) }))
@@ -50,14 +324,17 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
     private let persistence: GlobalSettingsPersistence
     private var pendingProfileSave: (id: UUID, hasPendingStartupMigration: Bool)?
     private var acceptsDeferredProfileSaves = true
-    private let invalidAgentModelsProfileAssertion: (String) -> Void
+    private let invalidAgentModelsProfileAssertion: @Sendable (String) -> Void
 
     @Published package private(set) var copySettings: [UUID: CopyGlobalSettings] = [:] {
         didSet { valuesLock.withLockUnchecked { $0.copy = copySettings } }
     }
 
     @Published package private(set) var chatSettings: [UUID: ChatGlobalSettings] = [:]
-    @Published package private(set) var agentModelsSettingsByWorkspaceID: [UUID: WorkspaceAgentModelsSettings] = [:]
+    @Published package private(set) var agentModelsSettingsByWorkspaceID: [UUID: WorkspaceAgentModelsSettings] = [:] {
+        didSet { refreshSessionSettings() }
+    }
+
     /// Non-nil when the on-disk settings file is blocked (unreadable or a newer schema).
     /// UI surfaces this when the store cannot safely repair the document automatically.
     @Published package private(set) var persistenceBlockReason: GlobalSettingsPersistenceBlockReason? {
@@ -85,7 +362,10 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
     }
 
     package var globalDefaults = GlobalDefaults(discoverAgentRaw: nil, discoverModelsByAgent: nil) {
-        didSet { valuesLock.withLockUnchecked { $0.defaults = globalDefaults } }
+        didSet {
+            valuesLock.withLockUnchecked { $0.defaults = globalDefaults }
+            refreshSessionSettings()
+        }
     }
 
     private let automaticWakePauseSubject = PassthroughSubject<Bool, Never>()
@@ -102,6 +382,7 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
     package private(set) lazy var optionalToolbarButtonChanges = optionalToolbarButtonsSubject.eraseToAnyPublisher()
 
     private let optionalFeaturesLock: OSAllocatedUnfairLock<OptionalFeatureSnapshot>
+    private let sessionSettingsLock: OSAllocatedUnfairLock<AgentSessionSettingsSnapshot>
     private let optionalFeaturesSubject = PassthroughSubject<OptionalFeatureSnapshot, Never>()
     package private(set) lazy var optionalFeatureChanges = optionalFeaturesSubject.eraseToAnyPublisher()
 
@@ -109,6 +390,7 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
         didSet {
             valuesLock.withLockUnchecked { $0.scalars = scalarPreferences }
             refreshOptionalFeatures()
+            refreshSessionSettings()
             let paused = automaticWakesPaused()
             if paused != (oldValue.agentMode?.automaticWakesPaused ?? false) {
                 automaticWakePauseSubject.send(paused)
@@ -138,10 +420,12 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
         defaults: UserDefaults? = nil,
         fileStore: GlobalSettingsFileStoring = GlobalSettingsFileStore(),
         optionalFeaturesLock: OSAllocatedUnfairLock<OptionalFeatureSnapshot> = .init(initialState: .init()),
-        invalidAgentModelsProfileAssertion: @escaping (String) -> Void = { assertionFailure($0) }
+        sessionSettingsLock: OSAllocatedUnfairLock<AgentSessionSettingsSnapshot> = .init(initialState: .init()),
+        invalidAgentModelsProfileAssertion: @escaping @Sendable (String) -> Void = { assertionFailure($0) }
     ) {
         self.defaults = defaults ?? Self.defaultUserDefaults
         self.optionalFeaturesLock = optionalFeaturesLock
+        self.sessionSettingsLock = sessionSettingsLock
         persistence = GlobalSettingsPersistence(fileStore: fileStore)
         self.invalidAgentModelsProfileAssertion = invalidAgentModelsProfileAssertion
         load()
@@ -1489,7 +1773,7 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
         }
     }
 
-    // MARK: - Optional Features
+    // MARK: - Optional Features & Any-Thread Session Settings
 
     package nonisolated func optionalFeatures() -> OptionalFeatureSnapshot {
         optionalFeaturesLock.withLock { $0 }
@@ -1500,7 +1784,23 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
         sharedOptionalFeaturesLock.withLock { $0 }
     }
 
+    /// Any-thread snapshot of all global settings consumed by agent sessions, providers, and links.
+    package nonisolated func sessionSettings() -> AgentSessionSettingsSnapshot {
+        sessionSettingsLock.withLock { $0 }
+    }
+
+    /// The shared store's session settings for synchronous code off the main actor, which cannot reach `shared`.
+    package nonisolated static func sharedSessionSettings() -> AgentSessionSettingsSnapshot {
+        sharedSessionSettingsLock.withLock { $0 }
+    }
+
+    /// Any-thread Codex hook strict-mode read backed by this store's lock-protected snapshot.
+    package nonisolated func codexHookApprovalStrictModeEnabledSnapshot(workspaceID: UUID?) -> Bool {
+        sessionSettings().codexHookApprovalStrictModeEnabled(workspaceID: workspaceID)
+    }
+
     private nonisolated static let sharedOptionalFeaturesLock = OSAllocatedUnfairLock(initialState: OptionalFeatureSnapshot())
+    private nonisolated static let sharedSessionSettingsLock = OSAllocatedUnfairLock(initialState: AgentSessionSettingsSnapshot())
 
     /// The user's saved choice, or `nil` if they have not made one.
     package func storedFeatureChoice(_ feature: OptionalFeature) -> Bool? {
@@ -1545,7 +1845,77 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
         guard updated != current else { return }
         objectWillChange.send()
         optionalFeaturesLock.withLock { $0 = updated }
+        refreshSessionSettings()
         optionalFeaturesSubject.send(updated)
+    }
+
+    private func refreshSessionSettings() {
+        let next = makeSessionSettingsSnapshot()
+        sessionSettingsLock.withLock { current in
+            if current != next {
+                current = next
+            }
+        }
+    }
+
+    private func makeSessionSettingsSnapshot() -> AgentSessionSettingsSnapshot {
+        let agentMode = scalarPreferences.agentMode
+        let globalProfile = globalAgentModelsProfile()
+        let globalPins = globalProfile.mcpAgentRoleModelParameters?.mapValues {
+            $0.map(AgentSessionSettingsSnapshot.ModelParameterPinSnapshot.init)
+        }
+        var workspaceOverrides: [UUID: AgentSessionSettingsSnapshot.WorkspaceAgentModelsSnapshot] = [:]
+        for (workspaceID, settings) in agentModelsSettingsByWorkspaceID
+            where settings.inheritanceMode == .useWorkspaceOverrides
+        {
+            guard let profile = settings.profile else { continue }
+            workspaceOverrides[workspaceID] = AgentSessionSettingsSnapshot.WorkspaceAgentModelsSnapshot(
+                restrictMCPAgentDiscoveryToRoleLabels: profile.restrictMCPAgentDiscoveryToRoleLabels,
+                mcpAgentRoleOverrides: profile.mcpAgentRoleOverrides,
+                mcpAgentRoleModelParameters: profile.mcpAgentRoleModelParameters?.mapValues {
+                    $0.map(AgentSessionSettingsSnapshot.ModelParameterPinSnapshot.init)
+                }
+            )
+        }
+        var worktreeIdentities: [String: [String: AgentSessionSettingsSnapshot.WorktreeVisualIdentitySnapshot]] = [:]
+        if let repositories = globalDefaults.worktreeVisualIdentitiesByRepositoryID {
+            for (repositoryID, bucket) in repositories {
+                worktreeIdentities[repositoryID] = bucket.identitiesByWorktreeID.mapValues(
+                    AgentSessionSettingsSnapshot.WorktreeVisualIdentitySnapshot.init
+                )
+            }
+        }
+        return AgentSessionSettingsSnapshot(
+            codexGoalSupportEnabledStored: agentMode?.codexGoalSupportEnabled,
+            codexComputerUseEnabledStored: agentMode?.codexComputerUseEnabled,
+            codexReasoningSummariesEnabledStored: agentMode?.codexReasoningSummariesEnabled,
+            codexMemoriesEnabledStored: agentMode?.codexMemoriesEnabled,
+            codexAppsEnabledStored: agentMode?.codexAppsEnabled,
+            codexPluginsEnabledStored: agentMode?.codexPluginsEnabled,
+            codexMCPElicitationEnabledStored: agentMode?.codexMCPElicitationEnabled,
+            codexToolSuggestionsEnabledStored: agentMode?.codexToolSuggestionsEnabled,
+            showBuiltInWorkflowCleanupGuidance: showBuiltInWorkflowCleanupGuidance(),
+            codexHookApprovalStrictModeEnabled: globalCodexHookApprovalStrictModeEnabled(),
+            codexHookApprovalStrictModeWorkspaceOverrides: agentMode?.codexHookApprovalStrictModeWorkspaceOverrides ?? [:],
+            claudeWakeCompactionThresholdPercent: claudeWakeCompactionThresholdPercent(),
+            automaticWakesPaused: automaticWakesPaused(),
+            automaticLinkTurnLimit: automaticLinkTurnLimit(),
+            allowsSelfWakeConfigurationStored: agentMode?.allowsSelfWakeConfiguration,
+            providerEnvironmentWithheldNames: providerEnvironmentWithheldNames(),
+            providerEnvironmentPassthroughNames: agentMode?.providerEnvironmentPassthroughNames ?? [:],
+            subagentDefaultWaitSeconds: subagentDefaultWaitSeconds(),
+            agentSessionHandoffInstructions: agentSessionHandoffInstructions(),
+            providerConversationCleanupActionRaw: agentMode?.providerConversationCleanupAction,
+            suppressOversightLinkConfirmation: agentMode?.suppressOversightLinkConfirmation == true,
+            restrictMCPAgentDiscoveryToRoleLabels: globalProfile.restrictMCPAgentDiscoveryToRoleLabels,
+            globalMCPAgentRoleOverrides: globalProfile.mcpAgentRoleOverrides,
+            globalMCPAgentRoleModelParameters: globalPins,
+            workspaceAgentModelsOverrides: workspaceOverrides,
+            contextBuilderQuestionTimeoutSeconds: scalarPreferences.contextBuilder?.questionTimeoutSeconds
+                ?? ContextBuilderDefaults.questionTimeoutSeconds,
+            worktreeVisualIdentitiesByRepositoryID: worktreeIdentities,
+            optionalFeatures: optionalFeatures()
+        )
     }
 
     package func updateUIScalar(
@@ -1819,19 +2189,15 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
     }
 
     private func normalizedWorktreeIdentityKey(_ value: String) -> String {
-        value.trimmingCharacters(in: .whitespacesAndNewlines)
+        AgentSessionSettingsSnapshot.normalizedWorktreeIdentityKey(value)
     }
 
     private func normalizedWorktreeVisualLabel(_ value: String?) -> String? {
-        guard let value else { return nil }
-        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
-        return trimmed.isEmpty ? nil : trimmed
+        AgentSessionSettingsSnapshot.normalizedWorktreeOptionalValue(value)
     }
 
     private func normalizedWorktreeIconName(_ value: String?) -> String? {
-        guard let value else { return nil }
-        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
-        return trimmed.isEmpty ? nil : trimmed
+        AgentSessionSettingsSnapshot.normalizedWorktreeOptionalValue(value)
     }
 
     private func normalizedWorktreeColorHex(_ value: String?) throws -> String? {
@@ -1854,15 +2220,7 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
     }
 
     private static func deterministicWorktreeColorHex(repositoryID: String, worktreeID: String) -> String {
-        let palette = [
-            "#2563EB", "#7C3AED", "#DB2777", "#DC2626", "#EA580C", "#CA8A04",
-            "#16A34A", "#059669", "#0891B2", "#4F46E5", "#9333EA", "#C026D3"
-        ]
-        let seed = "\(repositoryID)\u{0}\(worktreeID)"
-        let hash = seed.unicodeScalars.reduce(UInt64(14_695_981_039_346_656_037)) { result, scalar in
-            (result ^ UInt64(scalar.value)).multipliedReportingOverflow(by: 1_099_511_628_211).partialValue
-        }
-        return palette[Int(hash % UInt64(palette.count))]
+        AgentSessionSettingsSnapshot.deterministicWorktreeColorHex(repositoryID: repositoryID, worktreeID: worktreeID)
     }
 
     /// Publishes `objectWillChange` when `globalDefaults` changed and persists if `commit`.
@@ -2086,6 +2444,8 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
         scalarPreferences = migratedContextBuilderState.scalarPreferences
         let seededFileSystemDefaults = Self.seedFileSystemGlobalIgnoreDefaults(in: &scalarPreferences)
         let disabledInvalidSync = disableInvalidLoadedAgentModelsSyncState()
+        refreshOptionalFeatures()
+        refreshSessionSettings()
         persistenceBlockReason = blockReason
         if persistenceBlockReason == nil,
            migratedContextBuilderState.didChange
@@ -2195,6 +2555,8 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
             scalarPreferences = migratedContextBuilderState.scalarPreferences
             let seededFileSystemDefaults = Self.seedFileSystemGlobalIgnoreDefaults(in: &scalarPreferences)
             let disabledInvalidSync = disableInvalidLoadedAgentModelsSyncState()
+            refreshOptionalFeatures()
+            refreshSessionSettings()
             persistenceBlockReason = blockReason
             if persistenceBlockReason == nil,
                migratedContextBuilderState.didChange

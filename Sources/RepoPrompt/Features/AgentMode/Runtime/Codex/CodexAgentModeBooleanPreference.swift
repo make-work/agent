@@ -13,7 +13,6 @@ enum CodexAgentModeBooleanPreference {
     case mcpElicitation
     case toolSuggestions
 
-    @MainActor
     func isEnabled(defaults: UserDefaults) -> Bool {
         if defaults === UserDefaults.standard {
             return isEnabledInGlobalSettingsStore()
@@ -64,25 +63,25 @@ enum CodexAgentModeBooleanPreference {
         }
     }
 
-    @MainActor
     private func isEnabledInGlobalSettingsStore() -> Bool {
+        let settings = GlobalSettingsStore.sharedSessionSettings()
         switch self {
         case .goalSupport:
-            GlobalSettingsStore.shared.codexGoalSupportEnabled()
+            return CodexGoalSupport.isEnabled(persistedValue: settings.codexGoalSupportEnabledStored)
         case .computerUse:
-            GlobalSettingsStore.shared.codexComputerUseEnabled()
+            return CodexComputerUseWorkflow.isEnabled(persistedValue: settings.codexComputerUseEnabledStored)
         case .reasoningSummaries:
-            GlobalSettingsStore.shared.codexReasoningSummariesEnabled()
+            return CodexReasoningSummaries.isEnabled(persistedValue: settings.codexReasoningSummariesEnabledStored)
         case .memories:
-            GlobalSettingsStore.shared.codexMemoriesEnabled()
+            return CodexMemories.isEnabled(persistedValue: settings.codexMemoriesEnabledStored)
         case .apps:
-            GlobalSettingsStore.shared.codexAppsEnabled()
+            return CodexCapabilityPreference.isEnabled(persistedValue: settings.codexAppsEnabledStored)
         case .plugins:
-            GlobalSettingsStore.shared.codexPluginsEnabled()
+            return CodexCapabilityPreference.isEnabled(persistedValue: settings.codexPluginsEnabledStored)
         case .mcpElicitation:
-            GlobalSettingsStore.shared.codexMCPElicitationEnabled()
+            return CodexCapabilityPreference.isEnabled(persistedValue: settings.codexMCPElicitationEnabledStored)
         case .toolSuggestions:
-            GlobalSettingsStore.shared.codexToolSuggestionsEnabled()
+            return CodexCapabilityPreference.isEnabled(persistedValue: settings.codexToolSuggestionsEnabledStored)
         }
     }
 

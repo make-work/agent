@@ -385,7 +385,7 @@ final class AgentPermissionSecureStore: @unchecked Sendable {
     private let lock = NSRecursiveLock()
     private let encoder = JSONEncoder()
     private let decoder = JSONDecoder()
-    private let now: () -> Date
+    private let now: @Sendable () -> Date
     private let notificationCenter: NotificationCenter
 
     struct Documents: Equatable {
@@ -446,7 +446,7 @@ final class AgentPermissionSecureStore: @unchecked Sendable {
         secureStrings: SecurePlainStringStoring,
         identity: MCPFilesystemIdentity = .current,
         notificationCenter: NotificationCenter = .default,
-        now: @escaping () -> Date = Date.init
+        now: @escaping @Sendable () -> Date = Date.init
     ) {
         self.secureStrings = secureStrings
         self.identity = identity

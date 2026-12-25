@@ -1100,4 +1100,45 @@ final class AgentSessionRuntimeStoreAndDrainTests: XCTestCase {
         scope.replaceSessions([session.tabID: AgentTabSession(tabID: session.tabID, reconcileContextWindow: { _ in })])
         XCTAssertEqual(scope.settlement(for: session).blockers, [.notInstalled])
     }
+
+    func testLaneArchiveAndWorkspaceAdoptionUpdateDirectorySnapshot() {
+        let store = AgentSessionRuntimeStore(deletionStatus: { _ in .live }, reconcileContextWindow: { _ in })
+        let scope = store.makeScope()
+        let otherScope = store.makeScope()
+        let workspaceID = UUID()
+        let sessionID = UUID()
+        let parentID = UUID()
+        let session = scope.makeSession(tabID: UUID())
+        scope.appHooks.retainedCarrierSessionID = { sessionID }
+        session.installPersistentSessionBinding(.init(tabID: session.tabID, sessionID: sessionID, workspaceID: workspaceID))
+        session.parentSessionID = parentID
+        scope.installSession(session)
+        XCTAssertTrue(store.directory.flushPendingBatch())
+        XCTAssertEqual(
+            store.directory.foreignParent(workspaceID: workspaceID, tabID: session.tabID, sessionID: sessionID, excluding: otherScope.id),
+            parentID
+        )
+
+        let target = AgentSessionLaneArchiveTarget(workspaceID: workspaceID, tabID: session.tabID, sessionID: sessionID)
+        let admission = store.makeLaneArchiveAdmission([target])
+        XCTAssertTrue(admission.acquire())
+        XCTAssertTrue(store.directory.flushPendingBatch())
+        XCTAssertEqual(store.directory.entry(scopeID: scope.id, tabID: session.tabID)?.isLaneArchiving, true)
+        XCTAssertNil(
+            store.directory.foreignParent(workspaceID: workspaceID, tabID: session.tabID, sessionID: sessionID, excluding: otherScope.id)
+        )
+
+        admission.release()
+        XCTAssertTrue(store.directory.flushPendingBatch())
+        XCTAssertEqual(store.directory.entry(scopeID: scope.id, tabID: session.tabID)?.isLaneArchiving, false)
+
+        scope.setWorkspaceAdoptionPending(true)
+        XCTAssertTrue(store.directory.flushPendingBatch())
+        XCTAssertEqual(store.directory.entry(scopeID: scope.id, tabID: session.tabID)?.isAwaitingWorkspaceAdoption, true)
+        XCTAssertNil(store.directory.writerRunState(workspaceID: workspaceID, tabID: session.tabID, sessionID: sessionID))
+
+        scope.setWorkspaceAdoptionPending(false)
+        XCTAssertTrue(store.directory.flushPendingBatch())
+        XCTAssertNotNil(store.directory.writerRunState(workspaceID: workspaceID, tabID: session.tabID, sessionID: sessionID))
+    }
 }
