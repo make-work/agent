@@ -93,25 +93,7 @@ final class AppProfileLocationsTests: XCTestCase {
         }
     }
 
-    func testHeadlessRootUsesIdentityAndRefusesProductionOverride() throws {
-        try withFixture { directory, locations in
-            let headless = try DirectHeadlessRuntimeLocationResolver.resolve(
-                environment: [:], currentDirectory: directory, homeDirectory: locations.homeDirectory,
-                temporaryDirectory: directory.appendingPathComponent("tmp"), customWorkspaceStoragePath: nil, identity: .repoPromptCE(.debug)
-            )
-            XCTAssertEqual(headless.storageDirectory, locations.applicationSupportRoot)
-            XCTAssertEqual(headless.profileIdentifier, locations.profileIdentifier)
-            let protected = locations.releaseStateRoots[0]
-            XCTAssertThrowsError(try DirectHeadlessRuntimeLocationResolver.resolve(
-                environment: ["REPOPROMPT_MCP_HEADLESS_PROFILE_DIR": protected.path], currentDirectory: directory,
-                homeDirectory: locations.homeDirectory, temporaryDirectory: directory.appendingPathComponent("tmp"),
-                customWorkspaceStoragePath: nil, identity: .repoPromptCE(.debug)
-            ))
-            XCTAssertFalse(FileManager.default.fileExists(atPath: protected.path))
-        }
-    }
-
-    func testCustomAndExplicitHeadlessParentsCannotShareWorkspaceIndexes() throws {
+    func testCustomWorkspaceParentsCannotShareWorkspaceIndexes() throws {
         try withFixture { directory, locations in
             let parent = directory.appendingPathComponent("custom")
             try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
@@ -122,12 +104,6 @@ final class AppProfileLocationsTests: XCTestCase {
             XCTAssertNotEqual(debugRoot, parent)
             XCTAssertEqual(try locations.customWorkspaceRoot(selectedDirectory: debugRoot), debugRoot)
             XCTAssertThrowsError(try locations.validateCustomWorkspaceDirectory(parent))
-            let headless = try DirectHeadlessRuntimeLocationResolver.resolve(
-                environment: ["REPOPROMPT_MCP_HEADLESS_PROFILE_DIR": parent.path], currentDirectory: directory,
-                homeDirectory: locations.homeDirectory, temporaryDirectory: directory.appendingPathComponent("tmp"),
-                customWorkspaceStoragePath: nil, identity: .repoPromptCE(.debug)
-            )
-            XCTAssertEqual(headless.storageDirectory, debugRoot)
             XCTAssertEqual(try Data(contentsOf: sentinel), bytes)
             XCTAssertFalse(FileManager.default.fileExists(atPath: debugRoot.path))
             let knownRelease = AppProfileLocations(
@@ -136,13 +112,6 @@ final class AppProfileLocationsTests: XCTestCase {
             )
             XCTAssertThrowsError(try knownRelease.customWorkspaceRoot(selectedDirectory: parent))
             XCTAssertEqual(try Data(contentsOf: sentinel), bytes)
-            let release = try DirectHeadlessRuntimeLocationResolver.resolve(
-                environment: ["REPOPROMPT_MCP_HEADLESS_PROFILE_DIR": parent.path], currentDirectory: directory,
-                homeDirectory: locations.homeDirectory, temporaryDirectory: directory.appendingPathComponent("tmp"),
-                customWorkspaceStoragePath: nil, identity: .repoPromptCE(.release)
-            )
-            XCTAssertEqual(release.storageDirectory.path, parent.path)
-            XCTAssertEqual(release.profileIdentifier, "default")
         }
     }
 

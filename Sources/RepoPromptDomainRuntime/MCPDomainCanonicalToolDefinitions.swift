@@ -45,7 +45,7 @@ package enum MCPDomainCanonicalToolDefinitions {
                 formatVersion: 1,
                 authority: "generated-review-projection-only",
                 generatedFrom: "Sources/RepoPromptDomainRuntime/MCPDomainCanonicalToolDefinitions.swift",
-                regeneration: "mkdir -p .build && touch .build/update-mcp-domain-schema-review-snapshot && make dev-test FILTER=DirectHeadlessCompositionTests/testCanonicalDefinitionsMatchReadableGeneratedReviewSnapshot"
+                regeneration: "mkdir -p .build && touch .build/update-mcp-domain-schema-review-snapshot && make dev-test FILTER=MCPCanonicalToolDefinitionsTests/testCanonicalDefinitionsMatchReadableGeneratedReviewSnapshot"
             ),
             tools: definitions
         )
@@ -1470,7 +1470,7 @@ package enum MCPDomainCanonicalToolDefinitions {
 
     /// The vendored definitions still carry the retired fixed-wait wording, so canonicalization
     /// restates omitted-timeout semantics from `MCPTimeoutPolicy`, the single owner of that copy.
-    /// `DirectHeadlessCompositionTests` fails if the vendored phrasing drifts out of these rules.
+    /// `MCPCanonicalToolDefinitionsTests` fails if the vendored phrasing drifts out of these rules.
     private static func canonicalizeAgentControlWaitSemantics(
         _ definition: MCPDomainToolDefinition
     ) -> MCPDomainToolDefinition {

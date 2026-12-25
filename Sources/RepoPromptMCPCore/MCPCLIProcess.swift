@@ -2599,6 +2599,8 @@ package enum CLIMode {
     case exec(ExecOptions)
     /// Arguments were given but none selects a command or mode.
     case missingCommand
+    /// Explicit CLI arguments are invalid or reference a removed option.
+    case invalidArguments(String)
     case policyAdministration([String])
     case agentsMapSend(validArguments: Bool)
     case externalClientSend(validArguments: Bool)
@@ -2661,29 +2663,32 @@ package func parseCLIMode(arguments: [String] = CommandLine.arguments) -> CLIMod
         switch arg {
         case "--backend":
             guard !backendOptionWasExplicit else {
-                fputs("Error: --backend may be specified only once.\n", stderr)
-                exit(2)
+                return .invalidArguments(MCPBackendSelectionError.duplicateFlag.cliMessage)
             }
             i = args.index(after: i)
-            guard i < args.endIndex, let parsed = MCPBackend(rawValue: args[i].lowercased()) else {
-                fputs("Error: --backend requires 'app', 'headless', or 'auto'.\n", stderr)
-                exit(2)
+            guard i < args.endIndex else {
+                return .invalidArguments(MCPBackendSelectionError.invalidValue("").cliMessage)
             }
-            backend = parsed
-            backendOptionWasExplicit = true
+            switch MCPBackendSelection.parse(args[i]) {
+            case let .success(parsed):
+                backend = parsed
+                backendOptionWasExplicit = true
+            case let .failure(error):
+                return .invalidArguments(error.cliMessage)
+            }
 
         case let value where value.hasPrefix("--backend="):
             guard !backendOptionWasExplicit else {
-                fputs("Error: --backend may be specified only once.\n", stderr)
-                exit(2)
+                return .invalidArguments(MCPBackendSelectionError.duplicateFlag.cliMessage)
             }
-            let raw = String(value.dropFirst("--backend=".count)).lowercased()
-            guard let parsed = MCPBackend(rawValue: raw) else {
-                fputs("Error: --backend requires 'app', 'headless', or 'auto'.\n", stderr)
-                exit(2)
+            let raw = String(value.dropFirst("--backend=".count))
+            switch MCPBackendSelection.parse(raw) {
+            case let .success(parsed):
+                backend = parsed
+                backendOptionWasExplicit = true
+            case let .failure(error):
+                return .invalidArguments(error.cliMessage)
             }
-            backend = parsed
-            backendOptionWasExplicit = true
 
         case "--raw-json":
             hasNonBackendUserArgs = true
@@ -2944,11 +2949,6 @@ package func parseCLIMode(arguments: [String] = CommandLine.arguments) -> CLIMod
             hasNonBackendUserArgs = true
         }
         i = args.index(after: i)
-    }
-
-    if backendOptionWasExplicit, backend != .app, isExec || isOneShot {
-        fputs("Error: --backend \(backend.rawValue) is available only for MCP stdio server mode; exec and one-shot commands remain app-backed.\n", stderr)
-        exit(2)
     }
 
     // Exec mode takes precedence if any exec flags were used

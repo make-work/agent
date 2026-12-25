@@ -41,6 +41,7 @@ STAGE = 'RepoPrompt'
 EXECUTABLE = AGENT.executable
 HELPER = 'repoprompt-mcp'
 BUILD = Path('.build/release')
+DEBUG_SYMBOLS = Path('.build/debug-symbols/release')
 APP = BUILD / f'{STAGE}.app'
 PRODUCT = AGENT.display_name
 FINAL = f'{PRODUCT}.app'
@@ -52,6 +53,7 @@ EARLIER_CASK = 'make-work-agent'
 MANIFEST = f'{STAGE}-artifact-manifest.json'
 ZIP = 'MakeWork-signed.zip'
 DMG = 'MakeWork-Agent-arm64.dmg'
+DSYMS = 'MakeWork-dSYMs-arm64.zip'
 DMG_ID = BUNDLE + '.dmg'
 ARCHS = 'arm64'
 FLOOR = 44
@@ -291,6 +293,17 @@ def stage(destination, commit):
     print(digest(destination))
 
 
+def archive_dsyms(destination, commit):
+    reviewed(commit)
+    require(not destination.exists(), 'existing debug symbols archive')
+    run('bash', '-ec',
+        'source "$1"; configure_release_dsym_mappings "$2"; '
+        'verify_release_dsym_uuids_before_signing "$3" "$4" "${RELEASE_DSYM_MAPPINGS[@]}"',
+        'makework-dsyms', SCRIPTS / 'release_debug_symbols.sh', EXECUTABLE, ROOT / DEBUG_SYMBOLS, ROOT / APP)
+    run('ditto', '-c', '-k', '--norsrc', ROOT / DEBUG_SYMBOLS, destination)
+    print(digest(destination))
+
+
 def process(archive, commit, checksum, destination=None):
     reviewed(commit)
     if destination:
@@ -518,6 +531,8 @@ if __name__ == '__main__':
         signed(Path(args[0]), args[1])
     elif command == 'stage':
         stage(Path(args[0]).absolute(), args[1])
+    elif command == 'archive-dsyms':
+        archive_dsyms(Path(args[0]).absolute(), args[1])
     elif command in ('check', 'sign'):
         archive, commit, checksum = args[:3]
         process(Path(archive), commit, checksum, Path(args[3]).absolute() if command == 'sign' else None)

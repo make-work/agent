@@ -78,5 +78,44 @@ import XCTest
             XCTAssertEqual(options.tabID, "review-tab")
             XCTAssertEqual(options.contextID, "compose-context")
         }
+
+        func testBackendFlagAcceptsAppAndRejectsRemovedHeadlessWithCrispError() {
+            for flags in [["--backend", "app"], ["--backend=app"]] {
+                guard case .proxy(.app) = parseCLIMode(arguments: ["rpce-cli"] + flags) else {
+                    XCTFail("Expected \(flags) to select app proxy mode")
+                    continue
+                }
+            }
+
+            guard case let .exec(execOptions) = parseCLIMode(arguments: ["rpce-cli", "--backend", "app", "-e", "tree"]) else {
+                return XCTFail("Expected --backend app -e tree to select exec mode")
+            }
+            XCTAssertEqual(execOptions.commands, ["tree"])
+
+            for flags in [
+                ["--backend", "headless"],
+                ["--backend=headless"],
+                ["--backend", "headless", "-e", "tree"]
+            ] {
+                guard case let .invalidArguments(message) = parseCLIMode(arguments: ["rpce-cli"] + flags) else {
+                    XCTFail("Expected \(flags) to return invalidArguments")
+                    continue
+                }
+                XCTAssertTrue(message.contains("--backend headless"), message)
+                XCTAssertTrue(message.contains("--backend app"), message)
+            }
+
+            for flags in [
+                ["--backend"],
+                ["--backend", "auto"],
+                ["--backend=auto"],
+                ["--backend", "app", "--backend", "app"]
+            ] {
+                guard case .invalidArguments = parseCLIMode(arguments: ["rpce-cli"] + flags) else {
+                    XCTFail("Expected \(flags) to return invalidArguments")
+                    continue
+                }
+            }
+        }
     }
 #endif
