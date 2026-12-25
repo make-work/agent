@@ -231,6 +231,7 @@ class AppDelegate: NSObject, ObservableObject, NSApplicationDelegate {
         // The notification delegate must be installed before launch finishes so a click that launched
         // the app is delivered. This does not prompt for authorization (that stays in didFinishLaunching).
         NotificationService.shared.installDelegate()
+        SettingsWindowCoordinator.shared.observePageRequests()
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {

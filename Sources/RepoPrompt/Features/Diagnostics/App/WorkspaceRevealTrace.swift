@@ -95,7 +95,7 @@ struct WorkspaceRevealTrace {
 @MainActor
 extension WorkspaceRevealTrace {
     enum Milestone: String {
-        case present, reattach, settled, miniaturized, deminiaturized, becameKey, detailRequested
+        case present, reattach, settled, miniaturized, deminiaturized, becameKey, contentRequested
         case created, attached, detached, firstLayout, dismantled, layouts, transcript, firstKey
     }
 

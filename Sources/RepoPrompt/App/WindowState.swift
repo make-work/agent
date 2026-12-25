@@ -506,7 +506,8 @@ class WindowState: ObservableObject {
         domainRuntime: MCPDomainRuntime,
         automaticProviderModelDiscoveryEnabled: Bool = true,
         openRequestID: UUID? = nil,
-        sceneHost: MainWindowSceneHost? = nil
+        sceneHost: MainWindowSceneHost? = nil,
+        visibleClaudeControllerFactory: ClaudeAgentModeCoordinator.ClaudeControllerFactory? = nil
     ) {
         self.init(
             contextBuilderProviderFactory: nil,
@@ -514,6 +515,7 @@ class WindowState: ObservableObject {
             codexModelPollingService: .shared,
             automaticProviderModelDiscoveryEnabled: automaticProviderModelDiscoveryEnabled,
             domainRuntimeOverride: domainRuntime,
+            visibleClaudeControllerFactory: visibleClaudeControllerFactory,
             openRequestID: openRequestID,
             openIntentOverride: sceneHost.map(\.openIntent),
             sceneSample: sceneHost?.sceneSample,
@@ -1004,6 +1006,10 @@ class WindowState: ObservableObject {
 
     /// At most one dispatch task is queued; it rechecks readiness when it runs.
     var isRestoreDispatchScheduled = false
+
+    /// Taken by the window's contents, at once or when they are first drawn.
+    var wantsMCPStatusSheet = false
+    var wantsSetupGuide = false
 
     #if DEBUG
         /// Receives the entry session capture would record each time an MCP tools intent change

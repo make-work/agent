@@ -85,7 +85,7 @@ final class InterceptingWindowDelegateProxy: NSObject, NSWindowDelegate {
 
     func windowDidBecomeKey(_ notification: Notification) {
         if let window = notification.object as? NSWindow, owns(window), window.delegate === self {
-            host?.requestAgentDetail()
+            host?.requestContent()
         }
         if let windowID = windowState?.windowID {
             MCPBackgroundModeCoordinator.shared.clearIfBackgroundedWindow(windowID: windowID)

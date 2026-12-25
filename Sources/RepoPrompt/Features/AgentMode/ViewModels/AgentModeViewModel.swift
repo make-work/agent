@@ -1169,6 +1169,8 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
 
     let listeners = ListenerRegistry()
     var isAgentModeActive = false
+    /// Set for a window that waits for its first show. Its open chat may have a wake due, which only starts once loaded.
+    var loadsOpenChatBeforeFirstShow = false
     /// Observation state feeding `AgentNotificationCoordinator` (see `+AttentionNotifications`).
     let notificationAttention = AgentModeNotificationAttentionTracker()
     #if DEBUG

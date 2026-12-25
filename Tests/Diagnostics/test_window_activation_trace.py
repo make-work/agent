@@ -93,9 +93,9 @@ class WindowActivationTraceTests(unittest.TestCase):
         order = 'floor eager fresh eager fresh floor fresh floor eager bare-reveal'.split()
         return [launch(c) for c in order + ['eager-reveal'] * 3 + ['fresh-reveal'] * 3]
 
-    def test_preflight_requires_three_realized_sidebars_and_retains_the_failed_predicate(self):
+    def test_preflight_requires_every_drawn_sidebar_and_retains_the_failed_predicate(self):
         evidence = self.campaign()[0]['evidence']
-        evidence.update(scene='hosted', live=3, eligible=2, sidebars=3, details=1, predicate='passed')
+        evidence.update(scene='hosted', live=3, eligible=2, sidebars=1, details=1, predicate='passed')
         self.assertEqual(trace.preflight('preflight-fresh', evidence)['evidence']['details'], 1)
         with self.assertRaises(ValueError):
             trace.preflight('preflight-eager', evidence)

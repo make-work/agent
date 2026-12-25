@@ -114,7 +114,7 @@ final class WindowStateTabbingTests: XCTestCase {
         }
     }
 
-    func testSpotlightAndWorkspaceURLRevealOnlyTheirAlreadyPresentedScene() async throws {
+    func testSpotlightAndWorkspaceURLOpenOnlyTheirOwnUndrawnWindow() async throws {
         let manager = SpotlightTestHelpers.makeManager()
         manager.restoreCoordinator.disable()
         let router = AppDeepLinkRouter(windowStatesManager: manager)
@@ -126,7 +126,7 @@ final class WindowStateTabbingTests: XCTestCase {
             let model = WorkspaceModel(name: "Target", repoPaths: [], composeTabs: [tab], activeComposeTabID: tab.id)
             await seedAgentDetailWorkspace(model, in: scene.state)
             XCTAssertTrue(scene.state.workspaceManager.isWorkspaceAvailableForWindowRestoration(model.id))
-            XCTAssertTrue(scene.host.isAgentDetailDeferred)
+            XCTAssertTrue(scene.host.awaitsFirstShow)
         }
         let before = spotlight.state.promptManager.activeComposeTabID
         let hit = try SpotlightWindowItemID.window(
@@ -135,21 +135,21 @@ final class WindowStateTabbingTests: XCTestCase {
         let result = await router.routeSpotlightItem(hit)
         XCTAssertEqual(result, .revealed)
         XCTAssertEqual(spotlight.state.promptManager.activeComposeTabID, before)
-        XCTAssertFalse(spotlight.host.isAgentDetailDeferred)
-        XCTAssertTrue(url.host.isAgentDetailDeferred)
+        XCTAssertFalse(spotlight.host.awaitsFirstShow)
+        XCTAssertTrue(url.host.awaitsFirstShow)
         let id = try XCTUnwrap(url.state.workspaceManager.activeWorkspaceID)
         let link = try XCTUnwrap(URL(string: "\(AppDeepLinkURLScheme.canonical)://workspace/open?workspace_id=\(id)"))
         let target = router.receiveOpenURLs([link], trace: .init())
         if target != nil { manager.workspaceNavigation.end(id) }
         XCTAssertTrue(target === url.state)
-        XCTAssertFalse(url.host.isAgentDetailDeferred)
+        XCTAssertFalse(url.host.awaitsFirstShow)
         for scene in [spotlight, url] {
             XCTAssertEqual(scene.window.restores, 1)
             XCTAssertEqual(scene.window.fronts, 1)
             XCTAssertTrue(scene.host.readyState === scene.state && scene.host.presented === scene.state)
             XCTAssertEqual(scene.host.materializationCount, 1)
         }
-        XCTAssertTrue(sibling.host.isAgentDetailDeferred)
+        XCTAssertTrue(sibling.host.awaitsFirstShow)
         XCTAssertEqual(sibling.window.restores + sibling.window.fronts, 0)
         XCTAssertEqual(manager.allWindows.count, 3)
     }
@@ -160,7 +160,7 @@ final class WindowStateTabbingTests: XCTestCase {
         try XCTSkipIf(broker.settings.shouldAutoApprove(operation: .addFolder, clientID: client))
         let target = try agentDetailScene(in: .shared)
         let sibling = try agentDetailScene(in: .shared)
-        XCTAssertTrue(target.host.isAgentDetailDeferred)
+        XCTAssertTrue(target.host.awaitsFirstShow)
         let request = WorkspaceApprovalRequest(
             clientID: client, operation: .addFolder, workspaceName: "Target", workspaceID: UUID(),
             folderPath: "/fixture/folder", windowID: target.host.windowID
@@ -175,10 +175,10 @@ final class WindowStateTabbingTests: XCTestCase {
         await fulfillment(of: [presented], timeout: 5)
         XCTAssertEqual(broker.presentedTargetWindowID, target.host.windowID)
         XCTAssertEqual(broker.pendingRequest?.id, request.id)
-        XCTAssertFalse(target.host.isAgentDetailDeferred)
+        XCTAssertFalse(target.host.awaitsFirstShow)
         XCTAssertEqual(target.window.restores, 1)
         XCTAssertEqual(target.window.fronts, 1)
-        XCTAssertTrue(sibling.host.isAgentDetailDeferred)
+        XCTAssertTrue(sibling.host.awaitsFirstShow)
         XCTAssertEqual(sibling.window.restores + sibling.window.fronts, 0)
         guard broker.pendingRequest?.id == request.id else { return }
         broker.resolveApproval(requestID: request.id, respondingWindowID: target.host.windowID, allow: false)
@@ -1935,13 +1935,11 @@ private enum SpotlightTestHelpers {
         workspace: WorkspaceModel,
         additionalWorkspaces: [WorkspaceModel] = [],
         attached: Bool = true,
-        presented: Bool = true,
         initialized: Bool = true
     ) -> (state: WindowState, host: MainWindowSceneHost, nsWindow: NSWindow) {
         let state = WindowState(windowStatesManager: manager)
         let nsWindow = makeWindow()
         let host = MainWindowSceneHost(state: state)
-        if !presented { host.test_setPresented(nil) }
         if attached { state.attachWindow(nsWindow) }
         state.workspaceManager.workspaces = [workspace] + additionalWorkspaces
         state.workspaceManager.setActiveWorkspaceID(workspace.id)
@@ -2410,17 +2408,9 @@ final class SpotlightWindowIndexerTests: XCTestCase {
         workspace.composeTabs = [tab]
         workspace.activeComposeTabID = tab.id
 
-        // Late presentation: registered with presented == nil is not indexed yet.
-        let first = SpotlightTestHelpers.registerEligibleWindow(
-            manager: manager, workspace: workspace, presented: false
-        )
-
+        // The first window is indexed with its uncontested cold tab.
+        let first = SpotlightTestHelpers.registerEligibleWindow(manager: manager, workspace: workspace)
         indexer.start()
-        await SpotlightTestHelpers.advanceAndDrain(indexer: indexer, scheduler: scheduler)
-        XCTAssertTrue(adapter.liveItems.isEmpty, "Unpresented window must not be indexed")
-
-        // Presenting first window indexes it and its uncontested cold tab.
-        first.host.test_setPresented(first.state)
         await SpotlightTestHelpers.advanceAndDrain(indexer: indexer, scheduler: scheduler)
         let firstWindowKey = SpotlightWindowItemID.window(sceneID: first.state.sceneID, workspaceID: workspace.id).rawValue
         let firstAgentKey = SpotlightWindowItemID.agent(
@@ -2430,7 +2420,7 @@ final class SpotlightWindowIndexerTests: XCTestCase {
 
         // Opening a second window on the same workspace makes the cold tab contested -> agent suppressed!
         let second = SpotlightTestHelpers.registerEligibleWindow(
-            manager: manager, workspace: workspace, presented: true
+            manager: manager, workspace: workspace
         )
         await SpotlightTestHelpers.advanceAndDrain(indexer: indexer, scheduler: scheduler)
         let secondWindowKey = SpotlightWindowItemID.window(sceneID: second.state.sceneID, workspaceID: workspace.id).rawValue

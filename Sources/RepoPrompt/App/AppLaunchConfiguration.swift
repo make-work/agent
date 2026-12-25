@@ -22,9 +22,8 @@ struct AppLaunchConfiguration {
         bundleURL: Bundle.main.bundleURL
     )
 
-    /// Observation only. Independent of restore suppression and any mounting experiment.
+    /// Observation only. Independent of restore suppression.
     let tracesWindowLifecycle: Bool
-    let defersMinimizedAgentDetail: Bool
     let isUITestSession: Bool
     let suppressesWindowRestore: Bool
     let suppressesWindowPersistence: Bool
@@ -96,7 +95,6 @@ struct AppLaunchConfiguration {
         #endif
 
         tracesWindowLifecycle = arguments.contains("-RP_WINDOW_LIFECYCLE_TRACE")
-        defersMinimizedAgentDetail = arguments.contains("-RP_DEFER_MINIMIZED_AGENT_DETAIL")
         self.isUITestSession = isUITestSession
         suppressesWindowRestore = isDeterministicUITestLaunch
         suppressesWindowPersistence = isDeterministicUITestLaunch

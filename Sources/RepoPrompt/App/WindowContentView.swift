@@ -42,31 +42,23 @@ struct WindowContentView: View {
     init(sceneID: Binding<UUID?> = .constant(nil)) {
         _sceneID = sceneID
         let initial = sceneID.wrappedValue
-        _host = StateObject(wrappedValue: Self.makeSceneHost(
+        _host = StateObject(wrappedValue: MainWindowSceneHost(
             sceneSample: .init(initial: initial, stateInitial: sceneID.wrappedValue)
         ))
-    }
-
-    static func makeSceneHost(
-        sceneSample: WindowRestoreCoordinator.SceneSample, windowStatesManager: WindowStatesManager? = nil,
-        defersMinimizedAgentDetail: Bool = AppLaunchConfiguration.current.defersMinimizedAgentDetail
-    ) -> MainWindowSceneHost {
-        MainWindowSceneHost(
-            sceneSample: sceneSample, windowStatesManager: windowStatesManager,
-            defersMinimizedAgentDetail: defersMinimizedAgentDetail
-        )
     }
 
     var body: some View {
         ZStack {
             if let state = host.presented {
                 PresentedWindow(windowState: state)
-                    .agentDetailPresentation(in: host)
             } else if host.sceneBlocked {
                 VStack {
                     Text("This window could not be matched to a saved workspace.")
                     Button("Use as New Window") { host.reconcileScene(adopt: true) }
                 }
+            } else if host.sceneReady {
+                // Minimized since launch: drawn when first shown.
+                Color.clear
             } else {
                 ProgressView("Restoring window…")
             }
@@ -129,13 +121,6 @@ struct WindowContentView: View {
 
         windowStatesManager.unregisterWindowState(windowState)
         Task { await windowState.tearDown() }
-    }
-}
-
-extension View {
-    @MainActor
-    func agentDetailPresentation(in host: MainWindowSceneHost) -> some View {
-        environment(\.isAgentDetailDeferred, host.isAgentDetailDeferred)
     }
 }
 

@@ -241,11 +241,7 @@ struct MCPSettingsView: View {
             HStack(spacing: 10) {
                 Button("Status Dashboard") {
                     closeAction?()
-                    NotificationCenter.default.post(
-                        name: .showMCPStatusWindow,
-                        object: nil,
-                        userInfo: ["windowID": windowID]
-                    )
+                    MCPBackgroundModeCoordinator.shared.showConnectionsDashboard(windowID: windowID)
                 }
                 .buttonStyle(CustomButtonStyle())
 
