@@ -1895,7 +1895,8 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
             queuedTurn: .init(displayText: "third", tags: [], workflow: nil, workflowGeneration: 0)
         )]
         let target = await host.scope.persistence.composition?.readWorkspace(withID: f.endpoint.workspaceID)
-        let workspace = try AgentSessionWorkspaceDescriptor(XCTUnwrap(target))
+        let found = try XCTUnwrap(target)
+        let workspace = AgentSessionWorkspaceDescriptor(found)
 
         let result = await AgentSessionHostDrainRuntime.shutdown([host.beginFinalShutdown()])
         XCTAssertEqual(result, [.released])
