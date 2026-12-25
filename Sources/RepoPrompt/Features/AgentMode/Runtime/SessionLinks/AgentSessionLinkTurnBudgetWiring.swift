@@ -158,14 +158,17 @@ enum AgentSessionLinkTurnBudgetWiring {
 
     /// Captures an immutable payment/policy guard for direct transactions whose async startup or
     /// provider delivery may outlive the outer bridge `await`:
-    /// - If `dispatchID` already paid, it stays permitted permanently (even after `unregister`).
+    /// - If `dispatchID` already paid, it stays permitted (even after `unregister`).
     /// - If it was unpaid (admitted while `automaticLinkTurnLimit == 0`), it remains permitted
     ///   ONLY while the effective limit stays `0`.
+    /// - Either way, removing the link ends it. A closed window or a workspace switch does not: a
+    ///   steer already reported as queued still goes out.
     static func immutableDirectReleaseGuard(dispatchID: String?) -> @Sendable () -> Bool {
         let wasPaid = dispatchID.map { paidDirectTransactionIDs.contains($0) } ?? false
-        if wasPaid { return { true } }
+        let linkProof = dispatchID.flatMap { linkProofs[$0] }
         return {
-            MainActor.assumeIsolated {
+            guard linkProof?.linkWasRemoved != true else { return false }
+            return wasPaid || MainActor.assumeIsolated {
                 AgentSessionLinkRuntimeBridge.shared.turnBudget.effectiveLimit() == 0
             }
         }
