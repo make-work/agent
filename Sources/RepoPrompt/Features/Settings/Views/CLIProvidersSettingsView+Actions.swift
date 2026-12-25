@@ -215,7 +215,6 @@ extension CLIProvidersSettingsView {
     }
 
     func signOutFromClaudeCode() {
-        Task { await SettingsProviderRuntimeAccess.current?.invalidateClaudeQuota() }
         viewModel.isClaudeCodeConnected = false
         viewModel.claudeCodeError = nil
         UserDefaults.standard.set(false, forKey: "ClaudeCodeConnected")
