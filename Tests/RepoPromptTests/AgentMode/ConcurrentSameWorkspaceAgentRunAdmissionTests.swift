@@ -1705,7 +1705,7 @@ import XCTest
             report(switch95 <= 100, "chat switch within 100 ms, p95", "\(text(switch95)) ms, \(switchMS.count) switches")
             report(stalls == 0, "no stall of 50 ms or more", "\(Int(stalls)) stalls, longest \(text(longest)) ms")
             report(nil, "save time within 10% of baseline", "median \(text(percentile(saveMS, 0.5))) ms, p95 \(text(percentile(saveMS, 0.95))) ms, no baseline yet")
-            report(nil, "throughput within 10% of baseline", "\(text(turnsPerSecond)) chat turns a second, no baseline yet")
+            report(nil, "throughput within 10% of baseline", "\(text(turnsPerSecond)) chat turns a second with starts spread over 5 seconds, no baseline yet")
             report(nil, "total CPU 25% below build 71", "\(text(cpu)) ms a run, needs the installed app")
             report(nil, "memory growth under 200 MB from minute 30 to 90", "needs the installed app")
             report(nil, "memory under 4 GB after an hour", "\(Int(rounds[4]["footprint_mb"] ?? 0)) MB now, needs the installed app")
@@ -1753,6 +1753,7 @@ import XCTest
             let windows = try await openLoadWindows(fixture: fixture, git: git)
             setupLimit.cancel()
             print("MAIN_THREAD_READY pid=\(getpid())")
+            print("MAIN_THREAD_LOAD chat starts are spread over 5 seconds; do not compare with runs where all chats started together")
             return windows
         }
 
@@ -1863,12 +1864,14 @@ import XCTest
         }
 
         /// The first `savingChats` chats each pause once, at staggered turns, for longer than the app's one-second save delay.
-        /// Every chat also saves after five seconds without a pause, and once more when it ends.
+        /// Every chat also saves after five seconds without a pause, and once more when it ends. The chats start one after
+        /// another over five seconds, as chats in use do, so that these saves do not all fall together.
         /// Change `savingChats` if saving takes a clearly different share of the main thread than in recordings of the app.
         private func replayLoad(_ windows: some Sequence<LoadWindow>, isWarmup: Bool, savingChats: Int = 19) async {
             await withTaskGroup(of: Void.self) { group in
                 for (index, load) in windows.enumerated() {
                     group.addTask { @MainActor in
+                        if !isWarmup { try? await Task.sleep(for: .milliseconds(index * 5000 / 38)) }
                         for turn in 0 ..< 10 {
                             await load.tools.appendNextBatch(on: load.tabID, isWarmup: isWarmup)
                             await load.answers.appendNextBatch(on: load.tabID, isWarmup: isWarmup)
@@ -1988,7 +1991,7 @@ import XCTest
             let sampler = Process()
             if let sampleReport {
                 sampler.executableURL = URL(fileURLWithPath: "/usr/bin/sample")
-                sampler.arguments = [String(getpid()), "8", "10", "-file", sampleReport.path]
+                sampler.arguments = [String(getpid()), "13", "10", "-file", sampleReport.path]
                 try sampler.run()
             }
             loadTimings = LoadTimings()
@@ -2000,7 +2003,7 @@ import XCTest
             recorder.start()
             let user = usesFirstWindow ? Task { try await useFirstWindow(windows[0], window: shown[0].window) } : nil
             if mode == .withoutEvents {
-                try await Task.sleep(for: .seconds(10))
+                try await Task.sleep(for: .seconds(15)) // About as long as a replay.
             } else {
                 await replayLoad(streaming, isWarmup: false)
             }
