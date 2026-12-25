@@ -642,23 +642,28 @@ final class WorkspaceCatalogStoreTests: XCTestCase {
             XCTAssertTrue(windows[1].workspaceFileContextStore === store)
             let roots = await store.rootRecords(forRootFolderPaths: [repo.path])
             let root = try XCTUnwrap(roots.first)
-            let foundRecord = await store.file(rootID: root.id, relativePath: "Ranges.swift")
-            let record = try XCTUnwrap(foundRecord)
-            _ = try await store.interactiveReadSnapshot(for: record)
-
-            try await store.editFile(rootID: root.id, relativePath: "Ranges.swift", newContent: "added\n" + original)
+            // Each window keeps its own copy of the old text, so each of them can move the ranges.
+            for window in windows {
+                let shownFile = try XCTUnwrap(window.workspaceFilesViewModel.findFileByFullPath(file.path))
+                let text = await shownFile.latestContent
+                XCTAssertEqual(text, original)
+            }
 
             let identity = WorkspaceSelectionIdentity(workspaceID: workspace.id, tabID: tab.id)
-            for window in windows {
-                let fence = await window.workspaceFilesViewModel.waitForPendingSliceRebasesAndCaptureFence(
-                    affectingCandidatePaths: [file.path]
-                )
-                XCTAssertTrue(fence.unresolvedCandidatePaths.isEmpty)
-            }
-            for window in windows {
-                let ranges = window.workspaceManager.composeTab(for: identity)?.selection.slices.values.first
-                XCTAssertEqual(ranges?.map(\.start), [6])
-                XCTAssertEqual(ranges?.map(\.end), [7])
+            for added in 1 ... 2 {
+                let text = String(repeating: "added\n", count: added) + original
+                try await store.editFile(rootID: root.id, relativePath: "Ranges.swift", newContent: text)
+                for window in windows {
+                    let fence = await window.workspaceFilesViewModel.waitForPendingSliceRebasesAndCaptureFence(
+                        affectingCandidatePaths: [file.path]
+                    )
+                    XCTAssertTrue(fence.unresolvedCandidatePaths.isEmpty)
+                }
+                for window in windows {
+                    let ranges = window.workspaceManager.composeTab(for: identity)?.selection.slices.values.first
+                    XCTAssertEqual(ranges?.map(\.start), [5 + added])
+                    XCTAssertEqual(ranges?.map(\.end), [6 + added])
+                }
             }
             for window in windows {
                 await window.domainWorkspacePresentationBridgeForTesting?.stopAndJoinForTesting()
