@@ -488,4 +488,11 @@ final class AgentsMapLiveStateProjectionTests: XCTestCase {
         let flushedAfterFreeze = await projection.flushNow()
         XCTAssertFalse(flushedAfterFreeze)
     }
+
+    func testLiveStateProjectionAndDirectSendShareProcessAppEpoch() {
+        let projection = AgentsMapLiveStateProjection(registerAsActive: false, captureSnapshot: { nil })
+        let service = AppDomainRuntimeComposition.makeAgentsMapDirectSendService()
+        XCTAssertEqual(projection.appEpoch, AppDomainRuntimeComposition.appEpoch)
+        XCTAssertEqual(service.epoch, AppDomainRuntimeComposition.appEpoch)
+    }
 }

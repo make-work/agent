@@ -173,7 +173,7 @@ actor AgentsMapLiveStateProjection {
 
     init(
         fileURL: URL = AgentsMapLiveStateProjection.defaultFileURL,
-        appEpoch: UUID = UUID(),
+        appEpoch: UUID = AppDomainRuntimeComposition.appEpoch,
         pid: Int32 = ProcessInfo.processInfo.processIdentifier,
         debounceNanoseconds: UInt64 = AgentsMapLiveStateProjection.defaultDebounceNanoseconds,
         profileLocations: AppProfileLocations = .current,

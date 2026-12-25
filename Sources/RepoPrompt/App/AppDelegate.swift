@@ -260,7 +260,9 @@ class AppDelegate: NSObject, ObservableObject, NSApplicationDelegate {
         optionalFeatures.start()
         if !launchConfiguration.suppressesNonessentialLaunchSideEffects {
             let manager = WindowStatesManager.shared
-            let liveStateProjection = AgentsMapLiveStateProjection { [weak manager] in
+            let liveStateProjection = AgentsMapLiveStateProjection(
+                appEpoch: AppDomainRuntimeComposition.appEpoch
+            ) { [weak manager] in
                 await manager?.captureAgentsMapLiveStateContent()
             }
             agentsMapLiveStateProjection = liveStateProjection

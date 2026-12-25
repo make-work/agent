@@ -33,11 +33,13 @@ private enum AppDomainRuntimeMetrics {
 /// Read providers and protected mutations remain app-owned until later milestones.
 final class AppDomainRuntimeComposition: Sendable {
     static let shared = AppDomainRuntimeComposition()
+    static let appEpoch = UUID()
 
     static func makeAgentsMapDirectSendService(
+        epoch: UUID = appEpoch,
         connection: AgentsMapConnection = .shared
     ) -> AgentsMapDirectSendService {
-        AgentsMapDirectSendService(connection: connection, backend: AgentsMapDirectSendRoutingBackend())
+        AgentsMapDirectSendService(epoch: epoch, connection: connection, backend: AgentsMapDirectSendRoutingBackend())
     }
 
     private static let legacyRuntimeDefaultKeys = [
