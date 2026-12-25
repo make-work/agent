@@ -916,7 +916,7 @@ extension WindowStatesManager: AgentSessionLinkEndpointHost, PreparedAgentSessio
         let publishers = [
             session.$runState.map { _ in () }.eraseToAnyPublisher(),
             session.$items.map { _ in () }
-                .throttle(for: .seconds(1), scheduler: DispatchQueue.main, latest: true).eraseToAnyPublisher(),
+                .throttle(for: .seconds(1), scheduler: DispatchQueue.global(), latest: true).eraseToAnyPublisher(),
             session.monitorObservationSignal.eraseToAnyPublisher()
         ] + session.interactionStatePublishers(includeHookGate: false) + (census.map { [$0] } ?? [])
         let cancellable = Publishers.MergeMany(publishers).receive(on: DispatchQueue.main).sink { _ in
