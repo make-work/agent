@@ -174,6 +174,33 @@ package extension AgentTabSession {
         set { composerState.pendingInitialStartLocation = newValue }
     }
 
+    func takeQueuedComposerInstruction(_ id: UUID) -> AgentRunPendingInstruction? {
+        guard let index = pendingInstructions.firstIndex(where: { $0.queuedTurn?.id == id }),
+              pendingInstructions[index].stopFence?.binding == persistentSessionBindingIdentity else { return nil }
+        return pendingInstructions.remove(at: index)
+    }
+
+    func beginQueuedComposerDispatch(_ instruction: AgentRunPendingInstruction) -> Bool {
+        guard let id = instruction.queuedTurn?.id,
+              let index = pendingInstructions.firstIndex(where: { $0.queuedTurn?.id == id }),
+              instruction.stopFence?.permitsStart(of: self) == true else { return false }
+        // Keep the saved copy until the message has its row or returns to the editor.
+        composerState.dispatching.append(instruction)
+        pendingInstructions.remove(at: index)
+        return true
+    }
+
+    func requeueComposerDispatch(_ instruction: AgentRunPendingInstruction, id: UUID) {
+        composerState.endDispatch(id)
+        let firstQueued = pendingInstructions.firstIndex { $0.queuedTurn != nil }
+        pendingInstructions.insert(instruction, at: firstQueued ?? pendingInstructions.endIndex)
+    }
+
+    func finishQueuedComposerDispatch(_ id: UUID, holdWaiting: () -> Bool) {
+        composerState.endDispatch(id)
+        if holdWaiting() { holdWaitingMessages() }
+    }
+
     var composerSubmissionToken: UUID {
         get { composerState.composerSubmissionToken }
         set { composerState.composerSubmissionToken = newValue }

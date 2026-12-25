@@ -78,7 +78,7 @@ extension AgentModeViewModel {
     }
 
     private func publishQueueChange(_ session: TabSession) {
-        session.isDirty = true
+        draftRuntime.markComposerQueueChanged(session)
         updateBindingsFromSession(session)
         persistenceRuntime.scheduleSave(for: session.tabID)
         requestUIRefresh(tabID: session.tabID, urgent: true)
@@ -116,6 +116,7 @@ extension AgentModeViewModel {
         }
 
         let rawDraft = rawDraftSnapshot ?? draftRuntime.text(for: tabID)
+        let acceptedVersion = draftRuntime.composerTextVersion(for: tabID)
         let trimmedText = rawDraft.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedText.isEmpty || !files.isEmpty || !taggedFiles.isEmpty || session.selectedWorkflow != nil else {
             return .notEligible
@@ -153,26 +154,12 @@ extension AgentModeViewModel {
             displayText: trimmedText, attachments: files, tags: taggedFiles, workflow: activeWorkflow,
             workflowGeneration: workflowGeneration, delivery: delivery
         )
-        let firstAfterTurn = isReturn ? session.pendingInstructions.firstIndex { $0.queuedTurn?.delivery == .afterTurn } : nil
         let instruction = AgentRunPendingInstruction(
             providerText: composedBaseText, localDraftText: rawDraft, stopFence: AgentRunStartStopFence(session: session),
             skipsSlashExpansion: activeWorkflow != nil, queuedTurn: turn
         )
-        session.pendingInstructions.insert(instruction, at: firstAfterTurn ?? session.pendingInstructions.endIndex)
-        draftRuntime.keepCopy(.init(instruction), for: session)
-        session.composerState.recoveredQueue.removeAll()
-        session.noteAcceptedTaskInput()
-        let fileIDs = Set(files.map(\.id))
-        let tagIDs = Set(taggedFiles.map(\.id))
-        session.pendingFileAttachments.removeAll { fileIDs.contains($0.id) }
-        session.pendingTaggedFileAttachments.removeAll { tagIDs.contains($0.id) }
-        if session.userWorkflowSelectionMutationGeneration == workflowGeneration {
-            session.selectedWorkflow = nil
-            if currentTabID == tabID { selectedWorkflow = nil }
-        }
-        if sessions[tabID] === session, session.draftText.utf8.elementsEqual(rawDraft.utf8) {
-            storeDraftText(for: tabID, "")
-        }
+        let clearedWorkflow = draftRuntime.enqueueComposerInstruction(instruction, for: session, acceptedVersion: acceptedVersion)
+        if clearedWorkflow, currentTabID == tabID { selectedWorkflow = session.selectedWorkflow }
         publishQueueChange(session)
         if let workspaceID = persistenceRuntime.composition?.workspaceID {
             // The chat's file is where this message belongs, so it must not wait for a pause.
@@ -205,19 +192,7 @@ extension AgentModeViewModel {
     @discardableResult
     func cancelQueuedComposerMessage(tabID: UUID, id: UUID) -> Bool {
         guard let session = sessions[tabID], canEditQueue(session),
-              let index = session.pendingInstructions.firstIndex(where: { $0.queuedTurn?.id == id }),
-              session.pendingInstructions[index].stopFence?.binding == session.persistentSessionBindingIdentity,
-              let turn = session.pendingInstructions[index].queuedTurn else { return false }
-        let instruction = session.pendingInstructions.remove(at: index)
-        draftRuntime.restoreRejectedSubmission(
-            session: session, draftText: turn.restorationText(for: session, draft: instruction.localDraftText ?? ""), attachments: turn.attachments, taggedFiles: turn.tags,
-            workflow: turn.workflow, workflowMutationGeneration: turn.workflowGeneration, message: "Returned queued message to the composer"
-        )
-        if !turn.attachments.isEmpty, sessions[tabID] === session,
-           instruction.stopFence?.binding == session.persistentSessionBindingIdentity
-        {
-            AgentSessionDraftRuntime.preserveQueuedEditor(session)
-        }
+              draftRuntime.cancelQueuedComposerInstruction(id, for: session) else { return false }
         if currentTabID == tabID { selectedWorkflow = session.selectedWorkflow }
         publishQueueChange(session)
         return true
@@ -240,13 +215,10 @@ extension AgentModeViewModel {
         guard case let .claimed(claim) = claimComposerSubmitAttempt(attempt, requireActiveTabOwnership: false) else {
             return .blocked(message: "Another submission is already in progress.")
         }
-        guard let index = session.pendingInstructions.firstIndex(where: { $0.queuedTurn?.id == id }) else {
+        guard session.beginQueuedComposerDispatch(instruction) else {
             releaseComposerSubmitClaim(claim)
             return .blocked(message: Self.staleComposerSubmitTargetMessage)
         }
-        // The claim owns the text. This keeps the message saved until it has its row or is returned.
-        session.composerState.dispatching.append(instruction)
-        session.pendingInstructions.remove(at: index)
         claim.cancellation.oweDraftRestoration(turn.restorationText(for: session, draft: raw))
 
         @MainActor func bindingIsCurrent() -> Bool {
@@ -264,21 +236,21 @@ extension AgentModeViewModel {
             // A run that is ending has already taken its next message, so this one returns to the composer.
             guard session.runState.isActive, !session.terminalCommitInProgress else { return false }
             _ = claim.cancellation.takeOwedDraftForRecovery()
-            session.composerState.endDispatch(id)
-            let firstQueued = session.pendingInstructions.firstIndex { $0.queuedTurn != nil }
-            session.pendingInstructions.insert(instruction, at: firstQueued ?? session.pendingInstructions.endIndex)
+            session.requeueComposerDispatch(instruction, id: id)
             returnedToQueue = true
             return false
         }
         @MainActor func finish(_ result: UserTurnSubmissionResult) {
-            session.composerState.endDispatch(id)
+            // Releasing the claim schedules the next check, so hold the messages behind a refusal first.
+            session.finishQueuedComposerDispatch(id) {
+                if case .blocked = result { return !returnedToQueue && bindingIsCurrent() }
+                return false
+            }
             if returnedToQueue {
                 releaseComposerSubmitClaim(claim)
                 if bindingIsCurrent() { publishQueueChange(session) }
                 return
             }
-            // Releasing the claim schedules the next check, so hold the messages behind a refusal first.
-            if case .blocked = result, bindingIsCurrent() { session.holdWaitingMessages() }
             releaseComposerSubmitClaim(claim)
             guard bindingIsCurrent() else { return }
             if case .blocked = result, !draftRuntime.recoverRetiringTurn(instruction, for: session) {
