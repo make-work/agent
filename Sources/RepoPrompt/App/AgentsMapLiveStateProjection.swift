@@ -73,6 +73,8 @@ actor AgentsMapLiveStateProjection {
         let runState: String
         let hasPendingInteraction: Bool
         let pendingKind: String?
+        let pendingInteractionID: String?
+        let activeTurnID: String?
         let currentStep: String?
         let contextUsed: Int?
         let contextLimit: Int?
@@ -89,6 +91,8 @@ actor AgentsMapLiveStateProjection {
             case runState = "run_state"
             case hasPendingInteraction = "has_pending_interaction"
             case pendingKind = "pending_kind"
+            case pendingInteractionID = "pending_interaction_id"
+            case activeTurnID = "active_turn_id"
             case currentStep = "current_step"
             case contextUsed = "context_used"
             case contextLimit = "context_limit"
@@ -107,6 +111,8 @@ actor AgentsMapLiveStateProjection {
             try container.encode(runState, forKey: .runState)
             try container.encode(hasPendingInteraction, forKey: .hasPendingInteraction)
             try container.encode(pendingKind, forKey: .pendingKind)
+            try container.encode(pendingInteractionID, forKey: .pendingInteractionID)
+            try container.encode(activeTurnID, forKey: .activeTurnID)
             try container.encode(currentStep, forKey: .currentStep)
             try container.encode(contextUsed, forKey: .contextUsed)
             try container.encode(contextLimit, forKey: .contextLimit)
@@ -374,6 +380,9 @@ extension WindowStatesManager {
         agentRuntimeStore.writerRunStateChanges
             .sink { _ in notify() }
             .store(in: &cancellables)
+        agentRuntimeStore.writerLiveStateChanges
+            .sink { _ in notify() }
+            .store(in: &cancellables)
         let center = NotificationCenter.default
         for name in [
             Notification.Name.windowCountDidChange,
@@ -510,6 +519,10 @@ extension WindowStatesManager {
             || session.runState == .waitingForQuestion
             || session.runState == .waitingForUser
 
+        let pendingInteractionID = AgentsMapDirectSendRouting.pendingInteractionID(for: session)?.uuidString
+        let activeTurnID: String? = session.runState.isActive
+            ? AgentsMapDirectSendRouting.currentTurnRequestID(for: session)?.uuidString
+            : nil
         let currentStep: String? = session.runState.isActive
             ? AgentsMapLiveStateProjection.sanitizeCurrentStep(session.runningStatusText)
             : nil
@@ -527,6 +540,8 @@ extension WindowStatesManager {
             runState: session.runState.rawValue,
             hasPendingInteraction: hasPendingInteraction,
             pendingKind: pendingKind,
+            pendingInteractionID: pendingInteractionID,
+            activeTurnID: activeTurnID,
             currentStep: currentStep,
             contextUsed: contextUsed,
             contextLimit: contextLimit,

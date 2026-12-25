@@ -846,6 +846,7 @@ package extension AgentTabSession {
             if newItem.kind == .user {
                 hasSentFirstMessage = true
                 lastUserMessageAt = newItem.timestamp
+                writerLiveStateDidChange?()
             }
             lastActivityAt = Date()
             isDirty = true
@@ -862,6 +863,7 @@ package extension AgentTabSession {
         if newItem.kind == .user {
             hasSentFirstMessage = true
             lastUserMessageAt = newItem.timestamp
+            writerLiveStateDidChange?()
         }
         lastActivityAt = Date()
         isDirty = true

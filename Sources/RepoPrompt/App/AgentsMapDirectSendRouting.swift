@@ -420,8 +420,22 @@ enum AgentsMapDirectSendRouting {
 
     // MARK: - Pending interaction projection & safety boundary
 
-    private static func currentTurnRequestID(for session: AgentTabSession) -> UUID? {
+    static func currentTurnRequestID(for session: AgentTabSession) -> UUID? {
         session.items.last(where: { $0.kind == .user })?.id ?? session.transcript.turns.last?.request?.id
+    }
+
+    /// Opaque UUID of the active pending interaction in the exact priority order of
+    /// `pendingInteraction(for:scope:)` / `mcpPendingInteraction(for:)`, without reading prompt text.
+    static func pendingInteractionID(for session: AgentTabSession) -> UUID? {
+        if let review = session.pendingApplyEditsReview { return review.id }
+        if let request = session.pendingCodexHookReview { return request.id }
+        if let review = session.pendingWorktreeMergeReview { return review.id }
+        if let approval = session.pendingApproval { return approval.id }
+        if let request = session.pendingPermissionsRequest { return request.id }
+        if let request = session.pendingMCPElicitationRequest { return request.id }
+        if let request = session.pendingUserInputRequest { return request.id }
+        if let pendingAsk = session.pendingAskUser { return pendingAsk.interaction.id }
+        return nil
     }
 
     private static func hasManualApprovalBlocker(on session: AgentTabSession) -> Bool {

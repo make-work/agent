@@ -329,6 +329,7 @@ package final class AgentTabSession: ClaudeCoordinatorSession {
     package var commandFactsByItemID: [UUID: AgentCommandItemFacts] = [:]
     package var onSourceItemsChanged: SourceItemsChangeCallback?
     var writerRunStateDidChange: VoidCallback?
+    var writerLiveStateDidChange: VoidCallback?
     var checkoutDidChange: VoidCallback?
     var withdrawStartupCatalog: VoidCallback?
     package var onRunStateChanged: SessionCallback?
@@ -618,6 +619,7 @@ package final class AgentTabSession: ClaudeCoordinatorSession {
             interactionStateDidChangeSignal.send(())
             stateChangeSignal.send(())
             noteMonitorObservationInputsChanged()
+            writerLiveStateDidChange?()
         }
     }
 
@@ -626,6 +628,7 @@ package final class AgentTabSession: ClaudeCoordinatorSession {
             interactionStateDidChangeSignal.send(())
             stateChangeSignal.send(())
             noteMonitorObservationInputsChanged()
+            writerLiveStateDidChange?()
         }
     }
 
@@ -634,6 +637,7 @@ package final class AgentTabSession: ClaudeCoordinatorSession {
             interactionStateDidChangeSignal.send(())
             stateChangeSignal.send(())
             noteMonitorObservationInputsChanged()
+            writerLiveStateDidChange?()
         }
     }
 
@@ -644,6 +648,7 @@ package final class AgentTabSession: ClaudeCoordinatorSession {
             interactionStateDidChangeSignal.send(())
             stateChangeSignal.send(())
             noteMonitorObservationInputsChanged()
+            writerLiveStateDidChange?()
         }
     }
 
@@ -733,6 +738,7 @@ package final class AgentTabSession: ClaudeCoordinatorSession {
             hookGateStateDidChangeSignal.send(())
             stateChangeSignal.send(())
             noteMonitorObservationInputsChanged()
+            writerLiveStateDidChange?()
         }
     }
 
@@ -758,6 +764,7 @@ package final class AgentTabSession: ClaudeCoordinatorSession {
             interactionStateDidChangeSignal.send(())
             stateChangeSignal.send(())
             noteMonitorObservationInputsChanged()
+            writerLiveStateDidChange?()
         }
     }
 
@@ -766,6 +773,7 @@ package final class AgentTabSession: ClaudeCoordinatorSession {
             interactionStateDidChangeSignal.send(())
             stateChangeSignal.send(())
             noteMonitorObservationInputsChanged()
+            writerLiveStateDidChange?()
         }
     }
 
@@ -774,6 +782,7 @@ package final class AgentTabSession: ClaudeCoordinatorSession {
             interactionStateDidChangeSignal.send(())
             stateChangeSignal.send(())
             noteMonitorObservationInputsChanged()
+            writerLiveStateDidChange?()
         }
     }
 
@@ -782,6 +791,7 @@ package final class AgentTabSession: ClaudeCoordinatorSession {
             interactionStateDidChangeSignal.send(())
             stateChangeSignal.send(())
             noteMonitorObservationInputsChanged()
+            writerLiveStateDidChange?()
         }
     }
 
