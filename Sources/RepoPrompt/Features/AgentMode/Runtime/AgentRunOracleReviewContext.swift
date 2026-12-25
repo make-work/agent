@@ -72,7 +72,6 @@ enum AgentRunOracleReviewSelectionIdentity {
     static func normalizedSourceSelectionIdentities(_ selection: StoredSelection) -> [String] {
         normalizedIdentities(
             selection.selectedPaths
-                + selection.manualCodemapPaths
                 + Array(selection.slices.keys)
         )
     }

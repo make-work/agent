@@ -445,7 +445,7 @@ extension WorkspaceFileContextStore {
             codemapPathQuiescenceWaitersByRootEpoch[rootEpoch]?.count ?? 0
         }
 
-        func codemapPathFenceCountForTesting(rootID: UUID, relativePath: String) -> Int {
+        func pathMutationTokenCountForTesting(rootID: UUID, relativePath: String) -> Int {
             let path = StandardizedPath.relative(relativePath)
             return codemapPathFenceTokensByID.values.count { token in
                 token.rootEpoch.rootID == rootID && token.standardizedRelativePaths.contains(path)

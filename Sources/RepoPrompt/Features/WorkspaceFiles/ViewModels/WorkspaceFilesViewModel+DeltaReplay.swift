@@ -1463,10 +1463,6 @@ extension WorkspaceFilesViewModel {
             autoCodemapFileIDs.subtract(fileIDs)
             removeAutoCodemapFiles { fileIDs.contains($0.id) }
         }
-        if !fileIDs.isDisjoint(with: manualCodemapFileIDs) {
-            manualCodemapFileIDs.subtract(fileIDs)
-            removeManualCodemapFiles { fileIDs.contains($0.id) }
-        }
         for file in uniqueFiles {
             if removeSelectionSlices(forFileID: file.id) != nil {
                 shouldRebuildSelectionSliceSnapshot = true

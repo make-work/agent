@@ -236,24 +236,8 @@ final class MCPPromptContextToolProvider {
         let resolved = try await (dependencies.context.requirePromptVM()).resolvePromptContext()
         let effectiveTokens = try await (dependencies.context.requirePromptVM()).calculateTokensForChatContext()
         let fullFilesTokens = try await (dependencies.context.requirePromptVM()).tokenCountingViewModel.totalTokenCountFilesOnly
-        let includesCodemaps = resolved.codeMapUsage != .none
         let includesGitDiff = resolved.gitInclusion != .none
         let hasStoredPrompts = resolved.storedPromptIds?.isEmpty == false
-        let codeMapFileCount = try includesCodemaps ? await (dependencies.context.requirePromptVM()).codeMapFileCount : nil
-        let codeMapTokens = try includesCodemaps ? await (dependencies.context.requirePromptVM()).codeMapTokenCount : nil
-        let codeMapFiles: [String]? = try await {
-            guard includesCodemaps else { return nil }
-            let collections = try await dependencies.prompt.selectionCollectionsForCurrentTabContext()
-            let roots = try await (dependencies.context.requirePromptVM()).workspaceFileContextStore.rootRefs(scope: .visibleWorkspace)
-            let display = try (dependencies.context.requirePromptVM()).filePathDisplayOption
-            return collections.codemap.map { entry in
-                if display == .full {
-                    return entry.file.fullPath
-                }
-                guard let root = roots.first(where: { $0.id == entry.file.rootID }) else { return entry.file.relativePath }
-                return ClientPathFormatter.displayPath(root: root, relativePath: entry.file.standardizedRelativePath, visibleRoots: roots)
-            }
-        }()
         let envelope = ToolResultDTOs.PromptToolEnvelope.forPrompt(ToolResultDTOs.PromptReply(
             prompt: prompt,
             lines: lines,
@@ -262,19 +246,19 @@ final class MCPPromptContextToolProvider {
             chatMode: chatPreset.mode.rawValue,
             includesFiles: resolved.includeFiles,
             includesFileTree: resolved.rendersFileTree,
-            includesCodemaps: includesCodemaps,
+            includesCodemaps: nil,
             includesGitDiff: includesGitDiff,
             includesUserPrompt: resolved.includeUserPrompt,
             includesMetaPrompts: resolved.includeMetaPrompts,
             includesStoredPrompts: hasStoredPrompts,
             fileTreeMode: resolved.effectiveFileTreeMode.rawValue,
-            codeMapUsage: resolved.codeMapUsage.rawValue,
+            codeMapUsage: nil,
             gitInclusion: resolved.gitInclusion.rawValue,
             effectiveTokens: effectiveTokens,
             fullFilesTokens: fullFilesTokens,
-            codeMapFileCount: codeMapFileCount,
-            codeMapTokens: codeMapTokens,
-            codeMapFiles: codeMapFiles
+            codeMapFileCount: nil,
+            codeMapTokens: nil,
+            codeMapFiles: nil
         ), op: op)
         return try Value(envelope)
     }

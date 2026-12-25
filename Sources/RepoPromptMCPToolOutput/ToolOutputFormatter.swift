@@ -41,7 +41,6 @@ package enum ToolOutputFormatter {
     }
 
     package enum WorktreeScopeOperation {
-        case codeStructure
         case fileTree
         case search
         case readFile
@@ -54,8 +53,6 @@ package enum ToolOutputFormatter {
     ) -> [String] {
         guard let scope, !scope.rootMappings.isEmpty else { return [] }
         let scopeDescription = switch operation {
-        case .codeStructure:
-            "codemap scans use that bound checkout"
         case .fileTree:
             "filesystem reads use that bound checkout"
         case .search:
@@ -977,8 +974,6 @@ package extension ToolOutputFormatter {
             return formatSearch(value: result)
         case "get_file_tree":
             return formatFileTree(value: result)
-        case "get_code_structure":
-            return formatCodeStructure(value: result)
         case "list_models":
             return formatListModels(value: result)
         case "file_actions":

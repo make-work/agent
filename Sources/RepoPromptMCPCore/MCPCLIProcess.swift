@@ -3064,7 +3064,7 @@ func printUsage() {
           select set src/                              Replace selection with src/
           select add lib/utils.ts                      Add file to selection
           select add file.swift:10-50                  Add lines 10-50 only (slice)
-          manage_selection op=set paths=["src/"] mode=codemap_only
+          manage_selection op=set paths=["src/"] mode=full
 
         context_builder (builder) - Auto-build selection, optionally generate response
           builder "find authentication code"           Build context only (sets selection)
@@ -3101,15 +3101,10 @@ func printUsage() {
           tree src/                                    Tree from specific path
           get_file_tree type=files mode=selected       Show only selected files
 
-        get_code_structure (structure, map) - Traverse root-local code graphs
-          structure                                   Current selection, seed nodes only
-          structure src/auth/ --expand uses --depth 2  Traverse referenced definitions
-          get_code_structure paths=["src/"] signatures=false size=large
-
         workspace_context (context) - Get workspace snapshot
           context                                      Default snapshot
           context --all                                Include everything
-          workspace_context include=["prompt","selection","code","tree"]
+          workspace_context include=["prompt","selection","tree"]
 
         prompt - CLI shorthand for canonical context tools
           prompt get                                   Show current prompt text
@@ -3123,7 +3118,7 @@ func printUsage() {
           app_settings op=set key=<k> value=<v>        Write; use JSON for fractions/null
           app_settings op=options key=<k> [agent=<a>]  Candidate values for keys that advertise options_available
           Operations: list, get, set, options
-          Groups: ui, prompt_packaging, editing, models, context_builder, mcp, code_maps
+          Groups: ui, prompt_packaging, editing, models, context_builder, mcp
 
         apply_edits - Find/replace in files (JSON args required)
           __RPCE_CLI__ -c apply_edits -j '{"path":"f.ts","search":"old","replace":"new"}'

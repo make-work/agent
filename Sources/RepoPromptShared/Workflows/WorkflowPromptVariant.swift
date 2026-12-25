@@ -26,7 +26,6 @@ public enum WorkflowPromptVariant: Sendable {
             |----------|-------------|
             | `get_file_tree` | `rpce-cli -e 'tree'` |
             | `file_search` | `rpce-cli -e 'search "pattern"'` |
-            | `get_code_structure` | `rpce-cli -e 'structure path/'` |
             | `read_file` | `rpce-cli -e 'read path/file.swift'` |
             | `manage_selection` | `rpce-cli -e 'select add path/'` |
             | `context_builder` | `rpce-cli -e 'builder "instructions" --response-type plan'` |

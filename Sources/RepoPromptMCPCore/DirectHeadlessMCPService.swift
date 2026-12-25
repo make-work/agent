@@ -38,8 +38,6 @@ package actor DirectHeadlessMCPService {
         "manage_selection.remove",
         "manage_selection.set",
         "manage_selection.clear",
-        "manage_selection.promote",
-        "manage_selection.demote",
         "prompt.set",
         "prompt.append",
         "prompt.clear",
@@ -47,7 +45,6 @@ package actor DirectHeadlessMCPService {
     ]
 
     static let oracleGroupChildAllowedToolNames: Set<String> = [
-        MCPWindowToolName.getCodeStructure,
         MCPWindowToolName.getFileTree,
         MCPWindowToolName.readFile,
         MCPWindowToolName.search,

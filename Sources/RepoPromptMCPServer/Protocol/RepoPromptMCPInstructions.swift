@@ -13,28 +13,23 @@ import Foundation
 /// Tailored per `MCPRunPurpose` so each connection only sees guidance for its available tools.
 package enum RepoPromptMCPInstructions {
     /// Returns instructions text appropriate for the given run purpose.
-    /// - Parameters:
-    ///   - purpose: Connection/run purpose used to tailor guidance.
-    ///   - codeMapsDisabled: When true, omit Code Map tools from instructions.
-    package static func text(for purpose: MCPRunPurpose = .unknown, codeMapsDisabled: Bool = false) -> String {
+    /// - Parameter purpose: Connection/run purpose used to tailor guidance.
+    package static func text(for purpose: MCPRunPurpose = .unknown) -> String {
         switch purpose {
         case .agentModeRun:
-            agentModeText(codeMapsDisabled: codeMapsDisabled)
+            agentModeText()
         case .discoverRun:
-            discoverText(codeMapsDisabled: codeMapsDisabled)
+            discoverText()
         case .unknown:
-            externalMCPText(codeMapsDisabled: codeMapsDisabled)
+            externalMCPText()
         }
     }
 
     // MARK: - Per-purpose instructions
 
     /// Full toolset with `ask_oracle`, no bind_context.
-    private static func agentModeText(codeMapsDisabled: Bool) -> String {
-        let alsoAvailable = codeMapsDisabled
-            ? "When advertised: file_actions (create/delete/move), git (status/diff/log/blame). Code Maps are globally disabled; use file_search and read_file for structure instead."
-            : "When advertised: get_code_structure (function/type signatures), file_actions (create/delete/move), git (status/diff/log/blame)."
-        return """
+    private static func agentModeText() -> String {
+        """
         RepoPrompt is a context workspace with battle-tested agent tools optimized for reliability and token efficiency.
 
         Use the tools and operations advertised on this connection. When available, prefer:
@@ -43,7 +38,7 @@ package enum RepoPromptMCPInstructions {
         - read_file instead of cat/head — supports line-range slicing (start_line + limit)
         - apply_edits instead of Edit — search/replace for targeted changes, rewrite mode for new/full-file rewrites, multi-edit transactions in one call
 
-        \(alsoAvailable)
+        When advertised: file_actions (create/delete/move), git (status/diff/log/blame).
 
         CONTEXT BUILDING: When available, context_builder is a heavy sub-agent that autonomously explores the codebase to build deep, curated context for a task. Ideal for going from task description to full implementation plan (response_type="plan"), code review ("review"), or deep Q&A ("question"). Its context is stateful — optionally continue with oracle calls using the returned chat_id.
 
@@ -56,11 +51,8 @@ package enum RepoPromptMCPInstructions {
     }
 
     /// Full toolset with `oracle_send` and bind_context for external MCP clients.
-    private static func externalMCPText(codeMapsDisabled: Bool) -> String {
-        let alsoAvailable = codeMapsDisabled
-            ? "Also available: file_actions (create/delete/move), git (status/diff/log/blame). Code Maps are globally disabled; use file_search and read_file for structure instead."
-            : "Also available: get_code_structure (function/type signatures), file_actions (create/delete/move), git (status/diff/log/blame)."
-        return """
+    private static func externalMCPText() -> String {
+        """
         RepoPrompt is a context workspace with battle-tested agent tools optimized for reliability and token efficiency.
 
         RECOMMENDED over built-in equivalents:
@@ -69,7 +61,7 @@ package enum RepoPromptMCPInstructions {
         - read_file instead of cat/head — supports line-range slicing (start_line + limit)
         - apply_edits instead of Edit — search/replace for targeted changes, rewrite mode for new/full-file rewrites, multi-edit transactions in one call
 
-        \(alsoAvailable)
+        Also available: file_actions (create/delete/move), git (status/diff/log/blame).
 
         CONTEXT BUILDING: context_builder is a heavy sub-agent that autonomously explores the codebase to build deep, curated context for a task. Ideal for going from task description to full implementation plan (response_type="plan"), code review ("review"), or deep Q&A ("question"). Its context is stateful — optionally continue with oracle calls using the returned chat_id.
 
@@ -84,18 +76,14 @@ package enum RepoPromptMCPInstructions {
     }
 
     /// Read-only tools — no editing, oracle, context_builder, or delegation.
-    private static func discoverText(codeMapsDisabled: Bool) -> String {
-        let codeStructureLine = codeMapsDisabled
-            ? "- Code Maps are globally disabled; use file_search and read_file for structure instead"
-            : "- get_code_structure — function/type signatures without full file content"
-        return """
+    private static func discoverText() -> String {
+        """
         RepoPrompt is a context workspace with battle-tested agent tools optimized for reliability and token efficiency.
 
         Available tools:
         - file_search — combines content, path, and regex search in one call across all workspace roots
         - get_file_tree — structured directory overview with depth/mode control
         - read_file — file contents with line-range slicing (start_line + limit)
-        \(codeStructureLine)
         - manage_selection — curate file context for the response
         - workspace_context — render the current selection as a snapshot
         - git — read-only git operations (status/diff/log/blame)

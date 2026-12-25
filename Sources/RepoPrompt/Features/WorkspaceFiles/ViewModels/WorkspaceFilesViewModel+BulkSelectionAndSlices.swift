@@ -976,8 +976,6 @@ extension WorkspaceFilesViewModel {
                             if !payload.file.isChecked {
                                 filesToSelect.insert(payload.file)
                             }
-                            // Clean transition from codemap → selected
-                            removeCodemapFile(payload.file)
                         }
                     }
                 }
@@ -1030,8 +1028,6 @@ extension WorkspaceFilesViewModel {
                         if !payload.file.isChecked {
                             filesToSelect.insert(payload.file)
                         }
-                        // Clean transition from codemap → selected
-                        removeCodemapFile(payload.file)
                     }
                 }
             }
@@ -1086,8 +1082,6 @@ extension WorkspaceFilesViewModel {
                             if !payload.file.isChecked {
                                 filesToSelect.insert(payload.file)
                             }
-                            // Clean transition from codemap → selected
-                            removeCodemapFile(payload.file)
                         }
                     }
                 }

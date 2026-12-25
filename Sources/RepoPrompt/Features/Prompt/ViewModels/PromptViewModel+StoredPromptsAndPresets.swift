@@ -201,7 +201,7 @@ extension PromptViewModel {
                         includeFilesInClipboard: true,
                         duplicateUserInstructionsAtTop: false,
                         onlyIncludeRootsWithSelectedFiles: true,
-                        codeMapsGloballyDisabled: false
+                        codeMapsGloballyDisabled: true
                     )
                 }
                 return TokenCountingViewModel.TokenCalculationSettings(

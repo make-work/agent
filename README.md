@@ -14,8 +14,8 @@ There is no verified Make Work download yet. See the
 **A free, open-source native macOS app and agent orchestrator for context engineering.**
 
 RepoPrompt CE helps coding agents understand your codebase before they act. It
-assembles focused, reviewable context from files, CodeMaps, repository
-structure, and Git diffs, then hands that context to AI tools and CLI agents.
+assembles focused, reviewable context from files, repository structure, and Git
+diffs, then hands that context to AI tools and CLI agents.
 
 RepoPrompt CE also builds an agent harness around its bundled MCP server.
 Connect MCP-compatible clients and CLI agents to search repositories, inspect
@@ -144,12 +144,11 @@ is unchanged and does not use the generated workspace.
 - **Context engineering**: Build dense, reviewable prompts with the files and
   repository details an AI model actually needs.
 - **Codebase orientation**: Combine file trees, selected file contents, line
-  slices, CodeMaps, and Git diffs.
+  slices, and Git diffs.
 - **Context Builder**: Let an agent explore the repository, identify relevant
   files, and curate context within a token budget. Long-running MCP calls expose
   [request-scoped progress](docs/mcp-progress.md) when the client supplies a
   progress token.
-- **Context Composer**: Review selected files and codemaps, configure prompt packaging and Git context, and copy a fresh model-ready prompt without leaving Agent Mode.
 - **Agent orchestration**: Run and coordinate CLI-backed coding agents from the
   native macOS app. See [`docs/worktrees.md`](docs/worktrees.md) for app-managed
   worktrees and `.worktreeinclude` local file copying.
@@ -176,7 +175,6 @@ third-party notices in
   checks, source placement, and contribution preflight
 - [`CONTRIBUTING.md`](CONTRIBUTING.md): contribution policy and pull request
   steps
-- [`docs/architecture/context-composer.md`](docs/architecture/context-composer.md): Context Composer architecture, invariants, and state ownership
 - [`docs/architecture/source-layout.md`](docs/architecture/source-layout.md):
   source ownership and placement rules
 - [`docs/architecture/provider-plugins.md`](docs/architecture/provider-plugins.md):

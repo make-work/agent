@@ -1567,8 +1567,7 @@ extension ClaudeAgentModeCoordinator {
     private func agentModeInstructionInjection(for session: AgentTabSession) -> String {
         SystemPromptService.agentModePrompt(
             agentKind: session.selectedAgent,
-            taskLabelKind: session.mcpControlContext?.taskLabelKind,
-            codeMapsDisabled: GlobalSettingsStore.shared.globalCodeMapsDisabled()
+            taskLabelKind: session.mcpControlContext?.taskLabelKind
         )
     }
 

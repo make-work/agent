@@ -816,22 +816,6 @@ private enum AppSettingsMCPRegistry {
             afterWrite: postRecommendationsDidApply
         ),
 
-        // Global Code Maps toggle.
-        boolSetting(
-            key: "code_maps.globally_disabled",
-            group: "code_maps",
-            description: "Whether Code Maps are globally disabled. Disabling also suppresses the MCP get_code_structure tool.",
-            read: { .bool($0.globalCodeMapsDisabled()) },
-            write: { try $0.setCodeMapsGloballyDisabled(requiredBool(from: $1)) }
-        ),
-        boolSetting(
-            key: "code_maps.non_git_enabled",
-            group: "code_maps",
-            description: "Explicit opt-in for Code Maps in non-Git folders. Existing settings without this key remain disabled.",
-            read: { .bool($0.nonGitCodeMapsEnabled) },
-            write: { try $0.setNonGitCodeMapsEnabled(requiredBool(from: $1)) }
-        ),
-
         // Agent Mode behavior. This exposes durable prompt-shaping preferences only;
         // internal provider/runtime toggles remain omitted.
         boolSetting(

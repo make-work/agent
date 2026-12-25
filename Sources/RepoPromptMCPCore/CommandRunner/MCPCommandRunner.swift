@@ -568,7 +568,6 @@ actor MCPCommandRunner {
           read_file       (read, cat)     Read file contents
           file_search     (search, grep)  Search files by pattern
           get_file_tree   (tree)          Show file/folder tree
-          get_code_structure (structure)  Show code signatures
 
         Selection & Context:
           manage_selection (select)       Curate file selection
@@ -623,7 +622,7 @@ actor MCPCommandRunner {
         App Settings:
           app_settings                   Read/update allowlisted app-wide preferences
             op=list|get|set|options      Catalog, read, write one key, list candidate values
-            group                        ui|prompt_packaging|editing|models|context_builder|mcp|code_maps
+            group                        ui|prompt_packaging|editing|models|context_builder|mcp
             Examples:
               app_settings op=list [group=<g>]
               app_settings op=get key=<k>|group=<g>

@@ -96,22 +96,6 @@ extension MCPServerViewModel {
         var invalidInputs: [String] = []
     }
 
-    /// Builds the UserPresetState for virtual contexts, capturing the user's actual preset settings.
-    /// This allows the builder to know what the user sees (different codemap mode) while working with normalized auto view.
-    @MainActor
-    func buildUserPresetState() -> SelectionReplyAssembler.UserPresetState {
-        // Use the current copy/chat codemap usage settings from PromptViewModel
-        let copyUsage = promptVM.codeMapUsage
-        let chatUsage = promptVM.codeMapUsageForChat
-        return SelectionReplyAssembler.UserPresetState(
-            copyCodeMapUsage: copyUsage.rawValue,
-            chatCodeMapUsage: chatUsage.rawValue,
-            copyTokens: nil, // Can be computed lazily if needed
-            chatTokens: nil, // Can be computed lazily if needed
-            normalizedCodeMapUsage: effectiveMCPCodeMapUsage(.auto).rawValue
-        )
-    }
-
     @MainActor
     func tabSelectionCollections(
         from selection: StoredSelection,
@@ -320,13 +304,10 @@ extension MCPServerViewModel {
         )
         let formatter = PathFormatter(format: display, owner: self)
         let tokens = TokenServices(owner: self)
-        // Include user preset state when using codemap override (normalized view)
-        let userPresetState = codeMapUsageOverride != nil ? buildUserPresetState() : nil
         let reply = await SelectionReplyAssembler.buildSelectedFilesReply(
             collections: collections,
             formatter: formatter,
             tokens: tokens,
-            userPresetState: userPresetState,
             entryResultsByFileID: evaluation.entryResultsByFileID
         )
         let data = makeTabSelectionData(from: collections)
@@ -534,18 +515,10 @@ extension MCPServerViewModel {
         )
         let tokens = TokenServices(owner: self)
 
-        // Get user's effective copy preset mode
-        let copyUsage = promptVM.effectiveCopyCodeMapUsage()
-
-        // Include user preset state when copy mode differs from auto or a global override is active
-        let userPresetState = (copyUsage != .auto || promptVM.codeMapsGloballyDisabled) ? buildUserPresetState() : nil
-
         let filesReply = await SelectionReplyAssembler.buildSelectedFilesReply(
             collections: collections,
             formatter: formatter,
             tokens: tokens,
-            userPresetState: userPresetState,
-            copyUsage: copyUsage != .auto ? copyUsage : nil,
             entryResultsByFileID: preparedAccounting.entryResultsByFileID
         )
 
@@ -558,57 +531,19 @@ extension MCPServerViewModel {
             breakdown: preparedAccounting.breakdown
         )
 
-        var reply = await SelectionReplyAssembler.makeSelectionReply(
+        return await SelectionReplyAssembler.makeSelectionReply(
             filesReply: filesReply,
             collections: collections,
             includeBlocks: includeBlocks,
             display: display,
             status: statusOverride,
-            extraInvalid: extraInvalid + artifactAuthorization.rejectedDisplayDiagnostics,
-            userPresetState: userPresetState,
+            extraInvalid: extraInvalid + artifactAuthorization.rejectedDisplayDiagnostics + MCPSelectionArguments.ignoredCodeMapNotice(for: selection),
             tokens: tokens,
             tokenStatsOverride: tokenStatsOverride,
             tokenAccountingOverride: preparedAccounting.tokenAccounting,
             pathProjection: lookupContext.bindingProjection,
             displayPathOverrides: artifactAuthorization.displayAliasesByAbsolutePath
         )
-
-        // Inject minimal codeStructure.unmappedPaths to report pending codemaps
-        if reply.codeStructure == nil {
-            if let minimal = await buildUnmappedOnlyCodeStructure(
-                collections: collections,
-                display: display,
-                projection: lookupContext.bindingProjection,
-                rootScope: lookupContext.rootScope
-            ) {
-                reply = ToolResultDTOs.SelectionReply(
-                    files: reply.files,
-                    totalTokens: reply.totalTokens,
-                    status: reply.status,
-                    invalidPaths: reply.invalidPaths,
-                    blocks: reply.blocks,
-                    codeStructure: minimal,
-                    fileSlices: reply.fileSlices,
-                    codemapAutoEnabled: reply.codemapAutoEnabled,
-                    summary: reply.summary,
-                    codeMapUsage: reply.codeMapUsage,
-                    // Preserve user preset state indicators
-                    userCopyCodeMapUsage: reply.userCopyCodeMapUsage,
-                    userChatCodeMapUsage: reply.userChatCodeMapUsage,
-                    userCopyTokens: reply.userCopyTokens,
-                    userChatTokens: reply.userChatTokens,
-                    normalizedCodeMapUsage: reply.normalizedCodeMapUsage,
-                    tokenStats: reply.tokenStats,
-                    tokenAccounting: reply.tokenAccounting,
-                    copyPresetProjection: reply.copyPresetProjection
-                )
-            }
-        }
-
-        if let v = viewMode, v == "codemaps" {
-            reply = reply.filtered(view: v)
-        }
-        return reply
     }
 
     private func authorizeSelectedGitArtifacts(
@@ -732,10 +667,6 @@ extension MCPServerViewModel {
     }
 
     func selectedFilesWithStats(resolvedContext: MCPResolvedTabContextSnapshot) async -> ToolResultDTOs.SelectedFilesReply {
-        // Get user's effective copy preset mode for projection
-        let copyUsage = await MainActor.run { promptVM.effectiveCopyCodeMapUsage() }
-        let userPresetState = await MainActor.run { (copyUsage != .auto || promptVM.codeMapsGloballyDisabled) ? buildUserPresetState() : nil }
-
         let collections = await selectionCollections(for: resolvedContext.snapshot, codeMapUsageOverride: .auto)
         let lookupContext = await lookupContext(for: resolvedContext.snapshot)
         let formatter = PathFormatter(
@@ -748,53 +679,9 @@ extension MCPServerViewModel {
         return await SelectionReplyAssembler.buildSelectedFilesReply(
             collections: collections,
             formatter: formatter,
-            tokens: tokens,
-            userPresetState: userPresetState,
-            copyUsage: copyUsage != .auto ? copyUsage : nil
+            tokens: tokens
         )
     }
 
     // MARK: - Unmapped Paths Helper
-
-    /// Builds a minimal code structure DTO containing only codemap diagnostics
-    /// (files whose codemap presentation is pending or permanently unavailable).
-    /// Used to report codemap readiness in selection replies without generating full
-    /// codemap content.
-    @MainActor
-    func buildUnmappedOnlyCodeStructure(
-        collections: SelectionReplyAssembler.SelectionCollections,
-        display: FilePathDisplay,
-        projection: WorkspaceRootBindingProjection? = nil,
-        rootScope: WorkspaceLookupRootScope = .visibleWorkspace
-    ) async -> ToolResultDTOs.SelectedCodeStructureDTO? {
-        guard !promptVM.codeMapsGloballyDisabled else { return nil }
-        guard collections.codeMapUsage != .none else { return nil }
-
-        let files = SelectionReplyAssembler.codemapDiagnosticFiles(for: collections)
-        guard !files.isEmpty else { return nil }
-
-        let formatter = PathFormatter(
-            format: display,
-            owner: self,
-            projection: projection,
-            rootScope: rootScope
-        )
-        let diagnostics = await SelectionReplyAssembler.missingCodemapDiagnostics(
-            for: files,
-            presentation: collections.codemapPresentation
-        ) { file in
-            await formatter.displayPath(for: file)
-        }
-
-        guard !diagnostics.isEmpty else { return nil }
-
-        return ToolResultDTOs.SelectedCodeStructureDTO(
-            fileCount: 0,
-            content: "",
-            unmappedPaths: diagnostics.unmappedPaths.isEmpty ? nil : diagnostics.unmappedPaths,
-            pendingPaths: diagnostics.pendingPaths.isEmpty ? nil : diagnostics.pendingPaths,
-            omittedCount: nil,
-            worktreeScope: ToolResultDTOs.WorktreeScopeDTO.sessionBound(from: projection)
-        )
-    }
 }

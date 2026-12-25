@@ -24,12 +24,6 @@ final class WorkspaceCodemapUIPresentationTests: XCTestCase {
         XCTAssertEqual(disposition, .revoked)
     }
 
-    // The obsolete plain-folder "typed unavailable" preview contract was removed with non-Git
-    // Code Map support. Positive preview coverage for a plain on-disk root now lives in
-    // `CodemapAutomaticSelectionGraphNativeTests`
-    // `.testFilesystemTSAndTSXCodeMapsUseCurrentBytesWithoutGitOrManifestAccess`, which asserts a
-    // rendered entry containing the actual current symbols instead of an unavailability reason.
-
     private func makeFileViewModel(name: String) -> FileViewModel {
         let root = FileManager.default.temporaryDirectory
             .appendingPathComponent("WorkspaceCodemapUIPresentationTests", isDirectory: true)

@@ -161,8 +161,6 @@ import RepoPromptWorkspaceContext
                 MCPTimeoutPolicy.applyEditsApprovalTimeoutSeconds
             case MCPWindowToolName.manageWorktree:
                 MCPTimeoutPolicy.worktreeMergeApprovalTimeoutSeconds
-            case MCPWindowToolName.getCodeStructure:
-                Double(workspaceCodemapProductionDemandWaitMilliseconds) / 1000
             default:
                 nil
             }

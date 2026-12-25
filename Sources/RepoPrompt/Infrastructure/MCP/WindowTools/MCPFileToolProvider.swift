@@ -84,8 +84,6 @@ final class MCPFileToolProvider: MCPAppToolProviding {
         do {
             let authority = try await readAuthority(appContext)
             return switch toolName {
-            case MCPWindowToolName.getCodeStructure:
-                try await executeGetCodeStructure(args: args, authority: authority)
             case MCPWindowToolName.getFileTree:
                 try await Self.executeDomainRead(args: args, tree: FileTreeAuthority(
                     store: (authority.dependencies.context.requirePromptVM()).workspaceFileContextStore,
@@ -204,28 +202,6 @@ final class MCPFileToolProvider: MCPAppToolProviding {
                 retryable: failure.retryable,
                 retryAfterMilliseconds: retryAfter
             ))
-        case MCPWindowToolName.getCodeStructure:
-            let size = args["size"]?.stringValue.flatMap(WorkspaceCodemapGraphOutputSize.init(rawValue:)) ?? .medium
-            let issue = ToolResultDTOs.CodeStructureReplyDTO.IssueDTO(
-                code: failure.errorCode,
-                phase: "workspace_authority",
-                path: nil,
-                retryable: failure.retryable,
-                retryAfterMilliseconds: retryAfter,
-                attempted: nil,
-                limit: nil,
-                message: message
-            )
-            return try Value(ToolResultDTOs.CodeStructureReplyDTO(
-                status: .unavailable,
-                size: size,
-                roots: [],
-                files: [],
-                summary: .init(seeds: 0, nodes: 0, edges: 0, files: 0, tokens: 0),
-                issues: [issue],
-                retry: .init(retryable: failure.retryable, retryAfterMilliseconds: retryAfter),
-                worktreeScope: nil
-            ))
         default:
             throw failure
         }
@@ -251,167 +227,6 @@ final class MCPFileToolProvider: MCPAppToolProviding {
     private func fileActionsTool() -> Tool {
         runtime.canonicalTool(name: MCPWindowToolName.fileActions, freshnessPolicy: .providerManaged) { [self] _, args in
             try await MCPFileActionExecution.reply(args: args, perform: dependencies.files.performFileAction)
-        }
-    }
-
-    private func executeGetCodeStructure(
-        args: [String: Value],
-        authority: ReadAuthority
-    ) async throws -> Value {
-        let dependencies = authority.dependencies
-        return try await Self.executeGetCodeStructure(args: args, authority: .init(
-            store: dependencies.context.requirePromptVM().workspaceFileContextStore,
-            lookupContext: authority.lookupContext,
-            validate: { try await self.validate(authority) },
-            resolveExplicit: dependencies.files.resolveFilesForCodeStructure,
-            resolveSelected: { lookupContext, limit in
-                if !authority.isRunlessOneShotHint {
-                    try await MCPServerViewModel.requireReadFileAutoSelectionPrerequisite {
-                        try await dependencies.files.drainReadFileAutoSelection(authority.metadata, .canonicalSelection)
-                    }
-                }
-                return try await dependencies.context.resolveSelectedFilesForCodeStructure(authority.metadata, lookupContext, limit)
-            },
-            buildReply: dependencies.files.buildCodeStructureDTO
-        ))
-    }
-
-    struct CodeStructureAuthority {
-        let store: WorkspaceFileContextStore
-        let lookupContext: WorkspaceLookupContext
-        let validate: @MainActor () async throws -> Void
-        let resolveExplicit: MCPAppPhysicalCapabilityAdapters.ResolveFilesForCodeStructure
-        let resolveSelected: @MainActor (WorkspaceLookupContext, Int) async throws -> [WorkspaceFileRecord]
-        let buildReply: MCPAppPhysicalCapabilityAdapters.BuildCodeStructureDTO
-    }
-
-    nonisolated static func codeStructureRequest(_ args: [String: Value]) throws -> WorkspaceCodemapStructureRequest {
-        let allowedKeys: Set = ["paths", "expand", "depth", "signatures", "size"]
-        guard Set(args.keys).isSubset(of: allowedKeys) else {
-            throw MCPError.invalidParams("unknown get_code_structure parameter")
-        }
-
-        let direction: WorkspaceCodemapStructureTraversalDirection?
-        if let value = args["expand"] {
-            guard let raw = value.stringValue else {
-                throw MCPError.invalidParams("expand must be 'uses', 'used_by', or 'both'")
-            }
-            direction = switch raw {
-            case "uses": .referencedDefinitions
-            case "used_by": .referrers
-            case "both": .both
-            default: throw MCPError.invalidParams("expand must be 'uses', 'used_by', or 'both'")
-            }
-        } else {
-            direction = nil
-        }
-
-        let suppliedDepth: Int
-        if let value = args["depth"] {
-            guard let depth = value.intValue else {
-                throw MCPError.invalidParams("depth must be an integer")
-            }
-            suppliedDepth = depth
-        } else {
-            suppliedDepth = 1
-        }
-        guard (1 ... 4).contains(suppliedDepth) else {
-            throw MCPError.invalidParams("depth must be between 1 and 4")
-        }
-
-        let includesSignatures: Bool
-        if let value = args["signatures"] {
-            guard let signatures = value.boolValue else {
-                throw MCPError.invalidParams("signatures must be a boolean")
-            }
-            includesSignatures = signatures
-        } else {
-            includesSignatures = true
-        }
-
-        let size: WorkspaceCodemapGraphOutputSize
-        if let value = args["size"] {
-            guard let rawSize = value.stringValue,
-                  let parsedSize = WorkspaceCodemapGraphOutputSize(rawValue: rawSize)
-            else {
-                throw MCPError.invalidParams("size must be 'small', 'medium', or 'large'")
-            }
-            size = parsedSize
-        } else {
-            size = .medium
-        }
-        let budget = WorkspaceCodemapGraphPolicy.initial.queryBudget(
-            size: size,
-            includesSignatures: includesSignatures
-        )
-        return WorkspaceCodemapStructureRequest(
-            direction: direction,
-            maximumDepth: direction == nil ? 0 : suppliedDepth,
-            includesSignatures: includesSignatures,
-            size: size,
-            budget: budget
-        )
-    }
-
-    static func executeGetCodeStructure(args: [String: Value], authority: CodeStructureAuthority) async throws -> Value {
-        try await withActiveWorktreeStartupBenchmarkTag(lookupContext: authority.lookupContext) {
-            try await MCPToolWorkCountDiagnostics.withGitInvocation(operation: MCPWindowToolName.getCodeStructure) {
-                try Task.checkCancellation()
-                let request = try codeStructureRequest(args)
-
-                await MCPToolExecutionHandlerPhaseContext.report(.getCodeStructureSeedResolution)
-                try Task.checkCancellation()
-                let lookupContext = authority.lookupContext
-                try Task.checkCancellation()
-                _ = await authority.store.awaitAppliedIngress(
-                    rootScope: lookupContext.rootScope
-                )
-                try Task.checkCancellation()
-
-                let files: [WorkspaceFileRecord]
-                var requestedPaths: [String] = []
-                if let pathsValue = args["paths"] {
-                    guard let rawPaths = pathsValue.arrayValue,
-                          !rawPaths.isEmpty,
-                          rawPaths.count <= 256,
-                          rawPaths.allSatisfy({ $0.stringValue != nil })
-                    else {
-                        throw MCPError.invalidParams("paths must contain one to 256 strings")
-                    }
-                    let translated = lookupContext.translateInputPaths(rawPaths.compactMap(\.stringValue))
-                    requestedPaths = translated
-                    for path in translated {
-                        try Task.checkCancellation()
-                        if let issue = await authority.store
-                            .exactPathResolutionIssue(
-                                for: path,
-                                kind: .either,
-                                rootScope: lookupContext.rootScope
-                            )
-                        {
-                            throw MCPError.invalidParams(PathResolutionIssueRenderer.message(for: issue))
-                        }
-                    }
-                    files = try await authority.resolveExplicit(
-                        translated,
-                        lookupContext.rootScope,
-                        MCPCodeStructureRead.maximumSeedCount
-                    )
-                } else {
-                    files = try await authority.resolveSelected(lookupContext, MCPCodeStructureRead.maximumSeedCount)
-                }
-                try Task.checkCancellation()
-                let reply = try await authority.buildReply(
-                    files,
-                    request,
-                    true,
-                    requestedPaths,
-                    lookupContext
-                )
-                try Task.checkCancellation()
-                try await authority.validate()
-                return try Value(reply)
-            }
         }
     }
 

@@ -16,7 +16,7 @@ import SwiftUI
 /// Slimmed Advanced Settings page. Controls are grouped into focused sections
 /// for progressive-disclosure-friendly browsing.
 ///
-/// SEARCH-HELPER: Advanced Settings, File System, AI Behavior, Code Maps,
+/// SEARCH-HELPER: Advanced Settings, File System, AI Behavior,
 /// URL Opener, URL scheme, deep links, symlinks, saved prompts,
 /// datetime instructions
 ///
@@ -228,36 +228,6 @@ struct AdvancedSettingsView: View {
             Text("AI Behavior")
                 .font(.title3)
                 .fontWeight(.semibold)
-
-            SettingSection(
-                title: "Code Maps",
-                description: "Globally disable Code Map scanning and prompt inclusion without changing workspace Copy or Chat modes."
-            ) {
-                SettingToggle(
-                    title: "Disable Code Maps globally",
-                    description: "When enabled, RepoPrompt preserves your per-workspace Code Map modes but ignores them and cancels active scans.",
-                    isOn: Binding(
-                        get: { globalSettings.codeMapsGloballyDisabled },
-                        set: { globalSettings.setCodeMapsGloballyDisabled($0) }
-                    )
-                )
-
-                SettingToggle(
-                    title: "Enable Code Maps in non-Git folders",
-                    description: "Off by default for existing workspaces. Enable to allow background Code Map scanning for plain folders.",
-                    isOn: Binding(
-                        get: { globalSettings.nonGitCodeMapsEnabled },
-                        set: { globalSettings.setNonGitCodeMapsEnabled($0) }
-                    )
-                )
-
-                if globalSettings.codeMapsGloballyDisabled {
-                    Text("Code Maps are disabled globally. Existing Copy and Chat Code Map modes are preserved and will take effect again when this is turned off.")
-                        .font(.subheadline)
-                        .foregroundColor(.secondary)
-                        .padding(.leading, 20)
-                }
-            }
 
             SettingSection(
                 title: "Prompt Packaging",

@@ -830,7 +830,6 @@ final class BindContextRoutingAuthorityTests: XCTestCase {
                 observedKernelPeerPID: Int(getpid()),
                 clientName: clientName,
                 purpose: .unknown,
-                codeMapsDisabled: true,
                 connectedFD: descriptors[0],
                 parentManager: networkManager
             )

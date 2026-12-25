@@ -270,15 +270,6 @@ struct SettingsChatPresetPreviewView: View {
                     )
                 }
 
-                if let codeMapUsage = preset.codeMapUsage {
-                    SettingsChatModeTile(
-                        iconName: codeMapUsage != .none ? codeMapIcon(for: codeMapUsage) : "xmark.circle",
-                        title: "Code Map",
-                        detail: codeMapUsage != .none ? codeMapUsage.rawValue : "Excluded",
-                        active: codeMapUsage != .none
-                    )
-                }
-
                 if let gitInclusion = preset.gitInclusion {
                     SettingsChatModeTile(
                         iconName: gitIcon(for: gitInclusion),
@@ -358,15 +349,6 @@ struct SettingsChatPresetPreviewView: View {
         switch mode {
         case .auto: "arrow.triangle.2.circlepath.circle"
         case .files: "list.bullet.rectangle"
-        case .selected: "target"
-        case .none: "xmark.circle"
-        }
-    }
-
-    private func codeMapIcon(for usage: CodeMapUsage) -> String {
-        switch usage {
-        case .auto: "arrow.triangle.2.circlepath.circle"
-        case .complete: "checkmark.circle.fill"
         case .selected: "target"
         case .none: "xmark.circle"
         }

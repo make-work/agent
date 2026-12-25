@@ -1513,8 +1513,6 @@ final class AgentSavedSessionRuntimeLoadingTests: XCTestCase {
                     XCTAssertTrue(read.objectValue?["content"]?.stringValue?.contains("savedHostNeedle") == true, "\(read)")
                     let autoSelected = try await invoke("get_file_tree", ["mode": .string("selected")])
                     XCTAssertTrue(autoSelected.objectValue?["tree"]?.stringValue?.contains("Witness.swift") == true, "\(autoSelected)")
-                    let structure = try await invoke("get_code_structure", ["paths": .array([.string(file.path)])])
-                    XCTAssertTrue(String(describing: structure).contains("Witness.swift"), "\(structure)")
                     try await verifyPlanScaffold(root: root) { try await invoke($0, $1) }
                     let reviewExport = try await verifyIndependentContextBuilder(host: host, settings: settings, workspace: workspace, witness: file, transport: oracleTransport, parent: parentEndpoint) { try await invoke($0, $1) }
                     let oracleModel = AIModel.gpt54Mini.rawValue

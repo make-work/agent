@@ -371,8 +371,7 @@ enum AgentContextExportResolver {
 
     static func selectionSummary(for selection: StoredSelection) -> AgentContextSelectionSummary {
         let selectedFileKeys = Set(selection.selectedPaths.map(normalizedSelectionKey))
-        let manualCodemapKeys = Set(selection.manualCodemapPaths.map(normalizedSelectionKey))
-        var explicitFileKeys = selectedFileKeys.union(manualCodemapKeys)
+        var explicitFileKeys = selectedFileKeys
         var slicedFileKeys = Set<String>()
         var sliceRangeCount = 0
 
@@ -384,15 +383,12 @@ enum AgentContextExportResolver {
         }
 
         let fullFileKeys = selectedFileKeys.subtracting(slicedFileKeys)
-        let codemapFileKeys = manualCodemapKeys
-            .subtracting(selectedFileKeys)
-            .subtracting(slicedFileKeys)
 
         return AgentContextSelectionSummary(
             totalExplicitFileCount: explicitFileKeys.count,
             fullFileCount: fullFileKeys.count,
             slicedFileCount: slicedFileKeys.count,
-            codemapFileCount: codemapFileKeys.count,
+            codemapFileCount: 0,
             sliceRangeCount: sliceRangeCount
         )
     }

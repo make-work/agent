@@ -252,10 +252,9 @@ extension ServerNetworkManager {
                 if hydratedPolicy {
                     mcpPolicyLog("hydrated policy before resources/read instructions connection=\(connectionID) purpose=\(purpose.rawValue)")
                 }
-                let codeMapsDisabled = await MainActor.run { GlobalSettingsStore.shared.globalCodeMapsDisabled() }
                 return ReadResource.Result(
                     contents: [
-                        .text(RepoPromptMCPInstructions.text(for: purpose, codeMapsDisabled: codeMapsDisabled), uri: params.uri, mimeType: "text/plain")
+                        .text(RepoPromptMCPInstructions.text(for: purpose), uri: params.uri, mimeType: "text/plain")
                     ]
                 )
             default:

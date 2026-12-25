@@ -541,27 +541,6 @@ extension WorkspaceFilesViewModel {
 
         return FolderInputResolution(files: [], handled: false, displayPath: nil, issue: .unresolved(input: path))
     }
-
-    @MainActor
-    func applyCodemapOnlySelection(paths: [String]) async {
-        guard !paths.isEmpty else { return }
-
-        for raw in paths {
-            if let file = await resolveFileForUserInput(raw) {
-                setFileAsCodemap(file)
-                continue
-            }
-            let folderResolution = await resolveFilesForFolderInput(raw, rootScope: .visibleWorkspace)
-            if folderResolution.handled {
-                for file in folderResolution.files {
-                    let fileExtension = (file.name as NSString).pathExtension
-                    if SyntaxManager.supportsCodeMap(fileExtension: fileExtension) {
-                        setFileAsCodemap(file)
-                    }
-                }
-            }
-        }
-    }
 }
 
 @MainActor

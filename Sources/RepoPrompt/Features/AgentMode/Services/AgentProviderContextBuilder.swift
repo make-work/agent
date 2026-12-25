@@ -85,7 +85,7 @@ enum AgentProviderContextBuilder {
         render: (WorkspaceCodemapOperationPresentation) async -> String
     ) async -> String {
         let plan = await AgentContextExportResolver.codemapPresentationPlan(
-            codeMapUsage: .auto, selection: physicalSelection, store: store,
+            codeMapUsage: .none, selection: physicalSelection, store: store,
             rootScope: lookupContext.rootScope, profile: .uiAssisted
         )
         do {
@@ -120,7 +120,7 @@ enum AgentProviderContextBuilder {
         let accountingService = PromptContextAccountingService()
         let request = PromptContextAccountingRequest(
             selection: physicalSelection,
-            codeMapUsage: .auto,
+            codeMapUsage: .none,
             filePathDisplay: .relative,
             rootScope: lookupContext.rootScope,
             pathLocateProfile: .uiAssisted

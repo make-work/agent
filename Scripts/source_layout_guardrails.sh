@@ -584,7 +584,7 @@ PY
     fail "M5 AI/Agent contract fixture drifted or is invalid JSON"
   fi
   m3_read_tools=(
-    "get_code_structure:getCodeStructure" "get_file_tree:getFileTree" "read_file:readFile" "file_search:search"
+    "get_file_tree:getFileTree" "read_file:readFile" "file_search:search"
     "workspace_context:workspaceContext" "prompt:prompt" "oracle_chat_log:oracleChatLog" "git:git" "history:history"
   )
   for entry in "${m3_read_tools[@]}"; do
@@ -595,7 +595,7 @@ PY
     fi
   done
   if ! grep -q 'MCPDomainCanonicalToolDefinitions.definition(named:' "$domain_runtime_source_dir/MCPDomainReadToolDefinitions.swift"; then
-    fail "M3 shared read definitions must delegate to the canonical 28-tool schema authority"
+    fail "M3 shared read definitions must delegate to the canonical 27-tool schema authority"
   fi
   print_matches \
     "RepoPromptDomainRuntime contains app/UI/provider implementation" \
@@ -611,7 +611,7 @@ PY
     "Sources/RepoPrompt/Infrastructure/MCP/WindowTools/MCPGitToolProvider.swift"
     "Sources/RepoPrompt/Infrastructure/MCP/WindowTools/MCPHistoryToolProvider.swift"
   )
-  m3_duplicate_schema_matches="$(grep -n -E 'name:[[:space:]]*(MCPWindowToolName\.(getCodeStructure|getFileTree|readFile|search|workspaceContext|prompt|oracleChatLog|git|history)|"(get_code_structure|get_file_tree|read_file|file_search|workspace_context|prompt|oracle_chat_log|git|history)")' "${m3_legacy_provider_files[@]}" || true)"
+  m3_duplicate_schema_matches="$(grep -n -E 'name:[[:space:]]*(MCPWindowToolName\.(getFileTree|readFile|search|workspaceContext|prompt|oracleChatLog|git|history)|"(get_file_tree|read_file|file_search|workspace_context|prompt|oracle_chat_log|git|history)")' "${m3_legacy_provider_files[@]}" || true)"
   if [[ -n "$m3_duplicate_schema_matches" ]]; then
     fail "M3 read/discovery schema reintroduced in an app provider"
     printf '%s\n' "$m3_duplicate_schema_matches" >&2

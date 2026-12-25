@@ -94,31 +94,38 @@ final class OptionalToolbarSettingsTests: XCTestCase {
         }
     }
 
-    func testCodeMapVisibilityLeavesFunctionalPreferencesIntact() throws {
+    func testSavedCodeMapValuesSurviveLoadAndSaveWithoutEffect() throws {
         try withFile { url in
-            let store = GlobalSettingsStore(fileStore: GlobalSettingsFileStore(fileURL: url))
             let workspaceID = UUID()
-            store.updateCopySettings(.init(workspaceID: workspaceID, fileTreeOption: .files, codeMapUsage: .complete, gitInclusion: .all))
-            store.setNonGitCodeMapsEnabled(true)
-            store.setOptionalToolbarButton(.codeMaps, shown: true)
-            store.setOptionalToolbarButton(.codeMaps, shown: false)
-            XCTAssertFalse(store.codeMapsGloballyDisabled)
-            XCTAssertTrue(store.nonGitCodeMapsEnabled)
-            store.setOptionalToolbarButton(.codeMaps, shown: true)
-            store.setCodeMapsGloballyDisabled(true)
-            XCTAssertTrue(store.shownOptionalToolbarButtons.contains(.codeMaps))
-            store.setOptionalToolbarButton(.codeMaps, shown: false)
+            var ui = GlobalScalarPreferences.UISettings()
+            ui.showCodeMapButtons = true
+            let fileStore = GlobalSettingsFileStore(fileURL: url)
+            try fileStore.save(GlobalSettingsDocument(
+                copySettings: [workspaceID: .init(workspaceID: workspaceID, codeMapUsage: .complete)],
+                globalDefaults: .init(codeMapsGloballyDisabled: false, nonGitCodeMapsEnabled: true),
+                scalarPreferences: .init(ui: ui)
+            ))
+
+            let store = GlobalSettingsStore(fileStore: fileStore)
             XCTAssertTrue(store.codeMapsGloballyDisabled)
-            XCTAssertEqual(store.copySettings(for: workspaceID).codeMapUsage, .complete)
+            XCTAssertFalse(store.nonGitCodeMapsEnabled)
+            store.setOptionalToolbarButton(.interview, shown: false)
+
+            let saved = try fileStore.load()
+            XCTAssertEqual(saved.scalarPreferences?.ui?.showInterviewButton, false)
+            XCTAssertEqual(saved.scalarPreferences?.ui?.showCodeMapButtons, true)
+            XCTAssertEqual(saved.globalDefaults.codeMapsGloballyDisabled, false)
+            XCTAssertEqual(saved.globalDefaults.nonGitCodeMapsEnabled, true)
+            XCTAssertEqual(saved.copySettings[workspaceID]?.codeMapUsage, .complete)
         }
     }
 
-    func testVisibilityPredicatePreservesEligibilityAndActiveControlsExceptCodeMaps() {
+    func testVisibilityPredicatePreservesEligibilityAndActiveControls() {
         for button in OptionalToolbarButton.allCases {
             XCTAssertTrue(button.isVisible(in: [button]))
             XCTAssertFalse(button.isVisible(in: []))
             XCTAssertFalse(button.isVisible(in: [button], eligible: false, activeOrBusy: true))
-            XCTAssertEqual(button.isVisible(in: [], activeOrBusy: true), button != .codeMaps)
+            XCTAssertTrue(button.isVisible(in: [], activeOrBusy: true))
         }
     }
 

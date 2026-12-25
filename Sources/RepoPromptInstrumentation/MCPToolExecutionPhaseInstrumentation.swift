@@ -28,15 +28,6 @@ package enum MCPToolExecutionHandlerPhase: String, Equatable, Sendable {
     case promptExportReplyAssembly = "prompt_export.reply_assembly"
     case promptExportFormatting = "prompt_export.formatting"
     case promptExportPublication = "prompt_export.publication"
-    // Graph-first get_code_structure execution stages.
-    case getCodeStructureSeedResolution = "get_code_structure.seed_resolution"
-    case getCodeStructureGraphSnapshot = "get_code_structure.graph_snapshot"
-    case getCodeStructureGraphTraversal = "get_code_structure.graph_traversal"
-    case getCodeStructureGraphRevalidation = "get_code_structure.graph_revalidation"
-    case getCodeStructureRenderDemand = "get_code_structure.render_demand"
-    case getCodeStructureFreeze = "get_code_structure.freeze"
-    case getCodeStructureRender = "get_code_structure.render"
-    case getCodeStructureAssembly = "get_code_structure.assembly"
 }
 
 package enum MCPToolExecutionHandlerPhaseTransition: String, Equatable, Sendable {

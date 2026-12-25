@@ -5,20 +5,17 @@ import XCTest
 
 @MainActor
 final class WorkspaceFilesAutoCodemapModeTests: XCTestCase {
-    func testExplicitCodemapOnlyIntentSelectsRequestedManualFileAndDisablesAuto() {
-        let fixture = makeFixture(fileName: "Present.swift")
-        XCTAssertTrue(fixture.viewModel.codemapAutoEnabled)
+    func testSavedCodeMapPathsSurviveWindowRoundTripUntilCleared() async {
+        let viewModel = WorkspaceFilesViewModel()
+        let saved = StoredSelection(manualCodemapPaths: ["/missing/Saved.swift"], codemapAutoEnabled: false)
 
-        fixture.viewModel.setFileAsCodemap(fixture.file)
+        await viewModel.applyStoredSelection(saved)
 
-        XCTAssertFalse(fixture.viewModel.codemapAutoEnabled)
-        XCTAssertTrue(fixture.viewModel.autoCodemapFiles.isEmpty)
-        XCTAssertFalse(fixture.viewModel.isAutoCodemapFile(fixture.file))
-        XCTAssertTrue(fixture.viewModel.snapshotSelection().selectedPaths.isEmpty)
-        XCTAssertEqual(
-            fixture.viewModel.snapshotSelection().manualCodemapPaths,
-            [fixture.file.standardizedFullPath]
-        )
+        XCTAssertTrue(viewModel.selectedFiles.isEmpty)
+        XCTAssertEqual(viewModel.snapshotSelection(), saved)
+
+        await viewModel.clearSelection()
+        XCTAssertTrue(viewModel.snapshotSelection().manualCodemapPaths.isEmpty)
     }
 
     func testOrdinaryFileRemovalPreservesAutoAndFullClearRestoresIt() async {
@@ -65,7 +62,6 @@ final class WorkspaceFilesAutoCodemapModeTests: XCTestCase {
         fixture.viewModel.enterManualCodemapMode()
         XCTAssertFalse(fixture.viewModel.codemapAutoEnabled)
         XCTAssertTrue(fixture.viewModel.autoCodemapFiles.isEmpty)
-        XCTAssertTrue(fixture.viewModel.manualCodemapFiles.isEmpty)
         XCTAssertTrue(fixture.viewModel.snapshotSelection().manualCodemapPaths.isEmpty)
     }
 

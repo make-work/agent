@@ -29,7 +29,7 @@ This workflow is read-only. Output lands in the investigation report; no source 
 
 1. \(builderName) seeds the selection during Phase 2
 2. After the pair returns, refresh the selection to match what the investigation surfaced — add files the pair referenced, add slices of large files where only a region is relevant, remove fully unrelated files
-3. **Bias toward inclusion** — better for the \(chatLabel) to see a related file than miss one. Prune only files/codemaps that are clearly unrelated; when in doubt, keep them
+3. **Bias toward inclusion** — better for the \(chatLabel) to see a related file than miss one. Prune only files that are clearly unrelated; when in doubt, keep them
 4. **Never `op:"clear"` or `op:"set"`** — they wipe \(builderName)'s curation. Use `op:"add"` / `op:"remove"` / slices
 
 ### Core Principles

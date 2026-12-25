@@ -22,7 +22,7 @@ package struct StoredSelection: Codable, Equatable, Hashable, Sendable {
     }
 
     package var isEmptyForSelectedFileTree: Bool {
-        selectedPaths.isEmpty && manualCodemapPaths.isEmpty && slices.isEmpty
+        selectedPaths.isEmpty && slices.isEmpty
     }
 
     package init(from decoder: Decoder) throws {
@@ -102,12 +102,6 @@ package struct WorkspaceSliceSelectionMutationResult: Equatable {
 package enum WorkspacePreResolvedFullFileMutationMode {
     case add
     case remove
-}
-
-package enum WorkspacePreResolvedSelectionTargetState: Equatable {
-    case full
-    case codemapOnly
-    case unselected
 }
 
 package struct WorkspaceCodemapAutomaticSelectionRequestPolicy: Equatable {
@@ -414,53 +408,9 @@ package struct WorkspaceSelectionMutationService {
 
         return StoredSelection(
             selectedPaths: selected,
-            manualCodemapPaths: base.manualCodemapPaths.filter { !selectedSet.contains($0) },
+            manualCodemapPaths: base.manualCodemapPaths,
             slices: slices,
             codemapAutoEnabled: base.codemapAutoEnabled
-        )
-    }
-
-    /// Sets store-revalidated files to one exclusive selection representation for Context Composer browse toggles.
-    /// MCP Git artifact mutations use `mutatePreResolvedFullFilePaths` because they have different representation semantics.
-    func setPreResolvedFilePaths(
-        base: StoredSelection,
-        absolutePaths: [String],
-        targetState: WorkspacePreResolvedSelectionTargetState
-    ) -> StoredSelection {
-        let identities = StoredSelectionPathNormalization.standardizedPaths(absolutePaths)
-        guard !identities.isEmpty else { return base }
-
-        let identitySet = Set(identities)
-        var selectedPaths = StoredSelectionPathNormalization.standardizedPaths(base.selectedPaths)
-        var manualCodemapPaths = StoredSelectionPathNormalization.standardizedPaths(base.manualCodemapPaths)
-        var slices = StoredSelectionPathNormalization.standardizedSlices(base.slices)
-
-        switch targetState {
-        case .full:
-            var selectedSet = Set(selectedPaths)
-            for identity in identities where selectedSet.insert(identity).inserted {
-                selectedPaths.append(identity)
-            }
-            manualCodemapPaths.removeAll { identitySet.contains($0) }
-            slices = slices.filter { !identitySet.contains($0.key) }
-        case .codemapOnly:
-            selectedPaths.removeAll { identitySet.contains($0) }
-            slices = slices.filter { !identitySet.contains($0.key) }
-            var manualCodemapSet = Set(manualCodemapPaths)
-            for identity in identities where manualCodemapSet.insert(identity).inserted {
-                manualCodemapPaths.append(identity)
-            }
-        case .unselected:
-            selectedPaths.removeAll { identitySet.contains($0) }
-            manualCodemapPaths.removeAll { identitySet.contains($0) }
-            slices = slices.filter { !identitySet.contains($0.key) }
-        }
-
-        return StoredSelection(
-            selectedPaths: selectedPaths,
-            manualCodemapPaths: manualCodemapPaths,
-            slices: slices,
-            codemapAutoEnabled: targetState == .codemapOnly ? false : base.codemapAutoEnabled
         )
     }
 
@@ -558,7 +508,7 @@ package struct WorkspaceSelectionMutationService {
         }
         let nextSelection = StoredSelection(
             selectedPaths: selectedPaths,
-            manualCodemapPaths: base.manualCodemapPaths.filter { !selectedSet.contains($0) },
+            manualCodemapPaths: base.manualCodemapPaths,
             slices: slices,
             codemapAutoEnabled: base.codemapAutoEnabled
         )
@@ -636,7 +586,7 @@ package struct WorkspaceSelectionMutationService {
         }
         let selection = StoredSelection(
             selectedPaths: selectedPaths,
-            manualCodemapPaths: existing.manualCodemapPaths.filter { !selectedSet.contains($0) },
+            manualCodemapPaths: existing.manualCodemapPaths,
             slices: slices,
             codemapAutoEnabled: existing.codemapAutoEnabled
         )

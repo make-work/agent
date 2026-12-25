@@ -62,13 +62,13 @@ Then use targeted searches to understand how the task maps to the codebase:
 	mcp: """
 ```json
 {"tool":"file_search","args":{"pattern":"<key term from task>","mode":"path"}}
-{"tool":"get_code_structure","args":{"paths":["RootName/likely/relevant/area"]}}
+{"tool":"get_file_tree","args":{"type":"files","mode":"auto","path":"RootName/likely/relevant/area"}}
 ```
 """,
 	cli: """
 ```bash
 rpce-cli -w <window_id> -e 'search "<key term from task>"'
-rpce-cli -w <window_id> -e 'structure RootName/likely/relevant/area/'
+rpce-cli -w <window_id> -e 'tree RootName/likely/relevant/area/'
 ```
 """))
 

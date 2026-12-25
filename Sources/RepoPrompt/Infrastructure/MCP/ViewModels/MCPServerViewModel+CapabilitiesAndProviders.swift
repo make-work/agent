@@ -1027,15 +1027,6 @@ extension MCPServerViewModel {
                     lookupContextOverride: lookupContextOverride
                 )
             },
-            resolveSelectedFilesForCodeStructure: { [weak self] metadata, lookupContext, maximumSeedCount in
-                guard let self else { throw MCPError.internalError("Window deallocated while resolving selected code structure files") }
-                return try await resolveSelectedFilesForCodeStructure(
-                    route: routeResources,
-                    metadata: metadata,
-                    lookupContext: lookupContext,
-                    maximumSeedCount: maximumSeedCount
-                )
-            },
             boundTabID: { [weak self] connectionID in
                 guard let self, let connectionID else { return nil }
                 return boundTabID(route: routeResources, forConnection: connectionID)
@@ -1227,24 +1218,6 @@ extension MCPServerViewModel {
             performFileAction: { [weak self] action, path, content, newPath, ifExists, operationID in
                 guard let self else { throw MCPError.internalError("Window deallocated while performing file action") }
                 return try await performFileAction(route: routeResources, action: action, path: path, content: content, newPath: newPath, ifExists: ifExists, operationID: operationID)
-            },
-            buildCodeStructureDTO: { [weak self] files, request, includePathNotFoundIssue, requestedPaths, lookupContext in
-                guard let self else { throw MCPError.internalError("Window deallocated while building code structure") }
-                return try await buildCodeStructureDTO(
-                    fromRecords: files,
-                    request: request,
-                    includePathNotFoundIssue: includePathNotFoundIssue,
-                    requestedPaths: requestedPaths,
-                    lookupContext: lookupContext
-                )
-            },
-            resolveFilesForCodeStructure: { [weak self] paths, lookupRootScope, maximumSeedCount in
-                guard let self else { throw MCPError.internalError("Window deallocated while resolving code structure files") }
-                return try await resolveFilesForCodeStructure(
-                    paths: paths,
-                    lookupRootScope: lookupRootScope,
-                    maximumSeedCount: maximumSeedCount
-                )
             },
             buildStoreBackedFileTreeResult: { [weak self] mode, maxDepth, startPath, lookupContext in
                 guard let self else { throw MCPError.internalError("Window deallocated while building file tree") }
@@ -1471,7 +1444,7 @@ extension MCPServerViewModel {
                     executionServer = self
                 }
                 switch toolName {
-                case "get_code_structure", "get_file_tree", "read_file", "file_search":
+                case "get_file_tree", "read_file", "file_search":
                     return try await executionServer.fileToolProvider.executeDomainRead(
                         toolName: toolName,
                         context: context,

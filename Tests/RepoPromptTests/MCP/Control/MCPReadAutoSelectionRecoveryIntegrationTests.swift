@@ -88,14 +88,14 @@ import XCTest
                     try await AsyncTestWait.waitUntil("exact materialization joins the gated cleanup", timeout: 10) {
                         await store.codemapCleanupWaiterCountForTesting(rootID: rootID) == 1
                     }
-                    let fenceHeld = await store.codemapRootMutationFenceIsHeldForTesting(rootID: rootID)
+                    let fenceHeld = await store.rootMutationTokenIsHeldForTesting(rootID: rootID)
                     XCTAssertTrue(fenceHeld)
                     let recordDuringWait = await store.file(rootID: rootID, relativePath: target.lastPathComponent)
                     XCTAssertNil(recordDuringWait)
                     XCTAssertEqual(try String(contentsOf: target, encoding: .utf8), "let target = 1\n")
                     caller.client.close()
                     try await AsyncTestWait.waitUntil("disconnect releases the root fence before cleanup ends", timeout: 10) {
-                        await !store.codemapRootMutationFenceIsHeldForTesting(rootID: rootID)
+                        await !store.rootMutationTokenIsHeldForTesting(rootID: rootID)
                     }
                     let cleanupStillPending = await store.codemapCleanupIsPendingForTesting(rootID: rootID)
                     XCTAssertTrue(cleanupStillPending)
@@ -201,7 +201,7 @@ import XCTest
                         await store.codemapCleanupWaiterCountForTesting(rootID: rootID) == 1
                     }
                     try await clock.waitForSleeper(expected: MCPTimeoutPolicy.workspaceFreshnessWaitTimeout)
-                    let fenceHeldBeforeTimeout = await store.codemapRootMutationFenceIsHeldForTesting(rootID: rootID)
+                    let fenceHeldBeforeTimeout = await store.rootMutationTokenIsHeldForTesting(rootID: rootID)
                     XCTAssertTrue(fenceHeldBeforeTimeout)
                     XCTAssertEqual(try String(contentsOf: target, encoding: .utf8), "let target = 1\n")
 
@@ -214,7 +214,7 @@ import XCTest
                     XCTAssertTrue(text.contains("\"mutation_state\":\"not_applied\""), text)
                     XCTAssertTrue(text.contains("\"retryable\":true"), text)
 
-                    let fenceHeldAfterTimeout = await store.codemapRootMutationFenceIsHeldForTesting(rootID: rootID)
+                    let fenceHeldAfterTimeout = await store.rootMutationTokenIsHeldForTesting(rootID: rootID)
                     XCTAssertFalse(fenceHeldAfterTimeout)
                     let waiterCountAfterTimeout = await store.codemapCleanupWaiterCountForTesting(rootID: rootID)
                     XCTAssertEqual(waiterCountAfterTimeout, 0)

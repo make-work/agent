@@ -195,13 +195,6 @@ class TokenCountingViewModel: ObservableObject {
             }
             .store(in: &cancellables)
 
-        fileManager.$manualCodemapFiles
-            .dropFirst()
-            .sink { [weak self] _ in
-                self?.markDirty(.codeMap)
-            }
-            .store(in: &cancellables)
-
         // NEW: Clear caches when roots are added/removed/rebuilt so UI doesn't show stale data
         fileManager.fileSystemChangedPublisher
             .sink { [weak self] in

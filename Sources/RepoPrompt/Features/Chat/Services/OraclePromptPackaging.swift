@@ -23,8 +23,6 @@ enum OraclePromptPackaging {
         let config = resolvedContext(
             preset: preset,
             tree: manual ? settings.manualFileTreeOption ?? settings.fileTreeOption : settings.fileTreeOption,
-            codeMaps: manual ? settings.manualCodeMapUsage ?? settings.codeMapUsage : settings.codeMapUsage,
-            codeMapsDisabled: global.globalCodeMapsDisabled(),
             git: git
         )
         let customPlan = global.customPlanningPrompt()
@@ -52,8 +50,6 @@ enum OraclePromptPackaging {
     static func resolvedContext(
         preset: ChatPreset,
         tree: FileTreeOption,
-        codeMaps: CodeMapUsage,
-        codeMapsDisabled: Bool,
         git: GitInclusion
     ) -> PromptContextResolved {
         PromptContextResolved(
@@ -62,7 +58,7 @@ enum OraclePromptPackaging {
             includeMetaPrompts: true,
             includeFileTree: true,
             fileTreeMode: preset.fileTreeMode ?? tree,
-            codeMapUsage: codeMapsDisabled ? .none : preset.codeMapUsage ?? codeMaps,
+            codeMapUsage: .none,
             gitInclusion: preset.gitInclusion ?? git,
             storedPromptIds: preset.storedPromptIds
         )

@@ -783,18 +783,11 @@ enum SettingsTab: String, CaseIterable {
                 "reset prompts",
                 "manage prompts",
                 "prompt templates",
-                "backup prompts",
-                "code maps",
-                "codemap",
-                "code map",
-                "code structure",
-                "disable codemaps",
-                "global codemap",
-                "get_code_structure"
+                "backup prompts"
             ]
         case .experimental:
             [
-                "toolbar buttons", "interview", "code maps", "computer use",
+                "toolbar buttons", "interview", "computer use",
                 "features", "providers", "turn off", "mobile remote", "context builder", "spotlight", "session history", "branch switcher"
             ]
         case .remote:

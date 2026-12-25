@@ -122,7 +122,7 @@ extension MCPServerViewModel {
             includeMetaPrompts: preset.includeMetaPrompts,
             includeFileTree: preset.includeFileTree,
             fileTreeMode: preset.fileTreeMode?.rawValue,
-            codeMapUsage: preset.codeMapUsage?.rawValue,
+            codeMapUsage: nil,
             gitInclusion: preset.gitInclusion?.rawValue
         )
     }
