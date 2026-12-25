@@ -210,6 +210,9 @@ tooling	Scripts/publish_public_update_test.sh	1	SPARKLE_KEY_ACCOUNT=	repoprompt-
 tooling	Scripts/smoke_macos_compatibility.py	1	app=	RepoPrompt CE.app
 tooling	Scripts/smoke_packaged_mcp_roundtrip.sh	1	PRODUCT=	repoprompt-ce
 tooling	Scripts/smoke_packaged_mcp_roundtrip.sh	1	if	minibrain-agent
+tooling	Scripts/upgrade_and_back.py	1	PREFERENCES_DOMAIN=	dev.minibrain.agent.upgrade-test
+tooling	Scripts/upgrade_and_back.py	1	PROTECTED=	Minibrain Agent
+tooling	Scripts/upgrade_and_back.py	1	PROTECTED=	RepoPrompt CE
 tooling	Scripts/validate_packaged_legal.sh	1	[[	RepoPrompt.app
 tooling	Scripts/worktree_startup_live_benchmark.py	1	raise	rpce-cli-debug
 tooling	Scripts/worktree_startup_live_benchmark.py	1	rpce-cli-debug.	rpce-cli-debug
