@@ -2117,6 +2117,8 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
     package var saveDebounceRequestID: UUID?
     /// When the pending save stops waiting for a pause in the changes.
     package var saveDeadline: ContinuousClock.Instant?
+    /// A periodic save was put off because more than output was missing. The next one may not be.
+    package var nextSaveMustBeComplete = false
     package var isDirty: Bool = false {
         didSet {
             if isDirty {

@@ -24,10 +24,14 @@ package enum AgentSessionTranscriptRefreshRuntime {
     package static func prepareSave(
         for session: AgentTabSession,
         isActiveOwnedForSave: Bool,
+        leavesNewerOutput: Bool = false,
         perfRecorder: any AgentModePerfRecording,
         diagnosticPresentationID: @autoclosure () -> String,
         didRefreshDerivedState: (AgentTabSession) -> Void = { _ in }
     ) -> SavePreparation {
+        if leavesNewerOutput {
+            return SavePreparation(snapshot: appliedTranscriptSnapshot(for: session), shouldRefreshPresentation: false)
+        }
         let tabID = session.tabID
         var workingItemsSnapshot = session.items
         var shouldRefreshAfterPreparation = false
@@ -86,15 +90,8 @@ package enum AgentSessionTranscriptRefreshRuntime {
         let builtPresentation: AgentBuiltTranscriptPresentation?
         let persistableSnapshot: AgentPersistableTranscriptSnapshot
         if canReusePresentation {
-            let reusedPresentation = builtTranscriptPresentationSnapshot(for: session)
-            builtPresentation = reusedPresentation
-            persistableSnapshot = AgentPersistableTranscriptSnapshot(
-                transcript: reusedPresentation.transcript,
-                projectionCounts: reusedPresentation.projectionCounts,
-                canonicalVisibleRowCount: reusedPresentation.canonicalVisibleRowCount,
-                lastUserMessageAt: AgentTranscriptIO.lastUserInteractionDate(in: reusedPresentation.transcript)
-                    ?? AgentTranscriptIO.lastUserInteractionDate(in: workingItemsSnapshot)
-            )
+            builtPresentation = builtTranscriptPresentationSnapshot(for: session)
+            persistableSnapshot = appliedTranscriptSnapshot(for: session)
         } else if isActiveOwnedForSave {
             let transcriptSnapshot = AgentTranscriptIO.rebuiltTranscriptPreservingCompactedPrefix(
                 existingTranscript: existingTranscript,
@@ -132,6 +129,9 @@ package enum AgentSessionTranscriptRefreshRuntime {
                 importPolicy: importPolicy,
                 projectionProtection: projectionProtection
             )
+            // The file now holds more than the applied transcript. Until a full rebuild is applied,
+            // no periodic save may write that older transcript over it.
+            session.pendingSourceItemsMutationSummary = .adding(.structural, to: session.pendingSourceItemsMutationSummary)
             #if DEBUG
                 perfRecorder.increment("save.session.persistenceOnlySnapshot", tabID: tabID)
                 perfRecorder.event(
@@ -903,6 +903,20 @@ package enum AgentSessionTranscriptRefreshRuntime {
         session.derivedTranscriptSyncState == AgentSessionTranscriptRuntime.syncState(
             for: session,
             projectionProtection: projectionProtection
+        )
+    }
+
+    static func isDerivedTranscriptCurrent(for session: AgentTabSession) -> Bool {
+        canReuseDerivedTranscriptForSave(for: session, projectionProtection: transcriptProjectionProtection(for: session))
+    }
+
+    private static func appliedTranscriptSnapshot(for session: AgentTabSession) -> AgentPersistableTranscriptSnapshot {
+        AgentPersistableTranscriptSnapshot(
+            transcript: session.transcript,
+            projectionCounts: session.transcriptProjectionCounts,
+            canonicalVisibleRowCount: session.transcriptCanonicalVisibleRowCount,
+            lastUserMessageAt: AgentTranscriptIO.lastUserInteractionDate(in: session.transcript)
+                ?? AgentTranscriptIO.lastUserInteractionDate(in: session.items)
         )
     }
 

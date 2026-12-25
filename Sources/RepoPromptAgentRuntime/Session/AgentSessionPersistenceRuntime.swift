@@ -21,6 +21,10 @@ package enum AgentSessionSaveResult {
     case failed(AgentSessionPersistenceFailure)
 }
 
+package enum AgentSessionSaveKind {
+    case required, periodic, quitting
+}
+
 package enum AgentSessionSaveCoreResult {
     case durablySaved(AgentSessionRestorationBindingToken)
     case notRequired
@@ -220,7 +224,8 @@ package final class AgentSessionPersistenceRuntime {
 
     package func makeSaveCommitToken(
         for session: TabSession,
-        workspace: any AgentSessionWorkspaceTarget
+        workspace: any AgentSessionWorkspaceTarget,
+        allowsNewerContent: Bool = false
     ) -> SessionSaveCommitToken? {
         guard let binding = session.persistentSessionBindingIdentity,
               binding.sessionID == session.activeAgentSessionID,
@@ -237,7 +242,8 @@ package final class AgentSessionPersistenceRuntime {
             bindingTransitionGeneration: session.bindingTransitionGeneration,
             sourceItemsRevision: session.sourceItemsRevision,
             persistenceMutationGeneration: session.persistenceMutationGeneration,
-            saveRequestGeneration: session.saveRequestGeneration
+            saveRequestGeneration: session.saveRequestGeneration,
+            allowsNewerContent: allowsNewerContent
         )
     }
 
@@ -261,7 +267,7 @@ package final class AgentSessionPersistenceRuntime {
             else { return false }
         }
         guard let session = sessions[token.tabID] else { return false }
-        return token.matches(session, creationHandle: creationHandle)
+        return token.matches(session, creationHandle: creationHandle, beforeWrite: true)
     }
 
     private func requestFreshSaveForCurrentOwner(
@@ -355,7 +361,12 @@ package final class AgentSessionPersistenceRuntime {
                 }
             }
             do {
-                if ContinuousClock.now < deadline { try await debounce() }
+                let remaining = ContinuousClock.now.duration(to: deadline)
+                if remaining >= .seconds(1) {
+                    try await debounce()
+                } else if remaining > .zero {
+                    try await Task.sleep(until: deadline, clock: .continuous)
+                }
             } catch { return }
             guard !Task.isCancelled, capturedScope?.sessions[tabID] === session,
                   !session.isInstallingHandoffWorktreeBindings else { return }
@@ -370,7 +381,7 @@ package final class AgentSessionPersistenceRuntime {
                 return
             }
             guard detachedFinalSaveFailure(for: session) == nil else { return }
-            _ = await saveSession(for: tabID)
+            _ = await saveSessionCore(for: tabID, kind: .periodic)
         }
     }
 
@@ -434,7 +445,7 @@ package final class AgentSessionPersistenceRuntime {
 
     package func saveSessionCore(
         for tabID: UUID, creationSave: SessionCreationSave? = nil,
-        writer expectation: WriterExpectation = .currentOwner,
+        writer expectation: WriterExpectation = .currentOwner, kind: AgentSessionSaveKind = .required,
         operationIsCurrent: (() -> Bool)? = nil, observingPhase: ((RequiredSavePhase) -> Void)? = nil
     ) async -> AgentSessionSaveCoreResult {
         #if DEBUG
@@ -526,6 +537,17 @@ package final class AgentSessionPersistenceRuntime {
         guard let membership = scope?.membership(of: session) else {
             return .deferred("The originating writer changed before persistence.")
         }
+        // A periodic save of a running chat never builds here. Constant output makes the transcript
+        // old again at once, so it takes the last background result and leaves the rest for the next save.
+        typealias Refresh = AgentSessionTranscriptRefreshRuntime
+        var refreshesInBackground = kind == .periodic && effectiveCreationSave == nil && session.runState.isActive
+        for _ in 0 ..< 2 where refreshesInBackground && !Refresh.isDerivedTranscriptCurrent(for: session) {
+            guard let refresh = scope?.observation.backgroundRefresh(for: session) else {
+                refreshesInBackground = false
+                break
+            }
+            await refresh.value
+        }
         let workspace = await composition?.readWorkspace()
         guard membership.isCurrent else {
             return .deferred("The originating writer changed before persistence.")
@@ -534,9 +556,21 @@ package final class AgentSessionPersistenceRuntime {
         guard let workspace else {
             return .failed(.init(operation: .save, tabID: tabID, message: "Active workspace is unavailable."))
         }
+        let leavesNewerOutput = refreshesInBackground && session.runState.isActive
+            && !session.nextSaveMustBeComplete && !Refresh.isDerivedTranscriptCurrent(for: session)
+        if leavesNewerOutput, session.pendingSourceItemsMutationSummary?.allowsIncrementalFinalTurnRebuild != true {
+            // More than new output is missing. A message that has just left the queue, for example,
+            // would be in neither the queue nor the transcript.
+            session.nextSaveMustBeComplete = true
+            saveQueue.requestFollowUp(sessionID: sessionID)
+            return .deferred("The transcript is still being updated in the background.")
+        }
+        session.nextSaveMustBeComplete = false
+        let allowsNewerContent = effectiveCreationSave == nil
+            && (kind == .quitting || kind == .periodic && session.runState.isActive)
         let isActiveOwnedForSave = presentation?.isActivelyPresenting(session) == true
         let preparation = AgentSessionTranscriptRefreshRuntime.prepareSave(
-            for: session, isActiveOwnedForSave: isActiveOwnedForSave,
+            for: session, isActiveOwnedForSave: isActiveOwnedForSave, leavesNewerOutput: leavesNewerOutput,
             perfRecorder: perfRecorder, diagnosticPresentationID: perfRecorder.shortID(presentation?.currentTabID()),
             didRefreshDerivedState: { [self] session in
                 presentation?.didRefreshDerivedState(session)
@@ -588,7 +622,7 @@ package final class AgentSessionPersistenceRuntime {
             session: session, sessionID: sessionID, workspaceID: workspace.id,
             name: sessionName, snapshot: persistableSnapshot
         )
-        guard let saveToken = makeSaveCommitToken(for: session, workspace: workspace),
+        guard let saveToken = makeSaveCommitToken(for: session, workspace: workspace, allowsNewerContent: allowsNewerContent),
               isSaveCommitTokenCurrent(saveToken, requireWorkspaceMatch: composition?.canonicalStorage == nil, creationHandle: effectiveCreationSave?.handle)
         else {
             if operationIsCurrent?() != false, permits(expectation, tabID: tabID) {
@@ -616,7 +650,8 @@ package final class AgentSessionPersistenceRuntime {
         let preparedWrite: AgentSessionSaveRuntime.PreparedWrite
         do {
             preparedWrite = try AgentSessionSaveRuntime.prepare(
-                payload: agentSession, session: session, creation: effectiveCreationSave
+                payload: agentSession, session: session, creation: effectiveCreationSave,
+                leavesNewerOutput: leavesNewerOutput
             )
         } catch {
             return .failed(.init(operation: .save, tabID: tabID, message: error.localizedDescription))
@@ -687,6 +722,10 @@ package final class AgentSessionPersistenceRuntime {
             writer.scope.store.publishIndexCommit(receipt, writer: writer, count: canonicalItemCount)
             writer.scope.drafts.chatSaved(receipt.payload, for: session)
             detachedFinalSaveFailures.removeValue(forKey: tabID)
+            if leavesNewerOutput {
+                saveQueue.requestFollowUp(sessionID: sessionID)
+                return .deferred("The next save writes the newest output.")
+            }
             observingPhase?(.durablySaved(durableBindingToken))
             return .durablySaved(durableBindingToken)
         } catch {
@@ -723,18 +762,27 @@ package final class AgentSessionPersistenceRuntime {
     /// Quit only. A chat's drain saves after its provider has exited, so a provider that hangs
     /// would lose the chat's last messages. Write what each chat has without waiting for that.
     package func finishSavesForQuit() async {
-        await withTaskGroup(of: Void.self) { group in
-            for session in sessions.values {
-                guard let sessionID = session.activeAgentSessionID else { continue }
-                group.addTask { @MainActor [self] in
+        let saves = sessions.values.compactMap { session -> Task<Void, Never>? in
+            guard let sessionID = session.activeAgentSessionID else { return nil }
+            return Task { [self] in
+                // A save that was put off before it wrote anything gets one more attempt.
+                for _ in 0 ..< 2 {
                     while queue.inFlightSessionIDs.contains(sessionID) {
                         await waitForInFlightSave(sessionID: sessionID)
                     }
                     guard session.isDirty, sessions[session.tabID] === session,
                           scope?.store.deletionStatus(sessionID) == .live else { return }
-                    await flushSave(for: session.tabID)
+                    session.saveDebounceTask?.cancel()
+                    var wrote = false
+                    let result = await saveSessionCore(for: session.tabID, kind: .quitting, observingPhase: {
+                        if $0 == .writeReturned { wrote = true }
+                    })
+                    guard case .deferred = result, !wrote else { return }
                 }
             }
+        }
+        for save in saves {
+            await save.value
         }
     }
 

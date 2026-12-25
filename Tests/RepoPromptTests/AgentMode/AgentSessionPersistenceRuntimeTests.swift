@@ -92,12 +92,166 @@ final class AgentSessionPersistenceRuntimeTests: XCTestCase {
         f.session.appendItem(.init(kind: .assistant, text: "More output", sequenceIndex: 2))
         XCTAssertEqual(f.session.saveDeadline, deadline, "New output must not move the deadline")
 
-        f.session.saveDeadline = .now
+        // Less time is left than one pause takes, so the save must not wait for a whole pause.
+        f.session.saveDeadline = .now + .milliseconds(100)
         f.session.appendItem(.init(kind: .assistant, text: "Even more output", sequenceIndex: 3))
         await f.session.saveDebounceTask?.value
         XCTAssertEqual(written.map { $0.pendingComposerQueueRecovery?.map(\.text) }, [["Returned"]])
         XCTAssertNil(f.session.saveDeadline, "The next change starts a new wait")
     }
+
+    /// A chat whose agent is running, and the messages in every save of it.
+    @MainActor
+    private final class RunningChat {
+        let f: Fixture
+        var written: [[String]] = []
+        var onWorkspaceRead: () -> Void = {}
+        /// The save prepares its transcript after this check, without a suspension in between.
+        var onAdmission: () -> String? = { nil }
+
+        init(observesOutput: Bool = true) throws {
+            f = try Fixture(canonicalOnly: true)
+            f.session.hasLoadedPersistedState = true
+            f.session.runState = .running
+            AgentSessionTranscriptRefreshRuntime.refreshDerivedTranscriptState(for: f.session)
+            if observesOutput { f.scope.observation.install(on: f.session) }
+            let persistence = f.scope.persistence
+            let sessionID = try XCTUnwrap(f.session.activeAgentSessionID)
+            persistence.debounce = { [weak persistence] in
+                while persistence?.queue.inFlightSessionIDs.contains(sessionID) == true {
+                    await Task.yield()
+                }
+            }
+            persistence.saver = { [unowned self] payload, workspace, count in
+                let transcript = try XCTUnwrap(payload.transcript)
+                written.append(AgentTranscriptIO.flattenFullTranscript(transcript).map(\.text))
+                return try await AgentSessionDataService.shared.saveAgentSession(
+                    payload, for: workspace, preparation: .alreadyCanonicalTranscript, trustedCanonicalItemCount: count
+                )
+            }
+            let workspace = f.placement.workspace
+            persistence.composition?.canonicalStorage = .init(workspaceID: workspace.id) { [unowned self] _ in
+                onWorkspaceRead()
+                return workspace
+            }
+            persistence.composition?.saveAdmission = { [unowned self] _ in onAdmission() }
+        }
+
+        func append(_ text: String, kind: AgentChatItemKind = .assistant) {
+            f.session.appendItem(.init(kind: kind, text: text, sequenceIndex: f.session.items.count))
+        }
+
+        func assertSaved(_ newMessages: [String], line: UInt = #line) async throws {
+            try await f.assertSaved(
+                name: f.placement.tabName, messages: ["Persist me without a window", "A real saved response"] + newMessages, line: line
+            )
+        }
+    }
+
+    func testOutputDuringEveryStorageCheckCannotStopAPeriodicSave() async throws {
+        let chat = try RunningChat()
+        defer { chat.f.cleanUp() }
+        var output = ["Output 0"]
+        var readsBeforeFirstWrite = 0
+        chat.onWorkspaceRead = {
+            guard chat.written.isEmpty else { return }
+            readsBeforeFirstWrite += 1
+            output.append("Output \(output.count)")
+            chat.append(output[output.count - 1])
+        }
+
+        chat.append(output[0])
+        try await chat.f.settleSaves()
+
+        XCTAssertEqual(readsBeforeFirstWrite, 2, "The first attempt writes: one read to prepare it and one to check it")
+        XCTAssertEqual(chat.written.first?.contains("Output 0"), true)
+        XCTAssertFalse(chat.f.session.isDirty)
+        try await chat.assertSaved(output)
+    }
+
+    func testSecondStructuralChangeInARowGetsACompleteSave() async throws {
+        let chat = try RunningChat()
+        defer { chat.f.cleanUp() }
+        var hasReadWorkspace = false
+        var arrived: [String] = []
+        chat.onWorkspaceRead = { hasReadWorkspace = true }
+        chat.onAdmission = {
+            guard hasReadWorkspace, arrived.count < 2 else { return nil }
+            hasReadWorkspace = false
+            arrived.append("Message \(arrived.count)")
+            chat.append(arrived[arrived.count - 1], kind: .user)
+            return nil
+        }
+
+        chat.append("Output")
+        try await chat.f.settleSaves()
+
+        XCTAssertEqual(arrived.count, 2)
+        XCTAssertEqual(chat.written.count, 1, "The first save is put off and the second one writes everything")
+        XCTAssertFalse(chat.f.session.isDirty)
+        try await chat.assertSaved(["Output"] + arrived)
+    }
+
+    func testQuitSavesAChatWhoseProviderKeepsSendingOutput() async throws {
+        let chat = try RunningChat(observesOutput: false)
+        defer { chat.f.cleanUp() }
+        // Quitting must not depend on the follow-up save.
+        chat.f.scope.persistence.debounce = { try await Task.sleep(for: .seconds(60)) }
+        var refusals = 1
+        chat.onAdmission = {
+            defer { refusals -= 1 }
+            return refusals > 0 ? "Refused once" : nil
+        }
+        chat.append("Before quitting")
+        chat.onWorkspaceRead = { chat.append("Late") }
+
+        await chat.f.scope.persistence.finishSavesForQuit()
+
+        XCTAssertEqual(chat.written.count, 1, "The refused save was tried again")
+        // One message arrived before the snapshot was taken. The later ones came too late for it.
+        try await chat.assertSaved(["Before quitting", "Late"])
+        XCTAssertTrue(chat.f.session.isDirty, "The later messages are not marked as saved")
+    }
+
+    #if DEBUG
+        @MainActor private final class Counter {
+            var value = 0
+        }
+
+        /// Output arrives after the save has waited for the background refresh, as it does when an
+        /// agent never pauses. A message must not be missing from a save that no longer queues it.
+        func testPeriodicSaveOfARunningChatLeavesNewOutputForTheNextSave() async throws {
+            for kind in [AgentChatItemKind.assistant, .user] {
+                let chat = try RunningChat()
+                defer { chat.f.cleanUp() }
+                var hasReadWorkspace = false, arrived = false
+                chat.onWorkspaceRead = { hasReadWorkspace = true }
+                chat.onAdmission = {
+                    if hasReadWorkspace, !arrived {
+                        arrived = true
+                        chat.append("Late", kind: kind)
+                    }
+                    return nil
+                }
+                let mainThreadBuilds = Counter()
+                AgentTranscriptDebugInstrumentation.configure(.init(projectionIdentityHandler: { _ in
+                    if Thread.isMainThread { MainActor.assumeIsolated { mainThreadBuilds.value += 1 } }
+                }))
+                defer { AgentTranscriptDebugInstrumentation.reset() }
+
+                chat.append("Output")
+                try await chat.f.settleSaves()
+
+                XCTAssertTrue(arrived)
+                XCTAssertEqual(mainThreadBuilds.value, 0)
+                let first = try XCTUnwrap(chat.written.first)
+                XCTAssertTrue(first.contains("Output"))
+                XCTAssertEqual(first.contains("Late"), kind == .user)
+                XCTAssertFalse(chat.f.session.isDirty)
+                try await chat.assertSaved(["Output", "Late"])
+            }
+        }
+    #endif
 
     func testRunHookPersistsWithoutPresentationAndRetainsScopeUntilDebounceSettles() async throws {
         var fixture: Fixture? = try Fixture()

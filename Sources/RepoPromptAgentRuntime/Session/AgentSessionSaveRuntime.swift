@@ -33,6 +33,7 @@ package enum AgentSessionSaveRuntime {
         fileprivate let sourceItemsRevision: Int
         fileprivate let persistenceMutationGeneration: UInt64
         fileprivate let saveRequestGeneration: UInt64
+        fileprivate let leavesNewerOutput: Bool
     }
 
     package struct Receipt {
@@ -63,7 +64,7 @@ package enum AgentSessionSaveRuntime {
 
     package static func prepare(
         payload: AgentSession, session: AgentTabSession,
-        creation: AgentSessionCreationSave?
+        creation: AgentSessionCreationSave?, leavesNewerOutput: Bool = false
     ) throws -> PreparedWrite {
         guard let binding = session.currentRestorationBindingToken,
               payload.id == binding.bindingIdentity.sessionID,
@@ -92,7 +93,8 @@ package enum AgentSessionSaveRuntime {
             sessionIdentity: ObjectIdentifier(session), binding: binding,
             sourceItemsRevision: session.sourceItemsRevision,
             persistenceMutationGeneration: session.persistenceMutationGeneration,
-            saveRequestGeneration: session.saveRequestGeneration
+            saveRequestGeneration: session.saveRequestGeneration,
+            leavesNewerOutput: leavesNewerOutput
         )
     }
 
@@ -148,7 +150,7 @@ package enum AgentSessionSaveRuntime {
         guard session.currentRestorationBindingToken == binding else {
             return .deferred("The session binding changed after persistence committed.", requestFreshSave: true)
         }
-        session.isDirty = false
+        session.isDirty = prepared.leavesNewerOutput
         session.lastUserMessageAt = payload.lastUserMessageAt
         if acknowledgedCreation {
             // Like hydration, the configured durable acknowledgment earns readiness for
