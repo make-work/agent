@@ -13,6 +13,14 @@ final class AgentModeNotificationAttentionTracker {
     let revealRequests = PassthroughSubject<UUID, Never>()
 }
 
+/// Immutable value snapshot of live session attention metadata; ready for `AgentSessionDirectory`.
+struct AgentAttentionSessionSnapshot: Equatable {
+    let tabID: UUID
+    let activeAgentSessionID: UUID?
+    let interaction: AgentPendingInteractionDescriptor?
+    let turnMarker: AgentNotificationTurnMarker?
+}
+
 @MainActor
 extension AgentModeViewModel {
     /// Keeps one observer per live session. Called from the `sessions` `didSet`, which is the single
@@ -27,20 +35,19 @@ extension AgentModeViewModel {
         }
         for (tabID, session) in sessions where tracker.observers[tabID] == nil {
             tracker.observers[tabID] = Self.attentionChangePublisher(for: session)
-                // `@Published` fires in `willSet`; read settled state on a later main-queue turn.
-                // Main queue (not RunLoop.main) so menus, drags, and sheets do not stall delivery.
-                .receive(on: DispatchQueue.main)
+                // `@Published` fires in `willSet`; read settled state on a later main-actor turn.
                 .sink { [weak self] _ in
-                    MainActor.assumeIsolated { self?.scheduleAttentionNotificationPublish() }
+                    Task { [weak self] in
+                        self?.scheduleAttentionNotificationPublish()
+                    }
                 }
             tracker.observedSessionIdentities[tabID] = ObjectIdentifier(session)
         }
         if tracker.activeTabObserver == nil, let promptManager {
             tracker.activeTabObserver = promptManager.$activeComposeTabID
                 .removeDuplicates()
-                .receive(on: DispatchQueue.main)
                 .sink { _ in
-                    MainActor.assumeIsolated {
+                    Task {
                         NotificationService.shared.agentNotifications.visibilityMayHaveChanged()
                     }
                 }
@@ -51,23 +58,44 @@ extension AgentModeViewModel {
     func scheduleAttentionNotificationPublish() {
         guard !notificationAttention.publishScheduled else { return }
         notificationAttention.publishScheduled = true
-        DispatchQueue.main.async { [weak self] in
-            MainActor.assumeIsolated { self?.publishAttentionNotificationStates() }
+        Task { [weak self] in
+            self?.publishAttentionNotificationStates()
         }
     }
 
+    func attentionSessionSnapshot(
+        for session: TabSession,
+        includeInteraction: Bool
+    ) -> AgentAttentionSessionSnapshot {
+        AgentAttentionSessionSnapshot(
+            tabID: session.tabID,
+            activeAgentSessionID: session.activeAgentSessionID,
+            interaction: includeInteraction ? AgentPendingInteractionDescriptor.make(from: session) : nil,
+            turnMarker: includeInteraction ? nil : AgentNotificationTurnMarker.make(from: session)
+        )
+    }
+
     func publishAttentionNotificationStates() {
-        notificationAttention.publishScheduled = false
-        let states = sessions.keys.sorted { $0.uuidString < $1.uuidString }.compactMap { tabID in
-            sessions[tabID].flatMap { attentionNotificationState(for: $0, includeInteraction: true) }
+        let snapshots = sessions.keys.sorted { $0.uuidString < $1.uuidString }.compactMap { tabID in
+            sessions[tabID].map { attentionSessionSnapshot(for: $0, includeInteraction: true) }
         }
+        publishAttentionNotificationStates(from: snapshots)
+    }
+
+    func publishAttentionNotificationStates(from snapshots: [AgentAttentionSessionSnapshot]) {
+        notificationAttention.publishScheduled = false
+        let states = snapshots.compactMap { attentionNotificationState(for: $0) }
         NotificationService.shared.agentNotifications.update(windowID: windowID, states: states)
     }
 
     /// Attention snapshot for a live session in this window's active workspace.
     func attentionNotificationState(for session: TabSession, includeInteraction: Bool) -> AgentAttentionState? {
+        attentionNotificationState(for: attentionSessionSnapshot(for: session, includeInteraction: includeInteraction))
+    }
+
+    func attentionNotificationState(for snapshot: AgentAttentionSessionSnapshot) -> AgentAttentionState? {
         guard let workspace = workspaceManager?.activeWorkspace else { return nil }
-        let tabID = session.tabID
+        let tabID = snapshot.tabID
         let tabIsInWorkspace = workspace.composeTabs.contains(where: { $0.id == tabID })
             || workspace.stashedTabs.contains(where: { $0.tab.id == tabID })
         guard tabIsInWorkspace else { return nil }
@@ -75,11 +103,11 @@ extension AgentModeViewModel {
             windowID: windowID,
             workspaceID: workspace.id,
             tabID: tabID,
-            sessionID: session.activeAgentSessionID,
+            sessionID: snapshot.activeAgentSessionID,
             sessionName: resolvedSessionDisplayName(for: tabID),
             isMCPControlled: isMCPControlled(tabID: tabID),
-            interaction: includeInteraction ? AgentPendingInteractionDescriptor.make(from: session) : nil,
-            turnMarker: includeInteraction ? nil : AgentNotificationTurnMarker.make(from: session)
+            interaction: snapshot.interaction,
+            turnMarker: snapshot.turnMarker
         )
     }
 
@@ -88,7 +116,7 @@ extension AgentModeViewModel {
     func isAgentSessionDisplayed(tabID: UUID, sessionID: UUID?) -> Bool {
         guard isAgentModeActive, currentTabID == tabID else { return false }
         guard let sessionID else { return true }
-        if sessions[tabID]?.activeAgentSessionID == sessionID { return true }
+        if sidebarLiveSessionSnapshot(for: tabID)?.activeAgentSessionID == sessionID { return true }
         guard let projection = ui.sharedSession.current else { return false }
         return projection.tabID == tabID && projection.sessionID == sessionID
             && projection.transcript.snapshot != nil && projection.isCurrent()

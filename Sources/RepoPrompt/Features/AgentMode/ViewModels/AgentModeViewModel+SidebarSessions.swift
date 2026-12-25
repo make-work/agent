@@ -5,14 +5,24 @@ import RepoPromptInstrumentation
 
 @MainActor
 extension AgentModeViewModel {
+    /// Single read-only value adapter for sidebar session state; ready to read from `AgentSessionDirectory`.
+    func sidebarLiveSessionSnapshot(for tabID: UUID) -> AgentSidebarLiveSessionSnapshot? {
+        sessions[tabID].map(AgentModeSidebarSessionBuilder.liveSessionSnapshot(for:))
+    }
+
+    /// Single read-only value adapter for all live sidebar session states; ready for `AgentSessionDirectory`.
+    func sidebarLiveSessionSnapshots() -> [UUID: AgentSidebarLiveSessionSnapshot] {
+        sessions.mapValues(AgentModeSidebarSessionBuilder.liveSessionSnapshot(for:))
+    }
+
     /// Side-effect-free sort date used by the session sidebar.
     /// Uses only the timestamp of the last sent agent-mode message.
     func sessionListSortDate(for tabID: UUID) -> Date? {
-        if let session = sessions[tabID] {
-            if let lastUserMessageAt = session.lastUserMessageAt {
+        if let snapshot = sidebarLiveSessionSnapshot(for: tabID) {
+            if let lastUserMessageAt = snapshot.lastUserMessageAt {
                 return lastUserMessageAt
             }
-            if let computed = AgentTranscriptIO.lastUserInteractionDate(in: session.items) {
+            if let computed = snapshot.lastUserInteractionDate {
                 return computed
             }
         }
@@ -405,7 +415,7 @@ extension AgentModeViewModel {
 
     func sidebarRunState(for row: SidebarSession, in projection: SidebarListProjection) -> AgentSessionRunState {
         guard let id = row.sessionID else { return .idle }
-        if let local = sessions[row.tabID] {
+        if let local = sidebarLiveSessionSnapshot(for: row.tabID) {
             return local.activeAgentSessionID == id ? local.runState : .idle
         }
         guard let writer = projection.foreignWriters[row.tabID], writer.identity.sessionID == id,
@@ -428,8 +438,8 @@ extension AgentModeViewModel {
         guard let workspaceID, sidebarRuntimeWorkspaceID == workspaceID else { return [] }
         return Set(tabs.compactMap { tab in
             guard tab.activeAgentSessionID == nil else { return nil }
-            if let live = sessions[tab.id] {
-                return live.localConversationOrigin == .foregroundDraft ? tab.id : nil
+            if let live = sidebarLiveSessionSnapshot(for: tab.id) {
+                return live.isUnsentForegroundDraft ? tab.id : nil
             }
             return tab.isForegroundAgentDraft ? tab.id : nil
         })
@@ -497,11 +507,11 @@ extension AgentModeViewModel {
                 ) != nil
             }
         }
-        let liveSessions = sidebarRuntimeWorkspaceID == workspaceID ? sessions : [:]
+        let liveSessionSnapshots = sidebarRuntimeWorkspaceID == workspaceID ? sidebarLiveSessionSnapshots() : [:]
         let rows = AgentModeSidebarSessionBuilder(
             allTabs: tabs,
             rowTabs: rowTabs,
-            sessions: liveSessions,
+            sessionSnapshots: liveSessionSnapshots,
             foreignWriters: foreignWriters(for: cacheKey.tabMetadataSignatures, workspaceID: workspaceID),
             authoritativeSessionIDByTabID: authoritativeSessionIDByTabID,
             sessionIndex: currentIndex,
@@ -958,14 +968,14 @@ extension AgentModeViewModel {
             in: tab,
             needsUserTabIDs: needsUser,
             overseerSessionIDs: overseers,
-            liveRunStateByTabID: tab == .active ? sessions.mapValues(\.runState) : [:]
+            liveRunStateByTabID: tab == .active ? sidebarLiveSessionSnapshots().mapValues(\.runState) : [:]
         )
     }
 
     /// Tabs whose live session is running or waiting. Rows are not rebuilt on run-state changes,
     /// so the Active tab reads this (and the projection cache keys on it) instead of row snapshots.
     func sidebarLiveActiveTabIDs() -> Set<UUID> {
-        Set(sessions.compactMap { tabID, session in session.runState.isActive ? tabID : nil })
+        Set(sidebarLiveSessionSnapshots().compactMap { tabID, snapshot in snapshot.runState.isActive ? tabID : nil })
     }
 
     static func sidebarRows(
@@ -1469,11 +1479,11 @@ extension AgentModeViewModel {
     /// Reads the exact live binding or its owner-validated persisted fallback, in binding order.
     func worktreeBindingSummaries(forTabID tabID: UUID) -> [AgentSessionWorktreeBindingSummary] {
         guard let sessionID = boundSessionID(for: tabID) else { return [] }
-        if let liveSession = sessions[tabID],
+        if let liveSession = sidebarLiveSessionSnapshot(for: tabID),
            liveSession.activeAgentSessionID == sessionID,
-           !liveSession.worktreeBindings.isEmpty
+           !liveSession.worktreeBindingSummaries.isEmpty
         {
-            return liveSession.worktreeBindings.worktreeBindingSummaries
+            return liveSession.worktreeBindingSummaries
         }
         guard let entry = AgentModeSidebarSessionBuilder.preferredSidebarEntry(for: tabID, tabName: nil, entries: sessionIndexStore.ownerValidatedEntries(forTabID: tabID)), entry.id == sessionID else { return [] }
         return entry.worktreeBindingSummaries
@@ -1485,8 +1495,11 @@ extension AgentModeViewModel {
     /// worktree path so the workspace roots section can render a `MERGE → X`
     /// capsule without layout jitter.
     func worktreeMergeAttentionsByLogicalRootPath(forTabID tabID: UUID) -> [String: AgentWorktreeMergeAttention] {
-        let operations = worktreeMergeOperations(forTabID: tabID)
-        guard let attention = AgentWorktreeMergeBlockerSelector.sidebarAttention(in: operations) else {
+        guard let sessionID = boundSessionID(for: tabID),
+              let liveSession = sidebarLiveSessionSnapshot(for: tabID),
+              liveSession.activeAgentSessionID == sessionID,
+              let attention = liveSession.worktreeMergeAttention
+        else {
             return [:]
         }
         let bindings = worktreeBindingSummaries(forTabID: tabID)
@@ -1502,13 +1515,5 @@ extension AgentModeViewModel {
         }
         registerPath(attention.targetPath)
         return map
-    }
-
-    private func worktreeMergeOperations(forTabID tabID: UUID) -> [AgentSessionWorktreeMergeOperation] {
-        guard let sessionID = boundSessionID(for: tabID),
-              let liveSession = sessions[tabID],
-              liveSession.activeAgentSessionID == sessionID
-        else { return [] }
-        return liveSession.worktreeMergeOperations
     }
 }

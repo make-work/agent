@@ -547,6 +547,35 @@ final class WorkspaceManagerRemoteActivationService: WorkspaceActivationService 
     }
 }
 
+/// Immutable value snapshot of live session state projected into `RemoteSessionRecord`.
+/// Keeps Remote snapshot projection decoupled from live `AgentTabSession` references
+/// and ready to read from `AgentSessionDirectory`.
+struct RemoteLiveSessionSnapshot {
+    let sessionID: UUID
+    let tabID: UUID
+    let workspaceID: UUID
+    let ownerToken: RemoteTranscriptRevisionTracker.LiveOwnerToken
+    let parentSessionID: UUID?
+    let hasLoadedPersistedState: Bool
+    let originWorkflowID: String?
+    let originWorkflowDisplayName: String?
+    let selectedAgent: AgentProviderKind
+    let selectedModelRaw: String
+    let selectedReasoningEffortRaw: String?
+    let selectedClaudeEffortRaw: String?
+    let runState: AgentSessionRunState
+    let runningStatusText: String?
+    let waitingPrompt: String?
+    let lastActivityAt: Date
+    let activeAgentRunStartedAt: Date?
+    let lastRunStartedAt: Date?
+    let hasWorktreeBindings: Bool
+    let hasActiveWorktreeMergeSummaries: Bool
+    let pendingInteraction: RemoteInteractionSummary?
+    let transcript: AgentTranscript
+    let transcriptMutationRevision: UInt64
+}
+
 @MainActor
 final class AgentModeRemoteSessionQueryService: SessionQueryService {
     private let contexts: [(agentMode: AgentModeViewModel, workspaceManager: WorkspaceManagerViewModel)]
@@ -644,23 +673,28 @@ final class AgentModeRemoteSessionQueryService: SessionQueryService {
                 discoveryLookups = builtLookups
             }
             for entry in entries {
-                let live = Self.matchingLiveSession(
+                let liveSession = Self.matchingLiveSession(
                     entryID: entry.id,
                     tabID: entry.tabID,
                     liveByTabID: liveByTabID
                 )
-                let runState = live.map { Self.mapRunState($0.runState) }
+                let liveSnapshot = liveSession.map {
+                    Self.liveSessionSnapshot(
+                        for: $0,
+                        sessionID: entry.id,
+                        workspaceID: workspaceID,
+                        mcpRuntime: context.agentMode.mcpRuntime
+                    )
+                }
+                let runState = liveSnapshot.map { Self.mapRunState($0.runState) }
                     ?? Self.mapPersistedRunState(entry.lastRunStateRaw)
-                let transcriptRevision: UInt64? = if let live {
-                    {
-                        let liveState = RemoteDetachedCanonicalHostResolver.currentLiveTranscriptState(for: live)
-                        return revisionTracker?.observeLive(
-                            sessionID: entry.id,
-                            transcript: liveState.transcript,
-                            mutationRevision: liveState.mutationRevision,
-                            ownerID: ObjectIdentifier(live)
-                        )
-                    }()
+                let transcriptRevision: UInt64? = if let liveSnapshot {
+                    revisionTracker?.observeLive(
+                        sessionID: entry.id,
+                        transcript: liveSnapshot.transcript,
+                        mutationRevision: liveSnapshot.transcriptMutationRevision,
+                        ownerToken: liveSnapshot.ownerToken
+                    )
                 } else if let cached = revisionTracker?.cachedPersistedRevision(sessionID: entry.id, savedAt: entry.savedAt) {
                     cached
                 } else if bootstrapIDs == nil, revisionTracker?.revision(for: entry.id) != nil,
@@ -677,9 +711,9 @@ final class AgentModeRemoteSessionQueryService: SessionQueryService {
                 } else {
                     nil
                 }
-                let selectionCapabilities: AgentSessionSelectionCapabilities? = if let live {
+                let selectionCapabilities: AgentSessionSelectionCapabilities? = if let liveSnapshot {
                     context.agentMode.mcpSessionSelectionCapabilities(
-                        tabID: live.tabID,
+                        tabID: liveSnapshot.tabID,
                         sessionID: entry.id,
                         discoveryAgents: discoveryAgents,
                         discoveryLookups: discoveryLookups
@@ -697,8 +731,8 @@ final class AgentModeRemoteSessionQueryService: SessionQueryService {
                     nil
                 }
                 let activity: String? = switch runState {
-                case .opening, .working: live?.runningStatusText
-                case .waitingForInput: live?.waitingPrompt
+                case .opening, .working: liveSnapshot?.runningStatusText
+                case .waitingForInput: liveSnapshot?.waitingPrompt
                 default: nil
                 }
                 let record = RemoteSessionRecord(
@@ -707,21 +741,21 @@ final class AgentModeRemoteSessionQueryService: SessionQueryService {
                     composeTabID: entry.tabID,
                     parentSessionID: entry.parentSessionID,
                     sessionName: entry.name,
-                    workflow: live?.originWorkflowDisplayName ?? entry.originWorkflowDisplayName,
-                    agent: live?.selectedAgent.rawValue ?? entry.agentKindRaw,
+                    workflow: liveSnapshot?.originWorkflowDisplayName ?? entry.originWorkflowDisplayName,
+                    agent: liveSnapshot?.selectedAgent.rawValue ?? entry.agentKindRaw,
                     model: selectionCapabilities?.resolvedModelRaw ?? entry.agentModelRaw,
                     reasoningEffort: selectionCapabilities?.resolvedReasoningEffortRaw ?? entry.agentReasoningEffortRaw,
                     runState: runState,
-                    lifecycleStage: live?.runState.rawValue,
+                    lifecycleStage: liveSnapshot?.runState.rawValue,
                     latestMeaningfulActivity: activity,
-                    pendingInteraction: Self.pendingInteraction(for: live, agentMode: context.agentMode),
+                    pendingInteraction: liveSnapshot?.pendingInteraction,
                     worktreeSummary: entry.worktreeBindingSummaries.isEmpty ? nil : "Worktree configured",
                     mergeAttention: entry.activeWorktreeMergeSummaries.isEmpty ? nil : "Merge review available",
                     failureSummary: runState == .failed ? "Agent run failed" : nil,
-                    lastUpdatedAt: max(entry.savedAt, live?.activeAgentRunStartedAt ?? .distantPast),
-                    isLive: live != nil,
-                    workflowID: live?.originWorkflowID ?? entry.originWorkflowID,
-                    runStartedAt: live?.lastRunStartedAt ?? entry.lastRunStartedAt,
+                    lastUpdatedAt: max(entry.savedAt, liveSnapshot?.activeAgentRunStartedAt ?? .distantPast),
+                    isLive: liveSnapshot != nil,
+                    workflowID: liveSnapshot?.originWorkflowID ?? entry.originWorkflowID,
+                    runStartedAt: liveSnapshot?.lastRunStartedAt ?? entry.lastRunStartedAt,
                     transcriptRevision: transcriptRevision,
                     configurationControls: selectionCapabilities.map(Self.remoteConfigurationControls)
                 )
@@ -735,63 +769,101 @@ final class AgentModeRemoteSessionQueryService: SessionQueryService {
         for detached in RemoteDetachedCanonicalHostResolver.resolvedWriters(windows: windows) {
             let sessionID = detached.sessionID
             if let bootstrapIDs, !bootstrapIDs.contains(sessionID) { continue }
-            let session = detached.session
-            let runState = Self.mapRunState(session.runState)
+            let liveSnapshot = Self.liveSessionSnapshot(
+                for: detached.session,
+                sessionID: sessionID,
+                workspaceID: detached.workspaceID,
+                mcpRuntime: detached.host.scope.mcp
+            )
+            let runState = Self.mapRunState(liveSnapshot.runState)
             let availability = detached.host.workspaceActivation?.modelAvailability ?? .current
             let discoveryAgents = AgentModeViewModel.remoteDiscoveryAgents(
                 availability: availability,
                 codexCoordinator: detached.host.codexCoordinator
             )
             let selectionCapabilities = AgentModeViewModel.remoteSessionSelectionCapabilities(
-                for: session,
+                for: detached.session,
                 availability: availability,
                 discoveryAgents: discoveryAgents
             )
-            let liveState = RemoteDetachedCanonicalHostResolver.currentLiveTranscriptState(for: session)
             let transcriptRevision = revisionTracker?.observeLive(
                 sessionID: sessionID,
-                transcript: liveState.transcript,
-                mutationRevision: liveState.mutationRevision,
-                ownerID: ObjectIdentifier(session)
+                transcript: liveSnapshot.transcript,
+                mutationRevision: liveSnapshot.transcriptMutationRevision,
+                ownerToken: liveSnapshot.ownerToken
             )
             let activity: String? = switch runState {
-            case .opening, .working: session.runningStatusText
-            case .waitingForInput: session.waitingPrompt
+            case .opening, .working: liveSnapshot.runningStatusText
+            case .waitingForInput: liveSnapshot.waitingPrompt
             default: nil
             }
-            let rawEffort = session.selectedAgent.usesClaudeNativeRuntime
-                ? session.selectedClaudeEffortRaw
-                : session.selectedReasoningEffortRaw
+            let rawEffort = liveSnapshot.selectedAgent.usesClaudeNativeRuntime
+                ? liveSnapshot.selectedClaudeEffortRaw
+                : liveSnapshot.selectedReasoningEffortRaw
             let record = RemoteSessionRecord(
                 sessionID: sessionID,
                 workspaceID: detached.workspaceID,
-                composeTabID: session.tabID,
-                parentSessionID: session.hasLoadedPersistedState ? session.parentSessionID : records[sessionID]?.parentSessionID,
+                composeTabID: liveSnapshot.tabID,
+                parentSessionID: liveSnapshot.hasLoadedPersistedState ? liveSnapshot.parentSessionID : records[sessionID]?.parentSessionID,
                 sessionName: RemoteDetachedCanonicalHostResolver.displayName(
                     for: detached,
                     fallback: records[sessionID]?.sessionName
                 ),
-                workflow: session.originWorkflowDisplayName ?? records[sessionID]?.workflow,
-                agent: session.selectedAgent.rawValue,
-                model: selectionCapabilities?.resolvedModelRaw ?? session.selectedModelRaw,
+                workflow: liveSnapshot.originWorkflowDisplayName ?? records[sessionID]?.workflow,
+                agent: liveSnapshot.selectedAgent.rawValue,
+                model: selectionCapabilities?.resolvedModelRaw ?? liveSnapshot.selectedModelRaw,
                 reasoningEffort: selectionCapabilities?.resolvedReasoningEffortRaw ?? rawEffort,
                 runState: runState,
-                lifecycleStage: session.runState.rawValue,
+                lifecycleStage: liveSnapshot.runState.rawValue,
                 latestMeaningfulActivity: activity,
-                pendingInteraction: Self.pendingInteraction(for: session, mcpRuntime: detached.host.scope.mcp),
-                worktreeSummary: session.worktreeBindings.isEmpty ? nil : "Worktree configured",
-                mergeAttention: session.worktreeMergeOperations.activeWorktreeMergeSummaries.isEmpty ? nil : "Merge review available",
+                pendingInteraction: liveSnapshot.pendingInteraction,
+                worktreeSummary: liveSnapshot.hasWorktreeBindings ? "Worktree configured" : nil,
+                mergeAttention: liveSnapshot.hasActiveWorktreeMergeSummaries ? "Merge review available" : nil,
                 failureSummary: runState == .failed ? "Agent run failed" : nil,
-                lastUpdatedAt: max(session.lastActivityAt, session.activeAgentRunStartedAt ?? .distantPast),
+                lastUpdatedAt: max(liveSnapshot.lastActivityAt, liveSnapshot.activeAgentRunStartedAt ?? .distantPast),
                 isLive: true,
-                workflowID: session.originWorkflowID ?? records[sessionID]?.workflowID,
-                runStartedAt: session.lastRunStartedAt ?? records[sessionID]?.runStartedAt,
+                workflowID: liveSnapshot.originWorkflowID ?? records[sessionID]?.workflowID,
+                runStartedAt: liveSnapshot.lastRunStartedAt ?? records[sessionID]?.runStartedAt,
                 transcriptRevision: transcriptRevision,
                 configurationControls: selectionCapabilities.map(Self.remoteConfigurationControls)
             )
             records[sessionID] = record
         }
         return Array(records.values)
+    }
+
+    static func liveSessionSnapshot(
+        for session: AgentModeViewModel.TabSession,
+        sessionID: UUID,
+        workspaceID: UUID,
+        mcpRuntime: AgentSessionMCPRuntime
+    ) -> RemoteLiveSessionSnapshot {
+        let liveState = RemoteDetachedCanonicalHostResolver.currentLiveTranscriptState(for: session)
+        return RemoteLiveSessionSnapshot(
+            sessionID: sessionID,
+            tabID: session.tabID,
+            workspaceID: workspaceID,
+            ownerToken: .object(ObjectIdentifier(session)),
+            parentSessionID: session.parentSessionID,
+            hasLoadedPersistedState: session.hasLoadedPersistedState,
+            originWorkflowID: session.originWorkflowID,
+            originWorkflowDisplayName: session.originWorkflowDisplayName,
+            selectedAgent: session.selectedAgent,
+            selectedModelRaw: session.selectedModelRaw,
+            selectedReasoningEffortRaw: session.selectedReasoningEffortRaw,
+            selectedClaudeEffortRaw: session.selectedClaudeEffortRaw,
+            runState: session.runState,
+            runningStatusText: session.runningStatusText,
+            waitingPrompt: session.waitingPrompt,
+            lastActivityAt: session.lastActivityAt,
+            activeAgentRunStartedAt: session.activeAgentRunStartedAt,
+            lastRunStartedAt: session.lastRunStartedAt,
+            hasWorktreeBindings: !session.worktreeBindings.isEmpty,
+            hasActiveWorktreeMergeSummaries: !session.worktreeMergeOperations.activeWorktreeMergeSummaries.isEmpty,
+            pendingInteraction: pendingInteraction(for: session, mcpRuntime: mcpRuntime),
+            transcript: liveState.transcript,
+            transcriptMutationRevision: liveState.mutationRevision
+        )
     }
 
     static func matchingLiveSession(

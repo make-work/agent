@@ -108,24 +108,18 @@ final class WindowRemoteReadService: RemoteTranscriptReadService, RemoteHistoryR
         self.workspaceScope = workspaceScope
     }
 
-    func transcript(
-        sessionID: UUID,
-        paging: RemoteTranscriptPageRequest,
-        limit: Int,
-        includeDetails: Bool
-    ) async throws -> RemoteTranscriptPageRecord {
-        let boundedLimit = min(max(limit, 1), 200)
-        var transcript: AgentTranscript?
-        var persistedSavedAt: Date?
-        var liveMutationRevision: UInt64?
-        var liveOwnerID: ObjectIdentifier?
-        var liveToolResults: [UUID: String] = [:]
-        var chatConfiguration: RemoteChatConfiguration?
-        let includesChatConfiguration = switch paging {
-        case .recentBackward(before: nil), .legacyForward(afterSequenceIndex: nil): true
-        default: false
-        }
+    private struct LiveTranscriptReadSnapshot {
+        let transcript: AgentTranscript
+        let mutationRevision: UInt64
+        let ownerToken: RemoteTranscriptRevisionTracker.LiveOwnerToken
+        let toolResults: [UUID: String]
+        let chatConfiguration: RemoteChatConfiguration?
+    }
 
+    private func captureLiveTranscriptSnapshot(
+        sessionID: UUID,
+        includesChatConfiguration: Bool
+    ) throws -> LiveTranscriptReadSnapshot? {
         switch RemoteDetachedCanonicalHostResolver.resolveWriter(
             sessionID: sessionID,
             expectedWorkspaceID: workspaceScope,
@@ -139,10 +133,7 @@ final class WindowRemoteReadService: RemoteTranscriptReadService, RemoteHistoryR
                     $0.activeAgentSessionID == sessionID && matchesWorkspaceScope($0)
                 }) {
                     let liveState = RemoteDetachedCanonicalHostResolver.currentLiveTranscriptState(for: liveSession)
-                    transcript = liveState.transcript
-                    liveMutationRevision = liveState.mutationRevision
-                    liveOwnerID = ObjectIdentifier(liveSession)
-                    liveToolResults = liveSession.ephemeralToolResultPayloadByItemID
+                    var chatConfiguration: RemoteChatConfiguration?
                     if includesChatConfiguration {
                         let capabilities = context.agentMode.mcpSessionSelectionCapabilities(
                             tabID: liveSession.tabID, sessionID: sessionID,
@@ -155,16 +146,20 @@ final class WindowRemoteReadService: RemoteTranscriptReadService, RemoteHistoryR
                             capabilities: capabilities
                         )
                     }
-                    break
+                    return LiveTranscriptReadSnapshot(
+                        transcript: liveState.transcript,
+                        mutationRevision: liveState.mutationRevision,
+                        ownerToken: .object(ObjectIdentifier(liveSession)),
+                        toolResults: liveSession.ephemeralToolResultPayloadByItemID,
+                        chatConfiguration: chatConfiguration
+                    )
                 }
             }
+            return nil
         case let .found(detached):
             let liveSession = detached.session
             let liveState = RemoteDetachedCanonicalHostResolver.currentLiveTranscriptState(for: liveSession)
-            transcript = liveState.transcript
-            liveMutationRevision = liveState.mutationRevision
-            liveOwnerID = ObjectIdentifier(liveSession)
-            liveToolResults = liveSession.ephemeralToolResultPayloadByItemID
+            var chatConfiguration: RemoteChatConfiguration?
             if includesChatConfiguration {
                 let availability = detached.host.workspaceActivation?.modelAvailability ?? .current
                 let discoveryAgents = AgentModeViewModel.remoteDiscoveryAgents(
@@ -186,6 +181,43 @@ final class WindowRemoteReadService: RemoteTranscriptReadService, RemoteHistoryR
                     capabilities: capabilities
                 )
             }
+            return LiveTranscriptReadSnapshot(
+                transcript: liveState.transcript,
+                mutationRevision: liveState.mutationRevision,
+                ownerToken: .object(ObjectIdentifier(liveSession)),
+                toolResults: liveSession.ephemeralToolResultPayloadByItemID,
+                chatConfiguration: chatConfiguration
+            )
+        }
+    }
+
+    func transcript(
+        sessionID: UUID,
+        paging: RemoteTranscriptPageRequest,
+        limit: Int,
+        includeDetails: Bool
+    ) async throws -> RemoteTranscriptPageRecord {
+        let boundedLimit = min(max(limit, 1), 200)
+        var transcript: AgentTranscript?
+        var persistedSavedAt: Date?
+        var liveMutationRevision: UInt64?
+        var liveOwnerToken: RemoteTranscriptRevisionTracker.LiveOwnerToken?
+        var liveToolResults: [UUID: String] = [:]
+        var chatConfiguration: RemoteChatConfiguration?
+        let includesChatConfiguration = switch paging {
+        case .recentBackward(before: nil), .legacyForward(afterSequenceIndex: nil): true
+        default: false
+        }
+
+        if let liveSnapshot = try captureLiveTranscriptSnapshot(
+            sessionID: sessionID,
+            includesChatConfiguration: includesChatConfiguration
+        ) {
+            transcript = liveSnapshot.transcript
+            liveMutationRevision = liveSnapshot.mutationRevision
+            liveOwnerToken = liveSnapshot.ownerToken
+            liveToolResults = liveSnapshot.toolResults
+            chatConfiguration = liveSnapshot.chatConfiguration
         }
 
         if transcript == nil {
@@ -239,12 +271,12 @@ final class WindowRemoteReadService: RemoteTranscriptReadService, RemoteHistoryR
             throw RemoteReadServiceError.sessionNotFound
         }
 
-        let transcriptRevision: UInt64? = if let liveMutationRevision, let liveOwnerID {
+        let transcriptRevision: UInt64? = if let liveMutationRevision, let liveOwnerToken {
             revisionTracker?.observeLive(
                 sessionID: sessionID,
                 transcript: transcript,
                 mutationRevision: liveMutationRevision,
-                ownerID: liveOwnerID
+                ownerToken: liveOwnerToken
             )
         } else if let persistedSavedAt {
             revisionTracker?.observePersisted(sessionID: sessionID, savedAt: persistedSavedAt, fingerprint: .persisted(transcript: transcript))
