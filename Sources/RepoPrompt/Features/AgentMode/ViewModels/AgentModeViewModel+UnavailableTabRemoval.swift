@@ -24,6 +24,32 @@ extension AgentModeViewModel {
         case refused(String)
     }
 
+    private static func w25_sameWorkspaceStorage(_ lhs: WorkspaceModel, _ rhs: WorkspaceModel) -> Bool {
+        lhs.id == rhs.id && WorkspaceSessionSidecarMigration.workspaceDirectory(
+            for: lhs, root: AgentSessionDataService.defaultWorkspaceRootURL()
+        ).standardizedFileURL == WorkspaceSessionSidecarMigration.workspaceDirectory(
+            for: rhs, root: AgentSessionDataService.defaultWorkspaceRootURL()
+        ).standardizedFileURL
+    }
+
+    private func w25_hasOtherWindowClaim(
+        carrier: ComposeTabState,
+        workspace: WorkspaceModel
+    ) -> Bool {
+        WindowStatesManager.shared.allWindows.contains { window in
+            guard window.windowID != windowID else { return false }
+            if window.promptManager.hasActiveContextBuilderWorkForTab?(carrier.id) == true
+                || !window.oracleViewModel.confirmsNoResidentChat(for: carrier, workspaceID: workspace.id)
+            {
+                return true
+            }
+            guard let other = window.workspaceManager.activeWorkspace,
+                  Self.w25_sameWorkspaceStorage(other, workspace)
+            else { return false }
+            return window.workspaceManager.modelRoutingTab(workspaceID: workspace.id, tabID: carrier.id) != nil
+        }
+    }
+
     /// Explicit deletion only: point-read untouched saved payloads without materializing healthy
     /// runtimes. Only a missing candidate goes through the qualified restoration attempt.
     func prepareSidebarDeleteSession(tabID: UUID, sessionID: UUID, workspace: WorkspaceModel) async -> SidebarDeleteAdmission {
@@ -32,24 +58,35 @@ extension AgentModeViewModel {
         func contextIsCurrent() -> Bool {
             guard !Task.isCancelled, !isAwaitingWorkspaceAdoption,
                   let current = workspaceManager?.activeWorkspace,
-                  current.id == workspace.id, AgentSavedSessionTargetLoader.sameStorage(current, workspace),
+                  current.id == workspace.id, Self.w25_sameWorkspaceStorage(current, workspace),
                   workspaceManager?.composeTab(with: tabID)?.activeAgentSessionID == sessionID
             else { return false }
             return true
         }
         guard contextIsCurrent() else { return .refused(changed) }
         let resident = sessions[tabID]
-        if let resident {
-            guard resident.activeAgentSessionID == sessionID else { return .refused(changed) }
-            if resident.qualifiedRestorationReadiness.isAuthoritative {
-                return .ordinary
-            }
-            if resident.qualifiedRestorationReadiness.terminalFailure == .missingPayload {
-                return .missing(resident)
-            }
-            guard case .notStarted? = transcriptRestoration.record(for: tabID)?.phase,
-                  resident.persistedLoadTask == nil, transcriptRestoration.producer(for: tabID) == nil
-            else { return .refused(resident.operationAdmissionFailureMessage ?? unavailable) }
+        let hasNotStartedRecord: Bool = if case .notStarted? = transcriptRestoration.record(for: tabID)?.phase {
+            true
+        } else {
+            false
+        }
+        let residentStatus = await runtimeHost.w25_inspectSidebarDeleteResident(
+            tabID: tabID,
+            sessionID: sessionID,
+            hasNotStartedRecord: hasNotStartedRecord,
+            hasProducer: transcriptRestoration.producer(for: tabID) != nil
+        )
+        guard contextIsCurrent() else { return .refused(changed) }
+        switch residentStatus {
+        case .absent, .needsDiskCheck:
+            break
+        case .ordinary:
+            return .ordinary
+        case .missing:
+            guard let resident = sessions[tabID] else { return .refused(changed) }
+            return .missing(resident)
+        case let .refused(message):
+            return .refused(message)
         }
         let saved: AgentSession?
         do {
@@ -58,26 +95,40 @@ extension AgentModeViewModel {
             return .refused(unavailable)
         }
         guard contextIsCurrent(), sessions[tabID] === resident else { return .refused(changed) }
-        if let resident {
-            guard case .notStarted? = transcriptRestoration.record(for: tabID)?.phase,
-                  resident.persistedLoadTask == nil, transcriptRestoration.producer(for: tabID) == nil
-            else { return .refused(changed) }
+        if resident != nil {
+            let recheckNotStarted: Bool = if case .notStarted? = transcriptRestoration.record(for: tabID)?.phase {
+                true
+            } else {
+                false
+            }
+            let recheckStatus = await runtimeHost.w25_inspectSidebarDeleteResident(
+                tabID: tabID,
+                sessionID: sessionID,
+                hasNotStartedRecord: recheckNotStarted,
+                hasProducer: transcriptRestoration.producer(for: tabID) != nil
+            )
+            guard case .needsDiskCheck = recheckStatus else { return .refused(changed) }
         }
         // A valid payload stays on the established ordinary preflight, including clean replicas
         // and prepared owners. Do not hydrate it merely to classify a delete command.
         if saved != nil {
             return .ordinary
         }
-        guard preparedSessionRuntimes?.hasPreparedRuntime(sessionID) != true else { return .refused(unavailable) }
+        if let owners = preparedSessionRuntimes,
+           await runtimeHost.w25_hasPreparedRuntime(owners, sessionID: sessionID)
+        {
+            return .refused(unavailable)
+        }
         let loaded = await ensureSessionReady(tabID: tabID)
-        guard contextIsCurrent(), sessions[tabID] === loaded, loaded.activeAgentSessionID == sessionID else { return .refused(changed) }
-        if loaded.qualifiedRestorationReadiness.terminalFailure == .missingPayload {
-            return .missing(loaded)
-        }
-        if loaded.qualifiedRestorationReadiness.isAuthoritative {
+        guard contextIsCurrent(), sessions[tabID] === loaded else { return .refused(changed) }
+        switch await runtimeHost.w25_classifyLoadedSidebarDeleteSession(tabID: tabID, sessionID: sessionID) {
+        case .ordinary:
             return .ordinary
+        case .missing:
+            return .missing(loaded)
+        case let .refused(message):
+            return .refused(message)
         }
-        return .refused(loaded.operationAdmissionFailureMessage ?? unavailable)
     }
 
     /// Tab-ID recovery entry point decoupled from live `AgentTabSession` references in views.
@@ -89,28 +140,57 @@ extension AgentModeViewModel {
     /// Only the interactive recovery action may offer an archive instead of removal.
     /// Sidebar deletion and bulk operations still require absence of all Chat history.
     func prepareUnavailableTabClose(for session: TabSession, retry: AgentTranscriptRetryTarget? = nil) async -> AgentUnavailableTabClose? {
-        guard let workspace = workspaceManager?.activeWorkspace,
-              currentTabID == session.tabID,
-              let candidate = captureUnavailableTabRemoval(for: session, archiving: true)
+        guard let tabID = w25_tabID(for: session),
+              let workspace = workspaceManager?.activeWorkspace,
+              currentTabID == tabID,
+              let candidate = await captureUnavailableTabRemovalAsync(tabID: tabID, session: session, archiving: true)
         else { return nil }
         if let retry {
             guard retry.attemptID == candidate.attempt.attemptID,
-                  retry.target == transcriptPaneInput(tabID: session.tabID, session: session).target
+                  retry.target == transcriptPaneInput(tabID: tabID, session: session).target
             else { return nil }
         }
         guard let proof = await ChatDataService.savedChatAbsenceProof(workspace: workspace),
-              !Task.isCancelled, currentTabID == session.tabID,
-              captureUnavailableTabRemoval(for: session, archiving: true) == candidate,
+              !Task.isCancelled, currentTabID == tabID,
+              await captureUnavailableTabRemovalAsync(tabID: tabID, session: session, archiving: true) == candidate,
               ChatDataService.isSavedChatAbsenceProofCurrent(proof, workspace: workspace)
         else { return nil }
-        guard let target = proof.containsChat(for: candidate.carrier) ? candidate : captureUnavailableTabRemoval(for: session)
+        guard let target = proof.containsChat(for: candidate.carrier)
+            ? candidate
+            : await captureUnavailableTabRemovalAsync(tabID: tabID, session: session, archiving: false)
         else { return nil }
         return .init(target: target, chatProof: proof)
     }
 
+    private func captureUnavailableTabRemovalAsync(
+        tabID: UUID,
+        session: TabSession,
+        archiving: Bool
+    ) async -> AgentUnavailableTabRemovalTarget? {
+        guard let candidate = captureUnavailableTabRemoval(for: session, archiving: archiving),
+              let workspace = workspaceManager?.activeWorkspace
+        else { return nil }
+        let document = workspaceManager?.qualifiedUnavailableTabDocument(for: workspace)
+        let hasRecordMatchingAttempt = transcriptRestoration.record(for: tabID)?.attempt == candidate.attempt
+        let hasProducer = transcriptRestoration.producer(for: tabID) != nil
+        let runtimeOK = await runtimeHost.w25_verifyUnavailableTabRuntime(
+            tabID: tabID,
+            workspace: workspace,
+            document: document,
+            attempt: candidate.attempt,
+            origin: candidate.origin,
+            hasRecordMatchingAttempt: hasRecordMatchingAttempt,
+            hasProducer: hasProducer
+        )
+        guard runtimeOK,
+              captureUnavailableTabRemoval(for: session, archiving: archiving) == candidate
+        else { return nil }
+        return candidate
+    }
+
     func captureUnavailableTabRemoval(for session: TabSession, archiving: Bool = false) -> AgentUnavailableTabRemovalTarget? {
-        let tabID = session.tabID
-        guard let manager = workspaceManager, let promptManager,
+        guard let tabID = w25_tabID(for: session),
+              let manager = workspaceManager, let promptManager,
               let workspace = manager.activeWorkspace,
               !manager.isSwitchingWorkspace, !hasPreparedForWindowClose,
               currentTabID == workspace.activeComposeTabID,
@@ -126,45 +206,42 @@ extension AgentModeViewModel {
               case let .settled(attempt, .missingPayload) = record.phase,
               attempt.scope == transcriptPresentationScope(for: session),
               let origin = record.missingOrigin, carrier.activeAgentSessionID == origin.writer.sessionID,
-              unavailableTabRuntimeIsCurrent(session, attempt: attempt, origin: origin, workspace: workspace)
+              unavailableTabRuntimeSnapshotIsCurrent(tabID: tabID, session: session, attempt: attempt, origin: origin, workspace: workspace)
         else { return nil }
 
-        guard !OpenWindowsAgentSessionOrganizer.hasOtherWindowClaim(
-            carrier: carrier, workspace: workspace, excludingWindowID: windowID
-        ) else { return nil }
+        guard !w25_hasOtherWindowClaim(carrier: carrier, workspace: workspace) else { return nil }
         return .init(archiving: archiving, carrier: carrier, attempt: attempt, origin: origin, activationGeneration: sessionActivationGeneration)
     }
 
-    private func unavailableTabRuntimeIsCurrent(
-        _ session: TabSession, attempt: AgentPersistedLoadAttempt, origin: AgentMissingPayloadOrigin,
+    private func unavailableTabRuntimeSnapshotIsCurrent(
+        tabID: UUID,
+        session: TabSession,
+        attempt: AgentPersistedLoadAttempt,
+        origin: AgentMissingPayloadOrigin,
         workspace: WorkspaceModel
     ) -> Bool {
-        let tabID = session.tabID
         guard sessions[tabID] === session,
-              session.qualifiedRestorationReadiness == .terminal(origin.writer.restoration, .missingPayload),
+              let snapshot = w25_tabSessionSnapshotsByTabID[tabID],
+              snapshot.terminalFailure == .missingPayload,
+              snapshot.persistentBinding == origin.writer.restoration.bindingIdentity,
+              snapshot.bindingTransitionGeneration == origin.writer.restoration.bindingTransitionGeneration,
               transcriptRestoration.record(for: tabID)?.attempt == attempt,
-              session.sourceItemsRevision == attempt.sourceItemsRevision,
-              case let .unique(writer) = runtimeSessionStore.resolveWriter(
-                  workspaceID: workspace.id, sessionID: origin.writer.sessionID
-              ),
-              writer.scope === runtimeSessionStore, writer.session === session, writer.identity == origin.writer,
+              snapshot.sourceItemsRevision == attempt.sourceItemsRevision,
               let document = workspaceManager?.qualifiedUnavailableTabDocument(for: workspace),
-              AgentMissingPayloadOrigin(writer: writer.identity, workspace: workspace, document: document) == origin,
-              !AgentSessionDeletionRegistry.shared.blocksNewOversight(sessionID: origin.writer.sessionID),
-              !session.bindingTransitionInProgress, !session.isAwaitingWorkspaceAdoption,
-              !session.blocksOwnedSubagentCleanup, !session.isInstallingHandoffWorktreeBindings,
-              session.mcpControlContext == nil, session.runID == nil, !session.runState.isActive,
-              session.worktreeBindings.isEmpty,
-              let binding = session.persistentSessionBindingIdentity,
-              !OracleBackgroundInvocationRegistry.shared.hasLiveOwner(.init(workspaceID: workspace.id, binding: binding)),
-              !session.isDirty, session.items.isEmpty, session.transcript.turns.isEmpty,
-              session.draftText.isEmpty, tabDraftText[tabID]?.isEmpty != false,
+              AgentMissingPayloadOrigin(writer: origin.writer, workspace: workspace, document: document) == origin,
+              !snapshot.bindingTransitionInProgress,
+              !snapshot.isMCPControlled,
+              !snapshot.runState.isActive,
+              snapshot.worktreeBindings.isEmpty,
+              !snapshot.isDirty,
+              snapshot.draftText.isEmpty,
+              tabDraftText[tabID]?.isEmpty != false,
               draftRestorationLedger.tabs[tabID]?.pendingFragments.isEmpty != false,
-              session.pendingFileAttachments.isEmpty, session.pendingTaggedFileAttachments.isEmpty,
-              session.attachmentsPendingProviderConsumptionCleanup.isEmpty, session.attachmentTurnState == .idle,
-              session.saveDebounceTask == nil, session.saveDebounceRequestID == nil,
-              !runtimeSessionStore.saveQueue.hasPendingSave(sessionID: origin.writer.sessionID),
-              session.persistedLoadTask == nil, transcriptRestoration.producer(for: tabID) == nil
+              snapshot.pendingUserTurnState.attachments.isEmpty,
+              snapshot.pendingUserTurnState.taggedFileAttachments.isEmpty,
+              !saveInFlightSessionIDs.contains(origin.writer.sessionID),
+              !snapshot.hasPersistedLoadTask,
+              transcriptRestoration.producer(for: tabID) == nil
         else { return false }
         return true
     }
@@ -179,8 +256,18 @@ extension AgentModeViewModel {
         let workspaceID = target.origin.writer.workspaceID
         guard let session = sessions[tabID], let promptManager,
               let workspace = workspaceManager?.activeWorkspace, workspace.id == workspaceID,
-              let membership = runtimeSessionStore.membership(of: session)?.identity
+              let membership = await runtimeHost.w25_membershipIdentity(forTabID: tabID)
         else { return .refused }
+        let runtimeVerified = await runtimeHost.w25_verifyUnavailableTabRuntime(
+            tabID: tabID,
+            workspace: workspace,
+            document: workspaceManager?.qualifiedUnavailableTabDocument(for: workspace),
+            attempt: target.attempt,
+            origin: target.origin,
+            hasRecordMatchingAttempt: transcriptRestoration.record(for: tabID)?.attempt == target.attempt,
+            hasProducer: transcriptRestoration.producer(for: tabID) != nil
+        )
+        guard runtimeVerified else { return .refused }
         let proof: ChatDataService.SavedChatAbsenceProof? = if let savedChatProof,
                                                                ChatDataService.isSavedChatAbsenceProofCurrent(savedChatProof, workspace: workspace)
         {
@@ -208,30 +295,37 @@ extension AgentModeViewModel {
             },
             detach: {
                 guard self.sessions[tabID] === session else { return true }
-                guard self.runtimeSessionStore.holds(membership, for: session),
-                      session.currentRestorationBindingToken == target.origin.writer.restoration
-                else { return false }
+                if let snapshot = self.w25_tabSessionSnapshotsByTabID[tabID] {
+                    guard snapshot.persistentBinding == target.origin.writer.restoration.bindingIdentity,
+                          snapshot.bindingTransitionGeneration == target.origin.writer.restoration.bindingTransitionGeneration
+                    else { return false }
+                }
                 let workspace = self.workspaceManager?.composeTabCarrierWorkspace(workspaceID: workspaceID)?.workspace
                 if let workspace {
                     guard !workspace.composeTabs.contains(where: { $0.id == tabID }),
                           workspace.stashedTabs.filter({ $0.tab.id == tabID }).map(\.tab) == (target.archiving ? [target.carrier] : [])
                     else { return false }
                 }
-                // The carrier is gone. Finish detaching this object rather than leaving it
-                // behind an absent tab if a publication observer changed its local state.
                 self.transcriptRestoration.removeTab(tabID)
                 self.detachUnavailableRuntimeSession(tabID: tabID)
-                // Presentation can synchronously reacquire this object under a fresh membership.
                 guard self.sessions[tabID] !== session else { return false }
-                self.cancelPersistedLoad(for: session)
-                if self.sessions[tabID] !== session {
-                    session.cancelEphemeralRuntimeState()
-                }
                 if self.sessions[tabID] == nil {
                     self.removePendingUIRefresh(for: tabID)
                     self.tabDraftText.removeValue(forKey: tabID)
                     self.draftRestorationLedger.remove(tabID: tabID)
-                    if !target.archiving { self.draftRuntime.unsentTextStore.discard(tabID, in: workspaceID) }
+                    if !target.archiving { AgentUnsentTextStore.shared.discard(tabID, in: workspaceID) }
+                }
+                let host = self.runtimeHost
+                let expectedRestoration = target.origin.writer.restoration
+                let archiving = target.archiving
+                Task {
+                    _ = await host.w25_detachUnavailableSession(
+                        tabID: tabID,
+                        membership: membership,
+                        expectedRestoration: expectedRestoration,
+                        archiving: archiving,
+                        workspaceID: workspaceID
+                    )
                 }
                 return self.sessions[tabID] !== session
             }

@@ -331,29 +331,21 @@ enum AgentWorktreeMergeCoordinator {
 
 @MainActor
 extension AgentModeViewModel {
-    private func mergeAdmission(sessionID: UUID) async throws -> AgentSessionWorktreeRuntime.Admission {
-        guard let command = try runtimeCommand(sessionID: sessionID) else {
-            throw MCPError.invalidParams("The requested agent session is not currently available.")
-        }
-        // Canonical hosts borrow their own workspace activation; `admitForExecution` revalidates
-        // command currency and bindings after its suspension and falls back to the legacy adapter.
-        let admission = try await command.writer.scope.worktrees.admitForExecution(command)
-        guard admission.command.writer.scope === runtimeSessionStore else {
-            throw AgentSessionWorktreeRuntime.TransitionError.stale
-        }
-        try admission.requireCurrent()
-        return admission
-    }
-
     func previewWorktreeMerge(
         sessionID: UUID, repoRoot: String? = nil, target: String? = "@main",
         workspaceDirectory: URL? = nil, contextLines: Int = 3, detectRenames: Bool = false,
         publishArtifacts: Bool = true, graphLimit: Int = 24
     ) async throws -> GitWorktreeMergePreview {
-        let admission = try await mergeAdmission(sessionID: sessionID)
-        return try await admission.command.writer.scope.worktrees.previewMerge(
-            admission: admission, repoRoot: repoRoot, target: target, workspaceDirectory: workspaceDirectory,
-            contextLines: contextLines, detectRenames: detectRenames, publishArtifacts: publishArtifacts, graphLimit: graphLimit
+        await runtimeHost.w25_updateWorkspaceInputs(w25_captureWorkspaceInputs())
+        return try await runtimeHost.w25_previewWorktreeMerge(
+            sessionID: sessionID,
+            repoRoot: repoRoot,
+            target: target,
+            workspaceDirectory: workspaceDirectory,
+            contextLines: contextLines,
+            detectRenames: detectRenames,
+            publishArtifacts: publishArtifacts,
+            graphLimit: graphLimit
         )
     }
 
@@ -362,52 +354,60 @@ extension AgentModeViewModel {
         timeoutSeconds: TimeInterval = MCPTimeoutPolicy.worktreeMergeApprovalTimeoutSeconds,
         commitMessage: String? = nil
     ) async throws -> GitWorktreeMergeApplyResult {
-        let admission = try await mergeAdmission(sessionID: sessionID)
-        return try await admission.command.writer.scope.worktrees.applyMerge(
-            admission: admission, operationID: operationID, review: true,
-            timeoutSeconds: timeoutSeconds, commitMessage: commitMessage
+        await runtimeHost.w25_updateWorkspaceInputs(w25_captureWorkspaceInputs())
+        return try await runtimeHost.w25_applyWorktreeMerge(
+            sessionID: sessionID,
+            operationID: operationID,
+            review: true,
+            timeoutSeconds: timeoutSeconds,
+            commitMessage: commitMessage
         )
     }
 
     func applyConfirmedWorktreeMerge(sessionID: UUID, operationID: String, commitMessage: String? = nil) async throws -> GitWorktreeMergeApplyResult {
-        let admission = try await mergeAdmission(sessionID: sessionID)
-        return try await admission.command.writer.scope.worktrees.applyMerge(
-            admission: admission, operationID: operationID, review: false, commitMessage: commitMessage
+        await runtimeHost.w25_updateWorkspaceInputs(w25_captureWorkspaceInputs())
+        return try await runtimeHost.w25_applyWorktreeMerge(
+            sessionID: sessionID,
+            operationID: operationID,
+            review: false,
+            timeoutSeconds: MCPTimeoutPolicy.worktreeMergeApprovalTimeoutSeconds,
+            commitMessage: commitMessage
         )
     }
 
-    func statusWorktreeMerge(sessionID: UUID, operationID: String?) throws -> AgentSessionWorktreeMergeOperation {
-        guard let command = try runtimeCommand(sessionID: sessionID) else {
-            throw MCPError.invalidParams("The requested agent session is not currently available.")
-        }
-        return try command.writer.scope.worktrees.statusMerge(command: command, operationID: operationID)
+    func statusWorktreeMerge(sessionID: UUID, operationID: String?) async throws -> AgentSessionWorktreeMergeOperation {
+        try await runtimeHost.w25_statusWorktreeMerge(sessionID: sessionID, operationID: operationID)
     }
 
     func continueWorktreeMerge(sessionID: UUID, operationID: String, confirmed: Bool = true, commitMessage: String? = nil) async throws -> GitWorktreeMergeApplyResult {
         guard confirmed else { throw MCPError.invalidParams("continue requires confirmation.") }
-        let admission = try await mergeAdmission(sessionID: sessionID)
-        return try await admission.command.writer.scope.worktrees.continueMerge(admission: admission, operationID: operationID, commitMessage: commitMessage)
+        await runtimeHost.w25_updateWorkspaceInputs(w25_captureWorkspaceInputs())
+        return try await runtimeHost.w25_continueWorktreeMerge(
+            sessionID: sessionID,
+            operationID: operationID,
+            commitMessage: commitMessage
+        )
     }
 
     func abortWorktreeMerge(sessionID: UUID, operationID: String, confirmed: Bool = true) async throws -> GitWorktreeMergeAbortResult {
         guard confirmed else { throw MCPError.invalidParams("abort requires confirmation.") }
-        let admission = try await mergeAdmission(sessionID: sessionID)
-        return try await admission.command.writer.scope.worktrees.abortMerge(admission: admission, operationID: operationID)
+        await runtimeHost.w25_updateWorkspaceInputs(w25_captureWorkspaceInputs())
+        return try await runtimeHost.w25_abortWorktreeMerge(sessionID: sessionID, operationID: operationID)
     }
 
     func pendingWorktreeMergeReview(for tabID: UUID?) -> PendingWorktreeMergeReview? {
         guard let tabID else { return nil }
-        return runtimeSessionStore.worktrees.pendingWorktreeMergeReview(forTabID: tabID)
+        return w25_pendingWorktreeMergeReviewByTabID[tabID]
     }
 
     func activeWorktreeMergeConflictOperation(for tabID: UUID?) -> AgentSessionWorktreeMergeOperation? {
         guard let tabID else { return nil }
-        return runtimeSessionStore.worktrees.activeWorktreeMergeConflictOperation(forTabID: tabID)
+        return w25_activeWorktreeMergeConflictByTabID[tabID]
     }
 
     func publishWorktreeMergeOperationsChange(in session: TabSession) {
         updateWorktreeMergeSummariesInIndex(for: session)
         syncSidebarUIState(refresh: true, reason: .metadataUpdated)
-        if session.tabID == currentTabID { syncRunInteractionUIState() }
+        if w25_tabID(for: session) == currentTabID { syncRunInteractionUIState() }
     }
 }

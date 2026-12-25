@@ -7,12 +7,23 @@ import RepoPromptAgentRuntime
     // MARK: - Stress Harness Helpers
 
     extension AgentModeViewModel {
-        enum MockTranscriptRole {
+        enum MockTranscriptRole: Sendable {
             case user
             case assistant
             case assistantInline
             case thinking
             case system
+        }
+
+        private func w25_enqueueStressAction(
+            _ action: @escaping W25StressAction
+        ) {
+            let previous = w25_stressSerialTask
+            w25_stressSerialTask = Task { [weak self] in
+                await previous?.value
+                guard let self else { return }
+                await action(self)
+            }
         }
 
         func testBindSessionToActiveSessionProxies(tabID: UUID) async {
@@ -21,92 +32,41 @@ import RepoPromptAgentRuntime
         }
 
         func testPrepareStressSession(tabID: UUID) async {
-            let session = await ensureSessionReady(tabID: tabID)
-            session.selectedAgent = .codexExec
-            session.selectedModelRaw = defaultModelRaw(for: .codexExec)
-            session.selectedReasoningEffortRaw = nil
-            session.pendingAskUser = nil
-            session.clearPendingApprovals()
-            session.pendingPermissionsRequest = nil
-            session.pendingMCPElicitationRequest = nil
-            session.queuedMCPElicitationRequests.removeAll()
-            session.pendingApplyEditsReview = nil
-            session.waitingPrompt = nil
-            session.runningStatusText = "Stress harness running"
-            session.runState = .running
-            applyTranscriptAutoFollowArmingState(.armed, to: session)
-            session.hasLoadedPersistedState = true
+            await w25_stressSerialTask?.value
+            _ = await ensureSessionReady(tabID: tabID)
+            let snapshot = await runtimeHost.w25_stressPrepareSession(
+                tabID: tabID,
+                defaultModelRaw: defaultModelRaw(for: .codexExec),
+                perfRecorder: perfRecorder
+            )
+            w25_applyTabSessionSnapshot(snapshot)
             requestUIRefresh(tabID: tabID, urgent: true)
         }
 
         func testResetStressTranscript(tabID: UUID) async {
-            let session = await ensureSessionReady(tabID: tabID)
-            session.setItemsSilently([], reason: .stressHarnessReset)
-            session.clearDerivedTranscriptCaches()
-            session.pendingAskUser = nil
-            session.clearPendingApprovals()
-            session.pendingPermissionsRequest = nil
-            session.pendingMCPElicitationRequest = nil
-            session.queuedMCPElicitationRequests.removeAll()
-            session.pendingApplyEditsReview = nil
-            session.waitingPrompt = nil
-            session.runningStatusText = nil
-            session.runState = .idle
-            AgentModeProcessRunIdentity.clearProcessRunID(for: session)
-            session.endCurrentRunAttempt(source: "stress.reset")
-            session.provider = nil
-            session.agentTask?.cancel()
-            session.agentTask = nil
-            session.providerSessionID = nil
-            session.providerTokenUsageByTurn = []
-            session.pendingNonCodexUserInputTokenQueue = []
-            session.activeNonCodexTurnTokenAccumulator = nil
-            session.clearCodexConversationIdentity()
-            session.codexRolloutPath = nil
-            session.codexModel = nil
-            session.codexReasoningEffort = nil
-            session.codexContextUsage = nil
-            session.contextUsageSnapshot = nil
-            session.contextCompactedAt = nil
-            session.codexNeedsReconnect = false
-            session.codexController = nil
-            session.codexControllerPermissionProfile = nil
-            session.codexControllerTaskLabelKind = nil
-            claudeCoordinator.test_discardRuntimeState(for: session)
-            session.codexEventTask?.cancel()
-            session.codexEventTask = nil
-            session.codexEventTaskRunID = nil
-            session.codexLastEventAt = nil
-
-            session.claudeExpectedTurnIDs = []
-            session.claudeSupersedingProtectedTurnIDs = []
-            session.hasReconciledPersistedCodexCommandStatus = false
-            session.activeReasoningItemID = nil
-            session.reasoningItemIDsByGroupID = [:]
-            session.pendingAssistantDelta = ""
-            session.assistantDeltaFlushTask?.cancel()
-            session.assistantDeltaFlushTask = nil
-            session.pendingInstructions = []
-            session.pendingClaudeSteeringInstructions = []
-            session.settlePendingManagedACPSteeringAsNotAccepted()
-            session.pendingACPSteeringInstructions = []
-            session.codexFallbackPumpTask?.cancel()
-            session.codexFallbackPumpTask = nil
-            session.codexFallbackQueue = []
-            session.codexFallbackDispatchInFlight = nil
-            session.codexFallbackHookGateOwnerBlocker = nil
-            session.codexPendingTurnKind = nil
-            session.codexAuthoritativeActiveTurn = nil
-            session.codexAnonymousActiveTurn = nil
-            session.codexRoutingObservedTurnID = nil
-            session.pendingCommandRunningByKey = [:]
-            session.pendingCommandRunningFlushTask?.cancel()
-            session.pendingCommandRunningFlushTask = nil
-            session.pendingHandoff = .init()
-            session.nextSequenceIndex = 0
-            session.hasSentFirstMessage = false
-            applyTranscriptAutoFollowArmingState(.armed, to: session)
+            await w25_stressSerialTask?.value
+            _ = await ensureSessionReady(tabID: tabID)
+            if let snapshot = await runtimeHost.w25_stressResetTranscript(tabID: tabID) {
+                w25_applyTabSessionSnapshot(snapshot)
+            }
             requestUIRefresh(tabID: tabID, urgent: true)
+        }
+
+        func w25_testAppendMockTranscriptMessage(
+            tabID: UUID,
+            role: MockTranscriptRole,
+            text: String,
+            urgentUIRefresh: Bool = true
+        ) async {
+            await w25_stressSerialTask?.value
+            await runtimeHost.w25_stressAppendMockTranscriptMessage(
+                tabID: tabID,
+                role: role,
+                text: text,
+                defaultModelRaw: defaultModelRaw(for: .codexExec),
+                perfRecorder: perfRecorder
+            )
+            requestUIRefresh(tabID: tabID, urgent: urgentUIRefresh)
         }
 
         func testAppendMockTranscriptMessage(
@@ -115,21 +75,41 @@ import RepoPromptAgentRuntime
             text: String,
             urgentUIRefresh: Bool = true
         ) {
-            let session = session(for: tabID)
-            let item: AgentChatItem = switch role {
-            case .user:
-                .user(text, sequenceIndex: session.nextSequenceIndex)
-            case .assistant:
-                .assistant(text, sequenceIndex: session.nextSequenceIndex)
-            case .assistantInline:
-                .assistantInline(text, sequenceIndex: session.nextSequenceIndex)
-            case .thinking:
-                .thinking(text, sequenceIndex: session.nextSequenceIndex)
-            case .system:
-                .system(text, sequenceIndex: session.nextSequenceIndex)
-            }
-            session.appendItem(item)
+            // W4-REMOVE: sync compat for AgentWindowScreenUpdatesTests & replay scenarios.
+            _ = session(for: tabID)
+            runtimeHost.w25_stressAppendMockTranscriptMessageSync(
+                tabID: tabID,
+                role: role,
+                text: text,
+                defaultModelRaw: defaultModelRaw(for: .codexExec),
+                perfRecorder: perfRecorder
+            )
             requestUIRefresh(tabID: tabID, urgent: urgentUIRefresh)
+        }
+
+        func w25_testAppendStreamingAssistantDelta(
+            tabID: UUID,
+            delta: String,
+            urgentUIRefresh: Bool = true
+        ) async {
+            await w25_stressSerialTask?.value
+            let session = session(for: tabID)
+            let fullBindingSyncCount = test_updateBindingsCallCount
+            guard let metrics = await runtimeHost.w25_stressAppendStreamingAssistantDelta(
+                tabID: tabID,
+                delta: delta,
+                defaultModelRaw: defaultModelRaw(for: .codexExec),
+                perfRecorder: perfRecorder
+            ) else { return }
+            requestAssistantPresentationRefresh(
+                session: session,
+                sourceItemsRevision: metrics.sourceItemsRevision,
+                flushGeneration: metrics.flushGeneration
+            )
+            if urgentUIRefresh {
+                test_flushPendingUIRefresh()
+                assert(test_updateBindingsCallCount == fullBindingSyncCount)
+            }
         }
 
         func testAppendStreamingAssistantDelta(
@@ -137,14 +117,38 @@ import RepoPromptAgentRuntime
             delta: String,
             urgentUIRefresh: Bool = true
         ) {
+            // W4-REMOVE: sync compat for AgentWindowScreenUpdatesTests & replay scenarios.
             let session = session(for: tabID)
             let fullBindingSyncCount = test_updateBindingsCallCount
-            guard streamRuntime.applyAssistantDelta(delta, session: session) else { return }
-            session.assistantDeltaFlushGeneration &+= 1
+            guard let metrics = runtimeHost.w25_stressAppendStreamingAssistantDeltaSync(
+                tabID: tabID,
+                delta: delta,
+                defaultModelRaw: defaultModelRaw(for: .codexExec),
+                perfRecorder: perfRecorder
+            ) else { return }
             requestAssistantPresentationRefresh(
                 session: session,
-                sourceItemsRevision: session.sourceItemsRevision,
-                flushGeneration: session.assistantDeltaFlushGeneration
+                sourceItemsRevision: metrics.sourceItemsRevision,
+                flushGeneration: metrics.flushGeneration
+            )
+            if urgentUIRefresh {
+                test_flushPendingUIRefresh()
+                assert(test_updateBindingsCallCount == fullBindingSyncCount)
+            }
+        }
+
+        func w25_testFinalizeStreamingAssistant(
+            tabID: UUID,
+            urgentUIRefresh: Bool = true
+        ) async {
+            await w25_stressSerialTask?.value
+            let session = session(for: tabID)
+            let fullBindingSyncCount = test_updateBindingsCallCount
+            guard let metrics = await runtimeHost.w25_stressFinalizeStreamingAssistant(tabID: tabID) else { return }
+            requestAssistantPresentationRefresh(
+                session: session,
+                sourceItemsRevision: metrics.sourceItemsRevision,
+                flushGeneration: metrics.flushGeneration
             )
             if urgentUIRefresh {
                 test_flushPendingUIRefresh()
@@ -156,19 +160,37 @@ import RepoPromptAgentRuntime
             tabID: UUID,
             urgentUIRefresh: Bool = true
         ) {
-            let session = session(for: tabID)
-            let fullBindingSyncCount = test_updateBindingsCallCount
-            streamRuntime.endActiveAssistantSegment(session)
-            session.assistantDeltaFlushGeneration &+= 1
-            requestAssistantPresentationRefresh(
-                session: session,
-                sourceItemsRevision: session.sourceItemsRevision,
-                flushGeneration: session.assistantDeltaFlushGeneration
-            )
-            if urgentUIRefresh {
-                test_flushPendingUIRefresh()
-                assert(test_updateBindingsCallCount == fullBindingSyncCount)
+            w25_enqueueStressAction { vm in
+                let session = vm.session(for: tabID)
+                let fullBindingSyncCount = vm.test_updateBindingsCallCount
+                guard let metrics = await vm.runtimeHost.w25_stressFinalizeStreamingAssistant(tabID: tabID) else { return }
+                vm.requestAssistantPresentationRefresh(
+                    session: session,
+                    sourceItemsRevision: metrics.sourceItemsRevision,
+                    flushGeneration: metrics.flushGeneration
+                )
+                if urgentUIRefresh {
+                    vm.test_flushPendingUIRefresh()
+                    assert(vm.test_updateBindingsCallCount == fullBindingSyncCount)
+                }
             }
+        }
+
+        func w25_testSetStressRunState(
+            tabID: UUID,
+            state: AgentSessionRunState,
+            statusText: String?,
+            urgentUIRefresh: Bool = true
+        ) async {
+            await w25_stressSerialTask?.value
+            await runtimeHost.w25_stressSetRunState(
+                tabID: tabID,
+                state: state,
+                statusText: statusText,
+                defaultModelRaw: defaultModelRaw(for: .codexExec),
+                perfRecorder: perfRecorder
+            )
+            requestUIRefresh(tabID: tabID, urgent: urgentUIRefresh)
         }
 
         func testSetStressRunState(
@@ -177,10 +199,17 @@ import RepoPromptAgentRuntime
             statusText: String?,
             urgentUIRefresh: Bool = true
         ) {
-            let session = session(for: tabID)
-            session.runState = state
-            session.runningStatusText = statusText
-            requestUIRefresh(tabID: tabID, urgent: urgentUIRefresh)
+            let modelRaw = defaultModelRaw(for: .codexExec)
+            w25_enqueueStressAction { vm in
+                await vm.runtimeHost.w25_stressSetRunState(
+                    tabID: tabID,
+                    state: state,
+                    statusText: statusText,
+                    defaultModelRaw: modelRaw,
+                    perfRecorder: vm.perfRecorder
+                )
+                vm.requestUIRefresh(tabID: tabID, urgent: urgentUIRefresh)
+            }
         }
 
         @discardableResult
@@ -188,99 +217,69 @@ import RepoPromptAgentRuntime
             if reset {
                 await testResetStressTranscript(tabID: tabID)
             }
-            let session = await ensureSessionReady(tabID: tabID)
-            session.selectedAgent = .codexExec
-            session.selectedModelRaw = defaultModelRaw(for: .codexExec)
-            session.runState = .completed
-            session.runningStatusText = nil
-            session.pendingAskUser = nil
-            session.clearPendingApprovals()
-            session.pendingPermissionsRequest = nil
-            session.pendingMCPElicitationRequest = nil
-            session.queuedMCPElicitationRequests.removeAll()
-            session.pendingApplyEditsReview = nil
-            session.waitingPrompt = nil
-            session.hasLoadedPersistedState = true
-
-            var appended: [String: Int] = [:]
-            func append(_ item: AgentChatItem, bucket: String) {
-                session.appendItem(item)
-                appended[bucket, default: 0] += 1
+            await w25_stressSerialTask?.value
+            _ = await ensureSessionReady(tabID: tabID)
+            let appended = await runtimeHost.w25_stressSeedTextDerivationFixture(
+                tabID: tabID,
+                defaultModelRaw: defaultModelRaw(for: .codexExec),
+                perfRecorder: perfRecorder
+            ) { startSeq in
+                var seq = startSeq
+                func nextSeq() -> Int {
+                    defer { seq += 1 }
+                    return seq
+                }
+                let plainInvocationID = UUID()
+                let diffInvocationID = UUID()
+                let jsonInvocationID = UUID()
+                return [
+                    (.user("Seed DEBUG text-derivation fixture for transcript rendering measurement.", sequenceIndex: nextSeq()), "user"),
+                    (.assistant(Self.testLongAssistantText(label: "old-collapsible-assistant", includeCodeFence: true), sequenceIndex: nextSeq()), "assistant"),
+                    (.toolCall(
+                        name: "debug_text_derivation_plain",
+                        invocationID: plainInvocationID,
+                        argsJSON: Self.testLargeToolArgsJSON(kind: "plain"),
+                        sequenceIndex: nextSeq()
+                    ), "toolCall"),
+                    (.toolResult(
+                        name: "debug_text_derivation_plain",
+                        invocationID: plainInvocationID,
+                        resultJSON: Self.testPlainToolOutput(),
+                        sequenceIndex: nextSeq()
+                    ), "toolResult"),
+                    (.toolCall(
+                        name: "debug_text_derivation_diff",
+                        invocationID: diffInvocationID,
+                        argsJSON: Self.testLargeToolArgsJSON(kind: "diff"),
+                        sequenceIndex: nextSeq()
+                    ), "toolCall"),
+                    (.toolResult(
+                        name: "debug_text_derivation_diff",
+                        invocationID: diffInvocationID,
+                        resultJSON: Self.testDiffToolOutput(),
+                        sequenceIndex: nextSeq()
+                    ), "toolResult"),
+                    (.toolCall(
+                        name: "debug_text_derivation_json",
+                        invocationID: jsonInvocationID,
+                        argsJSON: Self.testLargeToolArgsJSON(kind: "json"),
+                        sequenceIndex: nextSeq()
+                    ), "toolCall"),
+                    (.toolResult(
+                        name: "debug_text_derivation_json",
+                        invocationID: jsonInvocationID,
+                        resultJSON: Self.testJSONToolOutput(),
+                        sequenceIndex: nextSeq()
+                    ), "toolResult"),
+                    (.assistant(Self.testLongAssistantText(label: "recent-assistant-one", includeCodeFence: false), sequenceIndex: nextSeq()), "assistant"),
+                    (.assistant(Self.testLongAssistantText(label: "recent-assistant-two", includeCodeFence: true), sequenceIndex: nextSeq()), "assistant")
+                ]
             }
-
-            append(.user("Seed DEBUG text-derivation fixture for transcript rendering measurement.", sequenceIndex: session.nextSequenceIndex), bucket: "user")
-            append(.assistant(Self.testLongAssistantText(label: "old-collapsible-assistant", includeCodeFence: true), sequenceIndex: session.nextSequenceIndex), bucket: "assistant")
-
-            let plainInvocationID = UUID()
-            append(
-                .toolCall(
-                    name: "debug_text_derivation_plain",
-                    invocationID: plainInvocationID,
-                    argsJSON: Self.testLargeToolArgsJSON(kind: "plain"),
-                    sequenceIndex: session.nextSequenceIndex
-                ),
-                bucket: "toolCall"
-            )
-            append(
-                .toolResult(
-                    name: "debug_text_derivation_plain",
-                    invocationID: plainInvocationID,
-                    resultJSON: Self.testPlainToolOutput(),
-                    sequenceIndex: session.nextSequenceIndex
-                ),
-                bucket: "toolResult"
-            )
-
-            let diffInvocationID = UUID()
-            append(
-                .toolCall(
-                    name: "debug_text_derivation_diff",
-                    invocationID: diffInvocationID,
-                    argsJSON: Self.testLargeToolArgsJSON(kind: "diff"),
-                    sequenceIndex: session.nextSequenceIndex
-                ),
-                bucket: "toolCall"
-            )
-            append(
-                .toolResult(
-                    name: "debug_text_derivation_diff",
-                    invocationID: diffInvocationID,
-                    resultJSON: Self.testDiffToolOutput(),
-                    sequenceIndex: session.nextSequenceIndex
-                ),
-                bucket: "toolResult"
-            )
-
-            let jsonInvocationID = UUID()
-            append(
-                .toolCall(
-                    name: "debug_text_derivation_json",
-                    invocationID: jsonInvocationID,
-                    argsJSON: Self.testLargeToolArgsJSON(kind: "json"),
-                    sequenceIndex: session.nextSequenceIndex
-                ),
-                bucket: "toolCall"
-            )
-            append(
-                .toolResult(
-                    name: "debug_text_derivation_json",
-                    invocationID: jsonInvocationID,
-                    resultJSON: Self.testJSONToolOutput(),
-                    sequenceIndex: session.nextSequenceIndex
-                ),
-                bucket: "toolResult"
-            )
-
-            append(.assistant(Self.testLongAssistantText(label: "recent-assistant-one", includeCodeFence: false), sequenceIndex: session.nextSequenceIndex), bucket: "assistant")
-            append(.assistant(Self.testLongAssistantText(label: "recent-assistant-two", includeCodeFence: true), sequenceIndex: session.nextSequenceIndex), bucket: "assistant")
-
-            applyTranscriptAutoFollowArmingState(.armed, to: session)
-            session.clearDerivedTranscriptCaches()
             requestUIRefresh(tabID: tabID, urgent: true)
             return appended
         }
 
-        private static func testLongAssistantText(label: String, includeCodeFence: Bool) -> String {
+        private nonisolated static func testLongAssistantText(label: String, includeCodeFence: Bool) -> String {
             var lines = (1 ... 480).map { index in
                 "\(label) line \(index): synthetic assistant transcript content for DEBUG measurement. This intentionally long line keeps the fixture measurable without changing release behavior."
             }
@@ -297,17 +296,17 @@ import RepoPromptAgentRuntime
             return lines.joined(separator: "\n")
         }
 
-        private static func testLargeToolArgsJSON(kind: String) -> String {
+        private nonisolated static func testLargeToolArgsJSON(kind: String) -> String {
             let payload = (1 ... 80).map { "arg-\(kind)-\($0)" }.joined(separator: "\\n")
             return "{\"kind\":\"\(kind)\",\"payload\":\"\(payload)\"}"
         }
 
-        private static func testPlainToolOutput() -> String {
+        private nonisolated static func testPlainToolOutput() -> String {
             (1 ... 240).map { "plain output line \($0): fixture payload with enough text to require preview derivation." }
                 .joined(separator: "\n")
         }
 
-        private static func testDiffToolOutput() -> String {
+        private nonisolated static func testDiffToolOutput() -> String {
             let hunks = (1 ... 80).flatMap { index in
                 [
                     "@@ -\(index),3 +\(index),4 @@",
@@ -320,7 +319,7 @@ import RepoPromptAgentRuntime
             return (["--- a/Fixture.swift", "+++ b/Fixture.swift"] + hunks).joined(separator: "\n")
         }
 
-        private static func testJSONToolOutput() -> String {
+        private nonisolated static func testJSONToolOutput() -> String {
             let rows = (1 ... 120).map { index in
                 "{\"index\":\(index),\"name\":\"fixture-\(index)\",\"status\":\"ok\"}"
             }.joined(separator: ",")
@@ -466,30 +465,22 @@ import RepoPromptAgentRuntime
                     autoEditEnabled: agentSession.autoEditEnabled
                 )
 
+                await w25_stressSerialTask?.value
                 let liveSession = session(for: tabID)
-                _ = test_installPersistentSessionBinding(
+                _ = await w25_installPersistentSessionBindingUpdatingInferredWorkspace(
                     sessionID: agentSession.id,
-                    on: liveSession,
-                    updateWorkspaceMetadata: true
+                    tabID: tabID,
+                    invalidateAsyncWork: true
                 )
-                if liveSession.activeAgentSessionID == agentSession.id {
-                    cancelPersistedLoad(for: liveSession)
+                if let snapshot = await runtimeHost.w25_stressResetLiveSessionForPersistedStage(
+                    tabID: tabID,
+                    sessionID: agentSession.id,
+                    agentKindRaw: agentSession.agentKind,
+                    agentModelRaw: agentSession.agentModel,
+                    agentReasoningEffortRaw: agentSession.agentReasoningEffort
+                ) {
+                    w25_applyTabSessionSnapshot(snapshot)
                     removePendingUIRefresh(for: tabID)
-                    liveSession.hasLoadedPersistedState = false
-                    applyTranscriptAutoFollowArmingState(.armed, to: liveSession)
-                    liveSession.selectedAgent = AgentModelCatalog.normalizeSelection(
-                        agentRaw: agentSession.agentKind,
-                        modelRaw: agentSession.agentModel
-                    ).agent
-                    liveSession.selectedModelRaw = AgentModelCatalog.normalizeSelection(
-                        agentRaw: agentSession.agentKind,
-                        modelRaw: agentSession.agentModel
-                    ).modelRaw
-                    liveSession.selectedReasoningEffortRaw = agentSession.agentReasoningEffort
-                    liveSession.runState = .idle
-                    liveSession.runningStatusText = nil
-                    liveSession.setItemsSilently([], reason: .stressHarnessReset)
-                    liveSession.clearDerivedTranscriptCaches()
                     if tabID == currentTabID {
                         test_setActiveSessionBindingsAreHydrated(false)
                         applySessionToBindings(liveSession)
@@ -503,9 +494,23 @@ import RepoPromptAgentRuntime
                 tabID: UUID,
                 event: CodexNativeSessionController.Event
             ) async {
-                guard let session = session(for: tabID, createIfNeeded: false) else { return }
-                session.selectedAgent = .codexExec
-                await test_codexCoordinator.test_handleCodexNativeEvent(event, session: session)
+                await w25_stressSerialTask?.value
+                await runtimeHost.w25_stressReplayCodexNativeEvent(tabID: tabID, event: event)
+            }
+
+            func w25_testSimulateCodexRepoPromptToolCall(
+                tabID: UUID,
+                invocationID: UUID?,
+                toolName: String,
+                args: [String: Value]? = nil
+            ) async {
+                await w25_stressSerialTask?.value
+                await runtimeHost.w25_stressSimulateCodexRepoPromptToolCall(
+                    tabID: tabID,
+                    invocationID: invocationID,
+                    toolName: toolName,
+                    args: args
+                )
             }
 
             func testSimulateCodexRepoPromptToolCall(
@@ -514,12 +519,32 @@ import RepoPromptAgentRuntime
                 toolName: String,
                 args: [String: Value]? = nil
             ) {
-                guard let session = session(for: tabID, createIfNeeded: false) else { return }
-                test_codexCoordinator.testSimulateRepoPromptToolCall(
+                w25_enqueueStressAction { vm in
+                    await vm.runtimeHost.w25_stressSimulateCodexRepoPromptToolCall(
+                        tabID: tabID,
+                        invocationID: invocationID,
+                        toolName: toolName,
+                        args: args
+                    )
+                }
+            }
+
+            func w25_testSimulateCodexRepoPromptToolResult(
+                tabID: UUID,
+                invocationID: UUID?,
+                toolName: String,
+                args: [String: Value]? = nil,
+                resultJSON: String,
+                isError: Bool
+            ) async {
+                await w25_stressSerialTask?.value
+                await runtimeHost.w25_stressSimulateCodexRepoPromptToolResult(
+                    tabID: tabID,
                     invocationID: invocationID,
                     toolName: toolName,
                     args: args,
-                    session: session
+                    resultJSON: resultJSON,
+                    isError: isError
                 )
             }
 
@@ -531,15 +556,16 @@ import RepoPromptAgentRuntime
                 resultJSON: String,
                 isError: Bool
             ) {
-                guard let session = session(for: tabID, createIfNeeded: false) else { return }
-                test_codexCoordinator.testSimulateRepoPromptToolResult(
-                    invocationID: invocationID,
-                    toolName: toolName,
-                    args: args,
-                    resultJSON: resultJSON,
-                    isError: isError,
-                    session: session
-                )
+                w25_enqueueStressAction { vm in
+                    await vm.runtimeHost.w25_stressSimulateCodexRepoPromptToolResult(
+                        tabID: tabID,
+                        invocationID: invocationID,
+                        toolName: toolName,
+                        args: args,
+                        resultJSON: resultJSON,
+                        isError: isError
+                    )
+                }
             }
 
             func testSimulateCodexBashRunningUpdate(
@@ -549,13 +575,13 @@ import RepoPromptAgentRuntime
                 appendedOutput: String,
                 sealsAssistantBoundary: Bool = false
             ) async {
-                guard let session = session(for: tabID, createIfNeeded: false) else { return }
-                await test_codexCoordinator.testSimulateBashRunningUpdate(
+                await w25_stressSerialTask?.value
+                await runtimeHost.w25_stressSimulateCodexBashRunningUpdate(
+                    tabID: tabID,
                     invocationID: invocationID,
                     processID: processID,
                     appendedOutput: appendedOutput,
-                    sealsAssistantBoundary: sealsAssistantBoundary,
-                    session: session
+                    sealsAssistantBoundary: sealsAssistantBoundary
                 )
             }
         }

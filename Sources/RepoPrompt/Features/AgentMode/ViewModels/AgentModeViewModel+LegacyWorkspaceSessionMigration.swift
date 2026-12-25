@@ -79,27 +79,26 @@ extension AgentModeViewModel {
               LegacyWorkspaceSessionMigration.acceptsDestination(live, for: source, directory: directory, root: root)
         else { return false }
         for (tab, session) in source.bindings {
-            guard AgentSessionDeletionRegistry.shared.deletionStatus(forSessionID: session) == .live,
-                  let carrier = manager.uniqueSessionCarrier(tabID: tab), carrier.workspaceID == workspaceID,
+            guard let carrier = manager.uniqueSessionCarrier(tabID: tab), carrier.workspaceID == workspaceID,
                   carrier.tab.activeAgentSessionID == session, manager.sessionCarriers(sessionIDs: [session]).count == 1
             else { return false }
-            if restoring.contains(tab) {
-                guard LegacyWorkspaceSessionMigration.permitsRestore(
-                    tabID: tab, sessionID: session, workspaceID: workspaceID, in: runtimeSessionStore
-                ) else { return false }
-            }
+            let runtimePermits = await runtimeHost.w25_permitsLegacyMigrationImport(
+                sessionID: session,
+                workspaceID: workspaceID,
+                tabID: tab
+            )
+            guard runtimePermits else { return false }
         }
         return true
     }
 
     private func reloadMigratedConversation(tabID: UUID, id: UUID, owner: SessionIndexOwner) async {
-        guard sessionIndexStore.isOwnerCurrent(owner), let session = sessions[tabID], session.activeAgentSessionID == id else { return }
-        // An earlier read can observe ENOENT and still be returning to the main actor.
-        let binding = session.currentRestorationBindingToken
-        await session.persistedLoadTask?.value
-        guard sessionIndexStore.isOwnerCurrent(owner), sessions[tabID] === session,
-              session.currentRestorationBindingToken == binding,
-              session.qualifiedRestorationReadiness.terminalFailure == .missingPayload else { return }
+        guard sessionIndexStore.isOwnerCurrent(owner) else { return }
+        let shouldRetry = await runtimeHost.w25_shouldRetryMigratedConversation(
+            tabID: tabID,
+            expectedSessionID: id
+        )
+        guard shouldRetry, sessionIndexStore.isOwnerCurrent(owner), let session = sessions[tabID] else { return }
         await retrySessionRestoration(tabID: tabID, expectedSession: session)
     }
 }
