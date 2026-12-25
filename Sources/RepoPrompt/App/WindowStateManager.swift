@@ -1470,7 +1470,9 @@ class WindowStatesManager: ObservableObject {
                     workspaceID: workspaceID,
                     workspaceInstanceNumber: workspaceID.flatMap { window.workspaceInstanceNumber(for: $0) },
                     toolsEnabled: window.mcpServer.windowToolsEnabled,
-                    isClosing: window.isClosing
+                    toolsRequested: window.mcpServer.windowToolsRequested,
+                    isClosing: window.isClosing,
+                    route: window.mcpServer.routeResources
                 )
             },
             sceneCount: routingSceneCount,

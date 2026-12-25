@@ -589,29 +589,34 @@ extension ServerNetworkManager {
         modelRouteToken: AgentSessionLinkRunCatalogRouteToken? = nil
     ) async -> WindowToolDispatchIdentity? {
         guard await AppDomainRuntimeComposition.shared.isActive(catalogRegistrationHandle) else { return nil }
-        return await { @MainActor () -> WindowToolDispatchIdentity? in
-            switch await AppDomainRuntimeComposition.shared.independentRouteResources(routeID: windowID) {
-            case .unavailable: return nil
-            case .unregistered: break
-            case let .available(owner):
-                guard !owner.isClosing, owner.catalogHandle == catalogRegistrationHandle else { return nil }
-                return WindowToolDispatchIdentity(
-                    windowID: windowID, windowStateIdentity: ObjectIdentifier(owner),
-                    serverViewModelIdentity: ObjectIdentifier(owner),
-                    catalogRegistrationHandle: catalogRegistrationHandle, modelRouteToken: modelRouteToken
-                )
-            }
-            let window = modelRouteToken != nil ? WindowStatesManager.shared.modelRoutingWindow(withID: windowID)
-                : WindowStatesManager.shared.window(withID: windowID)
-            guard let window, !window.isClosing else { return nil }
-            return WindowToolDispatchIdentity(
-                windowID: windowID,
-                windowStateIdentity: ObjectIdentifier(window),
-                serverViewModelIdentity: ObjectIdentifier(window.mcpServer),
-                catalogRegistrationHandle: catalogRegistrationHandle,
-                modelRouteToken: modelRouteToken
-            )
-        }()
+        guard let target = await windowToolDispatchTarget(
+            windowID: windowID, catalogRegistrationHandle: catalogRegistrationHandle, isModelRoute: modelRouteToken != nil
+        ) else { return nil }
+        return WindowToolDispatchIdentity(
+            windowID: windowID,
+            windowStateIdentity: target.window,
+            serverViewModelIdentity: target.server,
+            catalogRegistrationHandle: catalogRegistrationHandle,
+            modelRouteToken: modelRouteToken
+        )
+    }
+
+    /// The owner a call for this window would reach now, or nil if it's closed, closing or replaced.
+    private func windowToolDispatchTarget(
+        windowID: Int, catalogRegistrationHandle: MCPDomainToolRegistrationHandle, isModelRoute: Bool
+    ) async -> (window: ObjectIdentifier, server: ObjectIdentifier)? {
+        switch await AppDomainRuntimeComposition.shared.independentRouteResources(routeID: windowID) {
+        case .unavailable: return nil
+        case let .available(owner):
+            guard !owner.isClosing, owner.catalogHandle == catalogRegistrationHandle else { return nil }
+            return (ObjectIdentifier(owner), ObjectIdentifier(owner))
+        case .unregistered:
+            let inventory = MCPRoutingInventory.shared.snapshot
+            guard windowID > 0,
+                  let window = isModelRoute ? inventory.agentWindow(withID: windowID) : inventory.window(withID: windowID),
+                  !window.isClosing else { return nil }
+            return (window.windowIdentity, window.serverIdentity)
+        }
     }
 
     func isCurrentWindowToolDispatchIdentity(
@@ -624,29 +629,12 @@ extension ServerNetworkManager {
         {
             return false
         }
-        return await { @MainActor () -> Bool in
-            switch await AppDomainRuntimeComposition.shared.independentRouteResources(routeID: identity.windowID) {
-            case .unavailable: return false
-            case .unregistered: break
-            case let .available(owner):
-                return !owner.isClosing && owner.catalogHandle == identity.catalogRegistrationHandle
-                    && ObjectIdentifier(owner) == identity.windowStateIdentity
-                    && ObjectIdentifier(owner) == identity.serverViewModelIdentity
-                    && (expectedServerViewModelIdentity == nil || expectedServerViewModelIdentity == ObjectIdentifier(owner))
-            }
-            let window = identity.modelRouteToken != nil ? WindowStatesManager.shared.modelRoutingWindow(withID: identity.windowID)
-                : WindowStatesManager.shared.window(withID: identity.windowID)
-            guard identity.windowID > 0,
-                  let window,
-                  !window.isClosing,
-                  ObjectIdentifier(window) == identity.windowStateIdentity,
-                  ObjectIdentifier(window.mcpServer) == identity.serverViewModelIdentity
-            else { return false }
-            if let expectedServerViewModelIdentity {
-                return ObjectIdentifier(window.mcpServer) == expectedServerViewModelIdentity
-            }
-            return true
-        }()
+        guard let target = await windowToolDispatchTarget(
+            windowID: identity.windowID, catalogRegistrationHandle: identity.catalogRegistrationHandle,
+            isModelRoute: identity.modelRouteToken != nil
+        ) else { return false }
+        return target.window == identity.windowStateIdentity && target.server == identity.serverViewModelIdentity
+            && (expectedServerViewModelIdentity == nil || expectedServerViewModelIdentity == target.server)
     }
 
     func validateToolDispatchAuthorization(
@@ -687,7 +675,7 @@ extension ServerNetworkManager {
                 windowIdentity,
                 expectedServerViewModelIdentity: expectedServerViewModelIdentity
             )
-            // The MainActor/catalog check suspends; a disconnect may retire the connection meanwhile.
+            // The catalog check suspends; a disconnect may retire the connection meanwhile.
             return windowIsCurrent && isCurrentToolDispatchAuthorization(authorization)
         }
     }

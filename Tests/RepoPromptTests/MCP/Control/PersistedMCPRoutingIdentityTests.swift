@@ -529,6 +529,65 @@ import RepoPromptSettingsCore
         }
 
         @MainActor
+        func testWindowToolCallIsAnsweredWhileMainThreadIsBlocked() async throws {
+            let window = try await makeSoleRoutableWindow()
+            let manager = ServerNetworkManager.shared
+            let connection = try await makeProductionMCPConnection(
+                networkManager: manager, clientName: "BlockedMainCall", sessionToken: UUID().uuidString
+            )
+            addTeardownBlock { await connection.cleanup() }
+            await manager.debugSetResolvedToolOperationOverride(toolName: "get_file_tree") { .string("answered") }
+            addTeardownBlock { await manager.debugSetResolvedToolOperationOverride(toolName: "get_file_tree", operation: nil) }
+            let client = connection.client
+            let runID = UUID(), runConnectionID = UUID()
+            XCTAssertEqual(
+                window.mcpServer.runRouteBindings.register(connectionID: runConnectionID, runID: runID, windowID: window.windowID),
+                .registered(displacedConnectionID: nil)
+            )
+
+            let answer = try answerWhileMainThreadIsBlocked {
+                try await (client.callTool(name: "get_file_tree", arguments: [:]), manager.runIDForConnection(runConnectionID))
+            }
+
+            let (result, mappedRunID) = try XCTUnwrap(answer)
+            XCTAssertNotEqual(result.isError, true)
+            XCTAssertTrue(toolText(result).contains("answered"))
+            XCTAssertEqual(mappedRunID, runID)
+            let selected = await manager.selectedWindow(for: connection.connectionID)
+            XCTAssertEqual(selected, window.windowID)
+        }
+
+        @MainActor
+        func testClosingAWindowEndsOnlyItsOwnCalls() async throws {
+            let closing = try await makeSoleRoutableWindow()
+            let staying = try await makeWindow(activeWorkspace: workspace(name: "Staying", root: "/tmp/routing-staying"))
+            addTeardownBlock { @MainActor in
+                _ = await staying.mcpServer.setWindowToolsEnabled(false)
+                await staying.tearDown()
+            }
+            WindowStatesManager.shared.allWindows = [closing, staying]
+            let enabled = await staying.mcpServer.setWindowToolsEnabled(true)
+            XCTAssertTrue(enabled)
+            let manager = ServerNetworkManager.shared
+            func call(in window: WindowState) async throws -> ServerNetworkManager.WindowToolDispatchIdentity {
+                let handle = try XCTUnwrap(window.mcpServer.routeResources.catalogHandle)
+                let identity = await manager.captureWindowToolDispatchIdentity(
+                    windowID: window.windowID, catalogRegistrationHandle: handle
+                )
+                return try XCTUnwrap(identity)
+            }
+            let ended = try await call(in: closing)
+            let kept = try await call(in: staying)
+
+            closing.beginClose()
+
+            let endedIsCurrent = await manager.isCurrentWindowToolDispatchIdentity(ended)
+            XCTAssertFalse(endedIsCurrent)
+            let keptIsCurrent = await manager.isCurrentWindowToolDispatchIdentity(kept)
+            XCTAssertTrue(keptIsCurrent)
+        }
+
+        @MainActor
         func testAutomaticMappingIsSavedOnlyWhileItsWindowIsStillTheOnlyOpenOne() async throws {
             let window = try await makeSoleRoutableWindow()
             let other = try await makeWindow(activeWorkspace: workspace(name: "Other", root: "/tmp/routing-other"))

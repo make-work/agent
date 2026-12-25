@@ -65,7 +65,6 @@ extension ServerNetworkManager {
     typealias BindingCandidate = (binding: MCPConnectionBindingSnapshot, independentOwner: MCPHostRouteResources?)
 
     /// A retained snapshot remains available to cleanup after its receipt stops routing.
-    @MainActor
     private static func currentIndependentBindingContext(
         for connectionID: UUID,
         owner: MCPHostRouteResources
@@ -80,11 +79,19 @@ extension ServerNetworkManager {
         return context
     }
 
-    @MainActor
+    /// Every route that has bound this connection to a tab.
     static func bindingSnapshots(for connectionID: UUID) async -> [BindingCandidate] {
         let independent = await AppDomainRuntimeComposition.shared.liveIndependentRouteOwners()
-        let windows = WindowStatesManager.shared.allWindows.map { window in
-            window.mcpServer.connectionBindingSnapshot(route: window.mcpServer.routeResources, forConnection: connectionID)
+        let windows = MCPRoutingInventory.shared.snapshot.windows.compactMap { window -> MCPConnectionBindingSnapshot? in
+            guard let context = window.route.runRouteBindings.tabContextByConnectionID[connectionID],
+                  context.windowID == window.windowID else { return nil }
+            let workspace = window.workspaces.first { $0.id == context.workspaceID }
+            let tab = window.workspaces.lazy.flatMap(\.composeTabs).first { $0.id == context.tabID }
+            return MCPConnectionBindingSnapshot(
+                windowID: context.windowID, tabID: context.tabID, workspaceID: context.workspaceID,
+                workspaceName: workspace?.name, tabName: tab?.name ?? context.tabName, repoPaths: workspace?.repoPaths ?? [],
+                explicitlyBound: context.explicitlyBound, runID: context.runID
+            )
         }
         return windows.map { ($0, nil) } + independent.compactMap { owner in
             guard let context = currentIndependentBindingContext(for: connectionID, owner: owner) else { return nil }
@@ -96,7 +103,6 @@ extension ServerNetworkManager {
         }
     }
 
-    @MainActor
     static func resolvedBinding(_ candidate: BindingCandidate, for connectionID: UUID) async -> MCPConnectionBindingSnapshot? {
         let binding = candidate.binding
         guard let owner = candidate.independentOwner else { return binding }
@@ -118,7 +124,6 @@ extension ServerNetworkManager {
         )
     }
 
-    @MainActor
     static func collectMatchesForContextID(_ connectionID: UUID, contextID: UUID, requestedWindowID: Int? = nil) async -> [MCPContextBindingMatch] {
         let snapshots = await bindingSnapshots(for: connectionID)
         let authoritative = snapshots.first { $0.binding.explicitlyBound && $0.binding.runID == nil }

@@ -745,7 +745,7 @@ class WindowState: ObservableObject {
         domainWorkspacePresentationBridge = composition.domainWorkspacePresentationBridge
 
         workspaceManager.onRoutingFactsChange = { [weak manager] in manager?.publishRoutingInventory() }
-        mcpServer.onWindowToolsEnabledChange = { [weak manager] in manager?.publishRoutingInventory() }
+        mcpServer.onToolsSwitchChange = { [weak manager] in manager?.publishRoutingInventory() }
 
         contextBuilderAgentViewModel.onRevealPendingQuestion = { [weak self] tabID in
             guard let self,

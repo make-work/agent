@@ -21,7 +21,11 @@ final class MCPRoutingInventory: Sendable {
         /// Present only while the number was assigned for `workspaceID`.
         let workspaceInstanceNumber: Int?
         let toolsEnabled: Bool
+        /// The switch as the user set it. `toolsEnabled` follows once registration succeeds.
+        let toolsRequested: Bool
         let isClosing: Bool
+        /// Holds the window's run and connection mappings.
+        let route: MCPHostRouteResources
 
         var activeWorkspace: WorkspaceModel? {
             workspaceID.flatMap { id in workspaces.first { $0.id == id } }
