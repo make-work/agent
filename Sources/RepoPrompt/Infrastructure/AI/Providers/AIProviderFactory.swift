@@ -25,6 +25,15 @@ extension AgentProviderKind {
 }
 
 class AIProviderFactory {
+    /// Where the provider's key is sent, for the providers whose address the user can change.
+    static func storedAddress(for providerType: AIProviderType) -> String? {
+        switch providerType {
+        case .openAI: UserDefaults.standard.string(forKey: "customBaseURLOpenAI")
+        case .customProvider: (try? CustomProviderConfiguration.load())?.url
+        default: nil
+        }
+    }
+
     /// Installed once by the app composition root; Infrastructure must not construct
     /// the app-side recorder itself (that would be a wrong-way edge into Features).
     private static let perfRecorderSlot = AgentModePerfRecorderBox()
